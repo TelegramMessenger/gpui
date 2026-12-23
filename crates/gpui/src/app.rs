@@ -509,10 +509,12 @@ struct MissingGlyphCallbackSlot {
 impl MissingGlyphCallbackSlot {
     fn replace(&self, callback: MissingGlyphCallback) -> Rc<()> {
         let registration = Rc::new(());
-        self.entry.borrow_mut().replace(MissingGlyphCallbackEntry {
+        // The replaced callback may own its subscription, so release the borrow before dropping it.
+        let replaced = self.entry.replace(Some(MissingGlyphCallbackEntry {
             registration: registration.clone(),
             callback: Some(callback),
-        });
+        }));
+        drop(replaced);
         registration
     }
 
@@ -546,9 +548,9 @@ impl MissingGlyphCallbackSlot {
         let is_current = entry
             .as_ref()
             .is_some_and(|entry| Rc::ptr_eq(&entry.registration, registration));
-        if is_current {
-            entry.take();
-        }
+        let removed = if is_current { entry.take() } else { None };
+        drop(entry);
+        drop(removed);
         is_current
     }
 }
@@ -1732,6 +1734,16 @@ impl App {
 
     pub(crate) fn new_observer(&mut self, key: EntityId, value: Handler) -> Subscription {
         let (subscription, activate) = self.observers.insert_pending(key, value);
+        // A notification queued before this observer becomes active won't reach it, so
+        // it must not absorb later ones.
+        self.pending_notifications.remove(&key);
+        self.defer(move |_| activate());
+        subscription
+    }
+
+    pub(crate) fn new_global_observer(&mut self, key: TypeId, value: Handler) -> Subscription {
+        let (subscription, activate) = self.global_observers.insert_pending(key, value);
+        self.pending_global_notifications.remove(&key);
         self.defer(move |_| activate());
         subscription
     }
@@ -2549,6 +2561,13 @@ impl App {
                 }
 
                 if self.pending_effects.is_empty() {
+                    // An event can own the last handle to an entity, which must be released
+                    // in this cycle rather than in the next, unrelated one.
+                    if !self.event_arena.is_empty() {
+                        self.event_arena.clear();
+                        continue;
+                    }
+
                     for window in self.windows.values_mut().flatten() {
                         window.reap_dropped_images();
                         if window.invalidator.is_dirty()
@@ -2957,15 +2976,13 @@ impl App {
         &mut self,
         mut f: impl FnMut(&mut Self) + 'static,
     ) -> Subscription {
-        let (subscription, activate) = self.global_observers.insert_pending(
+        self.new_global_observer(
             TypeId::of::<G>(),
             Box::new(move |cx| {
                 f(cx);
                 true
             }),
-        );
-        self.defer(move |_| activate());
-        subscription
+        )
     }
 
     /// Move the global of the given type to the stack.
@@ -3912,8 +3929,9 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, Context, DisplayId, Empty, FallbackFontClass, IntoElement, MissingGlyph,
-        QuitMode, Render, SystemNotificationResponse, TestAppContext, Window, WindowOptions,
+        AppContext, Context, DisplayId, Empty, Entity, EventEmitter, FallbackFontClass,
+        IntoElement, MissingGlyph, QuitMode, Render, SystemNotificationResponse, TestAppContext,
+        Window, WindowOptions,
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
@@ -4079,6 +4097,40 @@ mod test {
     }
 
     #[gpui::test]
+    fn observers_added_while_a_notification_is_pending_see_later_changes(cx: &mut TestAppContext) {
+        struct Counter(usize);
+        struct Setting(usize);
+        impl crate::Global for Setting {}
+
+        let counts = Rc::new(RefCell::new(Vec::new()));
+        let settings = Rc::new(RefCell::new(Vec::new()));
+        let counter = cx.new(|_| Counter(0));
+        cx.update(|cx| {
+            counter.update(cx, |_, cx| cx.notify());
+            let observed = counts.clone();
+            cx.observe(&counter, move |counter, cx| {
+                observed.borrow_mut().push(counter.read(cx).0)
+            })
+            .detach();
+            counter.update(cx, |counter, cx| {
+                counter.0 = 1;
+                cx.notify();
+            });
+
+            cx.set_global(Setting(0));
+            let observed = settings.clone();
+            cx.observe_global::<Setting>(move |cx| {
+                observed.borrow_mut().push(cx.global::<Setting>().0)
+            })
+            .detach();
+            cx.global_mut::<Setting>().0 = 1;
+        });
+
+        assert_eq!(counts.take(), [1]);
+        assert_eq!(settings.take(), [1]);
+    }
+
+    #[gpui::test]
     fn closing_the_last_window_waits_for_a_pending_window(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_quit_mode(QuitMode::LastWindowClosed));
         let quit_requests = |cx: &TestAppContext| cx.platform().quit_requests.get();
@@ -4105,6 +4157,27 @@ mod test {
         cx.run_until_parked();
         assert_eq!(quit_requests(cx), 1);
         assert_eq!(cx.windows().len(), 0);
+    }
+
+    #[gpui::test]
+    fn entity_dropped_with_an_emitted_event_is_released(cx: &mut TestAppContext) {
+        struct Emitter;
+        struct Moved(#[expect(dead_code)] Entity<()>);
+        impl EventEmitter<Moved> for Emitter {}
+
+        let released = Rc::new(Cell::new(false));
+        cx.update(|cx| {
+            let payload = cx.new(|_| ());
+            cx.observe_release(&payload, {
+                let released = released.clone();
+                move |_, _| released.set(true)
+            })
+            .detach();
+            cx.new(|_| Emitter)
+                .update(cx, |_, cx| cx.emit(Moved(payload)));
+        });
+
+        assert!(released.get());
     }
 
     #[gpui::test]
@@ -4478,6 +4551,35 @@ mod test {
     }
 
     #[gpui::test]
+    fn async_app_read_default_global_notifies_only_on_creation(cx: &mut TestAppContext) {
+        #[derive(Default)]
+        struct Counter(usize);
+        impl crate::Global for Counter {}
+
+        let notifications = Rc::new(Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            let notifications = notifications.clone();
+            cx.observe_global::<Counter>(move |_| notifications.set(notifications.get() + 1))
+        });
+        let async_app = cx.to_async();
+
+        assert_eq!(
+            async_app.read_default_global(|counter: &Counter, _| counter.0),
+            0
+        );
+        assert_eq!(notifications.get(), 1);
+
+        async_app.update_global(|counter: &mut Counter, _| counter.0 = 7);
+        assert_eq!(notifications.get(), 2);
+
+        assert_eq!(
+            async_app.read_default_global(|counter: &Counter, _| counter.0),
+            7
+        );
+        assert_eq!(notifications.get(), 2);
+    }
+
+    #[gpui::test]
     fn display_observers_flush_refresh_effect(cx: &mut TestAppContext) {
         let render_count = Rc::new(Cell::new(0));
         let _window = cx.add_window({
@@ -4606,6 +4708,34 @@ mod test {
         });
         cx.run_until_parked();
         assert_eq!(second_observed.borrow().len(), 2);
+    }
+
+    #[gpui::test]
+    fn missing_glyph_callback_can_own_its_subscription(cx: &mut TestAppContext) {
+        let calls = Rc::new(Cell::new(0));
+        let register_once = |cx: &mut TestAppContext| {
+            let slot = Rc::new(RefCell::new(None));
+            let subscription = cx.update(|cx| {
+                let slot = slot.clone();
+                let calls = calls.clone();
+                cx.on_missing_glyphs(move |_, _| {
+                    calls.set(calls.get() + 1);
+                    slot.borrow_mut().take();
+                })
+            });
+            slot.replace(Some(subscription));
+        };
+        register_once(cx);
+        register_once(cx);
+
+        for _ in 0..2 {
+            cx.update(|cx| {
+                cx.text_system()
+                    .report_missing_glyphs_in_test(vec![missing_glyph("once")]);
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(calls.get(), 1);
     }
 
     #[gpui::test]

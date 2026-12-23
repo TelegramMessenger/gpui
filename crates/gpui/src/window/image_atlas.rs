@@ -1,7 +1,7 @@
 use super::frame_records::FrameRecords;
 use crate::{
     AtlasKey, AtlasTextureId, AtlasTile, DevicePixels, ImageId, ParsedSvg, PlatformAtlas,
-    RenderImage, RenderImageParams, Size, Window,
+    RenderImage, RenderImageParams, Size, Window, scene::BufferRetention,
 };
 use anyhow::Result;
 use gpui_util::{ResultExt, collections::FxHashMap};
@@ -57,9 +57,10 @@ struct ResidentImageTile {
 #[derive(Default)]
 struct InactiveTextureGroup {
     has_active: bool,
+    has_inactive: bool,
     max_last_used_frame: u64,
-    tile_bytes_sum: usize,
-    inactive_keys: Vec<ImageTileKey>,
+    bytes: usize,
+    eviction_index: Option<usize>,
 }
 
 struct ImageOwner {
@@ -73,9 +74,22 @@ struct ImageOwners {
     indices: FxHashMap<ImageId, usize>,
     entries: Vec<ImageOwner>,
     checked_generation: usize,
+    retention: BufferRetention,
 }
 
 impl ImageOwners {
+    fn trim(&mut self) {
+        // The index and the dense owner list always have the same number of entries.
+        if let Some(target) = self.retention.shrink_target(
+            self.entries.len(),
+            self.entries.capacity(),
+            size_of::<ImageOwner>() + size_of::<(ImageId, usize)>(),
+        ) {
+            self.entries.shrink_to(target);
+            self.indices.shrink_to(target);
+        }
+    }
+
     fn add_tile(&mut self, data: &Arc<RenderImage>) {
         let index = self.indices.entry(data.id).or_insert_with(|| {
             let index = self.entries.len();
@@ -135,6 +149,7 @@ pub(super) struct WindowImageAtlasCache {
     frame_counter: u64,
     max_inactive_bytes: usize,
     resident_tiles: FxHashMap<ImageTileKey, ResidentImageTile>,
+    tile_retention: BufferRetention,
     owners: ImageOwners,
 }
 
@@ -144,6 +159,7 @@ impl WindowImageAtlasCache {
             frame_counter: 0,
             max_inactive_bytes,
             resident_tiles: FxHashMap::default(),
+            tile_retention: BufferRetention::default(),
             owners: ImageOwners::default(),
         }
     }
@@ -244,6 +260,14 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
     ) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
+        if let Some(target) = self.tile_retention.shrink_target(
+            self.resident_tiles.len(),
+            self.resident_tiles.capacity(),
+            size_of::<(ImageTileKey, ResidentImageTile)>(),
+        ) {
+            self.resident_tiles.shrink_to(target);
+        }
+        self.owners.trim();
         if self.resident_tiles.is_empty() {
             return;
         }
@@ -267,54 +291,59 @@ impl WindowImageAtlasCache {
             true
         });
 
-        if has_inactive {
-            let mut texture_groups = FxHashMap::<AtlasTextureId, InactiveTextureGroup>::default();
-            for (key, tile) in &self.resident_tiles {
-                let group = texture_groups.entry(tile.texture_id).or_default();
-                if tile.last_used_frame == current_frame {
-                    group.has_active = true;
-                } else {
-                    group.max_last_used_frame = group.max_last_used_frame.max(tile.last_used_frame);
-                    group.tile_bytes_sum = group.tile_bytes_sum.saturating_add(tile.bytes);
-                    group.inactive_keys.push(*key);
+        if !has_inactive {
+            return;
+        }
+        let mut texture_groups = FxHashMap::<AtlasTextureId, InactiveTextureGroup>::default();
+        for tile in self.resident_tiles.values() {
+            let group = texture_groups.entry(tile.texture_id).or_default();
+            if tile.last_used_frame == current_frame {
+                group.has_active = true;
+            } else {
+                group.has_inactive = true;
+                group.max_last_used_frame = group.max_last_used_frame.max(tile.last_used_frame);
+                group.bytes = group.bytes.saturating_add(tile.bytes);
+            }
+        }
+
+        let mut total_inactive_bytes = 0usize;
+        for (&texture_id, group) in &mut texture_groups {
+            if !group.has_active {
+                let bytes = sprite_atlas.texture_bytes(texture_id);
+                if bytes != 0 {
+                    group.bytes = bytes;
                 }
             }
+            total_inactive_bytes = total_inactive_bytes.saturating_add(group.bytes);
+        }
+        if total_inactive_bytes <= self.max_inactive_bytes {
+            return;
+        }
 
-            let mut total_inactive_bytes = 0usize;
-            let mut inactive_groups = Vec::new();
-            for (texture_id, group) in texture_groups {
-                if group.inactive_keys.is_empty() {
-                    continue;
-                }
-                let retained_bytes = if group.has_active {
-                    group.tile_bytes_sum
-                } else {
-                    match sprite_atlas.texture_bytes(texture_id) {
-                        0 => group.tile_bytes_sum,
-                        bytes => bytes,
-                    }
-                };
-                total_inactive_bytes = total_inactive_bytes.saturating_add(retained_bytes);
-                inactive_groups.push((
-                    group.max_last_used_frame,
-                    retained_bytes,
-                    group.inactive_keys,
-                ));
+        let mut evictions = texture_groups
+            .iter()
+            .filter(|(_, group)| group.has_inactive)
+            .map(|(&id, group)| (group.max_last_used_frame, id, Vec::new()))
+            .collect::<Vec<_>>();
+        evictions.sort_unstable_by_key(|(frame, _, _)| *frame);
+        for (index, (_, id, _)) in evictions.iter().enumerate() {
+            if total_inactive_bytes <= self.max_inactive_bytes {
+                break;
             }
-
-            if total_inactive_bytes > self.max_inactive_bytes {
-                inactive_groups.sort_unstable_by_key(|(last_used_frame, _, _)| *last_used_frame);
-                for (_, retained_bytes, keys) in inactive_groups {
-                    if total_inactive_bytes <= self.max_inactive_bytes {
-                        break;
-                    }
-                    for key in keys {
-                        if let Some(tile) = self.remove_tile(key) {
-                            sprite_atlas.remove(&AtlasKey::from(tile.params));
-                        }
-                    }
-                    total_inactive_bytes = total_inactive_bytes.saturating_sub(retained_bytes);
-                }
+            let group = texture_groups.get_mut(id).expect("group from this frame");
+            group.eviction_index = Some(index);
+            total_inactive_bytes = total_inactive_bytes.saturating_sub(group.bytes);
+        }
+        for (&key, tile) in &self.resident_tiles {
+            if tile.last_used_frame != current_frame
+                && let Some(index) = texture_groups[&tile.texture_id].eviction_index
+            {
+                evictions[index].2.push(key);
+            }
+        }
+        for key in evictions.into_iter().flat_map(|(_, _, keys)| keys) {
+            if let Some(tile) = self.remove_tile(key) {
+                sprite_atlas.remove(&AtlasKey::from(tile.params));
             }
         }
     }
@@ -357,6 +386,56 @@ impl WindowImageAtlasCache {
     }
 }
 
+/// Shrinks straight-alpha BGRA `pixels` so that neither side is longer than `max_dimension`.
+///
+/// Each output pixel is the average of the source pixels it covers, weighted by their alpha.
+fn shrink_to_fit(
+    size: Size<DevicePixels>,
+    pixels: &[u8],
+    max_dimension: DevicePixels,
+) -> (Size<DevicePixels>, Cow<'_, [u8]>) {
+    let longest = size.width.max(size.height);
+    if longest <= max_dimension || max_dimension.0 <= 0 {
+        return (size, Cow::Borrowed(pixels));
+    }
+    let shrunk = size.map(|side| {
+        let side = i64::from(side.0) * i64::from(max_dimension.0) / i64::from(longest.0);
+        DevicePixels(side.max(1) as i32)
+    });
+    let covered = |index: i32, source: DevicePixels, output: DevicePixels| {
+        let edge =
+            |index: i32| (i64::from(index) * i64::from(source.0) / i64::from(output.0)) as usize;
+        edge(index)..edge(index + 1)
+    };
+
+    let row_len = size.width.0 as usize;
+    let (pixels, _) = pixels.as_chunks::<4>();
+    let mut output = Vec::with_capacity(shrunk.width.0 as usize * shrunk.height.0 as usize * 4);
+    for y in 0..shrunk.height.0 {
+        let rows = covered(y, size.height, shrunk.height);
+        for x in 0..shrunk.width.0 {
+            let columns = covered(x, size.width, shrunk.width);
+            let mut color_sum = [0u64; 3];
+            let mut alpha_sum = 0u64;
+            for row in rows.clone() {
+                let row = &pixels[row * row_len..][..row_len];
+                for [blue, green, red, alpha] in &row[columns.clone()] {
+                    let alpha = u64::from(*alpha);
+                    alpha_sum += alpha;
+                    for (sum, channel) in color_sum.iter_mut().zip([blue, green, red]) {
+                        *sum += u64::from(*channel) * alpha;
+                    }
+                }
+            }
+            let count = (rows.len() * columns.len()) as u64;
+            let weight = alpha_sum.max(1);
+            output.extend(color_sum.map(|sum| ((sum + weight / 2) / weight) as u8));
+            output.push(((alpha_sum + count / 2) / count) as u8);
+        }
+    }
+    (shrunk, Cow::Owned(output))
+}
+
 impl Window {
     pub(super) fn image_tile_for_paint(
         &mut self,
@@ -372,13 +451,15 @@ impl Window {
                     image_id: image.id,
                     frame_index,
                 };
+                let max_dimension = self.sprite_atlas.max_texture_dimension();
                 let tile = self
                     .sprite_atlas
                     .get_or_insert_with(params.into(), &mut || {
                         let bytes = image
                             .as_bytes(frame_index)
                             .expect("It's the caller's job to pass a valid frame index");
-                        Ok(Some((image.size(frame_index), Cow::Borrowed(bytes))))
+                        let size = image.size(frame_index);
+                        Ok(Some(shrink_to_fit(size, bytes, max_dimension)))
                     })?;
                 let Some(tile) = tile else {
                     return Ok(None);
@@ -1110,12 +1191,56 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn image_larger_than_the_atlas_limit_is_shrunk_to_fit(cx: &mut TestAppContext) {
+        let (red, clear_blue, green) = ([0, 0, 255, 255], [255, 0, 0, 0], [0, 255, 0, 255]);
+        let pixels = [
+            [red, clear_blue, green, green],
+            [clear_blue, red, green, green],
+        ];
+        let frame = crate::ImageFrame::from_bgra(
+            4,
+            2,
+            pixels.as_flattened().as_flattened().to_vec(),
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        let image = Arc::new(RenderImage::from_frames([frame]));
+        let atlas = Rc::new(ImageUploadAtlas {
+            limit: Some(DevicePixels(2)),
+            ..Default::default()
+        });
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            window.sprite_atlas = atlas.clone();
+            window.replace_root(cx, |_, _| AtlasTestView {
+                image: Some(image),
+                frame_index: Rc::new(Cell::new(0)),
+                cached_child: None,
+            });
+            window.draw(cx).clear(cx);
+
+            let sprites = &window.rendered_frame.scene.polychrome_sprites;
+            assert_eq!(sprites.len(), 1);
+            assert_eq!(
+                sprites[0].tile.bounds.size,
+                size(DevicePixels(2), DevicePixels(1))
+            );
+            // Transparent pixels lower the alpha, but don't tint the color.
+            assert_eq!(
+                *atlas.last_pixels.borrow(),
+                [0, 0, 255, 128, 0, 255, 0, 255]
+            );
+        });
+    }
+
     #[derive(Default)]
     struct ImageUploadAtlas {
         atlas: crate::HeadlessAtlas,
         limit: Option<DevicePixels>,
         reject_next: Cell<bool>,
         uploads: RefCell<Vec<(crate::Size<DevicePixels>, bool)>>,
+        last_pixels: RefCell<Vec<u8>>,
     }
 
     impl crate::PlatformAtlas for ImageUploadAtlas {
@@ -1138,6 +1263,7 @@ mod tests {
                 };
                 let covered = bytes.chunks_exact(4).any(|pixel| pixel[3] > 0);
                 self.uploads.borrow_mut().push((size, covered));
+                *self.last_pixels.borrow_mut() = bytes.to_vec();
                 if size.width.max(size.height) > limit || self.reject_next.take() {
                     return Ok(None);
                 }
@@ -1354,6 +1480,100 @@ mod tests {
     }
 
     #[test]
+    fn image_tracking_shrinks_only_after_sustained_low_usage() {
+        let capacities = |cache: &super::WindowImageAtlasCache| {
+            [
+                cache.resident_tiles.capacity(),
+                cache.owners.indices.capacity(),
+                cache.owners.entries.capacity(),
+            ]
+        };
+        for remaining in [0, 1] {
+            let atlas = FixedTextureBytesAtlas::new(1024 * 1024);
+            let mut cache = super::WindowImageAtlasCache::new(1024 * 1024);
+            let mut images: Vec<_> = (0..4096).map(|_| make_test_render_image(1, 8, 8)).collect();
+            let keys: Vec<_> = images
+                .iter()
+                .map(|image| atlas.record(&mut cache, image, 0))
+                .collect();
+            cache.finish_frame(&atlas, &keys);
+            images.truncate(remaining);
+            let visible = &keys[..remaining];
+            cache.finish_frame(&atlas, visible);
+            assert_eq!(cache.resident_tiles.len(), remaining);
+            let retained = capacities(&cache);
+            assert!(retained.iter().all(|&slots| slots >= keys.len() / 2));
+            for _ in 0..63 {
+                cache.finish_frame(&atlas, visible);
+            }
+            assert_eq!(capacities(&cache), retained);
+            cache.finish_frame(&atlas, visible);
+            for (before, after) in retained.into_iter().zip(capacities(&cache)) {
+                assert!(after < before / 2, "capacity stayed at {after} of {before}");
+            }
+            if let Some(image) = images.first() {
+                assert!(cache.resident_tiles.contains_key(&visible[0]));
+                assert_eq!(Arc::weak_count(image), 1);
+            }
+            drop(images);
+            cache.finish_frame(&atlas, &[]);
+            assert!(atlas.keys.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn mixed_texture_charges_only_inactive_tiles_and_keeps_its_painted_tile() {
+        let atlas = FixedTextureBytesAtlas::new(4096);
+        let mut cache = super::WindowImageAtlasCache::new(2 * 8 * 8 * 4);
+        let images = std::array::from_fn::<_, 3, _>(|_| make_test_render_image(1, 8, 8));
+        let [a, b, active] = images
+            .each_ref()
+            .map(|image| atlas.record(&mut cache, image, 0));
+        cache.finish_frame(&atlas, &[a, b, active]);
+        cache.finish_frame(&atlas, &[active]);
+        assert_eq!(cache.resident_tiles.len(), 3);
+
+        cache.max_inactive_bytes -= 1;
+        cache.finish_frame(&atlas, &[active]);
+        assert_eq!(cache.resident_tiles.len(), 1);
+        assert!(cache.resident_tiles.contains_key(&active));
+        assert!(atlas.contains(&AtlasKey::from(cache.resident_tiles[&active].params)));
+        assert_eq!(atlas.keys.borrow().len(), 1);
+    }
+
+    #[test]
+    fn inactive_textures_are_evicted_together_by_their_most_recent_tile() {
+        let atlas = FixedTextureBytesAtlas::new(4096);
+        let mut cache = super::WindowImageAtlasCache::new(4096 + 8 * 8 * 4);
+        let images = std::array::from_fn::<_, 4, _>(|_| make_test_render_image(1, 8, 8));
+        let [a, b, c, d] =
+            [0, 1, 2, 3].map(|i| atlas.record(&mut cache, &images[i], (i / 2) as u32));
+        cache.finish_frame(&atlas, &[a, b, c, d]);
+        cache.finish_frame(&atlas, &[b, c, d]);
+        cache.finish_frame(&atlas, &[b]);
+        assert_eq!(cache.resident_tiles.len(), 4);
+        cache.finish_frame(&atlas, &[]);
+        assert_eq!(cache.resident_tiles.len(), 2);
+        assert!(cache.resident_tiles.contains_key(&a));
+        assert!(cache.resident_tiles.contains_key(&b));
+        assert_eq!(atlas.keys.borrow().len(), 2);
+    }
+
+    #[test]
+    fn unavailable_texture_size_falls_back_to_the_inactive_tile_bytes() {
+        let atlas = FixedTextureBytesAtlas::new(0);
+        let mut cache = super::WindowImageAtlasCache::new(8 * 8 * 4);
+        let image = make_test_render_image(1, 8, 8);
+        atlas.record(&mut cache, &image, 0);
+        cache.finish_frame(&atlas, &[]);
+        assert_eq!(cache.resident_tiles.len(), 1);
+        cache.max_inactive_bytes -= 1;
+        cache.finish_frame(&atlas, &[]);
+        assert!(cache.resident_tiles.is_empty());
+        assert!(atlas.keys.borrow().is_empty());
+    }
+
+    #[test]
     fn test_large_animated_frame_is_charged_for_its_whole_texture() {
         const TEXTURE_BYTES: usize = 4 * 1024 * 1024;
         let atlas = FixedTextureBytesAtlas::new(TEXTURE_BYTES);
@@ -1384,6 +1604,22 @@ mod tests {
     }
 
     impl FixedTextureBytesAtlas {
+        fn record(
+            &self,
+            cache: &mut super::WindowImageAtlasCache,
+            image: &Arc<RenderImage>,
+            texture_index: u32,
+        ) -> super::ImageTileKey {
+            let params = crate::RenderImageParams {
+                image_id: image.id,
+                frame_index: 0,
+            };
+            let key = super::ImageTileKey::Frame(params);
+            let tile = self.insert_image_on_texture(params, texture_index).unwrap();
+            cache.record_tile(image, key, params, self, tile);
+            key
+        }
+
         fn new(texture_bytes: usize) -> Self {
             Self {
                 texture_bytes,

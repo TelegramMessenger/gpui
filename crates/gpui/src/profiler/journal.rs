@@ -13,7 +13,7 @@
 //! boundaries from elapsed time or from incidental event kinds such as draws.
 
 use gpui_util::collections::FxHashMap;
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{OnceCell, RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::sync::{
@@ -466,6 +466,7 @@ impl ForegroundRunnableCounter {
 
 // Visibility and power changes clear `dirty_at`; `Window::refresh_visibility`
 // re-records the frame from the window's actual dirty state afterwards.
+#[derive(Copy, Clone)]
 struct WindowFrameState {
     visibility: WindowVisibility,
     dirty_at: Option<Instant>,
@@ -493,6 +494,7 @@ struct ForegroundJournalWriter {
     executor: gpui_scheduler::BackgroundExecutor,
     turn_depth: usize,
     windows: FxHashMap<WindowId, WindowFrameState>,
+    pending_frame_count: usize,
     power: PowerState,
     power_changed_at: Option<Instant>,
     read_suspended_time: fn() -> Option<Duration>,
@@ -514,6 +516,7 @@ impl ForegroundJournalWriter {
             executor,
             turn_depth: 0,
             windows: FxHashMap::default(),
+            pending_frame_count: 0,
             power: PowerState::Awake,
             power_changed_at: None,
             read_suspended_time: system_suspended_time,
@@ -535,15 +538,24 @@ impl ForegroundJournalWriter {
     // at true idle so unrelated wake-ups cannot accumulate toward a later
     // frame budget. Polls remain folded while a frame or runnable is pending.
     fn end_turn(&mut self, ended_at: Instant) {
+        self.end_turn_with(|_| ended_at);
+    }
+
+    fn end_turn_with(&mut self, ended_at: impl FnOnce(&dyn Clock) -> Instant) {
         let Some(turn_depth) = self.turn_depth.checked_sub(1) else {
             debug_assert!(false, "foreground turn must be begun before it ends");
             return;
         };
         self.turn_depth = turn_depth;
-        if self.turn_depth > 0
-            || self.foreground_runnables.has_runnables()
-            || self.has_unexpired_pending_frame(ended_at)
-        {
+        if self.turn_depth > 0 || self.foreground_runnables.has_runnables() {
+            return;
+        }
+        if self.pending_frame_count == 0 && !self.retained_since_boundary {
+            self.small_polls = None;
+            return;
+        }
+        let ended_at = ended_at(self.clock.as_ref());
+        if self.has_unexpired_pending_frame(ended_at) {
             return;
         }
         if !self.retained_since_boundary {
@@ -557,19 +569,19 @@ impl ForegroundJournalWriter {
     }
 
     fn has_unexpired_pending_frame(&mut self, now: Instant) -> bool {
+        if self.pending_frame_count == 0 {
+            return false;
+        }
         for window in self.windows.values_mut() {
             if window
                 .dirty_at
                 .is_some_and(|at| now.saturating_duration_since(at) >= FRAME_DEADLINE)
             {
                 window.dirty_at = None;
+                self.pending_frame_count -= 1;
             }
         }
-        self.power == PowerState::Awake
-            && self
-                .windows
-                .values()
-                .any(|window| window.dirty_at.is_some())
+        self.power == PowerState::Awake && self.pending_frame_count > 0
     }
 
     fn power_transition(&mut self, power: PowerState, at: Instant) {
@@ -593,7 +605,7 @@ impl ForegroundJournalWriter {
     // Power notifications arrive on the foreground thread, so work that was
     // running when the system suspended finishes before its notification is
     // handled (and on Windows the notification may never arrive).
-    fn detect_suspend(&mut self, at: Instant) {
+    fn detect_suspend_with(&mut self, at: impl FnOnce(&dyn Clock) -> Instant) {
         let Some(suspended_time) = (self.read_suspended_time)() else {
             return;
         };
@@ -601,6 +613,8 @@ impl ForegroundJournalWriter {
         if previous
             .is_some_and(|previous| suspended_time.saturating_sub(previous) >= MIN_DETECTED_SUSPEND)
         {
+            std::hint::cold_path();
+            let at = at(self.clock.as_ref());
             self.interrupt_measurements(at);
         }
     }
@@ -612,8 +626,11 @@ impl ForegroundJournalWriter {
             IntervalBoundary::PowerTransition { ended_at: at },
         ));
         self.power_changed_at = Some(at);
-        for window in self.windows.values_mut() {
-            window.dirty_at = None;
+        if self.pending_frame_count > 0 {
+            for window in self.windows.values_mut() {
+                window.dirty_at = None;
+            }
+            self.pending_frame_count = 0;
         }
     }
 
@@ -621,6 +638,14 @@ impl ForegroundJournalWriter {
     /// must not be measured as uninterrupted foreground work.
     fn power_interrupted_since(&self, start: Instant) -> bool {
         self.power == PowerState::Suspended || self.power_changed_at.is_some_and(|at| start <= at)
+    }
+
+    fn window_sample_is_valid(&self, window: Option<&WindowFrameState>, start: Instant) -> bool {
+        !self.power_interrupted_since(start)
+            && window.is_none_or(|window| {
+                window.visibility.is_visible()
+                    && window.visibility_changed_at.is_none_or(|at| start > at)
+            })
     }
 
     fn set_visibility(&mut self, id: WindowId, visibility: WindowVisibility, at: Instant) {
@@ -631,7 +656,9 @@ impl ForegroundJournalWriter {
         if window.visibility != visibility {
             window.visibility = visibility;
             window.visibility_changed_at = Some(at);
-            window.dirty_at = None;
+            if window.dirty_at.take().is_some() {
+                self.pending_frame_count -= 1;
+            }
         }
     }
 
@@ -657,12 +684,12 @@ impl ForegroundJournalWriter {
     }
 
     fn record_entry(&mut self, entry: ForegroundJournalEntry) {
-        let small_polls = self
-            .take_small_polls()
-            .map(ForegroundEvent::SmallPolls)
-            .map(ForegroundJournalEntry::Event);
-        self.publisher
-            .publish([small_polls, Some(entry)].into_iter().flatten());
+        if let Some(small_polls) = self.take_small_polls() {
+            self.publisher.publish_entry(ForegroundJournalEntry::Event(
+                ForegroundEvent::SmallPolls(small_polls),
+            ));
+        }
+        self.publisher.publish_entry(entry);
         if matches!(entry, ForegroundJournalEntry::Boundary(_)) {
             self.retained_since_boundary = false;
         }
@@ -672,7 +699,7 @@ impl ForegroundJournalWriter {
     /// polls stay folded: publishing them here would let them reach the
     /// sealer even when [`Self::end_turn`] later discards folded-only work.
     fn record_marker(&mut self, entry: ForegroundJournalEntry) {
-        self.publisher.publish([entry]);
+        self.publisher.publish_entry(entry);
     }
 
     fn record_frame_state(&mut self, change: FrameStateChange) {
@@ -712,7 +739,9 @@ impl ForegroundJournalWriter {
             return;
         }
 
-        window.dirty_at = Some(dirty_at);
+        if window.dirty_at.replace(dirty_at).is_none() {
+            self.pending_frame_count += 1;
+        }
         self.record_frame_state(FrameStateChange::Pending {
             window_id,
             dirty_at,
@@ -720,14 +749,25 @@ impl ForegroundJournalWriter {
     }
 
     fn record_window_closed(&mut self, window_id: WindowId, at: Instant) {
-        self.windows.remove(&window_id);
+        if self
+            .windows
+            .remove(&window_id)
+            .is_some_and(|window| window.dirty_at.is_some())
+        {
+            self.pending_frame_count -= 1;
+        }
         self.record_frame_state(FrameStateChange::Closed { window_id, at });
     }
 
-    fn record_present(&mut self, timing: PresentTiming, frame: Option<FrameTiming>) {
-        if let Some(window) = self.windows.get_mut(&timing.window_id) {
-            window.dirty_at = None;
+    fn clear_pending_frame(&mut self, window_id: WindowId) -> Option<WindowFrameState> {
+        let window = self.windows.get_mut(&window_id)?;
+        if window.dirty_at.take().is_some() {
+            self.pending_frame_count -= 1;
         }
+        Some(*window)
+    }
+
+    fn record_present_event(&mut self, timing: PresentTiming, frame: Option<FrameTiming>) {
         if self.power_interrupted_since(timing.present_start) {
             return;
         }
@@ -745,15 +785,21 @@ impl ForegroundJournalWriter {
             }
         }
     }
+
+    #[cfg(test)]
+    fn record_present(&mut self, timing: PresentTiming, frame: Option<FrameTiming>) {
+        let _ = self.clear_pending_frame(timing.window_id);
+        self.record_present_event(timing, frame);
+    }
 }
 
 thread_local! {
-    static FOREGROUND_RUNNABLES: ForegroundRunnableCounter = ForegroundRunnableCounter::new();
+    static FOREGROUND_RUNNABLES: OnceCell<ForegroundRunnableCounter> = const { OnceCell::new() };
     static FOREGROUND_JOURNAL: RefCell<Option<ForegroundJournalWriter>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn foreground_runnable_counter() -> ForegroundRunnableCounter {
-    FOREGROUND_RUNNABLES.with(Clone::clone)
+    FOREGROUND_RUNNABLES.with(|counter| counter.get_or_init(ForegroundRunnableCounter::new).clone())
 }
 
 /// Starts journaling on the calling thread, timestamped with the clock of
@@ -997,10 +1043,11 @@ pub(crate) fn record_power_transition(state: PowerState) {
 
 /// Whether work that started at `start` spans a sleep or a wake. Such work
 /// is dropped rather than measured.
-pub(crate) fn power_interrupted_since(start: Instant) -> bool {
+#[cfg(test)]
+fn power_interrupted_since(start: Instant) -> bool {
     let mut interrupted = false;
     with_journal(|journal| {
-        journal.detect_suspend(journal.clock.now());
+        journal.detect_suspend_with(|clock| clock.now());
         interrupted = journal.power_interrupted_since(start);
     });
     interrupted
@@ -1010,19 +1057,156 @@ pub(crate) fn record_window_visibility(id: WindowId, visibility: WindowVisibilit
     with_journal(|journal| journal.set_visibility(id, visibility, journal.clock.now()));
 }
 
-/// Whether a frame sample that started at `start` was measured while the
-/// window stayed visible and the system stayed awake.
-pub(crate) fn frame_sample_is_valid(id: WindowId, start: Instant) -> bool {
-    let mut valid = true;
+pub(crate) struct InputValidation {
+    pub(crate) started_at_valid: bool,
+    pub(crate) first_input_valid: bool,
+}
+
+pub(crate) fn finish_input(
+    window_id: WindowId,
+    kind: &'static str,
+    started_at: Instant,
+    caused_invalidation: bool,
+    first_input_at: Option<Instant>,
+    now: impl FnOnce() -> Instant,
+) -> InputValidation {
+    let mut validation = InputValidation {
+        started_at_valid: true,
+        first_input_valid: true,
+    };
     with_journal(|journal| {
-        journal.detect_suspend(journal.clock.now());
-        valid = !journal.power_interrupted_since(start)
-            && journal.windows.get(&id).is_none_or(|window| {
-                window.visibility.is_visible()
-                    && window.visibility_changed_at.is_none_or(|at| start > at)
-            });
+        journal.detect_suspend_with(|clock| clock.now());
+        if !journal.power_interrupted_since(started_at) {
+            journal.record_event(ForegroundEvent::Input(InputTiming {
+                kind,
+                start: started_at,
+                end: now(),
+                caused_invalidation,
+            }));
+        }
+        journal.end_turn_with(|clock| clock.now());
+        if caused_invalidation {
+            let window = journal.windows.get(&window_id);
+            validation.started_at_valid = journal.window_sample_is_valid(window, started_at);
+            if let Some(at) = first_input_at {
+                validation.first_input_valid = journal.window_sample_is_valid(window, at);
+            }
+        }
     });
-    valid
+    validation
+}
+
+pub(crate) fn finish_action(name: &'static str, start: Instant, end: Instant) {
+    with_journal(|journal| {
+        journal.detect_suspend_with(|clock| clock.now());
+        if !journal.power_interrupted_since(start) {
+            journal.record_event(ForegroundEvent::Action(ActionTiming { name, start, end }));
+        }
+        journal.end_turn_with(|clock| clock.now());
+    });
+}
+
+pub(crate) fn begin_draw(window_id: WindowId, now: impl Fn() -> Instant) -> Instant {
+    let mut started_at = None;
+    with_journal(|journal| {
+        journal.detect_suspend_with(|clock| clock.now());
+        journal.begin_turn();
+        let at = now();
+        journal.record_frame_pending(window_id, at);
+        started_at = Some(at);
+    });
+    started_at.unwrap_or_else(now)
+}
+
+pub(crate) fn finish_draw(mut timing: FrameTiming) -> Option<FrameTiming> {
+    let mut recorded = Some(timing);
+    with_journal(|journal| {
+        journal.detect_suspend_with(|clock| clock.now());
+        if let Some(dirty_at) = timing.dirty_at {
+            let window = journal.windows.get(&timing.window_id);
+            if !journal.window_sample_is_valid(window, dirty_at) {
+                timing.dirty_at = None;
+            }
+        }
+        if !journal.power_interrupted_since(timing.draw_start) {
+            journal.record_event(ForegroundEvent::Draw(timing));
+            recorded = Some(timing);
+        } else {
+            recorded = None;
+        }
+        journal.end_turn_with(|clock| clock.now());
+    });
+    recorded
+}
+
+pub(crate) struct PresentValidation {
+    pub(crate) first_input_at: Option<Instant>,
+    pub(crate) frame: Option<FrameTiming>,
+    pub(crate) is_animation_frame: bool,
+    pub(crate) present_timing: PresentTiming,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_present(
+    window_id: WindowId,
+    present_start: Instant,
+    present_end: Instant,
+    throttled: bool,
+    scene_animating: bool,
+    first_input_at: Option<Instant>,
+    pending_frame: Option<FrameTiming>,
+    mut last_present_at: Option<Instant>,
+) -> PresentValidation {
+    let mut first_input_at = first_input_at.filter(|_| !throttled);
+    let mut frame = pending_frame.map(|mut frame| {
+        if throttled {
+            frame.dirty_at = None;
+        }
+        frame
+    });
+
+    FOREGROUND_JOURNAL.with(|journal| {
+        let mut journal = journal.borrow_mut();
+        if let Some(journal) = journal.as_mut() {
+            journal.detect_suspend_with(|clock| clock.now());
+            let window = journal.clear_pending_frame(window_id);
+            first_input_at =
+                first_input_at.filter(|at| journal.window_sample_is_valid(window.as_ref(), *at));
+            frame = frame
+                .filter(|frame| journal.window_sample_is_valid(window.as_ref(), frame.draw_start))
+                .map(|mut frame| {
+                    frame.dirty_at = frame
+                        .dirty_at
+                        .filter(|at| journal.window_sample_is_valid(window.as_ref(), *at));
+                    frame
+                });
+            last_present_at =
+                last_present_at.filter(|at| journal.window_sample_is_valid(window.as_ref(), *at));
+        }
+
+        let is_animation_frame = frame.is_some() || scene_animating;
+        let animation_interval = is_animation_frame
+            .then_some(last_present_at)
+            .flatten()
+            .map(|at| present_end.duration_since(at));
+        let present_timing = PresentTiming {
+            window_id,
+            present_start,
+            present_end,
+            animation_interval,
+        };
+
+        if let Some(journal) = journal.as_mut() {
+            journal.record_present_event(present_timing, frame);
+        }
+
+        PresentValidation {
+            first_input_at,
+            frame,
+            is_animation_frame,
+            present_timing,
+        }
+    })
 }
 
 // TODO(gpui-profiler): the turn brackets in the dispatchers and
@@ -1048,19 +1232,23 @@ pub(crate) fn begin_foreground_turn() {
     // Observing before the turn's work takes its start time means a suspend
     // detected here never invalidates the work that follows it.
     with_journal(|journal| {
-        journal.detect_suspend(journal.clock.now());
+        journal.detect_suspend_with(|clock| clock.now());
         journal.begin_turn();
     });
 }
 
 pub(crate) fn end_foreground_turn() {
-    with_journal(|journal| journal.end_turn(journal.clock.now()));
+    with_journal(|journal| journal.end_turn_with(|clock| clock.now()));
 }
 
 pub(crate) fn record_task_poll(timing: TaskTiming) {
-    FOREGROUND_RUNNABLES.with(ForegroundRunnableCounter::finished);
+    FOREGROUND_RUNNABLES.with(|counter| {
+        if let Some(counter) = counter.get() {
+            counter.finished();
+        }
+    });
     with_journal(|journal| {
-        journal.detect_suspend(timing.end.0);
+        journal.detect_suspend_with(|_| timing.end.0);
         if journal.power_interrupted_since(timing.start) {
             journal.end_turn(timing.end.0);
             return;
@@ -1074,10 +1262,7 @@ pub(crate) fn record_task_poll(timing: TaskTiming) {
     });
 }
 
-pub(crate) fn record_action(timing: ActionTiming) {
-    with_journal(|journal| journal.record_event(ForegroundEvent::Action(timing)));
-}
-
+#[cfg(test)]
 pub(crate) fn record_input(timing: InputTiming) {
     with_journal(|journal| journal.record_event(ForegroundEvent::Input(timing)));
 }
@@ -1086,10 +1271,12 @@ pub(crate) fn record_view(timing: ViewTiming) {
     with_journal(|journal| journal.record_event(ForegroundEvent::View(timing)));
 }
 
+#[cfg(test)]
 pub(crate) fn record_draw(timing: FrameTiming) {
     with_journal(|journal| journal.record_event(ForegroundEvent::Draw(timing)));
 }
 
+#[cfg(test)]
 pub(crate) fn record_present(timing: PresentTiming, frame: Option<FrameTiming>) {
     with_journal(|journal| journal.record_present(timing, frame));
 }
@@ -1284,15 +1471,18 @@ impl JournalPublisher {
         }
     }
 
+    #[cfg(test)]
     fn publish(&mut self, entries: impl IntoIterator<Item = ForegroundJournalEntry>) {
         for entry in entries {
-            self.flush_pending();
-            self.publish_one(entry);
+            self.publish_entry(entry);
         }
-        self.flush_pending();
     }
 
-    fn publish_one(&mut self, entry: ForegroundJournalEntry) {
+    fn publish_entry(&mut self, entry: ForegroundJournalEntry) {
+        if !self.pending.is_empty() || self.dropped_after_pending > 0 {
+            self.flush_pending();
+        }
+
         let sequence = self.next_sequence;
         self.next_sequence += 1;
         self.ring
@@ -1306,6 +1496,7 @@ impl JournalPublisher {
             } else {
                 self.dropped_after_pending += 1;
             }
+            self.flush_pending();
             return;
         }
 
@@ -1314,8 +1505,11 @@ impl JournalPublisher {
         } else if self.pending_capacity > 0 {
             self.pending
                 .push_back(PendingJournalEntry { sequence, entry });
+            self.flush_pending();
         } else {
-            self.dropped_after_pending = 1;
+            self.ring
+                .finalized
+                .store(self.next_sequence, Ordering::Release);
         }
     }
 
@@ -3518,6 +3712,7 @@ mod tests {
                 );
                 prop_assert_eq!(writer.turn_depth, model.turn_depth);
                 prop_assert_eq!(writer.retained_since_boundary, model.retained_since_boundary);
+                prop_assert_eq!(writer.pending_frame_count, model.pending_frames.len());
                 prop_assert_eq!(
                     writer
                         .windows
@@ -3528,6 +3723,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn background_thread_poll_does_not_initialize_foreground_runnable_counter() {
+        let initialized = std::thread::spawn(|| {
+            let now = Instant::now();
+            record_task_poll(task_timing(now, now + Duration::from_micros(10)));
+            FOREGROUND_RUNNABLES.with(|counter| counter.get().is_some())
+        })
+        .join()
+        .expect("worker thread");
+        assert!(!initialized);
     }
 
     fn test_journal(

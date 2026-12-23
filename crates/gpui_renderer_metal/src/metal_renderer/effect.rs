@@ -33,6 +33,8 @@ const WORKGROUP: usize = 8;
 const MAX_SIZE: u32 = 16384;
 /// Metal has this many texture and buffer slots per stage that a binding number can name.
 const MAX_BINDINGS: usize = 31;
+/// And this many sampler slots.
+const MAX_SAMPLERS: usize = 16;
 /// Temporary textures that the latest effects didn't use are dropped while all of them together take more than this.
 const POOL_BYTES: u64 = 128 << 20;
 /// How many frames of a scene renderer a temporary texture survives without being used.
@@ -535,7 +537,20 @@ impl Effects {
         textures: &[EffectTexture],
         steps: &[EffectStep],
     ) -> Result<()> {
-        validate(textures, steps)?;
+        self.prepare_steps(device, command_buffer, frame, textures, steps, false)
+    }
+
+    /// [`Self::prepare`], for the steps of an effect or of an [`EffectImage`].
+    fn prepare_steps(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        frame: &ProtocolObject<dyn MTLTexture>,
+        textures: &[EffectTexture],
+        steps: &[EffectStep],
+        in_image: bool,
+    ) -> Result<()> {
+        validate(textures, steps, in_image)?;
         if self.sampler.is_none() {
             let descriptor = MTLSamplerDescriptor::new();
             descriptor.setMinFilter(MTLSamplerMinMagFilter::Linear);
@@ -654,7 +669,7 @@ impl Effects {
                     )),
                     "steps can only write an effect image with one mip level"
                 );
-                self.prepare(device, command_buffer, frame, textures, steps)?;
+                self.prepare_steps(device, command_buffer, frame, textures, steps, true)?;
                 let texture = new_effect_texture(device, description)?;
                 // Textures that the effect being prepared already holds stay taken.
                 let taken: Vec<_> = self.pool.iter().map(|pooled| pooled.in_use).collect();
@@ -1317,7 +1332,7 @@ fn validate_texture(texture: &EffectTexture) -> Result<()> {
 }
 
 /// Rejects what Metal would abort the process for, such as a missing mip level.
-fn validate(textures: &[EffectTexture], steps: &[EffectStep]) -> Result<()> {
+fn validate(textures: &[EffectTexture], steps: &[EffectStep], in_image: bool) -> Result<()> {
     for texture in textures {
         validate_texture(texture)?;
     }
@@ -1329,7 +1344,11 @@ fn validate(textures: &[EffectTexture], steps: &[EffectStep]) -> Result<()> {
     for step in steps {
         let bindings = step.bindings();
         anyhow::ensure!(bindings.len() <= MAX_BINDINGS, "too many bindings");
-        for binding in bindings {
+        for (slot, binding) in bindings.iter().enumerate() {
+            anyhow::ensure!(
+                slot < MAX_SAMPLERS || !matches!(binding, EffectBinding::LinearSampler),
+                "a sampler can't be bound at {slot}"
+            );
             match binding {
                 EffectBinding::Texture(index) => level(*index, 0)?,
                 EffectBinding::TextureMip(index, mip) => level(*index, *mip)?,
@@ -1342,8 +1361,12 @@ fn validate(textures: &[EffectTexture], steps: &[EffectStep]) -> Result<()> {
                 | EffectBinding::Target => {}
             }
         }
-        if let EffectTarget::Texture { index, mip } = step.target() {
-            level(index, mip)?;
+        match step.target() {
+            EffectTarget::Texture { index, mip } => level(index, mip)?,
+            EffectTarget::Image => {
+                anyhow::ensure!(in_image, "only an effect image's steps can write an image")
+            }
+            EffectTarget::Frame => {}
         }
         match step {
             EffectStep::Compute {
@@ -1752,6 +1775,32 @@ mod tests {
                     .encode(&effect, &frame, &*command_buffer()?)
                     .is_err()
             );
+        }
+
+        // These would reach Metal as bindings that it rejects by aborting.
+        let mut drawn_to_image = test_effects::inversion(AREA, SIZE);
+        let mut computed_to_image = test_effects::channel_rotation(AREA, SIZE);
+        for effect in [&mut drawn_to_image, &mut computed_to_image] {
+            match effect.steps.first_mut() {
+                Some(EffectStep::Compute { target, .. } | EffectStep::Draw { target, .. }) => {
+                    *target = EffectTarget::Image
+                }
+                None => anyhow::bail!("an effect without steps"),
+            }
+        }
+        let mut many_samplers = test_effects::inversion(AREA, SIZE);
+        if let Some(EffectStep::Draw { bindings, .. }) = many_samplers.steps.first_mut() {
+            bindings.resize(17, EffectBinding::LinearSampler);
+        }
+        for (effect, reason) in [
+            (drawn_to_image, "write an image"),
+            (computed_to_image, "write an image"),
+            (many_samplers, "sampler can't be bound at 16"),
+        ] {
+            let error = encoder
+                .encode(&effect, &frame, &*command_buffer()?)
+                .expect_err(reason);
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
         }
         Ok(())
     }

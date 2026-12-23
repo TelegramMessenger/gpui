@@ -1,8 +1,4 @@
-use std::{
-    hash::{Hash, Hasher},
-    path::Path,
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use crate::{
     App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
@@ -19,7 +15,6 @@ pub struct Svg {
     path: Option<SharedString>,
     external_path: Option<SharedString>,
     data: Option<Arc<[u8]>>,
-    data_path: Option<SharedString>,
 }
 
 /// Create a new SVG element.
@@ -31,7 +26,6 @@ pub fn svg() -> Svg {
         path: None,
         external_path: None,
         data: None,
-        data_path: None,
     }
 }
 
@@ -52,13 +46,7 @@ impl Svg {
     /// Set the raw SVG data for this element.
     /// The SVG will be rendered directly from the provided bytes.
     pub fn data(mut self, data: &[u8]) -> Self {
-        // Generate a unique deterministic path based on the data hash for caching
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        data.hash(&mut hasher);
-        let hash = hasher.finish();
-        let path = SharedString::from(format!("__binary_svg__{}", hash));
         self.data = Some(Arc::from(data));
-        self.data_path = Some(path);
         self
     }
 
@@ -190,12 +178,11 @@ impl Element for Svg {
                     None => pose.map_or(1., |pose| pose.alpha_factor()),
                 };
 
-                if let Some((data, path)) = self.data.as_ref().zip(self.data_path.as_ref()) {
+                if let Some(data) = self.data.as_deref() {
                     if let Some(color) = style.text.color {
                         window
                             .paint_animated_svg(
                                 bounds,
-                                path.clone(),
                                 SvgContent::Bytes(data),
                                 transformation,
                                 animation,
@@ -217,8 +204,10 @@ impl Element for Svg {
                     window
                         .paint_animated_svg(
                             bounds,
-                            svg.atlas_path.clone(),
-                            SvgContent::Parsed(&svg.document),
+                            SvgContent::Parsed {
+                                document: &svg.document,
+                                atlas_path: &svg.atlas_path,
+                            },
                             transformation,
                             animation,
                             color.opacity(alpha),
@@ -229,8 +218,7 @@ impl Element for Svg {
                     window
                         .paint_animated_svg(
                             bounds,
-                            path.clone(),
-                            SvgContent::Embedded,
+                            SvgContent::Embedded(path),
                             transformation,
                             animation,
                             color.opacity(alpha),
@@ -286,16 +274,17 @@ impl Asset for SvgAsset {
 mod tests {
     use super::{SvgAsset, SvgContent};
     use crate::{
-        Context, DevicePixels, Easing, ImageAssetLoader, ImageCacheError, IntoElement, Render,
-        Resource, SpriteAnimationId, Styled, TestAppContext, TimedTransformation, Transformation,
-        VisualTestContext, Window, div,
+        Bounds, Context, DevicePixels, Easing, ImageAssetLoader, ImageCacheError, IntoElement,
+        Render, Resource, SpriteAnimationId, Styled, TestAppContext, TimedTransformation,
+        Transformation, TransformationMatrix, VisualTestContext, Window, canvas, div,
         file_system::{FileSystem, ReadLimit},
+        point,
         prelude::*,
         px, red, size, svg,
     };
     use futures::future::BoxFuture;
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         f32::consts::FRAC_PI_2,
         io,
         path::{Path, PathBuf},
@@ -371,7 +360,7 @@ mod tests {
             assert_eq!(pixels[3], 255);
             assert_eq!(pixels[pixels.len() - 1], 0);
             let svg = cx.fetch_asset::<SvgAsset>(&icon).unwrap().unwrap();
-            assert_ne!(svg.atlas_path, SvgContent::Embedded.atlas_path(&svg.atlas_path));
+            assert_ne!(svg.atlas_path, SvgContent::Embedded(&svg.atlas_path).atlas_path());
             for width in [32, 64] {
                 let dimensions = size(DevicePixels(width), DevicePixels(width / 2));
                 let alpha = svg.document.render_alpha_mask(dimensions, DevicePixels(64)).unwrap().bytes;
@@ -475,6 +464,76 @@ mod tests {
 
     const SQUARE_SVG: &[u8] =
         br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="8" height="16"/></svg>"#;
+
+    #[crate::test]
+    fn painting_new_svg_bytes_at_the_same_path_updates_the_mask(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.simulate_scale_factor_change(1.);
+        let mut paint = |data: &'static [u8]| {
+            cx.draw(point(px(0.), px(0.)), size(px(32.), px(32.)), |_, _| {
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| {
+                        window
+                            .paint_svg(
+                                Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.))),
+                                "preview.svg".into(),
+                                Some(data),
+                                TransformationMatrix::unit(),
+                                red(),
+                                cx,
+                            )
+                            .unwrap();
+                    },
+                )
+            });
+            cx.update(|window, _| window.rendered_frame.scene.monochrome_sprites[0])
+        };
+        let square = paint(SQUARE_SVG);
+        let wide = paint(br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8"/></svg>"#);
+        assert_eq!(square.bounds.size.height.0, 16.);
+        assert_eq!(wide.bounds.size.height.0, 8.);
+        assert_ne!(wide.tile, square.tile);
+        assert_eq!(paint(SQUARE_SVG).tile, square.tile);
+        cx.draw(point(px(0.), px(0.)), size(px(32.), px(32.)), |_, _| {
+            svg().data(SQUARE_SVG).size(px(16.)).text_color(red())
+        });
+        cx.update(|window, _| {
+            assert_eq!(
+                window.rendered_frame.scene.monochrome_sprites[0].tile,
+                square.tile
+            );
+        });
+    }
+
+    #[crate::test]
+    fn painting_an_svg_over_no_area_succeeds(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let results = Rc::new(RefCell::new(Vec::new()));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            let results = results.clone();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, cx| {
+                    for (width, height) in [(0., 16.), (16., 0.), (0., 0.), (16., 16.)] {
+                        let result = window.paint_svg(
+                            Bounds::new(point(px(0.), px(0.)), size(px(width), px(height))),
+                            "square.svg".into(),
+                            Some(SQUARE_SVG),
+                            TransformationMatrix::unit(),
+                            red(),
+                            cx,
+                        );
+                        results.borrow_mut().push(result.is_ok());
+                    }
+                },
+            )
+        });
+        assert_eq!(*results.borrow(), [true; 4]);
+        cx.update(|window, _| {
+            assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 1);
+        });
+    }
 
     struct AnimatedSvgView {
         transformation: TimedTransformation,

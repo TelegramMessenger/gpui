@@ -605,7 +605,9 @@ impl PlatformWindow for TestWindow {
     }
 
     fn window_bounds(&self) -> WindowBounds {
-        if self.is_maximized() {
+        if self.is_fullscreen() {
+            WindowBounds::Fullscreen(self.bounds())
+        } else if self.is_maximized() {
             WindowBounds::Maximized(self.bounds())
         } else {
             WindowBounds::Windowed(self.bounds())
@@ -875,9 +877,7 @@ impl PlatformWindow for TestWindow {
         unimplemented!()
     }
 
-    fn minimize(&self) {
-        unimplemented!()
-    }
+    fn minimize(&self) {}
 
     fn zoom(&self) {
         {
@@ -1055,13 +1055,9 @@ impl PlatformWindow for TestWindow {
         unimplemented!()
     }
 
-    fn show_window_menu(&self, _position: Point<Pixels>) {
-        unimplemented!()
-    }
+    fn show_window_menu(&self, _position: Point<Pixels>) {}
 
-    fn start_window_move(&self) {
-        unimplemented!()
-    }
+    fn start_window_move(&self) {}
 
     fn can_start_external_drag(&self) -> bool {
         true
@@ -1078,6 +1074,14 @@ impl PlatformWindow for TestWindow {
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+
+    fn supports_backdrop_effects(&self) -> bool {
+        self.0
+            .lock()
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.supports_backdrop_effects())
+    }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None
@@ -1140,6 +1144,18 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     #[gpui::test]
+    fn window_management_requests_do_not_panic(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        cx.update(|window, cx| {
+            window.minimize_window();
+            window.start_window_move();
+            window.show_window_menu(point(px(1.), px(1.)));
+            cx.reveal_path(std::path::Path::new("file.txt"));
+        });
+    }
+
+    #[gpui::test]
     async fn maximized_window_opens_and_restores(cx: &mut TestAppContext) {
         let bounds = Bounds::new(point(px(10.), px(20.)), size(px(400.), px(300.)));
         let window = cx
@@ -1184,5 +1200,36 @@ mod tests {
 
         assert_eq!(state(cx), (false, WindowBounds::Windowed(bounds)));
         assert_eq!(notifications.get(), 1);
+    }
+
+    #[gpui::test]
+    async fn fullscreen_window_reports_fullscreen_bounds(cx: &mut TestAppContext) {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(400.), px(300.)));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| EmptyView),
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let window_bounds = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, _| window.window_bounds())
+                .unwrap()
+        };
+        assert_eq!(window_bounds(cx), WindowBounds::Fullscreen(bounds));
+
+        window
+            .update(cx, |_, window, _| window.toggle_fullscreen())
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(window_bounds(cx), WindowBounds::Windowed(bounds));
     }
 }

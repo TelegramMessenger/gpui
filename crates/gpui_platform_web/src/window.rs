@@ -61,6 +61,8 @@ pub(crate) struct WebWindowInner {
     pub(crate) click_state: RefCell<ClickState>,
     pub(crate) touch_ids: RefCell<TouchIds>,
     pub(crate) pressed_button: Cell<Option<MouseButton>>,
+    /// The DOM `buttons` of the mouse or pen press in progress on the canvas, or zero.
+    pub(crate) held_buttons: Cell<u16>,
     pub(crate) last_physical_size: Cell<(u32, u32)>,
     pub(crate) notify_scale: Cell<bool>,
     pub(crate) is_composing: Cell<bool>,
@@ -214,6 +216,7 @@ impl WebWindow {
             click_state: RefCell::new(ClickState::default()),
             touch_ids: RefCell::new(TouchIds::default()),
             pressed_button: Cell::new(None),
+            held_buttons: Cell::new(0),
             last_physical_size: Cell::new((0, 0)),
             notify_scale: Cell::new(false),
             is_composing: Cell::new(false),
@@ -839,6 +842,14 @@ impl PlatformWindow for WebWindow {
     }
 
     fn text_input_state_changed(&self, change: TextInputStateChange) {
+        // The IME edits the mirror, so it must not keep the text of the previous
+        // input, or the text from before an edit by the app.
+        match change {
+            TextInputStateChange::FocusGained
+            | TextInputStateChange::SelectionChanged
+            | TextInputStateChange::ContentChanged => self.inner.schedule_ime_mirror_sync(),
+            TextInputStateChange::FocusLost => {}
+        }
         // React to editability transitions, not each frame: manually dismissing
         // the keyboard must remain effective until another editing gesture.
         // On desktop, the DOM input remains the keyboard event receiver even
@@ -877,7 +888,11 @@ impl PlatformWindow for WebWindow {
     }
 
     fn activate(&self) {
-        self.inner.state.borrow_mut().is_active = true;
+        // The browser decides whether the page gets the focus. Marking the window
+        // active here would hide the later transition from `refresh_active_status`.
+        if !self.is_active() {
+            self.inner.focus_ime_mirror();
+        }
     }
 
     fn is_active(&self) -> bool {
@@ -1030,6 +1045,14 @@ impl PlatformWindow for WebWindow {
             .borrow()
             .renderer
             .supports_dual_source_blending()
+    }
+
+    fn supports_backdrop_effects(&self) -> bool {
+        self.inner
+            .state
+            .borrow()
+            .renderer
+            .supports_backdrop_effects()
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

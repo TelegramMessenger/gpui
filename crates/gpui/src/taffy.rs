@@ -3,7 +3,10 @@ use crate::{
     Style, Window,
     element::PathHash,
     size,
-    util::{round_half_toward_zero, round_stroke_to_device_pixel, round_to_device_pixel},
+    util::{
+        round_half_toward_zero, round_stroke_to_device_pixel, round_to_device_pixel,
+        scale_to_device_pixels,
+    },
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
@@ -573,6 +576,9 @@ impl TaffyLayoutEngine {
     /// root element on the web, which stretches to fill the initial containing
     /// block (the viewport) unless given an explicit size. The node's margins are
     /// kept inside `size`. Explicitly styled dimensions are preserved.
+    ///
+    /// If the node has an aspect ratio and one explicit dimension, those determine
+    /// the other dimension instead.
     pub(crate) fn stretch_auto_size_to_fill(
         &mut self,
         id: LayoutId,
@@ -583,6 +589,9 @@ impl TaffyLayoutEngine {
         let stretch_width = style.size.width.is_auto();
         let stretch_height = style.size.height.is_auto();
         if !stretch_width && !stretch_height {
+            return;
+        }
+        if stretch_width != stretch_height && style.aspect_ratio.is_some() {
             return;
         }
         // The next request for this node must restore its style, unless it is stretched
@@ -704,7 +713,7 @@ impl TaffyLayoutEngine {
 
         let transform = |v: AvailableSpace| match v {
             AvailableSpace::Definite(pixels) => {
-                AvailableSpace::Definite(Pixels(pixels.0 * scale_factor))
+                AvailableSpace::Definite(Pixels(scale_to_device_pixels(pixels.0, scale_factor)))
             }
             AvailableSpace::MinContent => AvailableSpace::MinContent,
             AvailableSpace::MaxContent => AvailableSpace::MaxContent,
@@ -887,6 +896,19 @@ impl TaffyLayoutEngine {
             right: Pixels(border.right / scale_factor),
             bottom: Pixels(border.bottom / scale_factor),
             left: Pixels(border.left / scale_factor),
+        }
+    }
+
+    /// The space reserved for scrollbars, which is also snapped to device pixels before layout.
+    pub(crate) fn scrollbar_gutter(&self, id: LayoutId, scale_factor: f32) -> Size<Pixels> {
+        let gutter = self
+            .taffy
+            .layout(id.into())
+            .expect(EXPECT_MESSAGE)
+            .scrollbar_size;
+        Size {
+            width: Pixels(gutter.width / scale_factor),
+            height: Pixels(gutter.height / scale_factor),
         }
     }
 
@@ -1463,7 +1485,8 @@ mod tests {
     use crate::{
         AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
         InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, StyledText, TestAppContext, TextAlign, TextLayout, div, point, px,
+        Styled as _, StyledText, TestAppContext, TextAlign, TextLayout, container_query, div,
+        point, px,
         randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
         relative, rems,
     };
@@ -1665,6 +1688,32 @@ mod tests {
                 assert_eq!(bounds.origin, point(px(40.), px(10.)));
                 assert_eq!(bounds.size, size(px(740.), px(560.)));
             },
+        );
+    }
+
+    #[crate::test]
+    fn root_with_one_explicit_dimension_keeps_its_aspect_ratio(cx: &mut TestAppContext) {
+        let root_size = |cx: &mut TestAppContext, root: fn() -> crate::Div| {
+            let window = cx.open_window(size(px(800.), px(600.)), move |_, _| FrameView {
+                frame: Rc::default(),
+                frames: Rc::new(vec![frame(move |_| {
+                    root().debug_selector(|| "root".into()).into_any_element()
+                })]),
+            });
+            window
+                .update(cx, |_, window, _| {
+                    window.rendered_frame.debug_bounds["root"].size
+                })
+                .unwrap()
+        };
+
+        assert_eq!(
+            root_size(cx, || div().w_full().aspect_ratio(4.)),
+            size(px(800.), px(200.))
+        );
+        assert_eq!(
+            root_size(cx, || div().flex().h(px(100.)).aspect_square()),
+            size(px(100.), px(100.))
         );
     }
 
@@ -2084,6 +2133,38 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[crate::test]
+    fn items_that_fill_a_container_query_do_not_wrap(cx: &mut TestAppContext) {
+        const SCALE: f32 = 1.75;
+        // 62. / SCALE * SCALE is slightly less than 62.
+        let items = frame(|window| {
+            window.set_scale_factor(SCALE);
+            let item = || div().w(px(31. / SCALE)).h(px(4.));
+            div()
+                .child(
+                    container_query(move |_, _, _| {
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .child(item())
+                            .child(item().debug_selector(|| "second".into()))
+                    })
+                    .w(px(62. / SCALE))
+                    .h(px(40.)),
+                )
+                .into_any_element()
+        });
+        assert_frames_match_uncached_with(
+            cx,
+            vec![items],
+            |_| {},
+            |window| {
+                let bounds = window.rendered_frame.debug_bounds["second"];
+                assert_eq!(bounds.origin, point(px(31. / SCALE), px(0.)));
+            },
+        );
     }
 
     #[test]

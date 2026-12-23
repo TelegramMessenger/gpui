@@ -210,8 +210,7 @@ pub(crate) fn take_startup_activation_token_from_environment() -> Option<String>
         .ok()
         .filter(|token| !token.is_empty());
     // Per the xdg-activation spec, so that programs we launch don't inherit the token.
-    // SAFETY: `LinuxPlatform::new` calls this before it starts any threads.
-    unsafe { std::env::remove_var(XDG_ACTIVATION_TOKEN_ENV_VAR) };
+    crate::linux::change_environment(XDG_ACTIVATION_TOKEN_ENV_VAR, None);
     token
 }
 
@@ -220,8 +219,7 @@ pub(crate) fn take_wayland_socket_from_environment() -> Option<UnixStream> {
     const WAYLAND_SOCKET_ENV_VAR: &str = "WAYLAND_SOCKET";
     let value = std::env::var_os(WAYLAND_SOCKET_ENV_VAR)?;
     // Removed so that programs we launch don't inherit it, as libwayland does.
-    // SAFETY: `LinuxPlatform::new` calls this before it starts any threads.
-    unsafe { std::env::remove_var(WAYLAND_SOCKET_ENV_VAR) };
+    crate::linux::change_environment(WAYLAND_SOCKET_ENV_VAR, None);
     let Some(fd) = value
         .to_str()
         .and_then(|value| value.parse::<RawFd>().ok())
@@ -513,6 +511,16 @@ fn outside_popups<W>(mut window: W, popup_parent: impl Fn(&W) -> Option<W>) -> W
         window = parent;
     }
     window
+}
+
+/// The window a portal dialog belongs to, if it has one. The portal takes the surface of an
+/// `xdg_toplevel`, and the compositor disconnects an application that exports any other.
+fn portal_parent<W>(
+    focused: W,
+    popup_parent: impl Fn(&W) -> Option<W>,
+    is_toplevel: impl Fn(&W) -> bool,
+) -> Option<W> {
+    Some(outside_popups(focused, popup_parent)).filter(is_toplevel)
 }
 
 /// Double-buffered text-input state, applied by the next `done`.
@@ -1746,8 +1754,15 @@ impl WaylandConnection {
         }
 
         let client_state = self.0.borrow();
-        let active_window = client_state.keyboard_focused_window.as_ref();
-        inner(active_window.map(|aw| aw.surface()))
+        let parent = client_state
+            .keyboard_focused_window
+            .clone()
+            .and_then(|focused| {
+                portal_parent(focused, WaylandWindowStatePtr::popup_parent, |window| {
+                    window.toplevel().is_some()
+                })
+            });
+        inner(parent.map(|window| window.surface()))
     }
 }
 
@@ -3757,6 +3772,28 @@ mod tests {
         };
         for focused in ["window", "menu", "submenu"] {
             assert_eq!(outside_popups(focused, popup_parent), "window", "{focused}");
+        }
+    }
+
+    #[test]
+    fn only_a_toplevel_is_exported_to_the_portal() {
+        // A menu open over a window, and one open over a layer-shell panel.
+        let popup_parent = |window: &&str| match *window {
+            "window menu" => Some("window"),
+            "panel menu" => Some("panel"),
+            _ => None,
+        };
+        for (focused, parent) in [
+            ("window", Some("window")),
+            ("window menu", Some("window")),
+            ("panel", None),
+            ("panel menu", None),
+        ] {
+            assert_eq!(
+                portal_parent(focused, popup_parent, |window| *window == "window"),
+                parent,
+                "{focused}"
+            );
         }
     }
 

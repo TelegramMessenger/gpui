@@ -19,7 +19,7 @@ use crate::{
     point, px,
 };
 
-const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
+pub(crate) const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
 
 fn dominant_axis(delta: Point<Pixels>) -> Axis {
     if delta.x.abs() <= delta.y.abs() {
@@ -56,7 +56,13 @@ impl OngoingScroll {
         self.filter_at(delta, touch_phase, Instant::now())
     }
 
-    fn filter_at(&mut self, delta: &mut Point<Pixels>, touch_phase: TouchPhase, now: Instant) {
+    /// Like [`Self::filter`], with the time of the event.
+    pub(crate) fn filter_at(
+        &mut self,
+        delta: &mut Point<Pixels>,
+        touch_phase: TouchPhase,
+        now: Instant,
+    ) {
         const UNLOCK_PERCENT: f32 = 1.9;
         const UNLOCK_LOWER_BOUND: Pixels = px(6.);
 
@@ -519,6 +525,9 @@ struct Momentum {
     duration: Duration,
     /// Distance already emitted along `direction`, in pixels.
     emitted_distance: f32,
+    /// Whether the last step scrolled anything. The curve runs on after the
+    /// content reached its end.
+    moves_content: bool,
 }
 
 impl TouchGestureRecognizer {
@@ -562,7 +571,7 @@ impl TouchGestureRecognizer {
                         Point::default(),
                         TouchPhase::Ended,
                     )));
-                    true
+                    momentum.moves_content
                 } else {
                     false
                 };
@@ -626,6 +635,7 @@ impl TouchGestureRecognizer {
                             lock_delta_to_axis(&mut delta, axis);
                         }
                         touch.emitted_position = target;
+                        self.last_tap = None;
                         recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
                             touch.start_position,
                             delta,
@@ -821,6 +831,7 @@ impl TouchGestureRecognizer {
                                 started_at: now,
                                 duration,
                                 emitted_distance,
+                                moves_content: true,
                             });
                         }
                     }
@@ -930,7 +941,10 @@ impl TouchGestureRecognizer {
                 touch,
                 long_press_offered: true,
                 ..
-            } => TouchGestureState::LongPressing(touch),
+            } => {
+                self.last_tap = None;
+                TouchGestureState::LongPressing(touch)
+            }
             other @ (TouchGestureState::Idle
             | TouchGestureState::Pending { .. }
             | TouchGestureState::Panning { .. }
@@ -970,7 +984,10 @@ impl TouchGestureRecognizer {
                 touch,
                 touch_drag_offered: true,
                 ..
-            } => TouchGestureState::TouchDragging(touch),
+            } => {
+                self.last_tap = None;
+                TouchGestureState::TouchDragging(touch)
+            }
             other @ (TouchGestureState::Idle
             | TouchGestureState::Pending { .. }
             | TouchGestureState::Panning { .. }
@@ -982,6 +999,14 @@ impl TouchGestureRecognizer {
 
     pub(crate) fn has_momentum(&self) -> bool {
         self.momentum.is_some()
+    }
+
+    /// Records whether the last momentum step scrolled anything. A touch that
+    /// lands on content at rest does not catch the fling, so it can be a tap.
+    pub(crate) fn set_momentum_moves_content(&mut self, moves_content: bool) {
+        if let Some(momentum) = &mut self.momentum {
+            momentum.moves_content = moves_content;
+        }
     }
 
     /// Advances post-fling momentum by one frame, returning the scroll step
@@ -1101,14 +1126,25 @@ impl VelocityTracker {
         if times_seconds.len() < 3 {
             return point(endpoint_estimate(&horizontal), endpoint_estimate(&vertical));
         }
-        point(
-            quadratic_velocity_at_newest(&times_seconds, &horizontal).map_or_else(
-                || endpoint_estimate(&horizontal),
-                |velocity| velocity as f32,
-            ),
-            quadratic_velocity_at_newest(&times_seconds, &vertical)
-                .map_or_else(|| endpoint_estimate(&vertical), |velocity| velocity as f32),
-        )
+        let fitted_estimate = |values: &[f64]| -> f32 {
+            let Some(velocity) = quadratic_velocity_at_newest(&times_seconds, values) else {
+                return endpoint_estimate(values);
+            };
+            // A parabola through a hard brake turns around before the newest
+            // sample. A finger that never moved that way has merely stopped.
+            let newest = values.first().copied().unwrap_or(0.);
+            let last_movement = values
+                .iter()
+                .find(|value| **value != newest)
+                .map_or(0., |value| newest - value);
+            let total_movement = newest - values.last().copied().unwrap_or(0.);
+            if velocity * last_movement < 0. && velocity * total_movement < 0. {
+                0.
+            } else {
+                velocity as f32
+            }
+        };
+        point(fitted_estimate(&horizontal), fitted_estimate(&vertical))
     }
 }
 
@@ -1117,10 +1153,18 @@ impl VelocityTracker {
 /// sample. `None` when the samples are too degenerate to fit (all
 /// simultaneous, for example).
 fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
+    // Normalize sample times to [-1, 0] so the 3×3 normal-equation Gram
+    // determinant is dimensionless rather than scaling with Δt⁶ (which
+    // otherwise rejects 120 Hz and 240 Hz touch input).
+    let scale = times.iter().fold(0.0_f64, |acc, &t| acc.max(t.abs()));
+    if !scale.is_finite() || scale <= f64::EPSILON {
+        return None;
+    }
     let count = times.len() as f64;
     let (mut sum_t1, mut sum_t2, mut sum_t3, mut sum_t4) = (0., 0., 0., 0.);
     let (mut sum_v, mut sum_vt, mut sum_vt2) = (0., 0., 0.);
-    for (&time, &value) in times.iter().zip(values) {
+    for (&raw_time, &value) in times.iter().zip(values) {
+        let time = raw_time / scale;
         let time_squared = time * time;
         sum_t1 += time;
         sum_t2 += time_squared;
@@ -1135,13 +1179,18 @@ fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
     let determinant = count * (sum_t2 * sum_t4 - sum_t3 * sum_t3)
         - sum_t1 * (sum_t1 * sum_t4 - sum_t3 * sum_t2)
         + sum_t2 * (sum_t1 * sum_t3 - sum_t2 * sum_t2);
-    if determinant.abs() < 1e-12 {
+    // Compare det(VᵀV / n) = det(VᵀV) / n³ against a dimensionless floor so the
+    // check stays independent of both refresh rate and sample count. Uniform
+    // sampling on [-1, 0] gives 2.3e-3 (n = 3) down to 1/2160 ≈ 4.6e-4 as
+    // n -> ∞, while near-simultaneous clusters like [0, -0.1, -16] ms drop to
+    // ~1.4e-6 and would amplify 1 px of jitter into ~10,000 px/s.
+    if determinant.abs() < 1e-4 * count.powi(3) {
         return None;
     }
     let linear_determinant = count * (sum_vt * sum_t4 - sum_t3 * sum_vt2)
         - sum_v * (sum_t1 * sum_t4 - sum_t3 * sum_t2)
         + sum_t2 * (sum_t1 * sum_vt2 - sum_vt * sum_t2);
-    Some(linear_determinant / determinant)
+    Some((linear_determinant / determinant) / scale)
 }
 
 #[cfg(test)]
@@ -1393,6 +1442,39 @@ mod tests {
             panic!("expected tap, got {recognized:?}");
         };
         assert_eq!(down.click_count, 1);
+    }
+
+    #[test]
+    fn a_pan_between_taps_restarts_the_tap_count() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let now = Instant::now();
+        let mut click_counts = Vec::new();
+
+        for (id, phase, y) in [
+            (1, TouchPhase::Started, 100.),
+            (1, TouchPhase::Ended, 100.),
+            (2, TouchPhase::Started, 100.),
+            (2, TouchPhase::Moved, 60.),
+            (2, TouchPhase::Ended, 60.),
+            (3, TouchPhase::Started, 100.),
+            (3, TouchPhase::Ended, 100.),
+        ] {
+            // The long gap before the release keeps the pan from flinging.
+            let time = now + Duration::from_millis(if id == 1 { 0 } else { 100 });
+            let time = match (id, phase) {
+                (2, TouchPhase::Ended) | (3, _) => time + Duration::from_millis(100),
+                _ => time,
+            };
+            for gesture in
+                recognizer.handle_event_at(&touch_event(TouchId(id), phase, 100., y), time)
+            {
+                if let RecognizedTouchGesture::Tap { down, .. } = gesture {
+                    click_counts.push(down.click_count);
+                }
+            }
+        }
+
+        assert_eq!(click_counts, [1, 1]);
     }
 
     #[test]
@@ -2116,6 +2198,104 @@ mod tests {
     }
 
     #[test]
+    fn flick_velocity_stays_accurate_on_high_refresh_touch_input() {
+        // Uniformly accelerating flick sampled at 240 Hz (3 and 4 samples) and
+        // jittered 120 Hz: the unnormalized 3x3 Gram determinant scales with
+        // Δt⁶ and drops below 1e-12, falling back to the half-speed average.
+        let start = Instant::now();
+        for schedule in [&[0u64, 4, 8][..], &[0u64, 4, 8, 12][..], &[0u64, 7, 15][..]] {
+            let mut velocity_tracker = VelocityTracker::default();
+            for &ms in schedule {
+                let t = ms as f32 / 1000.;
+                velocity_tracker.push(
+                    start + Duration::from_millis(ms),
+                    point(px(0.), px(1000. * t * t)),
+                );
+            }
+            let velocity = velocity_tracker.velocity();
+            let t_last = schedule[schedule.len() - 1] as f32 / 1000.;
+            let release_speed = 2. * 1000. * t_last;
+            assert!(
+                (velocity.y - release_speed).abs() < 1.,
+                "schedule={schedule:?}: expected ≈{release_speed} px/s at release, got {} px/s",
+                velocity.y
+            );
+            assert_eq!(velocity.x, 0.);
+        }
+
+        // Degenerate timestamp inputs must still return None.
+        assert_eq!(
+            quadratic_velocity_at_newest(&[0.0, 0.0, -0.008], &[10.0, 10.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            quadratic_velocity_at_newest(&[0.0, 0.0, 0.0], &[1.0, 2.0, 3.0]),
+            None
+        );
+    }
+
+    #[test]
+    fn flick_velocity_rejects_near_simultaneous_samples_on_normalized_times() {
+        // Samples at 0, -0.1, and -16 ms relative to the newest sample with 1 px
+        // of noise across the 0.1 ms pair must fall back to the endpoint
+        // average (~1062.5 px/s) instead of amplifying noise to ~10,000 px/s.
+        let start = Instant::now();
+        let mut tracker = VelocityTracker::default();
+        tracker.push(start, point(px(0.), px(0.)));
+        tracker.push(
+            start + Duration::from_micros(15_900),
+            point(px(0.), px(16.)),
+        );
+        tracker.push(
+            start + Duration::from_micros(16_000),
+            point(px(0.), px(17.)),
+        );
+        let velocity = tracker.velocity();
+        let expected_average = 17.0_f32 / 0.016_f32;
+        assert!(
+            (velocity.y - expected_average).abs() < 1.,
+            "expected endpoint average ≈{expected_average} px/s, got {} px/s",
+            velocity.y
+        );
+        assert_eq!(velocity.x, 0.);
+
+        assert_eq!(
+            quadratic_velocity_at_newest(&[0.0, -0.0001, -0.016], &[17.0, 16.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            quadratic_velocity_at_newest(&[0.0, -0.0159, -0.016], &[17.0, 1.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            quadratic_velocity_at_newest(
+                &[0.0, -0.0001, -0.0002, -0.016],
+                &[17.0, 16.0, 16.0, 0.0],
+            ),
+            None
+        );
+
+        // Realistic uneven high-refresh input (240 Hz after a 35 ms stall)
+        // must still use the quadratic fit.
+        let mut uneven = VelocityTracker::default();
+        let schedule = [0u64, 35, 39, 43];
+        for ms in schedule {
+            let t = ms as f32 / 1000.;
+            uneven.push(
+                start + Duration::from_millis(ms),
+                point(px(0.), px(1000. * t * t)),
+            );
+        }
+        let uneven_velocity = uneven.velocity();
+        let release_speed = 2. * 1000. * 0.043;
+        assert!(
+            (uneven_velocity.y - release_speed).abs() < 1.,
+            "expected ≈{release_speed} px/s at release, got {} px/s",
+            uneven_velocity.y
+        );
+    }
+
+    #[test]
     fn release_velocity_follows_sample_times_not_arrival() {
         // A finger moving steadily up at 1000 px/s, sampled every 16 ms. A
         // slow frame held samples 2–5 back, and they arrived together once
@@ -2183,6 +2363,27 @@ mod tests {
             "expected ≈1000 px/s, got {} px/s",
             momentum.speed
         );
+    }
+
+    #[test]
+    fn a_hard_braking_swipe_does_not_fling_backwards() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let now = Instant::now();
+        let touch = TouchId(1);
+
+        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 100., 300.), now);
+        for (step, y) in [270., 245., 235., 232., 231.].into_iter().enumerate() {
+            recognizer.handle_event_at(
+                &touch_event(touch, TouchPhase::Moved, 100., y),
+                now + Duration::from_millis((step as u64 + 1) * 10),
+            );
+        }
+        recognizer.handle_event_at(
+            &touch_event(touch, TouchPhase::Ended, 100., 231.),
+            now + Duration::from_millis(60),
+        );
+
+        assert!(!recognizer.has_momentum());
     }
 
     #[test]

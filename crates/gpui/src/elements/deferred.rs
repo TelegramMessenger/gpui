@@ -393,6 +393,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn deferred_children_inherit_opacity_without_affecting_siblings(cx: &mut TestAppContext) {
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let overlay = |color| deferred(div().size_full().bg(color));
+                let nested = deferred(div().size_full().opacity(0.5).child(overlay(crate::red())));
+                div()
+                    .size_full()
+                    .child(div().absolute().inset_0().opacity(0.5).child(nested))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .opacity(0.)
+                            .child(overlay(crate::blue())),
+                    )
+                    .child(overlay(crate::green().opacity(0.5)).with_priority(1))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                painted_colors_at(window, point(px(10.), px(10.))),
+                [crate::red().opacity(0.25), crate::green().opacity(0.5)]
+            );
+        });
+    }
+
+    #[gpui::test]
     fn test_nested_deferred_hit_order_respects_priority(cx: &mut TestAppContext) {
         struct View {
             clicks: Rc<Cell<usize>>,

@@ -172,11 +172,15 @@ pub(super) async fn check(cx: &mut AsyncApp) {
         let id = super::x11_window(handle, cx);
         let status = async_process::Command::new("xdotool")
             .args(["mousemove", "--window", &id, "60", "60"])
+            // A wheel notch is a button press on X11, and it doesn't end the composition.
+            .args(["key", "dead_acute", "click", "4", "key", "e"])
             .args(["key", "dead_acute"])
             .status()
             .await
             .unwrap();
         assert!(status.success());
+        assert!(matches!(edits.next().await, Some(Edit::Mark { .. })));
+        assert_eq!(edits.next().await, Some(Edit::Commit(None, "é".into())));
         assert!(matches!(edits.next().await, Some(Edit::Mark { .. })));
         assert!(!cx.update(|cx| cx.is_cursor_visible()));
         let status = async_process::Command::new("xdotool")

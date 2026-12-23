@@ -1476,6 +1476,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn is_subpixel_rendering_supported(&self) -> bool;
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
+    /// Whether the window's renderer draws [`crate::BackdropEffect`]s.
+    fn supports_backdrop_effects(&self) -> bool;
+
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn window_controls(&self) -> WindowControls {
         WindowControls::default()
@@ -1734,6 +1737,9 @@ pub trait PlatformHeadlessRenderer {
 
     /// Returns the sprite atlas used by this renderer.
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
+
+    /// Whether this renderer draws [`crate::BackdropEffect`]s.
+    fn supports_backdrop_effects(&self) -> bool;
 
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]
@@ -3836,6 +3842,12 @@ impl ClipboardItem {
     /// Concatenates the item's string entries. If the result is empty, returns
     /// the file paths separated by newlines, or `None` if there are no paths.
     pub fn text(&self) -> Option<String> {
+        if let [ClipboardEntry::ExternalPaths(paths)] = self.entries.as_slice()
+            && let [path] = paths.paths()
+        {
+            return (!path.as_os_str().is_empty()).then(|| path.display().to_string());
+        }
+
         let mut answer = String::new();
 
         for entry in self.entries.iter() {
@@ -3845,15 +3857,34 @@ impl ClipboardItem {
         }
 
         if answer.is_empty() {
-            for entry in self.entries.iter() {
-                if let ClipboardEntry::ExternalPaths(paths) = entry {
-                    for path in &paths.0 {
-                        use std::fmt::Write as _;
-                        if !answer.is_empty() {
-                            answer.push('\n');
-                        }
-                        _ = write!(answer, "{}", path.display());
+            let paths = self.entries.iter().flat_map(|entry| match entry {
+                ClipboardEntry::ExternalPaths(paths) => paths.paths(),
+                _ => &[],
+            });
+            let bytes = paths.clone().fold(0, |bytes, path| {
+                bytes + usize::from(bytes != 0) + path.as_os_str().len()
+            });
+            answer.reserve(bytes);
+            for path in paths {
+                if !answer.is_empty() {
+                    answer.push('\n');
+                }
+                let bytes = path.as_os_str().as_encoded_bytes();
+                if bytes.is_ascii() {
+                    answer.push_str(path.to_str().unwrap());
+                    continue;
+                }
+                #[cfg(unix)]
+                for chunk in bytes.utf8_chunks() {
+                    answer.push_str(chunk.valid());
+                    if !chunk.invalid().is_empty() {
+                        answer.push(char::REPLACEMENT_CHARACTER);
                     }
+                }
+                #[cfg(not(unix))]
+                {
+                    use std::fmt::Write as _;
+                    _ = write!(answer, "{}", path.display());
                 }
             }
         }
@@ -3991,6 +4022,24 @@ impl From<String> for ClipboardString {
 #[cfg(test)]
 mod clipboard_tests {
     use crate::{App, ClipboardEntry, ClipboardItem, ExternalPaths};
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_paths_keep_display_order_and_yield_to_text() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let paths = ExternalPaths(smallvec::smallvec![
+            "".into(),
+            "/café".into(),
+            std::ffi::OsStr::from_bytes(b"/bad\xff").into(),
+        ]);
+        let mut item = ClipboardItem::from(ClipboardEntry::ExternalPaths(paths));
+        let more = ExternalPaths(smallvec::smallvec!["".into(), "/last".into()]);
+        item.entries.push(ClipboardEntry::ExternalPaths(more));
+        assert_eq!(item.text().as_deref(), Some("/café\n/bad�\n\n/last"));
+        item.entries.push(String::from("label").into());
+        assert_eq!(item.text().as_deref(), Some("label"));
+    }
 
     #[gpui::test]
     fn pasting_files_as_text_separates_paths(cx: &App) {

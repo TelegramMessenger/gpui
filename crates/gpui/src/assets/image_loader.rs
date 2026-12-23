@@ -8,7 +8,7 @@ use http_client::{
     AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request,
     http::header::CONTENT_LENGTH,
 };
-use std::{io, sync::Arc, time::Duration};
+use std::{borrow::Cow, io, sync::Arc, time::Duration};
 use thiserror::Error;
 use url::Url;
 
@@ -76,21 +76,24 @@ impl Asset for ImageAssetLoader {
                     if bytes.len() as u64 > MAX_LOCAL_IMAGE_BYTES {
                         return Err(io::Error::from(io::ErrorKind::FileTooLarge).into());
                     }
-                    bytes
+                    Cow::Owned(bytes)
                 }
                 Resource::Uri(uri) => {
-                    fetch_remote_image(client, uri, MAX_REMOTE_IMAGE_BYTES).await?
+                    Cow::Owned(fetch_remote_image(client, uri, MAX_REMOTE_IMAGE_BYTES).await?)
                 }
-                Resource::Embedded(path) => {
-                    let data = asset_source.load(path).ok().flatten();
-                    if let Some(data) = data {
-                        data.to_vec()
-                    } else {
+                Resource::Embedded(path) => match asset_source.load(path) {
+                    Ok(Some(data)) => data,
+                    Ok(None) => {
                         return Err(ImageCacheError::Asset(
                             format!("Embedded resource not found: {}", path).into(),
                         ));
                     }
-                }
+                    Err(error) => {
+                        return Err(ImageCacheError::Asset(
+                            format!("Failed to load embedded resource {path}: {error:#}").into(),
+                        ));
+                    }
+                },
             };
 
             if let Some(image) = decoder.decode(&bytes, None, ImageDecodeLimits::default())? {
@@ -261,6 +264,64 @@ mod remote {
             }
             other => panic!("expected a size limit error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn embedded_images_reuse_borrowed_and_owned_bytes() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        static DATA: &[u8] = &[42; 4096];
+
+        #[derive(Default)]
+        struct Probe {
+            source_address: AtomicUsize,
+            copied_bytes: AtomicUsize,
+        }
+
+        impl crate::AssetSource for Probe {
+            fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+                let data = match path {
+                    "borrowed" => Cow::Borrowed(DATA),
+                    "owned" => Cow::Owned(DATA.to_vec()),
+                    _ => return Ok(None),
+                };
+                self.source_address.store(data.as_ptr().addr(), Relaxed);
+                Ok(Some(data))
+            }
+
+            fn list(&self, _: &str) -> Result<Vec<SharedString>> {
+                Ok(Vec::new())
+            }
+        }
+
+        impl crate::ImageDecoder for Probe {
+            fn decode(
+                &self,
+                bytes: &[u8],
+                _: Option<&crate::ImageFormat>,
+                _: ImageDecodeLimits,
+            ) -> Result<Option<RenderImage>> {
+                assert_eq!(bytes, DATA);
+                if bytes.as_ptr().addr() != self.source_address.load(Relaxed) {
+                    self.copied_bytes.fetch_add(bytes.len(), Relaxed);
+                }
+                Ok(Some(RenderImage::for_test(1, 1, 1)))
+            }
+        }
+
+        let probe = Arc::new(Probe::default());
+        let mut cx = crate::HeadlessAppContext::with_asset_source(
+            Arc::new(crate::NoopTextSystem::new()),
+            probe.clone(),
+        );
+        cx.update(|cx| {
+            cx.set_image_decoder(probe.clone());
+            for path in ["borrowed", "owned"] {
+                let source = Resource::Embedded(path.into());
+                block_on(ImageAssetLoader::load(source, cx)).unwrap();
+            }
+        });
+        assert_eq!(probe.copied_bytes.load(Relaxed), 0);
     }
 
     #[test]
@@ -509,5 +570,51 @@ mod remote {
             *timeout.lock().unwrap(),
             Some(RequestTimeout(REMOTE_IMAGE_TIMEOUT))
         );
+    }
+}
+
+#[cfg(test)]
+mod embedded {
+    use super::*;
+    use crate::{AssetSource, NoopTextSystem, TestApp};
+    use std::borrow::Cow;
+
+    struct Assets;
+
+    impl AssetSource for Assets {
+        fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+            match path {
+                "missing.png" => Ok(None),
+                _ => Err(anyhow!("the asset bundle is corrupt")),
+            }
+        }
+
+        fn list(&self, _: &str) -> anyhow::Result<Vec<SharedString>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn load_errors_name_the_cause() {
+        let mut app =
+            TestApp::with_text_system_and_assets(Arc::new(NoopTextSystem), Arc::new(Assets));
+        for (path, expected) in [
+            (
+                "missing.png",
+                "asset error: Embedded resource not found: missing.png",
+            ),
+            (
+                "logo.png",
+                "asset error: Failed to load embedded resource logo.png: the asset bundle is corrupt",
+            ),
+        ] {
+            let resource = Resource::Embedded(path.into());
+            app.update(|cx| cx.fetch_asset::<ImageAssetLoader>(&resource));
+            let result = app.update(|cx| cx.fetch_asset::<ImageAssetLoader>(&resource));
+            let Some(Err(error)) = result else {
+                panic!("expected {path} to fail, got {result:?}");
+            };
+            assert_eq!(error.to_string(), expected);
+        }
     }
 }

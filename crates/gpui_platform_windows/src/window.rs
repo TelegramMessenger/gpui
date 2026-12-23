@@ -1544,6 +1544,10 @@ impl PlatformWindow for WindowsWindow {
         self.inner.hwnd
     }
 
+    fn supports_backdrop_effects(&self) -> bool {
+        self.state.renderer.borrow().supports_backdrop_effects()
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.state.renderer.borrow().gpu_specs()
     }
@@ -3962,6 +3966,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn title_bar_releases_keep_the_click_count() -> anyhow::Result<()> {
+        use gpui::{DispatchEventResult, PlatformInput};
+        use std::{cell::RefCell, rc::Rc};
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::WindowsAndMessaging::{
+                HTCAPTION, SendMessageW, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+                WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
+            },
+        };
+
+        let counts = with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let counts = Rc::new(RefCell::new(Vec::new()));
+            inner.state.callbacks.input.set(Some(Box::new({
+                let counts = counts.clone();
+                move |event| {
+                    if let PlatformInput::MouseUp(event) = event {
+                        counts.borrow_mut().push((event.button, event.click_count));
+                    }
+                    // The app takes the press, so Windows starts no move loop to eat the release.
+                    DispatchEventResult {
+                        propagate: false,
+                        default_prevented: true,
+                    }
+                }
+            })));
+            for message in [
+                WM_NCLBUTTONDOWN,
+                WM_NCLBUTTONUP,
+                WM_NCLBUTTONDBLCLK,
+                WM_NCLBUTTONUP,
+                WM_NCRBUTTONDOWN,
+                WM_NCRBUTTONUP,
+                WM_NCRBUTTONDOWN,
+                WM_NCRBUTTONUP,
+            ] {
+                // SAFETY: These mouse messages carry coordinates, not pointers.
+                unsafe { SendMessageW(hwnd, message, Some(WPARAM(HTCAPTION as usize)), None) };
+            }
+            counts.take()
+        })?;
+        assert_eq!(
+            counts,
+            [
+                (gpui::MouseButton::Left, 1),
+                (gpui::MouseButton::Left, 2),
+                (gpui::MouseButton::Right, 1),
+                (gpui::MouseButton::Right, 2),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn cursor_selection_reads_the_latest_style_before_dispatch() -> anyhow::Result<()> {
         use crate::util::load_cursor;
         use gpui::{CursorStyle, Platform};
@@ -4618,6 +4677,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_display_change_refits_a_fullscreen_window() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, GetWindowRect, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPlacement, SetWindowPos,
+            ShowWindow, WINDOWPLACEMENT, WM_DISPLAYCHANGE,
+        };
+
+        let _desktop = private_desktop()?;
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let (monitor, open, restored) = inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let monitor = inner.state.display.get().physical_bounds();
+                // What covered the display before its resolution grew.
+                let outgrown = super::screen_rect(Bounds::new(
+                    monitor.origin,
+                    size(monitor.size.width / 2, monitor.size.height / 2),
+                ));
+                let window_bounds = || {
+                    let mut rect = super::RECT::default();
+                    // SAFETY: The test owns this live HWND, and `rect` is writable.
+                    unsafe { GetWindowRect(hwnd, &mut rect).unwrap() };
+                    super::rect_bounds(rect)
+                };
+
+                // SAFETY: The test owns this live HWND on its private desktop.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        outgrown.left,
+                        outgrown.top,
+                        outgrown.right - outgrown.left,
+                        outgrown.bottom - outgrown.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .unwrap();
+                    SendMessageW(hwnd, WM_DISPLAYCHANGE, None, None);
+                }
+                cx.foreground_executor().spawn(async {}).await;
+                let open = window_bounds();
+
+                // A minimized window comes back with the rect it had before.
+                // SAFETY: The test owns this live HWND, and `placement` outlives the calls.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                    let mut placement = WINDOWPLACEMENT {
+                        length: size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    GetWindowPlacement(hwnd, &mut placement).unwrap();
+                    placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+                    placement.rcNormalPosition = outgrown;
+                    SetWindowPlacement(hwnd, &placement).unwrap();
+                    SendMessageW(hwnd, WM_DISPLAYCHANGE, None, None);
+                }
+                cx.foreground_executor().spawn(async {}).await;
+                // SAFETY: The test owns this live HWND on its private desktop.
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                cx.foreground_executor().spawn(async {}).await;
+
+                (monitor, open, window_bounds())
+            },
+        )?;
+        assert_eq!(open, monitor, "while the window is open");
+        assert_eq!(restored, monitor, "after restoring from minimized");
+        Ok(())
+    }
+
+    #[test]
     fn bounds_that_overlap_a_display_are_accepted_when_their_center_is_outside()
     -> anyhow::Result<()> {
         use super::WindowsDisplay;
@@ -4769,6 +4902,70 @@ pub(crate) mod tests {
             }
             Ok(())
         })?
+    }
+
+    #[test]
+    fn every_quick_title_bar_press_reaches_the_app() -> anyhow::Result<()> {
+        use gpui::{DispatchEventResult, MouseButton, PlatformInput};
+        use std::{cell::RefCell, rc::Rc};
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::WindowsAndMessaging::{
+                HTCAPTION, SendMessageW, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP,
+                WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
+            },
+        };
+
+        let events = with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let events = Rc::new(RefCell::new(Vec::new()));
+            inner.state.callbacks.input.set(Some(Box::new({
+                let events = events.clone();
+                move |event| {
+                    match event {
+                        PlatformInput::MouseDown(event) => {
+                            events.borrow_mut().push(("down", event.button))
+                        }
+                        PlatformInput::MouseUp(event) => {
+                            events.borrow_mut().push(("up", event.button))
+                        }
+                        _ => {}
+                    }
+                    // Taking the event keeps the window menu closed.
+                    DispatchEventResult {
+                        propagate: false,
+                        default_prevented: true,
+                    }
+                }
+            })));
+            // Windows reports the second of two quick presses as a double click.
+            for message in [
+                WM_NCRBUTTONDOWN,
+                WM_NCRBUTTONUP,
+                WM_NCRBUTTONDBLCLK,
+                WM_NCRBUTTONUP,
+                WM_NCMBUTTONDOWN,
+                WM_NCMBUTTONUP,
+                WM_NCMBUTTONDBLCLK,
+                WM_NCMBUTTONUP,
+            ] {
+                // SAFETY: These mouse messages carry coordinates, not pointers.
+                unsafe { SendMessageW(hwnd, message, Some(WPARAM(HTCAPTION as usize)), None) };
+            }
+            events.take()
+        })?;
+        let click = |button| [("down", button), ("up", button)];
+        assert_eq!(
+            events,
+            [
+                click(MouseButton::Right),
+                click(MouseButton::Right),
+                click(MouseButton::Middle),
+                click(MouseButton::Middle),
+            ]
+            .concat()
+        );
+        Ok(())
     }
 
     #[test]

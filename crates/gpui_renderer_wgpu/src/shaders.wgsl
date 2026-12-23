@@ -826,15 +826,15 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
                 // When corners aren't rounded, the dashes are separately laid
                 // out on each straight line, rather than around the whole
                 // perimeter. This way each line starts and ends with a dash.
+                // The side whose border the pixel is deeper in, so that a side without a
+                // border doesn't cut into the ends of its neighbors' dashes.
                 let is_horizontal =
-                        corner_center_to_point.x <
-                        corner_center_to_point.y;
+                        straight_border_inner_corner_to_point.x <
+                        straight_border_inner_corner_to_point.y;
 
                 // When applying dashed borders to just some, not all, the sides.
                 // The way we chose border widths above sometimes comes with a 0 width value.
                 // So we choose again to avoid division by zero.
-                // TODO: A better solution exists taking a look at the whole file.
-                // this does not fix single dashed borders at the corners
                 let dashed_border = vec2<f32>(
                         max(
                             quad.border_widths.bottom,
@@ -932,9 +932,11 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
                     }
                 } else {
                     // Straight borders
+                    // The side whose border the pixel is deeper in, so that a side without a
+                    // border doesn't cut into the ends of its neighbors' dashes.
                     let is_horizontal =
-                            corner_center_to_point.x <
-                            corner_center_to_point.y;
+                            straight_border_inner_corner_to_point.x <
+                            straight_border_inner_corner_to_point.y;
                     if (is_horizontal) {
                         if (center_to_point.y < 0.0) {
                             dash_velocity = dv_t;
@@ -1620,50 +1622,4 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     let distance = quad_sdf(input.position.xy, Bounds(input.bounds.xy, input.bounds.zw),
         vec4_to_corners(input.corner_radii), input.styles.y & 0xffffu);
     return blend_color(color, input.opacity * saturate(0.5 - distance));
-}
-
-// --- surfaces --- //
-
-struct SurfaceParams {
-    bounds: Bounds,
-    content_mask: Bounds,
-}
-
-@group(1) @binding(0) var<uniform> surface_locals: SurfaceParams;
-@group(1) @binding(1) var t_y: texture_2d<f32>;
-@group(1) @binding(2) var t_cb_cr: texture_2d<f32>;
-@group(1) @binding(3) var s_surface: sampler;
-
-const ycbcr_to_RGB = mat4x4<f32>(
-    vec4<f32>( 1.0000f,  1.0000f,  1.0000f, 0.0),
-    vec4<f32>( 0.0000f, -0.3441f,  1.7720f, 0.0),
-    vec4<f32>( 1.4020f, -0.7141f,  0.0000f, 0.0),
-    vec4<f32>(-0.7010f,  0.5291f, -0.8860f, 1.0),
-);
-
-struct SurfaceVarying {
-    @builtin(position) position: vec4<f32>,
-    @location(0) texture_position: vec2<f32>,
-}
-
-@vertex
-fn vs_surface(@builtin(vertex_index) vertex_id: u32) -> SurfaceVarying {
-    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-
-    var out = SurfaceVarying();
-    let clipped = clip_to_mask(unit_vertex, surface_locals.bounds, surface_locals.content_mask);
-    out.position = to_device_position_impl(clipped.position);
-    // The whole texture is copied, so sample at the vertex's position within the unclipped bounds.
-    out.texture_position = clipped.unit_vertex;
-    return out;
-}
-
-@fragment
-fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
-    let y_cb_cr = vec4<f32>(
-        textureSampleLevel(t_y, s_surface, input.texture_position, 0.0).r,
-        textureSampleLevel(t_cb_cr, s_surface, input.texture_position, 0.0).rg,
-        1.0);
-
-    return ycbcr_to_RGB * y_cb_cr;
 }

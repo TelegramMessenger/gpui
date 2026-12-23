@@ -1,11 +1,13 @@
 use std::{ops::Deref, rc::Rc};
 
+use accesskit::Role;
 use futures::channel::oneshot;
 
 use crate::{
     AnyView, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, ParentElement, PromptButton, PromptLevel, Render,
-    StatefulInteractiveElement, Styled, Subscription, div, opaque_grey, white,
+    StatefulInteractiveElement, Styled, Subscription, div, opaque_grey,
+    prelude::FluentBuilder as _, text, white,
 };
 
 use super::Window;
@@ -119,6 +121,12 @@ pub struct FallbackPromptRenderer {
 impl Render for FallbackPromptRenderer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let prompt = div()
+            .id("fallback-prompt")
+            .role(Role::AlertDialog)
+            .aria_label(self.message.clone())
+            .when_some(self.detail.clone(), |prompt, detail| {
+                prompt.aria_description(detail)
+            })
             .cursor_default()
             .track_focus(&self.focus)
             .w_72()
@@ -132,7 +140,7 @@ impl Render for FallbackPromptRenderer {
                     .flex()
                     .flex_row()
                     .justify_around()
-                    .child(div().overflow_hidden().child(self.message.clone())),
+                    .child(div().overflow_hidden().child(text!(self.message.clone()))),
             )
             .children(self.detail.clone().map(|detail| {
                 div()
@@ -142,7 +150,7 @@ impl Render for FallbackPromptRenderer {
                     .justify_around()
                     .text_sm()
                     .mb_2()
-                    .child(div().child(detail))
+                    .child(div().overflow_hidden().child(text!(detail)))
             }))
             .children(self.actions.iter().enumerate().map(|(ix, action)| {
                 div()
@@ -157,6 +165,8 @@ impl Render for FallbackPromptRenderer {
                     .text_sm()
                     .child(action.label().clone())
                     .id(ix)
+                    .role(Role::Button)
+                    .aria_label(action.label().clone())
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(PromptResponse(ix));
                         cx.stop_propagation();
@@ -245,9 +255,36 @@ mod tests {
         App, AppContext as _, Context, Empty, EventEmitter, FocusHandle, Focusable,
         InteractiveElement as _, IntoElement, Modifiers, PromptLevel, PromptResponse, Render,
         StatefulInteractiveElement as _, Styled as _, TestAppContext, Window, div,
-        fallback_prompt_renderer, point, px,
+        fallback_prompt_renderer, point, px, white,
     };
+    use accesskit::Role;
     use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn fallback_prompt_wraps_a_long_detail(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let mut prompt_height = |detail: &str| {
+            cx.update(|window, cx| {
+                cx.set_prompt_builder(fallback_prompt_renderer);
+                drop(window.prompt(PromptLevel::Info, "message", Some(detail), &["Ok"], cx));
+                window.draw(cx).clear(cx);
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .find(|quad| quad.background.solid == white())
+                    .expect("the prompt should paint its background")
+                    .bounds
+                    .size
+                    .height
+            })
+        };
+
+        let short = prompt_height("detail");
+        let long = prompt_height(&"detail ".repeat(100));
+        assert!(long > short, "{long:?} <= {short:?}");
+    }
 
     #[gpui::test]
     fn fallback_prompt_keeps_clicks_from_the_window_beneath(cx: &mut TestAppContext) {
@@ -276,6 +313,106 @@ mod tests {
         });
         cx.simulate_click(corner, Modifiers::default());
         assert_eq!(clicks.get(), 1);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn fallback_prompt_is_exposed_to_assistive_technology(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.simulate_accessibility_activation();
+        let mut answer = cx.update(|window, cx| {
+            cx.set_prompt_builder(fallback_prompt_renderer);
+            window.prompt(
+                PromptLevel::Warning,
+                "Delete the file?",
+                Some("This cannot be undone."),
+                &["Delete", "Cancel"],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let update = window.last_a11y_tree_update().unwrap();
+            let nodes_with_role = |role| {
+                update
+                    .nodes
+                    .iter()
+                    .filter(move |(_, node)| node.role() == role)
+            };
+            let (dialog_id, dialog) = nodes_with_role(Role::AlertDialog).next().unwrap();
+            assert_eq!(update.focus, *dialog_id);
+            assert_eq!(dialog.label(), Some("Delete the file?"));
+            assert_eq!(dialog.description(), Some("This cannot be undone."));
+            assert_eq!(
+                nodes_with_role(Role::Label)
+                    .map(|(_, node)| node.value())
+                    .collect::<Vec<_>>(),
+                [Some("Delete the file?"), Some("This cannot be undone.")]
+            );
+            assert_eq!(
+                nodes_with_role(Role::Button)
+                    .map(|(_, node)| node.label())
+                    .collect::<Vec<_>>(),
+                [Some("Delete"), Some("Cancel")]
+            );
+
+            let (cancel, _) = nodes_with_role(Role::Button).nth(1).unwrap();
+            let request = accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: update.tree_id,
+                target_node: *cancel,
+                data: None,
+            };
+            window.handle_a11y_action(request, cx);
+        });
+        assert_eq!(answer.try_recv(), Ok(Some(1)));
+    }
+
+    #[gpui::test]
+    fn prompt_keeps_keys_from_the_window_beneath(cx: &mut TestAppContext) {
+        use crate::{ParentElement as _, deferred};
+
+        struct View {
+            popover: bool,
+            focus_handle: FocusHandle,
+            keys: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let keys = self.keys.clone();
+                div()
+                    .size_full()
+                    .track_focus(&self.focus_handle)
+                    .on_key_down(move |_, _, _| keys.set(keys.get() + 1))
+                    .children(self.popover.then(|| deferred(div().size(px(10.)))))
+            }
+        }
+
+        for popover in [false, true] {
+            let keys = Rc::new(Cell::new(0));
+            let (_, cx) = cx.add_window_view(|window, cx| {
+                let focus_handle = cx.focus_handle();
+                focus_handle.focus(window, cx);
+                View {
+                    popover,
+                    focus_handle,
+                    keys: keys.clone(),
+                }
+            });
+            cx.simulate_keystrokes("a");
+            assert_eq!(keys.get(), 1);
+
+            let _answer = cx.update(|window, cx| {
+                cx.set_prompt_builder(fallback_prompt_renderer);
+                window.prompt(PromptLevel::Info, "message", None, &["Ok"], cx)
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("a");
+            assert_eq!(keys.get(), 1, "popover: {popover}");
+        }
     }
 
     #[gpui::test]

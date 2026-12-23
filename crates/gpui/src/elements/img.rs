@@ -1,8 +1,9 @@
 use crate::{
-    AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Element, ElementId, Entity,
-    GlobalElementId, Hitbox, ImageCache, ImageId, ImageSource, InspectorElementId,
+    AnyElement, AnyImageCache, App, AvailableSpace, Bounds, DefiniteLength, Element, ElementId,
+    Entity, GlobalElementId, Hitbox, ImageCache, ImageId, ImageSource, InspectorElementId,
     InteractiveElement, Interactivity, LayoutId, Length, ObjectFit, Pixels, Stateful,
-    StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, element::ElementBox, px,
+    StatefulInteractiveElement, Style, StyleRefinement, Styled, Task, Window, element::ElementBox,
+    elements::animation::render_at, px, size,
 };
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
@@ -158,6 +159,8 @@ struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Option<Task<()>>)>,
+    /// The re-render that shows the next frame, and when it is due.
+    next_frame: Option<(Instant, Task<()>)>,
 }
 
 /// The image layout state between frames
@@ -218,10 +221,11 @@ impl Element for Img {
                 cx,
                 |mut style, window, cx| {
                     let mut replacement_id = None;
+                    let mut percentage_ratio = None;
 
                     let cache = window.resolve_image_cache(self.image_cache.as_ref());
                     match self.source.use_data(cache, window, cx) {
-                        Some(Ok(data)) => {
+                        Some(Ok(data)) if data.frame_count() > 0 => {
                             let frame_count = data.frame_count();
 
                             if let Some(state) = &mut state {
@@ -268,14 +272,20 @@ impl Element for Img {
                             }
 
                             let image_size = data.render_size(frame_index);
+                            let image_ratio = image_size.width / image_size.height;
+                            // As in CSS, the image's ratio doesn't apply when both sides
+                            // are set. Taffy would grow the height to fit it.
+                            let both_sides_set = style.aspect_ratio.is_none()
+                                && style.size.width != Length::Auto
+                                && style.size.height != Length::Auto;
 
                             // With one dimension and an explicit ratio, leave the other
                             // dimension automatic so layout can resolve it against the parent.
                             let use_intrinsic_size = style.aspect_ratio.is_none()
                                 || (style.size.width == Length::Auto
                                     && style.size.height == Length::Auto);
-                            if style.aspect_ratio.is_none() {
-                                style.aspect_ratio = Some(image_size.width / image_size.height);
+                            if style.aspect_ratio.is_none() && !both_sides_set {
+                                style.aspect_ratio = Some(image_ratio);
                             }
 
                             if use_intrinsic_size && style.size.width == Length::Auto {
@@ -308,15 +318,32 @@ impl Element for Img {
                                 };
                             }
 
-                            if global_id.is_some()
-                                && data.frame_count() > 1
-                                && window.is_window_active()
-                                && !cx.reduce_motion()
+                            if both_sides_set
+                                && [style.size.width, style.size.height]
+                                    .into_iter()
+                                    .any(|side| match side {
+                                        Length::Definite(DefiniteLength::Fraction(_)) => true,
+                                        Length::Definite(DefiniteLength::Absolute(_))
+                                        | Length::Auto => false,
+                                    })
                             {
-                                window.request_animation_frame();
+                                percentage_ratio = Some(image_ratio);
+                            }
+
+                            if let Some(state) = &mut state
+                                && let Some(last_frame_time) = state.last_frame_time
+                            {
+                                let frame_duration = data.frame_duration(frame_index);
+                                if frame_duration.is_zero() {
+                                    window.request_animation_frame();
+                                } else if let Some(due) =
+                                    last_frame_time.checked_add(frame_duration)
+                                {
+                                    render_at(&mut state.next_frame, due, window, cx);
+                                }
                             }
                         }
-                        Some(_err) => {
+                        Some(_) => {
                             if let Some(fallback) = self.style.fallback.as_ref() {
                                 let mut element = fallback();
                                 replacement_id = Some(element.request_layout(window, cx));
@@ -355,7 +382,10 @@ impl Element for Img {
                         }
                     }
 
-                    window.request_layout(style, replacement_id, cx)
+                    match percentage_ratio {
+                        Some(ratio) => request_percentage_layout(style, ratio, window),
+                        None => window.request_layout(style, replacement_id, cx),
+                    }
                 },
             );
 
@@ -411,11 +441,10 @@ impl Element for Img {
             cx,
             |style, window, cx| {
                 let cache = window.resolve_image_cache(self.image_cache.as_ref());
-                if let Some(Ok(data)) = source.use_data(cache, window, cx) {
-                    // A custom source can return a different image than it did during layout.
-                    let Some(last_frame) = data.frame_count().checked_sub(1) else {
-                        return;
-                    };
+                // A custom source can return a different image than it did during layout.
+                if let Some(Ok(data)) = source.use_data(cache, window, cx)
+                    && let Some(last_frame) = data.frame_count().checked_sub(1)
+                {
                     let frame_index = layout_state.frame_index.min(last_frame);
                     let new_bounds = self
                         .style
@@ -438,6 +467,30 @@ impl Element for Img {
             },
         )
     }
+}
+
+/// Lays out a loaded image whose sides are both set, at least one as a percentage.
+/// A percentage of an indefinite size behaves as `auto`, which the image's ratio sizes.
+fn request_percentage_layout(mut style: Style, ratio: f32, window: &mut Window) -> LayoutId {
+    // Measuring the image must not keep flex and grid items from shrinking it.
+    if style.min_size.width == Length::Auto {
+        style.min_size.width = px(0.).into();
+    }
+    if style.min_size.height == Length::Auto {
+        style.min_size.height = px(0.).into();
+    }
+
+    // Layout only reads the measured length of a side it could not resolve.
+    window.request_keyed_measured_layout(style, ratio, move |_, available_space, _, _| {
+        let definite = |space| match space {
+            AvailableSpace::Definite(length) => length,
+            AvailableSpace::MinContent | AvailableSpace::MaxContent => Pixels::ZERO,
+        };
+        size(
+            definite(available_space.height) * ratio,
+            definite(available_space.width) / ratio,
+        )
+    })
 }
 
 impl Styled for Img {
@@ -496,6 +549,23 @@ mod tests {
             .draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
                 img(ImageSource::Render(test_image(0))).into_any_element()
             });
+    }
+
+    #[gpui::test]
+    fn an_image_without_frames_paints_its_fallback(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        for frames in [0, 1] {
+            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                img(test_image(frames))
+                    .size(px(20.))
+                    .with_fallback(|| div().size_full().bg(crate::black()).into_any_element())
+            });
+            window.update(|window, _| {
+                let scene = &window.rendered_frame.scene;
+                assert_eq!(scene.quads.len(), usize::from(frames == 0));
+                assert_eq!(scene.polychrome_sprites.len(), frames);
+            });
+        }
     }
 
     fn test_svg_image(cx: &TestAppContext) -> Arc<RenderImage> {
@@ -924,6 +994,67 @@ mod tests {
     }
 
     #[gpui::test]
+    fn set_sides_are_not_overridden_by_the_intrinsic_ratio(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(200, 100);
+        let wide = || img(ImageSource::Render(image.clone()));
+        let definite = || div().w(px(400.)).h(px(100.));
+
+        for (case, parent, element, expected) in [
+            (
+                "lengths",
+                definite(),
+                wide().w(px(300.)).h(px(50.)),
+                size(px(300.), px(50.)),
+            ),
+            (
+                "percentage and length",
+                definite(),
+                wide().w_full().h(px(50.)),
+                size(px(400.), px(50.)),
+            ),
+            (
+                "percentages",
+                definite(),
+                wide().size_full(),
+                size(px(400.), px(100.)),
+            ),
+            // A percentage of an indefinite size behaves as `auto`.
+            (
+                "indefinite height",
+                div().w(px(400.)),
+                wide().size_full(),
+                size(px(400.), px(200.)),
+            ),
+            (
+                "indefinite width",
+                div().absolute(),
+                wide().w_full().h(px(50.)),
+                size(px(100.), px(50.)),
+            ),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(500.), px(500.)), |_, _| {
+                div()
+                    .child(parent.child(element.object_fit(ObjectFit::Fill)))
+                    .into_any_element()
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect("loaded image should paint a sprite");
+                assert_eq!(
+                    sprite.bounds.size,
+                    expected.scale(window.scale_factor()),
+                    "{case}"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn explicit_aspect_ratio_is_not_overridden_by_intrinsic_ratio(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
 
@@ -1342,6 +1473,54 @@ mod tests {
     }
 
     #[gpui::test]
+    fn animated_img_renders_once_per_image_frame(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        struct View {
+            image: Arc<RenderImage>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                img(ImageSource::Render(self.image.clone())).id(TEST_IMG_ID)
+            }
+        }
+
+        let frames = [0, 1, 2].map(|shade| {
+            crate::ImageFrame::from_bgra(1, 1, vec![shade, 0, 0, 255], Duration::from_millis(100))
+                .expect("frame")
+        });
+        let image = Arc::new(RenderImage::from_frames(frames));
+        let renders = Rc::new(Cell::new(0));
+        let (_, window) = cx.add_window_view(|_, _| View {
+            image: image.clone(),
+            renders: renders.clone(),
+        });
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_next_frame(cx);
+        });
+        renders.set(0);
+
+        // Display frames arrive every 10 ms for 200 ms.
+        for _ in 0..20 {
+            window
+                .background_executor
+                .advance_clock(Duration::from_millis(10));
+            window.run_until_parked();
+            window.update(|window, cx| window.simulate_next_frame(cx));
+        }
+        assert_eq!(renders.get(), 2);
+        window.update(|window, _| {
+            assert!(window.has_image_frame_atlas_entry(image.id, 2));
+        });
+    }
+
+    #[gpui::test]
     fn animated_img_does_not_replay_frames_after_a_stall(cx: &mut TestAppContext) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1369,13 +1548,14 @@ mod tests {
             observed: observed.clone(),
         });
         window.update(|window, _| window.activate_window());
+        window.run_until_parked();
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(observed.load(Ordering::SeqCst), 0);
 
+        // Move only the clock, so that no timer renders the view during a stall.
         let mut frame_after = |millis| {
-            window
-                .background_executor
-                .advance_clock(Duration::from_millis(millis));
+            let clock = window.dispatcher.scheduler().clock();
+            clock.advance(Duration::from_millis(millis));
             window.update(|window, cx| window.draw(cx).clear(cx));
             observed.load(Ordering::SeqCst)
         };

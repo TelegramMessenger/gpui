@@ -289,8 +289,8 @@ impl Element for Anchored {
             desired.origin.y = limits.origin.y + edges.top;
         }
 
-        let offset = desired.origin - bounds.origin;
-        let offset = point(offset.x.round(), offset.y.round());
+        // Snapped to device pixels, not logical ones, to stay on the anchor at fractional scales.
+        let offset = window.pixel_snap_point(desired.origin - bounds.origin);
 
         window.with_element_offset(offset, |window| {
             for child in &mut self.children {
@@ -450,6 +450,18 @@ mod tests {
             })
             .unwrap();
         assert_eq!(menu_bounds(window, cx).origin, point(px(100.), px(40.)));
+    }
+
+    #[gpui::test]
+    fn anchored_stays_on_its_position_at_fractional_scale(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.5));
+        // A whole number of device pixels, as the edge of a laid out trigger is.
+        let position = point(px(101. / 1.5), px(202. / 1.5));
+        cx.draw(point(px(0.), px(0.)), size(px(800.), px(600.)), |_, _| {
+            super::anchored().position(position).child(menu())
+        });
+        assert_eq!(cx.debug_bounds("MENU").unwrap().origin, position);
     }
 
     #[gpui::test]
@@ -757,7 +769,8 @@ mod tests {
                 100.75,
                 50.,
                 Anchor::TopLeft,
-                point(px(148.), px(125.)),
+                // The window has two device pixels per logical one.
+                point(px(148.), px(124.5)),
             ),
         ] {
             window

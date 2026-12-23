@@ -5,7 +5,6 @@ use skrifa::{
     raw::{
         FontRead,
         tables::{
-            bitmap::{BitmapContent, BitmapDataFormat},
             cbdt::Cbdt,
             cblc::Cblc,
             colr::Colr,
@@ -217,18 +216,23 @@ fn has_cbdt_image(data: &Cbdt, locations: &Cblc, glyph: skrifa::GlyphId) -> bool
     let Ok(location) = size.location(locations.offset_data(), glyph) else {
         return false;
     };
-    if location.is_empty() {
-        return false;
-    }
-    let Ok(bitmap) = data.data(&location) else {
-        return false;
+    // The images are most of an emoji font. Looking into each of them would load the whole font
+    // into memory, so this reads only where they are.
+    let has_metrics = location.metrics.is_some();
+    let is_32_bit = location.bit_depth == 32;
+    let header_len = match location.format {
+        // The length of the PNG follows small, big or no metrics.
+        17 => 5 + 4,
+        18 => 8 + 4,
+        19 if has_metrics => 4,
+        // The pixels follow small, big or no metrics.
+        1 | 2 if is_32_bit => 5,
+        6 | 7 if is_32_bit => 8,
+        5 if is_32_bit && has_metrics => 0,
+        _ => return false,
     };
-    match bitmap.content {
-        BitmapContent::Data(format, bytes) => {
-            !bytes.is_empty() && (format == BitmapDataFormat::Png || location.bit_depth == 32)
-        }
-        BitmapContent::Composite(_) => false,
-    }
+    let end = location.data_offset.checked_add(location.data_size);
+    location.data_size > header_len && end.is_some_and(|end| end <= data.offset_data().len())
 }
 
 #[cfg(test)]
@@ -295,25 +299,85 @@ mod tests {
 
     const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
 
+    /// A `CBLC` table with one size for glyphs 1 and 2, whose images start at byte 4 of `CBDT`.
+    /// With index format 1 only glyph 2 has an image, with index format 2 both have one.
+    fn bitmap_locations(
+        index_format: u16,
+        image_format: u16,
+        bit_depth: u8,
+        image_len: u32,
+    ) -> Vec<u8> {
+        let mut table = Vec::new();
+        for value in [0x00030000u32, 1, 56, 28, 1] {
+            table.extend(value.to_be_bytes());
+        }
+        table.resize(48, 0);
+        table.extend([0, 1, 0, 2, 16, 16, bit_depth, 1]);
+        table.extend([0, 1, 0, 2, 0, 0, 0, 8]);
+        table.extend(index_format.to_be_bytes());
+        table.extend(image_format.to_be_bytes());
+        table.extend(4u32.to_be_bytes());
+        if index_format == 1 {
+            table.extend([0; 8]);
+            table.extend(image_len.to_be_bytes());
+        } else {
+            table.extend(image_len.to_be_bytes());
+            table.extend([1; 8]);
+        }
+        table
+    }
+
     #[test]
     fn empty_bitmap_does_not_borrow_the_next_glyphs_image() {
-        // One CBLC size with a format 1 index. Glyphs 1 and 2 start at the
-        // same offset, so only glyph 2 owns the format 17 PNG in CBDT.
-        let mut locations = Vec::new();
-        for value in [0x00030000u32, 1, 56, 28, 1] {
-            locations.extend(value.to_be_bytes());
-        }
-        locations.resize(48, 0);
-        locations.extend([0, 1, 0, 2, 16, 16, 32, 1]);
-        locations.extend([0, 1, 0, 2, 0, 0, 0, 8]);
-        locations.extend([0, 1, 0, 17, 0, 0, 0, 4]);
-        locations.extend([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33]);
+        // Glyphs 1 and 2 start at the same offset, so only glyph 2 owns the format 17 PNG.
+        let locations = bitmap_locations(1, 17, 32, 33);
         let mut data = vec![0, 3, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 24];
         data.extend(PNG_HEADER);
         let data = Cbdt::read(data.as_slice().into()).unwrap();
         let locations = Cblc::read(locations.as_slice().into()).unwrap();
         assert!(!has_cbdt_image(&data, &locations, skrifa::GlyphId::new(1)));
         assert!(has_cbdt_image(&data, &locations, skrifa::GlyphId::new(2)));
+    }
+
+    #[test]
+    fn bitmaps_are_found_without_reading_them() {
+        for (index_format, image_format, bit_depth, header_len) in [
+            (1, 17, 32, Some(9)),
+            (1, 18, 32, Some(12)),
+            (2, 19, 32, Some(4)),
+            // The metrics are missing in the index.
+            (1, 19, 32, None),
+            (1, 1, 32, Some(5)),
+            (1, 2, 32, Some(5)),
+            (2, 5, 32, Some(0)),
+            (1, 6, 32, Some(8)),
+            (1, 7, 32, Some(8)),
+            // Without color.
+            (1, 1, 8, None),
+            (2, 5, 1, None),
+            // Composites of other glyphs.
+            (1, 8, 32, None),
+            (1, 9, 32, None),
+        ] {
+            let has_image = |image_len, missing| {
+                let locations = bitmap_locations(index_format, image_format, bit_depth, image_len);
+                let locations = Cblc::read(locations.as_slice().into()).unwrap();
+                let images = if index_format == 1 { 1 } else { 2 };
+                // The images are all zeros, so their own headers say that they are empty.
+                let mut data = vec![0; 4 + images * image_len as usize - missing];
+                data[1] = 3;
+                let data = Cbdt::read(data.as_slice().into()).unwrap();
+                has_cbdt_image(&data, &locations, skrifa::GlyphId::new(2))
+            };
+            let case = format!("format {image_format}, {bit_depth} bits");
+            let Some(header_len) = header_len else {
+                assert!(!has_image(40, 0), "{case}");
+                continue;
+            };
+            assert!(has_image(header_len + 1, 0), "{case}");
+            assert!(!has_image(header_len, 0), "{case} without an image");
+            assert!(!has_image(header_len + 1, 1), "{case}, cut off");
+        }
     }
 
     #[test]

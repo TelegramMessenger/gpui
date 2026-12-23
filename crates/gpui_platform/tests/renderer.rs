@@ -413,6 +413,52 @@ fn underlines_apply_their_color_alpha_once() -> Result<()> {
     Ok(())
 }
 
+// The Metal shader doesn't have this fix yet.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn one_sided_dashed_borders_have_square_ends() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let width = ScaledPixels(6.);
+    for vertical in [false, true] {
+        // Rounding the corner away from the border lays the dashes out around the perimeter
+        // instead of along each side.
+        for radius in [0., 8.] {
+            let mut quad = solid_quad(0., 0., 40., 40., gpui::black());
+            quad.border_color = gpui::white();
+            quad.border_style = BorderStyle::Dashed;
+            quad.corner_radii.top_right = ScaledPixels(radius);
+            if vertical {
+                quad.border_widths.left = width;
+            } else {
+                quad.border_widths.bottom = width;
+            }
+            let image = render_on_black_with(renderer.as_mut(), quad, 40)?;
+
+            let position = |along, depth| {
+                if vertical {
+                    (depth, along)
+                } else {
+                    (along, 39 - depth)
+                }
+            };
+            // Every column of a horizontal border, and every row of a vertical one, is a
+            // single color, so no dash has a slanted end.
+            for along in 0..40 {
+                let (x, y) = position(along, 0);
+                let outer = rgba_pixel(&image, x, y);
+                for depth in 1..6 {
+                    let (x, y) = position(along, depth);
+                    assert_pixel(&image, x, y, outer);
+                }
+            }
+            // The border is drawn: a dash starts or ends at this corner in both layouts.
+            let (x, y) = position(39, 0);
+            assert_pixel(&image, x, y, WHITE);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn images_have_each_requested_size() -> Result<()> {
     let mut renderer = headless_renderer()?;
@@ -866,6 +912,15 @@ fn assert_pixel(image: &gpui::BgraImage, x: usize, y: usize, expected: [u8; 4]) 
         colors_match(actual, expected),
         "pixel ({x}, {y}) was {actual:?}, expected {expected:?}"
     );
+}
+
+#[test]
+fn renderers_say_whether_they_draw_backdrop_effects() -> Result<()> {
+    assert_eq!(
+        headless_renderer()?.supports_backdrop_effects(),
+        !cfg!(target_os = "windows")
+    );
+    Ok(())
 }
 
 /// Backdrop effects, which the Direct3D renderer doesn't draw yet.

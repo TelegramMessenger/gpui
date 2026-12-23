@@ -342,11 +342,18 @@ impl Scene {
         !bounds.intersect(&mask).is_empty()
     }
 
-    pub(super) fn apply_nested_clip(&self, primitive: &mut Primitive) {
+    pub(super) fn apply_nested_clip(&self, primitive: &mut Primitive) -> bool {
         if let Some(clip) = self.composite.current_clip() {
+            // An effect's content mask is what it may read, which a clip doesn't limit.
+            if let Primitive::Custom(custom) = primitive
+                && let Some(visible) = custom.clip_effect(clip)
+            {
+                return visible;
+            }
             let mask = primitive.content_mask_mut();
             mask.bounds = mask.bounds.intersect(&clip);
         }
+        true
     }
 
     pub(super) fn record_composite_content(&mut self, bounds: Bounds<ScaledPixels>) {

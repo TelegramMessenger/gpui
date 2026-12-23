@@ -7,6 +7,8 @@ pub mod canvas_fallback;
 
 pub use canvas_fallback::CanvasFontFallback;
 
+#[cfg(any(target_family = "wasm", test))]
+mod byte_string;
 #[cfg(target_family = "wasm")]
 mod canvas_text;
 #[cfg(any(target_family = "wasm", test))]
@@ -33,7 +35,7 @@ mod logging;
 mod platform;
 #[cfg(any(target_family = "wasm", test))]
 mod run_replacements;
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 mod text_system;
 #[cfg(target_family = "wasm")]
 mod viewport;

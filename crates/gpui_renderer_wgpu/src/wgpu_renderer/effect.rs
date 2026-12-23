@@ -133,6 +133,11 @@ impl Effects {
         }
     }
 
+    /// Whether effects can be drawn over a frame with `usage`.
+    pub(super) fn supports(&self, usage: wgpu::TextureUsages) -> bool {
+        self.supported && usage.contains(wgpu::TextureUsages::COPY_SRC)
+    }
+
     /// Whether effects can be drawn over `frame`. Says why not, once.
     pub(super) fn usable(&mut self, frame: &wgpu::Texture) -> bool {
         if !self.supported {
@@ -141,7 +146,7 @@ impl Effects {
             }
             return false;
         }
-        if !frame.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        if !self.supports(frame.usage()) {
             if !std::mem::replace(&mut self.warned_unreadable, true) {
                 log::error!("the frame can't be read, so backdrop effects are not drawn");
             }
@@ -1250,6 +1255,25 @@ mod tests {
         let damaged = renderer.read_image()?;
         let full = renderer.render_scene_to_image(&scene(gpui::blue(), 64.), size())?;
         assert!(damaged == full);
+        Ok(())
+    }
+
+    #[test]
+    fn support_is_reported_as_effects_are_drawn() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        assert!(renderer.supports_backdrop_effects());
+        assert!(
+            !renderer
+                .core
+                .effects
+                .supports(wgpu::TextureUsages::RENDER_ATTACHMENT),
+            "a frame that can't be copied from"
+        );
+        // As on a GPU without compute shaders.
+        renderer.core.effects.supported = false;
+        assert!(!renderer.supports_backdrop_effects());
+        let image = renderer.render_scene_to_image(&scene(gpui::red(), 64.), size())?;
+        assert_eq!(pixel(&image, 12, 12), RED);
         Ok(())
     }
 }

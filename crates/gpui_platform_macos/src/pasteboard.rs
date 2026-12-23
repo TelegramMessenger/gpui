@@ -164,13 +164,9 @@ impl Pasteboard {
     }
 
     pub(crate) fn write(&self, item: ClipboardItem) {
-        if let [ClipboardEntry::Image(image)] = item.entries.as_slice() {
-            self.write_image(image);
-            return;
-        }
-
         let mut filenames = Vec::new();
         let mut text: Option<ClipboardString> = None;
+        let mut image = None;
         for entry in item.entries {
             match entry {
                 ClipboardEntry::ExternalPaths(paths) => {
@@ -193,8 +189,18 @@ impl Pasteboard {
                     }
                 }
                 // Images are only supported as standalone clipboard items.
-                ClipboardEntry::Image(_) => {}
+                ClipboardEntry::Image(entry) => {
+                    image.get_or_insert(entry);
+                }
             }
+        }
+
+        if filenames.is_empty()
+            && text.is_none()
+            && let Some(image) = image
+        {
+            self.write_image(&image);
+            return;
         }
 
         self.inner.clearContents();
@@ -368,6 +374,20 @@ mod tests {
         let after = ClipboardItem::new_string("after".into());
         clipboard.write(after.clone());
         assert_eq!(clipboard.read(), Some(after));
+    }
+
+    #[test]
+    fn several_images_write_the_first() {
+        let clipboard = TestPasteboard::unique();
+        let first = Image::from_bytes(ImageFormat::PNG, vec![1]);
+        let second = Image::from_bytes(ImageFormat::PNG, vec![2]);
+        clipboard.write(ClipboardItem {
+            entries: vec![
+                ClipboardEntry::Image(first.clone()),
+                ClipboardEntry::Image(second),
+            ],
+        });
+        assert_eq!(clipboard.read(), Some(first.into()));
     }
 
     #[test]

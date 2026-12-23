@@ -11,14 +11,19 @@ use gpui::{
     WindowingModes, div, point, prelude::*, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    rc::Rc,
+    time::Duration,
+};
 
 mod compose;
 #[cfg(feature = "x11")]
 mod file_drop;
 
 thread_local! {
-    static LOADED_NEEDLESS_GL: Cell<bool> = const { Cell::new(false) };
+    static NEEDLESS_LIBRARIES: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
 }
 
 #[test]
@@ -34,7 +39,8 @@ fn isolated_display_input_and_clipboard() {
         })
     });
     // Not checked in the app, because a panic there can crash in the Wayland teardown.
-    assert!(!LOADED_NEEDLESS_GL.get(), "loaded GL without a GPU");
+    let libraries = NEEDLESS_LIBRARIES.take();
+    assert!(libraries.is_empty(), "loaded {libraries:?} without a GPU");
 }
 
 async fn exercise_display(cx: &mut AsyncApp) {
@@ -58,7 +64,7 @@ async fn exercise_display(cx: &mut AsyncApp) {
         copy: None,
     })
     .await;
-    LOADED_NEEDLESS_GL.set(loads_gl_without_a_gpu(handle, cx));
+    NEEDLESS_LIBRARIES.set(needless_libraries());
     let image = Image::from_bytes(ImageFormat::PNG, PNG.to_vec());
     let mixed = ClipboardItem {
         entries: vec![image.clone().into(), TEXT.to_owned().into()],
@@ -87,9 +93,13 @@ async fn exercise_display(cx: &mut AsyncApp) {
         }
         #[cfg(feature = "x11")]
         check_oversized_paste(cx).await;
+        #[cfg(feature = "x11")]
+        check_multiple_targets(cx);
         check_selection(cx);
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
+        #[cfg(feature = "x11")]
+        check_failed_dialog(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_held_key(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
@@ -107,20 +117,33 @@ async fn exercise_display(cx: &mut AsyncApp) {
     compose::check(cx).await;
 }
 
-/// Whether GL is loaded for a window that lavapipe draws because there is no GPU. The GL
-/// driver could only offer another software renderer.
-fn loads_gl_without_a_gpu(handle: WindowHandle<Probe>, cx: &mut AsyncApp) -> bool {
-    let specs = handle.update(cx, |_, window, _| window.gpu_specs());
-    let is_software = specs.unwrap().unwrap().is_software_emulated;
-    // Other systems don't have these files.
-    let mapped = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+/// GL and Mesa's Vulkan drivers for GPUs, as far as they are loaded although lavapipe draws the
+/// window because this machine has no GPU. GL could only offer another software renderer.
+fn needless_libraries() -> BTreeSet<String> {
     let mut nodes = std::fs::read_dir("/sys/class/drm")
         .into_iter()
         .flatten()
         .flatten();
     let has_gpu = std::path::Path::new("/dev/dxg").exists()
         || nodes.any(|node| node.file_name().to_string_lossy().starts_with("renderD"));
-    is_software && !has_gpu && mapped.contains("libvulkan_lvp") && mapped.contains("libEGL")
+    // Other systems don't have this file.
+    let mapped = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    if has_gpu || !mapped.contains("libvulkan_lvp") {
+        return BTreeSet::new();
+    }
+    let files = mapped.lines().filter_map(|line| line.rsplit('/').next());
+    // Vulkan loaders before 1.3.234, such as the one of Ubuntu 22.04, can't skip drivers.
+    let loader = files
+        .clone()
+        .find_map(|file| file.strip_prefix("libvulkan.so.1.3.")?.parse::<u32>().ok());
+    let skips_drivers = loader.is_none_or(|version| version >= 234);
+    files
+        .filter(|file| {
+            let is_driver = file.starts_with("libvulkan_") && !file.starts_with("libvulkan_lvp");
+            file.starts_with("libEGL") || skips_drivers && is_driver
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(feature = "x11")]
@@ -160,6 +183,29 @@ fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
             assert_eq!(input(), original);
         })
         .unwrap();
+}
+
+#[cfg(feature = "x11")]
+async fn check_failed_dialog(
+    handle: WindowHandle<Probe>,
+    received: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    // The icon does not fit in an X11 request, so the dialog cannot be created.
+    let icon = gpui::BgraImage::from_bgra(2048, 2048, vec![0; 2048 * 2048 * 4]).unwrap();
+    let options = WindowOptions {
+        kind: gpui::WindowKind::Dialog,
+        icon: Some(std::sync::Arc::new(icon)),
+        ..Default::default()
+    };
+    let dialog = cx
+        .open_window(options, |_, cx| cx.new(|_| gpui::Empty))
+        .await;
+    assert!(dialog.is_err());
+
+    press_keys(handle, &["F8"], cx).await;
+    assert_eq!(received.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(received.next().await, Some(Event::Up("f8".into())));
 }
 
 #[cfg(feature = "x11")]
@@ -342,6 +388,81 @@ async fn check_oversized_paste(cx: &mut AsyncApp) {
 
     cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(TEXT.into())));
     assert_eq!(paste("X11", "UTF8_STRING").await, TEXT.as_bytes());
+}
+
+// Clipboard managers request all targets at once to save the clipboard of an application.
+#[cfg(feature = "x11")]
+fn check_multiple_targets(cx: &mut AsyncApp) {
+    use std::time::Instant;
+    use x11rb::{
+        connection::Connection as _,
+        protocol::{
+            Event as XEvent,
+            xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass},
+        },
+        wrapper::ConnectionExt as _,
+    };
+
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(TEXT.into())));
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let window = connection.generate_id().unwrap();
+    connection
+        .create_window(
+            0,
+            window,
+            connection.setup().roots[screen].root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+    let atom = |name: &str| {
+        let cookie = connection.intern_atom(false, name.as_bytes()).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let multiple = atom("MULTIPLE");
+    let text = atom("UTF8_STRING");
+    let image = atom("image/png");
+    connection
+        .change_property32(
+            PropMode::REPLACE,
+            window,
+            multiple,
+            atom("ATOM_PAIR"),
+            &[image, image, text, text],
+        )
+        .unwrap();
+    let clipboard = atom("CLIPBOARD");
+    let request = |property| {
+        connection
+            .convert_selection(window, clipboard, multiple, property, x11rb::CURRENT_TIME)
+            .unwrap();
+        connection.flush().unwrap();
+        let asked = Instant::now();
+        loop {
+            if let Some(XEvent::SelectionNotify(event)) = connection.poll_for_event().unwrap() {
+                break event.property;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(5), "no answer");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // A request without a list fails alone. The clipboard keeps answering.
+    assert_eq!(request(x11rb::NONE), x11rb::NONE);
+    assert_eq!(request(multiple), multiple, "the request failed");
+
+    let read = |property| {
+        let cookie = connection.get_property(false, window, property, AtomEnum::ANY, 0, 1024);
+        cookie.unwrap().reply().unwrap()
+    };
+    assert_eq!(read(text).value, TEXT.as_bytes());
+    let converted = read(multiple).value32().unwrap().collect::<Vec<_>>();
+    assert_eq!(converted, [x11rb::NONE, image, text, text]);
 }
 
 #[derive(Debug, PartialEq)]

@@ -14,11 +14,12 @@ use super::text_input::TextInputView;
 use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
-    DispatchEventResult, DisplayId, Edges, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowInsets, WindowParams, WindowVisibility, px, size,
+    DispatchEventResult, DisplayId, Edges, GpuSpecs, Modifiers, ModifiersChangedEvent, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration,
+    TextInputStateChange, TouchEvent, TouchId, TouchPhase, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowInsets, WindowParams, WindowVisibility, px,
+    size,
 };
 use gpui_platform_apple::main_thread_marker;
 use gpui_renderer_metal::{Context as MetalContext, MetalRenderer};
@@ -235,6 +236,7 @@ impl std::ops::Deref for IosWindow {
 }
 
 pub(crate) struct IosWindowState {
+    handle: AnyWindowHandle,
     platform: Weak<IosPlatformState>,
     keyboard_observers:
         RefCell<Vec<Retained<objc2::runtime::ProtocolObject<dyn NSObjectProtocol>>>>,
@@ -279,7 +281,8 @@ pub(crate) struct IosWindowState {
     keyboard_dismiss_touch: Cell<Option<KeyboardDismissTouch>>,
     /// Where the back gesture an element claimed started, while it runs.
     back_gesture_start: Cell<Option<Point<Pixels>>>,
-    keyboard_height: Cell<f32>,
+    /// Where the keyboard is, in screen coordinates.
+    keyboard_frame: Cell<CGRect>,
     /// Current mouse position (from touch)
     mouse_position: Cell<Point<Pixels>>,
     /// Current modifiers
@@ -290,7 +293,7 @@ pub(crate) struct IosWindowState {
 impl IosWindow {
     #[allow(deprecated)] // Window construction can precede scene connection.
     pub(super) fn new(
-        _handle: AnyWindowHandle,
+        handle: AnyWindowHandle,
         _params: WindowParams,
         platform: &Rc<IosPlatformState>,
     ) -> anyhow::Result<Self> {
@@ -412,6 +415,7 @@ impl IosWindow {
         view.addSubview(&text_input_view);
 
         let state = IosWindowState {
+            handle,
             platform: Rc::downgrade(platform),
             keyboard_observers: RefCell::default(),
             display_id: Cell::new(IosDisplay::from_screen(window.screen()).id()),
@@ -438,7 +442,7 @@ impl IosWindow {
             insets_changed_callback: CallbackSlot::default(),
             keyboard_dismiss_touch: Cell::new(None),
             back_gesture_start: Cell::new(None),
-            keyboard_height: Cell::new(0.),
+            keyboard_frame: Cell::new(CGRect::ZERO),
             mouse_position: Cell::new(Point::default()),
             modifiers: Cell::new(Modifiers::default()),
             renderer: Mutex::new(renderer),
@@ -464,6 +468,14 @@ impl IosWindow {
 }
 
 impl IosWindowState {
+    pub(super) fn handle(&self) -> AnyWindowHandle {
+        self.handle
+    }
+
+    pub(super) fn is_key_window(&self) -> bool {
+        self.window.isKeyWindow()
+    }
+
     pub(super) fn attach_to_scene(&self, scene: &UIWindowScene) {
         self.window.setWindowScene(Some(scene));
         self.window.makeKeyAndVisible();
@@ -489,14 +501,14 @@ impl IosWindowState {
                     };
                     let frame = frame_value.CGRectValue();
                     if let Some(window) = window.upgrade() {
-                        window.set_keyboard_height(frame.size.height as f32);
+                        window.set_keyboard_frame(frame);
                     }
                 });
 
             let window = Rc::downgrade(self);
             let hide_block = block2::RcBlock::new(move |_notification: NonNull<NSNotification>| {
                 if let Some(window) = window.upgrade() {
-                    window.set_keyboard_height(0.);
+                    window.set_keyboard_frame(CGRect::ZERO);
                 }
             });
 
@@ -519,7 +531,10 @@ impl IosWindowState {
     }
 
     /// Delivers a UIKit touch through GPUI's platform-neutral touch API.
-    fn handle_touch(&self, touch: &UITouch, _event: Option<&UIEvent>) {
+    fn handle_touch(&self, touch: &UITouch, event: Option<&UIEvent>) {
+        if let Some(event) = event {
+            self.update_modifiers(modifiers(event.modifierFlags()));
+        }
         // Only the newest sample is delivered; UIKit's coalesced samples are
         // not replayed.
         let id = touch_id(touch);
@@ -541,6 +556,19 @@ impl IosWindowState {
         self.handle_keyboard_dismiss_touch(&event);
         self.input_callback
             .with(|callback| callback(PlatformInput::Touch(event)));
+    }
+
+    /// Reports modifiers that changed since the last event, which touch events don't carry.
+    fn update_modifiers(&self, modifiers: Modifiers) {
+        if self.modifiers.replace(modifiers) == modifiers {
+            return;
+        }
+        self.input_callback.with(|callback| {
+            callback(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                modifiers,
+                capslock: Capslock { on: false },
+            }))
+        });
     }
 
     /// Delivers one step of a trackpad or mouse-wheel scroll gesture.
@@ -593,7 +621,7 @@ impl IosWindowState {
     }
 
     fn handle_keyboard_dismiss_touch(&self, event: &TouchEvent) {
-        if self.keyboard_height.get() <= 0. {
+        if self.keyboard_height() <= 0. {
             self.keyboard_dismiss_touch.set(None);
             return;
         }
@@ -667,7 +695,7 @@ impl IosWindowState {
                 left: px(left),
             },
             ime: Edges {
-                bottom: px(self.keyboard_height.get()),
+                bottom: px(self.keyboard_height()),
                 ..Default::default()
             },
             corner_radii: self.display_corner_radii(),
@@ -696,12 +724,23 @@ impl IosWindowState {
         self.appearance_changed_callback.with(|callback| callback());
     }
 
-    fn set_keyboard_height(&self, height: f32) {
-        let height = height.max(0.);
-        if (self.keyboard_height.get() - height).abs() <= 0.5 {
+    /// How much of the bottom of the view the keyboard covers.
+    fn keyboard_height(&self) -> f32 {
+        // Without a source window, UIKit converts from screen coordinates.
+        let frame = self
+            .window
+            .convertRect_fromWindow(self.keyboard_frame.get(), None);
+        let frame = self.view.convertRect_fromView(frame, None);
+        covered_height(self.view.bounds(), frame) as f32
+    }
+
+    fn set_keyboard_frame(&self, frame: CGRect) {
+        let previous_height = self.keyboard_height();
+        self.keyboard_frame.set(frame);
+        let height = self.keyboard_height();
+        if (previous_height - height).abs() <= 0.5 {
             return;
         }
-        self.keyboard_height.set(height);
         if height <= 0. {
             self.keyboard_dismiss_touch.set(None);
         }
@@ -788,6 +827,19 @@ impl IosWindowState {
         self.resize_callback
             .with(|callback| callback(new_size, new_scale));
     }
+}
+
+/// The height of `view` below the top of a `keyboard` attached to its bottom edge.
+///
+/// The keyboard can extend past the view, as it does with a hardware keyboard
+/// connected. A floating or split iPad keyboard isn't attached to the edge.
+fn covered_height(view: CGRect, keyboard: CGRect) -> f64 {
+    let (view_max, keyboard_max) = (view.max(), keyboard.max());
+    let beside = keyboard_max.x <= view.origin.x || keyboard.origin.x >= view_max.x;
+    if beside || keyboard_max.y < view_max.y - 0.5 {
+        return 0.;
+    }
+    (view_max.y - keyboard.origin.y).clamp(0., view.size.height)
 }
 
 /// Whether UIKit can resolve corner configurations, which arrived in iOS 26.
@@ -919,7 +971,7 @@ impl PlatformWindow for IosWindow {
     }
 
     fn is_active(&self) -> bool {
-        self.window.isKeyWindow()
+        self.is_key_window()
     }
 
     fn is_hovered(&self) -> bool {
@@ -1010,6 +1062,10 @@ impl PlatformWindow for IosWindow {
 
     fn is_subpixel_rendering_supported(&self) -> bool {
         false
+    }
+
+    fn supports_backdrop_effects(&self) -> bool {
+        self.renderer.lock().supports_backdrop_effects()
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

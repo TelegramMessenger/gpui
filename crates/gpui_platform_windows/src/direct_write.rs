@@ -83,6 +83,7 @@ struct FontInfo {
     font_face: IDWriteFontFace3,
     face_info: FontFaceInfo,
     features: IDWriteTypography,
+    fallback_families: Option<FontFallbacks>,
     fallbacks: Option<IDWriteFontFallback>,
     font_collection: IDWriteFontCollection1,
 }
@@ -358,11 +359,10 @@ impl DirectWriteState {
         excluded: &[FontId],
     ) -> Option<FontId> {
         let base = self.fonts.get(font_id.0)?;
-        let mut text = [0; 2];
-        let len = character.encode_utf16(&mut text).len() as u32;
+        let text = SmallVec::from_slice(character.encode_utf16(&mut [0; 2]));
+        let len = text.len() as u32;
         let source: IDWriteTextAnalysisSource = FallbackAnalysisSource {
             text,
-            len,
             locale: components.locale.clone(),
         }
         .into();
@@ -437,6 +437,7 @@ impl DirectWriteState {
                 face_info: font_face_info(&font_face),
                 font_face,
                 features,
+                fallback_families: None,
                 fallbacks: None,
                 font_collection,
             },
@@ -475,6 +476,7 @@ impl DirectWriteState {
                 face_info: font_face_info(font_face),
                 font_face: font_face.clone(),
                 features,
+                fallback_families: None,
                 fallbacks: None,
                 font_collection,
             },
@@ -725,6 +727,7 @@ impl DirectWriteState {
                 let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
                 let direct_write_features =
                     Self::generate_font_features(factory, features).log_err()?;
+                let fallback_families = fallbacks.clone();
                 let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
                     Self::generate_font_fallbacks(
                         fallbacks,
@@ -740,6 +743,7 @@ impl DirectWriteState {
                     face_info: font_face_info(&font_face),
                     font_face,
                     features: direct_write_features,
+                    fallback_families,
                     fallbacks,
                     font_collection: collection.clone(),
                 };
@@ -859,11 +863,22 @@ impl DirectWriteState {
             self.layout_line_scratch.extend(text.encode_utf16());
             let text_wide = &*self.layout_line_scratch;
 
+            // A text layout has one fallback for all of its text.
+            let runs_share_fallbacks = font_runs.iter().all(|run| {
+                self.fonts[run.font_id.0].fallback_families
+                    == self.fonts[font_runs[0].font_id.0].fallback_families
+            });
+
             let mut utf8_offset = 0usize;
             let mut utf16_offset = 0u32;
             let mut requested_fonts = SmallVec::<[(u32, FontId); 4]>::new();
+            let first_run = &font_runs[0];
+            let shared_font = font_runs.len() > 1
+                && font_runs
+                    .iter()
+                    .all(|run| run.font_id == first_run.font_id && run.len != 0)
+                && font_runs.iter().map(|run| run.len).sum::<usize>() == text.len();
             let text_layout = {
-                let first_run = &font_runs[0];
                 let font_info = &self.fonts[first_run.font_id.0];
                 let collection = &font_info.font_collection;
                 let format: IDWriteTextFormat1 = components
@@ -878,7 +893,7 @@ impl DirectWriteState {
                         &components.locale,
                     )?
                     .cast()?;
-                if let Some(ref fallbacks) = font_info.fallbacks {
+                if runs_share_fallbacks && let Some(ref fallbacks) = font_info.fallbacks {
                     format.SetFontFallback(fallbacks)?;
                 }
                 if let Some(tab_interval) = tab_interval {
@@ -905,12 +920,16 @@ impl DirectWriteState {
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
                 let text_range = DWRITE_TEXT_RANGE {
                     startPosition: utf16_offset,
-                    length: current_text_utf16_length,
+                    length: if shared_font {
+                        text_wide.len() as u32
+                    } else {
+                        current_text_utf16_length
+                    },
                 };
                 layout.SetTypography(&font_info.features, text_range)?;
                 utf16_offset += current_text_utf16_length;
 
-                requested_fonts.push((utf16_offset, first_run.font_id));
+                requested_fonts.push((text_range.length, first_run.font_id));
                 layout
             };
 
@@ -918,8 +937,13 @@ impl DirectWriteState {
             // metrics also cover fallback fonts, so typing a character drawn with a taller
             // fallback font would move the whole line's baseline. DirectWrite puts a font's line
             // gap above the baseline, so the ascent includes it here too.
-            let (ascent, descent) =
+            let metric_runs = if shared_font {
+                &font_runs[..1]
+            } else {
                 font_runs
+            };
+            let (ascent, descent) =
+                metric_runs
                     .iter()
                     .fold((Pixels::ZERO, Pixels::ZERO), |(ascent, descent), run| {
                         let metrics = self.font_metrics(run.font_id);
@@ -945,20 +969,29 @@ impl DirectWriteState {
                     length: current_text_utf16_length,
                 };
                 utf16_offset += current_text_utf16_length;
-                requested_fonts.push((utf16_offset, run.font_id));
-                text_layout.SetFontCollection(collection, text_range)?;
-                text_layout.SetFontFamilyName(&font_info.font_family_h, text_range)?;
+                if !shared_font {
+                    requested_fonts.push((utf16_offset, run.font_id));
+                    text_layout.SetFontCollection(collection, text_range)?;
+                    text_layout.SetFontFamilyName(&font_info.font_family_h, text_range)?;
+                }
                 let font_size = if break_ligatures {
                     font_size.as_f32().next_up()
                 } else {
                     font_size.as_f32()
                 };
-                text_layout.SetFontSize(font_size, text_range)?;
-                text_layout.SetFontStyle(font_info.font_face.GetStyle(), text_range)?;
-                text_layout.SetFontWeight(font_info.font_face.GetWeight(), text_range)?;
-                text_layout.SetTypography(&font_info.features, text_range)?;
+                if !shared_font || break_ligatures {
+                    text_layout.SetFontSize(font_size, text_range)?;
+                }
+                if !shared_font {
+                    text_layout.SetFontStyle(font_info.font_face.GetStyle(), text_range)?;
+                    text_layout.SetFontWeight(font_info.font_face.GetWeight(), text_range)?;
+                    text_layout.SetTypography(&font_info.features, text_range)?;
+                }
 
                 break_ligatures = !break_ligatures;
+            }
+            if !runs_share_fallbacks {
+                self.set_fallback_fonts(components, &text_layout, text, font_runs)?;
             }
 
             self.index_converter.reset(text);
@@ -991,6 +1024,83 @@ impl DirectWriteState {
                 len: text.len(),
             })
         }
+    }
+
+    /// Sets the fonts of the characters that the fonts of `font_runs` lack, each from the
+    /// fallbacks of its own run.
+    fn set_fallback_fonts(
+        &self,
+        components: &DirectWriteComponents,
+        layout: &IDWriteTextLayout,
+        text: &str,
+        font_runs: &[FontRun],
+    ) -> Result<()> {
+        let source: IDWriteTextAnalysisSource = FallbackAnalysisSource {
+            text: self.layout_line_scratch.iter().copied().collect(),
+            locale: components.locale.clone(),
+        }
+        .into();
+        let mut utf8_offset = 0;
+        let mut position = 0;
+        for run in font_runs {
+            let run_text = &text[utf8_offset..utf8_offset + run.len];
+            utf8_offset += run.len;
+            let run_end = position + run_text.encode_utf16().count() as u32;
+            let base = &self.fonts[run.font_id.0];
+            let Some(fallbacks) = &base.fallbacks else {
+                position = run_end;
+                continue;
+            };
+            // SAFETY: The source owns the UTF-16 text of the whole line and the locale. All COM
+            // inputs are live, the out pointers are valid for the calls, and the ranges are
+            // within the text of `layout`.
+            unsafe {
+                let base_reference = base.font_face.GetFontFaceReference()?;
+                while position < run_end {
+                    let mut mapped_length = 0;
+                    let mut mapped_font = None;
+                    let mut scale = 1.0;
+                    fallbacks.MapCharacters(
+                        &source,
+                        position,
+                        run_end - position,
+                        &base.font_collection,
+                        &base.font_family_h,
+                        base.font_face.GetWeight(),
+                        base.font_face.GetStyle(),
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        &mut mapped_length,
+                        &mut mapped_font,
+                        &mut scale,
+                    )?;
+                    if mapped_length == 0 {
+                        break;
+                    }
+                    let range = DWRITE_TEXT_RANGE {
+                        startPosition: position,
+                        length: mapped_length,
+                    };
+                    position += mapped_length;
+                    // Only the system's fallbacks, which the layout uses anyway, scale fonts.
+                    let Some(font) = mapped_font.filter(|_| scale == 1.0) else {
+                        continue;
+                    };
+                    let reference = font.cast::<IDWriteFont3>()?.GetFontFaceReference()?;
+                    if reference.Equals(&base_reference).as_bool() {
+                        continue;
+                    }
+                    let family = font.GetFontFamily()?;
+                    let family_name = get_name(family.GetFamilyNames()?, &components.locale)?;
+                    layout.SetFontCollection(&family.GetFontCollection()?, range)?;
+                    layout.SetFontFamilyName(&HSTRING::from(family_name), range)?;
+                    layout.SetFontWeight(font.GetWeight(), range)?;
+                    layout.SetFontStyle(font.GetStyle(), range)?;
+                    layout.SetFontStretch(font.GetStretch(), range)?;
+                }
+            }
+            position = run_end;
+        }
+        Ok(())
     }
 
     /// Returns the width and the glyphs of a layout whose fonts are set.
@@ -2364,9 +2474,14 @@ impl FontFileKey {
 
 #[implement(IDWriteTextAnalysisSource)]
 struct FallbackAnalysisSource {
-    text: [u16; 2],
-    len: u32,
+    text: SmallVec<[u16; 2]>,
     locale: HSTRING,
+}
+
+impl FallbackAnalysisSource {
+    fn len(&self) -> u32 {
+        self.text.len() as u32
+    }
 }
 
 #[allow(non_snake_case)]
@@ -2377,7 +2492,7 @@ impl IDWriteTextAnalysisSource_Impl for FallbackAnalysisSource_Impl {
         text: *mut *mut u16,
         length: *mut u32,
     ) -> windows::core::Result<()> {
-        let len = self.len.saturating_sub(position);
+        let len = self.len().saturating_sub(position);
         let start = if len == 0 {
             ptr::null_mut()
         } else {
@@ -2392,7 +2507,7 @@ impl IDWriteTextAnalysisSource_Impl for FallbackAnalysisSource_Impl {
         text: *mut *mut u16,
         length: *mut u32,
     ) -> windows::core::Result<()> {
-        let (start, len) = if position == 0 || position > self.len {
+        let (start, len) = if position == 0 || position > self.len() {
             (ptr::null_mut(), 0)
         } else {
             (self.text.as_ptr().cast_mut(), position)
@@ -2414,7 +2529,7 @@ impl IDWriteTextAnalysisSource_Impl for FallbackAnalysisSource_Impl {
             locale,
             length,
             self.locale.as_ptr().cast_mut(),
-            self.len.saturating_sub(position),
+            self.len().saturating_sub(position),
         )
     }
 
@@ -2428,7 +2543,7 @@ impl IDWriteTextAnalysisSource_Impl for FallbackAnalysisSource_Impl {
             return Err(Error::from_hresult(E_POINTER));
         }
         // SAFETY: DirectWrite supplies writable storage for this out parameter.
-        unsafe { length.write(self.len.saturating_sub(position)) };
+        unsafe { length.write(self.len().saturating_sub(position)) };
         substitution.write(None)
     }
 }
@@ -2862,6 +2977,40 @@ mod tests {
                 .is_some_and(|glyph| glyph != GlyphId(0))
         );
         assert_eq!(system.fallback_font(base, character, &[fallback]), None);
+        Ok(())
+    }
+
+    #[test]
+    fn styled_runs_keep_their_font_features_after_a_surrogate_pair() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../gpui/test_fonts/GpuiTestFeatures.ttf"
+        ))])?;
+        let font = gpui::font("GpuiTestFeatures");
+        let plain = fonts.font_id(&font)?;
+        let styled = fonts.font_id(&Font {
+            features: gpui::FontFeatures::new([("ss01".parse()?, 1)]),
+            ..font
+        })?;
+        let text = "k😀kkk";
+        let glyphs = |font_id: gpui::FontId, lengths: &[usize]| {
+            let runs = lengths
+                .iter()
+                .map(|&len| FontRun { font_id, len })
+                .collect::<Vec<_>>();
+            let line = fonts.layout_line(text, px(16.), &runs);
+            line.runs
+                .iter()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|glyph| (glyph.index, glyph.id, run.font_id))
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = glyphs(styled, &[text.len()]);
+        assert_ne!(expected[0].1, glyphs(plain, &[text.len()])[0].1);
+        assert_eq!(glyphs(styled, &[1, "😀".len(), 1, 1, 1]), expected);
         Ok(())
     }
 

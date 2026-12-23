@@ -27,6 +27,8 @@ const NOTO_ARABIC: &[u8] =
     include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf");
 const NOTO_HEBREW: &[u8] =
     include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
+const NOTO_DEVANAGARI: &[u8] =
+    include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansDevanagari-Regular.ttf");
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
 const LILEX_BOLD: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf");
 const FEATURES_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf");
@@ -137,6 +139,29 @@ fn typographic_bounds_follow_the_outline_not_the_advance() -> Result<()> {
             gpui::size(0., 0.)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn space_has_empty_raster_bounds() -> Result<()> {
+    let system = text_system_with_ibm_plex()?;
+    let font_id = system.font_id(&font("IBM Plex Sans"))?;
+    let params = RenderGlyphParams {
+        font_id,
+        glyph_id: system
+            .glyph_for_char(font_id, ' ')
+            .context("missing space")?,
+        font_size: px(16.),
+        scale_factor: 2.,
+        subpixel_variant: Default::default(),
+        is_emoji: false,
+        subpixel_rendering: false,
+        dilation: 0,
+    };
+    assert_eq!(
+        system.glyph_raster_bounds(&params)?,
+        gpui::Bounds::default()
+    );
     Ok(())
 }
 
@@ -515,6 +540,33 @@ fn shape_text_with_mixed_direction_paragraphs() -> Result<()> {
 }
 
 #[test]
+fn shape_text_shapes_across_a_background_change() -> Result<()> {
+    let text_system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+    let window_text_system = WindowTextSystem::new(text_system);
+    let run = |len, background_color| TextRun {
+        len,
+        font: font("Lilex"),
+        background_color,
+        ..Default::default()
+    };
+    let glyphs = |runs: &[TextRun]| -> Result<Vec<GlyphId>> {
+        let lines = window_text_system.shape_text("->".into(), px(16.), runs, None, None)?;
+        Ok(lines[0]
+            .runs()
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.id))
+            .collect())
+    };
+
+    assert_eq!(
+        glyphs(&[run(1, None), run(1, Some(Default::default()))])?,
+        glyphs(&[run(2, None)])?
+    );
+    Ok(())
+}
+
+#[test]
 fn proportional_wrapping_and_end_truncation_agree() -> Result<()> {
     use gpui::{IndentAdjustment, LineFragment, TruncateFrom};
 
@@ -551,6 +603,54 @@ fn proportional_wrapping_and_end_truncation_agree() -> Result<()> {
         .map(|boundary| boundary.ix)
         .collect::<Vec<_>>();
     assert_eq!(breaks, [2, 3]);
+    Ok(())
+}
+
+/// A vowel sign reshapes its consonant, so the pair is narrower than its two characters alone.
+#[test]
+fn wrapping_and_truncation_measure_combined_characters_as_shaped() -> Result<()> {
+    use gpui::{IndentAdjustment, LineFragment, TruncateFrom};
+
+    let text_system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_DEVANAGARI)])?;
+    let window_text_system = WindowTextSystem::new(text_system.clone());
+    let syllable = "नि";
+    let text: SharedString = syllable.repeat(20).into();
+    let font = font("Noto Sans Devanagari");
+    let size = px(16.);
+    let runs = [TextRun {
+        len: text.len(),
+        font: font.clone(),
+        ..Default::default()
+    }];
+    let shaped = window_text_system.shape_line(text.clone(), size, &runs, None);
+    let syllable_width = shaped.width() / 20.;
+    let width = syllable_width * 10.5;
+    let mut wrapper = text_system.line_wrapper(font, size);
+
+    let shaped = window_text_system.shape_text(text.clone(), size, &runs, Some(width), None)?;
+    assert_eq!(shaped[0].row_count(), 2);
+    let breaks = wrapper
+        .wrap_line(
+            &[LineFragment::text(&text)],
+            width,
+            IndentAdjustment::NoIndent,
+        )
+        .map(|boundary| boundary.ix)
+        .collect::<Vec<_>>();
+    assert_eq!(breaks, [syllable.len() * 10]);
+
+    for truncate_from in [TruncateFrom::Start, TruncateFrom::End, TruncateFrom::Middle] {
+        let (truncated, truncated_runs) =
+            wrapper.truncate_line(text.clone(), width, "…", &runs, truncate_from);
+        let shaped = window_text_system.shape_line(truncated, size, &truncated_runs, None);
+        assert!(
+            shaped.width() <= width && shaped.width() > width - syllable_width * 2.,
+            "{truncate_from:?}: {:?} is {} wide in {width}",
+            shaped.text,
+            shaped.width(),
+        );
+    }
     Ok(())
 }
 
@@ -2152,6 +2252,55 @@ fn fallback_fonts_shape_characters_only_a_heavier_face_covers() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn each_run_of_a_line_uses_the_fallbacks_of_its_own_font() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(VARIABLE_FONT),
+        Cow::Borrowed(LILEX),
+        Cow::Borrowed(FALLBACK_REGULAR),
+        Cow::Borrowed(FALLBACK_BOLD),
+    ])?;
+    let font_falling_back_to = |family: &str| {
+        text_system.font_id(&Font {
+            weight: FontWeight::BOLD,
+            fallbacks: Some(FontFallbacks::from_fonts(vec![family.into()])),
+            ..font("GpuiTestVariable")
+        })
+    };
+    let without_fallbacks = text_system.font_id(&Font {
+        weight: FontWeight::BOLD,
+        ..font("GpuiTestVariable")
+    })?;
+    let to_lilex = font_falling_back_to("Lilex")?;
+    let to_test_fallback = font_falling_back_to("GpuiTestFallback")?;
+    let glyph_for_x = |font_id| {
+        let layout = text_system.layout_line("x", px(16.), &[FontRun { font_id, len: 1 }]);
+        shaped_glyph_at(&*text_system, &layout, 0)
+    };
+    assert_ne!(glyph_for_x(to_lilex), glyph_for_x(to_test_fallback));
+
+    for fonts in [
+        [without_fallbacks, to_lilex, to_test_fallback],
+        [to_test_fallback, without_fallbacks, to_lilex],
+        [to_lilex, to_test_fallback, without_fallbacks],
+    ] {
+        let layout = text_system.layout_line(
+            "xxx",
+            px(16.),
+            &fonts.map(|font_id| FontRun { font_id, len: 1 }),
+        );
+        for (index, font_id) in fonts.into_iter().enumerate() {
+            assert_eq!(
+                shaped_glyph_at(&*text_system, &layout, index),
+                glyph_for_x(font_id),
+                "run {index} of {fonts:?} falls back as it does on a line of its own"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A font that lacks the requested weight falls back to the face of that weight.
 ///
 /// CoreText picks fallback faces for the weight of the face that was matched instead, so this
@@ -2537,6 +2686,43 @@ fn color_glyphs_are_shaped_as_emoji() -> Result<()> {
         })
     };
     assert!(!raster_bounds('A')?.is_empty(), "'A' has a color glyph");
+    Ok(())
+}
+
+/// The polychrome atlas holds straight alpha, so a partly covered pixel keeps the color of its
+/// layer.
+#[test]
+fn color_glyphs_keep_their_color_at_antialiased_edges() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(COLOR_FONT)])?;
+    let font_id = text_system.font_id(&font("GpuiTestColor"))?;
+    let params = RenderGlyphParams {
+        font_id,
+        glyph_id: text_system
+            .glyph_for_char(font_id, 'A')
+            .context("no glyph for 'A'")?,
+        font_size: px(16.),
+        subpixel_variant: Default::default(),
+        scale_factor: 1.,
+        is_emoji: true,
+        subpixel_rendering: false,
+        dilation: 0,
+    };
+    let bounds = text_system.glyph_raster_bounds(&params)?;
+    let (_, pixels) = text_system.rasterize_glyph(&params, bounds)?;
+
+    // The glyph is one red square whose sides fall between pixels.
+    let edges = pixels
+        .chunks_exact(4)
+        .filter(|pixel| (1..=230).contains(&pixel[3]))
+        .collect::<Vec<_>>();
+    assert!(!edges.is_empty());
+    for pixel in edges {
+        assert!(
+            matches!(pixel, [0, 0, 254..=255, _]),
+            "expected straight red in BGRA, got {pixel:?}"
+        );
+    }
     Ok(())
 }
 

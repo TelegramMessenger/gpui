@@ -631,10 +631,10 @@ pub trait Styled: Sized {
     /// [Docs](https://tailwindcss.com/docs/text-decoration-line#underling-text)
     fn underline(mut self) -> Self {
         let style = self.text_style();
-        style.underline = Some(UnderlineStyle {
-            thickness: px(1.),
-            ..Default::default()
-        });
+        let underline = style.underline.get_or_insert_with(Default::default);
+        if underline.thickness == px(0.) {
+            underline.thickness = px(1.);
+        }
         self
     }
 
@@ -757,7 +757,8 @@ pub trait Styled: Sized {
         text_style.font_features = Some(features);
         text_style.font_weight = Some(weight);
         text_style.font_style = Some(style);
-        text_style.font_fallbacks = fallbacks;
+        // An unset refinement would keep the fallbacks of the parent's font.
+        text_style.font_fallbacks = Some(fallbacks.unwrap_or_default());
 
         self
     }
@@ -935,8 +936,8 @@ pub trait Styled: Sized {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Context, Div, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window,
-        div, point, prelude::*, px, size,
+        Context, Div, IntoElement, Modifiers, Render, StyleRefinement, TestAppContext,
+        VisualTestContext, Window, div, point, prelude::*, px, red, size,
     };
 
     struct Link;
@@ -954,6 +955,27 @@ mod tests {
 
     fn underline_count(cx: &mut VisualTestContext) -> usize {
         cx.update(|window, _| window.rendered_frame.scene.underlines.len())
+    }
+
+    #[test]
+    fn underline_keeps_the_decoration_set_before_it() {
+        let mut before = StyleRefinement::default()
+            .text_decoration_wavy()
+            .text_decoration_2()
+            .text_decoration_color(red())
+            .underline();
+        let mut after = StyleRefinement::default()
+            .underline()
+            .text_decoration_wavy()
+            .text_decoration_2()
+            .text_decoration_color(red());
+        assert_eq!(before.text_style().underline, after.text_style().underline);
+
+        let mut plain = StyleRefinement::default()
+            .text_decoration_none()
+            .underline();
+        let underline = plain.text_style().underline.unwrap();
+        assert_eq!(underline.thickness, px(1.));
     }
 
     #[gpui::test]
@@ -1007,6 +1029,30 @@ mod tests {
         });
 
         assert_eq!(underline_count(cx), 1);
+    }
+
+    #[gpui::test]
+    fn font_replaces_inherited_fallbacks(cx: &mut TestAppContext) {
+        use crate::{FontFallbacks, canvas, font};
+        use std::{cell::RefCell, rc::Rc};
+
+        let cx = cx.add_empty_window();
+        let mut parent_font = font("Parent");
+        parent_font.fallbacks = Some(FontFallbacks::from_fonts(vec!["Fallback".into()]));
+        let child_font = font("Child");
+        let drawn_font = Rc::new(RefCell::new(None));
+
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            let drawn_font = drawn_font.clone();
+            div()
+                .font(parent_font)
+                .child(div().font(child_font.clone()).child(canvas(
+                    move |_, window, _| *drawn_font.borrow_mut() = Some(window.text_style().font()),
+                    |_, _, _, _| {},
+                )))
+        });
+
+        assert_eq!(drawn_font.take(), Some(child_font));
     }
 
     #[gpui::test]

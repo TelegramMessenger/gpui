@@ -233,6 +233,18 @@ define_class!(
         fn autocorrection_type(&self) -> UITextAutocorrectionType {
             if self.ivars().configuration.borrow().autocorrect { UITextAutocorrectionType::Yes } else { UITextAutocorrectionType::No }
         }
+        #[unsafe(method(smartQuotesType))]
+        fn smart_quotes_type(&self) -> UITextSmartQuotesType {
+            if self.ivars().configuration.borrow().autocorrect { UITextSmartQuotesType::Default } else { UITextSmartQuotesType::No }
+        }
+        #[unsafe(method(smartDashesType))]
+        fn smart_dashes_type(&self) -> UITextSmartDashesType {
+            if self.ivars().configuration.borrow().autocorrect { UITextSmartDashesType::Default } else { UITextSmartDashesType::No }
+        }
+        #[unsafe(method(smartInsertDeleteType))]
+        fn smart_insert_delete_type(&self) -> UITextSmartInsertDeleteType {
+            if self.ivars().configuration.borrow().autocorrect { UITextSmartInsertDeleteType::Default } else { UITextSmartInsertDeleteType::No }
+        }
         #[unsafe(method(autocapitalizationType))]
         fn autocapitalization_type(&self) -> UITextAutocapitalizationType {
             match self.ivars().configuration.borrow().autocapitalize {
@@ -1058,6 +1070,47 @@ pub(super) mod tests {
         }
     );
 
+    fn smart_punctuation_follows_autocorrect(view: &TextInputView) {
+        let smart_types = || {
+            for selector in [
+                sel!(smartQuotesType),
+                sel!(smartDashesType),
+                sel!(smartInsertDeleteType),
+            ] {
+                assert!(
+                    view.respondsToSelector(selector),
+                    "UIKit substitutes punctuation by default without {selector}"
+                );
+            }
+            (
+                view.smartQuotesType(),
+                view.smartDashesType(),
+                view.smartInsertDeleteType(),
+            )
+        };
+        assert_eq!(
+            smart_types(),
+            (
+                UITextSmartQuotesType::No,
+                UITextSmartDashesType::No,
+                UITextSmartInsertDeleteType::No
+            )
+        );
+        view.set_configuration(&TextInputConfiguration {
+            autocorrect: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            smart_types(),
+            (
+                UITextSmartQuotesType::Default,
+                UITextSmartDashesType::Default,
+                UITextSmartInsertDeleteType::Default
+            )
+        );
+        view.set_configuration(&TextInputConfiguration::default());
+    }
+
     #[allow(
         dead_code,
         reason = "called by the main-thread integration-test harness"
@@ -1081,6 +1134,7 @@ pub(super) mod tests {
         assert_eq!(composed_character_range(&text, 6), Some(5..16));
         assert_eq!(composed_character_range(&text, 16), None);
 
+        smart_punctuation_follows_autocorrect(&view);
         view.set_window(std::rc::Weak::new());
         assert!(!view.canBecomeFirstResponder());
         view.set_keyboard_visible(true);

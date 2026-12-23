@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use resvg::tiny_skia::Pixmap;
 use smallvec::SmallVec;
 use std::{
-    hash::Hash,
+    hash::{DefaultHasher, Hash, Hasher},
     path::Path,
     sync::{
         Arc, LazyLock,
@@ -59,21 +59,32 @@ pub struct ParsedSvg {
 
 #[derive(Clone, Copy)]
 pub(crate) enum SvgContent<'a> {
-    Embedded,
+    Embedded(&'a SharedString),
     Bytes(&'a [u8]),
-    Parsed(&'a ParsedSvg),
+    Parsed {
+        document: &'a ParsedSvg,
+        atlas_path: &'a SharedString,
+    },
 }
 
 impl SvgContent<'_> {
-    pub(crate) fn atlas_path(self, path: &SharedString) -> SharedString {
+    pub(crate) fn atlas_path(self) -> SharedString {
         // Keep ordinary asset paths allocation-free, but escape the namespace
         // reserved for generated keys even when the asset name is itself a key.
         match self {
-            Self::Embedded if path.starts_with("__") => format!("__embedded_svg__{path}").into(),
-            Self::Bytes(_) if !path.starts_with("__binary_svg__") => {
-                format!("__bytes_svg__{path}").into()
+            Self::Embedded(path) if path.starts_with("__") => {
+                format!("__embedded_svg__{path}").into()
             }
-            Self::Embedded | Self::Bytes(_) | Self::Parsed(_) => path.clone(),
+            Self::Embedded(path) => path.clone(),
+            Self::Bytes(data) => {
+                let mut hasher = DefaultHasher::new();
+                data.hash(&mut hasher);
+                format!("__binary_svg__{}", hasher.finish()).into()
+            }
+            Self::Parsed {
+                atlas_path,
+                document: _,
+            } => atlas_path.clone(),
         }
     }
 }
@@ -271,13 +282,12 @@ impl SvgRenderer {
 
     pub(crate) fn with_svg<T>(
         &self,
-        path: &str,
         content: SvgContent<'_>,
         f: impl FnOnce(&ParsedSvg) -> Result<T>,
     ) -> Result<Option<T>> {
         let parsed;
         let svg = match content {
-            SvgContent::Embedded => {
+            SvgContent::Embedded(path) => {
                 let Some(bytes) = self.asset_source.load(path)? else {
                     return Ok(None);
                 };
@@ -288,7 +298,10 @@ impl SvgRenderer {
                 parsed = self.parse_svg(bytes)?;
                 &parsed
             }
-            SvgContent::Parsed(svg) => svg,
+            SvgContent::Parsed {
+                document,
+                atlas_path: _,
+            } => document,
         };
         f(svg).map(Some)
     }

@@ -99,10 +99,10 @@ impl WindowsWindowInner {
             WM_NCLBUTTONDBLCLK | WM_NCLBUTTONDOWN => {
                 self.handle_nc_mouse_down_msg(handle, MouseButton::Left, wparam, lparam)
             }
-            WM_NCRBUTTONDOWN => {
+            WM_NCRBUTTONDBLCLK | WM_NCRBUTTONDOWN => {
                 self.handle_nc_mouse_down_msg(handle, MouseButton::Right, wparam, lparam)
             }
-            WM_NCMBUTTONDOWN => {
+            WM_NCMBUTTONDBLCLK | WM_NCMBUTTONDOWN => {
                 self.handle_nc_mouse_down_msg(handle, MouseButton::Middle, wparam, lparam)
             }
             WM_NCLBUTTONUP => {
@@ -205,6 +205,8 @@ impl WindowsWindowInner {
                 .callbacks
                 .request_frame
                 .set(Some(restore_from_minimized));
+            // The display may have changed while the window was minimized.
+            self.refit_fullscreen_window();
         }
 
         self.handle_size_change(should_resize_renderer);
@@ -582,10 +584,7 @@ impl WindowsWindowInner {
             CaptionButtonPress::Idle
         };
 
-        let click_count = match nc_hit {
-            Some(_) => 1,
-            None => self.state.click_state.current_count.get(),
-        };
+        let click_count = self.state.click_state.current_count.get();
         let logical_position = logical_point(
             position.x as f32,
             position.y as f32,
@@ -1099,7 +1098,33 @@ impl WindowsWindowInner {
         }
     }
 
+    // Windows keeps a fullscreen window's size when the display under it changes resolution.
+    fn refit_fullscreen_window(self: &Rc<Self>) {
+        let this = self.clone();
+        self.resources
+            .executor
+            .spawn(async move {
+                // SAFETY: The window is not destroyed, so its HWND is live on this thread.
+                if this.destroyed.get()
+                    || !this.state.is_fullscreen()
+                    || unsafe { IsIconic(this.hwnd) }.as_bool()
+                {
+                    return;
+                }
+                // SAFETY: As above.
+                let monitor = unsafe { MonitorFromWindow(this.hwnd, MONITOR_DEFAULTTONEAREST) };
+                get_monitor_info(monitor)
+                    .and_then(|info| {
+                        this.state
+                            .place_rect(info.monitorInfo.rcMonitor, SWP_FRAMECHANGED)
+                    })
+                    .log_err();
+            })
+            .detach();
+    }
+
     fn handle_display_change_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
+        self.refit_fullscreen_window();
         let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
         if new_monitor.is_invalid() {
             log::error!("No monitor detected!");
@@ -1412,8 +1437,9 @@ impl WindowsWindowInner {
                 position.y as f32,
                 self.state.scale_factor.get(),
             );
+            let click_count = self.state.click_state.current_count.get();
             if self
-                .dispatch_mouse_up(button, position, 1)
+                .dispatch_mouse_up(button, position, click_count)
                 .is_none_or(|result| result.propagate && !result.default_prevented)
             {
                 self.request_window_menu(lparam);

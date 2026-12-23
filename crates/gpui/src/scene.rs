@@ -12,7 +12,7 @@ pub use composite::{CompositeImage, max_channel_delta};
 pub use painted_frame::PaintedFrame;
 
 use bounds_tree::BoundsTree;
-use gpui_util::canonical_float_bits;
+use gpui_util::{canonical_float_bits, collections::FxHashSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -99,13 +99,13 @@ const SCENE_BUFFER_SHRINK_FRAMES: u32 = 64;
 const MAX_IDLE_SCENE_BUFFER_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Default)]
-pub(super) struct BufferRetention {
+pub(crate) struct BufferRetention {
     low_usage_frames: u32,
     peak_low_len: usize,
 }
 
 impl BufferRetention {
-    pub(super) fn shrink_target(
+    pub(crate) fn shrink_target(
         &mut self,
         used: usize,
         capacity: usize,
@@ -134,10 +134,24 @@ impl BufferRetention {
     }
 }
 
-pub(super) fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
+pub(crate) fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
     debug_assert!(vec.is_empty());
     if let Some(target) = retention.shrink_target(used, vec.capacity(), size_of::<T>()) {
         vec.shrink_to(target);
+    }
+}
+
+pub(crate) fn shrink_map<K, V, S>(
+    map: &mut std::collections::HashMap<K, V, S>,
+    retention: &mut BufferRetention,
+    used: usize,
+) where
+    K: Eq + std::hash::Hash,
+    S: std::hash::BuildHasher,
+{
+    debug_assert!(map.is_empty());
+    if let Some(target) = retention.shrink_target(used, map.capacity(), size_of::<(K, V)>()) {
+        map.shrink_to(target);
     }
 }
 
@@ -171,7 +185,7 @@ struct SceneRetention {
     layer_primitives: BufferRetention,
     layer_stack: BufferRetention,
     layers: BufferRetention,
-    native_view_paint_order: BufferRetention,
+    native_view_overflow: BufferRetention,
     shadows: BufferRetention,
     quads: BufferRetention,
     paths: BufferRetention,
@@ -193,9 +207,7 @@ pub struct Scene {
     primitive_bounds: BoundsTree,
     layer_stack: Vec<usize>,
     layers: VecDeque<Layer>,
-    /// First-seen `(NativeViewId, HitboxId)` pairs in exact paint order, used by
-    /// `keep_first_painted_native_views` when a native view is painted more than once.
-    native_view_paint_order: SmallVec<[(NativeViewId, HitboxId); 4]>,
+    painted_native_views: PaintedNativeViews,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<PaintedPath>,
@@ -277,8 +289,7 @@ impl Scene {
             || !self.animations.is_empty()
             || !self.layer_primitives.is_empty()
             || !self.layers.is_empty()
-            || !self.layer_stack.is_empty()
-            || !self.native_view_paint_order.is_empty();
+            || !self.layer_stack.is_empty();
 
         self.has_activity = false;
         self.culled_primitives = 0;
@@ -294,7 +305,6 @@ impl Scene {
         let layer_primitives_used = peaks.layer_primitives.max(self.layer_primitives.len());
         let layer_stack_used = peaks.layer_stack.max(self.layer_stack.len());
         let layers_used = peaks.layers.max(self.layers.len());
-        let native_view_order_used = self.native_view_paint_order.len();
         let shadows_used = peaks.shadows.max(self.shadows.len());
         let quads_used = peaks.quads.max(self.quads.len());
         let paths_used = peaks.paths.max(self.paths.len());
@@ -314,19 +324,8 @@ impl Scene {
             layer_primitives_used,
         );
 
-        self.native_view_paint_order.clear();
-        if self.native_view_paint_order.spilled()
-            && let Some(target) = self.retention.native_view_paint_order.shrink_target(
-                native_view_order_used,
-                self.native_view_paint_order.capacity(),
-                size_of::<(NativeViewId, HitboxId)>(),
-            )
-        {
-            self.native_view_paint_order.shrink_to_fit();
-            if target > self.native_view_paint_order.inline_size() {
-                self.native_view_paint_order.reserve_exact(target);
-            }
-        }
+        self.painted_native_views
+            .clear(&mut self.retention.native_view_overflow);
 
         self.primitive_bounds.clear();
 
@@ -406,16 +405,11 @@ impl Scene {
 
     #[cfg(test)]
     fn allocated_bytes(&self) -> usize {
-        let native_view_order_bytes = if self.native_view_paint_order.spilled() {
-            self.native_view_paint_order.capacity() * size_of::<(NativeViewId, HitboxId)>()
-        } else {
-            0
-        };
         self.layer_primitives.capacity() * size_of::<Primitive>()
             + self.primitive_bounds.allocated_bytes()
             + self.layer_stack.capacity() * size_of::<usize>()
             + self.layers.capacity() * size_of::<Layer>()
-            + native_view_order_bytes
+            + self.painted_native_views.overflow.capacity() * size_of::<NativeViewId>()
             + self.shadows.capacity() * size_of::<Shadow>()
             + self.quads.capacity() * size_of::<Quad>()
             + self.paths.capacity() * size_of::<PaintedPath>()
@@ -655,16 +649,12 @@ impl Scene {
             return false;
         }
 
-        let kind = primitive.kind();
-        if let Primitive::NativeView(native_view) = primitive.as_ref()
-            && !self
-                .native_view_paint_order
-                .iter()
-                .any(|(id, _)| *id == native_view.id)
+        if let Primitive::NativeView(view) = primitive.as_ref()
+            && !self.painted_native_views.insert(view.id)
         {
-            self.native_view_paint_order
-                .push((native_view.id, native_view.hitbox_id));
+            return false;
         }
+        let kind = primitive.kind();
         if let Some(&layer) = self.layer_stack.last() {
             let layer = &mut self.layers[layer];
             layer.bounds = layer.bounds.join(&clipped_bounds);
@@ -697,20 +687,19 @@ impl Scene {
             return false;
         }
         let mut primitive = primitive.into_owned();
-        self.apply_nested_clip(&mut primitive);
+        if !self.apply_nested_clip(&mut primitive) {
+            self.record_culled_primitive();
+            return false;
+        }
         let clipped_bounds = bounds.intersect(&primitive.content_mask().bounds);
+        if let Primitive::NativeView(view) = &primitive
+            && !self.painted_native_views.insert(view.id)
+        {
+            return false;
+        }
         self.record_composite_content(clipped_bounds);
 
         let kind = primitive.kind();
-        if let Primitive::NativeView(native_view) = &primitive
-            && !self
-                .native_view_paint_order
-                .iter()
-                .any(|(id, _)| *id == native_view.id)
-        {
-            self.native_view_paint_order
-                .push((native_view.id, native_view.hitbox_id));
-        }
         if let Some(&layer) = self.layer_stack.last() {
             let layer = &mut self.layers[layer];
             layer.bounds = layer.bounds.join(&clipped_bounds);
@@ -864,7 +853,6 @@ impl Scene {
         self.surfaces.sort_by_key(|surface| surface.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
-        self.keep_first_painted_native_views();
         self.frame_peaks.shadows = self.frame_peaks.shadows.max(self.shadows.len());
         self.frame_peaks.quads = self.frame_peaks.quads.max(self.quads.len());
         self.frame_peaks.paths = self.frame_peaks.paths.max(self.paths.len());
@@ -1104,27 +1092,6 @@ impl Scene {
         );
 
         self.culled_primitives = self.culled_primitives.saturating_add(culled);
-    }
-
-    /// Drops every occurrence of a native view but the one painted first,
-    /// because a platform view can only be in one place.
-    ///
-    /// That is the occurrence whose hitbox takes the view's mouse input. It
-    /// isn't always the first in the drawing order, which depends on what each
-    /// occurrence overlaps.
-    fn keep_first_painted_native_views(&mut self) {
-        let native_views = &self.native_views;
-        let is_repeated = native_views.iter().enumerate().any(|(index, native_view)| {
-            native_views[..index]
-                .iter()
-                .any(|earlier| earlier.id == native_view.id)
-        });
-        if !is_repeated {
-            return;
-        }
-        let first_painted = &self.native_view_paint_order;
-        self.native_views
-            .retain(|native_view| first_painted.contains(&(native_view.id, native_view.hitbox_id)));
     }
 
     /// Whether any backdrop effect is in the scene.
@@ -2154,6 +2121,19 @@ impl PaintCustom {
         self.data.downcast_ref()
     }
 
+    /// Narrows where an effect may draw, and leaves what it may read. Returns
+    /// whether it can still draw, or `None` if this isn't an effect.
+    fn clip_effect(&mut self, clip: Bounds<ScaledPixels>) -> Option<bool> {
+        let placed = self.effect()?;
+        let clip = ContentMask {
+            bounds: placed.clip.bounds.intersect(&clip),
+        };
+        let effect = placed.effect.clone();
+        let visible = !effect.bounds.intersect(&clip.bounds).is_empty();
+        self.data = Rc::new(PlacedEffect { effect, clip });
+        Some(visible)
+    }
+
     pub fn scissor(&self, width: u32, height: u32) -> Option<[u32; 4]> {
         let clip = self.bounds.intersect(&self.content_mask.bounds);
         let x = clip.origin.x.0.round() as u32;
@@ -2219,6 +2199,37 @@ impl NativeViewId {
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(id: u64) -> Self {
         Self(id)
+    }
+}
+
+/// A platform view can only appear once. Keep the first visible paint and its
+/// hitbox before layer traversal or sorting can change the order of the draws.
+#[derive(Default)]
+struct PaintedNativeViews {
+    inline: heapless::Vec<NativeViewId, 4>,
+    overflow: FxHashSet<NativeViewId>,
+}
+
+impl PaintedNativeViews {
+    fn insert(&mut self, id: NativeViewId) -> bool {
+        if self.inline.contains(&id) {
+            return false;
+        }
+        match self.inline.push(id) {
+            Ok(()) => true,
+            Err(id) => self.overflow.insert(id),
+        }
+    }
+
+    fn clear(&mut self, retention: &mut BufferRetention) {
+        self.inline.clear();
+        let used = self.overflow.len();
+        self.overflow.clear();
+        if let Some(target) =
+            retention.shrink_target(used, self.overflow.capacity(), size_of::<NativeViewId>())
+        {
+            self.overflow.shrink_to(target);
+        }
     }
 }
 
@@ -2678,6 +2689,72 @@ mod tests {
             batch_labels(&mut scene),
             ["quads (1)", "native views (1)", "quads (2)"]
         );
+    }
+
+    #[test]
+    fn replayed_native_view_keeps_only_the_first_visible_paint() {
+        let view = |x| PaintNativeView {
+            order: 0,
+            id: NativeViewId::for_test(1),
+            hitbox_id: HitboxId::placeholder(),
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            background: Hsla::default(),
+        };
+        for recording in [false, true] {
+            let mut scene = Scene::default();
+            scene.set_composite_recording(recording);
+            scene.insert_primitive(PaintNativeView {
+                content_mask: ContentMask {
+                    bounds: square(90.),
+                },
+                ..view(0.)
+            });
+            let operations: [PaintOperation<()>; 6] = [
+                PaintOperation::StartLayer,
+                PaintOperation::StartLayer,
+                PaintOperation::Primitive(view(20.).into()),
+                PaintOperation::EndLayer,
+                PaintOperation::Primitive(view(40.).into()),
+                PaintOperation::EndLayer,
+            ];
+            scene.replay_operations(&operations, &mut |_, _| unreachable!());
+            scene.finish();
+            assert_eq!(scene.native_views.len(), 1);
+            assert_eq!(scene.native_views[0].bounds, square(20.));
+
+            scene.clear();
+            scene.insert_primitive(view(60.));
+            scene.finish();
+            assert_eq!(scene.native_views.len(), 1);
+            assert_eq!(scene.native_views[0].bounds, square(60.));
+        }
+    }
+
+    #[test]
+    fn repeated_native_views_are_filtered_across_inline_and_overflow_ids() {
+        let mut scene = Scene::default();
+        for _ in 0..2 {
+            for offset in [0., 500.] {
+                for id in 0..12 {
+                    let bounds = square(offset + id as f32 * 20.);
+                    scene.insert_primitive(PaintNativeView {
+                        order: 0,
+                        id: NativeViewId::for_test(id),
+                        hitbox_id: HitboxId(id),
+                        bounds,
+                        content_mask: ContentMask { bounds },
+                        background: Hsla::default(),
+                    });
+                }
+            }
+            scene.finish();
+            assert_eq!(scene.native_views.len(), 12);
+            for view in &scene.native_views {
+                assert_eq!(view.bounds, square(view.id.0 as f32 * 20.));
+            }
+            scene.clear();
+        }
     }
 
     #[test]
@@ -3938,5 +4015,47 @@ mod tests {
         }
         layer.finish(&mut operations);
         assert!(matches!(operations[0], PaintOperation::StartLayer));
+    }
+
+    #[test]
+    fn a_group_clip_limits_where_an_effect_draws_and_not_what_it_reads() {
+        let bounds = |x: f32, width: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(0.)),
+            size: size(ScaledPixels(width), ScaledPixels(10.)),
+        };
+        let quad = |x: f32, width: f32| Quad {
+            bounds: bounds(x, width),
+            content_mask: ContentMask {
+                bounds: bounds(x, width),
+            },
+            background: crate::black().into(),
+            ..Default::default()
+        };
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        // Below the effect, in the part that it reads and doesn't draw over.
+        scene.insert_primitive(quad(30., 10.));
+        scene.push_layer();
+        scene.set_open_layer_clip(ContentMask {
+            bounds: bounds(0., 20.),
+        });
+        scene.insert_primitive(PaintCustom::backdrop_effect(
+            std::rc::Rc::new(crate::test_effects::inversion(
+                [0., 0., 50., 10.],
+                [100, 100],
+            )),
+            ContentMask {
+                bounds: bounds(0., 100.),
+            },
+        ));
+        scene.pop_layer();
+        scene.insert_primitive(quad(25., 20.));
+        scene.finish();
+
+        let custom = scene.customs.first().expect("the effect");
+        assert_eq!(custom.content_mask.bounds, bounds(0., 50.));
+        let placed = custom.effect().expect("an effect");
+        assert_eq!(placed.clip.bounds, bounds(0., 20.));
+        assert_eq!(scene.quads.len(), 2, "what the effect reads was culled");
     }
 }

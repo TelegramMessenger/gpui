@@ -10,9 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, CornerCurve, Corners, DevicePixels, Edges, GpuSpecs, Hsla, MonochromeSprite,
+    PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite,
+    PrimitiveBatch, Quad, Rgba, Scene, Shadow, Size, SubpixelSprite, Underline,
+    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -54,7 +55,8 @@ use windows::{
             Dxgi::{
                 Common::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
-                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT,
+                    DXGI_SAMPLE_DESC,
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -69,13 +71,26 @@ use windows::{
 use crate::FontRenderingParams;
 use crate::damage::{Damage, FrameDamage, FrameTarget, MAX_REGIONS, Region};
 use crate::directx_atlas::DirectXAtlas;
-use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
+use crate::directx_devices::{
+    DirectXDevices, max_texture_dimension, try_to_recover_from_device_lost,
+};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 const INSTANCE_BUFFER_SHRINK_DIVISOR: usize = 4;
 const INSTANCE_BUFFER_SHRINK_FRAMES: u32 = 64;
+const MIN_DEPTH16_QUAD_DEPTH_STEP: f32 = 1.0 / 32_768.0;
+
+fn scene_depth_format(depth_scale: f32) -> DXGI_FORMAT {
+    // A unorm16 depth step is 1/65,535, so single-step power-of-two depths can
+    // quantize together. Keep adjacent quads at least two steps apart.
+    if depth_scale >= MIN_DEPTH16_QUAD_DEPTH_STEP {
+        DXGI_FORMAT_D16_UNORM
+    } else {
+        DXGI_FORMAT_D32_FLOAT
+    }
+}
 
 /// Where a renderer's frames go.
 #[derive(Clone, Copy)]
@@ -152,6 +167,7 @@ struct DirectXResources {
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
+    depth_format: DXGI_FORMAT,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
@@ -235,6 +251,12 @@ impl DirectXRendererDevices {
             clear_depth_rects,
         })
     }
+
+    /// How many buffers a window's swap chain has. Without a GPU the processor finishes a
+    /// frame before presenting it, so a third buffer would only take memory.
+    fn buffer_count(&self) -> usize {
+        if self.is_software { 2 } else { 3 }
+    }
 }
 
 fn supports_depth_clear_view(device: &ID3D11Device) -> bool {
@@ -248,6 +270,80 @@ fn supports_depth_clear_view(device: &ID3D11Device) -> bool {
         )
     };
     result.is_ok() && options.ClearViewAlsoSupportsDepthOnlyFormats.as_bool()
+}
+
+/// A smaller interior isn't worth clearing. The quad pass draws it with the edges.
+const MIN_CLEARED_INTERIOR: i64 = 1024;
+
+/// The part of a quad that's one opaque color.
+enum SolidFill {
+    None,
+    /// An edge is too close to the center of a pixel to tell which side it's on.
+    Uncertain,
+    Pixels(Region, Hsla),
+}
+
+fn solid_fill(quad: &Quad) -> SolidFill {
+    let Some(color) = quad.background.as_solid().filter(|color| color.a >= 1.0) else {
+        return SolidFill::None;
+    };
+    let clip = quad.bounds.intersect(&quad.content_mask.bounds);
+    let edges = [clip.left(), clip.top(), clip.right(), clip.bottom()].map(|edge| edge.as_f32());
+    let is_shaped =
+        quad.corner_radii != Corners::default() || quad.border_widths != Edges::default();
+    let [left, top, right, bottom] = if is_shaped {
+        // The same interior as in `opaque_quad_position`, without the pixels on its edges.
+        let radii = &quad.corner_radii;
+        let radius = radii
+            .top_left
+            .max(radii.top_right)
+            .max(radii.bottom_left)
+            .max(radii.bottom_right)
+            .as_f32();
+        let reach = match quad.corner_curve {
+            CornerCurve::Circular => radius,
+            CornerCurve::Continuous => radius * 1.53,
+        };
+        let borders = &quad.border_widths;
+        let mut inset_x = borders.left.max(borders.right).as_f32();
+        let mut inset_y = borders.top.max(borders.bottom).as_f32();
+        if quad.bounds.size.width >= quad.bounds.size.height {
+            inset_x = inset_x.max(reach);
+        } else {
+            inset_y = inset_y.max(reach);
+        }
+        [
+            edges[0]
+                .max(quad.bounds.left().as_f32() + inset_x + 1.0)
+                .ceil(),
+            edges[1]
+                .max(quad.bounds.top().as_f32() + inset_y + 1.0)
+                .ceil(),
+            edges[2]
+                .min(quad.bounds.right().as_f32() - inset_x - 1.0)
+                .floor(),
+            edges[3]
+                .min(quad.bounds.bottom().as_f32() - inset_y - 1.0)
+                .floor(),
+        ]
+    } else {
+        // Drawing a rectangle fills the pixels whose center is inside.
+        let is_uncertain = |edge: &f32| (edge - edge.floor() - 0.5).abs() < 0.01;
+        if edges.iter().any(is_uncertain) {
+            return SolidFill::Uncertain;
+        }
+        edges.map(f32::round)
+    };
+    let region = Region {
+        left: left as i32,
+        top: top as i32,
+        right: right as i32,
+        bottom: bottom as i32,
+    };
+    if region.is_empty() || (is_shaped && region.area() < MIN_CLEARED_INTERIOR) {
+        return SolidFill::None;
+    }
+    SolidFill::Pixels(region, color)
 }
 
 impl From<Region> for RECT {
@@ -394,11 +490,31 @@ impl D3D11Renderer {
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.upload_scene_buffers(scene)?;
-        self.draw_opaque_quads(&scene.quads)?;
+        self.draw_opaque_quads(&scene.quads, true)?;
         let opaque = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.draw_quads(0, count)?;
         Ok((opaque, self.read_render_target(raw)?))
+    }
+
+    /// Renders the quads of `scene` with solid ones cleared, and with all of them drawn.
+    #[cfg(test)]
+    pub(crate) fn cleared_and_drawn_quads(
+        &mut self,
+        scene: &Scene,
+    ) -> Result<(gpui::BgraImage, gpui::BgraImage)> {
+        let count = scene.quads.len();
+        let scale = quad_depth_scale(count);
+        let raw = WindowBackgroundAppearance::Opaque;
+        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.upload_scene_buffers(scene)?;
+        self.clear_opaque_quads(&scene.quads, scale, None)?;
+        self.draw_quads(0, count)?;
+        let cleared = self.read_render_target(raw)?;
+        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.draw_opaque_quads(&scene.quads, true)?;
+        self.draw_quads(0, count)?;
+        Ok((cleared, self.read_render_target(raw)?))
     }
 
     pub(crate) fn supports_sparse_damage(&self) -> bool {
@@ -509,6 +625,29 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    fn use_depth_format(&mut self, depth_format: DXGI_FORMAT) -> Result<()> {
+        let resources = self.resources.as_mut().context("resources missing")?;
+        if resources.depth_format == depth_format {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let (texture, view) = create_depth_stencil_texture_and_view(
+            &devices.device,
+            self.width,
+            self.height,
+            depth_format,
+        )?;
+        resources.depth_stencil_texture = texture;
+        resources.depth_stencil_view = view;
+        resources.depth_format = depth_format;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn depth_format(&self) -> Option<DXGI_FORMAT> {
+        Some(self.resources.as_ref()?.depth_format)
+    }
+
     fn discard_depth_buffer(&self) -> Option<()> {
         let context1 = self.devices.as_ref()?.device_context1.as_ref()?;
         let depth_stencil_view = self.resources.as_ref()?.depth_stencil_view.as_ref()?;
@@ -562,6 +701,9 @@ impl D3D11Renderer {
         let devices =
             DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
                 .context("Recreating DirectX devices")?;
+        let max_dimension = max_texture_dimension(&devices.device);
+        self.width = self.width.min(max_dimension);
+        self.height = self.height.min(max_dimension);
         let resources = DirectXResources::new(&devices, self.width, self.height, target)
             .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
@@ -614,17 +756,18 @@ impl D3D11Renderer {
     /// finding the changes takes more processor time than it saves. Offscreen frames are
     /// drawn from scratch, so that each of them can be measured.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
-        let is_software = self
+        let software_buffer_count = self
             .devices
             .as_ref()
-            .is_some_and(|devices| devices.is_software);
-        match self.target {
-            RenderTargetKind::Window { .. } if is_software => {
-                self.render_changes(scene, clear_color, BUFFER_COUNT)
+            .filter(|devices| devices.is_software)
+            .map(DirectXRendererDevices::buffer_count);
+        match (self.target, software_buffer_count) {
+            (RenderTargetKind::Window { .. }, Some(buffer_count)) => {
+                self.render_changes(scene, clear_color, buffer_count)
             }
-            RenderTargetKind::Window { .. } => self.render_region(scene, clear_color, None),
+            (RenderTargetKind::Window { .. }, None) => self.render_region(scene, clear_color, None),
             #[cfg(any(test, feature = "headless-renderer"))]
-            RenderTargetKind::Offscreen => self.render_region(scene, clear_color, None),
+            (RenderTargetKind::Offscreen, _) => self.render_region(scene, clear_color, None),
         }
     }
 
@@ -664,6 +807,7 @@ impl D3D11Renderer {
         damage: Option<&Damage>,
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
+        self.use_depth_format(scene_depth_format(depth_scale))?;
         self.pre_draw(&clear_color, depth_scale, damage)?;
         self.upload_scene_buffers(scene)?;
 
@@ -680,7 +824,11 @@ impl D3D11Renderer {
                     HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
                 )
             });
-            self.draw_opaque_quads(&scene.quads)?;
+            if self.supports_sparse_damage() {
+                self.clear_opaque_quads(&scene.quads, depth_scale, damage)?;
+            } else {
+                self.draw_opaque_quads(&scene.quads, true)?;
+            }
         }
 
         let mut quad_cursor: u32 = 0;
@@ -852,7 +1000,82 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quads: &[Quad]) -> Result<()> {
+    /// Has the same result as [`draw_opaque_quads`](Self::draw_opaque_quads), but clears the
+    /// color and depth of solid quads instead of drawing them, which is much cheaper on WARP.
+    fn clear_opaque_quads(
+        &self,
+        quads: &[Quad],
+        depth_scale: f32,
+        damage: Option<&Damage>,
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let context = devices
+            .device_context1
+            .as_ref()
+            .context("clearing rectangles takes Direct3D 11.1")?;
+        let render_target_view = resources
+            .render_target_view
+            .as_ref()
+            .context("missing render target view")?;
+        let depth_view = resources
+            .depth_stencil_view
+            .as_ref()
+            .context("missing depth stencil view")?;
+        let whole_target = Region {
+            left: 0,
+            top: 0,
+            right: self.width as i32,
+            bottom: self.height as i32,
+        };
+        let regions = match damage {
+            Some(damage) => damage
+                .sparse_regions()
+                .unwrap_or(slice::from_ref(&damage.bounds)),
+            None => slice::from_ref(&whole_target),
+        };
+
+        let mut draw_solid = false;
+        for (quad_id, quad) in quads.iter().enumerate() {
+            let (region, color) = match solid_fill(quad) {
+                SolidFill::None => continue,
+                SolidFill::Uncertain => {
+                    draw_solid = true;
+                    continue;
+                }
+                SolidFill::Pixels(region, color) => (region, color),
+            };
+            let mut rects = [RECT::default(); MAX_REGIONS];
+            let mut count = 0;
+            for damaged in regions {
+                let rect = region.intersect(*damaged);
+                if !rect.is_empty() {
+                    rects[count] = rect.into();
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            let rects = &rects[..count];
+            let color = Rgba::from(color);
+            let depth = quad_depth(quad_id as u32, depth_scale);
+            // SAFETY: both views belong to the context's device, and the colors and rectangles
+            // outlive the calls.
+            unsafe {
+                context.ClearView(
+                    render_target_view,
+                    &[color.r, color.g, color.b, 1.0],
+                    Some(rects),
+                );
+                context.ClearView(depth_view, &[depth; 4], Some(rects));
+            }
+        }
+        // The depth test skips the pixels that were cleared.
+        self.draw_opaque_quads(quads, draw_solid)
+    }
+
+    fn draw_opaque_quads(&self, quads: &[Quad], draw_solid: bool) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -862,6 +1085,7 @@ impl D3D11Renderer {
                 .as_ref()
                 .context("batch params buffer missing")?,
             quads,
+            draw_solid,
         )
     }
 
@@ -875,8 +1099,10 @@ impl D3D11Renderer {
     }
 
     pub(crate) fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
-        let width = new_size.width.0.max(1) as u32;
-        let height = new_size.height.0.max(1) as u32;
+        // A window can span more pixels than fit in a texture. Recovery wouldn't help then.
+        let max_dimension = self.atlas.max_texture_dimension().0;
+        let width = new_size.width.0.clamp(1, max_dimension) as u32;
+        let height = new_size.height.0.clamp(1, max_dimension) as u32;
         if self.width == width && self.height == height {
             return Ok(());
         }
@@ -899,7 +1125,7 @@ impl D3D11Renderer {
             unsafe {
                 swap_chain
                     .ResizeBuffers(
-                        BUFFER_COUNT as u32,
+                        devices.buffer_count() as u32,
                         width,
                         height,
                         RENDER_TARGET_FORMAT,
@@ -1242,6 +1468,7 @@ impl DirectXResources {
                 hwnd,
                 width,
                 height,
+                devices.buffer_count(),
             )?),
             RenderTargetKind::Window {
                 disable_direct_composition: false,
@@ -1251,18 +1478,20 @@ impl DirectXResources {
                 &devices.device,
                 width,
                 height,
+                devices.buffer_count(),
             )?),
             #[cfg(any(test, feature = "headless-renderer"))]
             RenderTargetKind::Offscreen => None,
         };
 
+        let depth_format = DXGI_FORMAT_D16_UNORM;
         let (
             render_target,
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
-        ) = create_resources(devices, swap_chain.as_ref(), width, height)?;
+        ) = create_resources(devices, swap_chain.as_ref(), width, height, depth_format)?;
 
         Ok(Self {
             swap_chain,
@@ -1270,6 +1499,7 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
+            depth_format,
             viewport,
         })
     }
@@ -1287,7 +1517,13 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
-        ) = create_resources(devices, self.swap_chain.as_ref(), width, height)?;
+        ) = create_resources(
+            devices,
+            self.swap_chain.as_ref(),
+            width,
+            height,
+            self.depth_format,
+        )?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = depth_stencil_texture;
@@ -1712,8 +1948,12 @@ impl OpaqueQuadPipeline {
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
         quads: &[Quad],
+        draw_solid: bool,
     ) -> Result<()> {
-        if quads.is_empty() {
+        let draw_gradients = quads
+            .iter()
+            .any(|quad| quad.background.as_solid().is_none());
+        if quads.is_empty() || !(draw_solid || draw_gradients) {
             return Ok(());
         }
         let quad_count = quads.len() as u32;
@@ -1730,11 +1970,10 @@ impl OpaqueQuadPipeline {
             &self.blend_state,
             &self.depth_stencil_state,
         );
-        unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
-        if quads
-            .iter()
-            .any(|quad| quad.background.as_solid().is_none())
-        {
+        if draw_solid {
+            unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
+        }
+        if draw_gradients {
             unsafe {
                 device_context.VSSetShader(&self.gradient_vertex, None);
                 device_context.PSSetShader(&self.gradient_fragment, None);
@@ -1801,6 +2040,7 @@ fn create_swap_chain_for_composition(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    buffer_count: usize,
 ) -> Result<IDXGISwapChain1> {
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
@@ -1812,7 +2052,7 @@ fn create_swap_chain_for_composition(
             Quality: 0,
         },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: BUFFER_COUNT as u32,
+        BufferCount: buffer_count as u32,
         // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -1828,6 +2068,7 @@ fn create_swap_chain(
     hwnd: HWND,
     width: u32,
     height: u32,
+    buffer_count: usize,
 ) -> Result<IDXGISwapChain1> {
     use windows::Win32::Graphics::Dxgi::DXGI_MWA_NO_ALT_ENTER;
 
@@ -1841,7 +2082,7 @@ fn create_swap_chain(
             Quality: 0,
         },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: BUFFER_COUNT as u32,
+        BufferCount: buffer_count as u32,
         Scaling: DXGI_SCALING_NONE,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -1859,6 +2100,7 @@ fn create_resources(
     swap_chain: Option<&IDXGISwapChain1>,
     width: u32,
     height: u32,
+    depth_format: DXGI_FORMAT,
 ) -> Result<(
     ID3D11Texture2D,
     Option<ID3D11RenderTargetView>,
@@ -1869,7 +2111,7 @@ fn create_resources(
     let (render_target, render_target_view) =
         create_render_target_and_its_view(swap_chain, &devices.device, width, height)?;
     let (depth_stencil_texture, depth_stencil_view) =
-        create_depth_stencil_texture_and_view(&devices.device, width, height)?;
+        create_depth_stencil_texture_and_view(&devices.device, width, height, depth_format)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
     Ok((
         render_target,
@@ -1934,6 +2176,7 @@ fn create_depth_stencil_texture_and_view(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    depth_format: DXGI_FORMAT,
 ) -> Result<(ID3D11Texture2D, Option<ID3D11DepthStencilView>)> {
     let texture = unsafe {
         let mut output = None;
@@ -1942,7 +2185,7 @@ fn create_depth_stencil_texture_and_view(
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_D32_FLOAT,
+            Format: depth_format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -2194,8 +2437,6 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
     }
     Ok(())
 }
-
-const BUFFER_COUNT: usize = 3;
 
 pub(crate) mod shader_resources {
     use anyhow::Result;

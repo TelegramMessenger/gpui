@@ -123,6 +123,109 @@ pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
 pub(crate) type A11yActionListener =
     Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static>;
 
+const BUFFER_SHRINK_DIVISOR: usize = 4;
+const BUFFER_SHRINK_FRAMES: u32 = 64;
+const MAX_IDLE_BUFFER_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Default)]
+struct BufferRetention {
+    low_usage_frames: u32,
+    peak_low_len: usize,
+}
+
+impl BufferRetention {
+    fn shrink_target(&mut self, used: usize, capacity: usize, elem_size: usize) -> Option<usize> {
+        let allocated_bytes = capacity.saturating_mul(elem_size);
+        if allocated_bytes > MAX_IDLE_BUFFER_BYTES && used <= capacity / BUFFER_SHRINK_DIVISOR {
+            self.peak_low_len = self.peak_low_len.max(used);
+            self.low_usage_frames += 1;
+            if self.low_usage_frames >= BUFFER_SHRINK_FRAMES {
+                let target = self.peak_low_len.saturating_mul(2);
+                self.low_usage_frames = 0;
+                self.peak_low_len = 0;
+                return (target < capacity).then_some(target);
+            }
+        } else {
+            self.low_usage_frames = 0;
+            self.peak_low_len = 0;
+        }
+        None
+    }
+}
+
+fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
+    debug_assert!(vec.is_empty());
+    if let Some(target) = retention.shrink_target(used, vec.capacity(), size_of::<T>()) {
+        vec.shrink_to(target);
+    }
+}
+
+fn shrink_map<K, V, S>(
+    map: &mut std::collections::HashMap<K, V, S>,
+    retention: &mut BufferRetention,
+    used: usize,
+) where
+    K: Eq + Hash,
+    S: std::hash::BuildHasher,
+{
+    debug_assert!(map.is_empty());
+    if let Some(target) = retention.shrink_target(used, map.capacity(), size_of::<(K, V)>()) {
+        map.shrink_to(target);
+    }
+}
+
+fn shrink_set<K, S>(
+    set: &mut std::collections::HashSet<K, S>,
+    retention: &mut BufferRetention,
+    used: usize,
+) where
+    K: Eq + Hash,
+    S: std::hash::BuildHasher,
+{
+    debug_assert!(set.is_empty());
+    if let Some(target) = retention.shrink_target(used, set.capacity(), size_of::<K>()) {
+        set.shrink_to(target);
+    }
+}
+
+fn shrink_small_vec<A: smallvec::Array>(
+    vec: &mut SmallVec<A>,
+    retention: &mut BufferRetention,
+    used: usize,
+) {
+    debug_assert!(vec.is_empty());
+    if vec.spilled()
+        && let Some(target) = retention.shrink_target(used, vec.capacity(), size_of::<A::Item>())
+    {
+        vec.shrink_to_fit();
+        if target > vec.inline_size() {
+            vec.reserve_exact(target);
+        }
+    }
+}
+
+#[derive(Default)]
+struct A11yRetention {
+    focus_ids: BufferRetention,
+    undo_log: BufferRetention,
+    undo_log_peak: usize,
+    node_bounds: BufferRetention,
+    node_content_masks: BufferRetention,
+    node_hitboxes: BufferRetention,
+    action_listeners: BufferRetention,
+}
+
+#[derive(Default)]
+struct A11yNodeBuilderRetention {
+    ids_stack: BufferRetention,
+    ids_stack_peak: usize,
+    nodes_stack: BufferRetention,
+    nodes_stack_peak: usize,
+    seen_ids: BufferRetention,
+    #[cfg(debug_assertions)]
+    node_info: BufferRetention,
+}
+
 /// Per-window accessibility state.
 ///
 /// Manages the AccessKit tree that is built each frame and the mappings
@@ -159,6 +262,7 @@ pub(crate) struct A11y {
     /// The hitbox of each node whose element has one.
     pub(crate) node_hitboxes: FxHashMap<NodeId, HitboxId>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    retention: A11yRetention,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
@@ -208,6 +312,7 @@ impl A11y {
             node_content_masks: FxHashMap::default(),
             node_hitboxes: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
+            retention: A11yRetention::default(),
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
@@ -367,6 +472,7 @@ impl A11y {
         // A committed inner transaction can still be rolled back by its parent.
         self.transaction_depth -= 1;
         if self.transaction_depth == 0 {
+            self.retention.undo_log_peak = self.retention.undo_log_peak.max(self.undo_log.len());
             self.undo_log.clear();
         }
     }
@@ -423,11 +529,50 @@ impl A11y {
     /// Without it, UI Automation reports the native window's rectangle, whose corners are on the
     /// frame. NVDA looks for a status bar at the bottom-left corner.
     pub(crate) fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
+        let used_focus_ids = self.focus_ids.len();
+        let used_node_bounds = self.node_bounds.len();
+        let used_content_masks = self.node_content_masks.len();
+        let used_hitboxes = self.node_hitboxes.len();
+        let used_listeners = self.action_listeners.len();
+        let used_undo_log =
+            std::mem::take(&mut self.retention.undo_log_peak).max(self.undo_log.len());
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.node_content_masks.clear();
         self.node_hitboxes.clear();
         self.action_listeners.clear();
+        shrink_map(
+            &mut self.focus_ids,
+            &mut self.retention.focus_ids,
+            used_focus_ids,
+        );
+        shrink_map(
+            &mut self.node_bounds,
+            &mut self.retention.node_bounds,
+            used_node_bounds,
+        );
+        shrink_map(
+            &mut self.node_content_masks,
+            &mut self.retention.node_content_masks,
+            used_content_masks,
+        );
+        shrink_map(
+            &mut self.node_hitboxes,
+            &mut self.retention.node_hitboxes,
+            used_hitboxes,
+        );
+        shrink_map(
+            &mut self.action_listeners,
+            &mut self.retention.action_listeners,
+            used_listeners,
+        );
+        if self.undo_log.is_empty() {
+            shrink_vec(
+                &mut self.undo_log,
+                &mut self.retention.undo_log,
+                used_undo_log,
+            );
+        }
         self.nodes.begin_frame(root_bounds);
     }
 
@@ -554,6 +699,7 @@ pub(crate) struct A11yNodeBuilder {
     pub(crate) focus_inherited: bool,
     #[cfg(debug_assertions)]
     node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
+    retention: A11yNodeBuilderRetention,
 }
 
 impl A11yNodeBuilder {
@@ -568,6 +714,7 @@ impl A11yNodeBuilder {
             focus_inherited: false,
             #[cfg(debug_assertions)]
             node_info: FxHashMap::default(),
+            retention: A11yNodeBuilderRetention::default(),
         }
     }
 
@@ -606,6 +753,9 @@ impl A11yNodeBuilder {
         }
         self.ids_stack.push(id);
         self.nodes_stack.push(node);
+        self.retention.ids_stack_peak = self.retention.ids_stack_peak.max(self.ids_stack.len());
+        self.retention.nodes_stack_peak =
+            self.retention.nodes_stack_peak.max(self.nodes_stack.len());
         true
     }
 
@@ -652,12 +802,40 @@ impl A11yNodeBuilder {
 
     /// Push the root node to start a new frame.
     fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
+        let used_ids_stack =
+            std::mem::take(&mut self.retention.ids_stack_peak).max(self.ids_stack.len());
+        let used_nodes_stack =
+            std::mem::take(&mut self.retention.nodes_stack_peak).max(self.nodes_stack.len());
+        let used_seen_ids = self.seen_ids.len();
+        #[cfg(debug_assertions)]
+        let used_node_info = self.node_info.len();
         self.all_nodes.clear();
         self.ids_stack.clear();
         self.nodes_stack.clear();
         self.seen_ids.clear();
         #[cfg(debug_assertions)]
         self.node_info.clear();
+        shrink_small_vec(
+            &mut self.ids_stack,
+            &mut self.retention.ids_stack,
+            used_ids_stack,
+        );
+        shrink_small_vec(
+            &mut self.nodes_stack,
+            &mut self.retention.nodes_stack,
+            used_nodes_stack,
+        );
+        shrink_set(
+            &mut self.seen_ids,
+            &mut self.retention.seen_ids,
+            used_seen_ids,
+        );
+        #[cfg(debug_assertions)]
+        shrink_map(
+            &mut self.node_info,
+            &mut self.retention.node_info,
+            used_node_info,
+        );
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
         root_node.set_bounds(root_bounds);
 
@@ -1249,5 +1427,91 @@ mod tests {
         a11y.rollback(outer);
         a11y.end_transaction();
         assert_eq!(a11y.focus_ids[&id], original);
+    }
+
+    fn allocated_bytes(a11y: &A11y) -> usize {
+        use super::*;
+        let ids_stack = if a11y.nodes.ids_stack.spilled() {
+            a11y.nodes.ids_stack.capacity() * size_of::<NodeId>()
+        } else {
+            0
+        };
+        let nodes_stack = if a11y.nodes.nodes_stack.spilled() {
+            a11y.nodes.nodes_stack.capacity() * size_of::<accesskit::Node>()
+        } else {
+            0
+        };
+        #[cfg(debug_assertions)]
+        let node_info =
+            a11y.nodes.node_info.capacity() * size_of::<(NodeId, debug::NodeDebugInfo)>();
+        #[cfg(not(debug_assertions))]
+        let node_info = 0;
+
+        a11y.focus_ids.capacity() * size_of::<(NodeId, FocusId)>()
+            + a11y.undo_log.capacity() * size_of::<A11yUndo>()
+            + a11y.node_bounds.capacity() * size_of::<(NodeId, Bounds<Pixels>)>()
+            + a11y.node_content_masks.capacity() * size_of::<(NodeId, ContentMask<Pixels>)>()
+            + a11y.node_hitboxes.capacity() * size_of::<(NodeId, HitboxId)>()
+            + a11y.action_listeners.capacity()
+                * size_of::<(NodeId, Vec<(Action, A11yActionListener)>)>()
+            + a11y.nodes.seen_ids.capacity() * size_of::<NodeId>()
+            + ids_stack
+            + nodes_stack
+            + node_info
+    }
+
+    #[test]
+    fn buffers_shrink_after_sustained_low_usage() {
+        let mut a11y = new_a11y();
+        let mut handles = slotmap::SlotMap::<FocusId, ()>::with_key();
+        let bounds = Bounds::default();
+        let mask = ContentMask { bounds };
+        let rect = accesskit::Rect::default();
+
+        a11y.begin_frame(rect);
+        let tx = a11y.begin_transaction();
+        for i in 1..=2_000u64 {
+            let id = NodeId(i);
+            let focus = handles.insert(());
+            a11y.set_focusable(id, focus);
+            a11y.node_bounds.insert(id, bounds);
+            a11y.node_content_masks.insert(id, mask);
+            a11y.add_action_listener(id, accesskit::Action::Click, Box::new(|_, _, _| {}));
+            let node = accesskit::Node::new(accesskit::Role::Button);
+            assert!(a11y.nodes.push(id, node));
+        }
+        for _ in 1..=2_000u64 {
+            a11y.nodes.pop();
+        }
+        let _ = tx;
+        a11y.end_transaction();
+        let _ = a11y.end_frame(Default::default());
+
+        let peak_bytes = allocated_bytes(&a11y);
+        assert!(peak_bytes > 400 * 1024, "expected large peak: {peak_bytes}");
+
+        a11y.begin_frame(rect);
+        for _ in 0..63 {
+            let id = NodeId(1);
+            a11y.set_focusable(id, handles.insert(()));
+            a11y.nodes
+                .push_leaf(id, accesskit::Node::new(accesskit::Role::Button));
+            let _ = a11y.end_frame(Default::default());
+            a11y.begin_frame(rect);
+            assert_eq!(allocated_bytes(&a11y), peak_bytes);
+        }
+
+        let id = NodeId(1);
+        a11y.set_focusable(id, handles.insert(()));
+        a11y.nodes
+            .push_leaf(id, accesskit::Node::new(accesskit::Role::Button));
+        let _ = a11y.end_frame(Default::default());
+        a11y.begin_frame(rect);
+
+        let shrunk_bytes = allocated_bytes(&a11y);
+        assert!(
+            shrunk_bytes < peak_bytes / 10,
+            "expected buffers to shrink from {peak_bytes}, got {shrunk_bytes}"
+        );
     }
 }

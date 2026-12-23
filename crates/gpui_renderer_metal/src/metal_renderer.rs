@@ -493,6 +493,12 @@ impl MetalRenderer {
         &self.sprite_atlas
     }
 
+    /// Whether backdrop effects are drawn. Always true: a layer's drawables stop being
+    /// framebuffer-only before the first frame that has to read them.
+    pub fn supports_backdrop_effects(&self) -> bool {
+        true
+    }
+
     /// Reports the device selected for this renderer. Metal drivers ship with
     /// the OS, so the system version and build identify the driver release.
     pub fn gpu_specs(&self) -> gpui::GpuSpecs {
@@ -2561,6 +2567,10 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
         #[cfg(not(feature = "bench-support"))]
         drop(command_buffer);
         Ok(())
+    }
+
+    fn supports_backdrop_effects(&self) -> bool {
+        self.renderer.supports_backdrop_effects()
     }
 
     fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {

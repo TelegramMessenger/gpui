@@ -37,12 +37,16 @@ impl App {
 
     pub(crate) fn has_global_action_listener(&self, action: &dyn Action) -> bool {
         self.global_action_listeners
-            .contains_key(&action.as_any().type_id())
+            .get(&action.type_id())
+            .is_some_and(|listeners| !listeners.is_empty())
     }
 
     pub(crate) fn include_global_actions(&self, actions: &mut Vec<Box<dyn Action>>) {
-        for action_type in self.global_action_listeners.keys() {
-            if let Err(ix) = actions.binary_search_by_key(action_type, |a| a.as_any().type_id())
+        for (action_type, listeners) in &self.global_action_listeners {
+            if listeners.is_empty() {
+                continue;
+            }
+            if let Err(ix) = actions.binary_search_by_key(action_type, |a| a.type_id())
                 && let Ok(action) = self.actions.build_action_type(action_type)
             {
                 actions.insert(ix, action);
@@ -53,9 +57,17 @@ impl App {
     /// Dispatch an action to the currently active window or global action handlers.
     /// See [`crate::Action`] for more information on how actions work.
     pub fn dispatch_action(&mut self, action: &dyn Action) {
-        if let Some(active_window) = self.active_window() {
+        // The platform can report a window as active until it is dropped, after it closed.
+        if let Some(active_window) = self
+            .active_window()
+            .filter(|window| self.windows.contains_key(window.window_id()))
+        {
             let action = action.boxed_clone();
             let dispatch = move |cx: &mut App| {
+                if !cx.windows.contains_key(active_window.window_id()) {
+                    cx.dispatch_action(action.as_ref());
+                    return;
+                }
                 active_window
                     .update(cx, |_, window, cx| window.dispatch_action(action, cx))
                     .log_err();
@@ -88,10 +100,11 @@ impl App {
         phase: DispatchPhase,
         mut window: Option<&mut Window>,
     ) {
-        let action_type = action.as_any().type_id();
-        let Some(mut listeners) = self.global_action_listeners.remove(&action_type) else {
+        let action_type = action.type_id();
+        let Some(listeners_in_map) = self.global_action_listeners.get_mut(&action_type) else {
             return;
         };
+        let listeners = std::mem::take(listeners_in_map);
         let ordered = match phase {
             DispatchPhase::Capture => Either::Left(listeners.iter()),
             DispatchPhase::Bubble => Either::Right(listeners.iter().rev()),
@@ -110,11 +123,9 @@ impl App {
             }
         }
 
-        if let Some(registered_during_dispatch) = self.global_action_listeners.remove(&action_type)
-        {
-            listeners.extend(registered_during_dispatch);
-        }
-        self.global_action_listeners.insert(action_type, listeners);
+        let listeners_in_map = self.global_action_listeners.get_mut(&action_type).unwrap();
+        let registered_during_dispatch = std::mem::replace(listeners_in_map, listeners);
+        listeners_in_map.extend(registered_during_dispatch);
     }
 }
 
@@ -168,6 +179,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn dispatch_action_reaches_global_listeners_when_the_active_window_closes(
+        cx: &mut TestAppContext,
+    ) {
+        let pings = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let pings = pings.clone();
+            cx.on_action(move |_: &Ping, _| pings.set(pings.get() + 1));
+        });
+        let _other_window = cx.add_window(|_, _| gpui::Empty);
+
+        let window = cx.add_window(|_, _| gpui::Empty);
+        window
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                window.remove_window();
+                cx.dispatch_action(&Ping);
+            })
+            .unwrap();
+        assert_eq!(pings.get(), 1);
+
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let _subscription = cx.read(|cx| cx.on_window_closed(|cx, _| cx.dispatch_action(&Ping)));
+        window
+            .update(cx, |_, window, _| {
+                window.activate_window();
+                window.remove_window();
+            })
+            .unwrap();
+        assert_eq!(pings.get(), 2);
+    }
+
+    #[gpui::test]
     fn dispatch_action_from_a_window_listener_reaches_the_window(cx: &mut TestAppContext) {
         struct View {
             focus_handle: FocusHandle,
@@ -207,5 +250,34 @@ mod tests {
         );
 
         assert_eq!(pings.get(), 1);
+    }
+
+    #[gpui::test]
+    fn global_listener_registration_during_dispatch_preserves_state(cx: &mut TestAppContext) {
+        let calls = Rc::new(Cell::new(0));
+        let available_during_dispatch = Rc::new(Cell::new(true));
+
+        cx.update(|app| {
+            app.on_action({
+                let calls = calls.clone();
+                let available_during_dispatch = available_during_dispatch.clone();
+                move |_: &Ping, app| {
+                    let call = calls.get() + 1;
+                    calls.set(call);
+                    if call == 1 {
+                        available_during_dispatch.set(app.is_action_available(&Ping));
+                        let calls = calls.clone();
+                        app.on_action(move |_: &Ping, _| calls.set(calls.get() + 1));
+                    }
+                }
+            });
+
+            app.dispatch_action(&Ping);
+            assert_eq!(calls.get(), 1);
+            app.dispatch_action(&Ping);
+            assert_eq!(calls.get(), 3);
+        });
+
+        assert!(!available_during_dispatch.get());
     }
 }
