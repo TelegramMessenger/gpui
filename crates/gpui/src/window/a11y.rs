@@ -111,6 +111,7 @@ use accesskit::{Action, NodeId, TreeUpdate};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -778,6 +779,32 @@ impl A11yNodeBuilder {
 
     pub(crate) fn current_node_mut(&mut self) -> Option<&mut accesskit::Node> {
         self.nodes_stack.last_mut()
+    }
+
+    /// The number of children the current node has so far.
+    pub(crate) fn current_child_count(&self) -> usize {
+        self.nodes_stack
+            .last()
+            .map_or(0, |node| node.children().len())
+    }
+
+    /// Puts children that were added out of element order back into it.
+    /// Each group is an element's index and the range of children it added,
+    /// listed in the order the elements added them.
+    pub(crate) fn reorder_current_children(&mut self, groups: &mut [(usize, Range<usize>)]) {
+        let Some(node) = self.nodes_stack.last_mut() else {
+            return;
+        };
+        let Some(start) = groups.first().map(|(_, range)| range.start) else {
+            return;
+        };
+        groups.sort_unstable_by_key(|(index, _)| *index);
+        let children = node.children();
+        let mut ordered = children[..start].to_vec();
+        for (_, range) in groups {
+            ordered.extend_from_slice(&children[range.clone()]);
+        }
+        node.set_children(ordered);
     }
 
     /// Hides the node on top of the stack if it is `id`. An element without a

@@ -23,6 +23,7 @@ use crate::{
     point,
 };
 use smallvec::SmallVec;
+use std::ops::Range;
 
 #[cfg(feature = "stacker")]
 type StackSafe<T> = stacksafe::StackSafe<T>;
@@ -264,11 +265,17 @@ impl Element for Div {
                     window.with_element_offset(scroll_offset, |window| {
                         if let Some(order_fn) = &self.prepaint_order_fn {
                             let order = order_fn(window, cx);
+                            let mut a11y_groups = SmallVec::<[(usize, Range<usize>); 8]>::new();
                             for idx in order {
                                 if let Some(child) = self.children.get_mut(idx) {
+                                    let start = window.a11y.nodes.current_child_count();
                                     child.prepaint(window, cx);
+                                    let end = window.a11y.nodes.current_child_count();
+                                    a11y_groups.push((idx, start..end));
                                 }
                             }
+                            // Assistive technology reads children in element order.
+                            window.a11y.nodes.reorder_current_children(&mut a11y_groups);
                         } else {
                             for child in &mut self.children {
                                 child.prepaint(window, cx);
@@ -355,5 +362,54 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, _| View(heights.clone(), ScrollHandle::new()));
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(*heights.borrow(), [px(10.), px(20.)]);
+    }
+
+    #[gpui::test]
+    fn a11y_children_keep_element_order_with_a_dynamic_prepaint_order(cx: &mut TestAppContext) {
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let button = |label: &'static str| {
+                    div()
+                        .id(label)
+                        .role(accesskit::Role::Button)
+                        .aria_label(label)
+                };
+
+                div()
+                    .id("toolbar")
+                    .role(accesskit::Role::Toolbar)
+                    .child(button("first"))
+                    // Has no node, so its children join the toolbar's.
+                    .child(
+                        div()
+                            .with_dynamic_prepaint_order(|_, _| smallvec::smallvec![2, 0, 1])
+                            .child(button("a"))
+                            .child(div().child(button("b")).child(button("c")))
+                            .child(button("d")),
+                    )
+                    .child(button("last"))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let update = window.last_a11y_tree_update().unwrap();
+            let node = |id| &update.nodes.iter().find(|(node, _)| *node == id).unwrap().1;
+            let (_, toolbar) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == accesskit::Role::Toolbar)
+                .unwrap();
+            let labels = toolbar
+                .children()
+                .iter()
+                .map(|id| node(*id).label().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(labels, ["first", "a", "b", "c", "d", "last"]);
+        });
     }
 }
