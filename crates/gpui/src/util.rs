@@ -128,12 +128,20 @@ pub(crate) fn atomic_incr_if_not_zero(counter: &AtomicUsize) -> usize {
 /// Rounds to the nearest integer with 0.5 ties toward zero.
 #[inline]
 pub(crate) fn round_half_toward_zero(value: f32) -> f32 {
-    (value.abs() - 0.5).ceil().copysign(value)
+    if value.abs() >= (1u32 << 23) as f32 {
+        value
+    } else {
+        (value.abs() - 0.5).ceil().copysign(value)
+    }
 }
 
 #[inline]
 pub(crate) fn round_half_toward_zero_f64(value: f64) -> f64 {
-    (value.abs() - 0.5).ceil().copysign(value)
+    if value.abs() >= (1u64 << 52) as f64 {
+        value
+    } else {
+        (value.abs() - 0.5).ceil().copysign(value)
+    }
 }
 
 #[inline]
@@ -204,6 +212,54 @@ mod tests {
         assert_eq!(round_half_toward_zero(0.0), 0.0);
         assert_eq!(round_half_toward_zero(3.0), 3.0);
         assert_eq!(round_half_toward_zero(-3.0), -3.0);
+    }
+
+    #[test]
+    fn test_round_half_toward_zero_large_exact_integers() {
+        for value in [8_388_609.0_f32, 16_777_215.0_f32] {
+            assert_eq!(round_half_toward_zero(value), value);
+            assert_eq!(round_half_toward_zero(-value), -value);
+        }
+        for value in [4_503_599_627_370_497.0_f64, 9_007_199_254_740_991.0_f64] {
+            assert_eq!(round_half_toward_zero_f64(value), value);
+            assert_eq!(round_half_toward_zero_f64(-value), -value);
+        }
+
+        assert_eq!(round_half_toward_zero(0.5), 0.0);
+        assert_eq!(round_half_toward_zero(-0.5), 0.0);
+        assert_eq!(round_half_toward_zero(1.5), 1.0);
+        assert_eq!(round_half_toward_zero(-1.5), -1.0);
+        assert_eq!(round_half_toward_zero(8_388_607.5), 8_388_607.0);
+        assert_eq!(round_half_toward_zero(-8_388_607.5), -8_388_607.0);
+        assert_eq!(round_half_toward_zero(0.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(round_half_toward_zero(-0.0).to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(round_half_toward_zero(f32::INFINITY), f32::INFINITY);
+        assert_eq!(round_half_toward_zero(f32::NEG_INFINITY), f32::NEG_INFINITY);
+        assert!(round_half_toward_zero(f32::NAN).is_nan());
+
+        assert_eq!(round_half_toward_zero_f64(0.5), 0.0);
+        assert_eq!(round_half_toward_zero_f64(-0.5), 0.0);
+        assert_eq!(round_half_toward_zero_f64(1.5), 1.0);
+        assert_eq!(round_half_toward_zero_f64(-1.5), -1.0);
+        assert_eq!(
+            round_half_toward_zero_f64(4_503_599_627_370_495.5),
+            4_503_599_627_370_495.0
+        );
+        assert_eq!(
+            round_half_toward_zero_f64(-4_503_599_627_370_495.5),
+            -4_503_599_627_370_495.0
+        );
+        assert_eq!(round_half_toward_zero_f64(0.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(
+            round_half_toward_zero_f64(-0.0).to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        assert_eq!(round_half_toward_zero_f64(f64::INFINITY), f64::INFINITY);
+        assert_eq!(
+            round_half_toward_zero_f64(f64::NEG_INFINITY),
+            f64::NEG_INFINITY
+        );
+        assert!(round_half_toward_zero_f64(f64::NAN).is_nan());
     }
 
     #[test]
