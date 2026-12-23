@@ -840,34 +840,59 @@ pub fn combine_highlights(
         packed_id: usize,
     }
 
-    let ranges = a.into_iter().chain(b);
-    let count = ranges.size_hint().0;
+    // Retire ends before starts so adjacent ranges never share an active slot.
+    fn key(endpoint: &Endpoint) -> (usize, usize) {
+        (endpoint.position, endpoint.packed_id & 1)
+    }
+
+    fn append(
+        ranges: impl Iterator<Item = (Range<usize>, HighlightStyle)>,
+        endpoints: &mut Vec<Endpoint>,
+        highlights: &mut Vec<HighlightStyle>,
+    ) {
+        let start = endpoints.len();
+        for (range, highlight) in ranges {
+            if !range.is_empty() {
+                let id = highlights.len() << 1;
+                endpoints.push(Endpoint {
+                    position: range.start,
+                    packed_id: id | 1,
+                });
+                endpoints.push(Endpoint {
+                    position: range.end,
+                    packed_id: id,
+                });
+                highlights.push(highlight);
+            }
+        }
+        endpoints[start..].sort_unstable_by_key(key);
+    }
+
+    let a = a.into_iter();
+    let b = b.into_iter();
+    let count = a.size_hint().0.saturating_add(b.size_hint().0);
     let mut endpoints = Vec::new();
     let mut highlights = Vec::new();
     let _ = endpoints.try_reserve_exact(count.saturating_mul(2));
     let _ = highlights.try_reserve_exact(count);
-    for (range, highlight) in ranges {
-        if !range.is_empty() {
-            let id = highlights.len() << 1;
-            endpoints.push(Endpoint {
-                position: range.start,
-                packed_id: id | 1,
-            });
-            endpoints.push(Endpoint {
-                position: range.end,
-                packed_id: id,
-            });
-            highlights.push(highlight);
-        }
-    }
-    // Retire ends before starts so adjacent ranges never share an active slot.
-    endpoints.sort_unstable_by_key(|e| (e.position, e.packed_id & 1));
+    append(a, &mut endpoints, &mut highlights);
+    let split = endpoints.len();
+    append(b, &mut endpoints, &mut highlights);
 
     let mut active_styles = SmallVec::<[usize; 8]>::new();
-    let mut cursor = 0;
+    let mut left = 0;
+    let mut right = split;
     let mut ix = 0;
     iter::from_fn(move || {
-        while let Some(endpoint) = endpoints.get(cursor) {
+        while left < split || right < endpoints.len() {
+            let cursor = if left < split
+                && (right == endpoints.len() || key(&endpoints[left]) <= key(&endpoints[right]))
+            {
+                &mut left
+            } else {
+                &mut right
+            };
+            let endpoint = &endpoints[*cursor];
             let prev_index = mem::replace(&mut ix, endpoint.position);
             if ix > prev_index
                 && let Some((&first, rest)) = active_styles.split_first()
@@ -878,7 +903,7 @@ pub fn combine_highlights(
                 return Some((prev_index..ix, current_style));
             }
 
-            cursor += 1;
+            *cursor += 1;
             let id = endpoint.packed_id >> 1;
             // Keep argument order even when ranges start out of order.
             if endpoint.packed_id & 1 != 0 {
