@@ -154,7 +154,7 @@ async fn fetch_remote_image(
         });
     }
 
-    // The header can be missing or wrong, so the capped read below still enforces the limit.
+    // The header can be missing or wrong, so also enforce the limit on the body.
     let content_length = response
         .headers()
         .get(CONTENT_LENGTH)
@@ -164,12 +164,18 @@ async fn fetch_remote_image(
         return Err(too_large());
     }
 
+    let reader = response.into_body();
+    if let http_client::Inner::Bytes(cursor) = reader.0 {
+        let start = cursor.position().min(cursor.get_ref().len() as u64) as usize;
+        let bytes = cursor.into_inner().slice(start..);
+        if bytes.len() as u64 > max_bytes {
+            return Err(too_large());
+        }
+        return Ok(bytes.into());
+    }
+
     let mut body = Vec::new();
-    response
-        .body_mut()
-        .take(max_bytes + 1)
-        .read_to_end(&mut body)
-        .await?;
+    reader.take(max_bytes + 1).read_to_end(&mut body).await?;
     if body.len() as u64 > max_bytes {
         return Err(too_large());
     }
@@ -472,6 +478,21 @@ mod remote {
             futures::io::Cursor::new(prefix),
             UnreadableBody,
         ))
+    }
+
+    #[test]
+    fn buffered_body_limit_applies_to_unread_bytes() {
+        let client = client_with_response(200, Some(1), || {
+            let mut body = AsyncBody::from(vec![1, 2, 3, 4]);
+            let http_client::Inner::Bytes(cursor) = &mut body.0 else {
+                unreachable!()
+            };
+            cursor.set_position(2);
+            body
+        });
+        let bytes = block_on(fetch_remote_image(client.clone(), &test_uri(), 2)).unwrap();
+        assert_eq!(bytes, [3, 4]);
+        assert_too_large(block_on(fetch_remote_image(client, &test_uri(), 1)));
     }
 
     #[test]
