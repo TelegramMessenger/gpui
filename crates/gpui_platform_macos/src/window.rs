@@ -1469,7 +1469,8 @@ impl MacWindow {
             let mut window_handles = Vec::new();
             for i in 0..count {
                 let window: *mut AnyObject = msg_send![windows, objectAtIndex:i];
-                if msg_send![window, isKindOfClass: WINDOW_CLASS] {
+                // Dialogs, floating windows and popups are panels, and can be the active window.
+                if is_gpui_window(window) {
                     let handle = get_window_state(&*window).lock().handle;
                     window_handles.push(handle);
                 }
