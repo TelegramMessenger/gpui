@@ -76,17 +76,14 @@ impl KeyBinding {
         keyboard_mapper: &dyn PlatformKeyboardMapper,
         parse_keystroke: impl Fn(&'a str) -> std::result::Result<Keystroke, InvalidKeystrokeError>,
     ) -> std::result::Result<Self, InvalidKeystrokeError> {
-        let parsed_keystrokes: SmallVec<[KeybindingKeystroke; 2]> = keystrokes
-            .split_whitespace()
-            .map(|source| {
-                let keystroke = parse_keystroke(source)?;
-                Ok(KeybindingKeystroke::new_with_mapper(
-                    keystroke,
-                    use_key_equivalents,
-                    keyboard_mapper,
-                ))
-            })
-            .collect::<std::result::Result<_, _>>()?;
+        let mut parsed_keystrokes = SmallVec::new();
+        for source in keystrokes.split_whitespace() {
+            parsed_keystrokes.push(KeybindingKeystroke::new_with_mapper(
+                parse_keystroke(source)?,
+                use_key_equivalents,
+                keyboard_mapper,
+            ));
+        }
         if parsed_keystrokes.is_empty() {
             return Err(InvalidKeystrokeError {
                 keystroke: keystrokes.to_owned(),
