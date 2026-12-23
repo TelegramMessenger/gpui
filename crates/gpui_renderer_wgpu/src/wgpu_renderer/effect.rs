@@ -42,6 +42,7 @@ type GroupKey = (wgpu::BindGroupLayout, Vec<Resource>);
 pub(super) struct Effects {
     /// Whether the device can run compute shaders that write textures.
     supported: bool,
+    missing_storage_textures: bool,
     vertex_storage: bool,
     warned_unsupported: bool,
     warned_unreadable: bool,
@@ -248,6 +249,9 @@ impl Effects {
             supported: flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
                 && limits.max_compute_workgroups_per_dimension > 0
                 && limits.max_storage_textures_per_shader_stage > 0,
+            missing_storage_textures: flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+                && limits.max_compute_workgroups_per_dimension > 0
+                && limits.max_storage_textures_per_shader_stage == 0,
             vertex_storage: flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE),
             warned_unsupported: false,
             warned_unreadable: false,
@@ -280,7 +284,13 @@ impl Effects {
     pub(super) fn usable(&mut self, frame: &wgpu::Texture) -> bool {
         if !self.supported {
             if !std::mem::replace(&mut self.warned_unsupported, true) {
-                log::warn!("the GPU has no compute shaders, so backdrop effects are not drawn");
+                if self.missing_storage_textures {
+                    log::warn!(
+                        "the WGPU device supports no storage textures, so backdrop effects are not drawn"
+                    );
+                } else {
+                    log::warn!("the GPU has no compute shaders, so backdrop effects are not drawn");
+                }
             }
             return false;
         }
