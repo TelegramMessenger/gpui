@@ -2,7 +2,7 @@ use std::{ops::RangeInclusive, time::Duration};
 
 use crate::{Hsla, Pixels, Rems, Rgba};
 
-const CRITICAL_DAMPING_TOLERANCE: f32 = 1e-4;
+const CRITICAL_DAMPING_TOLERANCE: f64 = 1e-4;
 const DEFAULT_SPRING_EPSILON: f32 = 0.001;
 
 /// The physical parameters of a damped harmonic oscillator.
@@ -31,8 +31,15 @@ impl SpringConfig {
 
     /// Returns the natural angular frequency and damping ratio $(\omega_0, \zeta)$.
     pub fn canonical(&self) -> (f32, f32) {
-        let natural_frequency = (self.stiffness / self.mass).sqrt();
-        let damping_ratio = self.damping / (2.0 * (self.stiffness * self.mass).sqrt());
+        let (natural_frequency, damping_ratio) = self.canonical_f64();
+        (natural_frequency as f32, damping_ratio as f32)
+    }
+
+    fn canonical_f64(&self) -> (f64, f64) {
+        let stiffness = f64::from(self.stiffness);
+        let mass = f64::from(self.mass);
+        let natural_frequency = (stiffness / mass).sqrt();
+        let damping_ratio = f64::from(self.damping) / (2.0 * (stiffness * mass).sqrt());
         (natural_frequency, damping_ratio)
     }
 
@@ -44,12 +51,16 @@ impl SpringConfig {
         if delta_time == 0.0 {
             return state;
         }
-        let propagator = self.propagator(delta_time);
-        let displacement = state.position - target;
+        let [[a, b], [c, d]] = self.propagator_f64(delta_time);
+        let target = f64::from(target);
+        let position = f64::from(state.position);
+        let displacement = position - target;
+        let velocity = f64::from(state.velocity);
 
         SpringState {
-            position: target + propagator[0][0] * displacement + propagator[0][1] * state.velocity,
-            velocity: propagator[1][0] * displacement + propagator[1][1] * state.velocity,
+            position: (self.transition_position(target, position, a, delta_time) + b * velocity)
+                as f32,
+            velocity: (c * displacement + d * velocity) as f32,
         }
     }
 
@@ -67,21 +78,88 @@ impl SpringConfig {
         if delta_time == 0.0 {
             return state;
         }
-        let (natural_frequency, damping_ratio) = self.canonical();
-        let steady_state_lag = -2.0 * damping_ratio * target_velocity / natural_frequency;
-        let displacement = state.position - target - steady_state_lag;
-        let velocity = state.velocity - target_velocity;
-        let propagator = self.propagator(delta_time);
-        let target = target + target_velocity * delta_time;
+        let [[a, b], [c, d]] = self.propagator_f64(delta_time);
+        let target = f64::from(target);
+        let position = f64::from(state.position);
+        let displacement = position - target;
+        let velocity = f64::from(state.velocity);
+        let target_velocity = f64::from(target_velocity);
+        let (travel, speed) = self.ramp_response(f64::from(delta_time), a, b);
 
         SpringState {
-            position: target
-                + steady_state_lag
-                + propagator[0][0] * displacement
-                + propagator[0][1] * velocity,
-            velocity: target_velocity
-                + propagator[1][0] * displacement
-                + propagator[1][1] * velocity,
+            position: (self.transition_position(target, position, a, delta_time)
+                + b * velocity
+                + travel * target_velocity) as f32,
+            velocity: (c * displacement + d * velocity + speed * target_velocity) as f32,
+        }
+    }
+
+    fn transition_position(&self, target: f64, position: f64, a: f64, time: f32) -> f64 {
+        let one_minus_a = self.one_minus_a(f64::from(time));
+        if one_minus_a.abs() < 0.5 {
+            position + one_minus_a * (target - position)
+        } else {
+            target + a * (position - target)
+        }
+    }
+
+    fn one_minus_a(&self, time: f64) -> f64 {
+        let (frequency, ratio) = self.canonical_f64();
+        let phase = frequency * time;
+
+        if let Some((_, speed)) = small_phase_response(time, phase, ratio) {
+            return speed;
+        }
+
+        if ratio < 1.0 - CRITICAL_DAMPING_TOLERANCE {
+            let decay = ratio * frequency;
+            let damped_frequency = frequency * (1.0 - ratio * ratio).sqrt();
+            let angle = damped_frequency * time;
+            let exponential = (-decay * time).exp();
+            -(-decay * time).exp_m1()
+                + exponential
+                    * (2.0 * (angle / 2.0).sin().powi(2) - decay * angle.sin() / damped_frequency)
+        } else if ratio > 1.0 + CRITICAL_DAMPING_TOLERANCE {
+            let (slow_root, fast_root) = overdamped_roots(frequency, ratio);
+            let slow_rate = -slow_root;
+            let fast_rate = -fast_root;
+            let denominator = fast_rate - slow_rate;
+            (fast_rate * -((-slow_rate * time).exp_m1())
+                - slow_rate * -((-fast_rate * time).exp_m1()))
+                / denominator
+        } else {
+            let exponential = (-phase).exp();
+            -(-phase).exp_m1() - exponential * phase
+        }
+    }
+
+    // Response to a unit target velocity from rest: speed = 1 - a, travel = integral of speed.
+    fn ramp_response(&self, time: f64, a: f64, b: f64) -> (f64, f64) {
+        let (frequency, mut ratio) = self.canonical_f64();
+        if (ratio - 1.0).abs() <= CRITICAL_DAMPING_TOLERANCE {
+            ratio = 1.0;
+        }
+
+        let phase = frequency * time;
+        if let Some(response) = small_phase_response(time, phase, ratio) {
+            return response;
+        }
+
+        if ratio > 1.0 {
+            let (slow, fast) = overdamped_roots(frequency, ratio);
+            // a = exp(slow * time) - slow * b. Integrate without forming the steady-state lag.
+            let z = slow * time;
+            let change = z.exp_m1();
+            let speed = self.one_minus_a(time);
+            let integral = if z.abs() < 1e-3 {
+                -time * z * (0.5 + z / 6.0 + z * z / 24.0)
+            } else {
+                time - change / slow
+            };
+            (integral + speed / fast, speed)
+        } else {
+            let speed = 1.0 - a;
+            (time - b - 2.0 * ratio * speed / frequency, speed)
         }
     }
 
@@ -91,7 +169,13 @@ impl SpringConfig {
     /// configuration and frame delta. A matrix must not be reused when the
     /// frame delta changes.
     pub fn propagator(&self, delta_time: f32) -> [[f32; 2]; 2] {
-        let (natural_frequency, damping_ratio) = self.canonical();
+        self.propagator_f64(delta_time)
+            .map(|row| row.map(|value| value as f32))
+    }
+
+    fn propagator_f64(&self, delta_time: f32) -> [[f64; 2]; 2] {
+        let delta_time = f64::from(delta_time);
+        let (natural_frequency, damping_ratio) = self.canonical_f64();
 
         if damping_ratio < 1.0 - CRITICAL_DAMPING_TOLERANCE {
             let decay = damping_ratio * natural_frequency;
@@ -111,24 +195,17 @@ impl SpringConfig {
                 ],
             ]
         } else if damping_ratio > 1.0 + CRITICAL_DAMPING_TOLERANCE {
-            let root = (damping_ratio * damping_ratio - 1.0).sqrt();
-            let root_sum = damping_ratio + root;
-            let slow_root = -natural_frequency / root_sum;
-            let fast_root = -natural_frequency * root_sum;
+            let (slow_root, fast_root) = overdamped_roots(natural_frequency, damping_ratio);
             let denominator = slow_root - fast_root;
             let slow_exponential = (slow_root * delta_time).exp();
             let fast_exponential = (fast_root * delta_time).exp();
+            let b =
+                slow_exponential * -((fast_root - slow_root) * delta_time).exp_m1() / denominator;
+            let a = slow_exponential - slow_root * b;
+            let c = -(natural_frequency * natural_frequency) * b;
+            let d = (slow_root * slow_exponential - fast_root * fast_exponential) / denominator;
 
-            [
-                [
-                    (-fast_root * slow_exponential + slow_root * fast_exponential) / denominator,
-                    (slow_exponential - fast_exponential) / denominator,
-                ],
-                [
-                    slow_root * fast_root * (fast_exponential - slow_exponential) / denominator,
-                    (slow_root * slow_exponential - fast_root * fast_exponential) / denominator,
-                ],
-            ]
+            [[a, b], [c, d]]
         } else {
             let exponential = (-natural_frequency * delta_time).exp();
 
@@ -150,11 +227,11 @@ impl SpringConfig {
     /// Velocity is compared with `epsilon * natural_frequency`, giving it the
     /// corresponding animated-units-per-second scale.
     pub fn is_settled(&self, state: SpringState, target: f32, epsilon: f32) -> bool {
-        let (natural_frequency, _) = self.canonical();
+        let (natural_frequency, _) = self.canonical_f64();
         epsilon.is_finite()
             && epsilon >= 0.0
             && (state.position - target).abs() <= epsilon
-            && state.velocity.abs() <= epsilon * natural_frequency
+            && f64::from(state.velocity.abs()) <= f64::from(epsilon) * natural_frequency
     }
 
     /// Returns a conservative time after which the spring remains settled.
@@ -162,12 +239,14 @@ impl SpringConfig {
     /// An undamped spring has no finite settling time and returns
     /// [`Duration::MAX`].
     pub fn settle_time(&self, state: SpringState, target: f32, epsilon: f32) -> Duration {
-        let displacement = state.position - target;
-        if displacement == 0.0 && state.velocity == 0.0 {
+        let displacement = f64::from(state.position) - f64::from(target);
+        let velocity = f64::from(state.velocity);
+        let epsilon = f64::from(epsilon);
+        if displacement == 0.0 && velocity == 0.0 {
             return Duration::ZERO;
         }
 
-        let (natural_frequency, damping_ratio) = self.canonical();
+        let (natural_frequency, damping_ratio) = self.canonical_f64();
         if !natural_frequency.is_finite()
             || natural_frequency <= 0.0
             || !damping_ratio.is_finite()
@@ -183,11 +262,10 @@ impl SpringConfig {
         if damping_ratio < 1.0 - CRITICAL_DAMPING_TOLERANCE {
             let decay = damping_ratio * natural_frequency;
             let damped_frequency = natural_frequency * (1.0 - damping_ratio * damping_ratio).sqrt();
-            let sine_coefficient = (state.velocity + decay * displacement) / damped_frequency;
+            let sine_coefficient = (velocity + decay * displacement) / damped_frequency;
             let position_envelope = displacement.hypot(sine_coefficient);
-            let velocity_cosine = damped_frequency * sine_coefficient - decay * displacement;
             let velocity_sine = -damped_frequency * displacement - decay * sine_coefficient;
-            let velocity_envelope = velocity_cosine.hypot(velocity_sine);
+            let velocity_envelope = velocity.hypot(velocity_sine);
 
             find_settle_time(
                 epsilon,
@@ -203,13 +281,10 @@ impl SpringConfig {
                 },
             )
         } else if damping_ratio > 1.0 + CRITICAL_DAMPING_TOLERANCE {
-            let root = (damping_ratio * damping_ratio - 1.0).sqrt();
-            let root_sum = damping_ratio + root;
-            let slow_root = -natural_frequency / root_sum;
-            let fast_root = -natural_frequency * root_sum;
+            let (slow_root, fast_root) = overdamped_roots(natural_frequency, damping_ratio);
             let denominator = slow_root - fast_root;
-            let slow_coefficient = (state.velocity - fast_root * displacement) / denominator;
-            let fast_coefficient = (slow_root * displacement - state.velocity) / denominator;
+            let slow_coefficient = (velocity - fast_root * displacement) / denominator;
+            let fast_coefficient = (slow_root * displacement - velocity) / denominator;
 
             find_settle_time(
                 epsilon,
@@ -226,10 +301,10 @@ impl SpringConfig {
                 },
             )
         } else {
-            let linear_coefficient = state.velocity + natural_frequency * displacement;
+            let linear_coefficient = velocity + natural_frequency * displacement;
             let position_constant = displacement.abs();
             let position_linear = linear_coefficient.abs();
-            let velocity_constant = (linear_coefficient - natural_frequency * displacement).abs();
+            let velocity_constant = velocity.abs();
             let velocity_linear = natural_frequency * linear_coefficient.abs();
             let position_peak_time =
                 envelope_decay_start(position_constant, position_linear, natural_frequency);
@@ -579,7 +654,25 @@ pub fn sampled_easing(config: SpringConfig, epsilon: f32) -> (Duration, impl Fn(
     })
 }
 
-fn envelope_decay_start(constant: f32, linear: f32, decay: f32) -> f32 {
+fn small_phase_response(time: f64, phase: f64, ratio: f64) -> Option<(f64, f64)> {
+    let damping = 2.0 * ratio * phase;
+    if phase.abs().max(damping.abs()) >= 1e-3 {
+        return None;
+    }
+
+    let square = phase * phase;
+    let correction = damping * damping - square;
+    let speed = square * (0.5 - damping / 6.0 + correction / 24.0);
+    let travel = time * square * (1.0 / 6.0 - damping / 24.0 + correction / 120.0);
+    Some((travel, speed))
+}
+
+fn overdamped_roots(natural_frequency: f64, damping_ratio: f64) -> (f64, f64) {
+    let root_sum = damping_ratio + (damping_ratio * damping_ratio - 1.0).sqrt();
+    (-natural_frequency / root_sum, -natural_frequency * root_sum)
+}
+
+fn envelope_decay_start(constant: f64, linear: f64, decay: f64) -> f64 {
     if linear == 0.0 {
         0.0
     } else {
@@ -588,14 +681,15 @@ fn envelope_decay_start(constant: f32, linear: f32, decay: f32) -> f32 {
 }
 
 fn find_settle_time(
-    position_threshold: f32,
-    velocity_threshold: f32,
-    decay_start: f32,
-    natural_frequency: f32,
-    envelope: impl Fn(f32) -> (f32, f32),
+    position_threshold: f64,
+    velocity_threshold: f64,
+    decay_start: f64,
+    natural_frequency: f64,
+    envelope: impl Fn(f64) -> (f64, f64),
 ) -> Duration {
+    let decay_start = decay_start as f32;
     let is_below_threshold = |time| {
-        let (position, velocity) = envelope(time);
+        let (position, velocity) = envelope(f64::from(time));
         position <= position_threshold && velocity <= velocity_threshold
     };
 
@@ -604,19 +698,20 @@ fn find_settle_time(
     }
 
     let mut lower_bound = decay_start;
-    let mut upper_bound = decay_start.max(natural_frequency.recip());
+    let mut upper_bound =
+        decay_start.max(natural_frequency.recip().min(Duration::MAX.as_secs_f64()) as f32);
     while !is_below_threshold(upper_bound) {
-        lower_bound = upper_bound;
-        upper_bound *= 2.0;
-        if !upper_bound.is_finite() {
+        if upper_bound >= Duration::MAX.as_secs_f32() {
             return Duration::MAX;
         }
+        lower_bound = upper_bound;
+        upper_bound *= 2.0;
     }
 
     // After doubling, the bracket spans less than 2^24 of its smallest spacing.
     // Rounding can add at most one such spacing per halving, leaving at most
     // two after 24 steps and adjacent floats after one more.
-    let iterations = if lower_bound * 2.0 == upper_bound && upper_bound <= f32::MAX / 2.0 {
+    let iterations = if lower_bound * 2.0 == upper_bound {
         f32::MANTISSA_DIGITS + 1
     } else {
         32
@@ -737,6 +832,112 @@ mod tests {
             let expected = (-2.0 * damping_ratio * natural_frequency * 0.034).exp();
             assert!((determinant - expected).abs() < 2e-4);
         }
+    }
+
+    #[test]
+    fn large_spring_parameters_preserve_critical_damping() {
+        let config = SpringConfig::new(1e20, 2e20, 1e20);
+        let unit = SpringConfig::new(1.0, 2.0, 1.0);
+        let state = SpringState {
+            position: 1.0,
+            velocity: 0.0,
+        };
+
+        assert_eq!(config.canonical(), (1.0, 1.0));
+        assert_eq!(config.step(state, 0.0, 1.0), unit.step(state, 0.0, 1.0));
+        let duration = config.settle_time(state, 0.0, 0.001);
+        assert_ne!(duration, Duration::MAX);
+        assert_eq!(duration, unit.settle_time(state, 0.0, 0.001));
+    }
+
+    #[test]
+    fn large_spring_damping_preserves_slow_decay() {
+        let config = SpringConfig::new(1.0, 2e20, 1.0);
+        let state = SpringState {
+            position: 1.0,
+            velocity: 0.0,
+        };
+
+        let first = config.step(state, 0.0, 2e20);
+        let second = config.step(first, 0.0, 2e20);
+        assert!((first.position - (-1.0_f32).exp()).abs() < EPSILON);
+        assert!((second.position - (-2.0_f32).exp()).abs() < EPSILON);
+        assert!(second.velocity.is_finite() && second.velocity < 0.0);
+
+        let duration = config.settle_time(state, 0.0, 0.95);
+        assert!((1e19..1.1e19).contains(&duration.as_secs_f32()));
+    }
+
+    #[test]
+    fn large_spring_damping_preserves_ramp_translation() {
+        let config = SpringConfig::new(1.0, 2e20, 1.0);
+        for dt in [1.0 / 60.0, 1.0] {
+            let advance = |x| {
+                let state = SpringState {
+                    position: x,
+                    velocity: 0.0,
+                };
+                config.step_ramp(state, x, 1.0, dt)
+            };
+            let origin = advance(0.0);
+            let velocity = dt / config.damping;
+            assert!((origin.velocity / velocity - 1.0).abs() < EPSILON);
+            assert!((origin.position / (0.5 * dt * velocity) - 1.0).abs() < EPSILON);
+
+            for x in [1.0, 10.0] {
+                let shifted = advance(x);
+                assert_eq!(shifted.position, x + origin.position);
+                assert_eq!(shifted.velocity, origin.velocity);
+            }
+        }
+    }
+
+    #[test]
+    fn large_spring_damping_preserves_multistep_ramp_translation() {
+        let config = SpringConfig::new(1.0, 2e20, 1.0);
+        for &(velocity, expected_position, expected_velocity) in
+            &[(2e20_f32, 0.5_f32, 1.0_f32), (1.0, 2.5e-21, 5e-21)]
+        {
+            for steps in [1, 2, 60] {
+                let delta_time = 1.0 / steps as f32;
+                let mut state = SpringState::default();
+                for index in 0..steps {
+                    state = config.step_ramp(
+                        state,
+                        index as f32 * delta_time * velocity,
+                        velocity,
+                        delta_time,
+                    );
+                }
+                assert!((state.position - expected_position).abs() <= expected_position * 1e-5);
+                assert!((state.velocity - expected_velocity).abs() <= expected_velocity * 1e-5);
+            }
+        }
+
+        for steps in [1, 2, 60] {
+            let delta_time = 1.0 / steps as f32;
+            let mut state = SpringState::default();
+            for _ in 0..steps {
+                state = config.step(state, 2e20, delta_time);
+            }
+            assert!((state.position - 1.0).abs() <= 1e-5);
+            assert!(state.position.is_finite() && state.velocity.is_finite());
+        }
+    }
+
+    #[test]
+    fn small_transition_coefficient_preserves_large_position() {
+        let config = SpringConfig::new(1.0, 2e20, 1.0);
+        let state = config.step(
+            SpringState {
+                position: 1e6,
+                velocity: 0.0,
+            },
+            0.0,
+            1e25,
+        );
+        assert!(state.position.is_finite() && state.velocity.is_finite());
+        assert_eq!(state.position, 0.0);
     }
 
     #[test]
