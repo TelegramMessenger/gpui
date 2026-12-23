@@ -18,7 +18,7 @@ pub struct ChangingScene {
 impl ChangingScene {
     /// Creates a scene whose sprites show `tile`.
     pub fn new(seed: u32, tile: AtlasTile) -> Self {
-        let mut random = Random(seed);
+        let mut random = Random::new(seed);
         let primitives = (0..24).map(|_| random.primitive(tile)).collect();
         Self {
             random,
@@ -75,6 +75,10 @@ impl ChangingScene {
 struct Random(u32);
 
 impl Random {
+    fn new(seed: u32) -> Self {
+        Self(if seed == 0 { 0x9e37_79b9 } else { seed })
+    }
+
     fn below(&mut self, end: u32) -> u32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
@@ -186,5 +190,46 @@ fn scaled_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels
     Bounds {
         origin: point(x.into(), y.into()),
         size: size(width.into(), height.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AtlasTextureId, AtlasTextureKind, DevicePixels, TileId};
+
+    #[test]
+    fn zero_seed_changes_between_frames() {
+        let tile = AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: AtlasTextureKind::Polychrome,
+            },
+            tile_id: TileId(1),
+            padding: 0,
+            bounds: Bounds {
+                origin: point(DevicePixels(0), DevicePixels(0)),
+                size: size(DevicePixels(8), DevicePixels(8)),
+            },
+        };
+        let mut scenes = ChangingScene::new(0, tile).with_effects();
+        let first = scenes.next_frame();
+        assert!(first.len() > first.customs.len());
+
+        let changed = (0..8).any(|_| {
+            let next = scenes.next_frame();
+            next.shadows != first.shadows
+                || next.quads != first.quads
+                || next.underlines != first.underlines
+                || next.polychrome_sprites != first.polychrome_sprites
+        });
+        assert!(changed);
+
+        let repeat = ChangingScene::new(0, tile).with_effects().next_frame();
+        assert_eq!(repeat.quads, first.quads);
+        assert_eq!(repeat.shadows, first.shadows);
+
+        let seed_one = ChangingScene::new(1, tile).with_effects().next_frame();
+        assert_ne!(seed_one.quads, first.quads);
     }
 }
