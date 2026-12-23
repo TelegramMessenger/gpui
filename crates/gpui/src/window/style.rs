@@ -42,6 +42,27 @@ impl Style {
             window.paint_quad(crate::outline(bounds, crate::red(), BorderStyle::default()));
         }
 
+        let border_visible = self.is_border_visible();
+        if self.box_shadow.is_empty() && self.background.is_none() && !border_visible {
+            continuation(window, cx);
+        } else {
+            self.paint_decorated(bounds, border_visible, window, cx, continuation);
+        }
+
+        #[cfg(debug_assertions)]
+        if sets_debug_below {
+            cx.remove_global::<DebugBelow>();
+        }
+    }
+
+    fn paint_decorated(
+        &self,
+        bounds: Bounds<Pixels>,
+        border_visible: bool,
+        window: &mut Window,
+        cx: &mut App,
+        continuation: impl FnOnce(&mut Window, &mut App),
+    ) {
         let rem_size = window.rem_size();
         let corner_radii = self
             .corner_radii
@@ -84,7 +105,7 @@ impl Style {
 
         continuation(window, cx);
 
-        if self.is_border_visible() {
+        if border_visible {
             let border_widths = self.border_widths.to_pixels(rem_size);
             let mut background = self.border_color.unwrap_or_default();
             background.a = 0.;
@@ -96,11 +117,6 @@ impl Style {
                 self.border_color.unwrap_or_default(),
                 self.border_style,
             ));
-        }
-
-        #[cfg(debug_assertions)]
-        if sets_debug_below {
-            cx.remove_global::<DebugBelow>();
         }
     }
 
