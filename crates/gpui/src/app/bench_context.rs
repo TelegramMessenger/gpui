@@ -152,12 +152,8 @@ impl BenchReport {
 
     fn record_gpu_stats(&self, stats: GpuStats) {
         let mut snapshot = self.frame_snapshot.borrow_mut();
-        // `.ok()` on `record`: this operation is infallible (the histogram auto-resizes).
         for frame_time in stats.frame_times {
-            snapshot
-                .gpu_frame_time
-                .record(frame_time.as_nanos() as u64)
-                .ok();
+            snapshot.gpu_frame_time.record(frame_time, self);
         }
         for invocations in stats.vertex_shader_invocations {
             snapshot.gpu_vertex_invocations.record(invocations);
@@ -173,15 +169,9 @@ impl BenchReport {
         for event in events {
             match event {
                 FrameEvent::Draw(timing) => {
-                    snapshot
-                        .draw
-                        .record(timing.draw_duration().as_nanos() as u64)
-                        .ok();
+                    snapshot.draw.record(timing.draw_duration(), self);
                     if let Some(dirty_to_draw) = timing.dirty_to_draw_duration() {
-                        snapshot
-                            .dirty_to_draw
-                            .record(dirty_to_draw.as_nanos() as u64)
-                            .ok();
+                        snapshot.dirty_to_draw.record(dirty_to_draw, self);
                     }
                     if timing.invalidations > 0 {
                         snapshot
@@ -192,10 +182,7 @@ impl BenchReport {
                 }
                 FrameEvent::Present(timing) => {
                     if let Some(animation_interval) = timing.animation_interval {
-                        snapshot
-                            .present_interval
-                            .record(animation_interval.as_nanos() as u64)
-                            .ok();
+                        snapshot.present_interval.record(animation_interval, self);
                     }
                 }
             }
@@ -221,18 +208,8 @@ impl BenchReport {
                 | ForegroundEvent::Action(_)
                 | ForegroundEvent::Input(_) => event.duration(),
             };
-            snapshot.foreground_work.record(duration);
+            snapshot.foreground_work.record(duration, self);
         }
-    }
-
-    fn total_budget_overruns(&self, histogram: &Histogram<u64>) -> u64 {
-        histogram
-            .iter_recorded()
-            .map(|value| {
-                self.budget_overruns(Duration::from_nanos(value.value_iterated_to()))
-                    * value.count_at_value()
-            })
-            .sum()
     }
 
     /// Returns how many whole frame budgets `foreground_time` exceeded the
@@ -265,16 +242,16 @@ impl BenchReport {
             return None;
         }
 
-        let max = Duration::from_nanos(foreground_work.histogram.max());
+        let max = foreground_work.max;
         Some(ForegroundWorkSummary {
             count: foreground_work.histogram.len(),
             total: Duration::from_nanos(foreground_work.total_nanos),
             max,
-            p50: Duration::from_nanos(foreground_work.histogram.value_at_quantile(0.50)),
-            p90: Duration::from_nanos(foreground_work.histogram.value_at_quantile(0.90)),
-            p95: Duration::from_nanos(foreground_work.histogram.value_at_quantile(0.95)),
-            p99: Duration::from_nanos(foreground_work.histogram.value_at_quantile(0.99)),
-            frame_budget_overruns_total: self.total_budget_overruns(&foreground_work.histogram),
+            p50: foreground_work.quantile(0.50),
+            p90: foreground_work.quantile(0.90),
+            p95: foreground_work.quantile(0.95),
+            p99: foreground_work.quantile(0.99),
+            frame_budget_overruns_total: foreground_work.overruns,
             frame_budget_overruns_max: self.budget_overruns(max),
         })
     }
@@ -320,13 +297,13 @@ impl BenchReport {
         self.print_foreground_work(&frame_snapshot.foreground_work);
     }
 
-    fn print_histogram(&self, name: &str, histogram: &Histogram<u64>) {
-        if histogram.is_empty() {
+    fn print_histogram(&self, name: &str, samples: &DurationHistogram) {
+        if samples.histogram.is_empty() {
             return;
         }
 
         eprintln!("  {name}:");
-        self.print_histogram_body(histogram);
+        self.print_histogram_body(samples);
     }
 
     fn print_foreground_work(&self, foreground_work: &DurationHistogram) {
@@ -340,49 +317,34 @@ impl BenchReport {
             "    total: {}",
             format_duration(Duration::from_nanos(foreground_work.total_nanos))
         );
-        self.print_histogram_body(&foreground_work.histogram);
+        self.print_histogram_body(foreground_work);
     }
 
-    fn print_histogram_body(&self, histogram: &Histogram<u64>) {
-        let max_foreground_time = Duration::from_nanos(histogram.max());
+    fn print_histogram_body(&self, samples: &DurationHistogram) {
+        let histogram = &samples.histogram;
         eprintln!("    samples: {}", histogram.len());
         eprintln!(
             "    mean: {}",
-            format_duration(Duration::from_nanos(histogram.mean() as u64))
+            format_duration(Duration::from_nanos(samples.total_nanos / histogram.len()))
         );
-        eprintln!(
-            "    p50: {}",
-            format_duration(Duration::from_nanos(histogram.value_at_quantile(0.50)))
-        );
-        eprintln!(
-            "    p90: {}",
-            format_duration(Duration::from_nanos(histogram.value_at_quantile(0.90)))
-        );
-        eprintln!(
-            "    p95: {}",
-            format_duration(Duration::from_nanos(histogram.value_at_quantile(0.95)))
-        );
-        eprintln!(
-            "    p99: {}",
-            format_duration(Duration::from_nanos(histogram.value_at_quantile(0.99)))
-        );
-        eprintln!("    max: {}", format_duration(max_foreground_time));
-        eprintln!(
-            "    frame budget overruns total: {}",
-            self.total_budget_overruns(histogram)
-        );
+        eprintln!("    p50: {}", format_duration(samples.quantile(0.50)));
+        eprintln!("    p90: {}", format_duration(samples.quantile(0.90)));
+        eprintln!("    p95: {}", format_duration(samples.quantile(0.95)));
+        eprintln!("    p99: {}", format_duration(samples.quantile(0.99)));
+        eprintln!("    max: {}", format_duration(samples.max));
+        eprintln!("    frame budget overruns total: {}", samples.overruns);
         eprintln!(
             "    frame budget overruns max: {}",
-            self.budget_overruns(max_foreground_time)
+            self.budget_overruns(samples.max)
         );
     }
 }
 
 struct WindowFrameSnapshot {
-    dirty_to_draw: Histogram<u64>,
-    draw: Histogram<u64>,
-    present_interval: Histogram<u64>,
-    gpu_frame_time: Histogram<u64>,
+    dirty_to_draw: DurationHistogram,
+    draw: DurationHistogram,
+    present_interval: DurationHistogram,
+    gpu_frame_time: DurationHistogram,
     gpu_vertex_invocations: ExactCounts,
     gpu_fragment_invocations: ExactCounts,
     invalidations_per_frame: Histogram<u64>,
@@ -392,10 +354,10 @@ struct WindowFrameSnapshot {
 impl WindowFrameSnapshot {
     fn new() -> Self {
         Self {
-            dirty_to_draw: Histogram::new(3).expect("3 significant digits is valid"),
-            draw: Histogram::new(3).expect("3 significant digits is valid"),
-            present_interval: Histogram::new(3).expect("3 significant digits is valid"),
-            gpu_frame_time: Histogram::new(3).expect("3 significant digits is valid"),
+            dirty_to_draw: DurationHistogram::new(),
+            draw: DurationHistogram::new(),
+            present_interval: DurationHistogram::new(),
+            gpu_frame_time: DurationHistogram::new(),
             gpu_vertex_invocations: ExactCounts::default(),
             gpu_fragment_invocations: ExactCounts::default(),
             invalidations_per_frame: Histogram::new(3).expect("3 significant digits is valid"),
@@ -404,10 +366,10 @@ impl WindowFrameSnapshot {
     }
 
     fn is_empty(&self) -> bool {
-        self.dirty_to_draw.is_empty()
-            && self.draw.is_empty()
-            && self.present_interval.is_empty()
-            && self.gpu_frame_time.is_empty()
+        self.dirty_to_draw.histogram.is_empty()
+            && self.draw.histogram.is_empty()
+            && self.present_interval.histogram.is_empty()
+            && self.gpu_frame_time.histogram.is_empty()
             && self.gpu_vertex_invocations.samples == 0
             && self.gpu_fragment_invocations.samples == 0
             && self.foreground_work.histogram.is_empty()
@@ -447,6 +409,8 @@ impl ExactCounts {
 struct DurationHistogram {
     histogram: Histogram<u64>,
     total_nanos: u64,
+    max: Duration,
+    overruns: u64,
 }
 
 impl DurationHistogram {
@@ -454,14 +418,21 @@ impl DurationHistogram {
         Self {
             histogram: Histogram::new(3).expect("3 significant digits is valid"),
             total_nanos: 0,
+            max: Duration::ZERO,
+            overruns: 0,
         }
     }
 
-    fn record(&mut self, duration: Duration) {
+    fn record(&mut self, duration: Duration, report: &BenchReport) {
         let nanos = duration.as_nanos() as u64;
-        // Infallible: the histogram auto-resizes.
         self.histogram.record(nanos).ok();
         self.total_nanos += nanos;
+        self.max = self.max.max(duration);
+        self.overruns += report.budget_overruns(duration);
+    }
+
+    fn quantile(&self, q: f64) -> Duration {
+        Duration::from_nanos(self.histogram.value_at_quantile(q)).min(self.max)
     }
 }
 
@@ -1589,7 +1560,8 @@ mod tests {
                 .expect("valid histograms");
 
         window_profiler.begin_input("MouseMove");
-        clock.advance(Duration::from_millis(5));
+        let input = Duration::from_millis(5);
+        clock.advance(input);
         window_profiler.end_input(true);
 
         window_profiler.begin_draw();
@@ -1608,12 +1580,17 @@ mod tests {
                 .any(|event| matches!(event, ForegroundEvent::View(_))),
             "the slow view should be journaled"
         );
-        let report = BenchReport::default();
-        report.record_foreground_events(events.foreground_events());
+        for (budget, overruns) in [(input.as_nanos(), 0), (input.as_nanos() - 1, 1)] {
+            let report = BenchReport::with_frame_budget_nanos(budget);
+            report.record_foreground_events(events.foreground_events());
 
-        let summary = report.foreground_work().expect("the input is reported");
-        assert_eq!(summary.count, 1);
-        assert_eq!(summary.total, Duration::from_millis(5));
+            let summary = report.foreground_work().expect("the input is reported");
+            assert_eq!(summary.count, 1);
+            assert_eq!(summary.total, input);
+            assert_eq!(summary.frame_budget_overruns_total, overruns);
+            assert_eq!(summary.frame_budget_overruns_max, overruns);
+            assert_eq!(summary.max, input);
+        }
     }
 
     #[test]
@@ -1655,9 +1632,6 @@ mod tests {
             "expected the long poll's duration to be recorded, got {:?}",
             summary.max
         );
-        // `total` is an exact sum, while `max` may be rounded up to its
-        // histogram bucket's boundary, so compare each against the expected
-        // floor directly instead of against each other.
         assert!(
             summary.total >= Duration::from_millis(55),
             "expected the long poll's duration to be included in the total, got {:?}",
@@ -1863,13 +1837,13 @@ mod tests {
 
         let snapshot = report.frame_snapshot.borrow();
         assert!(
-            snapshot.gpu_frame_time.len() > 0,
+            !snapshot.gpu_frame_time.histogram.is_empty(),
             "measured GPU frames should be recorded"
         );
         assert!(
-            Duration::from_nanos(snapshot.gpu_frame_time.max()) < Duration::from_millis(50),
+            snapshot.gpu_frame_time.max < Duration::from_millis(50),
             "setup frame's 500ms GPU time must be discarded, got {:?}",
-            Duration::from_nanos(snapshot.gpu_frame_time.max())
+            snapshot.gpu_frame_time.max
         );
         assert_eq!(snapshot.gpu_vertex_invocations.min, 120);
         assert_eq!(snapshot.gpu_vertex_invocations.max, 120);
@@ -1936,18 +1910,18 @@ mod tests {
 
         let snapshot = report.frame_snapshot.borrow();
         assert!(
-            snapshot.gpu_frame_time.len() > 0,
+            !snapshot.gpu_frame_time.histogram.is_empty(),
             "GPU frames should be recorded before MeasuredTaskOutput drops and closes the window"
         );
         assert_eq!(
-            snapshot.gpu_frame_time.len(),
-            snapshot.draw.len(),
+            snapshot.gpu_frame_time.histogram.len(),
+            snapshot.draw.histogram.len(),
             "every measured draw should have a matching GPU frame time"
         );
         assert!(
-            Duration::from_nanos(snapshot.gpu_frame_time.max()) < Duration::from_millis(50),
+            snapshot.gpu_frame_time.max < Duration::from_millis(50),
             "setup frame's 500ms GPU time must be discarded, got {:?}",
-            Duration::from_nanos(snapshot.gpu_frame_time.max())
+            snapshot.gpu_frame_time.max
         );
         assert_eq!(snapshot.gpu_vertex_invocations.min, 120);
         assert_eq!(snapshot.gpu_fragment_invocations.min, 4_096);
@@ -2020,7 +1994,7 @@ mod tests {
         });
 
         let snapshot = report.frame_snapshot.borrow();
-        assert!(snapshot.gpu_frame_time.is_empty());
+        assert!(snapshot.gpu_frame_time.histogram.is_empty());
         assert_eq!(snapshot.gpu_vertex_invocations.samples, 0);
         assert_eq!(snapshot.gpu_fragment_invocations.samples, 0);
     }
