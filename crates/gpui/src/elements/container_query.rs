@@ -144,7 +144,12 @@ impl Element for ContainerQuery {
             window.with_element_opacity(style.opacity, |window| {
                 window.with_text_style(style.text_style().cloned(), |window| {
                     window.with_content_clip(clip, |window| {
-                        let mut child = render(content_bounds.size, window, cx);
+                        let scale = window.scale_factor();
+                        let available = content_bounds.size.map(|length| {
+                            let device = crate::util::round_to_device_pixel(length.0, scale);
+                            crate::taffy::logical_measurement_limit(device, scale)
+                        });
+                        let mut child = render(available, window, cx);
                         child.layout_as_root(
                             content_bounds.size.map(AvailableSpace::Definite),
                             window,
@@ -437,6 +442,29 @@ mod tests {
             );
             assert_eq!(cx.debug_bounds("query content"), Some(expected));
             assert_eq!(queried_size.get(), Some(expected.size));
+        }
+    }
+
+    #[gpui::test]
+    fn query_switches_layout_at_the_exact_content_width(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.2));
+        for (width, selector, device_width) in [(260., "wide", 288.), (259., "narrow", 287.)] {
+            cx.draw(point(px(0.), px(0.)), size(px(width), px(100.)), |_, _| {
+                container_query(|available, _, _| {
+                    if available.width < px(240.) {
+                        div().size_full().debug_selector(|| "narrow".into())
+                    } else {
+                        div().size_full().debug_selector(|| "wide".into())
+                    }
+                })
+                .border_2()
+                .border_color(red())
+                .p(px(8.))
+            });
+            let bounds = cx.debug_bounds(selector).expect("expected layout");
+            assert_eq!(bounds.origin, point(px(10.), px(10.)));
+            assert_eq!(bounds.size.width, px(device_width) / 1.2);
         }
     }
 

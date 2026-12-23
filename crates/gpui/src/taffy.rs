@@ -1210,7 +1210,7 @@ fn replaced_element_insets(
 
 // A leaf given the device pixels it requested must still fit. Division can
 // round down (36 / 1.2 = 29.999998), even though 30 * 1.2 rounds to 36.
-fn logical_measurement_limit(device: f32, scale_factor: f32) -> Pixels {
+pub(crate) fn logical_measurement_limit(device: f32, scale_factor: f32) -> Pixels {
     let logical = device / scale_factor;
     let next = logical.next_up();
     Pixels(if next * scale_factor == device {
