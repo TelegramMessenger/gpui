@@ -498,12 +498,21 @@ struct ClipboardGuard;
 
 impl ClipboardGuard {
     fn open(owner: Option<HWND>) -> Option<Self> {
-        // SAFETY: Writers supply the live platform HWND; readers need no owner.
-        match unsafe { OpenClipboard(owner) } {
-            Ok(()) => Some(Self),
-            Err(e) => {
-                log::error!("Failed to open clipboard: {e}");
-                None
+        // Another program can have the clipboard open for a moment, such as a
+        // clipboard manager reading the last copy.
+        let mut attempts_left = 10;
+        loop {
+            // SAFETY: Writers supply the live platform HWND; readers need no owner.
+            match unsafe { OpenClipboard(owner) } {
+                Ok(()) => return Some(Self),
+                Err(e) if attempts_left == 1 => {
+                    log::error!("Failed to open clipboard: {e}");
+                    return None;
+                }
+                Err(_) => {
+                    attempts_left -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
             }
         }
     }
@@ -552,12 +561,28 @@ impl Drop for LockedGlobal {
 mod tests {
     use super::*;
     use crate::util::ComApartment;
-    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+    use windows::Win32::{
+        System::Com::COINIT_APARTMENTTHREADED, UI::WindowsAndMessaging::GetDesktopWindow,
+    };
 
     fn files(paths: &[&str]) -> ClipboardEntry {
         ClipboardEntry::ExternalPaths(ExternalPaths(
             paths.iter().copied().map(Into::into).collect(),
         ))
+    }
+
+    #[test]
+    fn opening_the_clipboard_waits_for_its_holder_to_close_it() {
+        let (held_sender, held) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            // SAFETY: GetDesktopWindow has no preconditions.
+            let guard = ClipboardGuard::open(Some(unsafe { GetDesktopWindow() }));
+            held_sender.send(guard.is_some()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        });
+        assert!(held.recv().unwrap(), "could not hold the clipboard");
+        assert!(ClipboardGuard::open(None).is_some());
+        holder.join().unwrap();
     }
 
     #[test]
