@@ -109,9 +109,15 @@ impl AtlasChanges {
         let mut index = smallvec::SmallVec::<[_; MAX_TRACKED_TILES]>::new();
         let mut min = point(i32::MAX, i32::MAX);
         let mut max = point(i32::MIN, i32::MIN);
+        let mut pages = [(0u64, 0u64); 3];
         for (texture, written) in writes {
-            // При изменении целой текстуры нужна обычная проверка по её идентификатору.
-            let bounds = written.as_ref()?;
+            let bit = 1u64.wrapping_shl(texture.index);
+            let (touched, whole) = &mut pages[texture.kind as usize];
+            *touched |= bit;
+            let Some(bounds) = written else {
+                *whole |= bit;
+                continue;
+            };
             let origin = bounds.origin.map(|p| p.0);
             min = min.min(&origin);
             max = max.max(&origin);
@@ -133,6 +139,14 @@ impl AtlasChanges {
         }
 
         Some(move |tile: &AtlasTile| {
+            let (touched, whole) = pages[tile.texture_id.kind as usize];
+            let bit = 1u64.wrapping_shl(tile.texture_id.index);
+            if touched & bit == 0 {
+                return false;
+            }
+            if whole & bit != 0 {
+                return self.touches(tile);
+            }
             let start = i64::from(tile.bounds.origin.along(axis).0);
             let end = start + i64::from(tile.bounds.size.along(axis).0);
             let first = index.partition_point(|(prefix_end, _, _)| *prefix_end <= start);

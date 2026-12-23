@@ -603,7 +603,37 @@ mod tests {
         check(&column);
         assert!(changes.tile_filter(1).is_none());
         changes.add_texture(other);
-        assert!(changes.tile_filter(512).is_none());
+        check(&changes);
+        let mut pages = AtlasChanges::default();
+        for index in [0, 1, 2, 63, 64, 65, 130, u32::MAX] {
+            let id = AtlasTextureId {
+                kind: AtlasTextureKind::Polychrome,
+                index,
+            };
+            if index < 64 {
+                pages.add_texture(id);
+            } else {
+                pages.add(id, bounds(10, 0, 8));
+            }
+        }
+        let touches = pages.tile_filter(512).unwrap();
+        for index in [0, 1, 2, 3, 63, 64, 65, 66, 127, 128, 130, u32::MAX] {
+            for kind in [
+                AtlasTextureKind::Monochrome,
+                AtlasTextureKind::Polychrome,
+                AtlasTextureKind::Subpixel,
+            ] {
+                for x in [0, 10, 16, 18, 30] {
+                    let tile = AtlasTile {
+                        texture_id: AtlasTextureId { index, kind },
+                        tile_id: TileId(0),
+                        padding: 0,
+                        bounds: bounds(x, 0, 2),
+                    };
+                    assert_eq!(touches(&tile), pages.touches(&tile), "{tile:?}");
+                }
+            }
+        }
     }
 
     #[test]
