@@ -996,8 +996,6 @@ impl Scene {
         occluders
     }
 
-    /// Removes primitives strictly behind and completely contained within a later
-    /// opaque, unrounded, borderless solid quad (inset by 1 px for edge safety).
     fn cull_occluded(&mut self) {
         const MIN_INDEXED_PASSES: usize = 256;
         const FULL_SCANS_BEFORE_INDEX: usize = 16;
@@ -2654,10 +2652,6 @@ impl Occluder {
         }
         if quad.background.tag != crate::color::BackgroundTag::Solid
             || quad.background.solid.a < 1.0
-            || quad.corner_radii.top_left.0 > 0.0
-            || quad.corner_radii.top_right.0 > 0.0
-            || quad.corner_radii.bottom_right.0 > 0.0
-            || quad.corner_radii.bottom_left.0 > 0.0
             || quad.border_widths.top.0 > 0.0
             || quad.border_widths.right.0 > 0.0
             || quad.border_widths.bottom.0 > 0.0
@@ -2666,16 +2660,29 @@ impl Occluder {
             return None;
         }
         // Intersect with content_mask and inset by 1 px so subpixel / AA edge pixels are never culled.
+        let corners = quad.corner_radii;
+        let radius = corners
+            .top_left
+            .max(corners.top_right)
+            .max(corners.bottom_left)
+            .max(corners.bottom_right)
+            .as_f32()
+            .max(0.);
+        let reach = match quad.corner_curve {
+            CornerCurve::Circular => radius,
+            CornerCurve::Continuous => radius * 1.53,
+        };
         let bounds = quad.bounds;
+        let (inset_x, inset_y) = if bounds.size.width >= bounds.size.height {
+            (reach, 0.)
+        } else {
+            (0., reach)
+        };
         let mask = quad.content_mask.bounds;
-        let left = bounds.origin.x.0.max(mask.origin.x.0) + 1.0;
-        let top = bounds.origin.y.0.max(mask.origin.y.0) + 1.0;
-        let right = (bounds.origin.x.0 + bounds.size.width.0)
-            .min(mask.origin.x.0 + mask.size.width.0)
-            - 1.0;
-        let bottom = (bounds.origin.y.0 + bounds.size.height.0)
-            .min(mask.origin.y.0 + mask.size.height.0)
-            - 1.0;
+        let left = (bounds.left().0 + inset_x).max(mask.left().0) + 1.;
+        let top = (bounds.top().0 + inset_y).max(mask.top().0) + 1.;
+        let right = (bounds.right().0 - inset_x).min(mask.right().0) - 1.;
+        let bottom = (bounds.bottom().0 - inset_y).min(mask.bottom().0) - 1.;
         let width = right - left;
         let height = bottom - top;
         // Skip tiny occluders so dense text scenes with many row fills avoid scanning them.
@@ -3456,11 +3463,78 @@ mod tests {
     }
 
     #[test]
-    fn rounded_bordered_and_translucent_quads_do_not_occlude() {
+    fn rounded_panel_culling_respects_corner_reach_and_backdrop_reads() {
+        let culled = |curve, read| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(test_quad(40., 2., 6., 6., 0.5));
+            if read {
+                scene.insert_primitive(effect_primitive(40.));
+            }
+            scene.insert_primitive(Quad {
+                corner_radii: Corners::all(ScaledPixels(32.)),
+                corner_curve: curve,
+                ..test_quad(0., 0., 200., 120., 1.)
+            });
+            scene.finish();
+            scene.culled_primitives()
+        };
+        assert_eq!(culled(CornerCurve::Circular, false), 1);
+        assert_eq!(culled(CornerCurve::Continuous, false), 0);
+        assert_eq!(culled(CornerCurve::Circular, true), 0);
+    }
+
+    #[test]
+    fn rounded_panels_cull_only_their_clipped_opaque_interior() {
+        for curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+            for portrait in [false, true] {
+                let rect = |x, y, w, h, a| {
+                    if portrait {
+                        test_quad(y, x, h, w, a)
+                    } else {
+                        test_quad(x, y, w, h, a)
+                    }
+                };
+                let mut scene = Scene::default();
+                let mut cover = rect(10.25, 30.5, 400., 160., 1.);
+                cover.content_mask.bounds = rect(0., 48.5, 360., 160., 1.).bounds;
+                cover.corner_curve = curve;
+                cover.corner_radii.top_left = ScaledPixels(32.);
+                let outside = [
+                    rect(11.5, 50., 5., 5., 0.6),
+                    rect(80., 49., 10., 8., 0.4),
+                    rect(354., 90., 10., 6., 0.5),
+                ];
+                for quad in outside {
+                    scene.insert_primitive(quad);
+                }
+                scene.push_layer();
+                scene.insert_primitive(rect(80., 60., 80., 70., 0.5));
+                scene.push_layer();
+                scene.insert_primitive(rect(90., 66., 32., 24., 0.75));
+                scene.pop_layer();
+                scene.pop_layer();
+                scene.insert_primitive(cover);
+                let front = rect(105., 70., 40., 42., 0.9);
+                scene.insert_primitive(front);
+                scene.finish();
+
+                assert_eq!(scene.culled_primitives(), 2);
+                assert_eq!(scene.quads.len(), 5);
+                for kept in outside {
+                    assert!(scene.quads.iter().any(|q| q.bounds == kept.bounds));
+                }
+                assert_eq!(scene.quads[3].bounds, cover.bounds);
+                assert_eq!(scene.quads[4].bounds, front.bounds);
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_corners_borders_and_translucent_fills_do_not_occlude() {
         let mut scene = Scene::default();
         scene.insert_primitive(test_quad(50., 50., 40., 40., 0.5));
-        let mut rounded = test_quad(20., 20., 120., 120., 1.0);
-        rounded.corner_radii = Corners::all(ScaledPixels(4.));
+        let mut rounded = test_quad(48., 48., 120., 120., 1.0);
+        rounded.corner_radii = Corners::all(ScaledPixels(16.));
         scene.insert_primitive(rounded);
         let mut bordered = test_quad(20., 20., 120., 120., 1.0);
         bordered.border_widths = Edges::all(ScaledPixels(1.));
@@ -3473,7 +3547,7 @@ mod tests {
     }
 
     #[test]
-    fn quads_with_a_continuous_corner_do_not_occlude() {
+    fn continuous_corners_do_not_occlude_their_cutouts() {
         let culled = |radii: [f32; 4]| {
             let mut scene = Scene::default();
             for (x, y) in [(22., 22.), (128., 22.), (128., 128.), (22., 128.)] {
