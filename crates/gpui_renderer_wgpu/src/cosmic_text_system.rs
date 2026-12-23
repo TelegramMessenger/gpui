@@ -1399,7 +1399,7 @@ impl CosmicTextSystemState {
     }
 
     /// Builds a lazy fallback chain for a primary face: each fallback family's faces
-    /// are ordered by style match then weight proximity, and promoted or loaded only
+    /// are ordered by width, style and weight proximity, and promoted or loaded only
     /// when a character misses the primary font.
     fn build_user_fallback_chain(
         &mut self,
@@ -1411,16 +1411,16 @@ impl CosmicTextSystemState {
         let Some(fallbacks) = fallbacks.filter(|fb| !fb.fallback_list().is_empty()) else {
             return Arc::from(Vec::new());
         };
-        let primary_style = self
+        let primary = self
             .font_system
             .db()
             .face(primary_database_id)
-            .map(|face| face.style);
+            .map(|face| (face.stretch, face.style));
 
         let mut chain = Vec::new();
         for fallback_name in fallbacks.fallback_list() {
             let candidates = self.family_candidates(fallback_name);
-            let mut entries: SmallVec<[(bool, u16, FamilyCandidate, SharedString); 4]> =
+            let mut entries: SmallVec<[((u16, bool, u16), FamilyCandidate, SharedString); 4]> =
                 SmallVec::new();
             for candidate in candidates {
                 let Some(face) = self.face_for(candidate.database_id, candidate.from_system_db)
@@ -1430,17 +1430,20 @@ impl CosmicTextSystemState {
                 let Some(family) = face.families.first() else {
                     continue;
                 };
+                let (stretch, style) = primary.unwrap_or((face.stretch, face.style));
                 entries.push((
-                    face.style != primary_style.unwrap_or(face.style),
-                    candidate.weight.0.abs_diff(requested_weight.0),
+                    (
+                        face.stretch.to_number().abs_diff(stretch.to_number()),
+                        face.style != style,
+                        candidate.weight.0.abs_diff(requested_weight.0),
+                    ),
                     candidate,
                     SharedString::from(family.0.clone()),
                 ));
             }
-            entries
-                .sort_by_key(|(style_mismatch, weight_diff, _, _)| (*style_mismatch, *weight_diff));
+            entries.sort_by_key(|(mismatch, _, _)| *mismatch);
             let mut seen_ids: SmallVec<[(cosmic_text::fontdb::ID, bool); 4]> = SmallVec::new();
-            for (_, _, candidate, family) in entries {
+            for (_, candidate, family) in entries {
                 let key = (candidate.database_id, candidate.from_system_db);
                 if seen_ids.contains(&key) {
                     continue;
@@ -5489,6 +5492,44 @@ mod tests {
         let chain_after = &state.loaded_fonts[regular_id.0].user_fallback_chain;
         assert!(Arc::ptr_eq(&chain_before, chain_after));
         assert!(chain_after[0].loaded_font_id.load(Ordering::Relaxed) < UNAVAILABLE_FALLBACK);
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_faces_have_the_width_of_the_primary_font() -> Result<()> {
+        const PRIMARY_FONT: &[u8] =
+            include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Regular.ttf");
+        const FALLBACK_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+        const CONDENSED: u16 = 3;
+
+        let record = FALLBACK_FONT
+            .windows(4)
+            .position(|tag| tag == b"OS/2")
+            .context("no OS/2 table")?;
+        let table = u32::from_be_bytes(FALLBACK_FONT[record + 8..record + 12].try_into()?) as usize;
+        let mut condensed = FALLBACK_FONT.to_vec();
+        condensed[table + 6..table + 8].copy_from_slice(&CONDENSED.to_be_bytes());
+
+        let mut system_db = cosmic_text::fontdb::Database::new();
+        system_db.load_font_data(PRIMARY_FONT.to_vec());
+        system_db.load_font_data(condensed);
+        system_db.load_font_data(FALLBACK_FONT.to_vec());
+        let text_system = CosmicTextSystem::from_locale_and_system_db(
+            "en-US".to_string(),
+            system_db,
+            "GpuiTestFallback",
+        );
+        let font_id = text_system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestColor".into()])),
+            ..gpui::font("GpuiTestFallback")
+        })?;
+        let layout = text_system.layout_line("A", gpui::px(14.), &[FontRun { len: 1, font_id }]);
+
+        let state = text_system.0.read();
+        let face_id = state.loaded_font(layout.runs[0].font_id).font.id();
+        let face = state.font_system.db().face(face_id).context("no face")?;
+        assert_eq!(face.families[0].0, "GpuiTestColor");
+        assert_eq!(face.stretch, Stretch::Normal);
         Ok(())
     }
 
