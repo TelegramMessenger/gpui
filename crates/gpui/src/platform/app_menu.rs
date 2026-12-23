@@ -295,20 +295,20 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
         move |action| {
             let app = cx.app.upgrade()?;
             let cx = app.try_borrow().ok()?;
-            if let Some(handle) = cx.active_window() {
+            let keymap = cx.keymap.try_borrow().ok()?;
+            let (enabled, context_stack) = if let Some(handle) = cx.active_window() {
                 let window = cx.windows.get(handle.window_id())?.as_ref()?;
-                return Some(MenuCommandState {
-                    enabled: window.is_action_available(action, &cx),
-                    binding: window.highest_precedence_binding_for_action(action),
-                });
-            }
+                (
+                    window.is_action_available(action, &cx),
+                    window.context_stack(),
+                )
+            } else {
+                (cx.has_global_action_listener(action), Vec::new())
+            };
             Some(MenuCommandState {
-                enabled: cx.has_global_action_listener(action),
-                binding: cx
-                    .keymap
-                    .try_borrow()
-                    .ok()?
-                    .bindings_for_action_in_context(action, &[])
+                enabled,
+                binding: keymap
+                    .bindings_for_action_in_context(action, &context_stack)
                     .next_back()
                     .cloned(),
             })
@@ -426,6 +426,76 @@ mod tests {
         let app = cx.app.borrow_mut();
         assert!(validate(&Run).is_none());
         drop(app);
+    }
+
+    #[gpui::test]
+    fn menu_validation_returns_none_while_keymap_is_mutably_borrowed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{Context, FocusHandle, InteractiveElement, KeyBinding, Render, Window, div};
+        gpui::actions!(menu_keymap_borrow_tests, [Run, GlobalRun]);
+
+        struct Pane(FocusHandle);
+        impl Render for Pane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                div()
+                    .key_context("Root")
+                    .track_focus(&self.0)
+                    .on_action(|_: &Run, _, _| {})
+            }
+        }
+
+        cx.update(|cx| {
+            cx.on_action(|_: &GlobalRun, _| {});
+            cx.bind_keys([
+                KeyBinding::new("ctrl-r", Run, Some("Root")),
+                KeyBinding::new("ctrl-g", GlobalRun, None),
+            ]);
+            cx.set_menus([Menu::new("App").items([
+                MenuItem::action("Run", Run),
+                MenuItem::action("Global", GlobalRun),
+            ])]);
+        });
+        let window = cx.add_window(|_, cx| Pane(cx.focus_handle()));
+        window
+            .update(cx, |pane, window, cx| {
+                window.activate_window();
+                pane.0.focus(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let key_bindings = cx.read(App::key_bindings);
+        {
+            let mut callback = cx.platform().menu_command_state.borrow_mut();
+            let validate = callback.as_mut().unwrap();
+
+            let state = validate(&Run).unwrap();
+            assert!(state.enabled);
+            assert_eq!(state.binding.unwrap().keystrokes()[0].key(), "r");
+
+            let keymap = key_bindings.borrow_mut();
+            assert!(validate(&Run).is_none());
+            let app = cx.app.borrow();
+            assert!(validate(&Run).is_none());
+            drop(app);
+            drop(keymap);
+
+            let state = validate(&Run).unwrap();
+            assert!(state.enabled);
+            assert_eq!(state.binding.unwrap().keystrokes()[0].key(), "r");
+        }
+
+        cx.platform().set_active_window(None);
+        cx.run_until_parked();
+        let mut callback = cx.platform().menu_command_state.borrow_mut();
+        let validate = callback.as_mut().unwrap();
+        let keymap = key_bindings.borrow_mut();
+        assert!(validate(&GlobalRun).is_none());
+        drop(keymap);
+        let state = validate(&GlobalRun).unwrap();
+        assert!(state.enabled);
+        assert_eq!(state.binding.unwrap().keystrokes()[0].key(), "g");
     }
 
     #[gpui::test]
