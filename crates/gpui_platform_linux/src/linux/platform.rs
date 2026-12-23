@@ -1286,7 +1286,9 @@ pub(super) fn reveal_path_internal(
             let directory = if path.is_dir() {
                 path.as_path()
             } else {
-                path.parent().unwrap_or(Path::new(""))
+                path.parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."))
             };
             run_open_commands(
                 directory.as_os_str(),
@@ -2222,6 +2224,7 @@ mod tests {
                 .arg("--")
                 .arg(env::current_exe()?)
                 .args(["--exact", &test_name, "--nocapture"])
+                .current_dir(&directory)
                 .env(OPENED_ENV, &opened)
                 .env("PATH", search_path)
                 .output()?
@@ -2301,19 +2304,18 @@ mod tests {
                 .build()
                 .await
                 .expect("serve the portal");
-            for name in ["file", "dangling"] {
-                reveal_path_internal(
-                    executor.clone(),
-                    directory.join(name),
-                    None,
-                    GraphicalEnvironment::detect(),
-                );
+            for (path, expected) in [
+                (directory.join("file"), directory),
+                (directory.join("dangling"), directory),
+                (PathBuf::from("file"), Path::new(".")),
+            ] {
+                reveal_path_internal(executor.clone(), path, None, GraphicalEnvironment::detect());
                 let opened = opened.to_owned();
                 let folder = executor
                     .spawn_blocking(move || std::fs::read_to_string(opened))
                     .await
                     .expect("read what xdg-open got");
-                assert_eq!(Path::new(&folder), directory, "{name}");
+                assert_eq!(Path::new(&folder), expected);
             }
         });
         let timeout = async_io::Timer::after(Duration::from_secs(15));
