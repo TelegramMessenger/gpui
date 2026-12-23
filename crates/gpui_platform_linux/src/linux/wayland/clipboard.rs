@@ -124,6 +124,11 @@ impl<T: ReceiveData> DataOffer<T> {
                 self.mime_types
                     .iter()
                     .find(|mime_type| is_utf8_plain_text(mime_type))
+            })
+            .or_else(|| {
+                self.mime_types
+                    .iter()
+                    .find(|mime_type| mime_type.trim().eq_ignore_ascii_case("text/plain"))
             })?;
         let bytes = self.read_bytes(connection, mime_type)?;
         let text_content = match String::from_utf8(bytes) {
@@ -458,13 +463,13 @@ mod tests {
 
     #[test]
     fn request_utf8_text_with_the_offered_mime_type() {
-        struct Source(&'static str);
+        struct Source(&'static str, &'static [u8]);
 
         impl ReceiveData for Source {
             fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
                 assert_eq!(mime_type, self.0);
                 File::from(fd.try_clone_to_owned().unwrap())
-                    .write_all("Привет\r\nмир".as_bytes())
+                    .write_all(self.1)
                     .unwrap();
             }
         }
@@ -474,15 +479,19 @@ mod tests {
         let uppercase = "text/plain;charset=UTF-8";
         let quoted = "Text/Plain; Charset=\"utf-8\"";
         let lowercase = "text/plain;charset=utf-8";
+        let bare = "text/plain";
+        let bytes = "Привет\r\nмир".as_bytes();
         for (offered, expected) in [
+            (&[bare][..], bare),
+            (&["TEXT/PLAIN"][..], "TEXT/PLAIN"),
+            (&[bare, lowercase][..], lowercase),
+            (&[bare, quoted][..], quoted),
             (&[uppercase][..], uppercase),
             (&[quoted][..], quoted),
             (&[uppercase, "UTF8_STRING", lowercase][..], "UTF8_STRING"),
             (&[quoted, lowercase, "UTF8_STRING"][..], lowercase),
         ] {
-            let mut offer = DataOffer::new(Source(expected));
-            offer.add_mime_type("text/plain;charset=iso-8859-1".into());
-            offer.add_mime_type("text/html;charset=utf-8".into());
+            let mut offer = DataOffer::new(Source(expected, bytes));
             for &mime_type in offered {
                 offer.add_mime_type(mime_type.into());
             }
@@ -492,6 +501,15 @@ mod tests {
                 "{offered:?}"
             );
         }
+
+        let mut unsupported = DataOffer::new(Source("", bytes));
+        unsupported.add_mime_type("text/plain;charset=iso-8859-1".into());
+        unsupported.add_mime_type("text/html;charset=utf-8".into());
+        assert_eq!(unsupported.read_text(&connection), None);
+
+        let mut invalid = DataOffer::new(Source(bare, b"\xff"));
+        invalid.add_mime_type(bare.into());
+        assert_eq!(invalid.read_text(&connection), None);
     }
 
     #[test]
