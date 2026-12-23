@@ -3777,6 +3777,17 @@ impl Window {
     pub fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.platform_window
             .set_background_appearance(background_appearance);
+        // The text on screen was drawn for the previous appearance. The next draw notices the
+        // change and redraws cached views too.
+        if self.can_use_subpixel_rendering
+            != can_use_subpixel_rendering(self.platform_window.as_ref())
+        {
+            self.invalidator.set_dirty(
+                true,
+                #[cfg(feature = "profiler")]
+                || self.window_profiler.now(),
+            );
+        }
     }
 
     /// Mark the window as dirty at the platform level.
@@ -3869,7 +3880,7 @@ impl Window {
         self.rem_size = rem_size;
         // Views set it while rendering too, which needs no further frame. Cached views have
         // the rem size in their reuse keys, so a frame is enough and a refresh isn't needed.
-        if self.invalidator.not_drawing() {
+        if self.invalidator.can_schedule_frame() {
             self.invalidator.set_dirty(
                 true,
                 #[cfg(feature = "profiler")]
@@ -11955,6 +11966,68 @@ mod tests {
     }
 
     #[gpui::test]
+    fn view_that_does_not_read_its_entity_redraws_when_notified(cx: &mut TestAppContext) {
+        use crate::{Animation, AnimationExt as _};
+
+        struct Spinner {
+            entity: Entity<()>,
+            renders: Rc<Cell<usize>>,
+            animated: bool,
+        }
+
+        impl crate::View for Spinner {
+            fn entity_id(&self) -> Option<crate::EntityId> {
+                Some(self.entity.entity_id())
+            }
+
+            fn render(self, _: &mut Window, _: &mut crate::App) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                if self.animated {
+                    div()
+                        .with_animation(
+                            "spin",
+                            Animation::new(Duration::from_secs(1)).repeat(),
+                            |this, _| this,
+                        )
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                }
+            }
+        }
+
+        for animated in [false, true] {
+            let renders = Rc::new(Cell::new(0));
+            let entity = cx.new(|_| ());
+            let (_, cx) = cx.add_window_view({
+                let (entity, renders) = (entity.clone(), renders.clone());
+                move |_, cx| {
+                    let panel = fn_view(cx, move |_, _| {
+                        div()
+                            .child(crate::ViewElement::new(Spinner {
+                                entity: entity.clone(),
+                                renders: renders.clone(),
+                                animated,
+                            }))
+                            .into_any_element()
+                    });
+                    FnView(Box::new(move |_, _| cached_box(&panel, 40.)))
+                }
+            });
+
+            for _ in 0..3 {
+                let before = renders.get();
+                if animated {
+                    cx.update(|window, cx| window.simulate_next_frame(cx));
+                } else {
+                    entity.update(cx, |_, cx| cx.notify());
+                }
+                assert_eq!(renders.get(), before + 1, "animated: {animated}");
+            }
+        }
+    }
+
+    #[gpui::test]
     fn test_window_reports_no_raw_handle_instead_of_panicking(cx: &mut TestAppContext) {
         use raw_window_handle::{HandleError, HasDisplayHandle as _, HasWindowHandle as _};
 
@@ -15494,13 +15567,13 @@ mod tests {
         (window, clicks)
     }
 
-    /// One event of the test's finger at `y` on the page, sampled `age_ms` ago.
+    /// One event of the test's finger at `y` on the page.
     fn fling_touch(
         window: crate::WindowHandle<FlingPage>,
         cx: &mut TestAppContext,
         phase: TouchPhase,
         y: f32,
-        age_ms: u64,
+        sampled_at: std::time::Instant,
     ) {
         cx.update_window(window.into(), |_, window, cx| {
             window.dispatch_event(
@@ -15510,7 +15583,7 @@ mod tests {
                     position: point(px(100.), px(y)),
                     predicted_position: None,
                     force: None,
-                    timestamp: Some(std::time::Instant::now() - Duration::from_millis(age_ms)),
+                    timestamp: Some(sampled_at),
                 }
                 .to_platform_input(),
                 cx,
@@ -15527,11 +15600,14 @@ mod tests {
         } else {
             [100., 133., 166., 199., 200.]
         };
-        fling_touch(window, cx, TouchPhase::Started, ys[0], 80);
-        fling_touch(window, cx, TouchPhase::Moved, ys[1], 64);
-        fling_touch(window, cx, TouchPhase::Moved, ys[2], 48);
-        fling_touch(window, cx, TouchPhase::Moved, ys[3], 32);
-        fling_touch(window, cx, TouchPhase::Ended, ys[4], 16);
+        // Times count from one moment, so that a slow machine doesn't slow down the finger.
+        let start = std::time::Instant::now() - Duration::from_millis(80);
+        let at = |ms| start + Duration::from_millis(ms);
+        fling_touch(window, cx, TouchPhase::Started, ys[0], at(0));
+        fling_touch(window, cx, TouchPhase::Moved, ys[1], at(16));
+        fling_touch(window, cx, TouchPhase::Moved, ys[2], at(32));
+        fling_touch(window, cx, TouchPhase::Moved, ys[3], at(48));
+        fling_touch(window, cx, TouchPhase::Ended, ys[4], at(64));
         assert!(has_fling(window, cx), "the flick leaves a fling running");
     }
 
@@ -15552,8 +15628,9 @@ mod tests {
 
     /// A touch down and up at `y` on the page, without movement.
     fn fling_tap(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext, y: f32) {
-        fling_touch(window, cx, TouchPhase::Started, y, 0);
-        fling_touch(window, cx, TouchPhase::Ended, y, 0);
+        let now = std::time::Instant::now();
+        fling_touch(window, cx, TouchPhase::Started, y, now);
+        fling_touch(window, cx, TouchPhase::Ended, y, now);
     }
 
     /// A fling towards the end the content is already at moves nothing, so it
@@ -16362,6 +16439,45 @@ mod tests {
             cx.update(|_, cx| cx.set_text_rendering_mode(crate::TextRenderingMode::Grayscale));
             cx.run_until_parked();
             assert_eq!(renders.get(), initial + 1);
+        }
+    }
+
+    #[gpui::test]
+    fn changing_the_background_appearance_redraws_subpixel_text(cx: &mut TestAppContext) {
+        use crate::WindowBackgroundAppearance::{Opaque, Transparent};
+
+        let renders = Rc::new(Cell::new(0));
+        let background = Rc::new(Cell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let (renders, background) = (renders.clone(), background.clone());
+            move |_, _| {
+                FnView(Box::new(move |window, _| {
+                    renders.set(renders.get() + 1);
+                    if let Some(background) = background.get() {
+                        window.set_background_appearance(background);
+                    }
+                    div().child("text").into_any_element()
+                }))
+            }
+        });
+        cx.platform_window()
+            .simulate_subpixel_rendering_support(true);
+        cx.update(|window, _| window.refresh());
+        let initial = renders.get();
+
+        // Nothing is notified, so only the setter can ask for a frame.
+        for _ in 0..2 {
+            cx.update(|window, _| window.set_background_appearance(Transparent));
+            assert_eq!(renders.get(), initial + 1);
+        }
+
+        // A view that changes the appearance has text from before the change in its frame.
+        background.set(Some(Opaque));
+        cx.update(|window, _| window.refresh());
+        for _ in 0..2 {
+            // Tests have no frame loop: the next update draws whatever is still dirty.
+            cx.update(|_, _| {});
+            assert_eq!(renders.get(), initial + 3);
         }
     }
 

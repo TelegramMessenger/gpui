@@ -452,19 +452,26 @@ fn shrink_to_fit(
     (shrunk, Cow::Owned(output))
 }
 
-/// Multiplies the colors of straight-alpha BGRA `pixels` by their alpha, borrowing opaque images.
+/// Multiplies straight-alpha BGRA colors by their alpha, borrowing unchanged images.
 fn premultiply(pixels: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
-    // Folding over blocks instead of stopping at the first pixel lets the scan vectorize.
-    let is_opaque = pixels
+    const BLOCK_PIXELS: usize = 128;
+    // Keep the opaque scan vectorized. Transparent black is also unchanged, but
+    // a fully transparent pixel with hidden color still needs that color cleared.
+    let Some(first) = pixels
         .as_chunks::<4>()
         .0
-        .chunks(64)
-        .all(|block| block.iter().fold(u8::MAX, |alpha, pixel| alpha & pixel[3]) == u8::MAX);
-    if is_opaque {
+        .chunks(BLOCK_PIXELS)
+        .position(|block| {
+            block.iter().fold(u8::MAX, |alpha, pixel| alpha & pixel[3]) != u8::MAX
+                && block
+                    .iter()
+                    .any(|pixel| pixel[3] != u8::MAX && *pixel != [0; 4])
+        })
+    else {
         return pixels;
-    }
+    };
     let mut pixels = pixels.into_owned();
-    for [color @ .., alpha] in pixels.as_chunks_mut::<4>().0 {
+    for [color @ .., alpha] in &mut pixels.as_chunks_mut::<4>().0[first * BLOCK_PIXELS..] {
         for channel in color {
             *channel = ((u16::from(*channel) * u16::from(*alpha) + 127) / 255) as u8;
         }
@@ -1665,6 +1672,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn image_upload_borrows_opaque_pixels_with_clear_gaps(cx: &mut TestAppContext) {
+        for (last, expected, borrowed) in [
+            ([0; 4], [0; 4], true),
+            ([1, 0, 0, 0], [0; 4], false),
+            ([200, 100, 50, 128], [100, 50, 25, 128], false),
+        ] {
+            let mut pixels = [[10, 20, 30, 255]; 129];
+            pixels[0] = [0; 4];
+            pixels[128] = last;
+            let frame = crate::ImageFrame::from_bgra(
+                129,
+                1,
+                pixels.as_flattened().to_vec(),
+                std::time::Duration::ZERO,
+            )
+            .unwrap();
+            let image = Arc::new(RenderImage::from_frames([frame]));
+            let atlas = Rc::new(ImageUploadAtlas::default());
+            let window = cx.add_empty_window();
+            window.update(|window, cx| {
+                window.sprite_atlas = atlas.clone();
+                window.replace_root(cx, |_, _| AtlasTestView {
+                    image: Some(image),
+                    frame_index: Rc::new(Cell::new(0)),
+                    cached_child: None,
+                });
+                window.draw(cx).clear(cx);
+                pixels[128] = expected;
+                assert_eq!(*atlas.last_pixels.borrow(), pixels.as_flattened());
+                assert_eq!(atlas.last_borrowed.get(), borrowed);
+            });
+        }
+    }
+
+    #[gpui::test]
     fn images_are_uploaded_and_drawn_with_premultiplied_alpha(cx: &mut TestAppContext) {
         let pixels = [[200, 100, 50, 128], [255, 255, 255, 0]].concat();
         let frame = crate::ImageFrame::from_bgra(2, 1, pixels, std::time::Duration::ZERO).unwrap();
@@ -1703,6 +1745,7 @@ mod tests {
         reject_next: Cell<bool>,
         uploads: RefCell<Vec<(crate::Size<DevicePixels>, bool)>>,
         last_pixels: RefCell<Vec<u8>>,
+        last_borrowed: Cell<bool>,
     }
 
     impl crate::PlatformAtlas for ImageUploadAtlas {
@@ -1726,6 +1769,7 @@ mod tests {
                 let covered = bytes.chunks_exact(4).any(|pixel| pixel[3] > 0);
                 self.uploads.borrow_mut().push((size, covered));
                 *self.last_pixels.borrow_mut() = bytes.to_vec();
+                self.last_borrowed.set(matches!(bytes, Cow::Borrowed(_)));
                 if size.width.max(size.height) > limit || self.reject_next.take() {
                     return Ok(None);
                 }

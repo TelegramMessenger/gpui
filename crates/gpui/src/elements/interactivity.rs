@@ -2230,21 +2230,10 @@ impl Interactivity {
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
 
-            if window.a11y.is_active() {
-                if let Some(global_id) = global_id {
-                    let node_id = global_id.accesskit_node_id();
-                    window.a11y.set_focusable(node_id, focus_handle.id);
-                    if focus_handle.is_focused(window) {
-                        window.a11y.set_focus(node_id);
-                    }
-                } else if focus_handle.is_focused(window) {
-                    // Focusable, but with no element id it can't have an
-                    // accessibility node, so screen readers fall back to the
-                    // whole window.
-                    window
-                        .a11y
-                        .note_focus_without_node(focus_handle.id, "it has no element id");
-                }
+            if window.a11y.is_active() && global_id.is_none() && focus_handle.is_focused(window) {
+                window
+                    .a11y
+                    .note_focus_without_node(focus_handle.id, "it has no element id");
             }
         }
 
@@ -2264,15 +2253,20 @@ impl Interactivity {
                 if window.a11y.is_active()
                     && let Some(global_id) = global_id
                 {
+                    let node_id = global_id.accesskit_node_id();
                     if style.display == Display::None {
-                        window
-                            .a11y
-                            .nodes
-                            .hide_if_current(global_id.accesskit_node_id());
-                    } else if self.report_active_descendant_focus {
-                        window
-                            .a11y
-                            .set_active_descendant(global_id.accesskit_node_id());
+                        // AccessKit exposes the focused node even when it is marked hidden.
+                        window.a11y.nodes.hide_if_current(node_id);
+                    } else {
+                        if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
+                            window.a11y.set_focusable(node_id, focus_handle.id);
+                            if focus_handle.is_focused(window) {
+                                window.a11y.set_focus(node_id);
+                            }
+                        }
+                        if self.report_active_descendant_focus {
+                            window.a11y.set_active_descendant(node_id);
+                        }
                     }
                 }
 
@@ -8478,6 +8472,66 @@ mod tests {
                 assert_eq!(node.is_hidden(), hidden, "{label:?}");
             }
         });
+    }
+
+    #[gpui::test]
+    fn hiding_a_focused_button_returns_accessibility_focus_to_the_window(cx: &mut TestAppContext) {
+        struct Toolbar {
+            focus: FocusHandle,
+            hidden: Option<&'static str>,
+        }
+
+        impl Render for Toolbar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("toolbar")
+                    .role(accesskit::Role::Toolbar)
+                    .when(self.hidden == Some("toolbar"), |toolbar| toolbar.hidden())
+                    .child(
+                        div()
+                            .id("save")
+                            .role(accesskit::Role::Button)
+                            .aria_label("Save")
+                            .track_focus(&self.focus)
+                            .when(self.hidden == Some("save"), |button| button.hidden()),
+                    )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            Toolbar {
+                focus,
+                hidden: None,
+            }
+        });
+        cx.simulate_accessibility_activation();
+        for hidden in [None, Some("save"), None, Some("toolbar")] {
+            view.update(cx, |toolbar, cx| {
+                toolbar.hidden = hidden;
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(view.read(cx).focus.is_focused(window));
+                let update = window.last_a11y_tree_update().unwrap();
+                if hidden.is_some() {
+                    assert_eq!(
+                        update.focus,
+                        update.tree.as_ref().unwrap().root,
+                        "{hidden:?}"
+                    );
+                } else {
+                    let (_, focused) = update
+                        .nodes
+                        .iter()
+                        .find(|(id, _)| *id == update.focus)
+                        .unwrap();
+                    assert_eq!(focused.label(), Some("Save"));
+                }
+            });
+        }
     }
 
     #[gpui::test]

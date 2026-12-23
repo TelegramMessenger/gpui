@@ -27,7 +27,7 @@ use gpui_util::{
     collections::{FxBuildHasher, FxHashMap, FxHashSet},
 };
 use hashlink::LruCache;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::{SmallVec, smallvec};
 use std::{
@@ -1016,7 +1016,7 @@ impl WindowTextSystem {
         let mut lines = SmallVec::new();
         let mut remaining = line_clamp;
 
-        let mut process_line = |line_text: SharedString, line_start, line_end| {
+        let mut process_line = |line_text: Either<SharedString, &str>, line_start, line_end| {
             font_runs.clear();
 
             let mut decoration_runs = SmallVec::<[DecorationRun; 1]>::new();
@@ -1066,15 +1066,28 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
-            let layout = self
-                .line_layout_cache
-                .layout_wrapped_line(&line_text, font_size, &font_runs, wrap_width, remaining);
+            let cache = &self.line_layout_cache;
+            let (layout, text) = match line_text {
+                Either::Left(text) => (
+                    cache.layout_wrapped_line(&text, font_size, &font_runs, wrap_width, remaining),
+                    text,
+                ),
+                // Share the cached copy of a slice, so that a cache hit doesn't copy it again.
+                Either::Right(text) => cache.layout_wrapped_line_and_text(
+                    text,
+                    font_size,
+                    &font_runs,
+                    wrap_width,
+                    remaining,
+                    SharedString::clone,
+                ),
+            };
             remaining = remaining.map(|rows| rows - layout.row_count());
 
             lines.push(WrappedLine {
                 layout,
                 decoration_runs,
-                text: line_text,
+                text,
             });
 
             // Skip `\n` character.
@@ -1091,14 +1104,14 @@ impl WindowTextSystem {
             let mut line_start = 0;
             for line_text in std::iter::once(first).chain(rest.split('\n')) {
                 let line_end = line_start + line_text.len();
-                if !process_line(SharedString::new(line_text), line_start, line_end) {
+                if !process_line(Either::Right(line_text), line_start, line_end) {
                     break;
                 }
                 line_start = line_end + 1;
             }
         } else {
             let end = text.len();
-            process_line(text, 0, end);
+            process_line(Either::Left(text), 0, end);
         }
 
         self.font_runs_buffer.set(font_runs);
@@ -1154,23 +1167,10 @@ impl WindowTextSystem {
         font_runs.clear();
 
         for run in runs.iter() {
-            let decoration_changed = if let Some(last_run) = last_run
-                && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-            // we do not consider differing background color relevant, as it does not affect glyphs
-            // && last_run.background_color == run.background_color
-            {
-                false
-            } else {
-                last_run = Some(run);
-                true
-            };
-
             let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
-                && !decoration_changed
+                && last_run.is_some_and(|last_run| run.same_shaping_style(last_run))
             {
                 font_run.len += run.len;
             } else {
@@ -1179,6 +1179,7 @@ impl WindowTextSystem {
                     font_id,
                 });
             }
+            last_run = Some(run);
         }
 
         font_runs
@@ -1418,6 +1419,21 @@ pub struct TextRun {
 }
 
 impl TextRun {
+    fn same_shaping_style(&self, other: &Self) -> bool {
+        // Фон влияет только на отрисовку, а шрифт сравнивается по идентификатору после разрешения.
+        let Self {
+            len: _,
+            font: _,
+            color,
+            background_color: _,
+            underline,
+            strikethrough,
+        } = self;
+        *color == other.color
+            && *underline == other.underline
+            && *strikethrough == other.strikethrough
+    }
+
     fn decoration(&self, len: usize) -> DecorationRun {
         DecorationRun {
             len: len as u32,

@@ -443,16 +443,25 @@ type DisplayHandler = Box<dyn FnMut(DisplayEvent, &mut App) -> bool + 'static>;
 #[derive(Clone, Copy, PartialEq)]
 struct DisplayState {
     bounds: Bounds<Pixels>,
+    visible_bounds: Bounds<Pixels>,
     refresh_interval: Option<Duration>,
 }
 
 impl DisplayState {
     fn changes_from(&self, previous: &DisplayState) -> DisplayChanges {
+        let Self {
+            bounds,
+            visible_bounds,
+            refresh_interval,
+        } = *self;
         let mut changes = DisplayChanges::empty();
-        changes.set(DisplayChanges::BOUNDS, self.bounds != previous.bounds);
+        changes.set(
+            DisplayChanges::BOUNDS,
+            bounds != previous.bounds || visible_bounds != previous.visible_bounds,
+        );
         changes.set(
             DisplayChanges::REFRESH_INTERVAL,
-            self.refresh_interval != previous.refresh_interval,
+            refresh_interval != previous.refresh_interval,
         );
         changes
     }
@@ -465,6 +474,7 @@ fn read_displays(platform: &dyn Platform) -> FxHashMap<DisplayId, DisplayState> 
         .map(|display| {
             let state = DisplayState {
                 bounds: display.bounds(),
+                visible_bounds: display.visible_bounds(),
                 refresh_interval: display.refresh_interval(),
             };
             (display.id(), state)
@@ -1722,6 +1732,10 @@ impl App {
         self.entities.clear_accessed();
     }
 
+    pub(crate) fn record_accessed_entity(&mut self, entity_id: EntityId) {
+        self.entities.extend_accessed([entity_id]);
+    }
+
     pub(crate) fn replay_accessed_entities(&mut self, recording: &AccessRecording) {
         self.entities.replay_accessed(recording);
     }
@@ -2603,8 +2617,9 @@ impl App {
                         })
                         .collect::<Vec<_>>()
                     {
+                        // Drawing an earlier window can close this one.
                         self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-                            .unwrap();
+                            .ok();
                     }
                 }
 
@@ -4520,6 +4535,48 @@ mod test {
     }
 
     #[gpui::test]
+    fn drawing_a_window_can_close_one_that_waits_to_be_drawn(cx: &mut TestAppContext) {
+        struct Owner {
+            popup: Option<crate::AnyWindowHandle>,
+            show_popup: bool,
+        }
+
+        impl Render for Owner {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                if !self.show_popup
+                    && let Some(popup) = self.popup.take()
+                {
+                    popup
+                        .update(cx, |_, window, _| window.remove_window())
+                        .unwrap();
+                }
+                Empty
+            }
+        }
+
+        let owner = cx.add_window(|_, _| Owner {
+            popup: None,
+            show_popup: true,
+        });
+        let popup = cx.add_window(|_, _| Empty);
+        owner
+            .update(cx, |owner, _, _| owner.popup = Some(popup.into()))
+            .unwrap();
+
+        cx.update(|cx| {
+            owner
+                .update(cx, |owner, _, cx| {
+                    owner.show_popup = false;
+                    cx.notify();
+                })
+                .unwrap();
+            popup.update(cx, |_, _, cx| cx.notify()).unwrap();
+        });
+
+        assert_eq!(cx.windows(), [owner.into()]);
+    }
+
+    #[gpui::test]
     fn observers_added_while_a_notification_is_pending_see_later_changes(cx: &mut TestAppContext) {
         struct Counter(usize);
         struct Setting(usize);
@@ -5161,6 +5218,43 @@ mod test {
             7
         );
         assert_eq!(notifications.get(), 2);
+    }
+
+    #[gpui::test]
+    fn display_observers_track_work_area_changes(cx: &mut TestAppContext) {
+        use crate::{DisplayChanges, DisplayEvent, px};
+
+        let display = cx.read(|cx| cx.primary_display().unwrap());
+        let id = display.id();
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let subscription = cx.read(|cx| {
+            let observed = observed.clone();
+            cx.observe_displays(move |event, cx| {
+                let current = cx.find_display(id).unwrap();
+                observed
+                    .borrow_mut()
+                    .push((event, current.visible_bounds()));
+            })
+        });
+
+        let mut bottom_bar = display.bounds();
+        bottom_bar.size.height -= px(48.);
+        let mut top_bar = bottom_bar;
+        top_bar.origin.y += px(48.);
+        for area in [bottom_bar, bottom_bar, top_bar] {
+            cx.platform()
+                .simulate_display_visible_bounds_change(id, area);
+        }
+        let changed = DisplayEvent::Changed {
+            id,
+            changes: DisplayChanges::BOUNDS,
+        };
+        assert_eq!(observed.take(), [(changed, bottom_bar), (changed, top_bar)]);
+
+        drop(subscription);
+        cx.platform()
+            .simulate_display_visible_bounds_change(id, display.bounds());
+        assert!(observed.borrow().is_empty());
     }
 
     #[gpui::test]
