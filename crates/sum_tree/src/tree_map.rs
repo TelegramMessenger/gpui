@@ -134,8 +134,7 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
         let mut cursor = self.0.cursor::<MapKeyRef<'_, K>>(());
         let key = MapKeyRef(Some(key));
         cursor.seek(&key, Bias::Right);
-        cursor.prev();
-        cursor.item().map(|item| (&item.key, &item.value))
+        cursor.prev_item().map(|item| (&item.key, &item.value))
     }
 
     pub fn iter_from<'a>(&'a self, from: &K) -> impl Iterator<Item = (&'a K, &'a V)> + 'a {
@@ -484,6 +483,31 @@ mod tests {
         map.insert(6, "f");
         map.retain(|key, _| *key % 2 == 0);
         assert_eq!(map.iter().collect::<Vec<_>>(), vec![(&4, &"d"), (&6, &"f")]);
+    }
+
+    #[test]
+    fn closest_across_leaves_and_duplicates() {
+        let empty: TreeMap<u32, u32> = TreeMap::default();
+        assert_eq!(empty.closest(&0), None);
+
+        let map = TreeMap::from_ordered_entries((1..=32u32).map(|i| (i * 2, i)));
+        assert_eq!(map.closest(&1), None);
+        assert_eq!(map.closest(&100), Some((&64, &32)));
+        for query in 2..=65u32 {
+            let k = query / 2;
+            assert_eq!(map.closest(&query), Some((&(k * 2), &k)));
+        }
+
+        let dup_map = TreeMap::from_ordered_entries(
+            (1..=6u32).flat_map(|k| (0..6u32).map(move |v| (k * 2, k * 10 + v))),
+        );
+        for query in 0..=14u32 {
+            let expected = (query >= 2).then(|| {
+                let k = (query / 2).min(6);
+                (k * 2, k * 10 + 5)
+            });
+            assert_eq!(dup_map.closest(&query).map(|(&k, &v)| (k, v)), expected);
+        }
     }
 
     #[test]
