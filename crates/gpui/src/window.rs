@@ -5978,17 +5978,16 @@ impl Window {
         cx: &App,
     ) -> Result<()> {
         let content = data.map_or(SvgContent::Embedded(&path), SvgContent::Bytes);
-        self.paint_animated_svg(bounds, content, transformation, None, color, cx)
+        self.paint_animated_svg(bounds, content, |_| (transformation, None), color, cx)
     }
 
-    /// Like [`Self::paint_svg`], with an `animation` the window applies before every
-    /// present, so the view isn't re-rendered to advance it.
+    /// Like [`Self::paint_svg`], with a transform and optional animation relative to
+    /// the center of the painted sprite.
     pub(crate) fn paint_animated_svg(
         &mut self,
         bounds: Bounds<Pixels>,
         content: SvgContent<'_>,
-        transformation: TransformationMatrix,
-        animation: Option<SpriteAnimation>,
+        transform: impl FnOnce(Point<Pixels>) -> (TransformationMatrix, Option<SpriteAnimation>),
         color: Hsla,
         cx: &App,
     ) -> Result<()> {
@@ -6037,6 +6036,11 @@ impl Window {
         let final_bounds = svg_bounds
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
             .map_size(|size| size.ceil());
+        // Rounding the fitted height and origin can move the center by half a pixel.
+        let center = final_bounds
+            .center()
+            .map(|value| px(value.0 / self.scale_factor()));
+        let (transformation, animation) = transform(center);
 
         let sprite = MonochromeSprite {
             order: 0,

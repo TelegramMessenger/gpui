@@ -159,18 +159,21 @@ impl Element for Svg {
             window,
             cx,
             |style, window, cx| {
-                let center = bounds.center();
                 let scale_factor = window.scale_factor();
                 let animation = self
                     .transformation
-                    .filter(|timed| timed.is_animated() && !cx.reduce_motion())
-                    .map(|timed| SpriteAnimation::new(timed, center, scale_factor));
+                    .filter(|timed| timed.is_animated() && !cx.reduce_motion());
                 // Without an animation, such as with reduced motion, the SVG is
                 // drawn at its starting transformation.
                 let pose = self.transformation.map(|timed| timed.initial());
-                let transformation = pose
-                    .map(|pose| pose.into_matrix(center, scale_factor))
-                    .unwrap_or_default();
+                let transform = |center| {
+                    let matrix = pose
+                        .map(|pose| pose.into_matrix(center, scale_factor))
+                        .unwrap_or_default();
+                    let animation =
+                        animation.map(|timed| SpriteAnimation::new(timed, center, scale_factor));
+                    (matrix, animation)
+                };
                 // The scene applies an animated sprite's alpha after each draw and before
                 // each present, on top of the color it is inserted with.
                 let alpha = match animation {
@@ -184,8 +187,7 @@ impl Element for Svg {
                             .paint_animated_svg(
                                 bounds,
                                 SvgContent::Bytes(data),
-                                transformation,
-                                animation,
+                                transform,
                                 color.opacity(alpha),
                                 cx,
                             )
@@ -208,8 +210,7 @@ impl Element for Svg {
                                 document: &svg.document,
                                 atlas_path: &svg.atlas_path,
                             },
-                            transformation,
-                            animation,
+                            transform,
                             color.opacity(alpha),
                             cx,
                         )
@@ -219,8 +220,7 @@ impl Element for Svg {
                         .paint_animated_svg(
                             bounds,
                             SvgContent::Embedded(path),
-                            transformation,
-                            animation,
+                            transform,
                             color.opacity(alpha),
                             cx,
                         )
@@ -602,6 +602,48 @@ mod tests {
             })
         };
         (pose_after, renders)
+    }
+
+    #[crate::test]
+    fn svg_rotation_keeps_the_painted_center_at_fractional_scale(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.simulate_scale_factor_change(1.25);
+        let wide = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="10"><rect width="16" height="10"/></svg>"#;
+        let offset = point(px(4.), px(2.));
+        let pose = Transformation::translate(offset);
+        for animated in [false, true] {
+            cx.draw(point(px(2.), px(2.)), size(px(16.), px(16.)), |_, _| {
+                let icon = svg().data(wide).size(px(16.)).text_color(red());
+                if animated {
+                    icon.with_timed_transformation(TimedTransformation::rotation(
+                        Duration::from_secs(1),
+                        pose,
+                    ))
+                } else {
+                    icon.with_transformation(pose.with_rotation(crate::turns(0.5)))
+                }
+            });
+            cx.update(|window, _| {
+                let expected_offset = offset.scale(window.scale_factor());
+                let scene = &mut window.rendered_frame.scene;
+                scene.advance_animations(Duration::from_millis(500));
+                let sprite = &scene.monochrome_sprites[0];
+                assert!(sprite.transformation.rotation_scale[0][0] < 0.);
+                let actual = sprite
+                    .transformation
+                    .transform_bounds(sprite.bounds)
+                    .center();
+                let expected = sprite.bounds.center() + expected_offset;
+                assert!(
+                    (actual.x.0 - expected.x.0).abs() < 1e-4,
+                    "{actual:?} vs {expected:?}"
+                );
+                assert!(
+                    (actual.y.0 - expected.y.0).abs() < 1e-4,
+                    "{actual:?} vs {expected:?}"
+                );
+            });
+        }
     }
 
     #[crate::test]
