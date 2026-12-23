@@ -1,5 +1,5 @@
 import { readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   readRelease,
@@ -113,8 +113,11 @@ const chapterLinkPattern = /\]\(((?!\/|[\w+.-]+:)[^)#\s]+\.md)(#[^)\s]*)?\)/g;
 
 // Built here because the chapter paths only resolve in the Astro config.
 function chapterMarkdown(chapterPath, body) {
-  const isIntroduction =
-    chapterPath === resolve(chaptersRoot, `${introductionChapter.id}.md`);
+  const sourceId = chapterId(
+    relative(chaptersRoot, chapterPath).split(sep).join("/"),
+  );
+  const sourceDirectory = posix.dirname(chapterMarkdownHref(sourceId));
+  const isIntroduction = sourceId === introductionChapter.id;
   let fence;
   let renamedTitle = false;
   const lines = body.split(/\r?\n/).map((line) => {
@@ -142,7 +145,7 @@ function chapterMarkdown(chapterPath, body) {
         const id = chapterId(
           relative(chaptersRoot, target).split(sep).join("/"),
         );
-        return `](${chapterMarkdownHref(id)}${hash})`;
+        return `](${posix.relative(sourceDirectory, chapterMarkdownHref(id))}${hash})`;
       });
   });
   return `${expandRustIncludes(lines.join("\n"), chapterPath).trim()}\n`;

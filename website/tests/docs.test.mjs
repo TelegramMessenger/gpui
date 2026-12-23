@@ -265,6 +265,7 @@ test("serves every docs page as Markdown at its URL plus .md", async () => {
   const dist = new URL("../dist/", import.meta.url);
   const pages = await docsPagePaths(dist);
   const headers = await readFile(new URL("_headers", dist), "utf8");
+  const mount = new URL("https://example.test/manual/");
 
   for (const page of pages) {
     const html = await readFile(new URL(page, dist), "utf8");
@@ -277,11 +278,18 @@ test("serves every docs page as Markdown at its URL plus .md", async () => {
       !/\{\{#include|\{#[\w-]+\}/.test(markdown),
       `${path} has raw directives`,
     );
+    const chapter = new URL(`.${path}`, mount);
     for (const [, link] of markdown.matchAll(
-      /\]\((\/[^)#\s]*)(?:#[^)]*)?\)/g,
+      /\]\((\/(?!\/)[^#)\s]*|(?![\w+.-]+:|\/\/)[^#)\s]+\.md)(?:#[^)]*)?\)/g,
     )) {
-      assert.match(link, /^\/docs(?:\/.+)?\.md$/, `${path} → ${link}`);
-      await readFile(new URL(`.${link}`, dist));
+      const target = new URL(link, chapter);
+      assert.ok(
+        target.href.startsWith(mount.href),
+        `${path} → ${target.pathname}`,
+      );
+      const output = target.href.slice(mount.href.length);
+      assert.match(output, /^docs(?:\/.+)?\.md$/, `${path} → ${link}`);
+      await readFile(new URL(output, dist));
     }
     assert.ok(
       headers.includes(
@@ -295,7 +303,7 @@ test("serves every docs page as Markdown at its URL plus .md", async () => {
   assert.match(introduction, /^# Introduction\n/);
   assert.ok(
     introduction.includes(
-      "[system dependencies for your OS](/docs/installation.md#system-dependencies)",
+      "[system dependencies for your OS](docs/installation.md#system-dependencies)",
     ),
   );
   const entities = await readFile(
