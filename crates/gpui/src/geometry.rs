@@ -3698,7 +3698,7 @@ impl Display for DefiniteLength {
     }
 }
 
-const EXPECTED_DEFINITE_LENGTH: &str = "expected number with 'px', 'rem', or '%' suffix";
+const EXPECTED_DEFINITE_LENGTH: &str = "number with 'px', 'rem', or '%' suffix";
 
 impl TryFrom<&'_ str> for DefiniteLength {
     type Error = anyhow::Error;
@@ -3809,7 +3809,7 @@ impl Display for Length {
     }
 }
 
-const EXPECTED_LENGTH: &str = "expected 'auto' or number with 'px', 'rem', or '%' suffix";
+const EXPECTED_LENGTH: &str = "'auto' or number with 'px', 'rem', or '%' suffix";
 
 impl TryFrom<&'_ str> for Length {
     type Error = anyhow::Error;
@@ -4171,6 +4171,25 @@ mod tests {
         }
         assert_eq!(relative(1. / 3.).to_string(), "33.333334%");
         assert_eq!(relative(0.27).to_string(), "27%");
+    }
+
+    #[test]
+    fn invalid_length_errors_say_expected_once() {
+        for error in [
+            AbsoluteLength::try_from("5em").unwrap_err().to_string(),
+            DefiniteLength::try_from("5em").unwrap_err().to_string(),
+            DefiniteLength::try_from("x%").unwrap_err().to_string(),
+            Length::try_from("5em").unwrap_err().to_string(),
+            serde_json::from_str::<AbsoluteLength>("5")
+                .unwrap_err()
+                .to_string(),
+            serde_json::from_str::<DefiniteLength>("5")
+                .unwrap_err()
+                .to_string(),
+            serde_json::from_str::<Length>("5").unwrap_err().to_string(),
+        ] {
+            assert_eq!(error.matches("expected").count(), 1, "{error}");
+        }
     }
 
     #[test]
