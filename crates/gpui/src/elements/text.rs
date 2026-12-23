@@ -435,12 +435,27 @@ impl StyledText {
         default_style: &TextStyle,
         highlights: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
     ) -> Vec<TextRun> {
-        let mut runs = Vec::new();
+        let highlights = highlights.into_iter();
+        let capacity = highlights.size_hint().0.saturating_add(1);
+        Self::compute_runs_with_capacity(text, default_style, highlights, capacity)
+    }
+
+    fn compute_runs_with_capacity(
+        text: &str,
+        default_style: &TextStyle,
+        highlights: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+        capacity: usize,
+    ) -> Vec<TextRun> {
+        let mut runs = Vec::with_capacity(capacity);
+        let base_run = default_style.to_run(0);
         let mut ix = 0;
         for (range, highlight) in highlights {
             if ix < range.start {
                 debug_assert!(text.is_char_boundary(range.start));
-                runs.push(default_style.clone().to_run(range.start - ix));
+                runs.push(TextRun {
+                    len: range.start - ix,
+                    ..base_run.clone()
+                });
             }
             debug_assert!(text.is_char_boundary(range.end));
             runs.push(
@@ -452,7 +467,10 @@ impl StyledText {
             ix = range.end;
         }
         if ix < text.len() {
-            runs.push(default_style.to_run(text.len() - ix));
+            runs.push(TextRun {
+                len: text.len() - ix,
+                ..base_run
+            });
         }
         runs
     }
@@ -488,7 +506,7 @@ impl StyledText {
         let mut overrides = overrides.iter().peekable();
         let mut split_runs = Vec::with_capacity(runs.len());
         let mut offset = 0;
-        for run in runs.drain(..) {
+        for mut run in runs.drain(..) {
             let run_end = offset + run.len;
             loop {
                 let (piece_end, family) = match overrides.peek() {
@@ -500,16 +518,23 @@ impl StyledText {
                     Some((range, _)) => (range.start, None),
                     None => (run_end, None),
                 };
+                let piece_end = piece_end.min(run_end);
+                let len = piece_end - offset;
+                offset = piece_end;
+                if piece_end == run_end {
+                    run.len = len;
+                    if let Some(family) = family {
+                        run.font.family = family.clone();
+                    }
+                    split_runs.push(run);
+                    break;
+                }
                 let mut piece = run.clone();
-                piece.len = piece_end.min(run_end) - offset;
+                piece.len = len;
                 if let Some(family) = family {
                     piece.font.family = family.clone();
                 }
-                offset += piece.len;
                 split_runs.push(piece);
-                if offset == run_end {
-                    break;
-                }
             }
         }
         *runs = split_runs;
@@ -551,20 +576,46 @@ impl Element for StyledText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        let text_style = window.text_style();
         let font_family_overrides = self.delayed_font_family_overrides.take();
         let mut runs = self.runs.take().or_else(|| {
-            self.delayed_highlights.take().map(|delayed_highlights| {
-                Self::compute_runs(&self.text, &window.text_style(), delayed_highlights)
-            })
+            self.delayed_highlights
+                .take()
+                .and_then(|delayed_highlights| {
+                    if delayed_highlights.is_empty() {
+                        return None;
+                    }
+                    let mut run_count = 0usize;
+                    let mut ix = 0usize;
+                    for (range, _) in &delayed_highlights {
+                        if ix < range.start {
+                            run_count += 1;
+                        }
+                        run_count += 1;
+                        ix = range.end;
+                    }
+                    if ix < self.text.len() {
+                        run_count += 1;
+                    }
+                    Some(Self::compute_runs_with_capacity(
+                        &self.text,
+                        &text_style,
+                        delayed_highlights,
+                        run_count,
+                    ))
+                })
         });
 
-        if let Some(ref overrides) = font_family_overrides {
-            let runs =
-                runs.get_or_insert_with(|| vec![window.text_style().to_run(self.text.len())]);
+        if let Some(ref overrides) = font_family_overrides
+            && !overrides.is_empty()
+        {
+            let runs = runs.get_or_insert_with(|| vec![text_style.to_run(self.text.len())]);
             Self::apply_font_family_overrides(runs, overrides);
         }
 
-        let layout_id = self.layout.layout(self.text.clone(), runs, window, cx);
+        let layout_id =
+            self.layout
+                .layout_with_style(self.text.clone(), runs, text_style, window, cx);
         (layout_id, ())
     }
 
@@ -637,7 +688,7 @@ struct TextPlacement {
 /// painting.
 pub(crate) struct TextMeasure {
     text: SharedString,
-    runs: Vec<TextRun>,
+    runs: Option<Vec<TextRun>>,
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
@@ -732,7 +783,7 @@ impl TextMeasure {
         };
 
         let (truncate_width, truncation_affix, truncate_from) =
-            if let Some(text_overflow) = text_style.text_overflow.clone() {
+            if let Some(text_overflow) = text_style.text_overflow.as_ref() {
                 let width = match (known_dimensions.width, text_style.line_clamp, hard_line_end) {
                     // The clamp hides hard lines, so start and middle truncation cut the
                     // text as a whole, within the combined width of the visible rows.
@@ -743,12 +794,12 @@ impl TextMeasure {
                 };
 
                 match text_overflow {
-                    TextOverflow::Truncate(s) => (width, s, TruncateFrom::End),
-                    TextOverflow::TruncateStart(s) => (width, s, TruncateFrom::Start),
-                    TextOverflow::TruncateMiddle(s) => (width, s, TruncateFrom::Middle),
+                    TextOverflow::Truncate(s) => (width, s.as_ref(), TruncateFrom::End),
+                    TextOverflow::TruncateStart(s) => (width, s.as_ref(), TruncateFrom::Start),
+                    TextOverflow::TruncateMiddle(s) => (width, s.as_ref(), TruncateFrom::Middle),
                 }
             } else {
-                (None, "".into(), TruncateFrom::End)
+                (None, "", TruncateFrom::End)
             };
 
         if let Some(text_layout) = element_state.0.borrow().as_ref()
@@ -761,6 +812,19 @@ impl TextMeasure {
                 first_baseline: first_baseline(&text_layout.lines, line_height),
             };
         }
+
+        let default_run;
+        let runs: &[TextRun] = if text_style.line_clamp == Some(0) {
+            &[]
+        } else {
+            match runs {
+                Some(runs) => runs.as_slice(),
+                None => {
+                    default_run = [text_style.to_run(text.len())];
+                    &default_run
+                }
+            }
+        };
 
         let (text, runs, cuts) = if text_style.line_clamp == Some(0) {
             (
@@ -793,7 +857,7 @@ impl TextMeasure {
                     text,
                     hard_line_end,
                     truncate_width,
-                    &truncation_affix,
+                    truncation_affix,
                     runs,
                 );
                 let removed = text.len() - truncation_affix.len()..source.len();
@@ -807,7 +871,7 @@ impl TextMeasure {
                 .shape_text(
                     text.clone(),
                     font_size,
-                    &runs,
+                    runs,
                     Some(wrap_width),
                     Some(match truncate_from {
                         TruncateFrom::Start | TruncateFrom::End => max_lines,
@@ -821,11 +885,7 @@ impl TextMeasure {
         {
             // The truncation below sums per-character advances, which can cut
             // text that fits once shaped.
-            (
-                text.clone(),
-                Cow::Borrowed(runs.as_slice()),
-                SmallVec::new(),
-            )
+            (text.clone(), Cow::Borrowed(runs), SmallVec::new())
         } else if let Some(truncate_width) = truncate_width {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
@@ -837,8 +897,8 @@ impl TextMeasure {
                     text.clone(),
                     wrap_width,
                     max_lines,
-                    &truncation_affix,
-                    &runs,
+                    truncation_affix,
+                    runs,
                     truncate_from,
                 )
             } else if text.contains('\n')
@@ -847,20 +907,20 @@ impl TextMeasure {
                     .is_none_or(|max_lines| text.split('\n').nth(max_lines).is_none())
                 && let Some(lines) = window
                     .text_system()
-                    .shape_text(text.clone(), font_size, &runs, None, None)
+                    .shape_text(text.clone(), font_size, runs, None, None)
                     .log_err()
             {
                 line_wrapper.truncate_hard_lines(
                     text,
                     &lines,
                     truncate_width,
-                    &truncation_affix,
-                    &runs,
+                    truncation_affix,
+                    runs,
                     truncate_from,
                 )
             } else if let Some(unclipped) = window
                 .text_system()
-                .shape_text(text.clone(), font_size, &runs, None, None)
+                .shape_text(text.clone(), font_size, runs, None, None)
                 .log_err()
                 && unclipped
                     .iter()
@@ -872,26 +932,18 @@ impl TextMeasure {
                 // whenever the honestly-shaped text fits; the shaping result
                 // comes from the line layout cache when the same text was
                 // already measured untruncated this frame.
-                (
-                    text.clone(),
-                    Cow::Borrowed(runs.as_slice()),
-                    SmallVec::new(),
-                )
+                (text.clone(), Cow::Borrowed(runs), SmallVec::new())
             } else {
                 line_wrapper.truncate_line_with_cuts(
                     text.clone(),
                     truncate_width,
-                    &truncation_affix,
-                    &runs,
+                    truncation_affix,
+                    runs,
                     truncate_from,
                 )
             }
         } else {
-            (
-                text.clone(),
-                Cow::Borrowed(runs.as_slice()),
-                SmallVec::new(),
-            )
+            (text.clone(), Cow::Borrowed(runs), SmallVec::new())
         };
         let mut elisions = SmallVec::new();
         let mut shown_end = 0;
@@ -986,23 +1038,45 @@ impl TextLayout {
         text: SharedString,
         runs: Option<Vec<TextRun>>,
         window: &mut Window,
+        cx: &mut App,
+    ) -> LayoutId {
+        let text_style = window.text_style();
+        self.layout_with_style(text, runs, text_style, window, cx)
+    }
+
+    fn layout_with_style(
+        &self,
+        text: SharedString,
+        runs: Option<Vec<TextRun>>,
+        text_style: TextStyle,
+        window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
         window.request_keyed_measure(
             &crate::Style::default(),
-            self.measurement(text, runs, window),
+            self.measurement_with_style(text, runs, text_style, window),
             TextMeasure::reuse_measurement,
             TextMeasure::measure,
         )
     }
 
+    #[cfg(test)]
     fn measurement(
         &self,
         text: SharedString,
         runs: Option<Vec<TextRun>>,
         window: &Window,
     ) -> TextMeasure {
-        let text_style = window.text_style();
+        self.measurement_with_style(text, runs, window.text_style(), window)
+    }
+
+    fn measurement_with_style(
+        &self,
+        text: SharedString,
+        runs: Option<Vec<TextRun>>,
+        text_style: TextStyle,
+        window: &Window,
+    ) -> TextMeasure {
         let font_size = text_style.font_size.to_pixels(window.rem_size());
         let line_height = window.pixel_snap(
             text_style
@@ -1010,11 +1084,6 @@ impl TextLayout {
                 .to_pixels(font_size.into(), window.rem_size()),
         );
 
-        let runs = if let Some(runs) = runs {
-            runs
-        } else {
-            vec![text_style.to_run(text.len())]
-        };
         TextMeasure {
             text,
             runs,
@@ -3054,5 +3123,116 @@ mod tests {
             make_text_unstable_id(false).id,
             make_text_unstable_id(true).id
         );
+    }
+
+    #[test]
+    fn compute_runs_matches_text_style_highlight() {
+        use crate::{FontStyle, FontWeight, StrikethroughStyle, UnderlineStyle};
+
+        let default_style = TextStyle {
+            color: crate::white(),
+            font_weight: FontWeight::NORMAL,
+            font_style: FontStyle::Normal,
+            background_color: Some(crate::black()),
+            ..TextStyle::default()
+        };
+        let text = "aa bb cc dd";
+        let highlights = vec![
+            (
+                0..0,
+                HighlightStyle {
+                    color: Some(crate::red()),
+                    ..Default::default()
+                },
+            ),
+            (
+                3..5,
+                HighlightStyle {
+                    color: Some(crate::red().opacity(0.5)),
+                    font_weight: Some(FontWeight::BOLD),
+                    font_style: Some(FontStyle::Italic),
+                    background_color: Some(crate::blue()),
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.),
+                        ..Default::default()
+                    }),
+                    strikethrough: Some(StrikethroughStyle {
+                        thickness: px(1.),
+                        ..Default::default()
+                    }),
+                    fade_out: Some(0.25),
+                },
+            ),
+            (5..8, HighlightStyle::color(crate::green())),
+        ];
+
+        let actual = StyledText::compute_runs(text, &default_style, highlights.clone());
+        let expected = vec![
+            default_style.clone().highlight(highlights[0].1).to_run(0),
+            default_style.to_run(3),
+            default_style.clone().highlight(highlights[1].1).to_run(2),
+            default_style.clone().highlight(highlights[2].1).to_run(3),
+            default_style.to_run(3),
+        ];
+        assert_eq!(actual, expected);
+        assert!(StyledText::compute_runs("", &default_style, []).is_empty());
+        assert_eq!(
+            StyledText::compute_runs("abc", &default_style, []),
+            vec![default_style.to_run(3)]
+        );
+    }
+
+    #[crate::test]
+    fn deferred_default_run_reuses_and_invalidates_on_style_change(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let space = Size {
+                width: crate::AvailableSpace::Definite(px(200.)),
+                height: crate::AvailableSpace::MaxContent,
+            };
+            let text = SharedString::from("hello");
+            let base_layout = TextLayout::default();
+            let mut base = base_layout.measurement(text.clone(), None, window);
+            assert!(base.runs.is_none());
+            base.measure(Size::default(), space, true, window, cx);
+            assert_eq!(
+                base_layout.0.borrow().as_ref().unwrap().lines[0].decoration_runs[0].color,
+                window.text_style().color
+            );
+
+            let reused_layout = TextLayout::default();
+            let mut reused = reused_layout.measurement(text.clone(), None, window);
+            assert!(reused.reuse_measurement(&mut base));
+
+            let mut red_style = window.text_style();
+            red_style.color = crate::red();
+            let colored_layout = TextLayout::default();
+            let mut colored =
+                colored_layout.measurement_with_style(text.clone(), None, red_style, window);
+            assert!(!colored.reuse_measurement(&mut reused));
+            colored.measure(Size::default(), space, true, window, cx);
+            assert_eq!(
+                colored_layout.0.borrow().as_ref().unwrap().lines[0].decoration_runs[0].color,
+                crate::red()
+            );
+
+            let explicit_layout = TextLayout::default();
+            let mut explicit = explicit_layout.measurement(
+                text,
+                Some(vec![window.text_style().to_run(5)]),
+                window,
+            );
+            assert!(!explicit.reuse_measurement(&mut reused));
+        });
+
+        let styled = StyledText::new("plain")
+            .with_highlights([])
+            .with_font_family_overrides([]);
+        let layout = styled.layout().clone();
+        cx.draw(point(px(0.), px(0.)), size(px(120.), px(40.)), |_, _| {
+            styled
+        });
+        assert_eq!(layout.text(), "plain");
+        assert_eq!(layout.len(), 5);
     }
 }
