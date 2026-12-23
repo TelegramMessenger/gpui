@@ -816,6 +816,7 @@ impl MetalRenderer {
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         self.begin_blur_frame();
         self.effects.begin_frame();
+        self.sprite_atlas.trim_tile_index();
         if self.has_cached_surfaces && scene.surfaces.is_empty() {
             // Core Video ages out textures only while new ones are created, and a flush skips
             // recent ones, so the old cache would keep the last frames of a finished video.

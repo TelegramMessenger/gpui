@@ -74,6 +74,10 @@ impl MetalAtlas {
         }
     }
 
+    pub(crate) fn trim_tile_index(&self) {
+        self.state.borrow_mut().before_frame();
+    }
+
     /// Metal drops the guard on completion or cancellation, possibly on another thread.
     /// Only the renderer thread accesses the atlas and recycles the frame's tiles.
     pub(crate) fn begin_frame(&self) -> MetalAtlasFrameGuard {

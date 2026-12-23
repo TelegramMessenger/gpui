@@ -69,7 +69,8 @@ use crate::{
     Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
     GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
     PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
-    ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
+    ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px,
+    scene::BufferRetention, size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -2222,6 +2223,7 @@ impl AtlasInvalidationFlag {
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasEntry>,
+    tile_retention: BufferRetention,
     glyphs_invalidated: AtlasInvalidationFlag,
     pub backend: Backend,
 }
@@ -2230,6 +2232,7 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            tile_retention: BufferRetention::default(),
             glyphs_invalidated: AtlasInvalidationFlag::default(),
             backend,
         }
@@ -2241,6 +2244,17 @@ impl<Backend> AtlasState<Backend> {
 
     pub fn contains(&self, key: &AtlasKey) -> bool {
         self.tiles_by_key.contains_key(key)
+    }
+
+    /// Sample once per frame. A scroll can evict and replace a whole page between frames.
+    pub fn before_frame(&mut self) {
+        if let Some(target) = self.tile_retention.shrink_target(
+            self.tiles_by_key.len(),
+            self.tiles_by_key.capacity(),
+            size_of::<(AtlasKey, AtlasEntry)>(),
+        ) {
+            self.tiles_by_key.shrink_to(target);
+        }
     }
 
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
@@ -4191,6 +4205,44 @@ mod atlas_tests {
         assert_eq!(reset_calls, 1);
         assert!(!state.contains(&other_key));
         assert_eq!(state.backend.removed_tiles, vec![tile]);
+        Ok(())
+    }
+
+    #[test]
+    fn tile_index_shrinks_only_after_sustained_low_usage() -> Result<()> {
+        let mut state = AtlasState::new(RecordingAtlasBackend::default());
+        let first = state.get_or_insert_with(image_key(0), &mut build_tile)?;
+        for id in 1..4096 {
+            state.get_or_insert_with(image_key(id), &mut build_tile)?;
+        }
+        state.before_frame();
+
+        for id in 1..4096 {
+            state.remove(&image_key(id));
+        }
+        let retained = state.tiles_by_key.capacity();
+        for _ in 0..63 {
+            state.before_frame();
+        }
+        assert_eq!(state.tiles_by_key.capacity(), retained);
+
+        for id in 1..4096 {
+            state.get_or_insert_with(image_key(id), &mut build_tile)?;
+        }
+        state.before_frame();
+        state.remove_where(|key| *key != image_key(0));
+        let retained = state.tiles_by_key.capacity();
+        for _ in 0..63 {
+            state.before_frame();
+        }
+        assert_eq!(state.tiles_by_key.capacity(), retained);
+        state.before_frame();
+        assert!(state.tiles_by_key.capacity() < retained / 2);
+        assert_eq!(state.backend.removed_tiles.len(), 2 * 4095);
+        assert_eq!(
+            state.get_or_insert_with(image_key(0), &mut || anyhow::bail!("lost the live tile"))?,
+            first
+        );
         Ok(())
     }
 

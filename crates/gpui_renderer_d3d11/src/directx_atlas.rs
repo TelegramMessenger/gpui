@@ -122,6 +122,10 @@ impl DirectXAtlas {
         Some([Some(texture.backing.view.clone())])
     }
 
+    pub(crate) fn before_frame(&self) {
+        self.state.borrow_mut().before_frame();
+    }
+
     /// Whether the atlas changed since [`take_changes`](Self::take_changes) was last called.
     pub(crate) fn has_changes(&self) -> bool {
         !self.state.borrow().backend.changes.is_empty()

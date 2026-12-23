@@ -789,6 +789,7 @@ impl D3D11Renderer {
     /// finding the changes takes more processor time than it saves. Offscreen frames are
     /// drawn from scratch, so that each of them can be measured.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        self.atlas.before_frame();
         let software_buffer_count = self
             .devices
             .as_ref()

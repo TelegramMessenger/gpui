@@ -207,7 +207,9 @@ impl WgpuAtlas {
 
     /// Call before submitting a frame, which also submits the queued tile uploads.
     pub fn before_frame(&self) {
-        let textures = &mut self.state.borrow_mut().backend;
+        let mut state = self.state.borrow_mut();
+        state.before_frame();
+        let textures = &mut state.backend;
         textures.flush_strips();
         textures.reset_queued_bytes();
         textures.shrink_staging_buffers();
