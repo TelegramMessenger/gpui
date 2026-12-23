@@ -838,7 +838,7 @@ const MAX_DENSE_FONT_METRICS: usize = 256;
 
 struct WindowFontCache {
     font_generation: usize,
-    last_fonts: [Option<(Font, FontId)>; 2],
+    last_fonts: [Option<(Font, FontId)>; 6],
     font_ids_by_font: FxHashMap<Font, FontId>,
     font_metrics: Vec<Option<FontMetrics>>,
 }
@@ -869,7 +869,7 @@ impl WindowTextSystem {
             font_runs_retention: Cell::default(),
             font_cache: RefCell::new(WindowFontCache {
                 font_generation,
-                last_fonts: [None, None],
+                last_fonts: Default::default(),
                 font_ids_by_font: FxHashMap::default(),
                 font_metrics: Vec::new(),
             }),
@@ -880,13 +880,16 @@ impl WindowTextSystem {
     /// See [`TextSystem::resolve_font`].
     pub fn resolve_font(&self, font: &Font) -> FontId {
         let generation = self.font_generation();
-        // Keep emphasis from evicting the regular face between runs.
-        let slot =
-            usize::from(font.weight != FontWeight::NORMAL || font.style != FontStyle::Normal);
+        let style = match font.style {
+            FontStyle::Normal => 0,
+            FontStyle::Italic => 1,
+            FontStyle::Oblique => 2,
+        };
+        let slot = style * 2 + usize::from(font.weight != FontWeight::NORMAL);
         {
             let mut cache = self.font_cache.borrow_mut();
             if cache.font_generation != generation {
-                cache.last_fonts = [None, None];
+                cache.last_fonts = Default::default();
                 cache.font_ids_by_font = FxHashMap::default();
                 cache.font_generation = generation;
             }
@@ -2345,6 +2348,42 @@ mod window_font_cache_tests {
         shared.add_fonts(Vec::new()).unwrap();
         assert_eq!(window.resolve_font(&primary), FontId(2));
         assert_eq!(window.resolve_font(&primary), FontId(2));
+    }
+
+    #[test]
+    fn resolve_font_keeps_weight_and_style_variants_hot() {
+        let shared = Arc::new(TextSystem::new(Arc::new(GenerationTextSystem {
+            inner: NoopTextSystem::new(),
+            font_id: AtomicUsize::new(1),
+        })));
+        let window = WindowTextSystem::new(shared.clone());
+        let fonts = [FontStyle::Normal, FontStyle::Italic, FontStyle::Oblique].map(|style| {
+            [FontWeight::NORMAL, FontWeight::SEMIBOLD].map(|weight| Font {
+                style,
+                weight,
+                ..font("IBM Plex Sans")
+            })
+        });
+
+        let assert_cached = |id| {
+            for font in fonts.iter().flatten() {
+                assert_eq!(window.resolve_font(font), id);
+            }
+            let cache = window.font_cache.borrow();
+            for font in fonts.iter().flatten() {
+                assert!(
+                    cache
+                        .last_fonts
+                        .iter()
+                        .flatten()
+                        .any(|(cached_font, cached_id)| cached_font == font && *cached_id == id),
+                    "{font:?} was evicted from the last-font cache"
+                );
+            }
+        };
+        assert_cached(FontId(1));
+        shared.add_fonts(Vec::new()).unwrap();
+        assert_cached(FontId(2));
     }
 
     #[test]

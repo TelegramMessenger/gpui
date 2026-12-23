@@ -1,10 +1,79 @@
 //! Text layout cache hits, paragraph reflow, mixed-script lines, warm text frames and coordinate queries.
 use gpui::{
-    BenchAppContext, Context, IntoElement, ParentElement, Render, SharedString, Styled, StyledText,
-    TextAlign, TextRun, UnderlineStyle, VisualCaretDirection, Window, WindowTextSystem,
-    WrapAffinity, WrappedLine, canvas, div, font, point, px, rgb, size,
+    BenchAppContext, Context, FontStyle, FontWeight, IntoElement, ParentElement, Render,
+    SharedString, Styled, StyledText, TextAlign, TextRun, TextStyle, UnderlineStyle,
+    VisualCaretDirection, Window, WindowTextSystem, WrapAffinity, WrappedLine, canvas, div, font,
+    point, px, rgb, size,
 };
 use std::{fmt, hint::black_box, rc::Rc, sync::Arc};
+
+#[gpui::bench(inputs = ["regular", "two_faces", "four_faces", "dense_four_faces"], input_name = "font_metrics", group = "LineLayout")]
+fn font_metrics(case: &&str, cx: &mut BenchAppContext) {
+    use std::borrow::Cow;
+
+    let system = cx.read(|app| app.text_system().clone());
+    system
+        .add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf"
+            )),
+        ])
+        .unwrap();
+    let window = WindowTextSystem::new(system.clone());
+    let styles = [
+        (FontWeight::NORMAL, FontStyle::Normal),
+        (FontWeight::SEMIBOLD, FontStyle::Normal),
+        (FontWeight::NORMAL, FontStyle::Italic),
+        (FontWeight::SEMIBOLD, FontStyle::Italic),
+    ]
+    .map(|(font_weight, font_style)| TextStyle {
+        font_family: "IBM Plex Sans".into(),
+        font_weight,
+        font_style,
+        ..TextStyle::default()
+    });
+    let (style_count, rows) = match *case {
+        "regular" => (1, 64),
+        "two_faces" => (2, 64),
+        "four_faces" => (4, 64),
+        "dense_four_faces" => (4, 1024),
+        _ => unreachable!(),
+    };
+    let styles = &styles[..style_count];
+    let font_size = px(16.);
+    let line_height = px(22.);
+    let mut expected = Vec::new();
+    for style in styles {
+        let id = system.resolve_font(&style.font());
+        assert!(!expected.iter().any(|&(other_id, _)| other_id == id));
+        expected.push((id, system.baseline_offset(id, font_size, line_height)));
+    }
+    let measure = |style: &TextStyle| {
+        let id = window.resolve_font(&style.font());
+        (id, window.baseline_offset(id, font_size, line_height))
+    };
+    for _ in 0..2 {
+        for (style, &expected) in styles.iter().zip(&expected) {
+            assert_eq!(measure(style), expected);
+        }
+    }
+    cx.bench_iter(|_| {
+        for _ in 0..rows {
+            for style in styles {
+                black_box(measure(black_box(style)));
+            }
+        }
+    });
+}
 
 #[gpui::bench(inputs = ["short", "paragraph", "long", "cyrillic"], input_name = "growing", group = "LineLayout")]
 fn growing(case: &&str, cx: &mut BenchAppContext) {
@@ -1210,6 +1279,7 @@ fn wrapped_mixed_caret(case: &WrappedMixedCaretCase, cx: &mut BenchAppContext) {
 
 gpui::bench_group!(
     benches,
+    font_metrics,
     cache_hits,
     hard_lines,
     growing,
