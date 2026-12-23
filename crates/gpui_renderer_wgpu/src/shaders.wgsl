@@ -508,7 +508,8 @@ fn linear_gradient_color(
     let t = saturate(dot(position, gradient_axis.xy) + gradient_axis.z);
     var color = mix(color0, color1, t);
     if (color_space == 1u) {
-        color = linear_to_srgba(oklab_to_linear_srgb(color));
+        // Oklab mixes can leave the sRGB gamut.
+        color = linear_to_srgba(saturate(oklab_to_linear_srgb(color)));
     }
 
     // Dither to reduce banding in gradients (especially dark/alpha).
