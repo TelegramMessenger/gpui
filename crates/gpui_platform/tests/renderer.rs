@@ -425,6 +425,68 @@ fn continuous_borders_match_core_animation() -> Result<()> {
     Ok(())
 }
 
+/// The inner edge of a border on one side is the corner squeezed to the height that the border
+/// leaves, so the border loses its share of the area that the corner cuts from the quad.
+// The Metal shader doesn't have this fix yet.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn one_sided_borders_taper_over_the_whole_corner() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let (side, radius, width) = (64., 20., 4.);
+    let white_area = |image: &BgraImage| {
+        let sum: u32 = image.pixels().iter().map(|pixel| u32::from(pixel[0])).sum();
+        sum as f32 / 255.
+    };
+    for curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+        let mut quad = solid_quad(0., 0., side, side, gpui::white());
+        quad.corner_curve = curve;
+        quad.corner_radii = Corners::all(ScaledPixels(radius));
+        let image = render_on_black_with(renderer.as_mut(), quad, 64)?;
+        let corner_cut = (side * side - white_area(&image)) / 4.;
+
+        quad.background = gpui::black().into();
+        quad.border_widths.top = ScaledPixels(width);
+        let image = render_on_black_with(renderer.as_mut(), quad, 64)?;
+        let expected = side * width - 2. * corner_cut * width / radius;
+        let actual = white_area(&image);
+        assert!(
+            (actual - expected).abs() < 1.,
+            "the {curve:?} border covers {actual} pixels, expected {expected}"
+        );
+        // The corners between sides without a border don't show its color.
+        for y in 32..64 {
+            for x in 0..64 {
+                assert_pixel(&image, x, y, BLACK);
+            }
+        }
+    }
+    Ok(())
+}
+
+// The Metal shader doesn't have this fix yet.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn wide_borders_have_a_smooth_inner_edge() -> Result<()> {
+    let mut quad = solid_quad(0., 0., 64., 64., gpui::black());
+    quad.corner_radii = Corners::all(ScaledPixels(20.));
+    quad.border_color = gpui::white();
+    quad.border_widths.top = ScaledPixels(17.);
+    let image = render_on_black(quad, 64)?;
+    // The border leaves a corner 20 pixels wide and 3 high, so its edge crosses many columns of
+    // the first row below it.
+    for x in 2..13 {
+        let from_center = (19.5 - x as f32) / 20.;
+        let depth = 3. * (1. - (1. - from_center * from_center).sqrt());
+        let expected = (depth.min(1.) * 255.).round() as u8;
+        let [actual, ..] = rgba_pixel(&image, x, 17);
+        assert!(
+            actual.abs_diff(expected) <= CORNER_TOLERANCE,
+            "pixel ({x}, 17) was {actual}, expected {expected}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn continuous_corners_shape_images_and_shadows() -> Result<()> {
     let quad = continuous_quad(120.);

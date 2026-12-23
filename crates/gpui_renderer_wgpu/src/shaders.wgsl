@@ -793,12 +793,6 @@ fn bordered_quad_color(input: QuadVarying) -> vec4<f32> {
     let from_start = select(center_to_point, start_distance - end_distance, on_edge) < vec2<f32>(0.0);
     let border = select(end_widths, start_widths, from_start);
 
-    // 0-width borders are reduced so that `inner_sdf >= antialias_threshold`.
-    // The purpose of this is to not draw antialiasing pixels in this case.
-    let reduced_border =
-        vec2<f32>(select(border.x, -antialias_threshold, border.x == 0.0),
-                  select(border.y, -antialias_threshold, border.y == 0.0));
-
     // Vector from the corner of the quad bounds to the point, after mirroring
     // the point into the bottom right quadrant. Both components are <= 0.
     let corner_to_point = abs(center_to_point) - half_size;
@@ -814,7 +808,7 @@ fn bordered_quad_color(input: QuadVarying) -> vec4<f32> {
 
     // Vector from straight border inner corner to point.
     let straight_border_inner_corner_to_point =
-        select(point - size, -point, from_start) + reduced_border;
+        select(point - size, -point, from_start) + border;
 
     // Whether the point is beyond the inner edge of the straight border.
     let is_beyond_inner_straight_border =
@@ -822,10 +816,13 @@ fn bordered_quad_color(input: QuadVarying) -> vec4<f32> {
             straight_border_inner_corner_to_point.y > 0;
 
     // Whether the point is far enough inside the quad, such that the pixels are
-    // not affected by the straight border.
+    // not affected by the straight border. A side without a border has no
+    // antialiased pixels there.
+    let inner_threshold = select(vec2<f32>(-antialias_threshold), vec2<f32>(0.0),
+        border == vec2<f32>(0.0));
     let is_within_inner_straight_border =
-        straight_border_inner_corner_to_point.x < -antialias_threshold &&
-        straight_border_inner_corner_to_point.y < -antialias_threshold;
+        straight_border_inner_corner_to_point.x < inner_threshold.x &&
+        straight_border_inner_corner_to_point.y < inner_threshold.y;
 
     let continuous = quad_corner_curve == CORNER_CURVE_CONTINUOUS && corner_radius > 0.0;
 
@@ -855,7 +852,7 @@ fn bordered_quad_color(input: QuadVarying) -> vec4<f32> {
         //   nearest-point-on-ellipse.
         // * When it is quickly known to be outside the edge, -1.0 is used.
         // * Continuous corners scale it, as `continuous_corner_sdf` describes.
-        let inner_radii = corner_radius - reduced_border;
+        let inner_radii = corner_radius - border;
         var inner_sdf = 0.0;
         // A border that reaches the corner center leaves a straight inner edge.
         if (any(inner_radii <= vec2<f32>(0.0)) ||
@@ -864,16 +861,18 @@ fn bordered_quad_color(input: QuadVarying) -> vec4<f32> {
                              straight_border_inner_corner_to_point.y);
         } else if (continuous) {
             inner_sdf = -continuous_corner_sdf(straight_border_inner_corner_to_point,
-                half_size - reduced_border, inner_radii);
+                half_size - border, inner_radii);
         } else if (is_beyond_inner_straight_border) {
             // Fast path for points that must be outside the inner edge.
             inner_sdf = -1.0;
-        } else if (reduced_border.x == reduced_border.y) {
+        } else if (border.x == border.y) {
             // Fast path for circular inner edge.
-            inner_sdf = -(outer_sdf + reduced_border.x);
+            inner_sdf = -(outer_sdf + border.x);
         } else {
             inner_sdf = quarter_ellipse_sdf(corner_center_to_point, inner_radii);
         }
+
+        alpha = saturate(antialias_threshold - outer_sdf);
 
         // Negative when inside the border
         let border_sdf = max(inner_sdf, outer_sdf);
@@ -1061,11 +1060,16 @@ fn bordered_quad_color(input: QuadVarying) -> vec4<f32> {
                 }
             }
 
-            border_color.a *= saturate(antialias_threshold - inner_sdf);
+            if (any(border == vec2<f32>(0.0))) {
+                // Toward a side without a border, both edges can cross the same pixel. The border
+                // gets what the inner edge leaves of the pixel's part in the quad.
+                let inner_alpha = saturate(antialias_threshold + inner_sdf);
+                border_color.a *= saturate(1.0 - inner_alpha / max(alpha, 1e-4));
+            } else {
+                border_color.a *= saturate(antialias_threshold - inner_sdf);
+            }
             color = over(background, border_color);
         }
-
-        alpha = saturate(antialias_threshold - outer_sdf);
     }
 
     return blend_color(color, alpha);
@@ -1119,19 +1123,17 @@ fn dash_alpha(t: f32, period: f32, length: f32, dash_velocity: f32, antialias_th
 }
 
 // This approximates distance to the nearest point to a quarter ellipse in a way
-// that is sufficient for anti-aliasing when the ellipse is not very eccentric.
-// The components of `point` are expected to be positive.
+// that is sufficient for anti-aliasing. The components of `point` are expected
+// to be positive.
 //
 // Negative on the outside and positive on the inside.
 fn quarter_ellipse_sdf(point: vec2<f32>, radii: vec2<f32>) -> f32 {
     // Scale the space to treat the ellipse like a unit circle.
     let circle_vec = point / radii;
-    let unit_circle_sdf = length(circle_vec) - 1.0;
-    // Approximate up-scaling of the length by using the average of the radii.
-    //
-    // TODO: A better solution would be to use the gradient of the implicit
-    // function for an ellipse to approximate a scaling factor.
-    return unit_circle_sdf * (radii.x + radii.y) * -0.5;
+    let unit_circle_length = length(circle_vec);
+    // Undo the scaling by dividing by the length's gradient at the point.
+    let gradient = length(circle_vec / radii) / unit_circle_length;
+    return (1.0 - unit_circle_length) / gradient;
 }
 
 // Modulus that has the same sign as `a`.
