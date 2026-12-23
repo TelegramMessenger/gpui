@@ -250,6 +250,63 @@ impl<T: Item> SumTree<T> {
         }))
     }
 
+    /// Builds a tree of identical items, sharing full subtrees until they are edited.
+    pub fn from_repeated(item: T, count: usize, cx: <T::Summary as Summary>::Context<'_>) -> Self {
+        let capacity = 2 * TREE_BASE;
+        if count <= capacity {
+            return Self::from_iter(std::iter::repeat_n(item, count), cx);
+        }
+
+        let mut full = Self::from_iter(std::iter::repeat_n(item.clone(), capacity), cx);
+        let mut full_count = count / capacity;
+        let mut tail = (count % capacity != 0)
+            .then(|| Self::from_iter(std::iter::repeat_n(item, count % capacity), cx));
+        let mut height = 1;
+        while full_count > 1 || tail.is_some() {
+            if full_count < capacity {
+                return Self::from_children(
+                    std::iter::repeat_n(full, full_count).chain(tail),
+                    height,
+                    cx,
+                );
+            }
+
+            let remaining = full_count % capacity;
+            if remaining != 0 || tail.is_some() {
+                tail = Some(Self::from_children(
+                    std::iter::repeat_n(full.clone(), remaining).chain(tail),
+                    height,
+                    cx,
+                ));
+            }
+            full = Self::from_children(std::iter::repeat_n(full, capacity), height, cx);
+            full_count /= capacity;
+            height += 1;
+        }
+        full
+    }
+
+    fn from_children(
+        children: impl IntoIterator<Item = Self>,
+        height: u8,
+        cx: <T::Summary as Summary>::Context<'_>,
+    ) -> Self {
+        let mut summary = <T::Summary as Summary>::zero(cx);
+        let mut child_summaries = ArrayVec::new();
+        let mut child_trees = ArrayVec::new();
+        for child in children {
+            <T::Summary as Summary>::add_summary(&mut summary, child.summary(), cx);
+            child_summaries.push(child.summary().clone()).unwrap_oob();
+            child_trees.push(child).unwrap_oob();
+        }
+        SumTree(Arc::new(Node::Internal {
+            summary,
+            height,
+            child_summaries,
+            child_trees,
+        }))
+    }
+
     pub fn from_iter<I: IntoIterator<Item = T>>(
         iter: I,
         cx: <T::Summary as Summary>::Context<'_>,
@@ -288,20 +345,11 @@ impl<T: Item> SumTree<T> {
             {
                 let mut children = nodes.drain(..);
                 while children.len() > 0 {
-                    let mut summary = <T::Summary as Summary>::zero(cx);
-                    let mut child_summaries = ArrayVec::new();
-                    let mut child_trees = ArrayVec::new();
-                    for child in children.by_ref().take(2 * TREE_BASE) {
-                        <T::Summary as Summary>::add_summary(&mut summary, child.summary(), cx);
-                        child_summaries.push(child.summary().clone()).unwrap_oob();
-                        child_trees.push(child).unwrap_oob();
-                    }
-                    parent_nodes.push(SumTree(Arc::new(Node::Internal {
-                        summary,
+                    parent_nodes.push(Self::from_children(
+                        children.by_ref().take(2 * TREE_BASE),
                         height,
-                        child_summaries,
-                        child_trees,
-                    })));
+                        cx,
+                    ));
                 }
             }
             mem::swap(&mut nodes, &mut parent_nodes);
@@ -2299,6 +2347,62 @@ mod tests {
         assert_eq!(children[1].summary().count, 1);
         assert_eq!(tree.summary().sum, count * (count - 1) / 2);
         assert!(tree.iter().copied().eq(0..count as u8));
+    }
+
+    #[test]
+    fn repeated_items_match_bulk_construction_at_level_boundaries() {
+        let capacity = 2 * TREE_BASE;
+        for boundary in [1, capacity, capacity.pow(2), capacity.pow(3)] {
+            for count in boundary - 1..=boundary + 1 {
+                let item = 5u8;
+                let repeated = SumTree::from_repeated(item, count, ());
+                let bulk = SumTree::from_iter(std::iter::repeat_n(item, count), ());
+                assert_eq!(repeated.0.height(), bulk.0.height());
+                assert_eq!(repeated.summary(), bulk.summary());
+                assert_eq!(repeated, bulk);
+
+                let mut repeated_slice = repeated.cursor::<Count>(());
+                let mut bulk_slice = bulk.cursor::<Count>(());
+                let middle = Count(count / 2);
+                let end = Count(count);
+                for target in [middle, end] {
+                    assert_eq!(
+                        repeated_slice.slice(&target, Bias::Right),
+                        bulk_slice.slice(&target, Bias::Right),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn editing_repeated_items_preserves_siblings_and_snapshots() {
+        let capacity = 2 * TREE_BASE;
+        let count = capacity.pow(3);
+        let mut tree = SumTree::from_repeated(5u8, count, ());
+        let snapshot = tree.clone();
+        assert!(Arc::ptr_eq(
+            &snapshot.0.child_trees()[0].0,
+            &snapshot.0.child_trees()[1].0,
+        ));
+
+        tree.update_first(|item| *item = 1, ());
+        tree.update_last(|item| *item = 2, ());
+        tree.push(3, ());
+
+        assert!(snapshot.iter().copied().eq(std::iter::repeat_n(5, count)));
+        assert!(
+            tree.iter().copied().eq([1]
+                .into_iter()
+                .chain(std::iter::repeat_n(5, count - 2))
+                .chain([2, 3]),)
+        );
+        assert_eq!(tree.summary().count, count + 1);
+        assert_eq!(tree.summary().sum, 5 * (count - 2) + 6);
+        assert!(std::ptr::eq(
+            snapshot.iter().nth(capacity).unwrap(),
+            tree.iter().nth(capacity).unwrap(),
+        ));
     }
 
     #[test]

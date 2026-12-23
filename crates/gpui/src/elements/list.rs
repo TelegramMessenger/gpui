@@ -373,11 +373,12 @@ impl ListState {
     }
 
     fn unmeasured_items(count: usize, size_hint: Option<Size<Pixels>>) -> SumTree<ListItem> {
-        SumTree::from_iter(
-            (0..count).map(|_| ListItem::Unmeasured {
+        SumTree::from_repeated(
+            ListItem::Unmeasured {
                 size_hint,
                 focus_handle: None,
-            }),
+            },
+            count,
             (),
         )
     }
@@ -2397,6 +2398,47 @@ mod test {
             .filter(|(old, new)| std::ptr::eq(*old, *new))
             .count();
         assert_eq!(reused, 2048);
+    }
+
+    #[gpui::test]
+    fn history_reset_shares_placeholders_through_layout_and_splice(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let leaf_capacity = 2 * sum_tree::TREE_BASE;
+        let count = leaf_capacity.pow(3) + 1;
+        let state = ListState::new(count, crate::ListAlignment::Top, px(0.));
+        let initial = state.0.borrow().items.clone();
+        assert!(std::ptr::eq(
+            initial.first().unwrap(),
+            initial.iter().nth(leaf_capacity).unwrap(),
+        ));
+
+        state.reset_with_uniform_height(count, px(20.));
+        let before = state.0.borrow().items.clone();
+        assert!(std::ptr::eq(
+            before.first().unwrap(),
+            before.iter().nth(leaf_capacity).unwrap(),
+        ));
+
+        let focus = cx.update(|_, cx| cx.focus_handle());
+        state.splice_focusable(1..2, [Some(focus.clone())]);
+        draw_list(&state, 100., |_| div().h(px(25.)).into_any(), cx);
+
+        let after = state.0.borrow().items.clone();
+        assert_eq!(initial.summary().height, px(0.));
+        assert_eq!(before.summary().height, px(20.) * count as f32);
+        assert_eq!(before.first().unwrap().size(), None);
+        assert_eq!(before.iter().nth(1).unwrap().focus_handle(), None);
+        assert_eq!(after.summary().count, count);
+        assert_eq!(after.iter().nth(1).unwrap().focus_handle(), Some(focus));
+        assert_eq!(state.bounds_for_item(0).unwrap().size.height, px(25.));
+        assert_eq!(
+            state.max_offset_for_scrollbar().y,
+            px(20.) * count as f32 - px(80.)
+        );
+        assert!(std::ptr::eq(
+            before.iter().nth(leaf_capacity.pow(2)).unwrap(),
+            after.iter().nth(leaf_capacity.pow(2)).unwrap(),
+        ));
     }
 
     #[gpui::test]

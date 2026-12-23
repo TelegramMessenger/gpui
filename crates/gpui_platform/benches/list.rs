@@ -27,6 +27,24 @@ fn replace_message(criterion: &mut Criterion<BenchMeasurement>) {
     group.finish();
 }
 
+fn reset_history(criterion: &mut Criterion<BenchMeasurement>) {
+    let mut group = criterion.benchmark_group("ListResetHistory");
+    for count in [24, 10_000, 100_000] {
+        let state = ListState::new(count, ListAlignment::Bottom, px(512.));
+        let report = MetricReport::new();
+        group.bench_function(BenchmarkId::from_parameter(count), |bencher| {
+            report.iter(bencher, || {
+                state.reset_with_uniform_height(black_box(count), px(24.));
+                state.splice(0..0, 24);
+                black_box(&state);
+            });
+        });
+        assert_eq!(state.item_count(), count + 24);
+        report.print("  ");
+    }
+    group.finish();
+}
+
 gpui::bench_group! {
     name = benches;
     config = Criterion::default()
@@ -34,6 +52,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2))
         .without_plots();
-    targets = replace_message
+    targets = replace_message, reset_history
 }
 gpui::bench_main!(benches);
