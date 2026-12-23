@@ -32,7 +32,7 @@ use std::{
     iter::Peekable,
     ops::Range,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -49,7 +49,16 @@ use crate::paint_graph;
 /// How much text is shaped before words unused since the last trim leave the shaped word cache.
 const SHAPED_TEXT_BEFORE_TRIM: usize = 32 * 1024;
 
-pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>, Mutex<Rasterizer>);
+type LoadState = Box<dyn FnOnce() -> RwLock<CosmicTextSystemState> + Send>;
+
+pub struct CosmicTextSystem(
+    LazyLock<RwLock<CosmicTextSystemState>, LoadState>,
+    Mutex<Rasterizer>,
+    EarlyFonts,
+);
+
+/// Fonts added before the first use of the state, or `None` once the state took them.
+type EarlyFonts = Arc<Mutex<Option<Vec<Cow<'static, [u8]>>>>>;
 
 struct RasterFont {
     font: Arc<CosmicTextFont>,
@@ -708,11 +717,11 @@ impl CosmicTextSystem {
             .missing_glyphs(text, font_runs, missing_text_indices)
     }
 
-    fn from_locale_and_system_db(
+    fn new_state(
         locale: String,
         system_db: cosmic_text::fontdb::Database,
         system_font_fallback: impl Into<SystemFontFamily>,
-    ) -> Self {
+    ) -> RwLock<CosmicTextSystemState> {
         let mut active_db = cosmic_text::fontdb::Database::new();
         active_db.set_serif_family(system_db.family_name(&Family::Serif));
         active_db.set_sans_serif_family(system_db.family_name(&Family::SansSerif));
@@ -721,43 +730,86 @@ impl CosmicTextSystem {
         active_db.set_fantasy_family(system_db.family_name(&Family::Fantasy));
         let font_system = FontSystem::new_with_locale_and_db(locale, active_db);
 
+        RwLock::new(CosmicTextSystemState {
+            system_rendering_mode: SystemTextRenderingMode::default(),
+            font_system,
+            system_db,
+            promoted_system_faces: FxHashMap::default(),
+            promoted_system_families: FxHashSet::default(),
+            probed_system_fallbacks: FxHashSet::default(),
+            uncovered_system_chars: FxHashSet::default(),
+            system_face_coverage: FxHashMap::default(),
+            scratch: ShapeBuffer::default(),
+            scratch_line: None,
+            shaped_text_len: 0,
+            loaded_fonts: Vec::new(),
+            loaded_font_ids_by_key: FxHashMap::default(),
+            font_ids_by_cosmic_id: FxHashMap::default(),
+            family_candidates_cache: FxHashMap::default(),
+            fonts_generation: 0,
+            emoji_faces: None,
+            system_font_fallback: system_font_fallback.into(),
+            missing_glyph_sink: None,
+        })
+    }
+
+    fn from_locale_and_system_db(
+        locale: String,
+        system_db: cosmic_text::fontdb::Database,
+        system_font_fallback: impl Into<SystemFontFamily>,
+    ) -> Self {
+        let state = Self::new_state(locale, system_db, system_font_fallback);
         Self(
-            RwLock::new(CosmicTextSystemState {
-                system_rendering_mode: SystemTextRenderingMode::default(),
-                font_system,
-                system_db,
-                promoted_system_faces: FxHashMap::default(),
-                promoted_system_families: FxHashSet::default(),
-                probed_system_fallbacks: FxHashSet::default(),
-                uncovered_system_chars: FxHashSet::default(),
-                system_face_coverage: FxHashMap::default(),
-                scratch: ShapeBuffer::default(),
-                scratch_line: None,
-                shaped_text_len: 0,
-                loaded_fonts: Vec::new(),
-                loaded_font_ids_by_key: FxHashMap::default(),
-                font_ids_by_cosmic_id: FxHashMap::default(),
-                family_candidates_cache: FxHashMap::default(),
-                fonts_generation: 0,
-                emoji_faces: None,
-                system_font_fallback: system_font_fallback.into(),
-                missing_glyph_sink: None,
-            }),
+            LazyLock::new(Box::new(move || state)),
             Mutex::new(Rasterizer::new()),
+            EarlyFonts::default(),
+        )
+    }
+
+    /// Runs `load` on another thread. The first use of the state waits for it.
+    fn load_in_background(
+        load: impl Fn() -> RwLock<CosmicTextSystemState> + Clone + Send + 'static,
+    ) -> Self {
+        let thread = std::thread::Builder::new()
+            .name("SystemFonts".to_owned())
+            .spawn(load.clone());
+        let early_fonts = EarlyFonts::new(Mutex::new(Some(Vec::new())));
+        let wait = {
+            let early_fonts = early_fonts.clone();
+            move || {
+                let mut state = match thread {
+                    std::result::Result::Ok(thread) => thread
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                    Err(_) => load(),
+                };
+                if let Some(fonts) = early_fonts.lock().take() {
+                    state.get_mut().add_fonts(fonts).log_err();
+                }
+                state
+            }
+        };
+        Self(
+            LazyLock::new(Box::new(wait)),
+            Mutex::new(Rasterizer::new()),
+            early_fonts,
         )
     }
 
     pub fn new(system_font_fallback: &str) -> Self {
-        let (locale, system_db) = FontSystem::new().into_locale_and_db();
-        #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
-        if system_font_fallback == "sans-serif" {
-            return Self::from_locale_and_system_db(
-                locale,
-                system_db,
-                SystemFontFamily::Fontconfig(Default::default()),
-            );
-        }
-        Self::from_locale_and_system_db(locale, system_db, system_font_fallback)
+        let system_font_fallback = system_font_fallback.to_owned();
+        Self::load_in_background(move || {
+            let (locale, system_db) = FontSystem::new().into_locale_and_db();
+            #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
+            if system_font_fallback == "sans-serif" {
+                return Self::new_state(
+                    locale,
+                    system_db,
+                    SystemFontFamily::Fontconfig(Default::default()),
+                );
+            }
+            Self::new_state(locale, system_db, system_font_fallback.as_str())
+        })
     }
 
     pub fn new_without_system_fonts(system_font_fallback: &str) -> Self {
@@ -813,6 +865,10 @@ impl CosmicTextSystem {
 
 impl PlatformTextSystem for CosmicTextSystem {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+        if let Some(early_fonts) = &mut *self.2.lock() {
+            early_fonts.extend(fonts);
+            return Ok(());
+        }
         self.0.write().add_fonts(fonts)
     }
 
@@ -5383,6 +5439,60 @@ mod tests {
         assert!(!resolved());
         system.font_id(&Font::default())?;
         assert!(resolved());
+        Ok(())
+    }
+
+    #[test]
+    fn creating_the_text_system_does_not_wait_for_the_system_fonts() -> Result<()> {
+        let load = || {
+            let mut system_db = cosmic_text::fontdb::Database::new();
+            system_db.load_font_data(LILEX.to_vec());
+            CosmicTextSystem::new_state("en-US".to_owned(), system_db, "Lilex")
+        };
+        let gate = Arc::new(Mutex::new(()));
+        let closed = gate.lock();
+        let text_system = CosmicTextSystem::load_in_background({
+            let gate = gate.clone();
+            move || {
+                let opened = gate.try_lock_for(std::time::Duration::from_secs(10));
+                assert!(opened.is_some(), "something waited for the system fonts");
+                load()
+            }
+        });
+        text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+        text_system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
+        // The system fonts can't be loaded until here, so nothing above waited for them.
+        drop(closed);
+
+        let mut state = load();
+        for font in [IBM_PLEX, NOTO_HEBREW] {
+            state.get_mut().add_fonts(vec![Cow::Borrowed(font)])?;
+        }
+        let eager = CosmicTextSystem(
+            LazyLock::new(Box::new(move || state)),
+            Mutex::new(Rasterizer::new()),
+            EarlyFonts::default(),
+        );
+        assert_eq!(
+            text_system.all_font_names(),
+            ["IBM Plex Sans", "Lilex", "Noto Sans Hebrew"]
+        );
+        for system in [&text_system, &eager] {
+            system.add_fonts(vec![Cow::Borrowed(NOTO_DEVANAGARI)])?;
+        }
+        assert_eq!(text_system.all_font_names(), eager.all_font_names());
+        let text = "Hello שלום नमस्ते";
+        for family in ["Lilex", "IBM Plex Sans"] {
+            let font = gpui::font(family);
+            let font_id = text_system.font_id(&font)?;
+            assert_eq!(font_id, eager.font_id(&font)?);
+            let layout = |system: &CosmicTextSystem| {
+                let len = text.len();
+                let run = FontRun { len, font_id };
+                format!("{:?}", system.layout_line(text, gpui::px(16.), &[run]))
+            };
+            assert_eq!(layout(&text_system), layout(&eager));
+        }
         Ok(())
     }
 
