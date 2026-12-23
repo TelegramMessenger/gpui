@@ -140,8 +140,8 @@ impl AppContext for AsyncApp {
         G: Global,
     {
         let app = self.app();
-        let mut lock = app.borrow_mut();
-        lock.update(|this| this.read_global(callback))
+        let lock = app.borrow();
+        lock.read_global(callback)
     }
 }
 
@@ -225,7 +225,7 @@ impl AsyncApp {
     /// Determine whether global state of the specified type has been assigned.
     pub fn has_global<G: Global>(&self) -> bool {
         let app = self.app();
-        let app = app.borrow_mut();
+        let app = app.borrow();
         app.has_global::<G>()
     }
 
@@ -235,16 +235,17 @@ impl AsyncApp {
     #[inline(always)]
     pub fn read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> R {
         let app = self.app();
-        let app = app.borrow_mut();
+        let app = app.borrow();
         read(app.global(), &app)
     }
 
     /// Reads the global state of the specified type, passing it to the given callback.
     ///
     /// Similar to [`AsyncApp::read_global`], but returns an error instead of panicking
+    #[track_caller]
     pub fn try_read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> Option<R> {
-        let app = self.app();
-        let app = app.borrow_mut();
+        let app = self.app.upgrade()?;
+        let app = app.try_borrow().ok()?;
         if app.quitting {
             return None;
         }
@@ -556,5 +557,49 @@ impl VisualContext for AsyncWindowContext {
         self.app.update_window(self.window, |_, window, cx| {
             view.read(cx).focus_handle(cx).focus(window, cx);
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AppContext, TestAppContext};
+
+    struct TestGlobal;
+    impl Global for TestGlobal {}
+
+    #[gpui::test]
+    fn async_app_read_globals_can_reenter_shared_borrows(cx: &mut TestAppContext) {
+        cx.set_global(TestGlobal);
+        let async_app = cx.to_async();
+        let entity = cx.new(|_| ());
+
+        cx.read_entity(&entity, |_, _| {
+            assert!(async_app.has_global::<TestGlobal>());
+            async_app.read_global::<TestGlobal, _>(|_, _| ());
+            <AsyncApp as AppContext>::read_global::<TestGlobal, _>(&async_app, |_, _| ());
+            assert!(
+                async_app
+                    .try_read_global::<TestGlobal, _>(|_, _| ())
+                    .is_some()
+            );
+        });
+
+        cx.update(|_| {
+            assert!(
+                async_app
+                    .try_read_global::<TestGlobal, _>(|_, _| ())
+                    .is_none()
+            );
+        });
+
+        let other = cx.new_app();
+        let other_async_app = other.to_async();
+        drop(other);
+        assert!(
+            other_async_app
+                .try_read_global::<TestGlobal, _>(|_, _| ())
+                .is_none()
+        );
     }
 }
