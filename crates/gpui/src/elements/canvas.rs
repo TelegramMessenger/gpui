@@ -82,10 +82,14 @@ impl<T: 'static> Element for Canvas<T> {
             return None;
         }
 
-        Some(window.with_element_opacity(style.opacity, |window| {
-            window.with_text_style(style.text_style().cloned(), |window| {
-                window.with_content_mask(style.overflow_mask(bounds, window.rem_size()), |window| {
-                    self.callbacks.prepaint(bounds, window, cx)
+        let invisible = style.visibility == Visibility::Hidden;
+        Some(window.with_invisible_contents(invisible, |window| {
+            window.with_element_opacity(style.opacity, |window| {
+                window.with_text_style(style.text_style().cloned(), |window| {
+                    let mask = style.overflow_mask(bounds, window.rem_size());
+                    window.with_content_mask(mask, |window| {
+                        self.callbacks.prepaint(bounds, window, cx)
+                    })
                 })
             })
         }))

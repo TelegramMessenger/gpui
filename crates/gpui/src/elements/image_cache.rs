@@ -87,13 +87,16 @@ impl Element for ImageCacheElement {
 
         let image_cache = self.image_cache_provider.provide(window, cx);
         let mask = style.overflow_mask(bounds, window.rem_size());
-        window.with_image_cache(Some(image_cache), |window| {
-            window.with_element_opacity(style.opacity, |window| {
-                window.with_text_style(style.text_style().cloned(), |window| {
-                    window.with_content_mask(mask, |window| {
-                        for child in &mut self.children {
-                            child.prepaint(window, cx);
-                        }
+        let invisible = style.visibility == Visibility::Hidden;
+        window.with_invisible_contents(invisible, |window| {
+            window.with_image_cache(Some(image_cache), |window| {
+                window.with_element_opacity(style.opacity, |window| {
+                    window.with_text_style(style.text_style().cloned(), |window| {
+                        window.with_content_mask(mask, |window| {
+                            for child in &mut self.children {
+                                child.prepaint(window, cx);
+                            }
+                        })
                     })
                 })
             })

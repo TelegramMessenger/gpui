@@ -2049,23 +2049,26 @@ impl Element for List {
         }
 
         let mut autoscroll = true;
-        let layout = window.with_element_opacity(style.opacity, |window| {
-            window.with_text_style(style.text_style().cloned(), |window| {
-                loop {
-                    match state.prepaint_items(
-                        &viewport,
-                        autoscroll,
-                        &mut self.render_item,
-                        window,
-                        cx,
-                    ) {
-                        Ok(layout) => break layout,
-                        Err(autoscroll_request) => {
-                            state.scroll_to(autoscroll_request);
-                            autoscroll = false;
+        let invisible = style.visibility == Visibility::Hidden;
+        let layout = window.with_invisible_contents(invisible, |window| {
+            window.with_element_opacity(style.opacity, |window| {
+                window.with_text_style(style.text_style().cloned(), |window| {
+                    loop {
+                        match state.prepaint_items(
+                            &viewport,
+                            autoscroll,
+                            &mut self.render_item,
+                            window,
+                            cx,
+                        ) {
+                            Ok(layout) => break layout,
+                            Err(autoscroll_request) => {
+                                state.scroll_to(autoscroll_request);
+                                autoscroll = false;
+                            }
                         }
                     }
-                }
+                })
             })
         });
 

@@ -782,6 +782,97 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_invisible_list_canvas_or_image_cache_defers_nothing(cx: &mut TestAppContext) {
+        use crate::{AnyElement, ListAlignment, ListState, image_cache, list, retain_all};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Container {
+            Canvas,
+            ImageCache,
+            List,
+        }
+
+        fn popup() -> AnyElement {
+            deferred(div().size(px(20.)).occlude().bg(crate::red())).into_any_element()
+        }
+
+        struct Panel {
+            container: Container,
+            visible: bool,
+            rows: ListState,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let invisible = !self.visible;
+                let container = match self.container {
+                    Container::Canvas => canvas(
+                        |bounds, window, cx| {
+                            let mut popup = popup();
+                            popup.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                            popup
+                        },
+                        |_, mut popup, window, cx| popup.paint(window, cx),
+                    )
+                    .size(px(20.))
+                    .when(invisible, |canvas| canvas.invisible())
+                    .into_any_element(),
+                    Container::ImageCache => image_cache(retain_all("cache"))
+                        .child(popup())
+                        .when(invisible, |cache| cache.invisible())
+                        .into_any_element(),
+                    Container::List => list(self.rows.clone(), |_, _, _| {
+                        div().size(px(20.)).child(popup()).into_any_element()
+                    })
+                    .size_full()
+                    .when(invisible, |list| list.invisible())
+                    .into_any_element(),
+                };
+                div()
+                    .size_full()
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        clicks.set(clicks.get() + 1)
+                    })
+                    .child(container)
+            }
+        }
+
+        let position = point(px(10.), px(10.));
+        // Container, whether it is visible, whether the popup is painted, and the
+        // clicks that reach what is below the popup.
+        let mut outcomes = Vec::new();
+        let mut expected = Vec::new();
+        for container in [Container::Canvas, Container::ImageCache, Container::List] {
+            let clicks = Rc::new(Cell::new(0));
+            let (panel, cx) = cx.add_window_view({
+                let clicks = clicks.clone();
+                move |_, _| Panel {
+                    container,
+                    visible: true,
+                    rows: ListState::new(1, ListAlignment::Top, px(0.)),
+                    clicks,
+                }
+            });
+            for visible in [true, false, true] {
+                panel.update(cx, |panel, cx| {
+                    panel.visible = visible;
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let painted =
+                    cx.update(|window, _| !painted_colors_at(window, position).is_empty());
+                clicks.set(0);
+                cx.simulate_click(position, Modifiers::none());
+                outcomes.push((container, visible, painted, clicks.get()));
+                expected.push((container, visible, visible, usize::from(!visible)));
+            }
+        }
+        assert_eq!(outcomes, expected);
+    }
+
+    #[gpui::test]
     fn test_nested_deferred_hit_order_respects_priority(cx: &mut TestAppContext) {
         struct View {
             clicks: Rc<Cell<usize>>,
