@@ -798,7 +798,9 @@ impl ListState {
             return;
         }
         state.follow_state.stop_following();
-        let scroll_top = state.logical_scroll_top();
+        let resting_at_bottom =
+            state.scroll_anchor.is_none() && state.alignment == ListAlignment::Bottom;
+        let scroll_top = state.viewport_scroll_top();
         if scroll_top.item_ix == ix
             && let Some(PendingScroll::Reveal { .. }) =
                 state.scroll_anchor.and_then(|anchor| anchor.pending)
@@ -810,7 +812,7 @@ impl ListState {
             offset_in_item: px(0.),
         };
         let mut space_above = Some(px(0.));
-        if ix > scroll_top.item_ix
+        if ix >= scroll_top.item_ix
             && let Some(bounds) = state.last_layout_bounds
         {
             let padding = state.last_padding.unwrap_or_default();
@@ -821,41 +823,66 @@ impl ListState {
             // A size hint may be out of date, so an unmeasured item is revealed during layout.
             let item_size = cursor.item().and_then(ListItem::size);
             let item_height = item_size.map_or(px(0.), |size| size.height);
-            let goal_top = (item_top + reveal_offset(item_height, height, &padding)).max(px(0.));
+            let reveal_delta = reveal_offset(item_height, height, &padding);
+            let is_top_clipped =
+                ix == scroll_top.item_ix && scroll_top.offset_in_item > reveal_delta.max(px(0.));
 
-            // A row that ends right at the goal is out of view. Anchoring to it would move
-            // the list when that row changes.
-            cursor.seek(&Height(goal_top), Bias::Right);
-            let start_ix = cursor.start().count;
-            let start_item_top = cursor.start().height;
+            if !is_top_clipped {
+                let goal_top = (item_top + reveal_delta).max(px(0.));
 
-            // Check only the span needed to decide or render this reveal, so
-            // unmeasured items above a previous far jump do not disable minimal
-            // scrolling.
-            let check_start = start_ix.clamp(scroll_top.item_ix, ix);
-            cursor.seek(&Count(check_start), Bias::Right);
-            let span_summary = cursor.summary::<Count, ListItemSummary>(&Count(ix), Bias::Right);
+                // A row that ends right at the goal is out of view. Anchoring to it would move
+                // the list when that row changes.
+                cursor.seek(&Height(goal_top), Bias::Right);
+                let start_ix = cursor.start().count;
+                let start_item_top = cursor.start().height;
 
-            if !span_summary.has_unmeasured && item_size.is_some() {
-                let goal_offset = goal_top - start_item_top;
-                position = scroll_top;
-                if (start_ix, goal_offset) > (scroll_top.item_ix, scroll_top.offset_in_item) {
-                    position = ListOffset {
-                        item_ix: start_ix,
-                        offset_in_item: goal_offset,
-                    };
+                // Check only the span needed to decide or render this reveal, so
+                // unmeasured items above a previous far jump do not disable minimal
+                // scrolling.
+                let check_start = start_ix.clamp(scroll_top.item_ix, ix);
+                cursor.seek(&Count(check_start), Bias::Right);
+                let span_summary =
+                    cursor.summary::<Count, ListItemSummary>(&Count(ix), Bias::Right);
+
+                if !span_summary.has_unmeasured && item_size.is_some() {
+                    if resting_at_bottom {
+                        let tail_summary = cursor
+                            .summary::<Count, ListItemSummary>(&Count(item_count), Bias::Right);
+                        if !tail_summary.has_unmeasured {
+                            return;
+                        }
+                        position = ListOffset {
+                            item_ix: scroll_top.item_ix,
+                            offset_in_item: scroll_top.offset_in_item.max(px(0.)),
+                        };
+                    } else {
+                        let goal_offset = goal_top - start_item_top;
+                        position = scroll_top;
+                        if (start_ix, goal_offset) > (scroll_top.item_ix, scroll_top.offset_in_item)
+                        {
+                            position = ListOffset {
+                                item_ix: start_ix,
+                                offset_in_item: goal_offset,
+                            };
+                        }
+                    }
+                    space_above = None;
+                } else if !span_summary.has_unknown_height {
+                    space_above = Some((item_top - state.scroll_top(&scroll_top)).max(px(0.)));
                 }
-                space_above = None;
-            } else if !span_summary.has_unknown_height {
-                space_above = Some((item_top - state.scroll_top(&scroll_top)).max(px(0.)));
             }
         }
 
         // Revealing an item that is already visible doesn't undo an earlier scroll.
-        let release_at_end = position != scroll_top
-            || state
+        let release_at_end = match (position.item_ix, position.offset_in_item)
+            .partial_cmp(&(scroll_top.item_ix, scroll_top.offset_in_item))
+        {
+            Some(std::cmp::Ordering::Greater) => true,
+            Some(std::cmp::Ordering::Less) => state.last_layout_bounds.is_none(),
+            _ => state
                 .scroll_anchor
-                .is_some_and(|anchor| anchor.release_at_end);
+                .is_none_or(|anchor| anchor.release_at_end),
+        };
         state.set_scroll_anchor(Some(position));
         if let Some(anchor) = &mut state.scroll_anchor {
             anchor.release_at_end = release_at_end;
@@ -6875,6 +6902,167 @@ mod test {
             assert_eq!(draw(cx).last().copied(), Some((19, px(80.), px(100.))));
         }
         assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_reveal_visible_items_in_resting_bottom_aligned_list(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        for measure_all in [true, false] {
+            let mut state = ListState::new(20, crate::ListAlignment::Bottom, px(0.));
+            if measure_all {
+                state = state.measure_all();
+            }
+            let draw = |cx: &mut VisualTestContext| {
+                let painted = Rc::new(RefCell::new(Vec::new()));
+                let items = painted.clone();
+                TestView {
+                    state: state.clone(),
+                    padding: [0.; 2],
+                    render_item: Rc::new(move |ix| painted_item(ix, 30., &items)),
+                }
+                .draw(200., cx);
+                painted.take()
+            };
+
+            let initial = draw(cx);
+            assert_eq!(
+                initial,
+                [
+                    (13, px(-10.), px(20.)),
+                    (14, px(20.), px(50.)),
+                    (15, px(50.), px(80.)),
+                    (16, px(80.), px(110.)),
+                    (17, px(110.), px(140.)),
+                    (18, px(140.), px(170.)),
+                    (19, px(170.), px(200.)),
+                ],
+                "measure_all={measure_all}",
+            );
+            assert_eq!(
+                state.0.borrow().items.summary().has_unknown_height,
+                !measure_all,
+                "measure_all={measure_all}",
+            );
+            assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
+
+            for ix in [19, 18, 14] {
+                state.scroll_to_reveal_item(ix);
+                assert_eq!(
+                    state.logical_scroll_top(),
+                    list_offset(20, 0.),
+                    "measure_all={measure_all}, ix={ix}",
+                );
+                assert_eq!(
+                    state.bounds_for_item(18).map(|b| (b.top(), b.bottom())),
+                    Some((px(140.), px(170.))),
+                    "measure_all={measure_all}, ix={ix}",
+                );
+                assert_eq!(
+                    state.bounds_for_item(19).map(|b| (b.top(), b.bottom())),
+                    Some((px(170.), px(200.))),
+                    "measure_all={measure_all}, ix={ix}",
+                );
+                assert_eq!(
+                    state.item_is_above_viewport(14),
+                    Some(false),
+                    "measure_all={measure_all}, ix={ix}",
+                );
+                assert_eq!(draw(cx), initial, "measure_all={measure_all}, ix={ix}");
+                assert_eq!(
+                    state.logical_scroll_top(),
+                    list_offset(20, 0.),
+                    "measure_all={measure_all}, ix={ix}",
+                );
+            }
+
+            // Revealing an already-visible row before appending rows must not
+            // jump that row to the top of the viewport.
+            state.scroll_to_reveal_item(18);
+            state.splice(20..20, 6);
+            assert_eq!(
+                draw(cx).last().copied(),
+                Some((25, px(170.), px(200.))),
+                "measure_all={measure_all}",
+            );
+            assert_eq!(state.logical_scroll_top(), list_offset(26, 0.));
+
+            // Appending rows before revealing a visible row anchors the viewport
+            // so the target stays in view instead of scrolling off the top.
+            state.splice(26..26, 10);
+            state.scroll_to_reveal_item(24);
+            assert!(
+                draw(cx).contains(&(24, px(140.), px(170.))),
+                "measure_all={measure_all}",
+            );
+        }
+
+        // Exact-fit top visible row (offset_in_item == 0) and short list at rest.
+        for (count, visible_rows) in [(20, [15, 19]), (2, [0, 1])] {
+            let state = ListState::new(count, crate::ListAlignment::Bottom, px(0.));
+            let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, [0.; 2], |_| 20., cx);
+            let initial = draw(cx);
+            for ix in visible_rows {
+                state.scroll_to_reveal_item(ix);
+                assert_eq!(state.logical_scroll_top(), list_offset(count, 0.));
+                assert_eq!(draw(cx), initial);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_reveal_clipped_and_above_items_in_resting_bottom_aligned_list(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+
+        for measure_all in [true, false] {
+            for target_ix in [13, 5] {
+                let mut state = ListState::new(20, crate::ListAlignment::Bottom, px(0.));
+                if measure_all {
+                    state = state.measure_all();
+                }
+                let draw = |cx: &mut VisualTestContext| {
+                    let painted = Rc::new(RefCell::new(Vec::new()));
+                    let items = painted.clone();
+                    TestView {
+                        state: state.clone(),
+                        padding: [0.; 2],
+                        render_item: Rc::new(move |ix| painted_item(ix, 30., &items)),
+                    }
+                    .draw(200., cx);
+                    painted.take()
+                };
+
+                let initial = draw(cx);
+                assert_eq!(initial[0], (13, px(-10.), px(20.)));
+                assert_eq!(
+                    state.0.borrow().items.summary().has_unknown_height,
+                    !measure_all,
+                );
+
+                state.scroll_to_reveal_item(target_ix);
+                let painted = draw(cx);
+                assert_eq!(
+                    painted[0],
+                    (target_ix, px(0.), px(30.)),
+                    "measure_all={measure_all}, target_ix={target_ix}",
+                );
+                assert_eq!(
+                    state.logical_scroll_top(),
+                    list_offset(target_ix, 0.),
+                    "measure_all={measure_all}, target_ix={target_ix}",
+                );
+
+                // Scrolling up away from the end holds position when new rows arrive.
+                state.splice(20..20, 1);
+                assert_eq!(
+                    draw(cx)[0],
+                    (target_ix, px(0.), px(30.)),
+                    "measure_all={measure_all}, target_ix={target_ix}",
+                );
+            }
+        }
     }
 
     #[gpui::test]
