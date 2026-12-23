@@ -1689,6 +1689,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     // region: X11
 
+    #[doc(hidden)]
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "x11"))]
+    fn set_initial_position_hint(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "x11"))]
     fn map_window(&mut self) -> anyhow::Result<()>;
 

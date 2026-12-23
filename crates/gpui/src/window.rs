@@ -2550,6 +2550,9 @@ impl Window {
             .as_ref()
             .map(|display| display.id())
             .or(target_display_id);
+        #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "x11"))]
+        let explicit_window_position = matches!(window_bounds, Some(WindowBounds::Windowed(_)))
+            && kind != crate::WindowKind::PopUp;
         let window_bounds = window_bounds.unwrap_or_else(|| {
             let active_window_bounds = active_window
                 .filter(|window| window.display_id() == display_id)
@@ -3265,7 +3268,12 @@ impl Window {
         }
 
         #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "x11"))]
-        platform_window.map_window().unwrap();
+        {
+            if explicit_window_position {
+                platform_window.set_initial_position_hint().log_err();
+            }
+            platform_window.map_window().unwrap();
+        }
 
         Ok(Window {
             handle,
@@ -8323,9 +8331,9 @@ impl Window {
             | PlatformInput::TouchDrag(_)
             | PlatformInput::BackGesture(_)
             | PlatformInput::KeyDown(_) => true,
+            PlatformInput::KeyUp(event) => !event.keystroke.is_modifier_key(),
             PlatformInput::MouseExited(_)
             | PlatformInput::FileDrop(_)
-            | PlatformInput::KeyUp(_)
             | PlatformInput::ModifiersChanged(_) => false,
         };
 

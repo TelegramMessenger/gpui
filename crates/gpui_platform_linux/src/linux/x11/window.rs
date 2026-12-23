@@ -18,7 +18,7 @@ use x11rb::{
     connection::Connection,
     cookie::{Cookie, VoidCookie},
     errors::ConnectionError,
-    properties::{WmHints, WmSizeHints},
+    properties::{WmHints, WmSizeHints, WmSizeHintsSpecification},
     protocol::{
         shape, sync,
         xinput::{self, ConnectionExt as _},
@@ -1643,6 +1643,29 @@ impl PlatformWindow for X11Window {
         )
         .log_err();
         xcb_flush(&self.0.xcb);
+    }
+
+    fn set_initial_position_hint(&self) -> anyhow::Result<()> {
+        let origin = {
+            let state = self.0.state.borrow();
+            state.bounds.to_device_pixels(state.scale_factor).origin
+        };
+
+        let xcb = self.0.xcb.as_ref();
+        let window = self.0.x_window;
+        let mut hints = WmSizeHints::get_normal_hints(xcb, window)?
+            .reply()?
+            .unwrap_or_default();
+        hints.position = Some((
+            WmSizeHintsSpecification::ProgramSpecified,
+            origin.x.0,
+            origin.y.0,
+        ));
+        hints.win_gravity = Some(xproto::Gravity::STATIC);
+        check_reply(
+            || "X11 setting the initial position in WM_NORMAL_HINTS failed.",
+            hints.set_normal_hints(xcb, window),
+        )
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
