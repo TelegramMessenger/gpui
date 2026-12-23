@@ -525,15 +525,20 @@ impl Element for Img {
                     request_layout.replacement = None;
                     return hitbox;
                 }
-                match request_layout.next_frame {
-                    NextFrame::Done => {}
-                    NextFrame::Immediate => window.request_animation_frame(),
-                    NextFrame::At(due) => {
-                        window.with_optional_state_mut::<ImgState, _>(global_id, |state, window| {
-                            if let Some(state) = state {
-                                render_at(&mut state.next_frame, due, window, cx);
-                            }
-                        })
+                // A clipped image can't show its next frame. Whatever brings it into
+                // view redraws the window.
+                if bounds.intersects(&window.content_mask().bounds) {
+                    match request_layout.next_frame {
+                        NextFrame::Done => {}
+                        NextFrame::Immediate => window.request_animation_frame(),
+                        NextFrame::At(due) => window.with_optional_state_mut::<ImgState, _>(
+                            global_id,
+                            |state, window| {
+                                if let Some(state) = state {
+                                    render_at(&mut state.next_frame, due, window, cx);
+                                }
+                            },
+                        ),
                     }
                 }
                 if let Some(replacement) = &mut request_layout.replacement {
