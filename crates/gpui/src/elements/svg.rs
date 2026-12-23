@@ -1,10 +1,10 @@
 use std::{path::Path, sync::Arc};
 
 use crate::{
-    App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, ParsedSvg, Pixels, SharedString, StyleRefinement, Styled,
-    TimedTransformation, Transformation, Window, element::ElementBox, scene::SpriteAnimation,
-    svg_renderer::SvgContent,
+    App, Asset, AssetLogger, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId,
+    InteractiveElement, Interactivity, LayoutId, ParsedSvg, Pixels, SharedString, StyleRefinement,
+    Styled, TimedTransformation, Transformation, Window, element::ElementBox,
+    scene::SpriteAnimation, svg_renderer::SvgContent,
 };
 use gpui_util::ResultExt;
 
@@ -196,10 +196,7 @@ impl Element for Svg {
                 } else if let Some((path, color)) =
                     self.external_path.as_ref().zip(style.text.color)
                 {
-                    let Some(svg) = window
-                        .use_asset::<SvgAsset>(path, cx)
-                        .and_then(|asset| asset.log_err())
-                    else {
+                    let Some(Ok(svg)) = window.use_asset::<AssetLogger<SvgAsset>>(path, cx) else {
                         return;
                     };
 
@@ -288,10 +285,13 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         f32::consts::FRAC_PI_2,
-        io,
+        fmt, io,
         path::{Path, PathBuf},
         rc::Rc,
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         time::Duration,
     };
 
@@ -384,6 +384,48 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[crate::test]
+    fn failed_external_svg_is_reported_once(cx: &mut TestAppContext) {
+        #[derive(Clone, Debug, Default)]
+        struct Unreadable(Arc<AtomicUsize>);
+
+        impl fmt::Display for Unreadable {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                f.write_str("unreadable")
+            }
+        }
+
+        impl std::error::Error for Unreadable {}
+
+        impl FileSystem for Unreadable {
+            fn read<'a>(&'a self, _: &'a Path, _: ReadLimit) -> BoxFuture<'a, io::Result<Vec<u8>>> {
+                Box::pin(async move { Err(io::Error::other(self.clone())) })
+            }
+        }
+
+        struct Icon;
+
+        impl Render for Icon {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                svg()
+                    .external_path("icon.svg")
+                    .size(px(16.))
+                    .text_color(red())
+            }
+        }
+
+        let error = Unreadable::default();
+        cx.set_file_system(Arc::new(error.clone()));
+        let (icon, cx) = cx.add_window_view(|_, _| Icon);
+        cx.run_until_parked();
+        for _ in 0..3 {
+            icon.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(error.0.load(Ordering::Relaxed), 1);
     }
 
     #[crate::test]
