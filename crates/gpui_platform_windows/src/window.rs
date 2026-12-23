@@ -570,6 +570,7 @@ impl WindowsWindowInner {
     }
 
     fn unregister(&self) {
+        self.state.pending_external_drag.take();
         self.resources.registry.remove(self.hwnd);
     }
 
@@ -2697,6 +2698,61 @@ pub(crate) mod tests {
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
+
+    #[test]
+    fn closing_a_window_cancels_its_queued_file_drag() -> anyhow::Result<()> {
+        use super::{WindowGraphics, WindowsWindow};
+        use gpui::{ExternalDragPayload, PlatformWindow, WindowBounds, WindowKind, WindowParams};
+        use std::rc::Rc;
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, bounds| {
+                let owner = platform
+                    .window_for_test(hwnd)
+                    .context("missing test window")?;
+                let resources = &owner.resources;
+                let params = WindowParams {
+                    window_bounds: WindowBounds::Windowed(bounds),
+                    titlebar: None,
+                    kind: WindowKind::Normal,
+                    is_movable: true,
+                    app_owns_titlebar_drag: false,
+                    is_resizable: true,
+                    is_minimizable: true,
+                    focus: false,
+                    show: false,
+                    icon: None,
+                    display_id: None,
+                    app_id: None,
+                    window_min_size: None,
+                };
+                let inner =
+                    resources.create_window(owner.handle, &params, WindowGraphics::Unrendered)?;
+                resources.registry.register(&inner)?;
+                let window = WindowsWindow {
+                    inner: inner.clone(),
+                };
+
+                let payload = ExternalDragPayload::Files(FileDragPaths::new([(
+                    PathBuf::from(r"C:\Temp\file.txt"),
+                    false,
+                )]));
+                anyhow::ensure!(window.start_external_drag(&payload));
+                anyhow::ensure!(inner.state.pending_external_drag.borrow().is_some());
+                drop(window);
+                anyhow::ensure!(!inner.destroyed.get());
+                anyhow::ensure!(
+                    inner.state.pending_external_drag.take().is_none(),
+                    "the queued message can still start an OLE drag after close"
+                );
+                Ok(())
+            },
+        )?
+    }
 
     #[test]
     fn debug_state_distinguishes_cached_native_and_destroyed_windows() -> anyhow::Result<()> {
