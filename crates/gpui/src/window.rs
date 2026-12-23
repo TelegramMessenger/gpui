@@ -8405,14 +8405,15 @@ impl Window {
             event.predicted_position = None;
         }
         let had_momentum = self.touch_gestures.has_momentum();
-        let recognized_gestures = self.touch_gestures.handle_event(&event);
+        let now = cx.background_executor().now();
+        let recognized_gestures = self.touch_gestures.handle_event_at(&event, now);
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
         {
             self.dispatch_recognized_touch_gesture(touch_drag, cx);
         }
         if event.phase == crate::TouchPhase::Started
-            && self.touch_gestures.pending_long_press().is_some()
+            && self.touch_gestures.pending_long_press(now).is_some()
         {
             self.finish_long_press();
         }
@@ -8423,7 +8424,7 @@ impl Window {
         }
         if event.phase == crate::TouchPhase::Started {
             self.schedule_long_press_timer(cx);
-        } else if self.touch_gestures.pending_long_press().is_none() {
+        } else if self.touch_gestures.pending_long_press(now).is_none() {
             self.long_press_timer.take();
         }
         // The platform's touch-release handler may inspect the input handler
@@ -8498,7 +8499,8 @@ impl Window {
 
     fn schedule_long_press_timer(&mut self, cx: &mut App) {
         self.long_press_timer.take();
-        let Some((touch_id, duration)) = self.touch_gestures.pending_long_press() else {
+        let now = cx.background_executor().now();
+        let Some((touch_id, duration)) = self.touch_gestures.pending_long_press(now) else {
             return;
         };
         self.long_press_timer = Some(self.spawn(cx, async move |cx| {
@@ -8521,7 +8523,7 @@ impl Window {
 
     fn schedule_touch_momentum_tick(&mut self) {
         self.on_next_frame(|window, cx| {
-            window.tick_touch_momentum(Instant::now(), cx);
+            window.tick_touch_momentum(cx.background_executor().now(), cx);
             if window.touch_gestures.has_momentum() {
                 window.schedule_touch_momentum_tick();
             }
@@ -15093,7 +15095,7 @@ mod tests {
     #[gpui::test]
     fn a_resting_finger_does_not_multiply_momentum_ticks(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| crate::Empty);
-        let start = gpui_scheduler::Instant::now() - Duration::from_millis(100);
+        let start = cx.executor().now() - Duration::from_millis(100);
         let events = [
             (1, TouchPhase::Started, 100.),
             (2, TouchPhase::Started, 200.),
@@ -15167,7 +15169,7 @@ mod tests {
                 content_height,
                 clicks: clicks.clone(),
             });
-            let start = gpui_scheduler::Instant::now() - Duration::from_millis(40);
+            let start = cx.executor().now() - Duration::from_millis(40);
             let touch = |cx: &mut VisualTestContext, id, phase, y, millis| {
                 cx.simulate_event(TouchEvent {
                     id: TouchId(id),
@@ -15182,6 +15184,7 @@ mod tests {
             touch(cx, 1, TouchPhase::Moved, 60., 10);
             touch(cx, 1, TouchPhase::Moved, 30., 20);
             touch(cx, 1, TouchPhase::Ended, 30., 30);
+            cx.executor().advance_clock(Duration::from_millis(16));
             cx.update(|window, cx| {
                 window.simulate_next_frame(cx);
                 assert!(window.touch_gestures.has_momentum());
@@ -15231,7 +15234,7 @@ mod tests {
                 scrolls: scrolls.clone(),
                 presses: presses.clone(),
             });
-            let start = gpui_scheduler::Instant::now() - Duration::from_millis(40);
+            let start = cx.executor().now() - Duration::from_millis(40);
             for (phase, y, millis) in [
                 (TouchPhase::Started, 90., 0),
                 (TouchPhase::Moved, 60., 10),
@@ -16811,6 +16814,20 @@ mod tests {
         }
     }
 
+    struct TapCounter {
+        click_counts: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl Render for TapCounter {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let click_counts = self.click_counts.clone();
+            div()
+                .id("target")
+                .size_full()
+                .on_click(move |event, _, _| click_counts.borrow_mut().push(event.click_count()))
+        }
+    }
+
     fn fling_window(
         cx: &mut TestAppContext,
         list: bool,
@@ -16864,8 +16881,7 @@ mod tests {
         } else {
             [100., 133., 166., 199., 200.]
         };
-        // Times count from one moment, so that a slow machine doesn't slow down the finger.
-        let start = std::time::Instant::now() - Duration::from_millis(80);
+        let start = cx.executor().now() - Duration::from_millis(80);
         let at = |ms| start + Duration::from_millis(ms);
         fling_touch(window, cx, TouchPhase::Started, ys[0], at(0));
         fling_touch(window, cx, TouchPhase::Moved, ys[1], at(16));
@@ -16892,9 +16908,36 @@ mod tests {
 
     /// A touch down and up at `y` on the page, without movement.
     fn fling_tap(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext, y: f32) {
-        let now = std::time::Instant::now();
+        let now = cx.executor().now();
         fling_touch(window, cx, TouchPhase::Started, y, now);
         fling_touch(window, cx, TouchPhase::Ended, y, now);
+    }
+
+    #[gpui::test]
+    fn taps_a_second_apart_on_the_executor_clock_count_separately(cx: &mut TestAppContext) {
+        let click_counts = Rc::new(RefCell::new(Vec::new()));
+        let taps = cx.add_window({
+            let click_counts = click_counts.clone();
+            move |_, _| TapCounter { click_counts }
+        });
+        let touch = TouchId(1);
+        for pause in [Duration::ZERO, Duration::from_secs(1)] {
+            cx.executor().advance_clock(pause);
+            dispatch_touch(taps, cx, touch, TouchPhase::Started, 10.);
+            dispatch_touch(taps, cx, touch, TouchPhase::Ended, 10.);
+        }
+        assert_eq!(*click_counts.borrow(), [1, 1]);
+    }
+
+    #[gpui::test]
+    fn a_fling_follows_the_executor_clock(cx: &mut TestAppContext) {
+        let (window, _) = fling_window(cx, false);
+        fling_flick(window, cx, true);
+        cx.executor().advance_clock(Duration::from_secs(60));
+        window
+            .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+            .unwrap();
+        assert!(!has_fling(window, cx), "the fling is over after a minute");
     }
 
     /// A fling towards the end the content is already at moves nothing, so it
