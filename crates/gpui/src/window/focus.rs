@@ -219,7 +219,7 @@ impl Window {
         self.focus_generation.advance();
         self.clear_pending_keystrokes(cx);
 
-        self.refresh();
+        self.refresh_after_focus_change();
     }
 
     /// Remove focus from all elements within this context's window.
@@ -236,7 +236,14 @@ impl Window {
         self.end_composition_when_focus_leaves(cx);
         self.focus = None;
         self.sync_native_view_focus();
-        self.refresh();
+        self.refresh_after_focus_change();
+    }
+
+    /// While a draw is in progress, it checks at its end whether the new focus needs another frame.
+    fn refresh_after_focus_change(&mut self) {
+        if self.invalidator.not_drawing() {
+            self.refresh();
+        }
     }
 
     /// Ends an unfinished composition in a text input that keyboard input is
@@ -379,8 +386,8 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Context, Entity, FocusHandle, IntoElement, Render, TestAppContext, Window, canvas, div,
-        prelude::*,
+        Context, Entity, FocusHandle, IntoElement, Render, StyleRefinement, TestAppContext, Window,
+        canvas, div, prelude::*,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -491,6 +498,73 @@ mod tests {
         cx.dispatch_action(PassOn);
 
         assert_eq!((outer_consumes.get(), outer_pass_ons.get()), (0, 1));
+    }
+
+    #[gpui::test]
+    fn refreshing_from_a_focus_listener_redraws_cached_views(cx: &mut TestAppContext) {
+        struct Label {
+            text: Rc<Cell<&'static str>>,
+            drawn: Rc<Cell<&'static str>>,
+        }
+
+        impl Render for Label {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.drawn.set(self.text.get());
+                div()
+            }
+        }
+
+        struct Form {
+            focus_handle: FocusHandle,
+            label: Entity<Label>,
+        }
+
+        impl Render for Form {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().track_focus(&self.focus_handle).child(
+                    self.label
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+            }
+        }
+
+        let text = Rc::new(Cell::new("blurred"));
+        let drawn = Rc::new(Cell::new(""));
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            window.activate_window();
+            let focus_handle = cx.focus_handle();
+            for (is_focused, new_text) in [(true, "focused"), (false, "blurred")] {
+                let text = text.clone();
+                let listener = move |_: &mut Form, window: &mut Window, _: &mut Context<Form>| {
+                    text.set(new_text);
+                    window.refresh();
+                };
+                if is_focused {
+                    cx.on_focus(&focus_handle, window, listener).detach();
+                } else {
+                    cx.on_blur(&focus_handle, window, listener).detach();
+                }
+            }
+            Form {
+                focus_handle,
+                label: cx.new(|_| Label {
+                    text: text.clone(),
+                    drawn: drawn.clone(),
+                }),
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(drawn.get(), "blurred");
+
+        form.update_in(cx, |form, window, cx| window.focus(&form.focus_handle, cx));
+        // Tests have no frame loop: the next update draws whatever is still dirty.
+        cx.update(|_, _| {});
+        assert_eq!(drawn.get(), "focused");
+
+        cx.update(|window, cx| window.blur(cx));
+        cx.update(|_, _| {});
+        assert_eq!(drawn.get(), "blurred");
     }
 
     #[gpui::test]

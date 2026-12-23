@@ -224,12 +224,7 @@ impl WindowInvalidator {
         if inner.notified_view_ids.insert(entity) {
             inner.notified_views.push(entity);
         }
-        // The frame is complete when focus listeners run, so they need another one.
-        let needs_frame = match inner.draw_phase {
-            DrawPhase::None | DrawPhase::Focus => true,
-            DrawPhase::Prepaint | DrawPhase::Paint => false,
-        };
-        if needs_frame {
+        if inner.draw_phase.can_schedule_frame() {
             #[cfg(feature = "profiler")]
             let dirty_at = Self::record_frame_dirty(&mut inner, || cx.background_executor().now());
             let became_dirty = !inner.dirty;
@@ -329,6 +324,11 @@ impl WindowInvalidator {
 
     pub(crate) fn not_drawing(&self) -> bool {
         self.inner.borrow().draw_phase == DrawPhase::None
+    }
+
+    /// See [`DrawPhase::can_schedule_frame`].
+    pub(crate) fn can_schedule_frame(&self) -> bool {
+        self.inner.borrow().draw_phase.can_schedule_frame()
     }
 
     pub(crate) fn is_paint(&self) -> bool {
@@ -1667,6 +1667,17 @@ pub(crate) enum DrawPhase {
     Focus,
 }
 
+impl DrawPhase {
+    /// Whether a change made in this phase needs another frame, instead of being part of the
+    /// current one. The frame is complete when focus listeners run.
+    fn can_schedule_frame(self) -> bool {
+        match self {
+            DrawPhase::None | DrawPhase::Focus => true,
+            DrawPhase::Prepaint | DrawPhase::Paint => false,
+        }
+    }
+}
+
 pub(crate) const PENDING_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Pending input for a potential multi-stroke key binding.
@@ -2980,7 +2991,7 @@ impl Window {
 
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
     pub fn refresh(&mut self) {
-        if self.invalidator.not_drawing() {
+        if self.invalidator.can_schedule_frame() {
             self.invalidate_for_refresh();
         }
     }
@@ -4386,14 +4397,15 @@ impl Window {
         // Elements may move focus after the focused one was already prepainted.
         let focus_missed_by_frame =
             self.focus != focus_at_draw_start && self.focus != self.rendered_frame.focus;
+        // Focus listeners may refresh the window again.
+        self.refreshing = false;
         let focus_before_listeners =
             self.dispatch_focus_events(previous_focus_path, previous_window_active, cx);
 
         self.reset_cursor_style(cx);
-        self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
         // Elements and focus listeners may move focus (e.g. a dock forwarding focus to
-        // its active panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
+        // its active panel). `Window::focus` doesn't refresh while a draw is in progress, so
         // schedule another frame here to render the new focus state and dispatch the
         // resulting focus events.
         if focus_missed_by_frame || self.focus != focus_before_listeners {
