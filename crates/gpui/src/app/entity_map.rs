@@ -89,10 +89,9 @@ struct AccessedEntities {
     /// unlike a scope it is never ended.
     frame: AccessScope,
     frame_retention: BufferRetention,
-    /// The scopes currently recording, innermost last.
+    /// Active scopes, innermost last, followed by reusable empty scopes.
     scopes: Vec<AccessScope>,
-    /// Empty scopes whose allocations are reused.
-    spare_scopes: Vec<AccessScope>,
+    depth: usize,
     /// Empty recordings whose allocations are reused.
     spare_recordings: Vec<AccessRecording>,
     /// How many recordings the draw has made.
@@ -104,7 +103,9 @@ const MAX_SPARE_SCOPE_CAPACITY: usize = 64;
 
 impl AccessedEntities {
     fn innermost(&mut self) -> &mut AccessScope {
-        self.scopes.last_mut().unwrap_or(&mut self.frame)
+        self.scopes
+            .get_mut(self.depth.wrapping_sub(1))
+            .unwrap_or(&mut self.frame)
     }
 
     fn new_recording(&mut self) -> AccessRecording {
@@ -135,7 +136,7 @@ impl EntityMap {
                 frame: AccessScope::default(),
                 frame_retention: BufferRetention::default(),
                 scopes: Vec::new(),
-                spare_scopes: Vec::new(),
+                depth: 0,
                 spare_recordings: Vec::new(),
                 new_recordings: 0,
             }),
@@ -289,7 +290,10 @@ impl EntityMap {
     /// Clears the accessed entities and ends any scope left open.
     pub(super) fn clear_accessed(&mut self) {
         let accessed_entities = self.accessed_entities.get_mut();
-        accessed_entities.scopes.clear();
+        if accessed_entities.depth != 0 {
+            accessed_entities.scopes.clear();
+            accessed_entities.depth = 0;
+        }
         let frame_used = accessed_entities.frame.entities.len();
         accessed_entities.frame.entities.clear();
         accessed_entities.frame.recordings.clear();
@@ -316,8 +320,10 @@ impl EntityMap {
 
     pub(super) fn push_access_scope(&mut self) {
         let accessed_entities = self.accessed_entities.get_mut();
-        let scope = accessed_entities.spare_scopes.pop().unwrap_or_default();
-        accessed_entities.scopes.push(scope);
+        if accessed_entities.depth == accessed_entities.scopes.len() {
+            accessed_entities.scopes.push(AccessScope::default());
+        }
+        accessed_entities.depth += 1;
     }
 
     /// Ends the innermost scope, adds its recording to the scope around it,
@@ -333,14 +339,17 @@ impl EntityMap {
     /// must have been made by the current draw.
     pub(super) fn pop_access_scope_into(&mut self, recording: &AccessRecording) {
         let accessed_entities = self.accessed_entities.get_mut();
-        let Some(mut scope) = accessed_entities.scopes.pop() else {
+        let Some(depth) = accessed_entities.depth.checked_sub(1) else {
             debug_assert!(false, "popped an access scope that wasn't pushed");
             return;
         };
-        recording.append(&mut scope);
+        accessed_entities.depth = depth;
+        let scope = &mut accessed_entities.scopes[depth];
+        recording.append(scope);
         if scope.entities.capacity() <= MAX_SPARE_SCOPE_CAPACITY {
             scope.entities.clear();
-            accessed_entities.spare_scopes.push(scope);
+        } else {
+            *scope = AccessScope::default();
         }
     }
 
@@ -350,10 +359,7 @@ impl EntityMap {
     /// up their subscriptions, and nothing would clean those up.
     pub(super) fn track_accessed(&mut self, tracked: &mut TrackedEntities) -> TrackedEntityChanges {
         let accessed_entities = self.accessed_entities.get_mut();
-        debug_assert!(
-            accessed_entities.scopes.is_empty(),
-            "access scope left open"
-        );
+        debug_assert!(accessed_entities.depth == 0, "access scope left open");
         let frame = accessed_entities.new_recording();
         frame.append(&mut accessed_entities.frame);
         let ref_counts = self.ref_counts.read();
@@ -402,7 +408,7 @@ impl EntityMap {
                     "dropped an entity that was referenced"
                 );
                 accessed_entities.frame.entities.remove(&entity_id);
-                for scope in &mut accessed_entities.scopes {
+                for scope in &mut accessed_entities.scopes[..accessed_entities.depth] {
                     scope.entities.remove(&entity_id);
                 }
                 // If the EntityId was allocated with `Context::reserve`,
