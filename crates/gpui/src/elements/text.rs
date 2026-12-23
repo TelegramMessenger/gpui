@@ -881,31 +881,40 @@ impl TextMeasure {
             && let Some(max_lines) = text_style.line_clamp
             && let Some((last_hidden_break, _)) = text.rmatch_indices('\n').nth(max_lines - 1)
         {
-            // Shape only the last rows, but keep the cuts in source coordinates for links.
+            // Shape the first visible row with its affix so kerning counts toward the fit.
             let start = last_hidden_break + 1;
-            let visible_runs = crate::text_system::truncate_runs(runs, 0..start, "", truncate_from);
+            let visible = SharedString::from(format!("{truncation_affix}{}", &text[start..]));
+            let visible_runs =
+                crate::text_system::truncate_runs(runs, 0..start, truncation_affix, truncate_from);
             let lines = window
                 .text_system()
-                .shape_text(
-                    SharedString::new(&text[start..]),
-                    font_size,
-                    &visible_runs,
-                    None,
-                    None,
-                )
+                .shape_text(visible.clone(), font_size, &visible_runs, None, None)
                 .log_err()
                 .unwrap_or_default();
-            cx.text_system()
+            let (shown, runs, mut cuts) = cx
+                .text_system()
                 .line_wrapper(text_style.font(), font_size)
                 .truncate_hard_lines(
-                    text,
+                    &visible,
                     &lines,
-                    text.len(),
+                    visible.len(),
                     truncate_width.unwrap_or(Pixels::MAX),
                     truncation_affix,
-                    runs,
+                    &visible_runs,
                     truncate_from,
-                )
+                );
+            // Cuts run from the last row to the first. Merge a cut on the first
+            // row with the hidden prefix and map all cuts back to source bytes.
+            if cuts.last().is_none_or(|cut| cut.start != 0) {
+                cuts.push(0..truncation_affix.len());
+            }
+            for cut in &mut cuts {
+                if cut.start != 0 {
+                    cut.start = start + cut.start.saturating_sub(truncation_affix.len());
+                }
+                cut.end = start + cut.end.saturating_sub(truncation_affix.len());
+            }
+            (shown, Cow::Owned(runs.into_owned()), cuts)
         } else if let Some(hard_line_end) = hard_line_end {
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
             // As with wrapped text, blank lines past the clamp are dropped without an
@@ -2070,7 +2079,8 @@ mod tests {
             (&start, 2..3, "a\nb\nc", "…b\nc"),
             (&start, 1..2, "a\nb\nc", "…c"),
             (&start, 2..3, "a\nbbbbbbbb\ncccccccc", "…bbb\n…ccc"),
-            (&start, 2..3, "abcdefghijkl\nmnop\nqrst", "…nop\nqrst"),
+            (&start, 2..3, "abcdefghijkl\nmnop\nqrst", "…mnop\nqrst"),
+            (&start, 2..3, "abcdefghijkl\nlmnop\nqrst", "…nop\nqrst"),
         ] {
             for max_lines in clamps {
                 let text = StyledText::new(text);
@@ -2107,6 +2117,8 @@ mod tests {
             (WhiteSpace::Normal, &end, 1, "title\nbody"),
             (WhiteSpace::Normal, &end, 2, "a\nthe title\nbody"),
             (WhiteSpace::Normal, &start, 1, "body\nthe end"),
+            (WhiteSpace::Nowrap, &start, 1, "body\nthe end"),
+            (WhiteSpace::Nowrap, &start, 2, "body\nfirst\nlast"),
         ]
         .map(|(white_space, overflow, max_lines, source)| {
             let text = StyledText::new(source);
@@ -2124,7 +2136,15 @@ mod tests {
         });
         assert_eq!(
             shown,
-            ["title…", "a\ntitle…", "title…", "a\nthe title…", "…the end"]
+            [
+                "title…",
+                "a\ntitle…",
+                "title…",
+                "a\nthe title…",
+                "…the end",
+                "…the end",
+                "…first\nlast"
+            ]
         );
         cx.quit();
     }
