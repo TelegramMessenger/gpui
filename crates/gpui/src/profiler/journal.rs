@@ -715,6 +715,7 @@ impl ForegroundJournalWriter {
     /// platforms that request a frame every refresh would otherwise seal an
     /// empty interval, and flush folded polls, on every idle refresh.
     fn record_frame_skipped(&mut self, skipped: FrameSkipped) {
+        self.detect_suspend_with(|_| skipped.at);
         if !self.retained_since_boundary {
             return;
         }
@@ -2105,6 +2106,31 @@ mod tests {
             entry,
             ForegroundJournalEntry::Boundary(IntervalBoundary::PowerTransition { .. })
         )));
+    }
+
+    #[test]
+    fn a_suspend_during_a_skipped_frame_interrupts_pending_work() {
+        let (mut writer, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        let window_id = WindowId::from(1);
+        let start = Instant::now();
+        let at = start + Duration::from_millis(10);
+        writer.record_frame_pending(window_id, start);
+        writer.record_event(ForegroundEvent::TaskPoll(task_timing(start, at)));
+        writer.begin_turn();
+        advance_test_suspended_time(Duration::from_secs(2));
+        writer.record_frame_skipped(FrameSkipped {
+            window_id,
+            at,
+            reason: FrameSkipReason::InactiveFrameRateLimit,
+        });
+        writer.end_turn(at);
+
+        let snapshots = IntervalSealer::new(start).push_entries(collector.collect_unseen().entries);
+        assert!(matches!(
+            snapshots[0].boundary,
+            IntervalBoundary::PowerTransition { ended_at } if ended_at == at
+        ));
+        assert_eq!(writer.windows[&window_id].dirty_at, None);
     }
 
     #[test]
