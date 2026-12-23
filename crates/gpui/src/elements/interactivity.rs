@@ -8753,6 +8753,47 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tooltip_is_shown_when_a_child_stops_the_mouse_move(cx: &mut TestAppContext) {
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(10.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("card")
+                    .size(px(50.))
+                    .tooltip(|_, cx| cx.new(|_| Tooltip).into())
+                    .child(
+                        div()
+                            .size_full()
+                            .on_mouse_move(|_, _, cx| cx.stop_propagation()),
+                    )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        let position = point(px(10.), px(10.));
+        cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::none());
+        cx.background_executor
+            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tooltip").is_none(), "shown during a drag");
+
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.background_executor
+            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tooltip").is_some());
+    }
+
+    #[gpui::test]
     fn pending_tooltip_describes_the_element_when_it_is_shown(cx: &mut TestAppContext) {
         struct Tooltip(&'static str);
 

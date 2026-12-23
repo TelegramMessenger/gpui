@@ -145,8 +145,9 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
     window.on_any_mouse_event(
         move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
             let event_type = event.type_id();
-            if event_type == TypeId::of::<MouseMoveEvent>() {
+            if let Some(event) = event.downcast_ref::<MouseMoveEvent>() {
                 handle_tooltip_mouse_move(
+                    event,
                     &active_tooltip,
                     &build_tooltip,
                     &check_is_hovered,
@@ -229,6 +230,7 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
 /// also not registered. During window prepaint, the window's hit test is still the one from the
 /// previous frame, so `check_is_hovered_during_prepaint` is used instead.
 fn handle_tooltip_mouse_move(
+    event: &MouseMoveEvent,
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     build_tooltip: &BuildTooltip,
     check_is_hovered: &Rc<dyn Fn(&Window) -> bool>,
@@ -258,14 +260,22 @@ fn handle_tooltip_mouse_move(
 
     let action = match active_tooltip.borrow().as_ref() {
         None => {
-            if phase.bubble() && check_is_hovered(window) {
+            // A child that stops the event must not hide the tooltip, so schedule it in the capture
+            // phase. While a button is pressed, stopping the event still prevents the tooltip: the
+            // child may be handling a drag of its own, such as a scrollbar's.
+            let schedule_phase = if event.pressed_button.is_none() {
+                phase.capture()
+            } else {
+                phase.bubble()
+            };
+            if schedule_phase && check_is_hovered(window) {
                 Action::ScheduleShow
             } else {
                 Action::None
             }
         }
         Some(ActiveTooltip::WaitingForShow { .. }) => {
-            if check_is_hovered(window) {
+            if phase.bubble() || check_is_hovered(window) {
                 Action::None
             } else {
                 Action::CancelShow
