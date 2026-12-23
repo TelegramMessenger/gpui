@@ -5,10 +5,12 @@
 //! On a mismatch, the two images and a difference image are written to the test's temporary
 //! directory, which the failure message names.
 
-use std::path::PathBuf;
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use anyhow::Result;
-use gpui::{point, px};
+use gpui::{
+    AppContext as _, Context, IntoElement, Render, Styled as _, Window, div, point, px, size,
+};
 use gpui_visual_tests::{
     Backdrop, RenderOptions, ScaleFactor, SceneRenderer, SceneSpec, Variant, ViewCaching,
     atlas_filler, catalog,
@@ -140,6 +142,48 @@ fn filling_the_atlas_does_not_change_later_frames() -> Result<()> {
         mismatches.extend(compare(name, "after_filling_atlas", before, after, 0));
     }
     report(mismatches)
+}
+
+struct SolidBox(gpui::Hsla);
+
+impl Render for SolidBox {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().bg(self.0)
+    }
+}
+
+#[test]
+fn scene_builds_at_the_variant_scale_factor() -> Result<()> {
+    let mut renderer = SceneRenderer::new()?;
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&observed);
+    let scene = SceneSpec::new(
+        "scale_in_build",
+        "Records window.scale_factor() during build and fills green only at 1.5x.",
+        size(px(32.), px(32.)),
+        move |_, window, cx| {
+            let scale = window.scale_factor();
+            recorded.borrow_mut().push(scale);
+            let color = if scale == 1.5 {
+                gpui::rgb(0x00ff00).into()
+            } else {
+                gpui::rgb(0xff0000).into()
+            };
+            cx.new(move |_| SolidBox(color)).into()
+        },
+    );
+
+    let rendered = renderer.render(&scene, VARIANT)?;
+    assert_eq!(*observed.borrow(), [1.5]);
+    assert_eq!(rendered[0].image.dimensions(), (48, 48));
+    assert_eq!(rendered[0].image.get_pixel(0, 0).0, [0, 255, 0, 255]);
+
+    observed.borrow_mut().clear();
+    let sequence = renderer.render_in_sequence(&[&scene, &scene], VARIANT)?;
+    assert_eq!(*observed.borrow(), [1.5, 1.5]);
+    assert_eq!(rendered[0].image, sequence[0]);
+    assert_eq!(sequence[0], sequence[1]);
+    Ok(())
 }
 
 fn find<'a>(scenes: &'a [SceneSpec], name: &str) -> &'a SceneSpec {

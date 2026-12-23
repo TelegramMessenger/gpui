@@ -155,6 +155,7 @@ impl SceneRenderer {
         let palette = variant.backdrop.palette();
         let window_size = size(scene.size.width + offset.x, scene.size.height + offset.y);
         let window = self.cx.open_window(window_size, |window, cx| {
+            window.set_scale_factor(variant.scale.0);
             let view = scene.build(&palette, window, cx);
             cx.new(|_| Host {
                 view,
@@ -192,6 +193,7 @@ impl SceneRenderer {
         });
         let first = scenes.first().context("no scenes to render")?;
         let window = self.cx.open_window(window_size, |window, cx| {
+            window.set_scale_factor(variant.scale.0);
             let view = first.build(&palette, window, cx);
             cx.new(|_| Host {
                 view,
