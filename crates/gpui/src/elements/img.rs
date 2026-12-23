@@ -2,8 +2,10 @@ use crate::{
     AnyElement, AnyImageCache, App, AvailableSpace, Bounds, DefiniteLength, Element, ElementId,
     Entity, GlobalElementId, Hitbox, ImageCache, ImageId, ImageSource, InspectorElementId,
     InteractiveElement, Interactivity, LayoutId, Length, ObjectFit, Pixels, Stateful,
-    StatefulInteractiveElement, Style, StyleRefinement, Styled, Task, Window, element::ElementBox,
-    elements::animation::render_at, px, size,
+    StatefulInteractiveElement, Style, StyleRefinement, Styled, Task, Window,
+    element::ElementBox,
+    elements::animation::{NextFrame, render_at},
+    px, size,
 };
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
@@ -167,6 +169,7 @@ struct ImgState {
 /// The image layout state between frames
 pub struct ImgLayoutState {
     frame_index: usize,
+    next_frame: NextFrame,
     replacement: Option<AnyElement>,
 }
 
@@ -281,6 +284,7 @@ impl Element for Img {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut layout_state = ImgLayoutState {
             frame_index: 0,
+            next_frame: NextFrame::Done,
             replacement: None,
         };
 
@@ -433,11 +437,11 @@ impl Element for Img {
                             {
                                 let frame_duration = data.frame_duration(frame_index);
                                 if frame_duration.is_zero() {
-                                    window.request_animation_frame();
+                                    layout_state.next_frame = NextFrame::Immediate;
                                 } else if let Some(due) =
                                     last_frame_time.checked_add(frame_duration)
                                 {
-                                    render_at(&mut state.next_frame, due, window, cx);
+                                    layout_state.next_frame = NextFrame::At(due);
                                 }
                             }
                             if use_intrinsic_size
@@ -519,7 +523,20 @@ impl Element for Img {
                 // A hidden element's children get no layout, so they can't be drawn.
                 if style.display == crate::Display::None {
                     request_layout.replacement = None;
-                } else if let Some(replacement) = &mut request_layout.replacement {
+                    return hitbox;
+                }
+                match request_layout.next_frame {
+                    NextFrame::Done => {}
+                    NextFrame::Immediate => window.request_animation_frame(),
+                    NextFrame::At(due) => {
+                        window.with_optional_state_mut::<ImgState, _>(global_id, |state, window| {
+                            if let Some(state) = state {
+                                render_at(&mut state.next_frame, due, window, cx);
+                            }
+                        })
+                    }
+                }
+                if let Some(replacement) = &mut request_layout.replacement {
                     replacement.prepaint(window, cx);
                 }
 

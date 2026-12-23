@@ -127,7 +127,11 @@ impl Animation {
     }
 }
 
-enum NextFrame {
+/// When to render an animation again. Layout decides it and prepaint requests it, so that an
+/// element that is only laid out, such as one inside a `.hidden()` parent, doesn't redraw the window.
+#[derive(Default)]
+pub(super) enum NextFrame {
+    #[default]
     Done,
     Immediate,
     At(Instant),
@@ -156,6 +160,7 @@ pub trait AnimationExt {
             element: Some(self),
             animator: Box::new(move |this, _, value| animator(this, value)),
             animations: smallvec::smallvec![animation],
+            next_frame: NextFrame::default(),
         }
     }
 
@@ -175,6 +180,7 @@ pub trait AnimationExt {
             element: Some(self),
             animator: Box::new(animator),
             animations: animations.into(),
+            next_frame: NextFrame::default(),
         }
     }
 
@@ -213,6 +219,7 @@ pub trait AnimationExt {
             animator: Some(Box::new(move |this, value| {
                 animator(this, target.resolve(value))
             })),
+            settled: true,
         }
     }
 }
@@ -225,6 +232,7 @@ pub struct AnimationElement<E> {
     element: Option<E>,
     animations: SmallVec<[Animation; 1]>,
     animator: Box<dyn Fn(E, usize, f32) -> E + 'static>,
+    next_frame: NextFrame,
 }
 
 /// A GPUI element driven by a stateful spring.
@@ -237,6 +245,7 @@ pub struct SpringAnimationElement<E> {
     initial: Option<f32>,
     playback: SpringPlayback,
     animator: Option<Box<dyn FnOnce(E, f32) -> E + 'static>>,
+    settled: bool,
 }
 
 impl<E: ParentElement> ParentElement for SpringAnimationElement<E> {
@@ -433,9 +442,7 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
             let mut element =
                 animator(element, state.spring_origin + state.spring.position).into_any_element();
 
-            if !done {
-                window.request_animation_frame();
-            }
+            self.settled = done;
 
             (element.request_layout(window, cx), element)
         })
@@ -450,6 +457,9 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        if !self.settled {
+            window.request_animation_frame();
+        }
         element.prepaint(window, cx);
     }
 
@@ -515,17 +525,15 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
 
             let mut element = (self.animator)(element, animation_ix, delta).into_any_element();
 
-            match next {
+            self.next_frame = match next {
                 NextFrame::Done if animation.oneshot && animation_ix < last => {
                     state.start = now;
                     state.animation_ix += 1;
                     state.wake = None;
-                    window.request_animation_frame();
+                    NextFrame::Immediate
                 }
-                NextFrame::Done => {}
-                NextFrame::Immediate => window.request_animation_frame(),
-                NextFrame::At(deadline) => render_at(&mut state.wake, deadline, window, cx),
-            }
+                NextFrame::Done | NextFrame::Immediate | NextFrame::At(_) => next,
+            };
 
             (element.request_layout(window, cx), element)
         })
@@ -533,13 +541,25 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
 
     fn prepaint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: crate::Bounds<crate::Pixels>,
         element: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        match self.next_frame {
+            NextFrame::Done => {}
+            NextFrame::Immediate => window.request_animation_frame(),
+            NextFrame::At(deadline) => window.with_element_state_mut::<AnimationState, _>(
+                global_id.unwrap(),
+                |state, window| {
+                    if let Some(state) = state {
+                        render_at(&mut state.wake, deadline, window, cx);
+                    }
+                },
+            ),
+        }
         element.prepaint(window, cx);
     }
 
@@ -559,11 +579,17 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc, time::Duration};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        sync::Arc,
+        time::Duration,
+    };
 
     use crate::{
-        Animation, Context, InteractiveElement, Pixels, Render, SpringAnimation, SpringConfig,
-        TestAppContext, WindowHandle, div, prelude::*, px, size,
+        Animation, Context, Div, ImageFrame, InteractiveElement, Pixels, Render, RenderImage,
+        ScrollStrategy, SpringAnimation, SpringConfig, TestAppContext, UniformListScrollHandle,
+        VisualTestContext, WindowHandle, div, img, prelude::*, px, size, uniform_list,
     };
 
     use super::*;
@@ -1024,6 +1050,106 @@ mod tests {
         for expected_frames in 2..=3 {
             assert_eq!(simulate_next_frame(&window, cx), 1);
             assert_eq!(rendered_deltas.borrow().len(), expected_frames);
+        }
+    }
+
+    /// Whether a window keeps rendering once everything that is already scheduled is over.
+    fn keeps_rendering(renders: &Cell<usize>, cx: &mut VisualTestContext) -> bool {
+        for _ in 0..2 {
+            renders.set(0);
+            for _ in 0..20 {
+                cx.executor().advance_clock(Duration::from_millis(10));
+                cx.update(|window, cx| window.simulate_next_frame(cx));
+            }
+        }
+        renders.get() > 0
+    }
+
+    #[gpui::test]
+    fn animations_inside_a_hidden_parent_do_not_redraw_the_window(cx: &mut TestAppContext) {
+        struct View {
+            panel: fn(Div) -> Div,
+            image: Arc<RenderImage>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let repeat = one_second().repeat();
+                let spring = SpringAnimation::new(SpringConfig::new(1., 0.1, 1.));
+                (self.panel)(div())
+                    .child(div().with_animation("spin", repeat.clone(), |this, _| this))
+                    .child(div().with_animation("blink", repeat.with_steps(20), |this, _| this))
+                    .child(div().with_spring(
+                        "slide",
+                        spring.to(px(100.)).from(px(0.)),
+                        |this, x| this.left(x),
+                    ))
+                    .child(img(self.image.clone()).id("image"))
+            }
+        }
+
+        let frames = [0, 1].map(|shade| {
+            ImageFrame::from_bgra(1, 1, vec![shade, 0, 0, 255], Duration::from_millis(50)).unwrap()
+        });
+        let renders = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, _| View {
+            panel: |panel| panel,
+            image: Arc::new(RenderImage::from_frames(frames)),
+            renders: renders.clone(),
+        });
+        cx.update(|window, _| window.activate_window());
+
+        for (panel, animates) in [
+            ((|panel| panel) as fn(Div) -> Div, true),
+            (|panel| panel.hidden(), false),
+            // Its contents can still move the elements around it.
+            (|panel| panel.invisible(), true),
+        ] {
+            view.update(cx, |view, cx| {
+                view.panel = panel;
+                cx.notify();
+            });
+            assert_eq!(keeps_rendering(&renders, cx), animates);
+        }
+    }
+
+    #[gpui::test]
+    fn an_animated_list_row_does_not_redraw_the_window_once_scrolled_away(cx: &mut TestAppContext) {
+        struct View {
+            scroll_handle: UniformListScrollHandle,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                uniform_list("rows", 100, move |range, _, _| {
+                    range
+                        .map(|ix| {
+                            let spin =
+                                div().with_animation("spin", one_second().repeat(), |this, _| this);
+                            div().h(px(10.)).children((ix == 0).then_some(spin))
+                        })
+                        .collect()
+                })
+                .track_scroll(&self.scroll_handle)
+                .h(px(50.))
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let scroll_handle = UniformListScrollHandle::new();
+        let (view, cx) = cx.add_window_view(|_, _| View {
+            scroll_handle: scroll_handle.clone(),
+            renders: renders.clone(),
+        });
+        // The list lays out its first row in every frame to measure it.
+        for (first_row, animates) in [(0, true), (50, false), (0, true)] {
+            scroll_handle.scroll_to_item_strict(first_row, ScrollStrategy::Top);
+            view.update(cx, |_, cx| cx.notify());
+            assert_eq!(keeps_rendering(&renders, cx), animates);
         }
     }
 
