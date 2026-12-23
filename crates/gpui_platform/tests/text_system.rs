@@ -687,6 +687,50 @@ fn proportional_wrapping_and_end_truncation_agree() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn soft_wrap_continuation_indent_uses_the_width_of_leading_tabs() -> Result<()> {
+    use gpui::{IndentAdjustment, LineFragment};
+
+    let platform = text_system_with_ibm_plex()?;
+    let text_system = Arc::new(TextSystem::new(platform.clone()));
+    let font = font("IBM Plex Sans");
+    let size = px(16.);
+    let font_id = text_system.resolve_font(&font);
+    let space_width = text_system.layout_width(font_id, size, ' ');
+    let mut wrapper = text_system.line_wrapper(font, size);
+    let body = "Wide café Жук Wide café Жук";
+    let body_width = px(90.);
+    let expected_breaks = ["Wide café ".len(), "Wide café Жук Wide ".len()];
+
+    for prefix in ["", "   ", "\t", " \t"] {
+        let runs = [FontRun {
+            len: prefix.len(),
+            font_id,
+        }];
+        let shaped_width = platform.layout_line(prefix, size, &runs).width;
+        let columns = (shaped_width / space_width).round() as u32;
+        let fragments = [LineFragment::text(prefix), LineFragment::text(body)];
+        let wrap_width = shaped_width + body_width;
+        let boundaries = wrapper
+            .wrap_line(&fragments, wrap_width, IndentAdjustment::SameIndent)
+            .map(|boundary| (boundary.ix, boundary.next_indent))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            boundaries,
+            expected_breaks.map(|ix| (prefix.len() + ix, columns)),
+            "prefix {prefix:?}"
+        );
+
+        let first_break = wrapper
+            .wrap_line(&fragments, wrap_width, IndentAdjustment::ExtraColumns(2))
+            .next()
+            .unwrap();
+        assert_eq!(first_break.ix, prefix.len() + expected_breaks[0]);
+        assert_eq!(first_break.next_indent, columns + 2, "prefix {prefix:?}");
+    }
+    Ok(())
+}
+
 /// A vowel sign reshapes its consonant, so the pair is narrower than its two characters alone.
 #[test]
 fn wrapping_and_truncation_measure_combined_characters_as_shaped() -> Result<()> {

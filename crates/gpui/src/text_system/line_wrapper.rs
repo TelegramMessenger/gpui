@@ -239,7 +239,8 @@ impl LineWrapper {
         mut run_width: impl FnMut(usize, &str) -> Option<Pixels> + 'a,
     ) -> impl Iterator<Item = Boundary> + 'a {
         let mut width = px(0.);
-        let mut first_non_whitespace_ix = None;
+        let mut has_non_space = false;
+        let mut first_content_ix = None;
         let mut base_indent = None;
         let mut wrapping = WrapState::new(0);
         let mut index = 0;
@@ -272,8 +273,9 @@ impl LineWrapper {
                 .peekable()
         });
         let char_widths = char_widths.as_mut();
+        let (text_system, font_id, font_size) = (&**text_system, *font_id, *font_size);
         let mut width_for_grapheme = move |grapheme: &str| {
-            width_for_grapheme(char_widths, grapheme, text_system, *font_id, *font_size)
+            width_for_grapheme(char_widths, grapheme, text_system, font_id, font_size)
         };
         let mut grapheme_start = (0, Pixels::ZERO);
         // The end of the text included in `width`. A grapheme is measured at its first character.
@@ -287,11 +289,25 @@ impl LineWrapper {
                 if measured_item {
                     let previous_wrap_ix = wrapping.start.0;
                     if let Some((ix, x)) = wrapping.next_break(grapheme_start, width, wrap_width) {
-                        // Keep base indentation from the first row with non-space content.
-                        // Earlier all-space rows must not pick up extra indentation.
-                        if base_indent.is_none() {
-                            base_indent = first_non_whitespace_ix.map(|first: usize| {
-                                Self::MAX_INDENT.min(first.saturating_sub(previous_wrap_ix) as u32)
+                        let space_width = width_for_grapheme(" ");
+                        if base_indent.is_none() && indent_adjustment != IndentAdjustment::NoIndent
+                        {
+                            base_indent = first_content_ix.map(|first| {
+                                let prefix = &text[previous_wrap_ix..first];
+                                let columns = if !prefix.as_bytes().contains(&b'\t') {
+                                    prefix.len() as u32
+                                } else if space_width > Pixels::ZERO {
+                                    let runs = [FontRun {
+                                        len: prefix.len(),
+                                        font_id,
+                                    }];
+                                    let width =
+                                        text_system.single_char_width(prefix, font_size, &runs);
+                                    (width / space_width).round() as u32
+                                } else {
+                                    0
+                                };
+                                columns.min(Self::MAX_INDENT)
                             });
                         }
                         let next_indent = match indent_adjustment {
@@ -299,13 +315,12 @@ impl LineWrapper {
                             IndentAdjustment::SameIndent => base_indent
                                 .filter(|&indent| {
                                     // Leave at least two columns for a full-width character.
-                                    width_for_grapheme(" ") * (indent + 2) as f32 <= wrap_width
+                                    space_width * (indent + 2) as f32 <= wrap_width
                                 })
                                 .unwrap_or(0),
                             IndentAdjustment::ExtraColumns(extra) => {
                                 if let Some(base_indent) = base_indent {
                                     let candidate = base_indent.saturating_add(extra);
-                                    let space_width = width_for_grapheme(" ");
                                     // Reserve room for the carried suffix, or at least
                                     // two columns for a full-width character.
                                     let headroom = (width - x).max(space_width * 2.0);
@@ -319,7 +334,7 @@ impl LineWrapper {
                                 }
                             }
                         };
-                        let indent_width = width_for_grapheme(" ") * next_indent as f32;
+                        let indent_width = space_width * next_indent as f32;
                         // Keep measured positions local to a row: a long
                         // fractional-width line need not accumulate offsets.
                         width = (width - x) + indent_width;
@@ -345,9 +360,7 @@ impl LineWrapper {
                     grapheme_start = (ix, width);
                 }
                 while break_indices.next_if(|position| *position < ix).is_some() {}
-                if break_indices.next_if_eq(&ix).is_some()
-                    && is_grapheme_boundary
-                    && first_non_whitespace_ix.is_some()
+                if break_indices.next_if_eq(&ix).is_some() && is_grapheme_boundary && has_non_space
                 {
                     wrapping.prefer((ix, width));
                 }
@@ -358,8 +371,11 @@ impl LineWrapper {
                             continue;
                         }
 
-                        if c != ' ' && first_non_whitespace_ix.is_none() {
-                            first_non_whitespace_ix = Some(ix);
+                        if c != ' ' {
+                            has_non_space = true;
+                            if c != '\t' {
+                                first_content_ix.get_or_insert(ix);
+                            }
                         }
 
                         if ix < measured_end {
@@ -393,10 +409,8 @@ impl LineWrapper {
                         width: element_width,
                         ..
                     } => {
-                        if first_non_whitespace_ix.is_none() {
-                            first_non_whitespace_ix = Some(ix);
-                        }
-
+                        has_non_space = true;
+                        first_content_ix.get_or_insert(ix);
                         element_width
                     }
                 };
