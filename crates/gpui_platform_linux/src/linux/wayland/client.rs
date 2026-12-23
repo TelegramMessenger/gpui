@@ -2566,6 +2566,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         previous.serialize_layout(xkb::STATE_LAYOUT_LOCKED),
                     );
                 }
+                state
+                    .repeat
+                    .current_keycode
+                    .take_if(|keycode| !keymap.key_repeats(*keycode));
                 state.keymap_state = Some(keymap_state);
                 // Compose sequences come from the locale, so one can go on with a new keymap.
                 if state.compose_state.is_none() {
@@ -4923,6 +4927,113 @@ mod tests {
         set_rate(0);
         assert_eq!(press(repeatable), None);
         assert_eq!(press(non_repeatable), None);
+    }
+
+    #[test]
+    fn replacing_the_keymap_stops_a_key_that_no_longer_repeats() {
+        use wl_keyboard::KeyState::{Pressed, Released};
+
+        let mut client = TestClient::connect();
+        let window = client.open_window();
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        let released = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let keys = keys.clone();
+            let released = released.clone();
+            move |input| {
+                match input {
+                    PlatformInput::KeyDown(event) => keys
+                        .borrow_mut()
+                        .push((event.keystroke.key_char, event.is_held)),
+                    PlatformInput::KeyUp(event) => {
+                        released.borrow_mut().push(event.keystroke.key_char);
+                    }
+                    _ => {}
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        let keyboard = client.enable_keyboard();
+        let send_keymap = |client: &TestClient, keymap: &str| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Keymap {
+                    format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                    fd: keymap_file(keymap.as_bytes()),
+                    size: keymap.len() as u32,
+                },
+            );
+        };
+        let send_key = |client: &TestClient, state| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Key {
+                    serial: 2,
+                    time: 0,
+                    key: 38 - MIN_KEYCODE,
+                    state: WEnum::Value(state),
+                },
+            );
+        };
+
+        let repeatable = TEST_KEYMAP.replace("\"gpui\"", "\"gpui-repeat-keymap\"");
+        let remapped = repeatable.replace("[ a ]", "[ c ]");
+        let non_repeatable = remapped.replace("repeat = yes", "repeat = no");
+        send_keymap(&client, &repeatable);
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::RepeatInfo { rate: 25, delay: 0 },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Modifiers {
+                serial: 1,
+                mods_depressed: 0,
+                mods_latched: 0,
+                mods_locked: 0,
+                group: 0,
+            },
+        );
+
+        for restore_before_tick in [false, true] {
+            send_key(&client, Pressed);
+            assert_eq!(keys.take(), [(Some("a".to_owned()), false)]);
+            send_keymap(&client, &non_repeatable);
+            if restore_before_tick {
+                send_keymap(&client, &repeatable);
+            }
+            client.dispatch();
+            assert_eq!(keys.take(), []);
+
+            send_key(&client, Released);
+            let released_char = if restore_before_tick { "a" } else { "c" };
+            assert_eq!(released.take(), [Some(released_char.to_owned())]);
+            send_keymap(&client, &repeatable);
+        }
+
+        send_key(&client, Pressed);
+        send_key(&client, Released);
+        send_key(&client, Pressed);
+        send_keymap(&client, &remapped);
+        client.dispatch();
+        assert_eq!(
+            keys.take(),
+            [
+                (Some("a".to_owned()), false),
+                (Some("a".to_owned()), false),
+                (Some("c".to_owned()), true),
+            ]
+        );
     }
 
     #[test]
