@@ -322,7 +322,13 @@ impl Window {
             };
             // The first key of a longer binding is reserved too, or the view
             // could keep that key and the binding would never begin.
-            bindings.first().is_some_and(is_reserved)
+            bindings
+                .iter()
+                .find(|binding| {
+                    is_reserved(binding)
+                        || self.is_action_available_on_node(binding.action.as_ref(), node_id, cx)
+                })
+                .is_some_and(is_reserved)
                 || dispatch_tree
                     .possible_next_bindings_for_input(input, &context_stack)
                     .iter()
@@ -503,6 +509,19 @@ mod tests {
         assert!(platform_window.simulate_key_down_before_native_view(press("cmd-r")));
         assert_eq!(actions(cx), ["reserved"]);
 
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("cmd-u", Reserved, None),
+                KeyBinding::new("cmd-u", UnhandledAction, None),
+                KeyBinding::new("cmd-h", Reserved, None),
+                KeyBinding::new("cmd-h", Ordinary, None),
+            ]);
+        });
+        assert!(platform_window.simulate_key_down_before_native_view(press("cmd-u")));
+        assert_eq!(actions(cx), ["reserved"]);
+        assert!(!platform_window.simulate_key_down_before_native_view(press("cmd-h")));
+        assert_eq!(actions(cx), [] as [&str; 0]);
+
         // The view gets to see an ordinary binding's key first.
         assert!(!platform_window.simulate_key_down_before_native_view(press("cmd-o")));
         assert_eq!(actions(cx), [] as [&str; 0]);
@@ -540,6 +559,17 @@ mod tests {
         assert!(platform_window.simulate_key_down_before_native_view(press("cmd-j")));
         assert!(platform_window.simulate_key_down_before_native_view(press("r")));
         assert_eq!(actions(cx), ["reserved"]);
+
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("cmd-k cmd-r", Reserved, None),
+                KeyBinding::new("cmd-k cmd-a", Ordinary, None),
+            ]);
+        });
+        assert!(platform_window.simulate_key_down_before_native_view(press("cmd-k")));
+        assert!(platform_window.simulate_key_down_before_native_view(press("cmd-r")));
+        assert_eq!(actions(cx), ["reserved"]);
+        assert_eq!(keys(cx), [] as [&str; 0]);
 
         // Nothing applies ahead of the window's own content.
         window
@@ -993,7 +1023,7 @@ mod tests {
         assert_eq!(unmark_count, 1);
     }
 
-    actions!(native_view_tests, [Reserved, Ordinary]);
+    actions!(native_view_tests, [Reserved, Ordinary, UnhandledAction]);
 
     struct TestView {
         native_view: NativeView,
