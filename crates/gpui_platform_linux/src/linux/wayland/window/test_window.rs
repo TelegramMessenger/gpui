@@ -61,6 +61,7 @@ impl WaylandWindow {
             visibility: WindowVisibility::Visible,
             tiling: Tiling::default(),
             window_bounds: bounds,
+            is_resizable: params.is_resizable,
             client,
             handle: WindowHandle::<Empty>::new(WindowId::from(id)).into(),
             active: false,
@@ -489,4 +490,40 @@ fn throttled_resize_configure_defers_state_mutations_until_frame() {
         last_geometry(&client, xdg_surface),
         Some(vec![0, 0, 1000, 800])
     );
+}
+
+#[test]
+fn windows_that_cannot_be_resized_limit_their_size() {
+    let client = TestClient::connect();
+    let mut window = client.open_window();
+    let toplevel = window.0.toplevel().expect("a toplevel").id().protocol_id();
+    let limits = || {
+        [
+            xdg_toplevel::REQ_SET_MIN_SIZE_OPCODE,
+            xdg_toplevel::REQ_SET_MAX_SIZE_OPCODE,
+        ]
+        .map(|opcode| client.last_request(toplevel, opcode))
+    };
+
+    send_toplevel_configure(&window, 800, 600, &[], 1);
+    assert_eq!(limits(), [None, None]);
+
+    window.borrow_mut().is_resizable = false;
+    send_toplevel_configure(&window, 0, 0, &[], 2);
+    assert_eq!(limits(), [Some(vec![800, 600]), Some(vec![800, 600])]);
+
+    window.set_client_inset(px(10.));
+    assert_eq!(limits(), [Some(vec![780, 580]), Some(vec![780, 580])]);
+
+    window.resize(size(px(500.), px(400.)));
+    assert_eq!(limits(), [Some(vec![480, 380]), Some(vec![480, 380])]);
+
+    window.toggle_fullscreen();
+    assert_eq!(limits(), [Some(vec![0, 0]), Some(vec![0, 0])]);
+    send_toplevel_configure(&window, 1920, 1080, &[xdg_toplevel::State::Fullscreen], 3);
+    assert_eq!(limits(), [Some(vec![0, 0]), Some(vec![0, 0])]);
+
+    window.toggle_fullscreen();
+    send_toplevel_configure(&window, 0, 0, &[], 4);
+    assert_eq!(limits(), [Some(vec![480, 380]), Some(vec![480, 380])]);
 }

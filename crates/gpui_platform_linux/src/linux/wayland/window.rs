@@ -142,6 +142,7 @@ pub(super) struct WaylandWindowState {
     visibility: WindowVisibility,
     tiling: Tiling,
     window_bounds: Bounds<Pixels>,
+    is_resizable: bool,
     client: WaylandClientStatePtr,
     handle: AnyWindowHandle,
     active: bool,
@@ -729,6 +730,7 @@ impl WaylandWindowState {
             visibility: WindowVisibility::Visible,
             tiling: Tiling::default(),
             window_bounds: bounds,
+            is_resizable: options.is_resizable,
             in_progress_configure: None,
             deferred_configure: None,
             resize_throttle: false,
@@ -811,6 +813,15 @@ impl WaylandWindowState {
             window_geometry.size.width,
             window_geometry.size.height,
         );
+
+        if !self.is_resizable
+            && !self.maximized
+            && !self.fullscreen
+            && let Some(toplevel) = self.surface_state.toplevel()
+        {
+            toplevel.set_min_size(window_geometry.size.width, window_geometry.size.height);
+            toplevel.set_max_size(window_geometry.size.width, window_geometry.size.height);
+        }
     }
 
     pub(super) fn inset(&self) -> Pixels {
@@ -2205,6 +2216,12 @@ impl PlatformWindow for WaylandWindow {
         match &state.surface_state {
             WaylandSurfaceState::Xdg(xdg_state) => {
                 if !state.fullscreen {
+                    // Compositors may refuse fullscreen to a window that has a fixed size.
+                    if !state.is_resizable {
+                        xdg_state.toplevel.set_min_size(0, 0);
+                        xdg_state.toplevel.set_max_size(0, 0);
+                        state.surface.commit();
+                    }
                     xdg_state.set_fullscreen(state.display.as_ref().map(|(id, _)| id));
                 } else {
                     xdg_state.toplevel.unset_fullscreen();
