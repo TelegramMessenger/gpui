@@ -1382,16 +1382,6 @@ impl WgpuPipelines {
         }
         if !scene.quads.is_empty() {
             needed = needed.union(PipelineMask::QUADS);
-            if !self.compiled.contains(PipelineMask::OPAQUE_QUADS)
-                && scene.quads.iter().any(is_opaque_solid_quad)
-            {
-                needed = needed.union(PipelineMask::OPAQUE_QUADS);
-            }
-            if !self.compiled.contains(PipelineMask::OPAQUE_GRADIENTS)
-                && scene.quads.iter().any(is_non_solid_quad)
-            {
-                needed = needed.union(PipelineMask::OPAQUE_GRADIENTS);
-            }
         }
         if !scene.shadows.is_empty() {
             needed = needed.union(PipelineMask::SHADOWS);
@@ -2527,19 +2517,6 @@ impl WgpuRendererCore {
             scissor.is_some(),
             clear_color,
         );
-        let compiled_pipelines = self.resources.pipelines.ensure(
-            &self.resources.device,
-            &self.resources.bind_group_layouts,
-            needed_pipelines,
-        );
-        #[cfg(test)]
-        {
-            self.pipeline_compilations = self
-                .pipeline_compilations
-                .saturating_add(compiled_pipelines);
-        }
-        #[cfg(not(test))]
-        let _ = compiled_pipelines;
 
         {
             let color_load = if scissor.is_some() {
@@ -2552,9 +2529,10 @@ impl WgpuRendererCore {
                 pass.set_scissor_rect(x, y, w, h);
             }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
-            self.draw_opaque_quads(
+            let mut main_quads = self.draw_opaque_quads(
                 &scene.quads,
                 0..painted,
+                needed_pipelines,
                 damage_rect,
                 instance_bindings,
                 &mut pass,
@@ -2589,15 +2567,23 @@ impl WgpuRendererCore {
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
             let mut last_depth: Option<(f32, f32)> = None;
-            for batch in scene.batches() {
+            for mut batch in scene.batches() {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
-                let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                    (0.0, 1.0)
-                } else {
-                    let depth = quad_depth(quad_cursor, depth_scale);
-                    (depth, depth)
-                };
+                let (minimum_depth, maximum_depth) =
+                    if let PrimitiveBatch::Quads(range) = &mut batch {
+                        quad_cursor += range.len() as u32;
+                        *range = instance_bindings.quad_instance_range(range.clone());
+                        range.start = range.start.max(main_quads.start);
+                        range.end = range.end.min(main_quads.end);
+                        if range.start >= range.end {
+                            continue;
+                        }
+                        (0.0, 1.0)
+                    } else {
+                        let depth = quad_depth(quad_cursor, depth_scale);
+                        (depth, depth)
+                    };
                 if last_depth != Some((minimum_depth, maximum_depth)) {
                     pass.set_viewport(
                         0.0,
@@ -2612,11 +2598,6 @@ impl WgpuRendererCore {
 
                 match batch {
                     PrimitiveBatch::Quads(range) => {
-                        quad_cursor += range.len() as u32;
-                        let range = instance_bindings.quad_instance_range(range);
-                        if range.is_empty() {
-                            continue;
-                        }
                         self.draw_instances_visible(
                             &instance_bindings.quads,
                             self.resources()
@@ -2893,9 +2874,10 @@ impl WgpuRendererCore {
                                 pass.set_scissor_rect(x, y, w, h);
                             }
                             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
-                            self.draw_opaque_quads(
+                            main_quads = self.draw_opaque_quads(
                                 &scene.quads,
                                 start..painted,
+                                PipelineMask::EMPTY,
                                 damage_rect,
                                 instance_bindings,
                                 &mut pass,
@@ -2919,20 +2901,41 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    /// Draws the opaque ones of `quads[range]`, front to back.
+    /// Draws opaque interiors front to back and returns the instance range left for the quad pass.
     fn draw_opaque_quads(
-        &self,
+        &mut self,
         quads: &[gpui::Quad],
         range: Range<usize>,
+        mut needed_pipelines: PipelineMask,
         damage: Option<DamageRect>,
         instance_bindings: &InstanceBindings,
         pass: &mut wgpu::RenderPass<'_>,
-    ) {
+    ) -> Range<usize> {
         let quads = &quads[instance_bindings.quad_range.clone()];
-        let range = instance_bindings.quad_instance_range(range);
+        let ranges = QuadRanges::new(quads, instance_bindings.quad_instance_range(range));
+        if !ranges.solid.is_empty() {
+            needed_pipelines = needed_pipelines.union(PipelineMask::OPAQUE_QUADS);
+        }
+        if !ranges.non_solid.is_empty() {
+            needed_pipelines = needed_pipelines.union(PipelineMask::OPAQUE_GRADIENTS);
+        }
+        let compiled_pipelines = self.resources.pipelines.ensure(
+            &self.resources.device,
+            &self.resources.bind_group_layouts,
+            needed_pipelines,
+        );
+        #[cfg(test)]
+        {
+            self.pipeline_compilations = self
+                .pipeline_compilations
+                .saturating_add(compiled_pipelines);
+        }
+        #[cfg(not(test))]
+        let _ = compiled_pipelines;
+
         self.draw_opaque_quad_pipeline(
             quads,
-            range.clone(),
+            ranges.solid,
             damage,
             instance_bindings,
             self.resources().pipelines.opaque_quads.as_ref(),
@@ -2941,13 +2944,14 @@ impl WgpuRendererCore {
         );
         self.draw_opaque_quad_pipeline(
             quads,
-            range,
+            ranges.non_solid,
             damage,
             instance_bindings,
             self.resources().pipelines.opaque_gradients.as_ref(),
             is_non_solid_quad,
             pass,
         );
+        ranges.main
     }
 
     fn draw_opaque_quad_pipeline(
@@ -2963,19 +2967,9 @@ impl WgpuRendererCore {
         if range.is_empty() {
             return;
         }
-        let slice = &quads[range.clone()];
-        let Some(first_rel) = slice.iter().position(predicate) else {
-            return;
-        };
-        let last_rel = slice
-            .iter()
-            .rposition(predicate)
-            .expect("slice contains at least one matching quad");
-        let trimmed = (range.start + first_rel)..(range.start + last_rel + 1);
-
         let quad_count = quads.len();
         // `vs_opaque_quad` and `vs_opaque_gradient` index quads in reverse order for front-to-back early-Z.
-        let instances = quad_count - trimmed.end..quad_count - trimmed.start;
+        let instances = quad_count - range.end..quad_count - range.start;
         let mut bound = false;
         let mut emit_run = |run: Range<usize>| {
             if !bound {
@@ -4602,6 +4596,40 @@ fn fit_surface_config(
     if !capabilities.present_modes.contains(&config.present_mode) {
         // Every surface supports this mode.
         config.present_mode = wgpu::PresentMode::Fifo;
+    }
+}
+
+#[derive(Default)]
+struct QuadRanges {
+    solid: Range<usize>,
+    non_solid: Range<usize>,
+    main: Range<usize>,
+}
+
+impl QuadRanges {
+    fn new(quads: &[gpui::Quad], range: Range<usize>) -> Self {
+        let mut ranges = Self::default();
+        for (index, quad) in range.clone().zip(&quads[range]) {
+            let include = |span: &mut Range<usize>| {
+                if span.end == 0 {
+                    span.start = index;
+                }
+                span.end = index + 1;
+            };
+            if is_opaque_solid_quad(quad) {
+                include(&mut ranges.solid);
+                // Only skip rectangles that vs_quad culls. Gradients can need antialiasing.
+                if quad.corner_radii == gpui::Corners::default()
+                    && quad.border_widths == gpui::Edges::default()
+                {
+                    continue;
+                }
+            } else if is_non_solid_quad(quad) {
+                include(&mut ranges.non_solid);
+            }
+            include(&mut ranges.main);
+        }
+        ranges
     }
 }
 
@@ -7631,11 +7659,6 @@ fn fs_main() -> @location(0) vec4<f32> {
                     .resources
                     .pipelines
                     .needed_for_frame(scene, false, false, clear_color);
-            self.core.resources.pipelines.ensure(
-                &self.core.resources.device,
-                &self.core.resources.bind_group_layouts,
-                needed,
-            );
             let globals = GlobalParams {
                 viewport_size: [size.width.0 as f32, size.height.0 as f32],
                 path_paint_base: instance_bindings.path_tiles.paint_base,
@@ -7677,6 +7700,7 @@ fn fs_main() -> @location(0) vec4<f32> {
                 self.core.draw_opaque_quads(
                     &scene.quads,
                     0..count,
+                    needed,
                     None,
                     &instance_bindings,
                     &mut pass,
@@ -8276,6 +8300,41 @@ fn fs_main() -> @location(0) vec4<f32> {
             assert!(
                 a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= tolerance),
                 "{case}: {a:?} instead of {b:?} at pixel {index} (tolerance {tolerance})"
+            );
+        }
+    }
+
+    #[test]
+    fn quad_pass_ranges_are_local_to_each_effect_segment() {
+        let mut rect = Quad::default();
+        rect.background = gpui::red().into();
+        rect.border_widths.left = ScaledPixels(-0.0);
+        let mut rounded = rect;
+        rounded.corner_radii.top_left = ScaledPixels(2.);
+        let mut bordered = rect;
+        bordered.border_widths.right = ScaledPixels(1.);
+        let mut translucent = rect;
+        translucent.background = gpui::red().opacity(0.5).into();
+        let mut gradient = rect;
+        gradient.background = linear_gradient(
+            45.0,
+            linear_color_stop(gpui::red(), 0.0),
+            linear_color_stop(gpui::blue(), 1.0),
+        );
+        let quads = [rect, rect, gradient, rounded, translucent, bordered, rect];
+        let before = QuadRanges::new(&quads, 0..2);
+        assert_eq!(before.solid, 0..2);
+        assert!(before.non_solid.is_empty());
+        assert!(before.main.is_empty());
+
+        let after = QuadRanges::new(&quads, 2..7);
+        assert_eq!(after.solid, 3..7);
+        assert_eq!(after.non_solid, 2..3);
+        assert_eq!(after.main, 2..6);
+        for index in 2..6 {
+            assert_eq!(
+                QuadRanges::new(&quads, index..index + 1).main,
+                index..index + 1
             );
         }
     }
