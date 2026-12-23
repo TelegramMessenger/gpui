@@ -632,25 +632,27 @@ impl DispatchTree {
                 continue;
             };
             if let Some(focus_id) = node.focus_id {
-                Self::remove_lookup_entry(&mut self.focusable_node_ids, &focus_id, id);
+                Self::remove_lookup_entry(&mut self.focusable_node_ids, focus_id, id);
             }
             if let Some(view_id) = node.view_id {
-                Self::remove_lookup_entry(&mut self.view_node_ids, &view_id, id);
+                Self::remove_lookup_entry(&mut self.view_node_ids, view_id, id);
             }
             *node = DispatchNode::default();
             self.free_nodes.push(Reverse(id.0));
         }
     }
 
+    #[inline(never)]
     fn remove_lookup_entry<K: Eq + std::hash::Hash>(
         map: &mut FxHashMap<K, SmallVec<[DispatchNodeId; 1]>>,
-        key: &K,
+        key: K,
         node_id: DispatchNodeId,
     ) {
-        if let Some(entries) = map.get_mut(key) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = map.entry(key) {
+            let entries = entry.get_mut();
             entries.retain(|&mut id| id != node_id);
             if entries.is_empty() {
-                map.remove(key);
+                entry.remove();
             }
         }
     }
