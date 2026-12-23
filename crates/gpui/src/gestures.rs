@@ -424,6 +424,11 @@ const VELOCITY_WINDOW: Duration = Duration::from_millis(100);
 /// reports movement every 8–16ms while the finger is in motion.
 const VELOCITY_ASSUME_STOPPED_GAP: Duration = Duration::from_millis(40);
 
+/// Samples that together cover less time than this give no speed. Touch hardware
+/// does not report this often, so the step between them is a correction of the
+/// position, not motion.
+const VELOCITY_MIN_SPAN: Duration = Duration::from_millis(1);
+
 const VELOCITY_MAX_SAMPLES: usize = 20;
 
 /// The portable recognizer behind raw touch input: it watches the
@@ -1115,11 +1120,11 @@ impl VelocityTracker {
             vertical.push(f64::from(f32::from(position.y)));
         }
 
+        let elapsed = -times_seconds.last().copied().unwrap_or(0.);
+        if elapsed < VELOCITY_MIN_SPAN.as_secs_f64() {
+            return Point::default();
+        }
         let endpoint_estimate = |values: &[f64]| -> f32 {
-            let elapsed = -times_seconds.last().copied().unwrap_or(0.);
-            if elapsed <= f64::EPSILON {
-                return 0.;
-            }
             ((values.first().copied().unwrap_or(0.) - values.last().copied().unwrap_or(0.))
                 / elapsed) as f32
         };
@@ -2384,6 +2389,32 @@ mod tests {
         );
 
         assert!(!recognizer.has_momentum());
+    }
+
+    #[test]
+    fn a_correction_right_after_the_newest_sample_does_not_fling() {
+        // A slow drag down, one report every 50 ms. As the finger lifts, the
+        // platform corrects the last position by 3 px, stamped 1 µs after it.
+        let start = Instant::now();
+        let touch = TouchId(1);
+        let event = |phase, y, sampled_at| TouchEvent {
+            timestamp: Some(sampled_at),
+            ..touch_event(touch, phase, 50., y)
+        };
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        recognizer.handle_event_at(&event(TouchPhase::Started, 200., start), start);
+        let mut newest = start;
+        for y in [206., 212., 218., 224., 230.] {
+            newest += Duration::from_millis(50);
+            recognizer.handle_event_at(&event(TouchPhase::Moved, y, newest), newest);
+        }
+        let correction = newest + Duration::from_micros(1);
+        let released = newest + Duration::from_millis(8);
+        recognizer.handle_event_at(&event(TouchPhase::Moved, 227., correction), released);
+        recognizer.handle_event_at(&event(TouchPhase::Ended, 227., released), released);
+
+        let speed = recognizer.momentum.as_ref().map(|momentum| momentum.speed);
+        assert_eq!(speed, None);
     }
 
     #[test]
