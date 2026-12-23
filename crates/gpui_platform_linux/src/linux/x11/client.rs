@@ -983,6 +983,9 @@ impl X11Client {
     pub(crate) fn reset_ime(&self) {
         let mut state = self.0.borrow_mut();
         state.composing = false;
+        if let Some(xim_handler) = state.xim_handler.as_mut() {
+            xim_handler.clear_preedit();
+        }
         if let Some(mut ximc) = state.ximc.take() {
             if let Some(xim_handler) = state.xim_handler.as_ref() {
                 ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
@@ -1392,6 +1395,9 @@ impl X11Client {
                 // A release that happened while unfocused never arrives.
                 state.held_key = None;
                 if let Some(handler) = state.xim_handler.as_mut() {
+                    if handler.window != event.event {
+                        handler.clear_preedit();
+                    }
                     handler.window = event.event;
                 }
                 drop(state);
@@ -1823,6 +1829,9 @@ impl X11Client {
                 ));
                 let (mut ximc, mut xim_handler) = state.take_xim()?;
                 drop(state);
+                if xim_handler.window != event.event {
+                    xim_handler.clear_preedit();
+                }
                 xim_handler.window = event.event;
                 ximc.forward_event(
                     xim_handler.im_id,
