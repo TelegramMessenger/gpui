@@ -1,5 +1,8 @@
 use crate::SharedString;
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    sync::{Arc, LazyLock},
+};
 
 /// The MIME type of an encoded image, independent of the installed decoder.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -146,6 +149,9 @@ pub struct ClipboardImagePreferences(Arc<[ImageFormat]>);
 impl ClipboardImagePreferences {
     /// Prioritizes `formats`, retaining the built-in formats as fallbacks.
     pub fn new(formats: &[ImageFormat]) -> Self {
+        if formats.is_empty() {
+            return Self::default();
+        }
         let mut ordered = Vec::new();
         for format in formats.iter().chain(&BUILT_INS) {
             if !ordered.contains(format) {
@@ -171,7 +177,9 @@ impl ClipboardImagePreferences {
 
 impl Default for ClipboardImagePreferences {
     fn default() -> Self {
-        Self(Arc::from(BUILT_INS.as_slice()))
+        static DEFAULT: LazyLock<Arc<[ImageFormat]>> =
+            LazyLock::new(|| Arc::from(BUILT_INS.as_slice()));
+        Self(Arc::clone(&DEFAULT))
     }
 }
 
@@ -179,6 +187,18 @@ impl Default for ClipboardImagePreferences {
 mod tests {
     use super::*;
     use crate::Image;
+
+    #[test]
+    fn default_clipboard_preferences_share_the_builtin_formats() {
+        let defaults = ClipboardImagePreferences::default();
+        let empty = ClipboardImagePreferences::new(&[]);
+        assert!(Arc::ptr_eq(&defaults.0, &empty.0));
+        assert!(Arc::ptr_eq(
+            &defaults.0,
+            &ClipboardImagePreferences::default().0
+        ));
+        assert_eq!(defaults.formats(), &BUILT_INS);
+    }
 
     #[test]
     fn image_mime_types_normalize_prefix_and_subtype_independently() {
