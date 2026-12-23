@@ -2010,6 +2010,7 @@ pub struct Window {
     is_minimizable: bool,
     sprite_atlas: Rc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
+    idle_image_eviction: Option<crate::Task<()>>,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
@@ -3286,6 +3287,7 @@ impl Window {
             is_minimizable,
             sprite_atlas,
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
+            idle_image_eviction: None,
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
@@ -5052,6 +5054,7 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::Focus);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
+        self.schedule_idle_image_eviction(cx);
         self.image_atlas_cache.finish_frame(
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,

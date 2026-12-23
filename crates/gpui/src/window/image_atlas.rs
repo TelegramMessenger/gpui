@@ -681,6 +681,41 @@ impl Window {
         Ok(())
     }
 
+    pub(super) fn schedule_idle_image_eviction(&mut self, cx: &crate::App) {
+        if self.idle_image_eviction.is_some() || self.image_atlas_cache.resident_tiles.is_empty() {
+            return;
+        }
+
+        // finish_frame advances the counter immediately after this call.
+        let mut frame = self.image_atlas_cache.frame_counter.wrapping_add(1);
+        self.idle_image_eviction = Some(self.spawn(cx, async move |cx| {
+            loop {
+                cx.background_executor
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let again = cx.update(|window, _| {
+                    let cache = &mut window.image_atlas_cache;
+                    if frame != cache.frame_counter {
+                        frame = cache.frame_counter;
+                        return true;
+                    }
+                    window.idle_image_eviction.take();
+                    let budget = cache.max_inactive_bytes;
+                    cache.max_inactive_bytes = 0;
+                    cache.finish_frame(
+                        window.sprite_atlas.as_ref(),
+                        &window.rendered_frame.painted_images,
+                    );
+                    cache.max_inactive_bytes = budget;
+                    false
+                });
+                if !matches!(again, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
     pub(crate) fn reap_dropped_images(&mut self) {
         self.image_atlas_cache.reap_dropped_images(
             self.sprite_atlas.as_ref(),
@@ -804,6 +839,33 @@ mod tests {
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 2)));
+    }
+
+    #[gpui::test]
+    fn idle_eviction_waits_for_a_quiet_interval_and_keeps_the_last_image(cx: &mut TestAppContext) {
+        use crate::*;
+
+        let first = make_test_render_image(1, 16, 16);
+        let second = make_test_render_image(1, 16, 16);
+        let (view, ref mut cx) = cx.add_window_view(|_, _| AtlasTestView {
+            image: Some(first.clone()),
+            frame_index: Rc::new(Cell::new(0)),
+            cached_child: None,
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let interval = std::time::Duration::from_secs(2);
+        cx.executor().advance_clock(interval / 2);
+        view.update(cx, |view, cx| {
+            view.image = Some(second.clone());
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.executor().advance_clock(interval / 2);
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&first)));
+        cx.executor().advance_clock(interval);
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&first)));
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&second)));
     }
 
     #[gpui::test]

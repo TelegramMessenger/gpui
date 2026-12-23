@@ -299,6 +299,22 @@ impl MetalAtlasTextures {
             {
                 return Ok(tile);
             }
+
+            // An odd column count would normally start a full page, even for a single emoji.
+            if texture_kind == AtlasTextureKind::Polychrome
+                && !is_image
+                && DEFAULT_ATLAS_SIZE.width.0 / size.width.0 % 2 == 1
+                && textures
+                    .iter_mut()
+                    .all(|texture| texture.dedicated || texture.is_image)
+            {
+                let side = DevicePixels(DEDICATED_TEXTURE_THRESHOLD);
+                // Request an exact size, then allow other glyphs to share the page.
+                let texture =
+                    self.push_texture(gpui::size(side, side), texture_kind, true, false)?;
+                texture.dedicated = false;
+                return texture.allocate(size).context("allocating atlas tile");
+            }
         }
 
         let texture = self.push_texture(size, texture_kind, dedicated, is_image)?;
@@ -968,6 +984,24 @@ mod tests {
             }
             assert_eq!(actual, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn small_color_glyphs_share_a_compact_first_page() -> Result<()> {
+        let atlas = create_atlas();
+        let glyph = size(DevicePixels(20), DevicePixels(20));
+        let allocate = || {
+            atlas
+                .state
+                .borrow_mut()
+                .backend
+                .allocate(glyph, AtlasTextureKind::Polychrome, false)
+        };
+        let first = allocate()?;
+        assert_eq!(allocate()?.texture_id, first.texture_id);
+        let page = atlas.metal_texture(first.texture_id).unwrap();
+        assert_eq!((page.width(), page.height()), (512, 512));
         Ok(())
     }
 
