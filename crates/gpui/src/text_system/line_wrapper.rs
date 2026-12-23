@@ -110,6 +110,30 @@ fn is_joining(c: char) -> bool {
     )
 }
 
+/// The letters of `text` that are joined with `letter` on the `kept` side, with and without it.
+/// Letters in another `run` have a font of their own and aren't joined.
+fn joined_letters(text: &str, letter: Range<usize>, run: Range<usize>, kept: Kept) -> (&str, &str) {
+    // Letters only depend on the ones close by. Don't shape a long word again for each of them.
+    const MAX_CONTEXT: usize = 32;
+
+    match kept {
+        Kept::Before => {
+            let close_by = text.floor_char_boundary(letter.start.saturating_sub(MAX_CONTEXT));
+            let from = run.start.max(close_by).min(letter.start);
+            let before = &text[from..letter.start];
+            let word = from + before.trim_end_matches(is_joining).len();
+            (&text[word..letter.end], &text[word..letter.start])
+        }
+        Kept::After => {
+            let close_by = text.ceil_char_boundary(letter.end + MAX_CONTEXT);
+            let to = run.end.min(close_by).max(letter.end);
+            let after = &text[letter.end..to];
+            let word = to - after.trim_start_matches(is_joining).len();
+            (&text[letter.start..word], &text[letter.end..word])
+        }
+    }
+}
+
 /// Chooses row starts in display order. Callers supply grapheme or shaped
 /// cluster positions in their own coordinate space.
 pub(super) struct WrapState<B> {
@@ -339,7 +363,21 @@ impl LineWrapper {
                                 Some(_) | None => index,
                             };
                             let grapheme = &text[ix..measured_end];
-                            run_width(ix, grapheme).unwrap_or_else(|| width_for_grapheme(grapheme))
+                            let mut measure = |letters: &str| {
+                                run_width(ix, letters)
+                                    .unwrap_or_else(|| width_for_grapheme(letters))
+                            };
+                            if !is_ascii && grapheme.starts_with(is_joining) {
+                                let (with, without) = joined_letters(
+                                    text,
+                                    ix..measured_end,
+                                    0..text.len(),
+                                    Kept::Before,
+                                );
+                                measure(with) - measure(without)
+                            } else {
+                                measure(grapheme)
+                            }
                         }
                     }
                     WrapBoundaryCandidate::Element {
@@ -779,30 +817,13 @@ impl LineWrapper {
         kept: Kept,
         fonts: &mut RunFonts,
     ) -> Pixels {
-        // Letters only depend on the ones close by. Don't shape a long word again for each of them.
-        const MAX_CONTEXT: usize = 32;
-
         let start = line_start + ix;
         if !grapheme.starts_with(is_joining) {
             return self.grapheme_width_at(start, grapheme, fonts);
         }
-        let end = ix + grapheme.len();
         let run = fonts.run_at(start, line_start + line.len());
-        let (with, without) = match kept {
-            Kept::Before => {
-                let from = run.start.saturating_sub(line_start);
-                let from = from.max(line.floor_char_boundary(ix.saturating_sub(MAX_CONTEXT)));
-                let before = &line[from.min(ix)..ix];
-                let word = ix - before.len() + before.trim_end_matches(is_joining).len();
-                (&line[word..end], &line[word..ix])
-            }
-            Kept::After => {
-                let to = (run.end - line_start).min(line.ceil_char_boundary(end + MAX_CONTEXT));
-                let after = &line[end..to.max(end)];
-                let word = end + after.len() - after.trim_start_matches(is_joining).len();
-                (&line[ix..word], &line[end..word])
-            }
-        };
+        let run = run.start.saturating_sub(line_start)..run.end - line_start;
+        let (with, without) = joined_letters(line, ix..ix + grapheme.len(), run, kept);
         self.grapheme_width_at(start, with, fonts) - self.grapheme_width_at(start, without, fonts)
     }
 
@@ -875,7 +896,8 @@ impl LineWrapper {
         let mut can_keep_all = hard_cut == 0;
         for (ix, grapheme) in text[hard_cut..].grapheme_indices(true).rev() {
             if !matches!(grapheme, "\n" | "\r\n") {
-                let grapheme_width = self.grapheme_width_at(hard_cut + ix, grapheme, &mut fonts);
+                let grapheme_width =
+                    self.added_width(&text, 0, hard_cut + ix, grapheme, Kept::After, &mut fonts);
                 if grapheme_width > wrap_width {
                     can_keep_all = false;
                     break;

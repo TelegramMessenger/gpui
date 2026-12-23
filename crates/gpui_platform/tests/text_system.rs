@@ -823,6 +823,72 @@ fn truncation_measures_joined_letters_as_shaped() -> Result<()> {
     Ok(())
 }
 
+/// `LineWrapper` finds the rows of a line without shaping it as a whole. Joined letters must not
+/// fill a row there earlier than they do once shaped.
+#[test]
+fn wrapping_measures_joined_letters_as_shaped() -> Result<()> {
+    use gpui::{IndentAdjustment, LineFragment, TruncateFrom};
+
+    let platform = text_system_with_ibm_plex()?;
+    platform.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC)])?;
+    let text_system = Arc::new(TextSystem::new(platform));
+    let window_text_system = WindowTextSystem::new(text_system.clone());
+    let text = "مجموعة الأخبار العاجلة والتقارير اليومية من مختلف أنحاء العالم";
+    let font = Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Arabic".into()])),
+        ..font("IBM Plex Sans")
+    };
+    let size = px(16.);
+    let run = |len| TextRun {
+        len,
+        font: font.clone(),
+        ..Default::default()
+    };
+    let mut wrapper = text_system.line_wrapper(font.clone(), size);
+    for width in [px(120.), px(170.), px(230.)] {
+        let runs = [run(text.len())];
+        let shaped = window_text_system.shape_text(text.into(), size, &runs, Some(width), None)?;
+        let mut row_starts = shaped[0]
+            .rows()
+            .map(|row| {
+                let glyphs = row.runs().flat_map(|(_, glyphs)| glyphs);
+                glyphs.map(|glyph| glyph.index).min()
+            })
+            .collect::<Vec<_>>();
+        row_starts.remove(0);
+        let breaks = wrapper
+            .wrap_line(
+                &[LineFragment::text(text)],
+                width,
+                IndentAdjustment::NoIndent,
+            )
+            .map(|boundary| Some(boundary.ix))
+            .collect::<Vec<_>>();
+        assert_eq!(breaks, row_starts, "in {width}");
+    }
+
+    // The longest end of the text that fits into two rows after the ellipsis.
+    let width = px(150.);
+    let mut longest = 0;
+    for (cut, _) in text.char_indices() {
+        let kept = format!("…{}", &text[cut..]);
+        let runs = [run(kept.len())];
+        let shaped = window_text_system.shape_text(kept.into(), size, &runs, Some(width), None)?;
+        if shaped[0].row_count() == 2 {
+            longest = longest.max(text.len() - cut);
+        }
+    }
+    let runs = [run(text.len())];
+    let (truncated, _) =
+        wrapper.truncate_wrapped_line(text.into(), width, 2, "…", &runs, TruncateFrom::Start);
+    let kept = truncated.len() - "…".len();
+    assert!(
+        kept <= longest && kept + 2 * "ا".len() >= longest,
+        "{truncated:?} keeps {kept} of {longest} bytes"
+    );
+    Ok(())
+}
+
 #[test]
 fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
