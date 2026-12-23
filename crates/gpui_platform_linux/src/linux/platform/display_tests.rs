@@ -26,6 +26,72 @@ thread_local! {
     static NEEDLESS_LIBRARIES: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
 }
 
+#[cfg(feature = "x11")]
+#[test]
+#[ignore = "requires a private X11 display"]
+fn x11_initial_window_position_hints() {
+    use gpui::{Bounds, Empty, WindowBounds, size};
+    use x11rb::{
+        properties::{WmSizeHints, WmSizeHintsSpecification},
+        protocol::xproto::Gravity,
+    };
+
+    assert_eq!(
+        std::env::var("GPUI_TEST_ISOLATED_DISPLAY").ok(),
+        Some(std::env::var("DISPLAY").unwrap()),
+    );
+
+    run_app(Rc::new(LinuxPlatform::new(WindowingModes::X11)), |cx| {
+        Box::pin(async move {
+            let (connection, _) = x11rb::connect(None).unwrap();
+            let origin = point(px(310.), px(240.));
+            let bounds = Bounds::new(origin, size(px(360.), px(240.)));
+            let min_size = size(px(140.), px(110.));
+
+            for window_bounds in [None, Some(WindowBounds::Windowed(bounds))] {
+                let window = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds,
+                            window_min_size: Some(min_size),
+                            focus: false,
+                            ..Default::default()
+                        },
+                        |_, cx| cx.new(|_| Empty),
+                    )
+                    .await
+                    .unwrap();
+                let id = x11_window(window, cx).parse().unwrap();
+                let scale = window
+                    .update(cx, |_, window, _| window.scale_factor())
+                    .unwrap();
+                let hints = WmSizeHints::get_normal_hints(&connection, id)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .unwrap();
+
+                let actual_position = hints.position.map(|(specification, x, y)| {
+                    assert!(matches!(
+                        specification,
+                        WmSizeHintsSpecification::UserSpecified
+                    ));
+                    (x, y)
+                });
+                let expected_position = window_bounds.map(|_| {
+                    let origin = bounds.to_device_pixels(scale).origin;
+                    (origin.x.0, origin.y.0)
+                });
+                assert_eq!(actual_position, expected_position);
+                assert_eq!(hints.win_gravity, window_bounds.map(|_| Gravity::STATIC));
+                let min_size = min_size.to_device_pixels(scale);
+                assert_eq!(hints.min_size, Some((min_size.width.0, min_size.height.0)));
+                assert!(hints.max_size.is_some());
+            }
+        })
+    });
+}
+
 #[test]
 #[ignore = "requires a private display and input devices"]
 fn isolated_display_input_and_clipboard() {
