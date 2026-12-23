@@ -95,6 +95,43 @@ fn reflow(case: &&str, cx: &mut BenchAppContext) {
     cx.bench_iter(|_| batch());
 }
 
+#[gpui::bench(inputs = ["message", "rtl", "ltr", "marks"], input_name = "reflow_bidi", group = "LineLayout")]
+fn reflow_bidi(case: &&str, cx: &mut BenchAppContext) {
+    let (unit, copies) = match *case {
+        "message" => ("מחיר המוצר הוא 100 שקלים בלבד עד סוף החודש", 1),
+        "rtl" => ("שלום לכולם 1234 שלום לכולם  ", 96),
+        "ltr" => ("Before אבגדה after 12 items  ", 96),
+        "marks" => ("مَرْحَبًا بِالْعَالَمِ 1234  ", 96),
+        _ => unreachable!(),
+    };
+    let system = cx.read(|app| app.text_system().clone());
+    let text = SharedString::from(unit.repeat(copies));
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("Menlo"),
+        ..Default::default()
+    }];
+    let batch = || {
+        let window = WindowTextSystem::new(system.clone());
+        let source = window.layout_line(&text, px(16.), &runs, None);
+        for step in 0..32 {
+            let width = px(80. + step as f32 * if copies == 1 { 2. } else { 16. });
+            let shaped = window
+                .shape_text(text.clone(), px(16.), &runs, Some(width), None)
+                .unwrap();
+            assert!(shaped[0].row_count() > 1);
+            assert!(!Arc::ptr_eq(&source, &shaped[0].unwrapped_layout));
+            black_box(shaped);
+        }
+        assert!(Arc::ptr_eq(
+            &source,
+            &window.layout_line(&text, px(16.), &runs, None)
+        ));
+    };
+    batch();
+    cx.bench_iter(|_| batch());
+}
+
 /// 10,000 distinct chat lines in four scripts, each shaped at three widths. `cold`
 /// starts from an empty cache; `warm` repeats lines the cache already holds. `rewrap`
 /// ends a frame after each pass and alternates between two sets of widths, so every
@@ -776,6 +813,7 @@ gpui::bench_group!(
     benches,
     cache_hits,
     reflow,
+    reflow_bidi,
     mixed_scripts,
     paint,
     selection,

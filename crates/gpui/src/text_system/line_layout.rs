@@ -393,11 +393,11 @@ pub struct ShapedGlyph {
     pub is_emoji: bool,
 }
 
-/// A cluster to paint elsewhere, with glyph positions relative to its left edge.
 struct LineCluster {
     index: usize,
+    start: WrapBoundary,
+    left: Pixels,
     advance: Pixels,
-    glyphs: SmallVec<[(FontId, ShapedGlyph); 1]>,
 }
 
 impl LineLayout {
@@ -1076,30 +1076,26 @@ impl LineLayout {
 
     /// The clusters in paint order.
     fn clusters(&self) -> Vec<LineCluster> {
-        let mut clusters: Vec<LineCluster> = Vec::new();
-        let mut left = Pixels::ZERO;
-        for run in &self.runs {
-            for glyph in &run.glyphs {
-                if clusters.last().is_none_or(|last| last.index != glyph.index) {
-                    if let Some(last) = clusters.last_mut() {
-                        last.advance = glyph.position.x - left;
+        let count = self.runs.iter().map(|run| run.glyphs.len()).sum();
+        let mut clusters: Vec<LineCluster> = Vec::with_capacity(count);
+        for (run_ix, run) in self.runs.iter().enumerate() {
+            for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                if let Some(last) = clusters.last_mut() {
+                    if last.index == glyph.index {
+                        continue;
                     }
-                    left = glyph.position.x;
-                    clusters.push(LineCluster {
-                        index: glyph.index,
-                        advance: Pixels::ZERO,
-                        glyphs: SmallVec::new(),
-                    });
+                    last.advance = glyph.position.x - last.left;
                 }
-                if let Some(cluster) = clusters.last_mut() {
-                    let mut glyph = glyph.clone();
-                    glyph.position.x -= left;
-                    cluster.glyphs.push((run.font_id, glyph));
-                }
+                clusters.push(LineCluster {
+                    index: glyph.index,
+                    start: WrapBoundary { run_ix, glyph_ix },
+                    left: glyph.position.x,
+                    advance: Pixels::ZERO,
+                });
             }
         }
         if let Some(last) = clusters.last_mut() {
-            last.advance = self.width - left;
+            last.advance = self.width - last.left;
         }
         clusters
     }
@@ -1108,24 +1104,27 @@ impl LineLayout {
     fn with_clusters<'a>(&self, clusters: impl IntoIterator<Item = &'a LineCluster>) -> Self {
         let mut runs: Vec<ShapedRun> = Vec::new();
         let mut width = Pixels::ZERO;
-        for LineCluster {
-            index: _,
-            advance,
-            glyphs,
-        } in clusters
-        {
-            for (font_id, glyph) in glyphs {
-                let mut glyph = glyph.clone();
-                glyph.position.x += width;
-                match runs.last_mut() {
-                    Some(run) if run.font_id == *font_id => run.glyphs.push(glyph),
-                    Some(_) | None => runs.push(ShapedRun {
-                        font_id: *font_id,
-                        glyphs: ShapedGlyphs::from_vec(vec![glyph]),
-                    }),
+        for cluster in clusters {
+            let mut start = cluster.start.glyph_ix;
+            'cluster: for run in &self.runs[cluster.start.run_ix..] {
+                for original in &run.glyphs[start..] {
+                    if original.index != cluster.index {
+                        break 'cluster;
+                    }
+                    let mut glyph = original.clone();
+                    glyph.position.x -= cluster.left;
+                    glyph.position.x += width;
+                    match runs.last_mut() {
+                        Some(last) if last.font_id == run.font_id => last.glyphs.push(glyph),
+                        Some(_) | None => runs.push(ShapedRun {
+                            font_id: run.font_id,
+                            glyphs: ShapedGlyphs::from_vec(vec![glyph]),
+                        }),
+                    }
                 }
+                start = 0;
             }
-            width += *advance;
+            width += cluster.advance;
         }
         Self {
             font_size: self.font_size,
@@ -6055,6 +6054,48 @@ mod tests {
                 [0, 2, 4, 10, 9, 8, 7, 6, 5]
             );
         }
+    }
+
+    #[test]
+    fn reordering_keeps_the_offset_of_a_mark_across_font_runs() {
+        let run = |font_id, glyphs| ShapedRun {
+            font_id: FontId(font_id),
+            glyphs: ShapedGlyphs::from_vec(glyphs),
+        };
+        let mut mark = glyph_at(9.25, 3);
+        mark.position.y = px(-2.5);
+        let line = LineLayout {
+            len: "aאב".len(),
+            width: px(32.),
+            runs: vec![
+                run(0, vec![glyph_at(0., 0), glyph_at(10., 3)]),
+                run(1, Vec::new()),
+                run(2, vec![mark, glyph_at(11.5, 3), glyph_at(22., 1)]),
+            ],
+            ..Default::default()
+        };
+        let layout = wrapped(line, "aאב", px(12.), None);
+        let positions = layout
+            .unwrapped_layout
+            .runs
+            .iter()
+            .flat_map(|run| {
+                run.glyphs
+                    .iter()
+                    .map(move |glyph| (run.font_id, glyph.index, glyph.position))
+            })
+            .collect_vec();
+        assert_eq!(
+            positions,
+            [
+                (FontId(0), 0, point(px(0.), px(0.))),
+                (FontId(2), 1, point(px(10.), px(0.))),
+                (FontId(0), 3, point(px(20.), px(0.))),
+                (FontId(2), 3, point(px(19.25), px(-2.5))),
+                (FontId(2), 3, point(px(21.5), px(0.))),
+            ]
+        );
+        assert_eq!(layout.source_breaks().collect_vec(), [1, 3]);
     }
 
     #[test]
