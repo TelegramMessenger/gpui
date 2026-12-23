@@ -1,7 +1,7 @@
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, Context, Element, ElementId, Entity,
     EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Render,
-    RenderOnce, Style, StyleRefinement, WeakEntity,
+    RenderOnce, Style, StyleRefinement, WeakEntity, window::PrepaintedView,
 };
 use crate::{Empty, Window};
 use anyhow::Result;
@@ -323,7 +323,7 @@ fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElemen
 
 impl<V: View> Element for ViewElement<V> {
     type RequestLayoutState = Option<AnyElement>;
-    type PrepaintState = Option<AnyElement>;
+    type PrepaintState = PrepaintedView;
 
     fn id(&self) -> Option<ElementId> {
         self.entity_id.map(ElementId::View)
@@ -379,7 +379,7 @@ impl<V: View> Element for ViewElement<V> {
         element: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<AnyElement> {
+    ) -> PrepaintedView {
         if let Some(entity_id) = self.entity_id {
             // Stateful path.
             #[cfg(feature = "profiler")]
@@ -419,13 +419,7 @@ impl<V: View> Element for ViewElement<V> {
             // Stateful path.
             #[cfg(feature = "profiler")]
             let start = window.begin_view_profile();
-            window.paint_view(
-                entity_id,
-                self.cached_style.is_some(),
-                global_id,
-                element,
-                cx,
-            );
+            window.paint_view(entity_id, global_id, element, cx);
             #[cfg(feature = "profiler")]
             window.end_view_profile(
                 start,
@@ -494,21 +488,21 @@ fn prepaint_component(
     element: &mut Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
-) -> Option<AnyElement> {
+) -> PrepaintedView {
     window.with_id(ElementId::from(name), |window| {
         element.as_mut().unwrap().prepaint(window, cx);
     });
-    Some(element.take().unwrap())
+    PrepaintedView::uncached(element.take().unwrap())
 }
 
 #[inline(never)]
 fn paint_component(
     name: &'static str,
-    element: &mut Option<AnyElement>,
+    prepainted: &mut PrepaintedView,
     window: &mut Window,
     cx: &mut App,
 ) {
     window.with_id(ElementId::Name(name.into()), |window| {
-        element.as_mut().unwrap().paint(window, cx);
+        prepainted.element.as_mut().unwrap().paint(window, cx);
     });
 }

@@ -5,6 +5,24 @@ use crate::{
 };
 use gpui_util::collections::FxHashSet;
 
+/// What [`Window::prepaint_view`] leaves for [`Window::paint_view`].
+pub struct PrepaintedView {
+    /// `None` when the previous frame's output is reused.
+    pub(crate) element: Option<AnyElement>,
+    /// Where a cached view is recorded. A view shown in several places can have the same
+    /// element state in all of them, which only keeps the record of the last one.
+    record: Option<FrameRecordId>,
+}
+
+impl PrepaintedView {
+    pub(crate) fn uncached(element: AnyElement) -> Self {
+        Self {
+            element: Some(element),
+            record: None,
+        }
+    }
+}
+
 struct ViewRecording {
     record: FrameRecordId,
     cache_key: Option<ViewCacheKey>,
@@ -36,12 +54,12 @@ impl Window {
         element: &mut Option<AnyElement>,
         cx: &mut App,
         render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
-    ) -> Option<AnyElement> {
+    ) -> PrepaintedView {
         self.set_view_id(entity_id);
         self.with_rendered_view(entity_id, |window| {
             if let Some(mut element) = element.take() {
                 element.prepaint(window, cx);
-                return Some(element);
+                return PrepaintedView::uncached(element);
             }
 
             window.with_element_state_mut::<ViewRecording, _>(global_id.unwrap(), |slot, window| {
@@ -72,7 +90,10 @@ impl Window {
                 {
                     window.reuse_prepaint_record(recording.record);
                     cx.replay_accessed_entities(&recording.accessed_entities);
-                    return None;
+                    return PrepaintedView {
+                        element: None,
+                        record: Some(recording.record),
+                    };
                 }
 
                 let (record, (element, accessed_entities)) = window.record_prepaint(|window| {
@@ -93,7 +114,10 @@ impl Window {
                     cache_key: Some(cache_key),
                     accessed_entities,
                 });
-                Some(element)
+                PrepaintedView {
+                    element: Some(element),
+                    record: Some(record),
+                }
             })
         })
     }
@@ -102,41 +126,46 @@ impl Window {
     pub(crate) fn paint_view(
         &mut self,
         entity_id: EntityId,
-        cached: bool,
         global_id: Option<&GlobalElementId>,
-        element: &mut Option<AnyElement>,
+        prepainted: &mut PrepaintedView,
         cx: &mut App,
     ) {
+        let PrepaintedView { element, record } = prepainted;
         self.with_rendered_view(entity_id, |window| {
-            if window.is_inspector_picking(cx) || !cached {
+            let Some(record) = *record else {
                 element.as_mut().unwrap().paint(window, cx);
                 return;
-            }
+            };
 
             window.with_element_state_mut::<ViewRecording, _>(
                 global_id.unwrap(),
                 |recording, window| {
-                    let recording = recording.as_mut().unwrap();
+                    // Another place that shows the view may have replaced this one's recording.
+                    let recording = recording
+                        .as_mut()
+                        .filter(|recording| recording.record == record);
 
                     // Hover and drag-over styles use the current frame's hit test, which isn't
                     // known until prepaint finishes.
                     let opacity_changed = recording
-                        .cache_key
                         .as_ref()
+                        .and_then(|recording| recording.cache_key.as_ref())
                         .is_none_or(|key| key.opacity_bits != window.element_opacity().to_bits());
                     if let Some(element) = element {
-                        let accessed_entities = window.record_paint(recording.record, |window| {
+                        let accessed_entities = window.record_paint(record, |window| {
                             let ((), accessed_entities) =
                                 cx.detect_accessed_entities(|cx| element.paint(window, cx));
                             accessed_entities
                         });
-                        recording.accessed_entities.extend(accessed_entities);
-                        if opacity_changed {
-                            recording.cache_key = None;
+                        if let Some(recording) = recording {
+                            recording.accessed_entities.extend(accessed_entities);
+                            if opacity_changed {
+                                recording.cache_key = None;
+                            }
                         }
                     } else {
-                        window.reuse_paint_record(recording.record);
-                        window.rebind_reused_outer_groups(recording.record, cx);
+                        window.reuse_paint_record(record);
+                        window.rebind_reused_outer_groups(record, cx);
                         if opacity_changed {
                             window.request_animation_frame();
                         }

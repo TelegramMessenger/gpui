@@ -101,6 +101,7 @@ use frame_records::{
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
 use native_view::NativeViewState;
+pub(crate) use replay::PrepaintedView;
 #[cfg(debug_assertions)]
 pub use style::DebugBelow;
 use tab_stop::TabStopMap;
@@ -15339,6 +15340,63 @@ mod tests {
             .unwrap();
         }
         assert_eq!(glass.read_with(cx, |glass, _| glass.renders), 1);
+    }
+
+    #[gpui::test]
+    fn a_cached_view_shown_twice_paints_and_handles_events_once_per_place(cx: &mut TestAppContext) {
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            move |_, cx| {
+                let button = fn_view(cx, move |_, _| {
+                    let clicks = clicks.clone();
+                    div()
+                        .size_full()
+                        .bg(crate::red())
+                        .on_mouse_down(crate::MouseButton::Left, move |_, _, _| {
+                            clicks.set(clicks.get() + 1)
+                        })
+                        .into_any_element()
+                });
+                FnView(Box::new(move |_, _| {
+                    div()
+                        .child(div().opacity(0.5).child(cached_box(&button, 100.)))
+                        .child(div().opacity(0.25).child(cached_box(&button, 100.)))
+                        .into_any_element()
+                }))
+            }
+        });
+
+        for frame in 0..2 {
+            let painted = cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let quads = &window.rendered_frame.scene.quads;
+                quads
+                    .iter()
+                    .map(|quad| {
+                        (
+                            quad.bounds.origin.y.0 / window.scale_factor(),
+                            quad.background,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(
+                painted,
+                [
+                    (0., crate::red().opacity(0.5).into()),
+                    (100., crate::red().opacity(0.25).into()),
+                ],
+                "frame {frame}"
+            );
+            for y in [50., 150.] {
+                clicks.set(0);
+                let at = point(px(50.), px(y));
+                cx.simulate_mouse_down(at, crate::MouseButton::Left, crate::Modifiers::default());
+                cx.simulate_mouse_up(at, crate::MouseButton::Left, crate::Modifiers::default());
+                assert_eq!(clicks.get(), 1, "a click at {y} in frame {frame}");
+            }
+        }
     }
 
     #[gpui::test]
