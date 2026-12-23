@@ -2494,6 +2494,82 @@ fn default_bounds(
     window_bounds_ctor(Bounds::new(final_origin, base_size))
 }
 
+/// The part of a quad between one of its edges and its solid interior.
+struct CurvedStrip {
+    /// The part of the edge the strip covers.
+    extent: Range<f32>,
+    /// The length of the whole edge.
+    length: f32,
+    depth: f32,
+    /// The corner radii at the start and the end of the edge.
+    radii: (f32, f32),
+}
+
+struct CurvedStripPiece {
+    extent: Range<f32>,
+    depth: Range<f32>,
+    /// Whether every pixel is well inside the quad.
+    solid: bool,
+}
+
+impl CurvedStrip {
+    /// More pieces are only worth it when they save shading this many pixels.
+    const MIN_SOLID_AREA: f32 = 1000.;
+
+    /// The extent of the pixels up to `depth` that the corners leave visible.
+    fn visible_extent(&self, depth: f32) -> Range<f32> {
+        // One pixel more than the radius leaves room for antialiasing.
+        let inset = |radius: f32| {
+            if depth >= radius {
+                return 0.;
+            }
+            let reach = (radius + 1.).powi(2) - (radius - depth).powi(2);
+            (radius - reach.sqrt()).max(0.)
+        };
+        self.extent.start.max(inset(self.radii.0))
+            ..self.extent.end.min(self.length - inset(self.radii.1))
+    }
+
+    fn split(&self, solid: bool) -> SmallVec<[CurvedStripPiece; 4]> {
+        // A quarter of the way along the corner's arc.
+        let (sin, cos) = (std::f32::consts::FRAC_PI_8).sin_cos();
+        let visible = self.visible_extent(self.depth);
+        let inset = |radius: f32| radius * (1. - sin) + 1.;
+        let solid_extent = self.extent.start.max(inset(self.radii.0))
+            ..self.extent.end.min(self.length - inset(self.radii.1));
+        let solid_depth = self.radii.0.max(self.radii.1) * (1. - cos) + 1.;
+        let area =
+            (solid_extent.end - solid_extent.start).max(0.) * (self.depth - solid_depth).max(0.);
+
+        let mut pieces = SmallVec::new();
+        if !solid || area < Self::MIN_SOLID_AREA {
+            pieces.push(CurvedStripPiece {
+                extent: visible,
+                depth: 0.0..self.depth,
+                solid: false,
+            });
+            return pieces;
+        }
+        pieces.push(CurvedStripPiece {
+            extent: self.visible_extent(solid_depth),
+            depth: 0.0..solid_depth,
+            solid: false,
+        });
+        for (extent, solid) in [
+            (visible.start..solid_extent.start, false),
+            (solid_extent.clone(), true),
+            (solid_extent.end..visible.end, false),
+        ] {
+            pieces.push(CurvedStripPiece {
+                extent,
+                depth: solid_depth..self.depth,
+                solid,
+            });
+        }
+        pieces
+    }
+}
+
 impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -6570,6 +6646,29 @@ impl Window {
         self.element_opacity()
     }
 
+    /// How far a drop shadow stays visible beyond its shape, in blur radii.
+    ///
+    /// The blur never ends, but pixels it changes by less than half of an 8-bit step keep
+    /// their color, so they don't need shading. The fainter the shadow, the sooner that is.
+    fn visible_blur_reach(alpha: f32) -> f32 {
+        const MAX_REACH: f32 = 3.;
+        const STEP: f32 = 0.125;
+        const INVISIBLE: f32 = 0.4 / 255.;
+
+        // The approximation of the error function that the shaders use.
+        let coverage = |reach: f32| {
+            let x = reach * std::f32::consts::FRAC_2_SQRT_PI / std::f32::consts::SQRT_2;
+            let xx = x * x;
+            let x = x + (0.24295 + (0.03395 + 0.0104 * xx) * xx) * (x * xx);
+            0.5 - 0.5 * x / (1. + x * x).sqrt()
+        };
+        let mut reach = MAX_REACH;
+        while reach > 0. && alpha * coverage(reach - STEP) < INVISIBLE {
+            reach -= STEP;
+        }
+        reach
+    }
+
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
     /// z-index. Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`]
     /// after the element's background so they layer on top of the fill.
@@ -6596,14 +6695,14 @@ impl Window {
                 continue;
             }
             let blur_radius = shadow.blur_radius.scale(scale_factor);
+            let color = shadow.color.opacity(opacity);
             self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
                 blur_radius,
-                // Leave room for the tail of the blur.
-                bounds: shape_bounds.dilate(blur_radius * 3.),
+                bounds: shape_bounds.dilate(blur_radius * Self::visible_blur_reach(color.a)),
                 content_mask,
                 corner_radii: Corners::default(),
-                color: shadow.color.opacity(opacity),
+                color,
                 shape_bounds,
                 shape_corner_radii: Self::spread_corner_radii(corner_radii, shadow.spread_radius)
                     .scale(scale_factor),
@@ -6806,6 +6905,25 @@ impl Window {
             });
         }
 
+        // A larger radius is cut off where the next corner's half of the edge begins.
+        let largest_radius = quad.bounds.size.width.min(quad.bounds.size.height) / 2.;
+        let radii = &quad.corner_radii;
+        let corners_fit = [
+            radii.top_left,
+            radii.top_right,
+            radii.bottom_right,
+            radii.bottom_left,
+        ]
+        .into_iter()
+        .all(|radius| radius <= largest_radius);
+        if quad.corner_radii != Corners::default()
+            && quad.corner_curve == CornerCurve::Circular
+            && corners_fit
+        {
+            self.insert_curved_strips(&strip_quad, inner_bounds);
+            return;
+        }
+
         let strips = [
             // Top
             Bounds::from_corners(
@@ -6836,6 +6954,76 @@ impl Window {
                 },
                 ..strip_quad
             });
+        }
+    }
+
+    /// Inserts the strips between a quad's rounded edges and `inner_bounds`, leaving out the
+    /// pixels beyond its corners.
+    fn insert_curved_strips(&mut self, quad: &Quad, inner_bounds: Bounds<ScaledPixels>) {
+        let outer = quad.bounds;
+        let radii = &quad.corner_radii;
+        let has_solid_strips =
+            quad.border_widths == Edges::default() && !quad.background.is_transparent();
+        let top = (inner_bounds.top() - outer.top()).0;
+        let bottom = (outer.bottom() - inner_bounds.bottom()).0;
+        let left = (inner_bounds.left() - outer.left()).0;
+        let right = (outer.right() - inner_bounds.right()).0;
+        let width = outer.size.width.0;
+        let height = outer.size.height.0;
+
+        // Every strip is described by its extent along the edge and its depth from the edge.
+        let strips = [
+            CurvedStrip {
+                extent: 0.0..width,
+                length: width,
+                depth: top,
+                radii: (radii.top_left.0, radii.top_right.0),
+            },
+            CurvedStrip {
+                extent: 0.0..width,
+                length: width,
+                depth: bottom,
+                radii: (radii.bottom_left.0, radii.bottom_right.0),
+            },
+            CurvedStrip {
+                extent: top..height - bottom,
+                length: height,
+                depth: left,
+                radii: (radii.top_left.0, radii.bottom_left.0),
+            },
+            CurvedStrip {
+                extent: top..height - bottom,
+                length: height,
+                depth: right,
+                radii: (radii.top_right.0, radii.bottom_right.0),
+            },
+        ];
+
+        for (edge, strip) in strips.into_iter().enumerate() {
+            for piece in strip.split(has_solid_strips) {
+                let corner = |along: f32, depth: f32| {
+                    let (x, y) = match edge {
+                        0 => (outer.left().0 + along, outer.top().0 + depth),
+                        1 => (outer.left().0 + along, outer.bottom().0 - depth),
+                        2 => (outer.left().0 + depth, outer.top().0 + along),
+                        _ => (outer.right().0 - depth, outer.top().0 + along),
+                    };
+                    point(ScaledPixels(x), ScaledPixels(y))
+                };
+                let start = corner(piece.extent.start, piece.depth.start);
+                let end = corner(piece.extent.end, piece.depth.end);
+                let bounds = Bounds::from_corners(start.min(&end), start.max(&end));
+                let mut piece_quad = Quad {
+                    content_mask: ContentMask {
+                        bounds: quad.content_mask.bounds.intersect(&bounds),
+                    },
+                    ..*quad
+                };
+                if piece.solid {
+                    piece_quad.corner_radii = Corners::default();
+                }
+                self.rendered_frame.insert_primitive(piece_quad);
+            }
         }
     }
 
@@ -10924,16 +11112,16 @@ mod tests {
 
     use crate::executor::TaskExt as _;
     use crate::{
-        AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
-        Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Empty, Entity,
-        ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
-        InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
-        LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-        Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
-        StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
-        TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
-        WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
-        size,
+        AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, BorderStyle, Bounds,
+        ContentMask, Context, CornerCurve, Corners, CursorStyle, DispatchPhase, DragMoveEvent,
+        Edges, Empty, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent,
+        FocusHandle, InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent,
+        Keystroke, LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+        ParentElement, Pixels, PlatformInput, Point, Quad, Render, RequestFrameOptions,
+        ScaledPixels, Size, StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState,
+        TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
+        WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
+        prelude::FluentBuilder as _, px, size,
     };
 
     #[gpui::test]
@@ -18149,6 +18337,147 @@ mod tests {
             if let Some(child) = child.as_mut() {
                 child.paint(window, cx);
             }
+        }
+    }
+
+    fn rounded_quad_pieces(
+        window: &mut Window,
+        size: Size<ScaledPixels>,
+        corner_radii: Corners<ScaledPixels>,
+        border_width: f32,
+    ) -> Vec<Quad> {
+        let bounds = Bounds::new(point(ScaledPixels(7.), ScaledPixels(3.)), size);
+        window.rendered_frame.scene.clear();
+        window.insert_quad(Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            corner_curve: CornerCurve::Circular,
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: crate::red().into(),
+            border_color: crate::blue(),
+            corner_radii,
+            border_widths: Edges::all(ScaledPixels(border_width)),
+        });
+        window.rendered_frame.scene.quads.clone()
+    }
+
+    #[gpui::test]
+    fn rounded_quads_draw_every_visible_pixel_once(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let sizes = [(9., 9.), (40., 24.), (63., 63.), (222., 223.), (300., 90.)];
+        cx.update(|window, _| {
+            for (width, height) in sizes {
+                let limit = f32::min(width, height) / 2.;
+                let radii = [0., 0.3 * limit, 0.77 * limit, limit];
+                for case in 1..radii.len().pow(4) {
+                    let radius = |corner: u32| ScaledPixels(radii[case / 4usize.pow(corner) % 4]);
+                    let corner_radii = Corners {
+                        top_left: radius(0),
+                        top_right: radius(1),
+                        bottom_right: radius(2),
+                        bottom_left: radius(3),
+                    };
+                    let border_width = if case % 5 == 0 { 2. } else { 0. };
+                    let size = size(ScaledPixels(width), ScaledPixels(height));
+                    let pieces = rounded_quad_pieces(window, size, corner_radii, border_width);
+                    for y in 0..height as usize {
+                        for x in 0..width as usize {
+                            let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+                            let radius = match (x < width / 2., y < height / 2.) {
+                                (true, true) => corner_radii.top_left,
+                                (false, true) => corner_radii.top_right,
+                                (false, false) => corner_radii.bottom_right,
+                                (true, false) => corner_radii.bottom_left,
+                            }
+                            .0;
+                            let to_center_x = (x - width / 2.).abs() - width / 2. + radius;
+                            let to_center_y = (y - height / 2.).abs() - height / 2. + radius;
+                            let distance = to_center_x.max(0.).hypot(to_center_y.max(0.))
+                                + to_center_x.max(to_center_y).min(0.)
+                                - radius;
+                            let pixel = point(ScaledPixels(x + 7.), ScaledPixels(y + 3.));
+                            let mut drawn = pieces
+                                .iter()
+                                .filter(|piece| piece.content_mask.bounds.contains(&pixel));
+                            let first = drawn.next();
+                            assert!(
+                                drawn.next().is_none(),
+                                "{x} {y} drawn twice: {size:?} {corner_radii:?}"
+                            );
+                            match first {
+                                None => assert!(
+                                    distance >= 0.5,
+                                    "{x} {y} missing: {size:?} {corner_radii:?}"
+                                ),
+                                Some(piece) if piece.corner_radii == Corners::default() => assert!(
+                                    distance <= -0.5 - border_width,
+                                    "{x} {y} not solid: {size:?} {corner_radii:?}"
+                                ),
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn corners_larger_than_half_a_quad_keep_every_pixel(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let corner_radii = Corners {
+                top_left: ScaledPixels(100.),
+                top_right: ScaledPixels(100.),
+                ..Corners::default()
+            };
+            let size = size(ScaledPixels(300.), ScaledPixels(50.));
+            let pieces = rounded_quad_pieces(window, size, corner_radii, 0.);
+            for y in 0..50 {
+                for x in 0..300 {
+                    let pixel = point(ScaledPixels(x as f32 + 7.5), ScaledPixels(y as f32 + 3.5));
+                    let drawn = pieces
+                        .iter()
+                        .filter(|piece| piece.content_mask.bounds.contains(&pixel))
+                        .count();
+                    assert_eq!(drawn, 1, "{x} {y}");
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn large_circles_shade_few_pixels_as_curves(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let side = ScaledPixels(222.);
+            let radii = Corners::all(ScaledPixels(111.));
+            let pieces = rounded_quad_pieces(window, size(side, side), radii, 0.);
+            let curved: f32 = pieces
+                .iter()
+                .filter(|piece| piece.corner_radii != Corners::default())
+                .map(|piece| {
+                    let size = piece.content_mask.bounds.size;
+                    size.width.0 * size.height.0
+                })
+                .sum();
+            assert!(curved < 0.25 * 222. * 222., "{curved}");
+        });
+    }
+
+    #[test]
+    fn shadows_end_where_they_no_longer_change_a_pixel() {
+        assert_eq!(Window::visible_blur_reach(0.), 0.);
+        let reaches = [0.01, 0.05, 0.15, 0.5, 1.].map(Window::visible_blur_reach);
+        assert!(reaches.is_sorted(), "{reaches:?}");
+        for (alpha, reach) in [0.01, 0.05, 0.15, 0.5].into_iter().zip(reaches) {
+            // The tail of a normal distribution, integrated numerically.
+            let tail: f32 = (0..6000)
+                .map(|step| reach + (step as f32 + 0.5) * 0.001)
+                .map(|x| 0.001 * (-0.5 * x * x).exp() / std::f32::consts::TAU.sqrt())
+                .sum();
+            assert!(alpha * tail * 255. < 0.5, "{alpha} {reach} {tail}");
         }
     }
 
