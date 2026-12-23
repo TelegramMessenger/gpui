@@ -5557,6 +5557,81 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn active_styles_end_when_parent_stops_mouse_up_in_capture(cx: &mut TestAppContext) {
+        struct Button {
+            capture_release: Rc<Cell<bool>>,
+            painted_active: Rc<Cell<bool>>,
+            clicks: Rc<Cell<usize>>,
+            draws: Rc<Cell<usize>>,
+        }
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let capture_release = self.capture_release.clone();
+                let painted_active = self.painted_active.clone();
+                let clicks = self.clicks.clone();
+                let draws = self.draws.clone();
+                div()
+                    .size(px(50.))
+                    .capture_any_mouse_up(move |_, _, cx| {
+                        if capture_release.get() {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(
+                        div()
+                            .id("button")
+                            .size_full()
+                            .active(|style| style.text_color(crate::red()))
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                            .child(canvas(
+                                |_, _, _| {},
+                                move |_, _, window, _| {
+                                    draws.set(draws.get() + 1);
+                                    painted_active.set(window.text_style().color == crate::red());
+                                },
+                            )),
+                    )
+            }
+        }
+
+        let capture_release = Rc::new(Cell::new(true));
+        let painted_active = Rc::new(Cell::new(false));
+        let clicks = Rc::new(Cell::new(0));
+        let draws = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| Button {
+            capture_release: capture_release.clone(),
+            painted_active: painted_active.clone(),
+            clicks: clicks.clone(),
+            draws: draws.clone(),
+        });
+        let position = point(px(10.), px(10.));
+        let idle_draws = draws.get();
+        cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+        assert!(painted_active.get());
+        let pressed_draws = draws.get();
+        assert_eq!(pressed_draws, idle_draws + 1);
+
+        cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+        assert_eq!(clicks.get(), 0);
+        assert!(!painted_active.get(), "the button stayed visually pressed");
+        assert_eq!(draws.get(), pressed_draws + 1);
+
+        cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+        assert_eq!(clicks.get(), 0);
+        assert_eq!(draws.get(), pressed_draws + 1);
+
+        capture_release.set(false);
+        cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+        assert!(painted_active.get());
+        assert_eq!(draws.get(), pressed_draws + 2);
+        cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+        assert_eq!(clicks.get(), 1);
+        assert!(!painted_active.get());
+        assert_eq!(draws.get(), pressed_draws + 3);
+    }
+
     struct ActiveStyleButton {
         enabled: bool,
         painted: Rc<Cell<(bool, bool)>>,

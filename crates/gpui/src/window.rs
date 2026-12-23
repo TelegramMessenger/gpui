@@ -8652,6 +8652,9 @@ impl Window {
             }
             self.secondary_drag_buttons
                 .retain(|button| *button != mouse_up.button);
+            if captured && !self.refreshing && !self.pressed_buttons.is_empty() {
+                self.refresh();
+            }
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
             // The preview is drawn outside the views, and drag-over styles notify theirs. A capture
             // listener that stopped the event may have kept it from them.
