@@ -78,28 +78,45 @@ impl Options {
         (self.scales.is_empty() || self.scales.contains(&variant.scale))
             && (self.backdrops.is_empty() || self.backdrops.contains(&variant.backdrop))
     }
+
+    fn select(&self, catalog: Vec<SceneSpec>) -> Result<Vec<(SceneSpec, Vec<Variant>)>> {
+        if let Some(name) = self.scenes.iter().find(|name| {
+            !catalog
+                .iter()
+                .any(|scene| scene.name.as_ref() == name.as_str())
+        }) {
+            bail!("no scene is named {name}");
+        }
+
+        let selected: Vec<(SceneSpec, Vec<Variant>)> = catalog
+            .into_iter()
+            .filter(|scene| self.includes_scene(scene))
+            .filter_map(|scene| {
+                let variants: Vec<Variant> = scene
+                    .variants
+                    .iter()
+                    .filter(|variant| self.includes_variant(variant))
+                    .collect();
+                (!variants.is_empty()).then_some((scene, variants))
+            })
+            .collect();
+        if selected.is_empty() {
+            bail!("no scene variants match the requested filters");
+        }
+        Ok(selected)
+    }
 }
 
 fn run() -> Result<()> {
     let options = Options::parse(std::env::args().skip(1))?;
-    let scenes: Vec<SceneSpec> = catalog()
-        .into_iter()
-        .filter(|scene| options.includes_scene(scene))
-        .collect();
-    if scenes.is_empty() {
-        bail!("no scene is named {}", options.scenes.join(" or "));
-    }
+    let selected = options.select(catalog())?;
     fs::create_dir_all(&options.out)
         .with_context(|| format!("creating {}", options.out.display()))?;
 
     let mut renderer = SceneRenderer::new()?;
     let mut images = Vec::new();
-    for scene in &scenes {
-        for variant in scene
-            .variants
-            .iter()
-            .filter(|variant| options.includes_variant(variant))
-        {
+    for (scene, variants) in &selected {
+        for &variant in variants {
             let rendered = renderer.render(scene, variant).with_context(|| {
                 format!(
                     "rendering {} at {} on {}",
@@ -127,7 +144,7 @@ fn run() -> Result<()> {
         platform: platform(),
         commit: std::env::var("GITHUB_SHA").ok(),
         runner: Runner::from_env(),
-        scenes: scenes.iter().map(describe).collect(),
+        scenes: selected.iter().map(|(scene, _)| describe(scene)).collect(),
         images,
     }
     .write(&options.out)
@@ -166,5 +183,57 @@ fn platform() -> Platform {
         arch: std::env::consts::ARCH.to_string(),
         renderer: renderer.to_string(),
         text_system: text_system.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Options {
+        Options::parse(args.iter().map(|arg| (*arg).to_string())).unwrap()
+    }
+
+    #[test]
+    fn unknown_scene_fails_alongside_known_scene() {
+        let options = parse(&["--scene", "text_shaping", "--scene", "missing"]);
+        let error = options.select(catalog()).unwrap_err();
+        assert_eq!(error.to_string(), "no scene is named missing");
+    }
+
+    #[test]
+    fn variant_filter_omits_unrendered_scenes() -> Result<()> {
+        let selected = parse(&[
+            "--scene",
+            "quad_corners",
+            "--scene",
+            "text_shaping",
+            "--backdrop",
+            "dark",
+        ])
+        .select(catalog())?;
+        let names: Vec<&str> = selected
+            .iter()
+            .map(|(scene, _)| scene.name.as_ref())
+            .collect();
+        assert_eq!(names, ["text_shaping"]);
+        assert!(!selected[0].1.is_empty());
+        assert!(
+            selected[0]
+                .1
+                .iter()
+                .all(|variant| variant.backdrop == Backdrop::Dark)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_matching_no_variants_fails() {
+        let options = parse(&["--scene", "quad_corners", "--backdrop", "dark"]);
+        let error = options.select(catalog()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "no scene variants match the requested filters"
+        );
     }
 }
