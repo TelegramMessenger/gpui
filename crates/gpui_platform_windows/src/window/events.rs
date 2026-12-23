@@ -205,6 +205,8 @@ impl WindowsWindowInner {
                 .callbacks
                 .request_frame
                 .set(Some(restore_from_minimized));
+            // The display may have changed while the window was minimized.
+            self.refit_fullscreen_window();
         }
 
         self.handle_size_change(should_resize_renderer);
@@ -1099,7 +1101,33 @@ impl WindowsWindowInner {
         }
     }
 
+    // Windows keeps a fullscreen window's size when the display under it changes resolution.
+    fn refit_fullscreen_window(self: &Rc<Self>) {
+        let this = self.clone();
+        self.resources
+            .executor
+            .spawn(async move {
+                // SAFETY: The window is not destroyed, so its HWND is live on this thread.
+                if this.destroyed.get()
+                    || !this.state.is_fullscreen()
+                    || unsafe { IsIconic(this.hwnd) }.as_bool()
+                {
+                    return;
+                }
+                // SAFETY: As above.
+                let monitor = unsafe { MonitorFromWindow(this.hwnd, MONITOR_DEFAULTTONEAREST) };
+                get_monitor_info(monitor)
+                    .and_then(|info| {
+                        this.state
+                            .place_rect(info.monitorInfo.rcMonitor, SWP_FRAMECHANGED)
+                    })
+                    .log_err();
+            })
+            .detach();
+    }
+
     fn handle_display_change_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
+        self.refit_fullscreen_window();
         let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
         if new_monitor.is_invalid() {
             log::error!("No monitor detected!");

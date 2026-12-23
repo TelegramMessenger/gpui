@@ -4622,6 +4622,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_display_change_refits_a_fullscreen_window() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, GetWindowRect, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPlacement, SetWindowPos,
+            ShowWindow, WINDOWPLACEMENT, WM_DISPLAYCHANGE,
+        };
+
+        let _desktop = private_desktop()?;
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let (monitor, open, restored) = inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let monitor = inner.state.display.get().physical_bounds();
+                // What covered the display before its resolution grew.
+                let outgrown = super::screen_rect(Bounds::new(
+                    monitor.origin,
+                    size(monitor.size.width / 2, monitor.size.height / 2),
+                ));
+                let window_bounds = || {
+                    let mut rect = super::RECT::default();
+                    // SAFETY: The test owns this live HWND, and `rect` is writable.
+                    unsafe { GetWindowRect(hwnd, &mut rect).unwrap() };
+                    super::rect_bounds(rect)
+                };
+
+                // SAFETY: The test owns this live HWND on its private desktop.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        outgrown.left,
+                        outgrown.top,
+                        outgrown.right - outgrown.left,
+                        outgrown.bottom - outgrown.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .unwrap();
+                    SendMessageW(hwnd, WM_DISPLAYCHANGE, None, None);
+                }
+                cx.foreground_executor().spawn(async {}).await;
+                let open = window_bounds();
+
+                // A minimized window comes back with the rect it had before.
+                // SAFETY: The test owns this live HWND, and `placement` outlives the calls.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                    let mut placement = WINDOWPLACEMENT {
+                        length: size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    GetWindowPlacement(hwnd, &mut placement).unwrap();
+                    placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+                    placement.rcNormalPosition = outgrown;
+                    SetWindowPlacement(hwnd, &placement).unwrap();
+                    SendMessageW(hwnd, WM_DISPLAYCHANGE, None, None);
+                }
+                cx.foreground_executor().spawn(async {}).await;
+                // SAFETY: The test owns this live HWND on its private desktop.
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                cx.foreground_executor().spawn(async {}).await;
+
+                (monitor, open, window_bounds())
+            },
+        )?;
+        assert_eq!(open, monitor, "while the window is open");
+        assert_eq!(restored, monitor, "after restoring from minimized");
+        Ok(())
+    }
+
+    #[test]
     fn bounds_that_overlap_a_display_are_accepted_when_their_center_is_outside()
     -> anyhow::Result<()> {
         use super::WindowsDisplay;
