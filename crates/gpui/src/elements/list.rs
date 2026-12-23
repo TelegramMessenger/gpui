@@ -531,6 +531,36 @@ impl ListState {
     /// Inform the list state that the items in `old_range` have been replaced
     /// by `count` new items that must be recalculated.
     pub fn splice(&self, old_range: Range<usize>, count: usize) {
+        if old_range.len() == 1 && count == 1 {
+            let state = &mut *self.0.borrow_mut();
+            if old_range.end <= state.items.summary().count {
+                state.focused_item.get_mut().containers.clear();
+                let replacement = ListItem::Unmeasured {
+                    size_hint: state.item_height_hint.map(|height| size(px(0.), height)),
+                    focus_handle: None,
+                };
+                replace_item(&mut state.items, old_range.start, replacement);
+                let overdraw_text = state.overdraw_text.get_mut();
+                if !overdraw_text.is_empty() {
+                    overdraw_text.remove(&old_range.start);
+                }
+                state.measuring_behavior.reset();
+                if let Some(anchor) = state.scroll_anchor.as_mut() {
+                    if anchor.provisional && old_range.start <= anchor.position.item_ix {
+                        anchor.provisional = false;
+                        anchor.pending = None;
+                    }
+                    if old_range.start == anchor.position.item_ix {
+                        anchor.position = ListOffset {
+                            item_ix: old_range.start,
+                            offset_in_item: px(0.),
+                        };
+                        anchor.pending = None;
+                    }
+                }
+                return;
+            }
+        }
         self.splice_focusable(old_range, (0..count).map(|_| None))
     }
 
@@ -565,20 +595,22 @@ impl ListState {
             state.items = replace_item_range(&state.items, old_range.clone(), replacements);
         }
         let overdraw_text = state.overdraw_text.get_mut();
-        if old_range.len() == 1 && spliced_count == 1 {
-            overdraw_text.remove(&old_range.start);
-        } else {
-            *overdraw_text = overdraw_text
-                .drain()
-                .filter(|(ix, _)| !old_range.contains(ix))
-                .map(|(ix, text)| {
-                    if ix < old_range.start {
-                        (ix, text)
-                    } else {
-                        (ix - old_range.len() + spliced_count, text)
-                    }
-                })
-                .collect();
+        if !overdraw_text.is_empty() {
+            if old_range.len() == 1 && spliced_count == 1 {
+                overdraw_text.remove(&old_range.start);
+            } else {
+                *overdraw_text = overdraw_text
+                    .drain()
+                    .filter(|(ix, _)| !old_range.contains(ix))
+                    .map(|(ix, text)| {
+                        if ix < old_range.start {
+                            (ix, text)
+                        } else {
+                            (ix - old_range.len() + spliced_count, text)
+                        }
+                    })
+                    .collect();
+            }
         }
         if spliced_count > 0 {
             state.measuring_behavior.reset();
@@ -1009,20 +1041,11 @@ fn proportional_scroll(items: &SumTree<ListItem>, position: &ListOffset) -> Opti
 }
 
 fn replace_item(items: &mut SumTree<ListItem>, index: usize, replacement: ListItem) {
-    // Streaming replies repeatedly replace the last row. Other rows only need a
-    // split after the row, so neither case needs a separate tree for the new item.
-    let replace = |item: &mut ListItem| *item = replacement;
-    if index + 1 == items.summary().count {
-        items.update_last(replace, ());
-    } else {
-        *items = {
-            let mut cursor = items.cursor::<Count>(());
-            let mut prefix = cursor.slice(&Count(index + 1), Bias::Right);
-            prefix.update_last(replace, ());
-            prefix.append(cursor.suffix(), ());
-            prefix
-        };
-    }
+    // Update the target item in place when the tree is uniquely owned instead of
+    // slicing, updating the prefix, and re-appending the suffix.
+    let updated =
+        items.update_by::<Count, _, _>(&Count(index), Bias::Right, |item| *item = replacement, ());
+    debug_assert!(updated.is_some());
 }
 
 fn replace_item_range(
@@ -7707,5 +7730,42 @@ mod test {
             &remeasured.shared_focus_handle().unwrap()
         ));
         assert!(state.0.borrow().items.summary().has_focus_handles);
+    }
+
+    #[gpui::test]
+    fn single_row_splice_updates_summary_across_positions(cx: &mut TestAppContext) {
+        let focus = cx.update(|cx| cx.focus_handle());
+        let state = ListState::new(200, super::ListAlignment::Top, px(0.))
+            .with_uniform_item_height(px(20.));
+        state.splice_focusable(50..51, [Some(focus.clone())]);
+        assert!(state.0.borrow().items.summary().has_focus_handles);
+
+        // Replace measured rows at start, middle, and end.
+        for index in [0usize, 50, 100, 199] {
+            let measured = super::ListItem::Measured {
+                size: size(px(100.), px(40.)),
+                focus_handle: (index == 50).then(|| Rc::new(focus.clone())),
+            };
+            super::replace_item(&mut state.0.borrow_mut().items, index, measured);
+        }
+        assert_eq!(
+            state.0.borrow().items.summary().height,
+            px(196. * 20. + 4. * 40.)
+        );
+        assert_eq!(state.0.borrow().items.summary().count, 200);
+
+        // Single-row splice resets height to uniform hint and drops focus handle.
+        state.splice(50..51, 1);
+        assert!(!state.0.borrow().items.summary().has_focus_handles);
+        assert_eq!(
+            state.0.borrow().items.summary().height,
+            px(197. * 20. + 3. * 40.)
+        );
+
+        state.splice(0..1, 1);
+        state.splice(100..101, 1);
+        state.splice(199..200, 1);
+        assert_eq!(state.0.borrow().items.summary().height, px(200. * 20.));
+        assert_eq!(state.item_count(), 200);
     }
 }
