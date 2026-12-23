@@ -573,9 +573,7 @@ impl AtlasBackend for WgpuAtlasTextures {
                 self.changes.add_texture(id);
                 self.dropped_textures = true;
                 self.dropped_texture_count = self.dropped_texture_count.wrapping_add(1);
-                self.storage[id.kind]
-                    .free_list
-                    .push(texture.id.index as usize);
+                self.storage.release_slot(id);
                 if self.pending_upload_bytes > 0 {
                     self.released_texture_bytes = self
                         .released_texture_bytes
@@ -614,11 +612,11 @@ impl WgpuAtlasTextures {
         }
         let dedicated = is_dedicated_size(size);
         if !dedicated {
-            let textures = &mut self.storage[texture_kind];
-
-            if let Some(allocated) = textures
+            let end = self.storage.packed_end[texture_kind as usize];
+            if let Some(allocated) = self.storage[texture_kind].textures[..end]
                 .iter_mut()
                 .rev()
+                .flatten()
                 .filter(|texture| !texture.dedicated && texture.is_image == is_image)
                 .find_map(|texture| texture.allocate(size))
             {
@@ -637,8 +635,9 @@ impl WgpuAtlasTextures {
         tile_size: Size<DevicePixels>,
     ) -> Size<DevicePixels> {
         let tile_width = tile_size.width;
-        let mut pages = self.storage[kind]
-            .textures
+        let end = self.storage.packed_end[kind as usize];
+        let packed = &self.storage[kind].textures[..end];
+        let mut pages = packed
             .iter()
             .flatten()
             .filter(|texture| !texture.dedicated && texture.is_image == is_image);
@@ -674,8 +673,7 @@ impl WgpuAtlasTextures {
             };
         }
         if is_image
-            && self.storage[kind]
-                .textures
+            && packed
                 .iter()
                 .flatten()
                 .any(|texture| texture.is_image && texture.only_tile_size == Some(tile_size))
@@ -743,14 +741,19 @@ impl WgpuAtlasTextures {
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let index = self.storage[kind].free_list.pop();
+        let slot = index.unwrap_or(self.storage[kind].textures.len());
+        if !dedicated {
+            let end = &mut self.storage.packed_end[kind as usize];
+            *end = (*end).max(slot + 1);
+        }
         let texture_list = &mut self.storage[kind];
-        let index = texture_list.free_list.pop();
         let generation = self.next_texture_generation;
         self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
 
         let atlas_texture = WgpuAtlasTexture {
             id: AtlasTextureId {
-                index: index.unwrap_or(texture_list.textures.len()) as u32,
+                index: slot as u32,
                 kind,
             },
             generation,
@@ -1469,6 +1472,7 @@ impl ShelfUploadStaging {
 
 #[derive(Default)]
 struct WgpuAtlasStorage {
+    packed_end: [usize; 3],
     monochrome_textures: AtlasTextureList<WgpuAtlasTexture>,
     subpixel_textures: AtlasTextureList<WgpuAtlasTexture>,
     polychrome_textures: AtlasTextureList<WgpuAtlasTexture>,
@@ -1496,6 +1500,18 @@ impl ops::IndexMut<AtlasTextureKind> for WgpuAtlasStorage {
 }
 
 impl WgpuAtlasStorage {
+    fn release_slot(&mut self, id: AtlasTextureId) {
+        let index = id.index as usize;
+        self[id.kind].free_list.push(index);
+        if self.packed_end[id.kind as usize] == index + 1 {
+            let slots = &self[id.kind].textures[..index];
+            self.packed_end[id.kind as usize] = slots
+                .iter()
+                .rposition(|slot| slot.as_ref().is_some_and(|texture| !texture.dedicated))
+                .map_or(0, |index| index + 1);
+        }
+    }
+
     fn get(&self, id: AtlasTextureId) -> Option<&WgpuAtlasTexture> {
         self[id.kind]
             .textures
@@ -2215,6 +2231,51 @@ mod tests {
         atlas.clear();
         assert!(atlas.take_glyphs_invalidated());
         assert!(!atlas.take_glyphs_invalidated());
+        Ok(())
+    }
+
+    #[test]
+    fn packed_search_follows_reused_slots_past_dedicated_images() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let kind = AtlasTextureKind::Polychrome;
+        let extent = |w, h| gpui::size(DevicePixels(w), DevicePixels(h));
+        let page = extent(512, 512);
+        let wide = extent(640, 8);
+        let key = |id| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            })
+        };
+        let add = |id, size: Size<DevicePixels>| {
+            let bytes = (size.width.0 * size.height.0 * 4) as usize;
+            atlas
+                .get_or_insert_with(key(id), &mut || {
+                    Ok(Some((size, Cow::Owned(vec![64; bytes]))))
+                })?
+                .context("missing tile")
+        };
+        let end = || atlas.state.borrow().backend.storage.packed_end[kind as usize];
+        let first = add(1, page)?;
+        assert_eq!(add(2, page)?.texture_id, first.texture_id);
+        let middle = add(3, wide)?;
+        assert_eq!(end(), 1);
+        let last = add(4, page)?;
+        assert_eq!(end(), 3);
+        atlas.remove(&key(4));
+        assert_eq!(end(), 1);
+        assert_eq!(add(5, wide)?.texture_id, last.texture_id);
+        assert_eq!(end(), 1);
+        atlas.remove(&key(3));
+        assert_eq!(add(6, page)?.texture_id, middle.texture_id);
+        assert_eq!(end(), 2);
+        atlas.remove(&key(2));
+        assert_eq!(add(7, page)?.texture_id, middle.texture_id);
+        atlas.clear();
+        assert_eq!(end(), 0);
+        assert_eq!(add(8, wide)?.texture_id, first.texture_id);
+        assert_eq!(end(), 0);
         Ok(())
     }
 
