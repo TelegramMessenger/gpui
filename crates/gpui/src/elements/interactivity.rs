@@ -2494,7 +2494,9 @@ impl Interactivity {
             let result = window.with_text_style(style.text_style().cloned(), |window| {
                 window.with_content_clip(
                     // Учитываем точные края рамки при проверке попадания указателя.
-                    window.overflow_clip(bounds, style),
+                    window
+                        .overflow_clip(bounds, style)
+                        .map(|clip| clip.align_device_pixel_edges(window.scale_factor())),
                     |window| {
                         let hitbox = if this.should_insert_hitbox(style, window, cx) {
                             let recorded =
@@ -5344,6 +5346,65 @@ mod tests {
             }
             window.simulate_click(point(px(50.), px(50.)), Modifiers::default());
             assert_eq!(clicks.get(), 1);
+        }
+    }
+
+    #[gpui::test]
+    fn clipped_button_stops_at_the_painted_edge_at_fractional_scale(cx: &mut TestAppContext) {
+        struct View {
+            clicks: Rc<Cell<usize>>,
+            hovered: Rc<Cell<bool>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let hovered = self.hovered.clone();
+                div().size_full().pt(px(5.)).child(
+                    div().size(px(45.)).p(px(7.)).overflow_hidden().child(
+                        div()
+                            .id("button")
+                            .size(px(80.))
+                            .bg(crate::blue())
+                            .on_hover(move |value, _, _| hovered.set(*value))
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                    ),
+                )
+            }
+        }
+
+        let scale = 1.2;
+        let clicks = Rc::new(Cell::new(0));
+        let hovered = Rc::new(Cell::new(false));
+        let (_, cx) = cx.add_window_view(|_, _| View {
+            clicks: clicks.clone(),
+            hovered: hovered.clone(),
+        });
+        let edge = cx.update(|window, app| {
+            window.set_scale_factor(scale);
+            window.draw(app).clear(app);
+            let blue = crate::Background::from(crate::blue());
+            let button = window
+                .painted_quads()
+                .into_iter()
+                .find(|quad| quad.background == blue)
+                .unwrap();
+            let edge = button.content_mask.bounds.bottom();
+            assert_eq!(edge, ScaledPixels(60.));
+            assert!(button.bounds.bottom() > edge);
+            edge.0
+        });
+
+        for (y, expected) in [(edge - 0.5, true), (edge, false), (edge + 0.5, false)] {
+            let position = point(px(20.), px(y / scale));
+            let previous_clicks = clicks.get();
+            cx.simulate_mouse_move(position, None, Modifiers::none());
+            cx.simulate_click(position, Modifiers::none());
+            assert_eq!(
+                (clicks.get() - previous_clicks, hovered.get()),
+                (usize::from(expected), expected),
+                "device y={y}",
+            );
         }
     }
 

@@ -112,6 +112,7 @@ use self::a11y::ROOT_NODE_ID;
 use crate::util::{
     ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
+    scale_to_device_pixels,
 };
 pub use prompts::*;
 
@@ -739,6 +740,18 @@ impl ClipBounds {
         ContentMask {
             bounds: Bounds::from_corners(self.min, self.max),
         }
+    }
+
+    pub(crate) fn align_device_pixel_edges(self, scale: f32) -> Self {
+        let align = |edge: Pixels| {
+            let device = scale_to_device_pixels(edge.0, scale);
+            if device == device.trunc() {
+                px(device / scale)
+            } else {
+                edge
+            }
+        };
+        Self::new(self.min.map(align), self.max.map(align))
     }
 
     pub(crate) fn intersect(self, other: Self) -> Self {
