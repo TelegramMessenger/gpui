@@ -81,6 +81,49 @@ Focus changes when:
   your own Tab and Shift-Tab bindings.
 - **You blur.** `window.blur(cx)` leaves the window with no focused element.
 
+## Nest tab groups {#nest-tab-groups}
+
+Use `.tab_group()` to give a section a single position in its parent's tab
+order. Within each group, smaller indices come first. A nested group's index
+positions it among its siblings. Call `.tab_stop(false)` after setting a
+group's index to skip the container itself.
+
+This preferences panel uses element-owned focus. Each labeled stop has a
+stable ID, and `.tab_index(...)` makes it a tab stop.
+
+```rust
+use gpui::{div, prelude::*};
+
+fn preferences() -> impl IntoElement {
+    let stop = |id, label, index| div().id(id).tab_index(index).child(label);
+
+    div()
+        .child(stop("profile", "Profile", 0))
+        .child(
+            div()
+                .id("settings")
+                .tab_group()
+                .tab_index(10)
+                .tab_stop(false)
+                .child(stop("notifications", "Notifications", 2))
+                .child(
+                    div()
+                        .id("email")
+                        .tab_group()
+                        .tab_index(1)
+                        .tab_stop(false)
+                        .child(stop("daily-digest", "Daily digest", 40))
+                        .child(stop("mentions", "Mentions", 30)),
+                ),
+        )
+        .child(stop("save", "Save", 20))
+}
+```
+
+With the bindings described above and no element focused, Tab visits
+**Profile → Mentions → Daily digest → Notifications → Save**,
+then returns to **Profile**. Shift-Tab walks the same order in reverse.
+
 ## Check and observe focus {#check-focus}
 
 While rendering or painting, ask a handle about focus to style the element:
