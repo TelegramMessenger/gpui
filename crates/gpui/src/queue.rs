@@ -39,51 +39,49 @@ struct PriorityQueueState<T> {
 
 impl<T> PriorityQueueState<T> {
     fn send(&self, priority: Priority, item: T) -> Result<(), SendError<T>> {
-        if self
-            .receiver_count
-            .load(std::sync::atomic::Ordering::Relaxed)
-            == 0
-        {
-            return Err(SendError(item));
-        }
-
-        let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::push(&mut queues, priority, item);
-        self.condvar.notify_one();
-        Ok(())
+        let queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        self.push(queues, priority, item)
     }
 
     fn spin_send(&self, priority: Priority, item: T) -> Result<(), SendError<T>> {
-        if self
-            .receiver_count
-            .load(std::sync::atomic::Ordering::Relaxed)
-            == 0
-        {
-            return Err(SendError(item));
-        }
-
-        let mut queues = loop {
+        let queues = loop {
             match self.queues.try_lock() {
                 Ok(guard) => break guard,
                 Err(TryLockError::Poisoned(error)) => break error.into_inner(),
                 Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
             }
         };
-        Self::push(&mut queues, priority, item);
-        self.condvar.notify_one();
-        Ok(())
+        self.push(queues, priority, item)
     }
 
-    fn push(queues: &mut PriorityQueues<T>, priority: Priority, item: T) {
+    fn push(
+        &self,
+        mut queues: MutexGuard<'_, PriorityQueues<T>>,
+        priority: Priority,
+        item: T,
+    ) -> Result<(), SendError<T>> {
+        if self
+            .receiver_count
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            return Err(SendError(item));
+        }
+
         match priority {
             #[allow(deprecated)]
-            Priority::RealtimeAudio => unreachable!(
-                "Realtime audio priority runs on a dedicated thread and is never queued"
-            ),
+            Priority::RealtimeAudio => {
+                drop(queues);
+                unreachable!(
+                    "Realtime audio priority runs on a dedicated thread and is never queued"
+                )
+            }
             Priority::High => queues.high_priority.push_back(item),
             Priority::Medium => queues.medium_priority.push_back(item),
             Priority::Low => queues.low_priority.push_back(item),
         };
+        self.condvar.notify_one();
+        Ok(())
     }
 
     fn recv<'a>(&'a self) -> Result<MutexGuard<'a, PriorityQueues<T>>, RecvError> {
@@ -388,9 +386,25 @@ impl<T> PriorityQueueReceiver<T> {
 
 impl<T> Drop for PriorityQueueReceiver<T> {
     fn drop(&mut self) {
-        self.state
+        let previous = self
+            .state
             .receiver_count
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if previous == 1 {
+            let mut queues = self
+                .state
+                .queues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let pending = (
+                std::mem::take(&mut queues.high_priority),
+                std::mem::take(&mut queues.medium_priority),
+                std::mem::take(&mut queues.low_priority),
+            );
+            // Dropping an item can send to this same queue.
+            drop(queues);
+            drop(pending);
+        }
     }
 }
 
@@ -431,6 +445,45 @@ mod tests {
     use gpui_util::collections::FxHashSet;
 
     use super::*;
+
+    #[test]
+    fn last_receiver_releases_queued_items() {
+        let (sender, receiver) = PriorityQueueReceiver::new();
+        let items = [Priority::High, Priority::Medium, Priority::Low].map(|priority| {
+            let item = Arc::new(());
+            sender.send(priority, item.clone()).unwrap();
+            item
+        });
+        let last = receiver.clone();
+        drop(receiver);
+        assert_eq!(last.len(), 3);
+        drop(last);
+        for item in items {
+            assert_eq!(Arc::strong_count(&item), 1);
+            let SendError(returned) = sender.send(Priority::High, item.clone()).unwrap_err();
+            assert!(Arc::ptr_eq(&returned, &item));
+            let SendError(returned) = sender.spin_send(Priority::Low, returned).unwrap_err();
+            assert!(Arc::ptr_eq(&returned, &item));
+        }
+        assert!(sender.state.queues.lock().unwrap().is_empty());
+
+        struct Reenter(Arc<PriorityQueueSender<Option<Reenter>>>);
+
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                assert!(self.0.state.queues.try_lock().is_ok());
+                assert!(self.0.send(Priority::High, None).is_err());
+                assert!(self.0.spin_send(Priority::Low, None).is_err());
+            }
+        }
+
+        let (sender, receiver) = PriorityQueueReceiver::new();
+        let sender = Arc::new(sender);
+        let item = Reenter(sender.clone());
+        assert!(sender.send(Priority::Medium, Some(item)).is_ok());
+        drop(receiver);
+        assert_eq!(Arc::strong_count(&sender), 1);
+    }
 
     #[test]
     fn drained_try_iter_leaves_later_items_for_other_receivers() {
