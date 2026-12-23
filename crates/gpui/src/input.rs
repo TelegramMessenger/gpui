@@ -566,6 +566,7 @@ mod tests {
             selection: 4..4,
             marked: None,
             editable: None,
+            units_read: 0,
         });
         let view = window.root(cx).unwrap();
         let mut test_window = cx.platform().expect_window(window.into());
@@ -616,6 +617,7 @@ mod tests {
             selection: 2..2,
             marked: None,
             editable: None,
+            units_read: 0,
         });
         let view = window.root(cx).unwrap();
         let focus_handle = view.read_with(cx, |view, _| view.focus_handle.clone());
@@ -650,6 +652,7 @@ mod tests {
             selection: 2..3,
             marked: None,
             editable: None,
+            units_read: 0,
         });
         let view = window.root(cx).unwrap();
         let mut test_window = cx.platform().expect_window(window.into());
@@ -675,6 +678,7 @@ mod tests {
             selection: 4..4,
             marked: None,
             editable: Some(1..5),
+            units_read: 0,
         });
         let view = window.root(cx).unwrap();
         let mut test_window = cx.platform().expect_window(window.into());
@@ -713,6 +717,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn surrounding_text_does_not_read_selections_over_the_limit(cx: &mut TestAppContext) {
+        let (view, mut handler) = bounded_text_input(cx);
+        view.update(cx, |view, _| {
+            view.text = "aé😀日b".repeat(100);
+            view.editable = None;
+        });
+        // The third unit of each copy is inside the emoji.
+        for end in (0..=600).filter(|end| end % 6 != 3) {
+            let selected = view.update(cx, |view, _| {
+                view.selection = 0..end;
+                view.slice(0..end)
+            });
+            for limit in [0, 1, 10, 64, 700] {
+                view.update(cx, |view, _| view.units_read = 0);
+                let surrounding = handler.surrounding_text(limit);
+                assert_eq!(surrounding.is_some(), selected.len() <= limit);
+                if let Some((text, caret, anchor)) = surrounding {
+                    assert_eq!((&text[..caret], anchor), (selected.as_str(), 0));
+                }
+                view.read_with(cx, |view, _| assert!(view.units_read <= 2 * limit));
+            }
+        }
+    }
+
+    #[gpui::test]
     fn replacing_surrounding_text_preserves_adjacent_fields(cx: &mut TestAppContext) {
         let (view, mut handler) = bounded_text_input(cx);
         view.update(cx, |view, _| view.marked = Some(2..4));
@@ -740,6 +769,7 @@ mod tests {
         selection: Range<usize>,
         marked: Option<Range<usize>>,
         editable: Option<Range<usize>>,
+        units_read: usize,
     }
 
     impl TextTestView {
@@ -777,6 +807,7 @@ mod tests {
             _: &mut Window,
             _: &mut Context<Self>,
         ) -> Option<String> {
+            self.units_read += range.len();
             Some(self.slice(range))
         }
 

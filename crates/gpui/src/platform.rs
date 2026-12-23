@@ -2743,6 +2743,9 @@ impl PlatformInputHandler {
         let bounds = self.surrounding_text_bounds(&selection.range, around, None)?;
         let selected = if marked.is_some() {
             String::new()
+        } else if around.len() > limit {
+            // Each UTF-16 unit takes at least one byte in UTF-8, so the selection can't fit.
+            return None;
         } else {
             self.surrounding_text_slice(around.clone(), &bounds)?
         };
