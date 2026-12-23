@@ -5,6 +5,37 @@ use gpui::{
 };
 use std::{fmt, hint::black_box, rc::Rc, sync::Arc};
 
+#[gpui::bench(inputs = ["short", "paragraph", "long", "cyrillic"], input_name = "growing", group = "LineLayout")]
+fn growing(case: &&str, cx: &mut BenchAppContext) {
+    let system = cx.read(|app| app.text_system().clone());
+    let (word, initial) = match *case {
+        "short" => ("hello ", 1),
+        "paragraph" => ("hello ", 128),
+        "long" => ("hello ", 1024),
+        "cyrillic" => ("привет ", 128),
+        _ => unreachable!(),
+    };
+    let versions = (0..32)
+        .map(|added| {
+            let text = SharedString::from(word.repeat(initial + added));
+            let runs = [TextRun {
+                len: text.len(),
+                font: font("Arial"),
+                ..Default::default()
+            }];
+            (text, runs)
+        })
+        .collect::<Vec<_>>();
+    let grow = || {
+        let window = WindowTextSystem::new(system.clone());
+        for (text, runs) in &versions {
+            black_box(window.layout_line(text, px(14.), runs, None));
+        }
+    };
+    grow();
+    cx.bench_iter(|_| grow());
+}
+
 #[gpui::bench(inputs = ["plain", "wrapped"], input_name = "hits", group = "LineLayout")]
 fn cache_hits(case: &&str, cx: &mut BenchAppContext) {
     let system = cx.read(|app| app.text_system().clone());
@@ -1020,6 +1051,7 @@ gpui::bench_group!(
     benches,
     cache_hits,
     hard_lines,
+    growing,
     replay_labels,
     redraw_labels,
     reflow,

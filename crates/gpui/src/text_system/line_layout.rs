@@ -1001,30 +1001,59 @@ impl LineLayout {
             return None;
         }
 
-        let mut runs = Vec::<ShapedRun>::with_capacity(self.runs.len() + tail.runs.len());
-        for run in &self.runs {
-            let end = run.glyphs.partition_point(|glyph| glyph.index < join);
-            if end > 0 {
-                runs.push(ShapedRun {
-                    font_id: run.font_id,
-                    glyphs: ShapedGlyphs::from_vec(run.glyphs[..end].to_vec()),
+        let mut runs = Vec::with_capacity(self.runs.len() + tail.runs.len());
+        let mut prefix = self
+            .runs
+            .iter()
+            .filter_map(|run| {
+                let end = run.glyphs.partition_point(|glyph| glyph.index < join);
+                (end > 0).then_some((run, end))
+            })
+            .peekable();
+        let suffix = tail.runs.iter().filter_map(|run| {
+            let start = run.glyphs.partition_point(|glyph| glyph.index < tail_join);
+            (start < run.glyphs.len()).then_some((run.font_id, &run.glyphs[start..]))
+        });
+        while let Some((run, end)) = prefix.next() {
+            let extra = if prefix.peek().is_none() {
+                suffix
+                    .clone()
+                    .take_while(|(font, _)| *font == run.font_id)
+                    .map(|(_, part)| part.len())
+                    .sum()
+            } else {
+                0
+            };
+            let mut glyphs = ShapedGlyphs::with_capacity(end + extra);
+            glyphs.glyphs.extend_from_slice(&run.glyphs[..end]);
+            glyphs.order = GlyphIndexOrder::between(run.glyphs[0].index, run.glyphs[end - 1].index);
+            if run.glyphs.position_order == GlyphPositionOrder::Unordered {
+                glyphs.refresh_position_order();
+            }
+            runs.push(ShapedRun {
+                font_id: run.font_id,
+                glyphs,
+            });
+        }
+        for (font_id, part) in suffix {
+            let run = match runs.last_mut() {
+                Some(last) if last.font_id == font_id => last,
+                _ => runs.push_mut(ShapedRun {
+                    font_id,
+                    glyphs: ShapedGlyphs::with_capacity(part.len()),
+                }),
+            };
+            let glyphs = &mut run.glyphs;
+            for glyph in part {
+                glyphs.push(ShapedGlyph {
+                    index: glyph.index + tail_start,
+                    position: point(glyph.position.x + offset, glyph.position.y),
+                    ..*glyph
                 });
             }
-        }
-        for run in &tail.runs {
-            let start = run.glyphs.partition_point(|glyph| glyph.index < tail_join);
-            if start == run.glyphs.len() {
-                continue;
-            }
-            let mut glyphs = ShapedGlyphs::from_vec(run.glyphs[start..].to_vec());
-            glyphs.translate(tail_start, offset);
-            match runs.last_mut() {
-                Some(last) if last.font_id == run.font_id => last.glyphs.append(&mut glyphs),
-                _ => runs.push(ShapedRun {
-                    font_id: run.font_id,
-                    glyphs,
-                }),
-            }
+            glyphs.position_order = glyphs
+                .position_order
+                .combine(ShapedGlyphs::classify_positions(part));
         }
         // A font that is no longer in the line may be the one that made it this tall.
         self.runs
@@ -5447,6 +5476,102 @@ mod tests {
             index,
             is_emoji: false,
         }
+    }
+
+    #[test]
+    fn continued_line_does_not_double_its_glyph_capacity() {
+        let line = make_layout((0..1024).map(|i| glyph_at(i as f32, i)).collect());
+        let mut tail = make_layout((0..80).map(|i| glyph_at(i as f32, i)).collect());
+        tail.len = 80;
+        tail.width = px(80.);
+        let joined = line.continued_by(&tail, 960, 1008).unwrap();
+        assert_eq!(joined.len, 1040);
+        assert_eq!(joined.width, px(1040.));
+        assert_eq!(joined.runs.len(), 1);
+        let glyphs = &joined.runs[0].glyphs;
+        assert_eq!(glyphs.len(), 1040);
+        for (i, glyph) in glyphs.iter().enumerate() {
+            assert_eq!(glyph.index, i);
+            assert_eq!(glyph.position, point(px(i as f32), px(0.)));
+        }
+        assert_eq!(glyphs.glyphs.capacity(), glyphs.len());
+    }
+
+    #[test]
+    fn continued_line_keeps_old_run_breaks_and_coalesces_new_glyphs() {
+        let run = |font_id: usize, start: usize, end: usize| ShapedRun {
+            font_id: FontId(font_id),
+            glyphs: ShapedGlyphs::from_vec((start..end).map(|i| glyph_at(i as f32, i)).collect()),
+        };
+        let old = LineLayout {
+            runs: vec![run(0, 0, 4), run(0, 4, 12), run(1, 12, 12)],
+            ..Default::default()
+        };
+        let tail = LineLayout {
+            len: 8,
+            runs: vec![
+                run(0, 0, 3),
+                run(0, 3, 5),
+                run(1, 5, 5),
+                run(0, 5, 6),
+                run(1, 6, 8),
+            ],
+            ..Default::default()
+        };
+        let joined = old.continued_by(&tail, 6, 9).unwrap();
+        assert_eq!(joined.runs.len(), 3);
+        assert_eq!(joined.runs[0].glyphs.len(), 4);
+        assert_eq!(joined.runs[1].glyphs.len(), 8);
+        assert_eq!(joined.runs[1].glyphs.glyphs.capacity(), 8);
+        assert_eq!(joined.runs[2].font_id, FontId(1));
+        assert_eq!(joined.runs[2].glyphs.len(), 2);
+        for (i, glyph) in joined
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .enumerate()
+        {
+            assert_eq!(glyph.index, i);
+            assert_eq!(glyph.position, point(px(i as f32), px(0.)));
+        }
+    }
+
+    #[test]
+    fn continued_line_rechecks_order_after_cutting_off_the_tail() {
+        let mut old = make_layout(vec![
+            glyph_at(0., 0),
+            glyph_at(2., 0),
+            glyph_at(10., 2),
+            glyph_at(20., 3),
+            glyph_at(9., 4),
+        ]);
+        let mut tail = make_layout(vec![glyph_at(0., 0), glyph_at(10., 1), glyph_at(20., 2)]);
+        let joined = old.continued_by(&tail, 2, 3).unwrap();
+        let glyphs = &joined.runs[0].glyphs;
+        assert_eq!(glyphs.position_order, GlyphPositionOrder::NonDecreasing);
+        assert_eq!(glyphs.order, GlyphIndexOrder::Ascending);
+        assert_eq!(glyphs.last().unwrap().index, 4);
+        tail.runs[0].glyphs.push(glyph_at(18., 2));
+        let joined = old.continued_by(&tail, 2, 3).unwrap();
+        assert_eq!(
+            joined.runs[0].glyphs.position_order,
+            GlyphPositionOrder::Unordered
+        );
+        old.runs[0].glyphs = ShapedGlyphs::from_vec(vec![
+            glyph_at(2., 0),
+            glyph_at(0., 0),
+            glyph_at(10., 2),
+            glyph_at(20., 3),
+        ]);
+        let joined = old
+            .continued_by(&make_layout(vec![glyph_at(0., 0), glyph_at(10., 1)]), 2, 3)
+            .unwrap();
+        assert_eq!(
+            joined.runs[0].glyphs.position_order,
+            GlyphPositionOrder::Unordered
+        );
+        tail.runs[0].font_id = FontId(1);
+        assert!(old.continued_by(&tail, 2, 3).is_none());
     }
 
     #[test]
