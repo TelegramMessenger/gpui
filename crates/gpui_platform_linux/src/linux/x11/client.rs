@@ -47,7 +47,7 @@ use super::{
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
-    pressed_button_from_mask, xcb_flush,
+    pressed_button_from_mask, rewrite_message, xcb_flush,
 };
 
 use crate::linux::{
@@ -872,7 +872,7 @@ impl X11Client {
                 break;
             }
 
-            for event in events.into_iter() {
+            for mut event in events.into_iter() {
                 let mut state = self.0.borrow_mut();
                 if !state.has_xim() {
                     drop(state);
@@ -886,6 +886,12 @@ impl X11Client {
                 let xim_connected = xim_handler.connected;
                 drop(state);
 
+                if let Event::ClientMessage(message) = &mut event {
+                    let state = self.0.borrow();
+                    if message.type_ == state.atoms._XIM_PROTOCOL {
+                        rewrite_message(message, &state.xcb_connection).log_err();
+                    }
+                }
                 let xim_filtered = ximc.filter_event(&event, &mut xim_handler);
                 let xim_callback_event = xim_handler.last_callback_event.take();
 
