@@ -115,6 +115,37 @@ try {
         await tests.default();
         tests.test_missing_glyph_notifications();
     })()`);
+    // Browsers copy PNG only, so GPUI converts other images. If that fails, it copies the text.
+    const copies = await evaluate(`(async () => {
+        const tests = await import("/font-fallback-test.js");
+        const canvas = new OffscreenCanvas(3, 2);
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+        context.fillStyle = "#f00";
+        context.fillRect(0, 0, 3, 2);
+        const images = await Promise.all(
+            ["image/png", "image/webp"].map(type => canvas.convertToBlob({ type })),
+        );
+        const copies = [];
+        for (const image of [...images, new Blob(["no image"], { type: "image/webp" })]) {
+            const copy = new Promise(resolve => {
+                navigator.clipboard.write = async ([item]) => {
+                    const blob = await item.getType("image/png");
+                    const bitmap = await createImageBitmap(blob);
+                    context.clearRect(0, 0, 3, 2);
+                    context.drawImage(bitmap, 0, 0);
+                    const text = await (await item.getType("text/plain")).text();
+                    const pixel = context.getImageData(2, 1, 1, 1).data;
+                    resolve([text, blob.type, bitmap.width, bitmap.height, ...pixel]);
+                };
+                navigator.clipboard.writeText = async text => resolve([text]);
+            });
+            tests.copy_image(image.type, new Uint8Array(await image.arrayBuffer()), "red");
+            copies.push(await copy);
+        }
+        return copies;
+    })()`);
+    const red = ["red", "image/png", 3, 2, 255, 0, 0, 255];
+    assert.deepEqual(copies, [red, red, ["red"]]);
     await evaluate("canvasCalls.length = 0");
     await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
     // Read GPUI's buffer through its Copy action without changing the system clipboard.

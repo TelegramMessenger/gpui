@@ -12,10 +12,10 @@ use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardImagePreferences, ClipboardItem,
-    ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor, GestureTuning,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, WindowAppearance, WindowKind,
-    WindowParams, popup::PopupNotSupportedError,
+    ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor, GestureTuning, Image,
+    ImageFormat, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task,
+    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -631,17 +631,37 @@ impl Platform for WebPlatform {
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        if let Some(text) = item.text()
-            && let Some(window) = web_sys::window()
-        {
-            let Some(clipboard) = browser_clipboard(&window.navigator()) else {
-                log::warn!("cannot write to the clipboard outside a secure context");
-                return;
+        let text = item.text();
+        let image = item.into_entries().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(image),
+            _ => None,
+        });
+        let Some(clipboard) = browser_clipboard(&self.browser_window.navigator()) else {
+            log::warn!("cannot write to the clipboard outside a secure context");
+            return;
+        };
+        // Both writes are called synchronously inside the user's input event,
+        // which satisfies the browser's user-activation requirement.
+        let Some(image) = image else {
+            if let Some(text) = text {
+                drop(clipboard.write_text(&text));
+            }
+            return;
+        };
+        let write = clipboard_item_with_image(text.as_deref(), image)
+            .map(|item| clipboard.write(&js_sys::Array::of1(&item)));
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = match write {
+                Ok(write) => wasm_bindgen_futures::JsFuture::from(write).await,
+                Err(error) => Err(error),
             };
-            // Fire-and-forget; called synchronously inside the user's input
-            // event, which satisfies the browser's user-activation requirement.
-            drop(clipboard.write_text(&text));
-        }
+            if let Err(error) = result {
+                log::warn!("failed to copy an image: {}", js_error_message(&error));
+                if let Some(text) = text {
+                    drop(clipboard.write_text(&text));
+                }
+            }
+        });
     }
 
     fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
@@ -677,6 +697,51 @@ fn browser_clipboard(navigator: &web_sys::Navigator) -> Option<web_sys::Clipboar
         .ok()
         .filter(|clipboard| !clipboard.is_undefined() && !clipboard.is_null())
         .map(|clipboard| clipboard.unchecked_into())
+}
+
+fn clipboard_item_with_image(
+    text: Option<&str>,
+    image: Image,
+) -> Result<web_sys::ClipboardItem, JsValue> {
+    let contents = js_sys::Object::new();
+    if let Some(text) = text {
+        let text = blob(&text.into(), "text/plain")?;
+        js_sys::Reflect::set(&contents, &"text/plain".into(), &text)?;
+    }
+    let png = wasm_bindgen_futures::future_to_promise(png_blob(image));
+    js_sys::Reflect::set(&contents, &"image/png".into(), &png)?;
+    web_sys::ClipboardItem::new_with_record_from_str_to_blob_promise(&contents)
+}
+
+fn blob(content: &JsValue, mime_type: &str) -> Result<web_sys::Blob, JsValue> {
+    let options = web_sys::BlobPropertyBag::new();
+    options.set_type(mime_type);
+    web_sys::Blob::new_with_buffer_source_sequence_and_options(
+        &js_sys::Array::of1(content),
+        &options,
+    )
+}
+
+/// Encodes `image` as PNG, the only image format that every browser copies.
+async fn png_blob(image: Image) -> Result<JsValue, JsValue> {
+    let bytes = js_sys::Uint8Array::from(image.bytes.as_slice());
+    let blob = blob(&bytes, image.format.mime_type())?;
+    if image.format == ImageFormat::PNG {
+        return Ok(blob.into());
+    }
+    let window = web_sys::window().ok_or("no window")?;
+    let bitmap: web_sys::ImageBitmap =
+        wasm_bindgen_futures::JsFuture::from(window.create_image_bitmap_with_blob(&blob)?)
+            .await?
+            .unchecked_into();
+    let canvas = web_sys::OffscreenCanvas::new(bitmap.width(), bitmap.height())?;
+    let context: web_sys::OffscreenCanvasRenderingContext2d = canvas
+        .get_context("2d")?
+        .ok_or("no 2D context")?
+        .unchecked_into();
+    context.draw_image_with_image_bitmap(&bitmap, 0., 0.)?;
+    bitmap.close();
+    wasm_bindgen_futures::JsFuture::from(canvas.convert_to_blob()?).await
 }
 
 /// Maps a `navigator.clipboard.read()` rejection to a [`ClipboardReadError`].

@@ -9,6 +9,15 @@ use wasm_bindgen::prelude::*;
 
 fn main() {}
 
+#[wasm_bindgen]
+pub fn copy_image(mime_type: &str, bytes: Vec<u8>, text: String) {
+    let format = gpui::ImageFormat::from_mime_type(mime_type).expect("known format");
+    let image = gpui::Image::from_bytes(format, bytes);
+    let mut item = gpui::ClipboardItem::new_string(text);
+    item.entries.push(gpui::ClipboardEntry::Image(image));
+    gpui_platform::current_platform(false).write_to_clipboard(item);
+}
+
 #[derive(Default)]
 struct Reports(Mutex<Vec<MissingGlyph>>);
 
