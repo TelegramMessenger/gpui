@@ -349,12 +349,15 @@ pub(crate) unsafe fn platform_input_from_native(
 }
 
 pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
-    let characters = unsafe {
+    let first_char = unsafe {
         let characters: *mut AnyObject = msg_send![native_event, charactersIgnoringModifiers];
-        characters.to_str().to_string()
+        characters
+            .to_str()
+            .chars()
+            .next()
+            .map(|ch| u32::from(ch as u16))
     };
     let mut key_char = None;
-    let first_char = characters.chars().next().map(|ch| u32::from(ch as u16));
     let modifiers = native_event.modifierFlags();
 
     let control = modifiers.contains(NSEventModifierFlags::Control);
@@ -441,6 +444,13 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
             // * German QWERTZ    ; | ö    | cmd-ö | cmd-Ö        (the shift special case only applies to a-z)
             //
             let code = native_event.keyCode();
+            let layout = CurrentKeyboardLayout::current();
+            let chars = |mods| {
+                layout
+                    .as_ref()
+                    .map(|layout| layout.chars(code, mods))
+                    .unwrap_or_default()
+            };
             let mut text_mods = NO_MOD;
             if !control && !command && !function {
                 if shift {
@@ -452,16 +462,20 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
                 if modifiers.contains(NSEventModifierFlags::CapsLock) {
                     text_mods |= CAPS_LOCK_MOD;
                 }
-                key_char = Some(chars_for_modified_key(code, text_mods));
+                key_char = Some(chars(text_mods));
             }
 
-            layout_key(command || always_use_command_layout(), &mut shift, |mods| {
+            let command_layout = command
+                || layout
+                    .as_ref()
+                    .is_some_and(CurrentKeyboardLayout::always_use_command_layout);
+            layout_key(command_layout, &mut shift, |mods| {
                 if mods == text_mods
                     && let Some(text) = &key_char
                 {
                     return text.clone();
                 }
-                chars_for_modified_key(code, mods)
+                chars(mods)
             })
         }
     };
@@ -500,82 +514,106 @@ fn layout_key(command_layout: bool, shift: &mut bool, chars: impl Fn(u32) -> Str
     chars(SHIFT_MOD)
 }
 
-fn always_use_command_layout() -> bool {
-    if chars_for_modified_key(0, NO_MOD).is_ascii() {
-        return false;
-    }
-
-    chars_for_modified_key(0, CMD_MOD).is_ascii()
-}
-
 const NO_MOD: u32 = 0;
 const CMD_MOD: u32 = 1;
 const SHIFT_MOD: u32 = 2;
 const CAPS_LOCK_MOD: u32 = 4;
 const OPTION_MOD: u32 = 8;
 
-fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
-    // Values from: https://github.com/phracker/MacOSX-SDKs/blob/master/MacOSX10.6.sdk/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/Headers/Events.h#L126
-    // shifted >> 8 for UCKeyTranslate
-    const CG_SPACE_KEY: u16 = 49;
-    // https://github.com/phracker/MacOSX-SDKs/blob/master/MacOSX10.6.sdk/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/CarbonCore.framework/Versions/A/Headers/UnicodeUtilities.h#L278
-    #[allow(non_upper_case_globals)]
-    const kUCKeyActionDown: u16 = 0;
-    #[allow(non_upper_case_globals)]
-    const kUCKeyTranslateNoDeadKeysMask: u32 = 0;
+struct CurrentKeyboardLayout {
+    source: *mut AnyObject,
+    data: *const c_void,
+    keyboard_type: u32,
+}
 
-    let keyboard_type = unsafe { LMGetKbdType() as u32 };
-    const BUFFER_SIZE: usize = 4;
-    let mut dead_key_state = 0;
-    let mut buffer: [u16; BUFFER_SIZE] = [0; BUFFER_SIZE];
-    let mut buffer_size: usize = 0;
-
-    let keyboard = unsafe { TISCopyCurrentKeyboardLayoutInputSource() };
-    if keyboard.is_null() {
-        return "".to_string();
-    }
-    let layout_data = unsafe {
-        TISGetInputSourceProperty(keyboard, kTISPropertyUnicodeKeyLayoutData as *const c_void)
-            as CFDataRef
-    };
-    if layout_data.is_null() {
+impl Drop for CurrentKeyboardLayout {
+    fn drop(&mut self) {
         unsafe {
-            let _: () = msg_send![keyboard, release];
+            let _: () = msg_send![self.source, release];
         }
-        return "".to_string();
     }
-    let keyboard_layout = unsafe { CFDataGetBytePtr(layout_data) };
+}
 
-    unsafe {
-        UCKeyTranslate(
-            keyboard_layout as *const c_void,
-            code,
-            kUCKeyActionDown,
-            modifiers,
-            keyboard_type,
-            kUCKeyTranslateNoDeadKeysMask,
-            &mut dead_key_state,
-            BUFFER_SIZE,
-            &mut buffer_size as *mut usize,
-            &mut buffer as *mut u16,
-        );
-        if dead_key_state != 0 {
-            UCKeyTranslate(
-                keyboard_layout as *const c_void,
-                CG_SPACE_KEY,
-                kUCKeyActionDown,
-                modifiers,
+impl CurrentKeyboardLayout {
+    fn current() -> Option<Self> {
+        // The copied input source owns the layout bytes for this keystroke.
+        unsafe {
+            let keyboard_type = u32::from(LMGetKbdType());
+            let source = TISCopyCurrentKeyboardLayoutInputSource();
+            if source.is_null() {
+                return None;
+            }
+            let layout_data = TISGetInputSourceProperty(
+                source,
+                kTISPropertyUnicodeKeyLayoutData as *const c_void,
+            ) as CFDataRef;
+            if layout_data.is_null() {
+                let _: () = msg_send![source, release];
+                return None;
+            }
+            Some(Self {
+                source,
+                data: CFDataGetBytePtr(layout_data).cast(),
                 keyboard_type,
-                kUCKeyTranslateNoDeadKeysMask,
-                &mut dead_key_state,
-                BUFFER_SIZE,
-                &mut buffer_size as *mut usize,
-                &mut buffer as *mut u16,
-            );
+            })
         }
-        let _: () = msg_send![keyboard, release];
     }
-    String::from_utf16(&buffer[..buffer_size]).unwrap_or_default()
+
+    fn always_use_command_layout(&self) -> bool {
+        !self.is_ascii(0, NO_MOD) && self.is_ascii(0, CMD_MOD)
+    }
+
+    fn is_ascii(&self, code: CGKeyCode, modifiers: u32) -> bool {
+        let mut buffer = [0; 4];
+        let len = self.translate(code, modifiers, &mut buffer);
+        utf16_decodes_as_ascii(&buffer[..len])
+    }
+
+    fn chars(&self, code: CGKeyCode, modifiers: u32) -> String {
+        let mut buffer = [0; 4];
+        let len = self.translate(code, modifiers, &mut buffer);
+        String::from_utf16(&buffer[..len]).unwrap_or_default()
+    }
+
+    fn translate(&self, code: CGKeyCode, modifiers: u32, buffer: &mut [u16; 4]) -> usize {
+        // Values from: https://github.com/phracker/MacOSX-SDKs/blob/master/MacOSX10.6.sdk/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/Headers/Events.h#L126
+        // shifted >> 8 for UCKeyTranslate
+        const CG_SPACE_KEY: u16 = 49;
+        // https://github.com/phracker/MacOSX-SDKs/blob/master/MacOSX10.6.sdk/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/CarbonCore.framework/Versions/A/Headers/UnicodeUtilities.h#L278
+        #[allow(non_upper_case_globals)]
+        const kUCKeyActionDown: u16 = 0;
+        #[allow(non_upper_case_globals)]
+        const kUCKeyTranslateNoDeadKeysMask: u32 = 0;
+
+        let mut dead_key_state = 0;
+        let mut buffer_size = 0;
+        for key in [code, CG_SPACE_KEY] {
+            unsafe {
+                UCKeyTranslate(
+                    self.data,
+                    key,
+                    kUCKeyActionDown,
+                    modifiers,
+                    self.keyboard_type,
+                    kUCKeyTranslateNoDeadKeysMask,
+                    &mut dead_key_state,
+                    buffer.len(),
+                    &mut buffer_size,
+                    buffer.as_mut_ptr(),
+                );
+            }
+            if dead_key_state == 0 {
+                break;
+            }
+        }
+        buffer_size
+    }
+}
+
+fn utf16_decodes_as_ascii(units: &[u16]) -> bool {
+    // Invalid UTF-16 yields an empty string in chars(), which is ASCII.
+    units.iter().all(|&unit| unit < 0x80)
+        || char::decode_utf16(units.iter().copied()).any(|ch| ch.is_err())
 }
 
 #[cfg(test)]
@@ -620,27 +658,80 @@ mod tests {
     use objc2::{class, rc::Retained};
     use objc2_foundation::{NSPoint, NSString};
 
+    fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
+        CurrentKeyboardLayout::current()
+            .map(|layout| layout.chars(code, modifiers))
+            .unwrap_or_default()
+    }
+
     #[test]
-    fn key_char_follows_caps_lock() {
-        let characters = NSString::from_str("A");
-        let characters_ignoring_modifiers = NSString::from_str("a");
+    fn layout_probe_matches_decoded_text() {
+        for units in [
+            &[][..],
+            &[65, 90],
+            &[0xe9],
+            &[0xd83d, 0xde00],
+            &[65, 0xd800],
+            &[0xdc00],
+        ] {
+            assert_eq!(
+                utf16_decodes_as_ascii(units),
+                String::from_utf16(units).unwrap_or_default().is_ascii()
+            );
+        }
+    }
+
+    fn key_event(
+        code: u16,
+        flags: NSEventModifierFlags,
+        text: &str,
+        ignoring: &str,
+    ) -> Retained<NSEvent> {
+        let characters = NSString::from_str(text);
+        let characters_ignoring_modifiers = NSString::from_str(ignoring);
         // SAFETY: The arguments match the method's signature, and the strings outlive the call.
         let event: Option<Retained<NSEvent>> = unsafe {
             msg_send![
                 class!(NSEvent),
                 keyEventWithType: NSEventType::KeyDown,
                 location: NSPoint::new(0., 0.),
-                modifierFlags: NSEventModifierFlags::CapsLock,
+                modifierFlags: flags,
                 timestamp: 0f64,
                 windowNumber: 0isize,
                 context: None::<&AnyObject>,
                 characters: &*characters,
                 charactersIgnoringModifiers: &*characters_ignoring_modifiers,
                 isARepeat: false,
-                keyCode: 0u16
+                keyCode: code
             ]
         };
-        let keystroke = parse_keystroke(&event.expect("AppKit creates a key event"));
+        event.expect("AppKit creates a key event")
+    }
+
+    #[test]
+    fn key_char_follows_caps_lock() {
+        use NSEventModifierFlags as Flags;
+        for (flags, mods) in [
+            (Flags::empty(), NO_MOD),
+            (Flags::Shift, SHIFT_MOD),
+            (Flags::Option, OPTION_MOD),
+        ] {
+            let stroke = parse_keystroke(&key_event(0, flags, "a", "a"));
+            assert_eq!(stroke.key_char, Some(chars_for_modified_key(0, mods)));
+        }
+        for flags in [Flags::Command, Flags::Command | Flags::Shift] {
+            let stroke = parse_keystroke(&key_event(0, flags, "a", "a"));
+            let mut shift = flags.contains(Flags::Shift);
+            let key = layout_key(true, &mut shift, |mods| chars_for_modified_key(0, mods));
+            assert_eq!(stroke.key, key);
+            assert_eq!(stroke.key_char, None);
+            assert_eq!(stroke.modifiers.shift, shift);
+        }
+        let enter = parse_keystroke(&key_event(36, Flags::empty(), "\r", "\r"));
+        assert_eq!(enter.key, "enter");
+        assert_eq!(enter.key_char.as_deref(), Some("\n"));
+
+        let keystroke = parse_keystroke(&key_event(0, NSEventModifierFlags::CapsLock, "A", "a"));
 
         assert_eq!(keystroke.key, "a");
         // Key code 0 is the A key on the runner's layout.
