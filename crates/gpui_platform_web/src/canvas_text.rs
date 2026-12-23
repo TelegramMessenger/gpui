@@ -186,12 +186,12 @@ pub(crate) fn rasterize(
             }
             Ok(pixels)
         } else {
-            let mut alpha = Vec::new();
-            alpha
-                .try_reserve_exact(pixel_count)
-                .context("allocating Canvas text alpha mask")?;
-            alpha.extend(pixels.chunks_exact(4).map(|pixel| pixel[3]));
-            Ok(alpha)
+            for i in 0..pixels.len() / 4 {
+                pixels[i] = pixels[i * 4 + 3];
+            }
+            pixels.truncate(pixel_count);
+            pixels.shrink_to_fit();
+            Ok(pixels)
         }
     })
 }
