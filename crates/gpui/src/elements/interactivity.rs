@@ -478,9 +478,11 @@ impl Interactivity {
     ) {
         self.mouse_listeners
             .push(ElementMouseListener::new::<PinchEvent>(
-                move |event, phase, _hitbox, window, cx| {
+                move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Capture {
-                        (listener)(event, window, cx);
+                        if hitbox.id.is_hovered_ignoring_last_input(window) {
+                            (listener)(event, window, cx);
+                        }
                     } else {
                         cx.propagate();
                     }
@@ -4782,6 +4784,42 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(events.take(), expected);
+        }
+    }
+
+    #[gpui::test]
+    fn capture_pinch_hears_only_pinches_over_its_element(cx: &mut TestAppContext) {
+        struct Panes(Rc<RefCell<Vec<&'static str>>>);
+
+        impl Render for Panes {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let record = |name| {
+                    let events = self.0.clone();
+                    move |_: &PinchEvent, _: &mut Window, _: &mut App| {
+                        events.borrow_mut().push(name)
+                    }
+                };
+                div()
+                    .flex()
+                    .child(div().size(px(50.)).capture_pinch(record("left")))
+                    .child(div().size(px(50.)).capture_pinch(record("right")))
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| Panes(events.clone()));
+        for (position, expected) in [
+            (point(px(10.), px(10.)), &["left"][..]),
+            (point(px(60.), px(10.)), &["right"]),
+            (point(px(10.), px(60.)), &[]),
+        ] {
+            // A pinch still reaches its element after a key press.
+            cx.simulate_keystrokes("a");
+            cx.simulate_event(PinchEvent {
+                position,
+                ..Default::default()
+            });
+            assert_eq!(events.take(), expected, "pinch at {position:?}");
         }
     }
 
