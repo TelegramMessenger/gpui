@@ -21,7 +21,7 @@ impl Parse for Args {
     fn parse(input: ParseStream) -> Result<Self, syn::Error> {
         let mut seeds = Vec::<u64>::new();
         let mut max_retries = 0;
-        let mut max_iterations = 1;
+        let mut iterations = None;
         let mut on_failure_fn_name = quote!(None);
 
         let metas = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
@@ -46,7 +46,7 @@ impl Parse for Args {
                     max_retries = parse_usize_from_expr(&meta.value)?
                 }
                 (Meta::NameValue(meta), "iterations") => {
-                    max_iterations = parse_usize_from_expr(&meta.value)?
+                    iterations = Some((parse_usize_from_expr(&meta.value)?, meta.value.span()));
                 }
                 (Meta::NameValue(meta), "on_failure") => {
                     let Expr::Lit(ExprLit {
@@ -82,6 +82,17 @@ impl Parse for Args {
                 }
             }
         }
+
+        let max_iterations = match iterations {
+            Some((0, span)) if seeds.is_empty() => {
+                return Err(syn::Error::new(
+                    span,
+                    "#[gpui::test] при `iterations = 0` укажите `seed = N` или непустой список `seeds(...)`",
+                ));
+            }
+            Some((count, _)) => count,
+            None => 1,
+        };
 
         Ok(Args {
             seeds,
@@ -328,4 +339,38 @@ fn error_with_message(message: &str, spanned: impl Spanned) -> TokenStream {
 
 fn error_to_stream(err: syn::Error) -> TokenStream {
     TokenStream::from(err.into_compile_error())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+
+    #[test]
+    fn zero_iterations_require_explicit_seeds() {
+        for input in [
+            "iterations = 0",
+            "iterations = 0, seeds()",
+            "seeds(), iterations = 0",
+        ] {
+            let Err(error) = syn::parse_str::<Args>(input) else {
+                panic!("принят пустой набор запусков в {input}");
+            };
+            assert!(error.to_string().contains("iterations = 0"));
+        }
+    }
+
+    #[test]
+    fn explicit_seeds_can_run_without_generated_iterations() {
+        for (input, iterations, seeds) in [
+            ("iterations = 0, seeds(17, 23)", 0, &[17, 23][..]),
+            ("seeds(17, 23), iterations = 0", 0, &[17, 23]),
+            ("seed = 0, iterations = 0", 0, &[0]),
+            ("iterations = 0, seed = 0", 0, &[0]),
+            ("iterations = 1, retries = 0", 1, &[]),
+        ] {
+            let args = syn::parse_str::<Args>(input).expect("допустимые аргументы");
+            assert_eq!(args.max_iterations, iterations);
+            assert_eq!(args.seeds, seeds);
+        }
+    }
 }
