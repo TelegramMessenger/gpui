@@ -445,7 +445,8 @@ fn scaled_layout_size(
     if !longest_side.is_finite() || longest_side <= 0. {
         return Err(usvg::Error::InvalidSize);
     }
-    if longest_side <= MAX_SIZE.0 as f32 {
+    let shortest_side = dimensions.width().min(dimensions.height()) * raster_scale;
+    if shortest_side >= 1. && longest_side <= MAX_SIZE.0 as f32 {
         return Ok(ImageLayoutSize::RasterScale(SMOOTH_SVG_SCALE_FACTOR));
     }
     // После ограничения короткая сторона растра округляется независимо.
@@ -555,7 +556,7 @@ fn cap_pixmap_sides(width: f32, height: f32, max_dimension: DevicePixels) -> (f3
         return (0.0, 0.0);
     }
     if width.max(height) <= limit {
-        return (width, height);
+        return (width.max(1.0), height.max(1.0));
     }
     if width >= height {
         (limit, (height / width * limit).floor().max(1.0))
@@ -938,6 +939,24 @@ mod tests {
             image.render_size(0),
             size(crate::px(1.5), crate::px(98304.))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn scaled_svg_keeps_a_subpixel_side_without_enlarging_layout() -> Result<()> {
+        let renderer = test_renderer();
+        let data = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="1">
+            <rect width="64" height="1"/>
+        </svg>"#;
+        let svg = renderer.parse_svg(data)?;
+        for image in [
+            renderer.render_parsed(&svg, 0.25)?,
+            renderer.render_single_frame(data, 0.25)?,
+        ] {
+            assert_eq!(image.size(0), size(DevicePixels(32), DevicePixels(1)));
+            assert_eq!(image.render_size(0), size(crate::px(16.), crate::px(0.25)));
+            assert_eq!(image.as_bytes(0).unwrap(), [0, 0, 0, 255].repeat(32));
+        }
         Ok(())
     }
 
