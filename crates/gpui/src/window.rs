@@ -18,14 +18,15 @@ use crate::{
     KeyDownEvent, KeyEvent, Keystroke, LayoutId, Modifiers, ModifiersChangedEvent,
     MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId,
     OperatingSystem, PaintCustom, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
-    ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
-    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    PlatformInfo, PlatformInput, PlatformInputHandler, PlatformTarget, PlatformWindow, Point,
+    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
+    RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId,
+    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility,
     app::{AccessRecording, Effect},
     arena::Arena,
     element::PathHash,
@@ -2414,26 +2415,27 @@ struct PendingInput {
 }
 
 /// Whether pressing a key with these modifiers types its `key_char` into the focused input.
-fn types_key_char(modifiers: Modifiers, os: OperatingSystem) -> bool {
-    match os {
+fn types_key_char(modifiers: Modifiers, platform: PlatformInfo) -> bool {
+    match (platform.os, platform.target) {
         // These platforms leave `key_char` empty for shortcuts and type with Option.
-        OperatingSystem::Mac | OperatingSystem::Ios => true,
+        (OperatingSystem::Mac | OperatingSystem::Ios, _) => true,
         // AltGr is not one of these modifiers, so Control and Alt always make a shortcut.
-        OperatingSystem::Linux | OperatingSystem::FreeBsd => {
+        (OperatingSystem::Linux | OperatingSystem::FreeBsd, PlatformTarget::Native) => {
             !modifiers.platform && !modifiers.control && !modifiers.alt
         }
         // AltGr arrives as Control and Alt, while either one alone makes a shortcut.
-        OperatingSystem::Windows | OperatingSystem::Android | OperatingSystem::Unknown => {
+        (OperatingSystem::Linux | OperatingSystem::FreeBsd, PlatformTarget::Web)
+        | (OperatingSystem::Windows | OperatingSystem::Android | OperatingSystem::Unknown, _) => {
             !modifiers.platform && modifiers.control == modifiers.alt
         }
     }
 }
 
-fn key_char_for_input(keystroke: &Keystroke, os: OperatingSystem) -> Option<&str> {
+fn key_char_for_input(keystroke: &Keystroke, platform: PlatformInfo) -> Option<&str> {
     keystroke
         .key_char
         .as_deref()
-        .filter(|_| types_key_char(keystroke.modifiers, os))
+        .filter(|_| types_key_char(keystroke.modifiers, platform))
 }
 
 pub(crate) struct ElementStateBox {
@@ -8080,7 +8082,7 @@ impl Window {
             return true;
         }
 
-        key_char_for_input(&keystroke, cx.platform_info().os)
+        key_char_for_input(&keystroke, cx.platform_info())
             .is_some_and(|input| self.dispatch_key_char(input, cx))
     }
 
@@ -8835,7 +8837,7 @@ impl Window {
         } else if let Some(key_down_event) = event.downcast_ref::<KeyDownEvent>() {
             keystroke = Some(key_down_event.keystroke.clone());
             if CursorHideMode::hides_on_typing(cx.cursor_hide_mode)
-                && key_char_for_input(&key_down_event.keystroke, cx.platform_info().os).is_some()
+                && key_char_for_input(&key_down_event.keystroke, cx.platform_info()).is_some()
             {
                 cx.platform.hide_cursor_until_mouse_moves();
             }
@@ -8926,11 +8928,10 @@ impl Window {
                 });
                 currently_pending.focus = self.focus;
 
-                let text_input_requires_timeout = event
-                    .downcast_ref::<KeyDownEvent>()
-                    .filter(|key_down| key_down.keystroke.key_char.is_some())
+                let text_input_requires_timeout = key_down
+                    .and_then(|event| key_char_for_input(&event.keystroke, cx.platform_info()))
                     .and_then(|_| self.platform_window.take_input_handler())
-                    .map_or(false, |mut input_handler| {
+                    .is_some_and(|mut input_handler| {
                         let accepts = input_handler.accepts_text_input(self, cx);
                         self.platform_window.set_input_handler(input_handler);
                         accepts
@@ -9364,7 +9365,7 @@ impl Window {
             context_stack,
             self,
         );
-        if let Some(input) = key_char_for_input(&replay.keystroke, cx.platform_info().os) {
+        if let Some(input) = key_char_for_input(&replay.keystroke, cx.platform_info()) {
             self.dispatch_key_char(input, cx);
         }
     }

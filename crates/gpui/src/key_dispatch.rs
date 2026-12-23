@@ -3088,6 +3088,8 @@ mod tests {
 
     #[crate::test]
     fn dispatched_keystrokes_respect_platform_text_modifiers(cx: &mut TestAppContext) {
+        use PlatformTarget::{Native, Web};
+
         let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         test.update_in(cx, |test, window, cx| {
             window.focus(&test.focus_handle, cx);
@@ -3095,18 +3097,17 @@ mod tests {
             cx.set_cursor_hide_mode(crate::CursorHideMode::OnTyping);
         });
 
-        for (os, source, expected) in [
-            (OperatingSystem::Linux, "alt-g->g", ""),
-            (OperatingSystem::Linux, "ctrl-alt-.->.", ""),
-            (OperatingSystem::FreeBsd, "super-g->g", ""),
-            (OperatingSystem::Windows, "alt-g->g", ""),
-            (OperatingSystem::Windows, "ctrl-alt-a->ą", "ą"),
-            (OperatingSystem::Mac, "alt-g->©", "©"),
+        for (os, target, source, expected) in [
+            (OperatingSystem::Linux, Native, "alt-g->g", ""),
+            (OperatingSystem::Linux, Native, "ctrl-alt-.->.", ""),
+            (OperatingSystem::FreeBsd, Native, "super-g->g", ""),
+            (OperatingSystem::Windows, Native, "alt-g->g", ""),
+            (OperatingSystem::Windows, Native, "ctrl-alt-a->ą", "ą"),
+            (OperatingSystem::Mac, Native, "alt-g->©", "©"),
+            (OperatingSystem::Linux, Web, "ctrl-alt-@->@", "@"),
+            (OperatingSystem::Linux, Web, "alt-g->g", ""),
         ] {
-            cx.set_platform_info(PlatformInfo {
-                os,
-                target: PlatformTarget::Native,
-            });
+            cx.set_platform_info(PlatformInfo { os, target });
             cx.simulate_mouse_move(Point::default(), None, Modifiers::none());
             let (handled, cursor_visible) = cx.update(|window, cx| {
                 let handled = window.dispatch_keystroke(Keystroke::parse(source).unwrap(), cx);
@@ -3116,13 +3117,15 @@ mod tests {
             assert_eq!(
                 (text.as_str(), handled, cursor_visible),
                 (expected, !expected.is_empty(), expected.is_empty()),
-                "{os:?} {source}"
+                "{os:?} {target:?} {source}"
             );
         }
     }
 
     #[crate::test]
     fn test_replayed_shortcut_keys_type_no_text(cx: &mut TestAppContext) {
+        use PlatformTarget::{Native, Web};
+
         cx.update(|cx| {
             cx.bind_keys(
                 [
@@ -3142,27 +3145,37 @@ mod tests {
             window.activate_window();
         });
 
-        for (os, keystroke, typed) in [
-            (OperatingSystem::Linux, "alt-g->g", ""),
-            (OperatingSystem::Linux, "super-g->g", ""),
-            (OperatingSystem::Linux, "ctrl-.->.", ""),
-            (OperatingSystem::Linux, "ctrl-alt-.->.", ""),
-            (OperatingSystem::Windows, "alt-g->g", ""),
+        for (os, target, keystroke, typed) in [
+            (OperatingSystem::Linux, Native, "alt-g->g", ""),
+            (OperatingSystem::Linux, Native, "super-g->g", ""),
+            (OperatingSystem::Linux, Native, "ctrl-.->.", ""),
+            (OperatingSystem::Linux, Native, "ctrl-alt-.->.", ""),
+            (OperatingSystem::Windows, Native, "alt-g->g", ""),
             // AltGr arrives as Control and Alt.
-            (OperatingSystem::Windows, "ctrl-alt-a->ą", "ą"),
+            (OperatingSystem::Windows, Native, "ctrl-alt-a->ą", "ą"),
+            (OperatingSystem::Linux, Web, "ctrl-alt-.->.", "."),
             // Option types characters on macOS.
-            (OperatingSystem::Mac, "alt-g->©", "©"),
+            (OperatingSystem::Mac, Native, "alt-g->©", "©"),
         ] {
-            cx.set_platform_info(PlatformInfo {
-                os,
-                target: PlatformTarget::Native,
-            });
+            cx.set_platform_info(PlatformInfo { os, target });
 
             cx.simulate_keystrokes(keystroke);
             cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
             cx.run_until_parked();
+            if typed.is_empty() {
+                cx.simulate_keystrokes("k");
+            }
             test.update(cx, |test, _| {
-                assert_eq!(test.text.take(), typed, "{os:?} {keystroke} timed out");
+                assert_eq!(
+                    test.text.take(),
+                    typed,
+                    "{os:?} {target:?} {keystroke} after a pause"
+                );
+                assert_eq!(
+                    test.action_count.replace(0),
+                    usize::from(typed.is_empty()),
+                    "{os:?} {target:?} {keystroke}"
+                );
             });
 
             cx.simulate_keystrokes(&format!("{keystroke} x"));
@@ -3170,7 +3183,7 @@ mod tests {
                 assert_eq!(
                     test.text.take(),
                     format!("{typed}x"),
-                    "{os:?} {keystroke} then x"
+                    "{os:?} {target:?} {keystroke} then x"
                 );
             });
         }
