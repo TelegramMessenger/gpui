@@ -962,16 +962,18 @@ impl DispatchTree {
     /// Returns the node that tracks `target`. When one of the nodes tracking it is inside
     /// another, this is the inner one, even if it belongs to a reused view and was
     /// therefore registered before the node around it.
+    /// Start with the last registration and only move deeper within its subtree.
     pub(crate) fn focusable_node_id(&self, target: FocusId) -> Option<DispatchNodeId> {
         self.focusable_node_ids
             .get(&target)?
             .iter()
+            .rev()
             .copied()
             .reduce(|current, node_id| {
-                if self.node_is_within(current, node_id) {
-                    current
-                } else {
+                if self.node_is_within(node_id, current) {
                     node_id
+                } else {
+                    current
                 }
             })
     }
@@ -1063,6 +1065,41 @@ mod tests {
         tree.publish(Some(root));
 
         assert_eq!(tree.focus_path(child.id).as_slice(), &[parent.id, child.id]);
+    }
+
+    #[test]
+    fn reused_focus_stays_innermost_across_an_unrelated_registration() {
+        let registry = crate::focus::FocusRegistry::default();
+        let target = registry.allocate();
+        let parent = registry.allocate();
+        let mut tree = test_dispatch_tree(Vec::new());
+        let root = tree.push_node();
+        let mut subtree = tree.push_node();
+        tree.set_focus_id(parent.id);
+        let inner = tree.push_node();
+        tree.set_focus_id(target.id);
+        tree.pop_node();
+        tree.pop_node();
+        let sibling = tree.push_node();
+        tree.set_focus_id(target.id);
+        tree.pop_node();
+        tree.publish(Some(root));
+        assert_eq!(tree.focusable_node_id(target.id), Some(sibling));
+
+        for _ in 0..2 {
+            let outer = tree.push_node();
+            tree.set_focus_id(target.id);
+            tree.pop_node();
+            tree.set_parent(subtree, Some(outer));
+            tree.publish(Some(root));
+            subtree = outer;
+
+            assert_eq!(tree.focusable_node_id(target.id), Some(inner));
+            assert_eq!(
+                tree.focus_path(target.id).as_slice(),
+                &[parent.id, target.id]
+            );
+        }
     }
 
     #[gpui::test]
