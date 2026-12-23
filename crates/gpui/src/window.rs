@@ -6733,15 +6733,23 @@ impl Window {
             return true;
         }
 
-        if let Some(input) = keystroke.key_char
-            && let Some(mut input_handler) = self.platform_window.take_input_handler()
-        {
-            input_handler.dispatch_input(&input, self, cx);
-            self.platform_window.set_input_handler(input_handler);
-            return true;
-        }
+        keystroke
+            .key_char
+            .as_deref()
+            .is_some_and(|input| self.dispatch_key_char(input, cx))
+    }
 
-        false
+    fn dispatch_key_char(&mut self, input: &str, cx: &mut App) -> bool {
+        let Some(mut input_handler) = self.platform_window.take_input_handler() else {
+            return false;
+        };
+        // A handler can stop accepting text while a multi-key binding is pending.
+        let accepts = input_handler.accepts_text_input(self, cx);
+        if accepts {
+            input_handler.dispatch_input(input, self, cx);
+        }
+        self.platform_window.set_input_handler(input_handler);
+        accepts
     }
 
     /// Return a key binding string for an action, to display in the UI. Uses the highest precedence
@@ -7842,12 +7850,10 @@ impl Window {
                 self.context_stack(),
                 self,
             );
-            if let Some(input) = replay.keystroke.key_char.as_ref().cloned()
+            if let Some(input) = replay.keystroke.key_char.as_deref()
                 && types_key_char(replay.keystroke.modifiers, cx.platform_info().os)
-                && let Some(mut input_handler) = self.platform_window.take_input_handler()
             {
-                input_handler.dispatch_input(&input, self, cx);
-                self.platform_window.set_input_handler(input_handler)
+                self.dispatch_key_char(input, cx);
             }
         }
         key_flags.drain(..consumed);

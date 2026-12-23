@@ -2712,6 +2712,55 @@ mod tests {
     }
 
     #[crate::test]
+    fn printable_replay_respects_a_handler_that_stops_accepting_text(cx: &mut TestAppContext) {
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+            cx.bind_keys([
+                KeyBinding::new("j k", TestAction, Some("Terminal")),
+                KeyBinding::new("left", TestAction, Some("Terminal")),
+            ]);
+        });
+
+        for next in [None, Some("left")] {
+            test.update(cx, |test, _| test.accepts_text_input.set(true));
+            cx.simulate_keystrokes("j");
+            cx.update(|window, _| assert!(window.has_pending_keystrokes()));
+            test.update(cx, |test, _| test.accepts_text_input.set(false));
+            if let Some(next) = next {
+                cx.simulate_keystrokes(next);
+            } else {
+                cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+                cx.run_until_parked();
+            }
+            cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
+            test.read_with(cx, |test, _| {
+                assert_eq!(test.text.borrow().as_str(), "");
+                assert_eq!(test.action_count.get(), usize::from(next.is_some()));
+            });
+        }
+    }
+
+    #[crate::test]
+    fn dispatched_characters_respect_text_input_acceptance(cx: &mut TestAppContext) {
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+        });
+        for accepts in [false, true] {
+            test.update(cx, |test, _| test.accepts_text_input.set(accepts));
+            let handled = cx
+                .update(|window, cx| window.dispatch_keystroke(Keystroke::parse("x").unwrap(), cx));
+            assert_eq!(handled, accepts);
+            test.read_with(cx, |test, _| {
+                assert_eq!(test.text.borrow().as_str(), if accepts { "x" } else { "" });
+            });
+        }
+    }
+
+    #[crate::test]
     fn test_replayed_shortcut_keys_type_no_text(cx: &mut TestAppContext) {
         cx.update(|cx| {
             cx.bind_keys(
