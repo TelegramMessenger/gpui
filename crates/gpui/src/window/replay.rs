@@ -40,6 +40,7 @@ struct ViewCacheKey {
     appearance: WindowAppearance,
     image_cache_id: Option<EntityId>,
     rem_size: Pixels,
+    client_inset: Option<Pixels>,
     /// Stored as bits so that a NaN opacity still matches itself.
     opacity_bits: u32,
     font_generation: usize,
@@ -106,6 +107,7 @@ impl Window {
                         .last()
                         .map(|cache| cache.entity_id()),
                     rem_size: window.rem_size(),
+                    client_inset: window.client_inset(),
                     opacity_bits: window.element_opacity().to_bits(),
                     font_generation: window.text_system().font_generation(),
                     within_focused: window.focus.is_some_and(|focused| {
@@ -228,4 +230,52 @@ impl Window {
             );
         });
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn cached_view_follows_client_inset(cx: &mut crate::TestAppContext) {
+    use crate::{
+        AppContext, Context, Entity, IntoElement, Render, StyleRefinement, Styled, div, px,
+    };
+
+    struct Child {
+        renders: usize,
+        inset: Option<Pixels>,
+    }
+
+    impl Render for Child {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            self.inset = window.client_inset();
+            div()
+        }
+    }
+
+    struct Root(Entity<Child>);
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0
+                .clone()
+                .cached(StyleRefinement::default().size(px(40.)))
+        }
+    }
+
+    let child = cx.new(|_| Child {
+        renders: 0,
+        inset: None,
+    });
+    let (root, cx) = cx.add_window_view(|_, _| Root(child.clone()));
+    let mut draw = |inset| {
+        cx.update(|window, _| window.set_client_inset(inset));
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        child.read_with(cx, |child, _| (child.renders, child.inset))
+    };
+
+    let (initial, inset) = draw(px(4.));
+    assert_eq!(inset, Some(px(4.)));
+    assert_eq!(draw(px(8.)), (initial + 1, Some(px(8.))));
+    assert_eq!(draw(px(8.)), (initial + 1, Some(px(8.))));
 }
