@@ -2486,6 +2486,28 @@ mod tests {
     }
 
     #[crate::test]
+    fn test_key_uses_the_focus_selected_by_an_interceptor(cx: &mut TestAppContext) {
+        let (cx, actions, _) =
+            setup_pending_input_test(cx, [KeyBinding::new("enter", TestAction, Some("Terminal"))]);
+        let _interceptor = cx.update(|window, cx| {
+            let terminal = window.focused(cx).unwrap();
+            cx.intercept_keystrokes(move |_, window, cx| {
+                if terminal.is_focused(window) {
+                    window.blur(cx);
+                } else {
+                    window.focus(&terminal, cx);
+                    window.draw(cx).clear(cx);
+                }
+            })
+        });
+
+        cx.simulate_keystrokes("enter");
+        assert_eq!(actions.get(), 0);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(actions.get(), 1);
+    }
+
+    #[crate::test]
     fn test_input_preference_rechecked_after_interception(cx: &mut TestAppContext) {
         let (test, cx) = setup_altgr_test(cx);
         let accepts_text_input = test.read_with(cx, |test, _| test.accepts_text_input.clone());

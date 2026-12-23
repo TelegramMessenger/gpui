@@ -7300,9 +7300,6 @@ impl Window {
             self.draw(cx).clear(cx);
         }
 
-        let mut node_id = self.focus_node_id_in_rendered_frame(self.focus);
-        let mut dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
-
         let mut keystroke: Option<Keystroke> = None;
 
         if let Some(event) = event.downcast_ref::<ModifiersChangedEvent>() {
@@ -7353,11 +7350,12 @@ impl Window {
         }
 
         let Some(keystroke) = keystroke else {
+            let node_id = self.focus_node_id_in_rendered_frame(self.focus);
             self.finish_dispatch_key_event(
                 event,
                 None,
                 InputPreference::KeyBindings,
-                dispatch_path,
+                self.rendered_frame.dispatch_tree.dispatch_path(node_id),
                 self.context_stack(),
                 cx,
             );
@@ -7378,6 +7376,13 @@ impl Window {
         if !cx.is_propagating() {
             return;
         }
+
+        // Interceptors can move focus or redraw the window before this key is resolved.
+        if self.invalidator.is_dirty() {
+            self.draw(cx).clear(cx);
+        }
+        let mut node_id = self.focus_node_id_in_rendered_frame(self.focus);
+        let mut dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
         let mut currently_pending = self.pending_input.take().unwrap_or_default();
         if currently_pending.focus.is_some() && currently_pending.focus != self.focus {
