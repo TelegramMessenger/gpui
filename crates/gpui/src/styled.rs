@@ -1009,6 +1009,8 @@ mod tests {
     #[gpui::test]
     fn text_decoration_none_removes_the_underline_on_hover(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|_, _| Link);
+        // The simulated pointer starts at the origin, over the link.
+        cx.simulate_mouse_move(point(px(300.), px(300.)), None, Modifiers::default());
         assert_eq!(underline_count(cx), 1);
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());

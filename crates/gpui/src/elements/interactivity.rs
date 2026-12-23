@@ -30,6 +30,8 @@ use std::{
 pub(super) mod tooltip;
 
 const DRAG_THRESHOLD: f64 = 2.;
+/// Enough for an element that scrolls under a still pointer in one frame and away in the next.
+const MAX_HOVER_CORRECTIONS: u8 = 2;
 
 pub(crate) struct GroupStyle {
     group: SharedString,
@@ -2646,7 +2648,7 @@ impl Interactivity {
     fn paint_mouse_listeners(
         &mut self,
         hitbox: &Hitbox,
-        element_state: Option<&mut InteractiveElementState>,
+        mut element_state: Option<&mut InteractiveElementState>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -2678,13 +2680,20 @@ impl Interactivity {
             window.on_element_mouse_event(hitbox, listener);
         }
 
+        let hover_state = element_state
+            .as_ref()
+            .and_then(|state| state.hover_state.clone());
+        let mut painted_hover = hover_state
+            .as_ref()
+            .map(|state| *state.borrow())
+            .unwrap_or_default();
+
         if self.hover_style.is_some() {
-            let hover_state = element_state
-                .as_ref()
-                .and_then(|state| state.hover_state.clone());
+            let hover_state = hover_state.clone();
             let hitbox_id = hitbox.id;
             // Content can move under a still pointer, which changes what is painted but not the state.
             let painted_hovered = hitbox_id.is_hovered(window);
+            painted_hover.element = painted_hovered;
             let current_view = window.current_view();
 
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
@@ -2703,10 +2712,8 @@ impl Interactivity {
 
         if let Some(group_hover) = self.group_hover_style.as_ref() {
             if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, window, cx) {
-                let hover_state = element_state
-                    .as_ref()
-                    .and_then(|element| element.hover_state.as_ref())
-                    .cloned();
+                let hover_state = hover_state.clone();
+                painted_hover.group = group_hitbox_id.is_hovered(window);
                 let current_view = window.current_view();
 
                 window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
@@ -2721,6 +2728,22 @@ impl Interactivity {
                         }
                     }
                 });
+            }
+        }
+
+        // Layout runs before the hit test and used the stored state, so lay the element out again if
+        // content moved under a still pointer. A hover style can move the element off the pointer,
+        // which would never settle, so give up until the two agree again.
+        if let Some(hover_state) = hover_state
+            && let Some(element_state) = element_state.as_deref_mut()
+        {
+            if *hover_state.borrow() == painted_hover {
+                element_state.hover_corrections = 0;
+            } else if element_state.hover_corrections < MAX_HOVER_CORRECTIONS {
+                element_state.hover_corrections += 1;
+                *hover_state.borrow_mut() = painted_hover;
+                let current_view = window.current_view();
+                window.defer(cx, move |_, cx| cx.notify(current_view));
             }
         }
 
@@ -3516,6 +3539,8 @@ pub struct InteractiveElementState {
     pub(crate) focus_handle: Option<FocusHandle>,
     pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
     pub(crate) hover_state: Option<Rc<RefCell<ElementHoverState>>>,
+    /// How many frames in a row painted a different hover than they laid out.
+    hover_corrections: u8,
     pub(crate) hover_listener_state: Option<Rc<RefCell<bool>>>,
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
     /// Set to the window's [`focus_generation`](crate::Window::focus_generation)
@@ -5028,6 +5053,78 @@ mod tests {
                     }),
             )
         }
+    }
+
+    #[gpui::test]
+    fn laid_out_hover_styles_follow_content_under_a_still_pointer(cx: &mut TestAppContext) {
+        struct Rows([Rc<Cell<Pixels>>; 4]);
+
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().id("rows").size(px(40.)).overflow_y_scroll().children(
+                    self.0.iter().enumerate().map(|(index, width)| {
+                        let width = width.clone();
+                        let row = div().id(index).w(px(10.)).h_full();
+                        div().group("row").h(px(20.)).child(
+                            if index % 2 == 0 {
+                                row.hover(|style| style.w(px(30.)))
+                            } else {
+                                row.group_hover("row", |style| style.w(px(30.)))
+                            }
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| width.set(bounds.size.width),
+                                    |_, _, _, _| {},
+                                )
+                                .size_full(),
+                            ),
+                        )
+                    }),
+                )
+            }
+        }
+
+        let widths = [(); 4].map(|_| Rc::new(Cell::new(px(0.))));
+        let (_, cx) = cx.add_window_view(|_, _| Rows(widths.clone()));
+        let hovered = || widths.each_ref().map(|width| width.get() == px(30.));
+
+        let position = point(px(5.), px(30.));
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        assert_eq!(hovered(), [false, true, false, false]);
+
+        for expected in [[false, false, true, false], [false, false, false, true]] {
+            cx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert_eq!(hovered(), expected);
+        }
+    }
+
+    #[gpui::test]
+    fn a_hover_style_that_moves_the_element_off_the_pointer_settles(cx: &mut TestAppContext) {
+        struct View(Rc<Cell<usize>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                assert!(
+                    self.0.get() < 20,
+                    "redrawn every frame under a still pointer"
+                );
+                div()
+                    .id("target")
+                    .size(px(20.))
+                    .hover(|style| style.ml(px(100.)))
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| View(renders.clone()));
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        cx.run_until_parked();
     }
 
     #[gpui::test]
