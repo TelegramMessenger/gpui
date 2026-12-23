@@ -765,9 +765,10 @@ impl UniformList {
         if scroll_state.y_flipped != y_flipped {
             if scroll_state.last_item_size.is_some() {
                 scroll_state.base_handle.flip_vertical_offset();
-            } else if y_flipped {
-                let base = &scroll_state.base_handle;
-                base.set_offset(point(base.offset().x, Pixels::MIN));
+            } else {
+                scroll_state
+                    .base_handle
+                    .set_initial_vertical_flip(y_flipped);
             }
             scroll_state.y_flipped = y_flipped;
         }
@@ -1274,6 +1275,36 @@ mod test {
                 Some(handle) => list.track_scroll(handle),
                 None => list,
             }
+        }
+    }
+
+    #[gpui::test]
+    fn overriding_y_flipped_before_layout_respects_the_initial_position(cx: &mut TestAppContext) {
+        struct Panel {
+            handle: UniformListScrollHandle,
+            scroll_to_bottom: bool,
+        }
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let list = uniform_list("entries", 100, |range, _, _| {
+                    range.map(|_| div().h(px(20.))).collect()
+                })
+                .track_scroll(&self.handle)
+                .y_flipped(true);
+                if self.scroll_to_bottom {
+                    self.handle.0.borrow().base_handle.scroll_to_bottom();
+                }
+                list.y_flipped(false).w(px(100.)).h(px(60.))
+            }
+        }
+
+        for (scroll_to_bottom, expected_top) in [(false, 0), (true, 97)] {
+            let handle = UniformListScrollHandle::new();
+            cx.add_window_view(|_, _| Panel {
+                handle: handle.clone(),
+                scroll_to_bottom,
+            });
+            assert_eq!(handle.logical_scroll_top_index(), expected_top);
         }
     }
 

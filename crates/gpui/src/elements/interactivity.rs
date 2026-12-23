@@ -4822,6 +4822,17 @@ impl ScrollHandle {
         (max > PrecisePixels::ZERO).then(|| -state.offset.borrow().y >= max)
     }
 
+    pub(super) fn set_initial_vertical_flip(&self, flipped: bool) {
+        let state = self.0.borrow();
+        let mut offset = state.offset.borrow_mut();
+        // Undo only the initial bottom offset. A pending scroll request still takes priority.
+        if flipped {
+            offset.y = PrecisePixels::from(Pixels::MIN);
+        } else if offset.y == PrecisePixels::from(Pixels::MIN) {
+            offset.y = PrecisePixels::ZERO;
+        }
+    }
+
     pub(super) fn flip_vertical_offset(&self) {
         let state = self.0.borrow();
         let mut offset = state.offset.borrow_mut();
