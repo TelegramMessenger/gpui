@@ -1386,38 +1386,44 @@ impl LineLayout {
         count: usize,
         indices: impl Iterator<Item = usize>,
     ) -> WrapPlan {
-        fn at(
-            indices: &mut std::iter::Peekable<impl Iterator<Item = usize>>,
-            index: usize,
-        ) -> bool {
-            while indices.next_if(|&i| i < index).is_some() {}
-            indices.peek() == Some(&index)
+        fn boundaries(mut indices: impl Iterator<Item = usize>) -> impl FnMut(usize) -> bool {
+            let mut next = indices.next();
+            move |index| {
+                if next.is_some_and(|offset| offset < index) {
+                    next = indices.find(|&offset| offset >= index);
+                }
+                next == Some(index)
+            }
         }
 
-        let ascii = text.is_ascii();
-        let mut graphemes = text.grapheme_indices(true).map(|(i, _)| i).peekable();
-        let mut breaks = LineWrapper::break_indices(text).peekable();
-        let mut cluster = 0;
+        let mut is_break = boundaries(LineWrapper::break_indices(text));
         let mut segment = 0;
         let mut previous_segment = None;
+        let preferred = |index| {
+            if is_break(index) {
+                segment = index;
+            }
+            text.as_bytes()[index] != b' '
+                && previous_segment
+                    .replace(segment)
+                    .is_some_and(|last| last != segment)
+        };
+        if text.is_ascii() {
+            return Self::build_wrap_plan(count, indices, |index| index, preferred);
+        }
+
+        let mut is_grapheme = boundaries(text.grapheme_indices(true).map(|(i, _)| i));
+        let mut cluster = 0;
         Self::build_wrap_plan(
             count,
             indices,
             |index| {
-                if ascii || at(&mut graphemes, index) {
+                if is_grapheme(index) {
                     cluster = index;
                 }
                 cluster
             },
-            |index| {
-                if at(&mut breaks, index) {
-                    segment = index;
-                }
-                text.as_bytes()[index] != b' '
-                    && previous_segment
-                        .replace(segment)
-                        .is_some_and(|last| last != segment)
-            },
+            preferred,
         )
     }
 
