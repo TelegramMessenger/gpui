@@ -7680,6 +7680,15 @@ impl Window {
             .snapped_end_margin(layout_id, scale_factor)
     }
 
+    /// The space that an element laid out as a root takes up, including its margins.
+    pub(crate) fn layout_root_size(&self, layout_id: LayoutId) -> Size<Pixels> {
+        self.invalidator.debug_assert_prepaint();
+        self.layout_engine
+            .as_ref()
+            .unwrap()
+            .snapped_root_size(layout_id, self.scale_factor())
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///
@@ -19127,6 +19136,36 @@ mod tests {
                 point(px(300.), px(200.)),
                 size(px(500.), px(400.))
             ))
+        );
+    }
+
+    #[gpui::test]
+    fn tooltip_with_a_margin_stays_inside_the_window(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            FnView(Box::new(|_, _| {
+                div()
+                    .id("hover-target")
+                    .size_full()
+                    .tooltip(|_, cx| {
+                        fn_view(cx, |_, _| {
+                            div()
+                                .m(px(20.))
+                                .size(px(100.))
+                                .debug_selector(|| "tooltip".into())
+                                .into_any_element()
+                        })
+                        .into()
+                    })
+                    .into_any_element()
+            }))
+        });
+        cx.simulate_resize(size(px(800.), px(600.)));
+        cx.simulate_mouse_move(point(px(790.), px(590.)), None, crate::Modifiers::default());
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("tooltip").unwrap().origin,
+            point(px(669.), px(469.))
         );
     }
 

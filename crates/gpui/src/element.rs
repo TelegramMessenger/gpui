@@ -645,7 +645,7 @@ impl<E: Element> Drawable<E> {
             | ElementDrawPhase::Painted => panic!("cannot measure after painting"),
         };
 
-        window.layout_bounds(layout_id).size
+        window.layout_root_size(layout_id)
     }
 }
 
@@ -785,7 +785,8 @@ impl AnyElement {
         self.0.paint(window, cx);
     }
 
-    /// Performs layout for this element within the given available space and returns its size.
+    /// Performs layout for this element within the given available space and returns the
+    /// size it takes up, including its margins.
     pub fn layout_as_root(
         &mut self,
         available_space: Size<AvailableSpace>,

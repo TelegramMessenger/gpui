@@ -942,6 +942,17 @@ impl TaffyLayoutEngine {
         }
     }
 
+    /// The size of a root's margin box, which Taffy puts at the origin in place of the
+    /// root itself.
+    pub(crate) fn snapped_root_size(&self, id: LayoutId, scale_factor: f32) -> Size<Pixels> {
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        let mut size = Size::from(layout.size);
+        if !self.layout_is_hidden(id) {
+            size = size + Size::from(layout.margin.sum_axes());
+        }
+        size.map(|length: f32| Pixels(round_half_toward_zero(length.max(0.)) / scale_factor))
+    }
+
     /// Border widths are snapped to device pixels before layout, so they only need unscaling.
     pub(crate) fn snapped_border(&self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
         let border = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).border;
@@ -3162,6 +3173,34 @@ mod tests {
 
         draw(cx);
         assert_eq!(measures.get(), second_measures);
+    }
+
+    #[crate::test]
+    fn root_size_includes_margins(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, _| {
+            crate::canvas(
+                |_, window, cx| {
+                    let root = || div().size(px(20.));
+                    for (root, width, height) in [
+                        (root(), 20., 20.),
+                        (root().mt(px(3.)).ml(px(4.)), 24., 23.),
+                        (root().mb(px(3.)).mr(px(4.)), 24., 23.),
+                        (root().mt(px(-5.)), 20., 15.),
+                        (root().mb(px(-30.)), 20., 0.),
+                        (root().m(px(3.)).hidden(), 0., 0.),
+                    ] {
+                        let measured = root.into_any_element().layout_as_root(
+                            AvailableSpace::min_size(),
+                            window,
+                            cx,
+                        );
+                        assert_eq!(measured, size(px(width), px(height)));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+        });
     }
 
     #[crate::test]

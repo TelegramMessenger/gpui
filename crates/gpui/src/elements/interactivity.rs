@@ -10807,6 +10807,24 @@ mod tests {
     }
 
     #[gpui::test]
+    fn lists_make_room_for_the_margins_of_their_rows(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let row = || div().mt(px(8.)).mb(px(4.)).h(px(20.));
+        let state = crate::ListState::new(3, crate::ListAlignment::Top, px(0.)).measure_all();
+        let handle = UniformListScrollHandle::new();
+        cx.draw(Point::default(), size(px(400.), px(50.)), |_, cx| {
+            let list = crate::list(state.clone(), move |_, _, _| row().into_any()).size_full();
+            let uniform =
+                crate::uniform_list("rows", 3, move |range, _, _| range.map(|_| row()).collect())
+                    .track_scroll(&handle)
+                    .size_full();
+            ScrollView::wrap(div().size_full().flex().child(list).child(uniform), cx)
+        });
+        assert_eq!(state.max_offset_for_scrollbar().y, px(46.));
+        assert_eq!(handle.0.borrow().base_handle.max_offset().y, px(46.));
+    }
+
+    #[gpui::test]
     fn scroll_to_item_waits_for_a_hidden_row(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         let handle = ScrollHandle::new();
