@@ -27,6 +27,8 @@ const NOTO_ARABIC: &[u8] =
     include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf");
 const NOTO_HEBREW: &[u8] =
     include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
+const NOTO_DEVANAGARI: &[u8] =
+    include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansDevanagari-Regular.ttf");
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
 const LILEX_BOLD: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf");
 const FEATURES_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf");
@@ -551,6 +553,54 @@ fn proportional_wrapping_and_end_truncation_agree() -> Result<()> {
         .map(|boundary| boundary.ix)
         .collect::<Vec<_>>();
     assert_eq!(breaks, [2, 3]);
+    Ok(())
+}
+
+/// A vowel sign reshapes its consonant, so the pair is narrower than its two characters alone.
+#[test]
+fn wrapping_and_truncation_measure_combined_characters_as_shaped() -> Result<()> {
+    use gpui::{IndentAdjustment, LineFragment, TruncateFrom};
+
+    let text_system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_DEVANAGARI)])?;
+    let window_text_system = WindowTextSystem::new(text_system.clone());
+    let syllable = "नि";
+    let text: SharedString = syllable.repeat(20).into();
+    let font = font("Noto Sans Devanagari");
+    let size = px(16.);
+    let runs = [TextRun {
+        len: text.len(),
+        font: font.clone(),
+        ..Default::default()
+    }];
+    let shaped = window_text_system.shape_line(text.clone(), size, &runs, None);
+    let syllable_width = shaped.width() / 20.;
+    let width = syllable_width * 10.5;
+    let mut wrapper = text_system.line_wrapper(font, size);
+
+    let shaped = window_text_system.shape_text(text.clone(), size, &runs, Some(width), None)?;
+    assert_eq!(shaped[0].row_count(), 2);
+    let breaks = wrapper
+        .wrap_line(
+            &[LineFragment::text(&text)],
+            width,
+            IndentAdjustment::NoIndent,
+        )
+        .map(|boundary| boundary.ix)
+        .collect::<Vec<_>>();
+    assert_eq!(breaks, [syllable.len() * 10]);
+
+    for truncate_from in [TruncateFrom::Start, TruncateFrom::End, TruncateFrom::Middle] {
+        let (truncated, truncated_runs) =
+            wrapper.truncate_line(text.clone(), width, "…", &runs, truncate_from);
+        let shaped = window_text_system.shape_line(truncated, size, &truncated_runs, None);
+        assert!(
+            shaped.width() <= width && shaped.width() > width - syllable_width * 2.,
+            "{truncate_from:?}: {:?} is {} wide in {width}",
+            shaped.text,
+            shaped.width(),
+        );
+    }
     Ok(())
 }
 
@@ -2149,6 +2199,55 @@ fn fallback_fonts_shape_characters_only_a_heavier_face_covers() -> Result<()> {
         expected_glyph(&*text_system, fallback_bold_id, 'x'),
         "a regular font falls back to the only face of its fallback family that covers the character"
     );
+    Ok(())
+}
+
+#[test]
+fn each_run_of_a_line_uses_the_fallbacks_of_its_own_font() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(VARIABLE_FONT),
+        Cow::Borrowed(LILEX),
+        Cow::Borrowed(FALLBACK_REGULAR),
+        Cow::Borrowed(FALLBACK_BOLD),
+    ])?;
+    let font_falling_back_to = |family: &str| {
+        text_system.font_id(&Font {
+            weight: FontWeight::BOLD,
+            fallbacks: Some(FontFallbacks::from_fonts(vec![family.into()])),
+            ..font("GpuiTestVariable")
+        })
+    };
+    let without_fallbacks = text_system.font_id(&Font {
+        weight: FontWeight::BOLD,
+        ..font("GpuiTestVariable")
+    })?;
+    let to_lilex = font_falling_back_to("Lilex")?;
+    let to_test_fallback = font_falling_back_to("GpuiTestFallback")?;
+    let glyph_for_x = |font_id| {
+        let layout = text_system.layout_line("x", px(16.), &[FontRun { font_id, len: 1 }]);
+        shaped_glyph_at(&*text_system, &layout, 0)
+    };
+    assert_ne!(glyph_for_x(to_lilex), glyph_for_x(to_test_fallback));
+
+    for fonts in [
+        [without_fallbacks, to_lilex, to_test_fallback],
+        [to_test_fallback, without_fallbacks, to_lilex],
+        [to_lilex, to_test_fallback, without_fallbacks],
+    ] {
+        let layout = text_system.layout_line(
+            "xxx",
+            px(16.),
+            &fonts.map(|font_id| FontRun { font_id, len: 1 }),
+        );
+        for (index, font_id) in fonts.into_iter().enumerate() {
+            assert_eq!(
+                shaped_glyph_at(&*text_system, &layout, index),
+                glyph_for_x(font_id),
+                "run {index} of {fonts:?} falls back as it does on a line of its own"
+            );
+        }
+    }
     Ok(())
 }
 

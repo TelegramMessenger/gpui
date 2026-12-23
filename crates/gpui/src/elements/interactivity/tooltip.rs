@@ -1,6 +1,6 @@
 use crate::{
     AnyTooltip, AnyView, App, Bounds, DispatchPhase, EntityId, LongPressEvent, MouseDownEvent,
-    MouseMoveEvent, Pixels, ScrollEvent, Task, TooltipId, TouchPhase, Window,
+    MouseExitEvent, MouseMoveEvent, Pixels, ScrollEvent, Task, TooltipId, TouchPhase, Window,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -158,6 +158,14 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
         }
     });
 
+    // No mouse move reports that the pointer left the window.
+    window.on_mouse_event({
+        let active_tooltip = active_tooltip.clone();
+        move |_: &MouseExitEvent, _phase, window: &mut Window, _cx| {
+            clear_active_tooltip(&active_tooltip, window);
+        }
+    });
+
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
         move |_: &ScrollEvent, _phase, window: &mut Window, _cx| {
@@ -175,13 +183,8 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
 ///
 /// The mouse hovering logic also relies on being called from window prepaint in order to handle the
 /// case where the element the tooltip is on is not rendered - in that case its mouse listeners are
-/// also not registered. During window prepaint, the hitbox information is not available, so
-/// `check_is_hovered_during_prepaint` is used which bases the check off of the absolute bounds of
-/// the element.
-///
-/// TODO: There's a minor bug due to the use of absolute bounds while checking during prepaint - it
-/// does not know if the hitbox is occluded. In the case where a tooltip gets displayed and then
-/// gets occluded after display, it will stick around until the mouse exits the hover bounds.
+/// also not registered. During window prepaint, the window's hit test is still the one from the
+/// previous frame, so `check_is_hovered_during_prepaint` is used instead.
 fn handle_tooltip_mouse_move(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
@@ -260,7 +263,9 @@ fn handle_tooltip_mouse_move(
                         return;
                     };
                     cx.update(|window, cx| {
-                        if !check_is_hovered_during_prepaint(window) {
+                        // Tooltips aren't drawn during a drag, so one shown now would pop up as
+                        // soon as the drag ends.
+                        if cx.has_active_drag() || !check_is_hovered_during_prepaint(window) {
                             active_tooltip.borrow_mut().take();
                             return;
                         }
@@ -328,6 +333,31 @@ fn show_tooltip(
     *active_tooltip.borrow_mut() = new_tooltip;
     window.refresh();
     did_show
+}
+
+/// Updates a visible tooltip after the pointer moved to a part of the element that can have another
+/// tooltip or none. The tooltip stays where it was shown.
+pub(in crate::elements) fn rebuild_visible_tooltip(
+    active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+    build_tooltip: &dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>,
+    current_view: EntityId,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let tooltip = match active_tooltip.borrow().as_ref() {
+        Some(ActiveTooltip::Visible { tooltip, .. }) => tooltip.clone(),
+        None
+        | Some(ActiveTooltip::WaitingForShow { .. } | ActiveTooltip::WaitingForHide { .. }) => {
+            return;
+        }
+    };
+    let new_tooltip =
+        build_tooltip(window, cx).map(|(view, is_hoverable)| ActiveTooltip::Visible {
+            tooltip: AnyTooltip { view, ..tooltip },
+            is_hoverable,
+        });
+    *active_tooltip.borrow_mut() = new_tooltip;
+    cx.notify(current_view);
 }
 
 /// Returns a callback which will be called by window prepaint to update tooltip visibility. The

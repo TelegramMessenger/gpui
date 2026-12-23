@@ -1012,6 +1012,10 @@ impl PlatformWindow for IosWindow {
         false
     }
 
+    fn supports_backdrop_effects(&self) -> bool {
+        self.renderer.lock().supports_backdrop_effects()
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         Some(self.renderer.lock().gpu_specs())
     }

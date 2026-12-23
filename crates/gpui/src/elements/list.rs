@@ -484,7 +484,7 @@ impl ListState {
             return None;
         }
         let scroll_top = state.scroll_top(&state.logical_scroll_top());
-        Some(scroll_top >= scroll_max)
+        Some(scroll_top >= scroll_max - px(1.))
     }
 
     /// Inform the list state that the items in `old_range` have been replaced
@@ -936,7 +936,8 @@ impl StateInner {
         scroll_top.item_ix..(cursor.start().count + 1).min(items.summary().count)
     }
 
-    fn scroll(&mut self, height: Pixels, delta: Pixels) -> Option<ListScrollEvent> {
+    /// Returns the event for the scroll handler, and whether the list moved or stopped following.
+    fn scroll(&mut self, height: Pixels, delta: Pixels) -> Option<(ListScrollEvent, bool)> {
         // Drop scroll events after a reset, since we can't calculate
         // the new logical scroll top without the item heights
         if self.reset || delta == px(0.) {
@@ -997,6 +998,9 @@ impl StateInner {
         }
         drop(cursor);
 
+        let changed = boundary.is_some()
+            || new_scroll_top != current_scroll_top.min(scroll_max)
+            || (delta > px(0.) && self.follow_state.is_following());
         let scroll_top = if let Some((item_ix, pending)) = boundary {
             let position = ListOffset {
                 item_ix,
@@ -1024,7 +1028,7 @@ impl StateInner {
 
         let mut visible_range = Self::visible_range(&self.items, visible_height, &scroll_top);
         visible_range.end = visible_range.end.min(visible_end);
-        Some(ListScrollEvent {
+        let event = ListScrollEvent {
             visible_range,
             count: self.items.summary().count,
             is_scrolled: self.scroll_anchor.is_some(),
@@ -1032,7 +1036,8 @@ impl StateInner {
                 self.follow_state,
                 FollowState::Tail { is_following: true }
             ),
-        })
+        };
+        Some((event, changed))
     }
 
     fn logical_scroll_top(&self) -> ListOffset {
@@ -1842,7 +1847,8 @@ impl Element for List {
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 let delta = event.delta.pixel_delta(px(20.)).y;
-                let Some(scroll_event) = list_state.0.borrow_mut().scroll(height, delta) else {
+                let Some((scroll_event, changed)) = list_state.0.borrow_mut().scroll(height, delta)
+                else {
                     return;
                 };
 
@@ -1858,7 +1864,9 @@ impl Element for List {
                         .get_or_insert(handler);
                 }
 
-                cx.notify(current_view);
+                if changed {
+                    cx.notify(current_view);
+                }
             }
         });
 
@@ -3598,6 +3606,38 @@ mod test {
         draw_list(&state, 200., row, cx);
         assert_eq!(state.max_offset_for_scrollbar().y, px(1800.));
         assert_eq!(state.is_scrolled_to_end(), Some(false));
+    }
+
+    #[gpui::test]
+    fn test_scrolled_to_end_at_fractional_scale_factors(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for scale_factor in [1.25, 1.5, 1.75] {
+            cx.update(|window, _| window.set_scale_factor(scale_factor));
+            for count in 6..40 {
+                let state = ListState::new(count, crate::ListAlignment::Top, px(0.)).measure_all();
+                let draw = |cx: &mut VisualTestContext| {
+                    draw_list(&state, 100., |_| div().h(px(21.)).w_full().into_any(), cx);
+                };
+                let message = format!("{count} rows at {scale_factor}x");
+
+                draw(cx);
+                assert_eq!(state.is_scrolled_to_end(), Some(false), "{message}");
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(1.), px(1.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+                    ..Default::default()
+                });
+                draw(cx);
+                assert_eq!(state.is_scrolled_to_end(), Some(true), "{message}");
+
+                state.scroll_by(px(-5.));
+                draw(cx);
+                assert_eq!(state.is_scrolled_to_end(), Some(false), "{message}");
+                state.scroll_to_end();
+                draw(cx);
+                assert_eq!(state.is_scrolled_to_end(), Some(true), "{message}");
+            }
+        }
     }
 
     #[gpui::test]

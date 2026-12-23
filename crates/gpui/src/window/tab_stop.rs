@@ -2,7 +2,15 @@ use std::fmt::Debug;
 
 use gpui_util::collections::FxHashMap;
 
+use crate::scene::{BufferRetention, shrink_map, shrink_vec};
 use crate::{FocusHandle, FocusId};
+
+#[derive(Debug, Default)]
+struct TabStopRetention {
+    insertion_history: BufferRetention,
+    by_id: BufferRetention,
+    nodes: BufferRetention,
+}
 
 /// Represents a collection of focus handles using the tab-index APIs.
 ///
@@ -17,11 +25,14 @@ pub(super) struct TabStopMap {
     by_id: FxHashMap<FocusId, usize>,
     nodes: Vec<TabStopNode>,
     sorted: bool,
+    retention: TabStopRetention,
 }
 
 #[derive(Debug, Clone)]
 pub(super) enum TabStopOperation {
     Insert(FocusHandle),
+    /// The focus handle of the element that began the current group.
+    InsertContainer(FocusHandle),
     Group(TabIndex),
     GroupEnd,
 }
@@ -29,7 +40,8 @@ pub(super) enum TabStopOperation {
 impl TabStopOperation {
     fn focus_handle(&self) -> Option<&FocusHandle> {
         match self {
-            TabStopOperation::Insert(focus_handle) => Some(focus_handle),
+            TabStopOperation::Insert(focus_handle)
+            | TabStopOperation::InsertContainer(focus_handle) => Some(focus_handle),
             TabStopOperation::Group(_) | TabStopOperation::GroupEnd => None,
         }
     }
@@ -90,6 +102,13 @@ impl TabStopMap {
             .push(TabStopOperation::Insert(focus_handle));
     }
 
+    /// The container comes before every tab stop inside its group, whatever their indices.
+    fn insert_container(&mut self, focus_handle: FocusHandle) {
+        self.sorted = false;
+        self.insertion_history
+            .push(TabStopOperation::InsertContainer(focus_handle));
+    }
+
     pub(super) fn begin_group(&mut self, tab_index: isize) {
         self.insertion_history
             .push(TabStopOperation::Group(tab_index));
@@ -100,10 +119,27 @@ impl TabStopMap {
     }
 
     pub(super) fn clear(&mut self) {
+        let used_history = self.insertion_history.len();
+        let used_by_id = self.by_id.len();
+        let used_nodes = self.nodes.len();
         self.insertion_history.clear();
         self.by_id.clear();
         self.nodes.clear();
         self.sorted = false;
+        shrink_vec(
+            &mut self.insertion_history,
+            &mut self.retention.insertion_history,
+            used_history,
+        );
+        shrink_map(&mut self.by_id, &mut self.retention.by_id, used_by_id);
+        shrink_vec(&mut self.nodes, &mut self.retention.nodes, used_nodes);
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.insertion_history.capacity() * size_of::<TabStopOperation>()
+            + self.by_id.capacity() * size_of::<(FocusId, usize)>()
+            + self.nodes.capacity() * size_of::<TabStopNode>()
     }
 
     pub(super) fn next(&mut self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
@@ -143,9 +179,13 @@ impl TabStopMap {
                 TabStopOperation::GroupEnd => {
                     group.0.pop();
                 }
-                TabStopOperation::Insert(handle) => {
+                TabStopOperation::Insert(handle) | TabStopOperation::InsertContainer(handle) => {
+                    let tab_index = match op {
+                        TabStopOperation::InsertContainer(_) => TabIndex::MIN,
+                        _ => handle.tab_index,
+                    };
                     let mut path = group.clone();
-                    path.0.push((handle.tab_index, index));
+                    path.0.push((tab_index, index));
                     self.nodes.push(TabStopNode {
                         path,
                         node_insertion_index: index,
@@ -184,6 +224,9 @@ impl TabStopMap {
     pub(super) fn apply(&mut self, op: &TabStopOperation) {
         match op {
             TabStopOperation::Insert(focus_handle) => self.insert(focus_handle.clone()),
+            TabStopOperation::InsertContainer(focus_handle) => {
+                self.insert_container(focus_handle.clone())
+            }
             TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
             TabStopOperation::GroupEnd => self.end_group(),
         }
@@ -226,11 +269,13 @@ impl TabStopMap {
         self.insertion_history
             .iter()
             .map(|op| match op {
-                TabStopOperation::Insert(handle) => TabStopSnapshot::Insert(
-                    focus_index(handle.id),
-                    handle.tab_index,
-                    handle.tab_stop,
-                ),
+                TabStopOperation::Insert(handle) | TabStopOperation::InsertContainer(handle) => {
+                    TabStopSnapshot::Insert(
+                        focus_index(handle.id),
+                        handle.tab_index,
+                        handle.tab_stop,
+                    )
+                }
                 TabStopOperation::Group(index) => TabStopSnapshot::Group(*index),
                 TabStopOperation::GroupEnd => TabStopSnapshot::End,
             })
@@ -589,5 +634,42 @@ mod tests {
             .tab_stop(3, 0)
             .tab_stop(4, 1)
             .assert();
+    }
+
+    #[test]
+    fn buffers_shrink_after_sustained_low_usage() {
+        let registry = FocusRegistry::default();
+        let handles: Vec<_> = (0..2_000)
+            .map(|_| registry.allocate().tab_stop(true))
+            .collect();
+        let mut map = TabStopMap::default();
+        for handle in &handles {
+            map.insert(handle.clone());
+        }
+        assert!(map.next(None).is_some());
+        let peak_bytes = map.allocated_bytes();
+        assert!(peak_bytes > 200 * 1024, "expected large peak: {peak_bytes}");
+
+        map.clear();
+        for _ in 0..63 {
+            map.insert(handles[0].clone());
+            map.clear();
+            assert_eq!(map.allocated_bytes(), peak_bytes);
+        }
+
+        map.insert(handles[0].clone());
+        map.clear();
+        let shrunk_bytes = map.allocated_bytes();
+        assert!(
+            shrunk_bytes <= 16 * 1024,
+            "expected buffers to shrink from {peak_bytes}, got {shrunk_bytes}"
+        );
+        map.insert(handles[0].clone());
+        map.insert(handles[1].clone());
+        assert_eq!(map.next(None).as_ref().map(|h| h.id), Some(handles[0].id));
+        assert_eq!(
+            map.next(Some(&handles[0].id)).as_ref().map(|h| h.id),
+            Some(handles[1].id)
+        );
     }
 }

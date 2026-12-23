@@ -191,15 +191,17 @@ impl Keystroke {
 
             if let Some(next) = components.peek() {
                 if next.len() > 1 && next.starts_with('>') {
-                    key = Some(key_str);
                     key_char = Some(String::from(&next[1..]));
                     components.next();
+                    if components.peek().is_some() {
+                        key = Some(key_str);
+                        continue;
+                    }
                 } else {
                     return Err(InvalidKeystrokeError {
                         keystroke: source.to_owned(),
                     });
                 }
-                continue;
             }
 
             if component.len() == 1 && component.as_bytes()[0].is_ascii_uppercase() {
@@ -211,7 +213,12 @@ impl Keystroke {
                 // are accepted case insensitively and stored how we expect so they are matched properly
                 key_str.make_ascii_lowercase()
             }
-            key = Some(key_str);
+            key = Some(match key_str.as_str() {
+                " " => "space".into(),
+                "\t" => "tab".into(),
+                "\n" => "enter".into(),
+                _ => key_str,
+            });
         }
 
         // Allow for the user to specify a keystroke modifier as the key itself
@@ -842,6 +849,14 @@ mod tests {
     }
 
     #[test]
+    fn parse_names_whitespace_keys() {
+        assert_eq!(
+            [" ", "\t", "\n"].map(|source| Keystroke::parse(source).unwrap().key),
+            ["space", "tab", "enter"]
+        );
+    }
+
+    #[test]
     fn display_keeps_the_function_modifier() {
         let keystroke = Keystroke::parse("fn-ctrl-f").unwrap();
         let label = |os| keystroke.display(os).to_string();
@@ -850,6 +865,24 @@ mod tests {
             [OperatingSystem::Mac, OperatingSystem::Linux].map(label),
             ["fn^F", "fn-ctrl-F"]
         );
+    }
+
+    #[test]
+    fn test_key_char_suffix_preserves_binding_normalization() {
+        for (source, shortcut, character) in [
+            ("A->A", "shift-a", "A"),
+            ("alt-S->ß", "alt-shift-s", "ß"),
+            ("ENTER->\n", "enter", "\n"),
+        ] {
+            let typed = Keystroke::parse(source).unwrap();
+            let binding = KeyBinding::new(shortcut, NoAction, None);
+            assert_eq!(typed.key_char.as_deref(), Some(character), "{source:?}");
+            assert_eq!(
+                binding.match_keystrokes(&[typed]),
+                Some(false),
+                "{source:?}"
+            );
+        }
     }
 
     #[test]

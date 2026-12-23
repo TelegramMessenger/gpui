@@ -267,6 +267,9 @@ impl KeyBindingContextPredicate {
 
     /// Find the deepest depth at which the predicate matches.
     pub fn depth_of(&self, contexts: &[KeyContext]) -> Option<usize> {
+        if contexts.is_empty() {
+            return self.eval(contexts).then_some(0);
+        }
         let mut predicate_matches = None;
         for depth in (0..=contexts.len()).rev() {
             let context_slice = &contexts[0..depth];
@@ -279,6 +282,13 @@ impl KeyBindingContextPredicate {
 
     /// Eval a predicate against a set of contexts, arranged from lowest to highest.
     pub fn eval(&self, contexts: &[KeyContext]) -> bool {
+        // With no key context at all, match as in an empty one, so that negations hold.
+        let empty = [KeyContext::default()];
+        let contexts = if contexts.is_empty() {
+            &empty
+        } else {
+            contexts
+        };
         self.eval_inner(contexts, contexts)
     }
 
@@ -425,8 +435,25 @@ impl KeyBindingContextPredicate {
             return true;
         }
 
-        if let KeyBindingContextPredicate::Or(left, right) = self {
-            return left.is_superset(other) || right.is_superset(other);
+        if let KeyBindingContextPredicate::Or(left, right) = other {
+            return self.is_superset(left) && self.is_superset(right);
+        }
+
+        let covered_by_operands = match self {
+            KeyBindingContextPredicate::Or(left, right) => {
+                left.is_superset(other) || right.is_superset(other)
+            }
+            KeyBindingContextPredicate::And(left, right) => {
+                left.is_superset(other) && right.is_superset(other)
+            }
+            KeyBindingContextPredicate::Identifier(_)
+            | KeyBindingContextPredicate::Equal(_, _)
+            | KeyBindingContextPredicate::NotEqual(_, _)
+            | KeyBindingContextPredicate::Descendant(_, _)
+            | KeyBindingContextPredicate::Not(_) => false,
+        };
+        if covered_by_operands {
+            return true;
         }
 
         match other {
@@ -796,6 +823,14 @@ mod tests {
         assert_is_superset("foo || bar || baz", "bar", true);
         assert_is_superset("foo || bar || baz", "quux", false);
 
+        assert_is_superset("foo || bar", "bar || foo", true);
+        assert_is_superset("foo || bar || baz", "baz || foo", true);
+        assert_is_superset("foo || bar", "foo || baz", false);
+        assert_is_superset("foo || bar", "(foo || bar) && baz", true);
+        assert_is_superset("foo && bar", "bar && foo", true);
+        assert_is_superset("foo && bar", "bar && baz && foo", true);
+        assert_is_superset("foo && bar", "bar && baz", false);
+
         #[track_caller]
         fn assert_is_superset(a: &str, b: &str, result: bool) {
             let a = KeyBindingContextPredicate::parse(a).unwrap();
@@ -916,6 +951,24 @@ mod tests {
         assert!(not_workspace.eval(slice::from_ref(&pane_context)));
         assert!(not_workspace.eval(slice::from_ref(&editor_context)));
         assert!(!not_workspace.eval(&workspace_pane_editor));
+    }
+
+    #[test]
+    fn test_negations_hold_without_key_contexts() {
+        for (source, expected) in [
+            ("!Editor", Some(0)),
+            ("mode != full", Some(0)),
+            ("!Editor && !Terminal", Some(0)),
+            ("!(Workspace > Editor)", Some(0)),
+            ("Editor", None),
+            ("mode == full", None),
+            ("!!Editor", None),
+            ("Workspace > !Editor", None),
+        ] {
+            let predicate = KeyBindingContextPredicate::parse(source).unwrap();
+            assert_eq!(predicate.depth_of(&[]), expected, "{source}");
+            assert_eq!(predicate.eval(&[]), expected.is_some(), "{source}");
+        }
     }
 
     #[test]

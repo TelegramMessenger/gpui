@@ -254,12 +254,15 @@ impl<T: Item> SumTree<T> {
         iter: I,
         cx: <T::Summary as Summary>::Context<'_>,
     ) -> Self {
+        let mut iter = iter.into_iter();
         let mut nodes = Vec::new();
-
-        let mut iter = iter.into_iter().fuse().peekable();
-        while iter.peek().is_some() {
+        loop {
             let items: ArrayVec<T, { 2 * TREE_BASE }, u8> =
                 iter.by_ref().take(2 * TREE_BASE).collect();
+            if items.is_empty() {
+                break;
+            }
+            let full = items.is_full();
             let item_summaries: ArrayVec<T::Summary, { 2 * TREE_BASE }, u8> =
                 items.iter().map(|item| item.summary(cx)).collect();
 
@@ -273,50 +276,38 @@ impl<T: Item> SumTree<T> {
                 items,
                 item_summaries,
             })));
+            if !full {
+                break;
+            }
         }
 
         let mut parent_nodes = Vec::new();
         let mut height = 0;
         while nodes.len() > 1 {
             height += 1;
-            let mut current_parent_node = None;
-            for child_node in nodes.drain(..) {
-                let parent_node = current_parent_node.get_or_insert_with(|| {
-                    SumTree(Arc::new(Node::Internal {
-                        summary: <T::Summary as Summary>::zero(cx),
+            {
+                let mut children = nodes.drain(..);
+                while children.len() > 0 {
+                    let mut summary = <T::Summary as Summary>::zero(cx);
+                    let mut child_summaries = ArrayVec::new();
+                    let mut child_trees = ArrayVec::new();
+                    for child in children.by_ref().take(2 * TREE_BASE) {
+                        <T::Summary as Summary>::add_summary(&mut summary, child.summary(), cx);
+                        child_summaries.push(child.summary().clone()).unwrap_oob();
+                        child_trees.push(child).unwrap_oob();
+                    }
+                    parent_nodes.push(SumTree(Arc::new(Node::Internal {
+                        summary,
                         height,
-                        child_summaries: ArrayVec::new(),
-                        child_trees: ArrayVec::new(),
-                    }))
-                });
-                let Node::Internal {
-                    summary,
-                    child_summaries,
-                    child_trees,
-                    ..
-                } = Arc::get_mut(&mut parent_node.0).unwrap()
-                else {
-                    unreachable!()
-                };
-                let child_summary = child_node.summary();
-                <T::Summary as Summary>::add_summary(summary, child_summary, cx);
-                child_summaries.push(child_summary.clone()).unwrap_oob();
-                child_trees.push(child_node.clone()).unwrap_oob();
-
-                if child_trees.len() == 2 * TREE_BASE {
-                    parent_nodes.extend(current_parent_node.take());
+                        child_summaries,
+                        child_trees,
+                    })));
                 }
             }
-            parent_nodes.extend(current_parent_node.take());
             mem::swap(&mut nodes, &mut parent_nodes);
         }
 
-        if nodes.is_empty() {
-            Self::new(cx)
-        } else {
-            debug_assert_eq!(nodes.len(), 1);
-            nodes.pop().unwrap()
-        }
+        nodes.pop().unwrap_or_else(|| Self::new(cx))
     }
 
     pub fn from_par_iter<I, Iter>(iter: I, cx: <T::Summary as Summary>::Context<'_>) -> Self
@@ -2199,6 +2190,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn from_iter_groups_partial_last_level() {
+        let width = 2 * TREE_BASE;
+        let count = width * width + 1;
+        let tree = SumTree::from_iter((0..count as u8).filter(|_| true), ());
+        let children = tree.0.child_trees();
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].summary().count, count - 1);
+        assert_eq!(children[1].summary().count, 1);
+        assert_eq!(tree.summary().sum, count * (count - 1) / 2);
+        assert!(tree.iter().copied().eq(0..count as u8));
     }
 
     #[test]

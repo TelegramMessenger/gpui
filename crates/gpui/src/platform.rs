@@ -1476,6 +1476,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn is_subpixel_rendering_supported(&self) -> bool;
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
+    /// Whether the window's renderer draws [`crate::BackdropEffect`]s.
+    fn supports_backdrop_effects(&self) -> bool;
+
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn window_controls(&self) -> WindowControls {
         WindowControls::default()
@@ -1734,6 +1737,9 @@ pub trait PlatformHeadlessRenderer {
 
     /// Returns the sprite atlas used by this renderer.
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
+
+    /// Whether this renderer draws [`crate::BackdropEffect`]s.
+    fn supports_backdrop_effects(&self) -> bool;
 
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]

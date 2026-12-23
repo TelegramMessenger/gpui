@@ -99,13 +99,13 @@ const SCENE_BUFFER_SHRINK_FRAMES: u32 = 64;
 const MAX_IDLE_SCENE_BUFFER_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Default)]
-pub(super) struct BufferRetention {
+pub(crate) struct BufferRetention {
     low_usage_frames: u32,
     peak_low_len: usize,
 }
 
 impl BufferRetention {
-    pub(super) fn shrink_target(
+    pub(crate) fn shrink_target(
         &mut self,
         used: usize,
         capacity: usize,
@@ -134,10 +134,24 @@ impl BufferRetention {
     }
 }
 
-pub(super) fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
+pub(crate) fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
     debug_assert!(vec.is_empty());
     if let Some(target) = retention.shrink_target(used, vec.capacity(), size_of::<T>()) {
         vec.shrink_to(target);
+    }
+}
+
+pub(crate) fn shrink_map<K, V, S>(
+    map: &mut std::collections::HashMap<K, V, S>,
+    retention: &mut BufferRetention,
+    used: usize,
+) where
+    K: Eq + std::hash::Hash,
+    S: std::hash::BuildHasher,
+{
+    debug_assert!(map.is_empty());
+    if let Some(target) = retention.shrink_target(used, map.capacity(), size_of::<(K, V)>()) {
+        map.shrink_to(target);
     }
 }
 
@@ -2152,6 +2166,19 @@ impl PaintCustom {
         self.data.downcast_ref()
     }
 
+    /// Narrows where an effect may draw, and leaves what it may read. Returns
+    /// whether it can still draw, or `None` if this isn't an effect.
+    fn clip_effect(&mut self, clip: Bounds<ScaledPixels>) -> Option<bool> {
+        let placed = self.effect()?;
+        let clip = ContentMask {
+            bounds: placed.clip.bounds.intersect(&clip),
+        };
+        let effect = placed.effect.clone();
+        let visible = !effect.bounds.intersect(&clip.bounds).is_empty();
+        self.data = Rc::new(PlacedEffect { effect, clip });
+        Some(visible)
+    }
+
     pub fn scissor(&self, width: u32, height: u32) -> Option<[u32; 4]> {
         let clip = self.bounds.intersect(&self.content_mask.bounds);
         let x = clip.origin.x.0.round() as u32;
@@ -3908,5 +3935,47 @@ mod tests {
         }
         layer.finish(&mut operations);
         assert!(matches!(operations[0], PaintOperation::StartLayer));
+    }
+
+    #[test]
+    fn a_group_clip_limits_where_an_effect_draws_and_not_what_it_reads() {
+        let bounds = |x: f32, width: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(0.)),
+            size: size(ScaledPixels(width), ScaledPixels(10.)),
+        };
+        let quad = |x: f32, width: f32| Quad {
+            bounds: bounds(x, width),
+            content_mask: ContentMask {
+                bounds: bounds(x, width),
+            },
+            background: crate::black().into(),
+            ..Default::default()
+        };
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        // Below the effect, in the part that it reads and doesn't draw over.
+        scene.insert_primitive(quad(30., 10.));
+        scene.push_layer();
+        scene.set_open_layer_clip(ContentMask {
+            bounds: bounds(0., 20.),
+        });
+        scene.insert_primitive(PaintCustom::backdrop_effect(
+            std::rc::Rc::new(crate::test_effects::inversion(
+                [0., 0., 50., 10.],
+                [100, 100],
+            )),
+            ContentMask {
+                bounds: bounds(0., 100.),
+            },
+        ));
+        scene.pop_layer();
+        scene.insert_primitive(quad(25., 20.));
+        scene.finish();
+
+        let custom = scene.customs.first().expect("the effect");
+        assert_eq!(custom.content_mask.bounds, bounds(0., 50.));
+        let placed = custom.effect().expect("an effect");
+        assert_eq!(placed.clip.bounds, bounds(0., 20.));
+        assert_eq!(scene.quads.len(), 2, "what the effect reads was culled");
     }
 }

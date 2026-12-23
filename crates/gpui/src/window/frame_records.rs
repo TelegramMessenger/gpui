@@ -87,6 +87,56 @@ pub(crate) struct Child {
     pub(crate) offset: u32,
 }
 
+const FRAME_RECORD_SHRINK_DIVISOR: usize = 4;
+const FRAME_RECORD_SHRINK_FRAMES: u32 = 64;
+const MAX_IDLE_FRAME_RECORD_BYTES: usize = 16 * 1024;
+
+#[derive(Default)]
+struct BufferRetention {
+    low_usage_frames: u32,
+    peak_low_usage: usize,
+}
+
+impl BufferRetention {
+    fn reset(&mut self) {
+        self.low_usage_frames = 0;
+        self.peak_low_usage = 0;
+    }
+
+    fn shrink_target(
+        &mut self,
+        capacity: usize,
+        used: usize,
+        min_capacity: usize,
+    ) -> Option<usize> {
+        if capacity > min_capacity && used <= capacity / FRAME_RECORD_SHRINK_DIVISOR {
+            self.peak_low_usage = self.peak_low_usage.max(used);
+            self.low_usage_frames += 1;
+            if self.low_usage_frames >= FRAME_RECORD_SHRINK_FRAMES {
+                let target = self.peak_low_usage.saturating_mul(2);
+                self.reset();
+                if target <= capacity / 2 {
+                    return Some(target);
+                }
+            }
+        } else {
+            self.reset();
+        }
+        None
+    }
+}
+
+fn min_capacity_for<T>() -> usize {
+    MAX_IDLE_FRAME_RECORD_BYTES / size_of::<T>().max(1)
+}
+
+fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
+    let min_capacity = min_capacity_for::<T>();
+    if let Some(target) = retention.shrink_target(vec.capacity(), used, min_capacity) {
+        vec.shrink_to(target);
+    }
+}
+
 /// Resources owned by freed or hidden records that [`super::Window`] must release.
 #[derive(Default)]
 pub(crate) struct FreedRecords {
@@ -96,16 +146,87 @@ pub(crate) struct FreedRecords {
     pub(crate) rolled_back_element_states: Vec<(ElementStateId, FrameRecordId)>,
     pub(crate) deferred_draws: Vec<DeferredDrawId>,
     pub(crate) layout_scopes: Vec<PathHash>,
+    frame_peak_dispatch_nodes: usize,
+    frame_peak_cleared_paint_dispatch_nodes: usize,
+    frame_peak_element_states: usize,
+    frame_peak_rolled_back_element_states: usize,
+    frame_peak_deferred_draws: usize,
+    frame_peak_layout_scopes: usize,
+    dispatch_nodes_retention: BufferRetention,
+    cleared_paint_dispatch_nodes_retention: BufferRetention,
+    element_states_retention: BufferRetention,
+    rolled_back_element_states_retention: BufferRetention,
+    deferred_draws_retention: BufferRetention,
+    layout_scopes_retention: BufferRetention,
 }
 
 impl FreedRecords {
+    /// Captures per-frame high-water usage before callers drain the vectors.
+    pub(crate) fn note_usage(&mut self) {
+        self.frame_peak_dispatch_nodes = self
+            .frame_peak_dispatch_nodes
+            .max(self.dispatch_nodes.len());
+        self.frame_peak_cleared_paint_dispatch_nodes = self
+            .frame_peak_cleared_paint_dispatch_nodes
+            .max(self.cleared_paint_dispatch_nodes.len());
+        self.frame_peak_element_states = self
+            .frame_peak_element_states
+            .max(self.element_states.len());
+        self.frame_peak_rolled_back_element_states = self
+            .frame_peak_rolled_back_element_states
+            .max(self.rolled_back_element_states.len());
+        self.frame_peak_deferred_draws = self
+            .frame_peak_deferred_draws
+            .max(self.deferred_draws.len());
+        self.frame_peak_layout_scopes = self.frame_peak_layout_scopes.max(self.layout_scopes.len());
+    }
+
     pub(crate) fn clear(&mut self) {
+        self.note_usage();
+        let dispatch_used = mem::take(&mut self.frame_peak_dispatch_nodes);
+        let cleared_paint_used = mem::take(&mut self.frame_peak_cleared_paint_dispatch_nodes);
+        let element_states_used = mem::take(&mut self.frame_peak_element_states);
+        let rolled_back_used = mem::take(&mut self.frame_peak_rolled_back_element_states);
+        let deferred_draws_used = mem::take(&mut self.frame_peak_deferred_draws);
+        let layout_scopes_used = mem::take(&mut self.frame_peak_layout_scopes);
+
         self.dispatch_nodes.clear();
         self.cleared_paint_dispatch_nodes.clear();
         self.element_states.clear();
         self.rolled_back_element_states.clear();
         self.deferred_draws.clear();
         self.layout_scopes.clear();
+
+        shrink_vec(
+            &mut self.dispatch_nodes,
+            &mut self.dispatch_nodes_retention,
+            dispatch_used,
+        );
+        shrink_vec(
+            &mut self.cleared_paint_dispatch_nodes,
+            &mut self.cleared_paint_dispatch_nodes_retention,
+            cleared_paint_used,
+        );
+        shrink_vec(
+            &mut self.element_states,
+            &mut self.element_states_retention,
+            element_states_used,
+        );
+        shrink_vec(
+            &mut self.rolled_back_element_states,
+            &mut self.rolled_back_element_states_retention,
+            rolled_back_used,
+        );
+        shrink_vec(
+            &mut self.deferred_draws,
+            &mut self.deferred_draws_retention,
+            deferred_draws_used,
+        );
+        shrink_vec(
+            &mut self.layout_scopes,
+            &mut self.layout_scopes_retention,
+            layout_scopes_used,
+        );
     }
 }
 
@@ -146,6 +267,195 @@ pub(crate) struct FrameRecord {
     painted: bool,
     /// True if this record or a descendant holds an [`OuterGroupBinding`].
     has_outer_groups: bool,
+    /// Consecutive recycles where this pooled child record had oversized lanes at low usage.
+    low_usage_frames: u8,
+}
+
+#[derive(Clone, Copy)]
+struct RecordUsage {
+    hitboxes: usize,
+    mouse_listeners: usize,
+    paint_operations: usize,
+    dispatch_nodes: usize,
+    element_states: usize,
+    layout_scopes: usize,
+    prepaint_children: usize,
+    paint_children: usize,
+}
+
+impl FrameRecord {
+    fn usage(&self) -> RecordUsage {
+        RecordUsage {
+            hitboxes: self.hitboxes.len(),
+            mouse_listeners: self.mouse_listeners.len(),
+            paint_operations: self.paint_operations.len(),
+            dispatch_nodes: self.dispatch_nodes.len(),
+            element_states: self.element_states.len(),
+            layout_scopes: self.layout_scopes.len(),
+            prepaint_children: self.prepaint_children.len(),
+            paint_children: self.paint_children.len(),
+        }
+    }
+
+    fn shrink_pooled_child(&mut self, usage: RecordUsage) {
+        fn lane_status<T>(vec: &Vec<T>, used: usize) -> (bool, bool) {
+            let cap = vec.capacity();
+            let oversized = cap > min_capacity_for::<T>();
+            let low = !oversized || used <= cap / FRAME_RECORD_SHRINK_DIVISOR;
+            (oversized, low)
+        }
+        fn shrink_lane<T>(vec: &mut Vec<T>, used: usize) {
+            let cap = vec.capacity();
+            if cap > min_capacity_for::<T>() && used <= cap / FRAME_RECORD_SHRINK_DIVISOR {
+                let target = used.saturating_mul(2);
+                if target <= cap / 2 {
+                    vec.shrink_to(target);
+                }
+            }
+        }
+
+        let lanes = [
+            lane_status(&self.hitboxes, usage.hitboxes),
+            lane_status(&self.mouse_listeners, usage.mouse_listeners),
+            lane_status(&self.paint_operations, usage.paint_operations),
+            lane_status(&self.dispatch_nodes, usage.dispatch_nodes),
+            lane_status(&self.element_states, usage.element_states),
+            lane_status(&self.layout_scopes, usage.layout_scopes),
+            lane_status(&self.prepaint_children, usage.prepaint_children),
+            lane_status(&self.paint_children, usage.paint_children),
+        ];
+        let any_oversized = lanes.iter().any(|&(oversized, _)| oversized);
+        let all_low = lanes.iter().all(|&(_, low)| low);
+        if any_oversized && all_low {
+            self.low_usage_frames = self.low_usage_frames.saturating_add(1);
+            if u32::from(self.low_usage_frames) >= FRAME_RECORD_SHRINK_FRAMES {
+                shrink_lane(&mut self.hitboxes, usage.hitboxes);
+                shrink_lane(&mut self.mouse_listeners, usage.mouse_listeners);
+                shrink_lane(&mut self.paint_operations, usage.paint_operations);
+                shrink_lane(&mut self.dispatch_nodes, usage.dispatch_nodes);
+                shrink_lane(&mut self.element_states, usage.element_states);
+                shrink_lane(&mut self.layout_scopes, usage.layout_scopes);
+                shrink_lane(&mut self.prepaint_children, usage.prepaint_children);
+                shrink_lane(&mut self.paint_children, usage.paint_children);
+                self.low_usage_frames = 0;
+            }
+        } else {
+            self.low_usage_frames = 0;
+        }
+    }
+}
+
+#[derive(Default)]
+struct RootRecordRetention {
+    hitboxes: BufferRetention,
+    mouse_listeners: BufferRetention,
+    paint_operations: BufferRetention,
+    dispatch_nodes: BufferRetention,
+    element_states: BufferRetention,
+    layout_scopes: BufferRetention,
+    prepaint_children: BufferRetention,
+    paint_children: BufferRetention,
+    pending_hitboxes: Option<usize>,
+    pending_mouse_listeners: Option<usize>,
+    pending_paint_operations: Option<usize>,
+    pending_dispatch_nodes: Option<usize>,
+    pending_element_states: Option<usize>,
+    pending_layout_scopes: Option<usize>,
+    pending_prepaint_children: Option<usize>,
+    pending_paint_children: Option<usize>,
+}
+
+impl RootRecordRetention {
+    fn shrink_lane<T>(
+        vec: &mut Vec<T>,
+        other_capacity: usize,
+        retention: &mut BufferRetention,
+        pending: &mut Option<usize>,
+        used: usize,
+    ) {
+        debug_assert!(vec.is_empty());
+        let min_capacity = min_capacity_for::<T>();
+        if let Some(target) = pending.take()
+            && used <= target
+            && vec.capacity() > min_capacity
+            && target < vec.capacity()
+        {
+            vec.shrink_to(target);
+        }
+        let combined_capacity = vec.capacity().max(other_capacity);
+        if let Some(target) = retention.shrink_target(combined_capacity, used, min_capacity) {
+            if vec.capacity() > min_capacity && target < vec.capacity() {
+                vec.shrink_to(target);
+            }
+            if other_capacity > min_capacity && target < other_capacity {
+                *pending = Some(target);
+            }
+        }
+    }
+
+    fn shrink(
+        &mut self,
+        record: &mut FrameRecord,
+        other: Option<&FrameRecord>,
+        usage: RecordUsage,
+    ) {
+        Self::shrink_lane(
+            &mut record.hitboxes,
+            other.map_or(0, |r| r.hitboxes.capacity()),
+            &mut self.hitboxes,
+            &mut self.pending_hitboxes,
+            usage.hitboxes,
+        );
+        Self::shrink_lane(
+            &mut record.mouse_listeners,
+            other.map_or(0, |r| r.mouse_listeners.capacity()),
+            &mut self.mouse_listeners,
+            &mut self.pending_mouse_listeners,
+            usage.mouse_listeners,
+        );
+        Self::shrink_lane(
+            &mut record.paint_operations,
+            other.map_or(0, |r| r.paint_operations.capacity()),
+            &mut self.paint_operations,
+            &mut self.pending_paint_operations,
+            usage.paint_operations,
+        );
+        Self::shrink_lane(
+            &mut record.dispatch_nodes,
+            other.map_or(0, |r| r.dispatch_nodes.capacity()),
+            &mut self.dispatch_nodes,
+            &mut self.pending_dispatch_nodes,
+            usage.dispatch_nodes,
+        );
+        Self::shrink_lane(
+            &mut record.element_states,
+            other.map_or(0, |r| r.element_states.capacity()),
+            &mut self.element_states,
+            &mut self.pending_element_states,
+            usage.element_states,
+        );
+        Self::shrink_lane(
+            &mut record.layout_scopes,
+            other.map_or(0, |r| r.layout_scopes.capacity()),
+            &mut self.layout_scopes,
+            &mut self.pending_layout_scopes,
+            usage.layout_scopes,
+        );
+        Self::shrink_lane(
+            &mut record.prepaint_children,
+            other.map_or(0, |r| r.prepaint_children.capacity()),
+            &mut self.prepaint_children,
+            &mut self.pending_prepaint_children,
+            usage.prepaint_children,
+        );
+        Self::shrink_lane(
+            &mut record.paint_children,
+            other.map_or(0, |r| r.paint_children.capacity()),
+            &mut self.paint_children,
+            &mut self.pending_paint_children,
+            usage.paint_children,
+        );
+    }
 }
 
 /// Snapshot of the current record's prepaint progress for [`super::Window::transact`] rollback.
@@ -182,6 +492,15 @@ pub(crate) struct FrameRecords {
     reused_in_tx: Vec<(FrameRecordId, u64, bool)>,
     touched_states_in_tx: Vec<(ElementStateId, FrameRecordId)>,
     sweep_stack: Vec<(FrameRecordId, bool)>,
+    frame_peak_allocated_in_tx: usize,
+    frame_peak_reused_in_tx: usize,
+    frame_peak_touched_states_in_tx: usize,
+    root_retention: RootRecordRetention,
+    record_pool_retention: BufferRetention,
+    sweep_stack_retention: BufferRetention,
+    allocated_in_tx_retention: BufferRetention,
+    reused_in_tx_retention: BufferRetention,
+    touched_states_in_tx_retention: BufferRetention,
     taken_input_handler: Option<(FrameRecordId, usize)>,
 
     // Rare lanes stored sparsely so empty views pay zero bytes and absent lanes skip in O(1).
@@ -218,6 +537,15 @@ impl Default for FrameRecords {
             reused_in_tx: Vec::new(),
             touched_states_in_tx: Vec::new(),
             sweep_stack: Vec::new(),
+            frame_peak_allocated_in_tx: 0,
+            frame_peak_reused_in_tx: 0,
+            frame_peak_touched_states_in_tx: 0,
+            root_retention: RootRecordRetention::default(),
+            record_pool_retention: BufferRetention::default(),
+            sweep_stack_retention: BufferRetention::default(),
+            allocated_in_tx_retention: BufferRetention::default(),
+            reused_in_tx_retention: BufferRetention::default(),
+            touched_states_in_tx_retention: BufferRetention::default(),
             taken_input_handler: None,
             tooltip_requests: SparseMap::with_hasher(FxBuildHasher),
             deferred_draws: SparseMap::with_hasher(FxBuildHasher),
@@ -520,6 +848,13 @@ impl FrameRecords {
         self.open.clear();
         self.open_layers.clear();
         self.tx_depth = 0;
+        self.frame_peak_allocated_in_tx = self
+            .frame_peak_allocated_in_tx
+            .max(self.allocated_in_tx.len());
+        self.frame_peak_reused_in_tx = self.frame_peak_reused_in_tx.max(self.reused_in_tx.len());
+        self.frame_peak_touched_states_in_tx = self
+            .frame_peak_touched_states_in_tx
+            .max(self.touched_states_in_tx.len());
         self.allocated_in_tx.clear();
         self.reused_in_tx.clear();
         self.touched_states_in_tx.clear();
@@ -535,21 +870,57 @@ impl FrameRecords {
         }
         self.sweep_stack.clear();
         self.sweep_stack.push((prev_root, false));
+        let mut peak_sweep_stack = self.sweep_stack.len();
         while let Some((id, hidden_paint_clear)) = self.sweep_stack.pop() {
             let Some(record) = self.records.get(id) else {
                 continue;
             };
             if hidden_paint_clear {
                 self.clear_record_paint_output(id, freed);
+                peak_sweep_stack = peak_sweep_stack.max(self.sweep_stack.len());
                 continue;
             }
             if record.last_used_frame == self.frame_generation {
                 if !record.painted {
                     self.clear_record_paint_output(id, freed);
+                    peak_sweep_stack = peak_sweep_stack.max(self.sweep_stack.len());
                 }
                 continue;
             }
             self.remove_record_single(id, id == prev_root, freed, true);
+            peak_sweep_stack = peak_sweep_stack.max(self.sweep_stack.len());
+        }
+        freed.note_usage();
+        shrink_vec(
+            &mut self.sweep_stack,
+            &mut self.sweep_stack_retention,
+            peak_sweep_stack,
+        );
+        let record_pool_used = self.record_pool.len();
+        shrink_vec(
+            &mut self.record_pool,
+            &mut self.record_pool_retention,
+            record_pool_used,
+        );
+        if self.tx_depth == 0 {
+            let allocated_used = mem::take(&mut self.frame_peak_allocated_in_tx);
+            let reused_used = mem::take(&mut self.frame_peak_reused_in_tx);
+            let touched_used = mem::take(&mut self.frame_peak_touched_states_in_tx);
+            shrink_vec(
+                &mut self.allocated_in_tx,
+                &mut self.allocated_in_tx_retention,
+                allocated_used,
+            );
+            shrink_vec(
+                &mut self.reused_in_tx,
+                &mut self.reused_in_tx_retention,
+                reused_used,
+            );
+            shrink_vec(
+                &mut self.touched_states_in_tx,
+                &mut self.touched_states_in_tx_retention,
+                touched_used,
+            );
         }
     }
 
@@ -598,7 +969,7 @@ impl FrameRecords {
         self.clear_paint_sparse_lanes(id);
     }
 
-    fn recycle(&mut self, mut record: FrameRecord, is_root: bool) {
+    fn recycle(&mut self, mut record: FrameRecord, is_root: bool, usage: RecordUsage) {
         if !is_root && self.record_pool.len() >= MAX_RECORD_POOL {
             return;
         }
@@ -614,8 +985,11 @@ impl FrameRecords {
         record.painted = false;
         record.has_outer_groups = false;
         if is_root {
+            let current_root = self.records.get(self.root);
+            self.root_retention.shrink(&mut record, current_root, usage);
             self.root_pool = Some(record);
         } else {
+            record.shrink_pooled_child(usage);
             self.record_pool.push(record);
         }
     }
@@ -630,6 +1004,7 @@ impl FrameRecords {
         let Some(mut record) = self.records.remove(id) else {
             return;
         };
+        let usage = record.usage();
         freed.dispatch_nodes.append(&mut record.dispatch_nodes);
         freed.element_states.append(&mut record.element_states);
         freed.layout_scopes.append(&mut record.layout_scopes);
@@ -656,7 +1031,7 @@ impl FrameRecords {
                     .map(|child| (child.record, false)),
             );
         }
-        self.recycle(record, is_root);
+        self.recycle(record, is_root, usage);
     }
 
     fn allocate(&mut self) -> FrameRecordId {
@@ -930,6 +1305,14 @@ impl FrameRecords {
     pub(crate) fn commit_checkpoint(&mut self) {
         self.tx_depth = self.tx_depth.saturating_sub(1);
         if self.tx_depth == 0 {
+            self.frame_peak_allocated_in_tx = self
+                .frame_peak_allocated_in_tx
+                .max(self.allocated_in_tx.len());
+            self.frame_peak_reused_in_tx =
+                self.frame_peak_reused_in_tx.max(self.reused_in_tx.len());
+            self.frame_peak_touched_states_in_tx = self
+                .frame_peak_touched_states_in_tx
+                .max(self.touched_states_in_tx.len());
             self.allocated_in_tx.clear();
             self.reused_in_tx.clear();
             self.touched_states_in_tx.clear();
@@ -943,6 +1326,13 @@ impl FrameRecords {
         &mut self,
         checkpoint: FrameRecordsCheckpoint,
     ) -> FreedRecords {
+        self.frame_peak_allocated_in_tx = self
+            .frame_peak_allocated_in_tx
+            .max(self.allocated_in_tx.len());
+        self.frame_peak_reused_in_tx = self.frame_peak_reused_in_tx.max(self.reused_in_tx.len());
+        self.frame_peak_touched_states_in_tx = self
+            .frame_peak_touched_states_in_tx
+            .max(self.touched_states_in_tx.len());
         self.tx_depth = self.tx_depth.saturating_sub(1);
         let record_id = checkpoint.record;
         let mut freed = FreedRecords::default();
@@ -1586,6 +1976,39 @@ mod tests {
     }
 
     #[test]
+    fn replaying_a_cached_layer_clips_an_effect_to_its_group() {
+        use crate::{ContentMask, PaintCustom, point, px, size};
+
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(16.), px(12.))).scale(1.);
+        let mut records = FrameRecords::default();
+        let child = records.begin_prepaint();
+        records.end_record();
+        records.begin_paint(child);
+        records.push_layer();
+        records.insert_primitive(PaintCustom::backdrop_effect(
+            std::rc::Rc::new(crate::test_effects::inversion([0., 0., 16., 12.], [64, 64])),
+            ContentMask { bounds },
+        ));
+        records.pop_layer();
+        records.end_record();
+
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        let viewport = Bounds::new(point(px(4.), px(2.)), size(px(8.), px(6.))).scale(1.);
+        scene.set_viewport(viewport);
+        // Twice, as each frame replays what was recorded once.
+        for _ in 0..2 {
+            scene.clear();
+            scene.set_viewport(viewport);
+            records.flatten_record(child, &mut scene);
+            scene.finish();
+            let custom = scene.customs.first().expect("the effect");
+            assert_eq!(custom.content_mask.bounds, bounds);
+            assert_eq!(custom.effect().expect("an effect").clip.bounds, viewport);
+        }
+    }
+
+    #[test]
     fn finish_frame_sweeps_deep_tree_iteratively() {
         let mut records = FrameRecords::default();
         let prev_root = records.begin_frame();
@@ -1607,5 +2030,224 @@ mod tests {
         for id in ids {
             assert!(records.get(id).is_none());
         }
+    }
+
+    #[test]
+    fn root_record_buffers_shrink_after_sustained_low_usage() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+
+        let run_root_frame =
+            |records: &mut FrameRecords, freed: &mut FreedRecords, count: usize| {
+                freed.clear();
+                let prev = records.begin_frame();
+                let root = records.current();
+                for index in 0..count {
+                    root.layout_scopes.push(PathHash::EMPTY.mix_depth(index));
+                    root.hitboxes.push(Hitbox {
+                        id: HitboxId::placeholder(),
+                        bounds: crate::Bounds::default(),
+                        content_mask: crate::ContentMask::default(),
+                        behavior: crate::HitboxBehavior::Normal,
+                    });
+                }
+                records.finish_frame(prev, freed);
+            };
+
+        // 1-frame spike grows root A while alternating root B stays small.
+        run_root_frame(&mut records, &mut freed, 3_000);
+        run_root_frame(&mut records, &mut freed, 4);
+
+        let root_capacities = |records: &FrameRecords| {
+            let active = &records.records[records.root];
+            let pooled = records.root_pool.as_ref().unwrap();
+            (
+                active.hitboxes.capacity().max(pooled.hitboxes.capacity()),
+                active
+                    .layout_scopes
+                    .capacity()
+                    .max(pooled.layout_scopes.capacity()),
+            )
+        };
+        let (peak_hitboxes, peak_scopes) = root_capacities(&records);
+        assert!(peak_hitboxes >= 3_000);
+        assert!(peak_scopes >= 3_000);
+
+        // 20 low frames followed by a recovery frame must reset the streak.
+        for _ in 0..20 {
+            run_root_frame(&mut records, &mut freed, 4);
+        }
+        assert_eq!(root_capacities(&records), (peak_hitboxes, peak_scopes));
+
+        run_root_frame(&mut records, &mut freed, peak_hitboxes / 2);
+        assert_eq!(root_capacities(&records), (peak_hitboxes, peak_scopes));
+
+        // Frame 1 after recovery recycles the recovery root (high usage); then
+        // SHRINK_FRAMES - 1 low recycles keep capacity intact.
+        run_root_frame(&mut records, &mut freed, 4);
+        for _ in 0..(FRAME_RECORD_SHRINK_FRAMES - 1) {
+            run_root_frame(&mut records, &mut freed, 4);
+        }
+        assert_eq!(root_capacities(&records), (peak_hitboxes, peak_scopes));
+
+        // Two more low frames shrink both alternating root records.
+        run_root_frame(&mut records, &mut freed, 4);
+        run_root_frame(&mut records, &mut freed, 4);
+        let (shrunk_hitboxes, shrunk_scopes) = root_capacities(&records);
+        assert!(
+            shrunk_hitboxes < peak_hitboxes / 4,
+            "expected root hitboxes capacity < {}, got {shrunk_hitboxes}",
+            peak_hitboxes / 4
+        );
+        assert!(
+            shrunk_scopes < peak_scopes / 4,
+            "expected root layout_scopes capacity < {}, got {shrunk_scopes}",
+            peak_scopes / 4
+        );
+    }
+
+    #[test]
+    fn actively_reused_child_record_shrinks_after_sustained_low_usage() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+
+        // Frame 1: child spikes paint_operations well above 16 KiB.
+        let prev = records.begin_frame();
+        let child = records.begin_prepaint();
+        records.end_record();
+        records.begin_paint(child);
+        for _ in 0..512 {
+            records.push_layer();
+            records.pop_layer();
+        }
+        records.end_record();
+        records.finish_frame(prev, &mut freed);
+
+        // Frame 2: drop that child into `record_pool`.
+        freed.clear();
+        let prev = records.begin_frame();
+        records.finish_frame(prev, &mut freed);
+        let peak_cap = records.record_pool[0].paint_operations.capacity();
+        assert!(peak_cap >= 1_024);
+
+        // Reuse the same hot pooled record on every single frame (so idle sweep never
+        // drops it) with only 2 paint operations per frame.
+        let run_small_child = |records: &mut FrameRecords, freed: &mut FreedRecords| {
+            freed.clear();
+            let prev = records.begin_frame();
+            let child = records.begin_prepaint();
+            records.end_record();
+            records.begin_paint(child);
+            records.push_layer();
+            records.pop_layer();
+            records.end_record();
+            records.finish_frame(prev, freed);
+        };
+
+        // Two child records alternate between active and `record_pool` across frames,
+        // so the spiked record is recycled on every even call (still staying fresh
+        // against the 64-frame idle sweep).
+        let max_child_paint_cap = |records: &FrameRecords| {
+            records
+                .record_pool
+                .iter()
+                .chain(
+                    records
+                        .records
+                        .iter()
+                        .filter(|&(id, _)| id != records.root)
+                        .map(|(_, record)| record),
+                )
+                .map(|record| record.paint_operations.capacity())
+                .max()
+                .unwrap_or(0)
+        };
+
+        for _ in 0..(2 * (FRAME_RECORD_SHRINK_FRAMES - 1) + 1) {
+            run_small_child(&mut records, &mut freed);
+        }
+        assert_eq!(max_child_paint_cap(&records), peak_cap);
+
+        // Next recycle crosses the 64th low-usage recycle and shrinks the hot child.
+        run_small_child(&mut records, &mut freed);
+        let shrunk_cap = max_child_paint_cap(&records);
+        assert!(
+            shrunk_cap < peak_cap / 4,
+            "expected active child paint_operations capacity < {}, got {shrunk_cap}",
+            peak_cap / 4
+        );
+    }
+
+    #[test]
+    fn record_pool_sweep_stack_and_freed_records_shrink_after_sustained_low_usage() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+
+        // Build a deep tree of 2,500 nested children with layout scopes.
+        let prev = records.begin_frame();
+        for index in 0..2_500usize {
+            records.begin_prepaint();
+            records.push_layout_scope(PathHash::EMPTY.mix_depth(index));
+        }
+        for _ in 0..2_500 {
+            records.end_record();
+        }
+        records.finish_frame(prev, &mut freed);
+
+        // Next frame drops all 2,500 records, growing record_pool, sweep_stack, and freed.
+        freed.clear();
+        let prev = records.begin_frame();
+        records.finish_frame(prev, &mut freed);
+        let peak_pool_cap = records.record_pool.capacity();
+        let peak_freed_scopes_cap = freed.layout_scopes.capacity();
+        assert!(peak_pool_cap >= MAX_RECORD_POOL);
+        assert!(peak_freed_scopes_cap >= 2_500);
+
+        // Simulate Window::sweep_freed_records draining a lane before `freed.clear()`.
+        freed.layout_scopes.drain(..);
+        freed.clear();
+        assert_eq!(freed.layout_scopes.capacity(), peak_freed_scopes_cap);
+
+        // Advance past idle record pool eviction (128 frames) + shrink window (64 frames).
+        for _ in 0..(RECORD_POOL_SWEEP_INTERVAL as usize * 3 + FRAME_RECORD_SHRINK_FRAMES as usize)
+        {
+            freed.clear();
+            let prev = records.begin_frame();
+            records.finish_frame(prev, &mut freed);
+        }
+        assert!(
+            records.record_pool.capacity() < peak_pool_cap / 4,
+            "expected record_pool capacity < {}, got {}",
+            peak_pool_cap / 4,
+            records.record_pool.capacity()
+        );
+        assert!(
+            freed.layout_scopes.capacity() < peak_freed_scopes_cap / 4,
+            "expected freed.layout_scopes capacity < {}, got {}",
+            peak_freed_scopes_cap / 4,
+            freed.layout_scopes.capacity()
+        );
+    }
+
+    #[test]
+    fn freed_records_keeps_capacity_when_drained_after_heavy_usage() {
+        let mut freed = FreedRecords::default();
+        for index in 0..3_000usize {
+            freed.layout_scopes.push(PathHash::EMPTY.mix_depth(index));
+        }
+        let peak_cap = freed.layout_scopes.capacity();
+        assert!(peak_cap >= 3_000);
+
+        for _ in 0..(FRAME_RECORD_SHRINK_FRAMES + 5) {
+            freed.layout_scopes.clear();
+            for index in 0..(peak_cap / 2) {
+                freed.layout_scopes.push(PathHash::EMPTY.mix_depth(index));
+            }
+            freed.note_usage();
+            // Even if callers drain before clear, `note_usage()` keeps the streak reset.
+            freed.layout_scopes.drain(..);
+            freed.clear();
+        }
+        assert_eq!(freed.layout_scopes.capacity(), peak_cap);
     }
 }

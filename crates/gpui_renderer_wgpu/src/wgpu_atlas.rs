@@ -692,6 +692,7 @@ impl WgpuAtlasTextures {
             return;
         };
         let padding_bytes = texture.upload_padding_bytes(bounds.size);
+        let format = texture.format;
         let can_batch = texture.is_image
             && !texture.dedicated
             && bytes.len() <= MAX_IMAGE_UPLOAD_BYTES / 2
@@ -712,12 +713,17 @@ impl WgpuAtlasTextures {
                 self.flush_image_strip();
                 self.image_strip = Some((id, bounds));
             }
+            let start = self.strip_bytes.len();
             self.strip_bytes.extend_from_slice(bytes);
+            if format == wgpu::TextureFormat::Rgba8Unorm {
+                swap_red_blue(&mut self.strip_bytes[start..]);
+            }
         } else {
             if self.image_strip.is_some_and(|(target, _)| target == id) {
                 self.flush_image_strip();
             }
-            self.write_texture(id, bounds, bytes);
+            let data = swizzle_upload_data(bytes, format);
+            self.write_texture(id, bounds, &data);
         }
         self.tiles_changed = true;
         self.pending_upload_bytes = self.pending_upload_bytes.saturating_add(bytes.len());
@@ -734,11 +740,10 @@ impl WgpuAtlasTextures {
         }
     }
 
-    fn write_texture(&self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, bytes: &[u8]) {
+    fn write_texture(&self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, data: &[u8]) {
         let Some(texture) = self.storage.get(id) else {
             return;
         };
-        let data = swizzle_upload_data(bytes, texture.format);
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture.texture,
@@ -750,7 +755,7 @@ impl WgpuAtlasTextures {
                 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &data,
+            data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(bounds.size.width.0 as u32 * texture.bytes_per_pixel() as u32),
@@ -893,13 +898,17 @@ impl WgpuAtlasTexture {
     }
 }
 
+fn swap_red_blue(bytes: &mut [u8]) {
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+}
+
 fn swizzle_upload_data<'a>(bytes: &'a [u8], format: wgpu::TextureFormat) -> Cow<'a, [u8]> {
     match format {
         wgpu::TextureFormat::Rgba8Unorm => {
             let mut data = bytes.to_vec();
-            for pixel in data.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
+            swap_red_blue(&mut data);
             Cow::Owned(data)
         }
         _ => Cow::Borrowed(bytes),
@@ -1001,6 +1010,37 @@ mod tests {
     #[test]
     fn adjacent_images_share_one_upload_until_their_page_is_released() -> anyhow::Result<()> {
         check_adjacent_image_uploads(None)
+    }
+
+    #[test]
+    fn rgba_strip_swaps_each_new_image_once() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+        let size = gpui::size(DevicePixels(64), DevicePixels(64));
+        let insert = |id, bgra: [u8; 4]| {
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            });
+            let pixels = bgra.repeat(64 * 64);
+            atlas
+                .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?
+                .context("missing image")
+        };
+        let first = insert(1, [1, 2, 3, 4])?;
+        let second = insert(2, [5, 6, 7, 8])?;
+        assert_eq!(first.texture_id, second.texture_id);
+        {
+            let state = atlas.state.borrow();
+            let bytes = &state.backend.strip_bytes;
+            assert_eq!(bytes.len(), 2 * 64 * 64 * 4);
+            let (top, bottom) = bytes.split_at(64 * 64 * 4);
+            assert!(top.chunks_exact(4).all(|pixel| pixel == [3, 2, 1, 4]));
+            assert!(bottom.chunks_exact(4).all(|pixel| pixel == [7, 6, 5, 8]));
+        }
+        atlas.before_frame();
+        assert!(atlas.state.borrow().backend.strip_bytes.is_empty());
+        Ok(())
     }
 
     #[test]

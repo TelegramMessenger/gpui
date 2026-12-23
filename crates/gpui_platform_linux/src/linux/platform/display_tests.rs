@@ -87,9 +87,13 @@ async fn exercise_display(cx: &mut AsyncApp) {
         }
         #[cfg(feature = "x11")]
         check_oversized_paste(cx).await;
+        #[cfg(feature = "x11")]
+        check_multiple_targets(cx);
         check_selection(cx);
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
+        #[cfg(feature = "x11")]
+        check_failed_dialog(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_held_key(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
@@ -160,6 +164,29 @@ fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
             assert_eq!(input(), original);
         })
         .unwrap();
+}
+
+#[cfg(feature = "x11")]
+async fn check_failed_dialog(
+    handle: WindowHandle<Probe>,
+    received: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    // The icon does not fit in an X11 request, so the dialog cannot be created.
+    let icon = gpui::BgraImage::from_bgra(2048, 2048, vec![0; 2048 * 2048 * 4]).unwrap();
+    let options = WindowOptions {
+        kind: gpui::WindowKind::Dialog,
+        icon: Some(std::sync::Arc::new(icon)),
+        ..Default::default()
+    };
+    let dialog = cx
+        .open_window(options, |_, cx| cx.new(|_| gpui::Empty))
+        .await;
+    assert!(dialog.is_err());
+
+    press_keys(handle, &["F8"], cx).await;
+    assert_eq!(received.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(received.next().await, Some(Event::Up("f8".into())));
 }
 
 #[cfg(feature = "x11")]
@@ -342,6 +369,81 @@ async fn check_oversized_paste(cx: &mut AsyncApp) {
 
     cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(TEXT.into())));
     assert_eq!(paste("X11", "UTF8_STRING").await, TEXT.as_bytes());
+}
+
+// Clipboard managers request all targets at once to save the clipboard of an application.
+#[cfg(feature = "x11")]
+fn check_multiple_targets(cx: &mut AsyncApp) {
+    use std::time::Instant;
+    use x11rb::{
+        connection::Connection as _,
+        protocol::{
+            Event as XEvent,
+            xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass},
+        },
+        wrapper::ConnectionExt as _,
+    };
+
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(TEXT.into())));
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let window = connection.generate_id().unwrap();
+    connection
+        .create_window(
+            0,
+            window,
+            connection.setup().roots[screen].root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+    let atom = |name: &str| {
+        let cookie = connection.intern_atom(false, name.as_bytes()).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let multiple = atom("MULTIPLE");
+    let text = atom("UTF8_STRING");
+    let image = atom("image/png");
+    connection
+        .change_property32(
+            PropMode::REPLACE,
+            window,
+            multiple,
+            atom("ATOM_PAIR"),
+            &[image, image, text, text],
+        )
+        .unwrap();
+    let clipboard = atom("CLIPBOARD");
+    let request = |property| {
+        connection
+            .convert_selection(window, clipboard, multiple, property, x11rb::CURRENT_TIME)
+            .unwrap();
+        connection.flush().unwrap();
+        let asked = Instant::now();
+        loop {
+            if let Some(XEvent::SelectionNotify(event)) = connection.poll_for_event().unwrap() {
+                break event.property;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(5), "no answer");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // A request without a list fails alone. The clipboard keeps answering.
+    assert_eq!(request(x11rb::NONE), x11rb::NONE);
+    assert_eq!(request(multiple), multiple, "the request failed");
+
+    let read = |property| {
+        let cookie = connection.get_property(false, window, property, AtomEnum::ANY, 0, 1024);
+        cookie.unwrap().reply().unwrap()
+    };
+    assert_eq!(read(text).value, TEXT.as_bytes());
+    let converted = read(multiple).value32().unwrap().collect::<Vec<_>>();
+    assert_eq!(converted, [x11rb::NONE, image, text, text]);
 }
 
 #[derive(Debug, PartialEq)]

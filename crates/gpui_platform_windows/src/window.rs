@@ -1544,6 +1544,10 @@ impl PlatformWindow for WindowsWindow {
         self.inner.hwnd
     }
 
+    fn supports_backdrop_effects(&self) -> bool {
+        self.state.renderer.borrow().supports_backdrop_effects()
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.state.renderer.borrow().gpu_specs()
     }

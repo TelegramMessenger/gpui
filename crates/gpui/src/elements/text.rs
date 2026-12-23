@@ -1,5 +1,5 @@
 use crate::elements::interactivity::tooltip::{
-    ActiveTooltip, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    ActiveTooltip, rebuild_visible_tooltip, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use crate::{
     AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
@@ -1336,6 +1336,9 @@ pub struct InteractiveTextState {
     hovered_index: Rc<Cell<Option<usize>>>,
     active_tooltip: Rc<RefCell<Option<ActiveTooltip>>>,
     long_press_tooltip_active: Rc<Cell<bool>>,
+    /// The text and its visible bounds from the latest prepaint. A tooltip is checked
+    /// and built after the frame that scheduled it, when the text may have moved.
+    tooltip_source: Rc<RefCell<Option<(TextLayout, Bounds<Pixels>)>>>,
 }
 
 /// InteractiveTest is a wrapper around StyledText that adds mouse interactions.
@@ -1433,8 +1436,8 @@ impl Element for InteractiveText {
     ) -> Hitbox {
         window.with_optional_state_mut::<InteractiveTextState, _>(
             global_id,
-            |interactive_state, window| {
-                if let Some(interactive_state) = interactive_state {
+            |mut interactive_state, window| {
+                if let Some(interactive_state) = interactive_state.as_deref_mut() {
                     if self.tooltip_builder.is_some() {
                         self.tooltip_id =
                             set_tooltip_on_window(&interactive_state.active_tooltip, window);
@@ -1447,7 +1450,17 @@ impl Element for InteractiveText {
 
                 self.text
                     .prepaint(None, inspector_id, bounds, state, window, cx);
-                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                // Window prepaint checks the active tooltip after this.
+                if self.tooltip_builder.is_some()
+                    && let Some(interactive_state) = interactive_state
+                {
+                    *interactive_state.tooltip_source.borrow_mut() = Some((
+                        self.text.layout().clone(),
+                        hitbox.bounds.intersect(&hitbox.content_mask.bounds),
+                    ));
+                }
+                hitbox
             },
         )
     }
@@ -1590,8 +1603,9 @@ impl Element for InteractiveText {
                     let active_tooltip = interactive_state.active_tooltip.clone();
                     let build_tooltip = Rc::new({
                         let tooltip_is_hoverable = false;
-                        let text_layout = text_layout.clone();
+                        let tooltip_source = interactive_state.tooltip_source.clone();
                         move |window: &mut Window, cx: &mut App| {
+                            let text_layout = tooltip_source.borrow().as_ref()?.0.clone();
                             text_layout
                                 .source_index_for_position(window.mouse_position())
                                 .and_then(|position| tooltip_builder(position, window, cx))
@@ -1601,15 +1615,16 @@ impl Element for InteractiveText {
 
                     // Use bounds instead of testing hitbox since this is called during prepaint.
                     let check_is_hovered_during_prepaint = Rc::new({
-                        let source_bounds = hitbox.bounds;
-                        let text_layout = text_layout.clone();
+                        let tooltip_source = interactive_state.tooltip_source.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
-                            text_layout
-                                .index_for_position(window.mouse_position())
-                                .is_ok()
-                                && source_bounds.contains(&window.mouse_position())
-                                && pending_mouse_down.get().is_none()
+                            let position = window.mouse_position();
+                            tooltip_source.borrow().as_ref().is_some_and(
+                                |(text_layout, visible_bounds)| {
+                                    text_layout.index_for_position(position).is_ok()
+                                        && visible_bounds.contains(&position)
+                                },
+                            ) && pending_mouse_down.get().is_none()
                         }
                     });
 
@@ -1623,6 +1638,30 @@ impl Element for InteractiveText {
                                 .is_ok()
                                 && hitbox.is_hovered(window)
                                 && pending_mouse_down.get().is_none()
+                        }
+                    });
+
+                    window.on_mouse_event({
+                        let hitbox = hitbox.clone();
+                        let text_layout = text_layout.clone();
+                        let hovered_index = interactive_state.hovered_index.clone();
+                        let active_tooltip = active_tooltip.clone();
+                        let build_tooltip = build_tooltip.clone();
+                        move |event: &MouseMoveEvent, phase, window, cx| {
+                            // `hovered_index` keeps the previous character until the bubble phase.
+                            if phase == DispatchPhase::Capture
+                                && hitbox.is_hovered(window)
+                                && hovered_index.get()
+                                    != text_layout.source_index_for_position(event.position)
+                            {
+                                rebuild_visible_tooltip(
+                                    &active_tooltip,
+                                    &*build_tooltip,
+                                    current_view,
+                                    window,
+                                    cx,
+                                );
+                            }
                         }
                     });
 
@@ -1649,9 +1688,9 @@ impl Element for InteractiveText {
 mod tests {
     use super::*;
     use crate::{
-        DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, InputEvent, LineLayout,
-        NoopTextSystem, ParentElement as _, PlatformTextSystem, Render, RenderGlyphParams,
-        Styled as _, TestAppContext, TextRenderingMode, div, point, px, size,
+        AppContext as _, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, InputEvent,
+        LineLayout, NoopTextSystem, ParentElement as _, PlatformTextSystem, Render,
+        RenderGlyphParams, Styled as _, TestAppContext, TextRenderingMode, div, point, px, size,
     };
 
     #[crate::test]
@@ -2277,6 +2316,67 @@ mod tests {
     }
 
     #[crate::test]
+    fn interactive_text_tooltip_does_not_stay_where_the_text_was(cx: &mut TestAppContext) {
+        use crate::{AppContext as _, InteractiveElement as _};
+        use std::time::Duration;
+
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                div().size(px(20.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        #[derive(Default)]
+        struct View {
+            top: Pixels,
+            layout: TextLayout,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let text = StyledText::new("some text");
+                self.layout = text.layout().clone();
+                div().pt(self.top).child(
+                    InteractiveText::new("text", text)
+                        .tooltip(|_, _, cx| Some(cx.new(|_| Tooltip).into())),
+                )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| View::default());
+        let position = view.read_with(cx, |view, _| {
+            view.layout.position_for_index(1).unwrap() + point(px(1.), px(1.))
+        });
+        let move_text = |view: &crate::Entity<View>, cx: &mut crate::VisualTestContext, top| {
+            view.update(cx, |view, cx| {
+                view.top = top;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let wait = |cx: &mut crate::VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+
+        // The text moves before the tooltip is due.
+        cx.simulate_mouse_move(position, None, Default::default());
+        move_text(&view, cx, px(200.));
+        wait(cx);
+        assert!(cx.debug_bounds("tooltip").is_none());
+
+        // The text moves while the tooltip is visible.
+        move_text(&view, cx, px(0.));
+        cx.simulate_mouse_move(position, None, Default::default());
+        wait(cx);
+        assert!(cx.debug_bounds("tooltip").is_some());
+        move_text(&view, cx, px(200.));
+        assert!(cx.debug_bounds("tooltip").is_none());
+    }
+
+    #[crate::test]
     fn interactive_text_click_spans_wrapped_and_hard_lines(cx: &mut TestAppContext) {
         let source = "é start middle\nβend";
         let start = "é ".len();
@@ -2522,6 +2622,84 @@ mod tests {
             window.dispatch_mouse_move(inside, cx);
             assert_eq!(*links.hovers.borrow(), [Some(1), Some(3), None, Some(3)]);
         });
+    }
+
+    #[crate::test]
+    fn interactive_text_tooltip_changes_with_the_hovered_character(cx: &mut TestAppContext) {
+        type DrawnTips = Rc<RefCell<Vec<(&'static str, Point<Pixels>)>>>;
+
+        struct Tip {
+            text: &'static str,
+            drawn: DrawnTips,
+        }
+
+        impl Render for Tip {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let text = self.text;
+                let drawn = self.drawn.clone();
+                crate::canvas(
+                    move |bounds, _, _| drawn.borrow_mut().push((text, bounds.origin)),
+                    |_, _, _, _| {},
+                )
+                .size(px(8.))
+            }
+        }
+
+        #[derive(Default)]
+        struct TooltipView {
+            layout: TextLayout,
+            drawn: DrawnTips,
+        }
+
+        impl Render for TooltipView {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let text = StyledText::new("first and second");
+                self.layout = text.layout().clone();
+                let drawn = self.drawn.clone();
+                div().child(
+                    InteractiveText::new("links", text).tooltip(move |index, _, cx| {
+                        let text = match index {
+                            0..5 => "first tip",
+                            10..16 => "second tip",
+                            _ => return None,
+                        };
+                        let drawn = drawn.clone();
+                        Some(cx.new(|_| Tip { text, drawn }).into())
+                    }),
+                )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| TooltipView::default());
+        let (layout, drawn) =
+            view.read_with(cx, |view, _| (view.layout.clone(), view.drawn.clone()));
+        let at = |index| layout.position_for_index(index).unwrap() + point(px(1.), px(1.));
+        let hover = |index, cx: &mut crate::VisualTestContext| {
+            cx.simulate_mouse_move(at(index), None, Default::default());
+            drawn.take();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            drawn.take()
+        };
+        let wait = |cx: &mut crate::VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+
+        assert_eq!(hover(1, cx), []);
+        wait(cx);
+        let [("first tip", origin)] = hover(1, cx)[..] else {
+            panic!("the first tip should be shown");
+        };
+        assert_eq!(hover(3, cx), [("first tip", origin)]);
+        assert_eq!(hover(12, cx), [("second tip", origin)]);
+
+        assert_eq!(hover(7, cx), []);
+        wait(cx);
+        assert_eq!(hover(7, cx), []);
+        assert_eq!(hover(12, cx), []);
+        wait(cx);
+        assert!(matches!(hover(12, cx)[..], [("second tip", _)]));
     }
 
     #[crate::test]

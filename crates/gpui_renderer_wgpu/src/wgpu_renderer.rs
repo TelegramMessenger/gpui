@@ -1347,6 +1347,13 @@ impl WgpuRenderer {
         self.core().is_some_and(|core| core.dual_source_blending)
     }
 
+    /// Whether backdrop effects are drawn. They need compute shaders and a surface that can be
+    /// copied from. False once GPU resources have been released.
+    pub fn supports_backdrop_effects(&self) -> bool {
+        self.core()
+            .is_some_and(|core| core.effects.supports(self.surface_config.usage))
+    }
+
     /// Returns `None` once GPU resources have been released by `destroy` or a pending
     /// device recovery.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
@@ -3522,6 +3529,11 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
 
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
         self.render(scene, size, true)
+    }
+
+    fn supports_backdrop_effects(&self) -> bool {
+        // The render target is created with the usage to copy from it.
+        self.core.effects.supports(wgpu::TextureUsages::COPY_SRC)
     }
 
     fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {

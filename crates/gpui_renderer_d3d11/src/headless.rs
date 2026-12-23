@@ -2,7 +2,6 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use gpui::{DevicePixels, PlatformAtlas, Scene, Size};
-use windows::Win32::Graphics::Direct3D11::D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 
 use crate::FontRenderingParams;
 use crate::directx_devices::DirectXDevices;
@@ -34,11 +33,12 @@ impl D3D11HeadlessRenderer {
     }
 
     fn render(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
+        let max_dimension = self.renderer.sprite_atlas().max_texture_dimension();
         anyhow::ensure!(
             size.width.0 > 0
                 && size.height.0 > 0
-                && size.width.0 as u32 <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
-                && size.height.0 as u32 <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+                && size.width <= max_dimension
+                && size.height <= max_dimension,
             "invalid headless render target size: {size:?}"
         );
         self.renderer.try_resize(size)?;
@@ -83,6 +83,10 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
         // Submit the frame without waiting for it, like presenting a window would.
         self.renderer.flush();
         Ok(())
+    }
+
+    fn supports_backdrop_effects(&self) -> bool {
+        false
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
@@ -405,7 +409,7 @@ mod tests {
     }
 
     /// Rectangles skip the shader's work on corners and borders. An invisibly small corner
-    /// radius makes the same rectangle take the long way.
+    /// radius makes the same rectangle take the long way. The two may round differently.
     #[test]
     fn gradients_look_the_same_with_and_without_the_shortcut_for_rectangles() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?;
@@ -439,13 +443,41 @@ mod tests {
                     )
                     .color_space(color_space);
                     let rectangle = render(background, 0.0)?;
+                    let long_way = render(background, 1e-6)?;
+                    let mut channels = rectangle.as_bytes().iter().zip(long_way.as_bytes());
                     assert!(
-                        rectangle == render(background, 1e-6)?,
+                        channels.all(|(a, b)| a.abs_diff(*b) <= 1),
                         "{angle} degrees, {color_space:?}, stops at {start} and {end}"
                     );
                     assert!(rectangle != render(gpui::red().into(), 0.0)?);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gradients_change_color_between_their_stops() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let mut red_at = |stops: (f32, f32), columns: [usize; 4]| -> Result<[u8; 4]> {
+            let mut quad = solid_quad(0.0, 0.0, 100.0, 1.0, gpui::red());
+            quad.background = gpui::linear_gradient(
+                90.0,
+                gpui::linear_color_stop(gpui::black(), stops.0),
+                gpui::linear_color_stop(gpui::red(), stops.1),
+            );
+            let image =
+                renderer.render_scene_to_image(&scene(&[quad.into()]), device_size(100, 1))?;
+            Ok(columns.map(|column| image.pixels()[column][2]))
+        };
+        let [start, near_start, near_end, end] = red_at((0.2, 0.6), [19, 30, 50, 60])?;
+        assert!(start <= 1 && end >= 252);
+        // The centers of these pixels are 10.5 and 30.5 pixels into the 40 between the stops.
+        assert!(near_start.abs_diff(67) <= 3 && near_end.abs_diff(194) <= 3);
+        for stops in [(0.5, 0.5), (0.5, 0.3)] {
+            let [first, before, after, last] = red_at(stops, [0, 49, 50, 99])?;
+            assert!(first <= 1 && before <= 1, "{stops:?}");
+            assert!(after >= 252 && last >= 252, "{stops:?}");
         }
         Ok(())
     }
@@ -509,6 +541,16 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(renderer.render_target(), first);
+        Ok(())
+    }
+
+    #[test]
+    fn targets_larger_than_a_texture_are_clamped() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        renderer.try_resize(device_size(20_000, 16))?;
+        renderer.render(&Scene::default(), CLEAR_COLOR)?;
+        let image = renderer.read_render_target(gpui::WindowBackgroundAppearance::Opaque)?;
+        assert_eq!(image.size(), device_size(16_384, 16));
         Ok(())
     }
 
@@ -782,6 +824,43 @@ mod tests {
             partial == expected,
             "unexpected pixels after redrawing two distant corners"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn quads_keep_their_order_in_both_depth_formats() -> Result<()> {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT,
+        };
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        renderer.try_resize(device_size(16, 16))?;
+        let stack = |count: usize| {
+            let colors = [gpui::red(), gpui::blue(), gpui::green()];
+            let quads = (0..count).map(|index| {
+                let color = colors[(index + 3 - count % 3) % 3];
+                solid_quad(0.0, 0.0, 16.0, 16.0, color).into()
+            });
+            scene(&quads.collect::<Vec<_>>())
+        };
+        let mut images = Vec::new();
+        for (count, depth_format) in [
+            (3, DXGI_FORMAT_D16_UNORM),
+            (32_767, DXGI_FORMAT_D16_UNORM),
+            (32_768, DXGI_FORMAT_D32_FLOAT),
+            (3, DXGI_FORMAT_D16_UNORM),
+        ] {
+            let scene = stack(count);
+            assert_eq!(scene.quads.len(), count);
+            renderer.render(&scene, CLEAR_COLOR)?;
+            assert_eq!(renderer.depth_format(), Some(depth_format), "{count} quads");
+            images.push(renderer.read_render_target(gpui::WindowBackgroundAppearance::Opaque)?);
+        }
+        let top = scene(&[solid_quad(0.0, 0.0, 16.0, 16.0, gpui::green()).into()]);
+        renderer.render(&top, CLEAR_COLOR)?;
+        let expected = renderer.read_render_target(gpui::WindowBackgroundAppearance::Opaque)?;
+        for image in images {
+            assert!(image == expected, "a covered quad is visible");
+        }
         Ok(())
     }
 

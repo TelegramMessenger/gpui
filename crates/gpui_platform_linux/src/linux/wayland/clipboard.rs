@@ -6,6 +6,7 @@ use std::{
 
 use calloop::{LoopHandle, PostAction};
 use filedescriptor::{FileDescriptor, Pipe};
+use uuid::Uuid;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
@@ -18,10 +19,21 @@ pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
-/// Text mime types that we'll accept from other programs.
-pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+const PREFERRED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
 
 const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
+
+fn is_utf8_plain_text(mime_type: &str) -> bool {
+    let Some((media_type, parameter)) = mime_type.split_once(';') else {
+        return false;
+    };
+    let parameter = parameter.trim_matches([' ', '\t']);
+    media_type
+        .trim_matches([' ', '\t'])
+        .eq_ignore_ascii_case("text/plain")
+        && (parameter.eq_ignore_ascii_case("charset=utf-8")
+            || parameter.eq_ignore_ascii_case("charset=\"utf-8\""))
+}
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -103,11 +115,16 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
-        let mime_type = self.mime_types.iter().find(|&mime_type| {
-            ALLOWED_TEXT_MIME_TYPES
-                .iter()
-                .any(|&allowed| allowed == mime_type)
-        })?;
+        // Сохраняем прежний выбор, если источник предлагает несколько форматов.
+        let mime_type = self
+            .mime_types
+            .iter()
+            .find(|mime_type| PREFERRED_TEXT_MIME_TYPES.contains(&mime_type.as_str()))
+            .or_else(|| {
+                self.mime_types
+                    .iter()
+                    .find(|mime_type| is_utf8_plain_text(mime_type))
+            })?;
         let bytes = self.read_bytes(connection, mime_type)?;
         let text_content = match String::from_utf8(bytes) {
             Ok(content) => content,
@@ -164,7 +181,8 @@ impl Clipboard {
         Self {
             connection,
             loop_handle,
-            self_mime: format!("pid/{}", std::process::id()),
+            // Not the process ID, which two sandboxed apps can share.
+            self_mime: format!("application/x-gpui-clipboard-{}", Uuid::new_v4()),
 
             contents: None,
             primary_contents: None,
@@ -372,6 +390,18 @@ mod tests {
     }
 
     #[test]
+    fn clipboards_with_the_same_process_id_do_not_claim_each_others_offers() {
+        let clipboard = || {
+            let (client, _server) = UnixStream::pair().unwrap();
+            let connection = Connection::from_socket(client).unwrap();
+            let event_loop = calloop::EventLoop::try_new().unwrap();
+            Clipboard::new(connection, event_loop.handle())
+        };
+        // Sandboxed apps have their own process IDs, so two of them can have the same one.
+        assert_ne!(clipboard().self_mime(), clipboard().self_mime());
+    }
+
+    #[test]
     fn drags_do_not_push_out_the_clipboard_offer() {
         #[derive(Debug, PartialEq)]
         struct Offer(u32);
@@ -424,6 +454,44 @@ mod tests {
         let (was_free, received) = reader.join().unwrap();
         assert!(was_free, "the event loop waited for the reader");
         assert!(received == bytes);
+    }
+
+    #[test]
+    fn request_utf8_text_with_the_offered_mime_type() {
+        struct Source(&'static str);
+
+        impl ReceiveData for Source {
+            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+                assert_eq!(mime_type, self.0);
+                File::from(fd.try_clone_to_owned().unwrap())
+                    .write_all("Привет\r\nмир".as_bytes())
+                    .unwrap();
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let uppercase = "text/plain;charset=UTF-8";
+        let quoted = "Text/Plain; Charset=\"utf-8\"";
+        let lowercase = "text/plain;charset=utf-8";
+        for (offered, expected) in [
+            (&[uppercase][..], uppercase),
+            (&[quoted][..], quoted),
+            (&[uppercase, "UTF8_STRING", lowercase][..], "UTF8_STRING"),
+            (&[quoted, lowercase, "UTF8_STRING"][..], lowercase),
+        ] {
+            let mut offer = DataOffer::new(Source(expected));
+            offer.add_mime_type("text/plain;charset=iso-8859-1".into());
+            offer.add_mime_type("text/html;charset=utf-8".into());
+            for &mime_type in offered {
+                offer.add_mime_type(mime_type.into());
+            }
+            assert_eq!(
+                offer.read_text(&connection),
+                Some(ClipboardItem::new_string("Привет\nмир".into())),
+                "{offered:?}"
+            );
+        }
     }
 
     #[test]

@@ -56,7 +56,10 @@ pub fn classify_canvas_fallback(grapheme: &str) -> Option<CanvasFallback> {
     if graphemes.next()? != grapheme || graphemes.next().is_some() {
         return None;
     }
+    classify_canvas_fallback_grapheme(grapheme)
+}
 
+pub(crate) fn classify_canvas_fallback_grapheme(grapheme: &str) -> Option<CanvasFallback> {
     if is_cjk(grapheme) {
         Some(CanvasFallback {
             is_emoji: false,

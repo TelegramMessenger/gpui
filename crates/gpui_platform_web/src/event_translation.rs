@@ -2,6 +2,7 @@ use gpui::{
     CursorStyle, Modifiers, MouseButton, Pixels, Point, ScrollDelta, Size, TouchId, point, px,
 };
 use gpui_util::collections::FxHashMap;
+use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Default)]
@@ -31,6 +32,14 @@ impl TouchIds {
 /// `keyCode` of a key press that an input method is handling.
 const INPUT_METHOD_KEY_CODE: u32 = 229;
 
+/// Whether an input method has taken a key press, so that GPUI must not act on it too.
+///
+/// `isComposing` cannot tell: it is still false for the key that starts a composition, and
+/// Safari clears it before the key that commits one.
+pub(crate) fn input_method_handles_key(key_code: u32) -> bool {
+    key_code == INPUT_METHOD_KEY_CODE
+}
+
 /// The text that a key with this DOM `key` value types. Named keys such as `Enter` are
 /// longer than one character. A non-ASCII character that an input method is composing
 /// with is left to the composition events.
@@ -40,6 +49,29 @@ pub(crate) fn key_char_from_dom_key(key: &str, key_code: u32) -> Option<String> 
     }
     (key_code != INPUT_METHOD_KEY_CODE && key.graphemes(true).next() == Some(key))
         .then(|| key.to_string())
+}
+
+/// Names an Option key press on Apple platforms by the letter, digit or space of its key, as
+/// GPUI's macOS platform does. Browsers report the character that Option types, so `alt-b`
+/// arrives as `alt-∫`.
+pub(crate) fn name_option_key(
+    key: String,
+    key_code: u32,
+    modifiers: Modifiers,
+    is_mac: bool,
+) -> String {
+    // Named keys such as `left` keep their name.
+    if !is_mac || !modifiers.alt || key.chars().count() != 1 {
+        return key;
+    }
+    // `keyCode` follows the keyboard layout, which `code` does not.
+    match char::from_u32(key_code) {
+        Some(letter @ 'A'..='Z') => letter.to_ascii_lowercase().to_string(),
+        // With Shift, the key types a symbol that `keyCode` does not tell.
+        Some(digit @ '0'..='9') if !modifiers.shift => digit.to_string(),
+        Some(' ') => "space".to_string(),
+        _ => key,
+    }
 }
 
 /// Drops Shift from symbol keystrokes, as GPUI's Linux platform does.
@@ -52,6 +84,50 @@ pub(crate) fn keystroke_modifiers(key: &str, mut modifiers: Modifiers) -> Modifi
         modifiers.shift = false;
     }
     modifiers
+}
+
+/// Names a key by its US layout character when the active layout types another script, as
+/// GPUI's other platforms do. Without this, `ctrl-c` arrives as `ctrl-с` on a Russian layout.
+///
+/// Latin letters such as `ö` keep their own name.
+pub(crate) fn latin_key(key: String, code: &str, shift: bool) -> String {
+    let mut characters = key.chars();
+    let (Some(character), None) = (characters.next(), characters.next()) else {
+        return key;
+    };
+    if !character.is_alphabetic()
+        || matches!(
+            character.script(),
+            Script::Latin | Script::Common | Script::Inherited
+        )
+    {
+        return key;
+    }
+    if let Some(letter) = code.strip_prefix("Key") {
+        return letter.to_lowercase();
+    }
+    match (code, shift) {
+        ("BracketLeft", false) => "[",
+        ("BracketLeft", true) => "{",
+        ("BracketRight", false) => "]",
+        ("BracketRight", true) => "}",
+        ("Semicolon", false) => ";",
+        ("Semicolon", true) => ":",
+        ("Quote", false) => "'",
+        ("Quote", true) => "\"",
+        ("Backquote", false) => "`",
+        ("Backquote", true) => "~",
+        ("Backslash", false) => "\\",
+        ("Backslash", true) => "|",
+        ("Comma", false) => ",",
+        ("Comma", true) => "<",
+        ("Period", false) => ".",
+        ("Period", true) => ">",
+        ("Slash", false) => "/",
+        ("Slash", true) => "?",
+        _ => return key,
+    }
+    .to_string()
 }
 
 /// Whether the key name of a keyboard event is not a keystroke by itself.
@@ -71,6 +147,14 @@ pub(crate) fn is_modifier_only_key(key: &str) -> bool {
             | "compose"
             | "process"
     )
+}
+
+/// Whether the hidden input element would send a key to GPUI a second time if a key press
+/// that was already dispatched kept its default action.
+pub(crate) fn input_element_repeats_key(key: &str) -> bool {
+    // The element turns `Enter` into a line break, and `beforeinput` dispatches that as `enter`
+    // without the modifiers.
+    key == "enter"
 }
 
 /// The CSS `cursor` value for a GPUI cursor style.
@@ -96,6 +180,35 @@ pub(crate) fn css_cursor(style: CursorStyle) -> &'static str {
         CursorStyle::DragCopy => "copy",
         CursorStyle::ContextualMenu => "context-menu",
     }
+}
+
+/// The button and modifiers of a mouse press. On Apple platforms Ctrl+click is a right click,
+/// as in GPUI's macOS platform.
+pub(crate) fn mouse_press(
+    button: MouseButton,
+    mut modifiers: Modifiers,
+    is_mac: bool,
+) -> (MouseButton, Modifiers) {
+    if is_mac && button == MouseButton::Left && modifiers.control {
+        modifiers.control = false;
+        return (MouseButton::Right, modifiers);
+    }
+    (button, modifiers)
+}
+
+/// The button and modifiers of a release that ends a press reported as `pressed`.
+pub(crate) fn mouse_release(
+    pressed: Option<MouseButton>,
+    button: MouseButton,
+    mut modifiers: Modifiers,
+    is_mac: bool,
+) -> (MouseButton, Modifiers) {
+    // The browser names the physical button, and Control may no longer be held.
+    if is_mac && button == MouseButton::Left && pressed == Some(MouseButton::Right) {
+        modifiers.control = false;
+        return (MouseButton::Right, modifiers);
+    }
+    (button, modifiers)
 }
 
 /// The scroll delta of a wheel event with this DOM `deltaMode` in a window of `page` size.
@@ -159,6 +272,29 @@ impl ClickState {
     }
 }
 
+/// Each DOM `button` number with its bit in DOM `buttons`, in the order that picks the button
+/// of a drag: left, right, middle, back, forward.
+const DOM_BUTTONS: [(i16, u16); 5] = [(0, 1), (2, 2), (1, 4), (3, 8), (4, 16)];
+
+/// Whether a `pointermove` reports `button` as newly pressed (`true`) or released (`false`),
+/// given the DOM `buttons` that were held before it and are held now. Browsers send
+/// `pointerdown` only for the first button held and `pointerup` only for the last.
+pub(crate) fn chorded_press(held: u16, button: i16, buttons: u16) -> Option<bool> {
+    // A move that changes no button has a `button` of -1.
+    let (_, bit) = DOM_BUTTONS
+        .into_iter()
+        .find(|&(number, _)| number == button)?;
+    // With nothing held, the press started outside the canvas.
+    (held != 0 && (held ^ buttons) & bit != 0).then_some(buttons & bit != 0)
+}
+
+/// The DOM `button` to report as pressed while the DOM `buttons` are held.
+pub(crate) fn held_button(buttons: u16) -> Option<i16> {
+    DOM_BUTTONS
+        .into_iter()
+        .find_map(|(button, bit)| (buttons & bit != 0).then_some(button))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +343,15 @@ mod tests {
     }
 
     #[test]
+    fn keys_of_an_input_method_are_left_to_it() {
+        // macOS browsers name the key, such as `n` or `Enter`, but report this code.
+        assert!(input_method_handles_key(229));
+        for key_code in [8, 13, 27, 78] {
+            assert!(!input_method_handles_key(key_code), "{key_code}");
+        }
+    }
+
+    #[test]
     fn shift_is_dropped_only_from_symbol_keys() {
         let shift = Modifiers::shift();
         assert_eq!(keystroke_modifiers("!", shift), Modifiers::none());
@@ -218,6 +363,54 @@ mod tests {
             keystroke_modifiers("!", control_shift),
             Modifiers::control()
         );
+    }
+
+    #[test]
+    fn option_keys_on_apple_platforms_are_named_by_their_key() {
+        let alt = Modifiers::alt();
+        let alt_shift = Modifiers { shift: true, ..alt };
+        let command_alt = Modifiers {
+            platform: true,
+            ..alt
+        };
+        // What browsers report for Option keys of a US layout: `key` and `keyCode`.
+        for (key, key_code, modifiers, expected) in [
+            ("∫", 66, alt, "b"),
+            ("ı", 66, alt_shift, "b"),
+            ("ƒ", 70, command_alt, "f"),
+            ("¡", 49, alt, "1"),
+            // With Shift, the key types a symbol that `keyCode` does not tell.
+            ("⁄", 49, alt_shift, "⁄"),
+            ("\u{a0}", 32, alt, "space"),
+            ("left", 37, alt, "left"),
+            ("…", 186, alt, "…"),
+            ("!", 49, Modifiers::shift(), "!"),
+        ] {
+            let name = name_option_key(key.to_string(), key_code, modifiers, true);
+            assert_eq!(name, expected, "{key}");
+        }
+        // Elsewhere the reported character is the key, as with AltGr.
+        let alt_gr = Modifiers {
+            control: true,
+            ..alt
+        };
+        assert_eq!(name_option_key("@".to_string(), 81, alt_gr, false), "@");
+    }
+
+    #[test]
+    fn keys_of_other_scripts_are_named_by_the_us_layout() {
+        for (key, code, shift, expected) in [
+            ("с", "KeyC", false, "c"),
+            ("ψ", "KeyC", false, "c"),
+            ("ㅎ", "KeyG", false, "g"),
+            ("б", "Comma", false, ","),
+            ("б", "Comma", true, "<"),
+            ("ö", "Semicolon", false, "ö"),
+            ("a", "KeyQ", false, "a"),
+            ("enter", "Enter", false, "enter"),
+        ] {
+            assert_eq!(latin_key(key.to_string(), code, shift), expected, "{key}");
+        }
     }
 
     #[test]
@@ -238,6 +431,17 @@ mod tests {
         }
         for key in ["a", "enter", "@"] {
             assert!(!is_modifier_only_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_dispatched_enter_does_not_reach_the_input_element() {
+        // The element would turn it into a line break, which `beforeinput` dispatches as
+        // another `enter`.
+        assert!(input_element_repeats_key("enter"));
+        // The element's default editing is how unbound editing keys work.
+        for key in ["backspace", "delete", "left", "tab", "space", "a"] {
+            assert!(!input_element_repeats_key(key), "{key}");
         }
     }
 
@@ -263,6 +467,33 @@ mod tests {
     }
 
     #[test]
+    fn buttons_that_change_during_a_press_are_reported() {
+        // Left press (`pointerdown`), right press, a plain move, then the left release. The
+        // last three arrive as `pointermove`, and the right release as `pointerup`.
+        let mut held = 1;
+        let moves = [(2, 3), (-1, 3), (0, 2)].map(|(button, buttons)| {
+            let press = chorded_press(held, button, buttons);
+            held = buttons;
+            (press, held_button(buttons))
+        });
+        assert_eq!(
+            moves,
+            [
+                (Some(true), Some(0)),
+                (None, Some(0)),
+                (Some(false), Some(2))
+            ]
+        );
+
+        // The middle button is `button` 1 and the third bit of `buttons`.
+        assert_eq!(chorded_press(1, 1, 5), Some(true));
+        assert_eq!(held_button(4), Some(1));
+        // A press that started outside the canvas, and a button that did not change.
+        assert_eq!(chorded_press(0, 0, 1), None);
+        assert_eq!(chorded_press(1, 0, 1), None);
+    }
+
+    #[test]
     fn shift_turns_the_wheel_sideways() {
         let pixels =
             |x, y, shift| wheel_delta(0, x, y, shift, Size::default()).pixel_delta(px(20.));
@@ -278,5 +509,27 @@ mod tests {
         assert_eq!(pixels(0), point(px(0.), px(-1.)));
         assert_eq!(pixels(1), point(px(0.), px(-20.)));
         assert_eq!(pixels(2), point(px(0.), px(-600.)));
+    }
+
+    #[test]
+    fn control_click_on_apple_platforms_is_a_right_click() {
+        let control = Modifiers::control();
+        let none = Modifiers::none();
+        let press = mouse_press(MouseButton::Left, control, true);
+        assert_eq!(press, (MouseButton::Right, none));
+        // Control may be let go before the button is.
+        for modifiers in [control, none] {
+            let release = mouse_release(Some(press.0), MouseButton::Left, modifiers, true);
+            assert_eq!(release, (MouseButton::Right, none));
+        }
+
+        // A press without Control stays a left click when Control joins before the release.
+        let release = mouse_release(Some(MouseButton::Left), MouseButton::Left, control, true);
+        assert_eq!(release, (MouseButton::Left, control));
+        // Elsewhere Ctrl+click is a left click with Control.
+        let press = mouse_press(MouseButton::Left, control, false);
+        assert_eq!(press, (MouseButton::Left, control));
+        let press = mouse_press(MouseButton::Middle, control, true);
+        assert_eq!(press, (MouseButton::Middle, control));
     }
 }
