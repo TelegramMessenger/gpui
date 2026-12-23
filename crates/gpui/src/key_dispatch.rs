@@ -586,17 +586,21 @@ impl DispatchTree {
     }
 
     fn compact_free_tail(&mut self, target_nodes: usize) {
-        if !self.free_nodes.is_empty() {
+        if let Some(&Reverse(first)) = self.free_nodes.peek() {
             let mut free = std::mem::take(&mut self.free_nodes).into_vec();
-            free.sort_unstable_by_key(|Reverse(index)| *index);
-            while let Some(&Reverse(last)) = free.last() {
-                if last + 1 == self.nodes.len() {
+            let live = self.nodes.len() - free.len();
+            if first == live {
+                free.clear();
+            } else {
+                free.sort_unstable_by_key(|Reverse(index)| *index);
+                while let Some(&Reverse(last)) = free.last() {
+                    if last != live + free.len() - 1 {
+                        break;
+                    }
                     free.pop();
-                    self.nodes.pop();
-                } else {
-                    break;
                 }
             }
+            self.nodes.truncate(live + free.len());
             let free_min_capacity =
                 MAX_IDLE_DISPATCH_BUFFER_BYTES / size_of::<Reverse<usize>>().max(1);
             if free.capacity() > free_min_capacity
