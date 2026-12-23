@@ -14,6 +14,8 @@ pub(crate) struct XimHandler {
     pub(super) ic_id: u16,
     pub(super) connected: bool,
     pub(super) window: xproto::Window,
+    /// The window that `X11rbClient` has made for this connection.
+    pub(super) client_window: Option<xproto::Window>,
     pub(super) last_callback_event: Option<XimCallbackEvent>,
     preedit: String,
     preedit_context: Option<(xproto::Window, u16)>,
@@ -26,6 +28,7 @@ impl XimHandler {
             ic_id: Default::default(),
             connected: false,
             window: Default::default(),
+            client_window: None,
             last_callback_event: None,
             preedit: String::new(),
             preedit_context: None,

@@ -21,6 +21,8 @@ use std::{
 mod compose;
 #[cfg(feature = "x11")]
 mod file_drop;
+#[cfg(feature = "x11")]
+mod input_method;
 
 thread_local! {
     static NEEDLESS_LIBRARIES: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
@@ -33,6 +35,7 @@ fn isolated_display_input_and_clipboard() {
     if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11") {
         // Take cursors from the X server's font, in case no cursor theme is installed.
         super::change_environment("XCURSOR_THEME", Some("core"));
+        super::change_environment("XMODIFIERS", Some("@im=gpui-test"));
     }
     run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
         Box::pin(async move {
@@ -270,6 +273,10 @@ async fn exercise_display(cx: &mut AsyncApp) {
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
     compose::check(cx).await;
+    #[cfg(feature = "x11")]
+    if compositor == "X11" {
+        input_method::check(cx).await;
+    }
     check_shifted_digit_bindings(cx).await;
 }
 

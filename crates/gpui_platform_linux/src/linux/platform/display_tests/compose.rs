@@ -10,7 +10,7 @@ use gpui::{
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 #[derive(Debug, PartialEq)]
-enum Edit {
+pub(super) enum Edit {
     Mark {
         replacement: Option<Range<usize>>,
         text: String,
@@ -93,7 +93,7 @@ impl InputHandler for Client {
         _: &mut Window,
         _: &mut App,
     ) -> Option<Bounds<Pixels>> {
-        None
+        Some(Bounds::default())
     }
 
     fn character_index_for_point(
@@ -106,13 +106,14 @@ impl InputHandler for Client {
     }
 }
 
-struct TextField {
+pub(super) struct TextField {
     focus: FocusHandle,
     client: Client,
 }
 
 impl Render for TextField {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        window.invalidate_character_coordinates();
         let focus = self.focus.clone();
         let client = self.client.clone();
         div().size_full().track_focus(&self.focus).child(
@@ -127,7 +128,7 @@ impl Render for TextField {
     }
 }
 
-async fn field(
+pub(super) async fn field(
     cx: &mut AsyncApp,
 ) -> (gpui::WindowHandle<TextField>, mpsc::UnboundedReceiver<Edit>) {
     let (edits, received) = mpsc::unbounded();
