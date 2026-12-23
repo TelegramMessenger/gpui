@@ -6997,6 +6997,14 @@ impl Window {
             PlatformInput::MouseMove(mouse_move) => {
                 self.mouse_position = mouse_move.position;
                 self.modifiers = mouse_move.modifiers;
+                // The window missed the release, for example because the window manager took over the
+                // pointer to move the window. Drawing drops the presses of buttons that are up.
+                if mouse_move.pressed_button.is_none() && !self.pressed_buttons.is_empty() {
+                    self.pressed_buttons.clear();
+                    self.secondary_drag_buttons.clear();
+                    self.captured_hitbox = None;
+                    self.refresh();
+                }
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
@@ -12815,6 +12823,41 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*drag.observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn pointer_capture_ends_when_the_window_missed_the_release(cx: &mut TestAppContext) {
+        struct Slider;
+
+        impl Render for Slider {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, crate::HitboxBehavior::Normal),
+                    |_, hitbox, window, _| {
+                        window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
+                            if phase.bubble() {
+                                window.capture_pointer(hitbox.id);
+                            }
+                        });
+                    },
+                )
+                .size(px(50.))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Slider);
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(200.), px(10.));
+        let captured = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.captured_hitbox().is_some())
+        };
+        let none = crate::Modifiers::none();
+
+        cx.simulate_mouse_down(inside, MouseButton::Left, none);
+        cx.simulate_mouse_move(outside, Some(MouseButton::Left), none);
+        assert!(captured(cx));
+        cx.simulate_mouse_move(outside, None, none);
+        assert!(!captured(cx));
     }
 
     #[gpui::test]

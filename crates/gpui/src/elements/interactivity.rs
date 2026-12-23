@@ -4664,6 +4664,69 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_release_missed_by_the_window_ends_the_press(cx: &mut TestAppContext) {
+        #[derive(Clone, Default)]
+        struct Button {
+            painted_active: Rc<Cell<bool>>,
+            hover_transitions: Rc<RefCell<Vec<bool>>>,
+            clicks: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted_active = self.painted_active.clone();
+                let hover_transitions = self.hover_transitions.clone();
+                let record = |name| {
+                    let clicks = self.clicks.clone();
+                    move |_: &ClickEvent, _: &mut Window, _: &mut App| {
+                        clicks.borrow_mut().push(name)
+                    }
+                };
+                div()
+                    .id("button")
+                    .size(px(50.))
+                    .active(|style| style.text_color(crate::red()))
+                    .on_hover(move |hovered, _, _| hover_transitions.borrow_mut().push(*hovered))
+                    .on_click(record("left"))
+                    .on_aux_click(record("aux"))
+                    .child(canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            painted_active.set(window.text_style().color == crate::red())
+                        },
+                    ))
+            }
+        }
+
+        let button = Button::default();
+        let (_, cx) = cx.add_window_view({
+            let button = button.clone();
+            |_, _| button
+        });
+        let inside = point(px(10.), px(10.));
+        let left = MouseButton::Left;
+
+        cx.simulate_mouse_move(inside, None, Modifiers::none());
+        cx.simulate_mouse_down(inside, left, Modifiers::none());
+        assert!(button.painted_active.get());
+
+        // The window manager takes over the pointer to move the window, and keeps the release.
+        cx.simulate_event(MouseExitEvent {
+            position: inside,
+            pressed_button: Some(left),
+            ..Default::default()
+        });
+        assert_eq!(*button.hover_transitions.borrow(), [true, false]);
+        cx.simulate_mouse_move(inside, None, Modifiers::none());
+        assert!(!button.painted_active.get());
+        assert_eq!(*button.hover_transitions.borrow(), [true, false, true]);
+
+        cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::none());
+        assert_eq!(*button.clicks.borrow(), ["aux"]);
+    }
+
+    #[gpui::test]
     fn clicks_use_the_release_of_their_own_button(cx: &mut TestAppContext) {
         struct Button(Rc<RefCell<Vec<&'static str>>>);
 
