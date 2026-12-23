@@ -803,9 +803,10 @@ impl TextMeasure {
         let (truncate_width, truncation_affix, truncate_from) =
             if let Some(text_overflow) = text_style.text_overflow.as_ref() {
                 let width = match (known_dimensions.width, text_style.line_clamp, text_overflow) {
-                    // Middle truncation uses the combined width of the visible rows.
+                    // Middle truncation of wrapped text uses the combined width of the visible rows.
                     (None, Some(rows), TextOverflow::TruncateMiddle(_))
-                        if text.split('\n').nth(rows).is_some() =>
+                        if text_style.white_space == WhiteSpace::Normal
+                            && text.split('\n').nth(rows).is_some() =>
                     {
                         available_width.map(|width| width * rows)
                     }
@@ -2269,6 +2270,7 @@ mod tests {
             (&start, 2..3, "\nabcdef\nxy", "…def\nxy"),
             (&start, 1..2, "\n", ""),
             (&start, 1..2, "text\n\nabc", "…abc"),
+            (&middle, 1..4, "abcdefghijkl\nm\nn\nopqr", "ab…r"),
         ] {
             for max_lines in clamps {
                 let text = StyledText::new(text);
