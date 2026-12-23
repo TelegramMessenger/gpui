@@ -26,6 +26,8 @@ pub(crate) const MAX_TEXTURE_SIZE: Size<DevicePixels> = Size {
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
+// Etagere folds gaps of this width or less into the last allocation on a shelf.
+const ITEM_SPLIT_THRESHOLD: i32 = 8;
 
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
@@ -305,13 +307,34 @@ impl MetalAtlasTextures {
         dedicated: bool,
         is_image: bool,
     ) -> Result<&mut MetalAtlasTexture> {
+        let texture_list = match kind {
+            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::Subpixel => unreachable!(),
+        };
         let size = if dedicated {
             min_size.min(&MAX_TEXTURE_SIZE)
+        } else if !is_image
+            && min_size.width.0 > ITEM_SPLIT_THRESHOLD
+            && DEFAULT_ATLAS_SIZE.width.0 / min_size.width.0 % 2 == 0
+            && texture_list
+                .textures
+                .iter()
+                .flatten()
+                .filter(|texture| !texture.dedicated && !texture.is_image)
+                .nth(1)
+                .is_none()
+        {
+            // Two half-width pages keep the same number of columns for tiles of this width.
+            Size {
+                width: DevicePixels(DEFAULT_ATLAS_SIZE.width.0 / 2),
+                ..DEFAULT_ATLAS_SIZE
+            }
         } else {
             DEFAULT_ATLAS_SIZE
         };
         let texture_descriptor = MTLTextureDescriptor::new();
-        // SAFETY: Both dimensions are clamped to the existing 1024..=16384 atlas size limits.
+        // SAFETY: Both dimensions are positive and within MAX_TEXTURE_SIZE.
         unsafe {
             texture_descriptor.setWidth(size.width.0 as usize);
             texture_descriptor.setHeight(size.height.0 as usize);
@@ -349,12 +372,6 @@ impl MetalAtlasTextures {
             .newTextureWithDescriptor(&texture_descriptor)
             .context("allocating atlas texture")?;
         let byte_size = metal_texture.allocatedSize().max(pixel_bytes);
-
-        let texture_list = match kind {
-            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
-            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-            AtlasTextureKind::Subpixel => unreachable!(),
-        };
 
         let index = texture_list.free_list.pop().unwrap_or_else(|| {
             let index = texture_list.textures.len();
@@ -536,6 +553,56 @@ mod tests {
     use gpui::{PlatformAtlas, point, size};
     use objc2_metal::{MTLCreateSystemDefaultDevice, MTLGPUFamily};
     use std::borrow::Cow;
+
+    #[test]
+    fn glyph_pages_keep_all_columns_and_grow_after_two_half_pages() {
+        use gpui::{FontId, GlyphId, Pixels, RenderGlyphParams, RenderSvgParams};
+
+        let atlas = create_atlas();
+        let dimensions = |tile: AtlasTile| {
+            let texture = atlas.metal_texture(tile.texture_id).unwrap();
+            (texture.width(), texture.height())
+        };
+        let square = size(DevicePixels(512), DevicePixels(512));
+        let svg = |index: usize| {
+            AtlasKey::Svg(RenderSvgParams {
+                path: format!("icon-{index}").into(),
+                size: square,
+            })
+        };
+        let image = insert_tile(&atlas, make_image_key(0, 0), square);
+        assert_eq!(dimensions(image), (1024, 1024));
+        let emoji = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(1),
+            font_size: Pixels::from(24.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let emoji_tile = insert_tile(&atlas, emoji, size(DevicePixels(24), DevicePixels(24)));
+        assert_eq!(dimensions(emoji_tile), (512, 1024));
+
+        for index in 0..5 {
+            let tile = insert_tile(&atlas, svg(index), square);
+            assert_eq!(dimensions(tile), (if index < 4 { 512 } else { 1024 }, 1024));
+        }
+        for index in 0..5 {
+            atlas.remove(&svg(index));
+        }
+        let fresh = insert_tile(&atlas, svg(5), square);
+        assert_eq!(dimensions(fresh), (512, 1024));
+        atlas.remove(&svg(5));
+
+        let wide = size(DevicePixels(300), DevicePixels(24));
+        let key = AtlasKey::Svg(RenderSvgParams {
+            path: "wide".into(),
+            size: wide,
+        });
+        assert_eq!(dimensions(insert_tile(&atlas, key, wide)), (1024, 1024));
+    }
 
     #[test]
     fn dropping_last_key_discards_deferred_tiles_before_slot_reuse() {
