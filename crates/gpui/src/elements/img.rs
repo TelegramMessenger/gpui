@@ -1,5 +1,5 @@
 use crate::{
-    AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Display, Element, ElementId, Entity,
+    AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Element, ElementId, Entity,
     GlobalElementId, Hitbox, ImageCache, ImageId, ImageSource, InspectorElementId,
     InteractiveElement, Interactivity, LayoutId, Length, ObjectFit, Pixels, Stateful,
     StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, element::ElementBox,
@@ -391,7 +391,7 @@ impl Element for Img {
             cx,
             |style, _, hitbox, window, cx| {
                 // A hidden element's children get no layout, so they can't be drawn.
-                if style.display == Display::None {
+                if style.display == crate::Display::None {
                     request_layout.replacement = None;
                 } else if let Some(replacement) = &mut request_layout.replacement {
                     replacement.prepaint(window, cx);
