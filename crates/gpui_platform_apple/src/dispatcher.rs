@@ -61,7 +61,9 @@ impl PlatformDispatcher for AppleDispatcher {
         let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
             DispatchQueueGlobalPriority::High,
         ));
-        let when = DispatchTime::NOW.time(duration.as_nanos() as i64);
+        // A longer delay saturates to "forever" instead of wrapping into the past.
+        let nanos = i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX);
+        let when = DispatchTime::NOW.time(nanos);
         unsafe {
             DispatchQueue::exec_after_f(when, &queue, context, trampoline);
         }
@@ -226,6 +228,14 @@ extern "C" fn trampoline(context: *mut c_void) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn longest_timer_does_not_fire_at_once() {
+        let foreground = gpui::ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
+        let timer = foreground.background_executor().timer(Duration::MAX);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(futures::FutureExt::now_or_never(timer).is_none());
+    }
 
     #[test]
     fn dedicated_thread_sets_user_interactive_qos() {
