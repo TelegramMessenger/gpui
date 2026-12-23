@@ -1125,6 +1125,7 @@ pub struct App {
     pub(crate) prompt_builder: Option<PromptBuilder>,
     window_invalidators_by_entity: FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
     tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
+    last_access_window: Option<WindowId>,
     current_window_by_entity: FxHashMap<EntityId, WindowId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
@@ -1229,6 +1230,7 @@ impl App {
                 observers: SubscriberSet::new(),
                 tracked_entities: FxHashMap::default(),
                 window_invalidators_by_entity: FxHashMap::default(),
+                last_access_window: None,
                 current_window_by_entity: FxHashMap::default(),
                 event_listeners: SubscriberSet::new(),
                 release_listeners: SubscriberSet::new(),
@@ -1710,32 +1712,58 @@ impl App {
         invalidator: WindowInvalidator,
     ) {
         let entities = self.entities.take_accessed();
-        let mut tracked_entities =
-            std::mem::take(self.tracked_entities.entry(window_handle.id).or_default());
-        for entity in tracked_entities.iter() {
-            if !entities.contains(entity) {
-                self.remove_window_invalidator(*entity, window_handle.id);
+        let id = window_handle.id;
+        let same_window = self.last_access_window == Some(id);
+        let tracked = self.tracked_entities.entry(id).or_default();
+        let invalidators = &mut self.window_invalidators_by_entity;
+        tracked.retain(|entity| {
+            if entities.contains(entity) {
+                return true;
+            }
+            Self::remove_window_invalidator(invalidators, *entity, id);
+            false
+        });
+
+        let mut subscribe = |entity| {
+            invalidators
+                .entry(entity)
+                .or_default()
+                .insert(id, invalidator.clone());
+        };
+        // After retain, tracked is a subset of entities. Equal lengths rule out additions.
+        if tracked.len() == entities.len() {
+            if !same_window {
+                for &entity in &entities {
+                    self.current_window_by_entity.insert(entity, id);
+                }
+            }
+        } else if tracked.is_empty() {
+            tracked.clone_from(&entities);
+            for &entity in &entities {
+                subscribe(entity);
+                self.current_window_by_entity.insert(entity, id);
+            }
+        } else {
+            tracked.reserve(entities.len() - tracked.len());
+            for &entity in &entities {
+                if tracked.insert(entity) {
+                    subscribe(entity);
+                } else if same_window {
+                    continue;
+                }
+                self.current_window_by_entity.insert(entity, id);
             }
         }
-        for entity in entities.iter() {
-            self.window_invalidators_by_entity
-                .entry(*entity)
-                .or_default()
-                .insert(window_handle.id, invalidator.clone());
-            self.current_window_by_entity
-                .insert(*entity, window_handle.id);
-        }
-        tracked_entities.clear();
-        tracked_entities.extend(entities.iter().copied());
-        self.tracked_entities
-            .insert(window_handle.id, tracked_entities);
+        self.last_access_window = Some(id);
         self.entities.restore_accessed(entities);
     }
 
-    fn remove_window_invalidator(&mut self, entity: EntityId, window_id: WindowId) {
-        if let std::collections::hash_map::Entry::Occupied(mut entry) =
-            self.window_invalidators_by_entity.entry(entity)
-        {
+    fn remove_window_invalidator(
+        invalidators: &mut FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
+        entity: EntityId,
+        window_id: WindowId,
+    ) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = invalidators.entry(entity) {
             entry.get_mut().remove(&window_id);
             if entry.get().is_empty() {
                 entry.remove();
@@ -2690,6 +2718,8 @@ impl App {
         // `with_window` resolves correctly before the entity has ever been
         // rendered.
         if let Some(id) = window.filter(|id| self.windows.contains_key(*id)) {
+            // The queued effect may run after another window already drew this entity.
+            self.last_access_window = None;
             self.current_window_by_entity.insert(entity.entity_id(), id);
         }
 
@@ -3562,9 +3592,14 @@ impl App {
                     cx.close_drag_window(window_id);
                     cx.window_handles.remove(&window_id);
                     cx.windows.remove(window_id);
+                    cx.last_access_window = None;
                     if let Some(tracked) = cx.tracked_entities.remove(&window_id) {
                         for entity_id in tracked {
-                            cx.remove_window_invalidator(entity_id, window_id);
+                            App::remove_window_invalidator(
+                                &mut cx.window_invalidators_by_entity,
+                                entity_id,
+                                window_id,
+                            );
                         }
                     }
                     // `tracked_entities` covers only the last frame, so check every entity.
@@ -3961,6 +3996,73 @@ mod test {
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
+
+    #[gpui::test]
+    fn frame_accesses_follow_the_last_window_and_invalidate_both(cx: &mut TestAppContext) {
+        let a = cx.add_window(|_, _| Empty);
+        let b = cx.add_window(|_, _| Empty);
+        let root = b.entity(cx).unwrap().entity_id();
+        assert!(cx.read(|cx| cx.tracked_entities[&b.window_id()].contains(&root)));
+        let other = cx.new(|_| ());
+        let replacement = cx.new(|_| ());
+        let frame =
+            |cx: &mut super::App, window: crate::AnyWindowHandle, ids: &[crate::EntityId]| {
+                cx.entities.clear_accessed();
+                cx.entities.extend_accessed(ids.iter().copied());
+                let invalidator = cx.windows[window.id].as_ref().unwrap().invalidator.clone();
+                cx.record_frame_entity_accesses(window, invalidator);
+                assert_eq!(
+                    cx.tracked_entities[&window.id],
+                    ids.iter().copied().collect()
+                );
+            };
+        let model = cx.update(|cx| {
+            let model = a.update(cx, |_, _, cx| cx.new(|_| ())).unwrap();
+            frame(cx, b.into(), &[model.entity_id()]);
+            model
+        });
+        let id = model.entity_id();
+        let current = |cx: &mut super::App| cx.with_window(id, |w, _| w.window_handle());
+        cx.update(|cx| {
+            assert_eq!(current(cx), Some(a.into()));
+            frame(cx, b.into(), &[id]);
+            assert_eq!(current(cx), Some(b.into()));
+            frame(cx, a.into(), &[id, other.entity_id()]);
+            frame(cx, a.into(), &[id, other.entity_id()]);
+            frame(cx, a.into(), &[id, replacement.entity_id()]);
+            assert!(
+                !cx.window_invalidators_by_entity
+                    .contains_key(&other.entity_id())
+            );
+            let counts = |cx: &super::App| {
+                [a, b].map(|w| {
+                    cx.windows[w.window_id()]
+                        .as_ref()
+                        .unwrap()
+                        .invalidator
+                        .update_count()
+                })
+            };
+            let before = counts(cx);
+            cx.notify(id);
+            assert_eq!(counts(cx), before.map(|n| n + 1));
+            frame(cx, a.into(), &[other.entity_id()]);
+            assert_eq!(cx.window_invalidators_by_entity[&id].len(), 1);
+            assert!(
+                !cx.window_invalidators_by_entity
+                    .contains_key(&replacement.entity_id())
+            );
+            assert_eq!(current(cx), Some(a.into()));
+            a.update(cx, |_, w, _| w.remove_window()).unwrap();
+            assert_eq!(cx.last_access_window, None);
+            assert_eq!(current(cx), Some(b.into()));
+            assert!(
+                !cx.window_invalidators_by_entity
+                    .contains_key(&other.entity_id())
+            );
+            assert!(cx.window_invalidators_by_entity[&id].contains_key(&b.window_id()));
+        });
+    }
 
     #[gpui::test]
     fn creation_observers_share_the_entity_until_delivery_ends(cx: &mut TestAppContext) {
