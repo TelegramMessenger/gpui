@@ -403,7 +403,9 @@ impl StyledText {
             self.delayed_highlights.is_none(),
             "Can't use `with_default_highlights` and `with_highlights`"
         );
-        let runs = Self::compute_runs(&self.text, default_style, highlights);
+        let runs = MeasuredRuns::Highlights(highlights.into_iter().collect())
+            .resolve(&self.text, default_style)
+            .into_owned();
         self.with_runs(runs)
     }
 
@@ -684,6 +686,13 @@ impl MeasuredRuns {
         let mut run_count = 0;
         let mut ix = 0;
         for (range, _) in highlights {
+            if range.start < ix {
+                return Cow::Owned(StyledText::compute_runs(
+                    text,
+                    text_style,
+                    crate::combine_highlights(highlights.iter().cloned(), []),
+                ));
+            }
             if ix < range.start {
                 run_count += 1;
             }
@@ -4080,6 +4089,31 @@ mod tests {
         assert_ne!(
             make_text_unstable_id(false).id,
             make_text_unstable_id(true).id
+        );
+    }
+
+    #[test]
+    fn overlapping_highlights_share_the_same_text_bytes() {
+        let style = TextStyle::default();
+        let keyword = HighlightStyle::color(crate::blue());
+        let selection = HighlightStyle {
+            background_color: Some(crate::red()),
+            ..Default::default()
+        };
+        let text = StyledText::new("let x")
+            .with_default_highlights(&style, [(0..3, keyword), (1..4, selection)]);
+        assert_eq!(
+            text.runs.unwrap(),
+            [
+                style.clone().highlight(keyword).to_run(1),
+                style
+                    .clone()
+                    .highlight(keyword)
+                    .highlight(selection)
+                    .to_run(2),
+                style.clone().highlight(selection).to_run(1),
+                style.to_run(1),
+            ]
         );
     }
 
