@@ -853,6 +853,7 @@ pub(crate) struct DeferredDraw {
     image_cache_stack: Vec<AnyImageCache>,
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
+    opacity: f32,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
     record: Option<FrameRecordId>,
@@ -4560,7 +4561,14 @@ impl Window {
                 let draw_id = self.rendered_frame.active_deferred_draws[index];
                 let element = self.rendered_frame.deferred_draws[draw_id].element.take();
                 if let Some(mut element) = element {
-                    let (parent_node, current_view, rem_size, absolute_offset, content_mask) = {
+                    let (
+                        parent_node,
+                        current_view,
+                        rem_size,
+                        absolute_offset,
+                        content_mask,
+                        opacity,
+                    ) = {
                         let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                         self.element_id_stack
                             .clone_from(&deferred_draw.element_id_stack);
@@ -4575,6 +4583,7 @@ impl Window {
                             deferred_draw.rem_size,
                             deferred_draw.absolute_offset,
                             deferred_draw.content_mask,
+                            deferred_draw.opacity,
                         )
                     };
                     self.rendered_frame
@@ -4587,7 +4596,9 @@ impl Window {
                             window.with_rem_size(Some(rem_size), |window| {
                                 window.with_absolute_element_offset(absolute_offset, |window| {
                                     window.with_content_mask(content_mask, |window| {
-                                        element.prepaint(window, cx);
+                                        window.with_element_opacity(Some(opacity), |window| {
+                                            element.prepaint(window, cx);
+                                        });
                                     });
                                 });
                             });
@@ -4646,7 +4657,7 @@ impl Window {
                 .expect("prepainted deferred draw must have a record");
 
             if let Some(mut element) = element {
-                let (parent_node, current_view, content_mask, rem_size) = {
+                let (parent_node, current_view, content_mask, rem_size, opacity) = {
                     let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
                     // Taken, not cloned, so the frame doesn't keep the caches alive.
                     self.image_cache_stack = mem::take(&mut deferred_draw.image_cache_stack);
@@ -4659,6 +4670,7 @@ impl Window {
                         deferred_draw.current_view,
                         deferred_draw.content_mask,
                         deferred_draw.rem_size,
+                        deferred_draw.opacity,
                     )
                 };
                 self.rendered_frame
@@ -4669,7 +4681,9 @@ impl Window {
                         window.with_rendered_view(current_view, |window| {
                             window.with_content_mask(content_mask, |window| {
                                 window.with_rem_size(Some(rem_size), |window| {
-                                    element.paint(window, cx);
+                                    window.with_element_opacity(Some(opacity), |window| {
+                                        element.paint(window, cx);
+                                    });
                                 });
                             });
                         });
@@ -5274,6 +5288,7 @@ impl Window {
             image_cache_stack: self.image_cache_stack.clone(),
             content_mask,
             rem_size: self.rem_size(),
+            opacity: self.element_opacity(),
             priority,
             element: Some(element),
             absolute_offset,
