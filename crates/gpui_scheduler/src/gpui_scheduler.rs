@@ -332,8 +332,8 @@ where
         // delivery applies that disposition to the root task here.
         delivery.deliver(root_task);
         // After this drop, every strong reference to the runnable sender
-        // lives inside a spawned task or a user-held executor clone. The
-        // recv loop exits once all of those are gone.
+        // lives inside an active spawned future or a user-held executor clone.
+        // The recv loop exits once all of those are gone.
         drop(executor);
 
         while let Ok(runnable) = runnable_receiver.recv() {
@@ -383,73 +383,75 @@ impl Future for Timer {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+struct ThreadScheduler(flume::Sender<(std::thread::JoinHandle<()>, flume::Receiver<()>)>);
+
+#[cfg(all(test, not(target_family = "wasm")))]
+impl Scheduler for ThreadScheduler {
+    fn spawn_dedicated_thread(&self, _: String, _: ThreadPriority, body: Box<dyn FnOnce() + Send>) {
+        let (exited_tx, exited_rx) = flume::bounded(1);
+        let handle = std::thread::spawn(move || {
+            body();
+            let _ = exited_tx.send(());
+        });
+        self.0.send((handle, exited_rx)).unwrap();
+    }
+
+    fn is_main_thread(&self) -> bool {
+        unreachable!()
+    }
+
+    fn num_cpus(&self) -> usize {
+        unreachable!()
+    }
+
+    fn block(
+        &self,
+        _: Option<SessionId>,
+        _: Pin<&mut dyn Future<Output = ()>>,
+        _: Option<Duration>,
+    ) -> bool {
+        unreachable!()
+    }
+
+    fn schedule_local(&self, _: SessionId, _: Runnable<RunnableMeta>, _: LocalDispatch) {
+        unreachable!()
+    }
+
+    fn schedule_background_with_priority(&self, _: Runnable<RunnableMeta>, _: Priority) {
+        unreachable!()
+    }
+
+    fn schedule_blocking(&self, _: Runnable<RunnableMeta>) {
+        unreachable!()
+    }
+
+    fn timer(&self, _: Duration) -> Timer {
+        unreachable!()
+    }
+
+    fn clock(&self) -> Arc<dyn Clock> {
+        unreachable!()
+    }
+
+    fn spawn_dedicated(
+        self: Arc<Self>,
+        _: Box<
+            dyn FnOnce(
+                    LocalExecutor,
+                )
+                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
+                + Send
+                + 'static,
+        >,
+    ) -> Task<Box<dyn Any + Send + Sync>> {
+        unreachable!()
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn cancel_or_wake_after_dedicated_thread_panics() {
-    struct ThreadScheduler(flume::Sender<std::thread::JoinHandle<()>>);
-
-    impl Scheduler for ThreadScheduler {
-        fn spawn_dedicated_thread(
-            &self,
-            _: String,
-            _: ThreadPriority,
-            body: Box<dyn FnOnce() + Send>,
-        ) {
-            self.0.send(std::thread::spawn(body)).unwrap();
-        }
-
-        fn is_main_thread(&self) -> bool {
-            unreachable!()
-        }
-
-        fn num_cpus(&self) -> usize {
-            unreachable!()
-        }
-
-        fn block(
-            &self,
-            _: Option<SessionId>,
-            _: Pin<&mut dyn Future<Output = ()>>,
-            _: Option<Duration>,
-        ) -> bool {
-            unreachable!()
-        }
-
-        fn schedule_local(&self, _: SessionId, _: Runnable<RunnableMeta>, _: LocalDispatch) {
-            unreachable!()
-        }
-
-        fn schedule_background_with_priority(&self, _: Runnable<RunnableMeta>, _: Priority) {
-            unreachable!()
-        }
-
-        fn schedule_blocking(&self, _: Runnable<RunnableMeta>) {
-            unreachable!()
-        }
-
-        fn timer(&self, _: Duration) -> Timer {
-            unreachable!()
-        }
-
-        fn clock(&self) -> Arc<dyn Clock> {
-            unreachable!()
-        }
-
-        fn spawn_dedicated(
-            self: Arc<Self>,
-            _: Box<
-                dyn FnOnce(
-                        LocalExecutor,
-                    )
-                        -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
-                    + Send
-                    + 'static,
-            >,
-        ) -> Task<Box<dyn Any + Send + Sync>> {
-            unreachable!()
-        }
-    }
-
     for wake_first in [false, true] {
         let (sender, handle) = flume::bounded(1);
         let (wake, wait) = oneshot::channel();
@@ -463,10 +465,64 @@ fn cancel_or_wake_after_dedicated_thread_panics() {
                 drop(local);
             },
         );
-        assert!(handle.recv().unwrap().join().is_err());
+        let (thread, _) = handle.recv().unwrap();
+        assert!(thread.join().is_err());
         if wake_first {
             wake.send(()).unwrap();
         }
         drop(task);
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn dedicated_thread_exits_after_work_completes_while_task_is_held() {
+    let (sender, threads) = flume::bounded(1);
+    let scheduler = Arc::new(ThreadScheduler(sender));
+    let (root_done_tx, root_done_rx) = flume::bounded(1);
+    let (child_gate_tx, child_gate_rx) = oneshot::channel();
+
+    let task = spawn_dedicated_thread(
+        SessionId::new(0),
+        scheduler.clone(),
+        move |executor| async move {
+            executor
+                .spawn(async move {
+                    let local = std::rc::Rc::new(());
+                    child_gate_rx.await.unwrap();
+                    drop(local);
+                })
+                .detach();
+            root_done_tx.send(()).unwrap();
+            42
+        },
+    );
+
+    let (thread, exited) = threads.recv().unwrap();
+    root_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        exited.recv_timeout(Duration::from_millis(50)).is_err(),
+        "detached child must keep the dedicated thread alive"
+    );
+
+    child_gate_tx.send(()).unwrap();
+    exited
+        .recv_timeout(Duration::from_secs(2))
+        .expect("dedicated thread should exit once all futures finish even while Task is held");
+    thread.join().unwrap();
+    assert_eq!(futures::executor::block_on(task), 42);
+
+    let send_task = spawn_dedicated_thread(SessionId::new(1), scheduler, |executor| async move {
+        executor.to_send()
+    });
+    let (thread, exited) = threads.recv().unwrap();
+    let send = futures::executor::block_on(send_task);
+    let task = send.spawn(async { 99 });
+    drop(send);
+
+    exited.recv_timeout(Duration::from_secs(2)).expect(
+        "dedicated thread should exit after SendLocalExecutor task finishes while Task is held",
+    );
+    thread.join().unwrap();
+    assert_eq!(futures::executor::block_on(task), 99);
 }

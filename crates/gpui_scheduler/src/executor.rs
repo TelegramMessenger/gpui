@@ -28,9 +28,9 @@ type LocalDestination =
 pub struct LocalExecutor {
     session_id: SessionId,
     scheduler: Arc<dyn Scheduler>,
-    // Spawned tasks' schedule callbacks each hold an `Arc` clone of this
-    // closure, so the destination it captures stays alive as long as work
-    // could still land on it.
+    // Each active spawned future holds an `Arc` clone of this closure until it
+    // finishes or is cancelled, while the schedule callback holds a `Weak`, so
+    // a completed `Task` handle does not keep the destination alive.
     dispatch: Arc<LocalDestination>,
     not_send: PhantomData<Rc<()>>,
 }
@@ -134,9 +134,16 @@ impl LocalExecutor {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let dispatch = self.dispatch.clone();
+        let keep_alive = self.dispatch.clone();
+        let dispatch = Arc::downgrade(&self.dispatch);
+        let future = async move {
+            let _keep_alive = keep_alive;
+            future.await
+        };
         let (runnable, task) = spawn_local_with_source_location(future, move |runnable| {
-            dispatch(runnable, policy(), None)
+            if let Some(dispatch) = dispatch.upgrade() {
+                dispatch(runnable, policy(), None);
+            }
         });
         (self.dispatch)(runnable, policy(), Some(self.scheduler.as_ref()));
         Task::from_async_task(task)
@@ -258,8 +265,13 @@ impl SendLocalExecutor {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let dispatch = self.dispatch.clone();
+        let keep_alive = self.dispatch.clone();
+        let dispatch = Arc::downgrade(&self.dispatch);
         let location = Location::caller();
+        let future = async move {
+            let _keep_alive = keep_alive;
+            future.await
+        };
         let (runnable, task) = async_task::Builder::new()
             .metadata(RunnableMeta {
                 location,
@@ -267,7 +279,11 @@ impl SendLocalExecutor {
             })
             .spawn(
                 move |_| future,
-                move |runnable| dispatch(runnable, LocalDispatch::Normal, None),
+                move |runnable| {
+                    if let Some(dispatch) = dispatch.upgrade() {
+                        dispatch(runnable, LocalDispatch::Normal, None);
+                    }
+                },
             );
         (self.dispatch)(
             runnable,
