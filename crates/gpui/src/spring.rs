@@ -374,13 +374,7 @@ impl AnimationPhase {
         from: T,
         to: T,
     ) -> T {
-        let (start, end) = range.into_inner();
-        let phase = if start == end {
-            if self.0 < start { 0.0 } else { 1.0 }
-        } else {
-            (self.0 - start) / (end - start)
-        };
-        T::interpolate(from, to, phase)
+        T::interpolate(from, to, self.normalized_in(range))
     }
 
     /// Interpolates over arbitrary phase coordinates without extrapolating.
@@ -390,13 +384,17 @@ impl AnimationPhase {
         from: T,
         to: T,
     ) -> T {
+        T::interpolate(from, to, self.normalized_in(range).clamp(0.0, 1.0))
+    }
+
+    fn normalized_in(self, range: RangeInclusive<f32>) -> f32 {
         let (start, end) = range.into_inner();
-        let phase = if start == end {
+        if start == end {
             if self.0 < start { 0.0 } else { 1.0 }
         } else {
-            ((self.0 - start) / (end - start)).clamp(0.0, 1.0)
-        };
-        T::interpolate(from, to, phase)
+            let (start, end) = (f64::from(start), f64::from(end));
+            ((f64::from(self.0) - start) / (end - start)) as f32
+        }
     }
 }
 
@@ -672,6 +670,34 @@ mod tests {
             AnimationPhase(3.5).interpolate_between(2.0..=3.0, 10.0, 20.0),
             25.0
         );
+    }
+
+    #[test]
+    fn animation_phases_interpolate_over_wide_finite_ranges() {
+        let limit = f32::MAX;
+        let half = limit / 2.0;
+        let coordinates = [-limit, -half, 0.0, half, limit];
+        for (range, expected_values) in [
+            (-limit..=limit, [10.0, 12.5, 15.0, 17.5, 20.0]),
+            (limit..=-limit, [20.0, 17.5, 15.0, 12.5, 10.0]),
+        ] {
+            for (coordinate, expected) in coordinates.into_iter().zip(expected_values) {
+                let phase = AnimationPhase(coordinate);
+                assert_eq!(
+                    phase.interpolate_between(range.clone(), 10.0, 20.0),
+                    expected
+                );
+                assert_eq!(
+                    phase.interpolate_between_clamped(range.clone(), 10.0, 20.0),
+                    expected,
+                );
+            }
+        }
+
+        let range = limit / 2.0..=limit;
+        let phase = AnimationPhase(-limit);
+        assert_eq!(phase.interpolate_between(range.clone(), 0.0, 1.0), -3.0);
+        assert_eq!(phase.interpolate_between_clamped(range, 0.0, 1.0), 0.0);
     }
 
     #[test]
