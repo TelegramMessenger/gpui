@@ -2595,6 +2595,11 @@ impl PaintedPath {
         &self.paint.content_mask
     }
 
+    /// Number of curve entries written by [`Self::append_to`].
+    pub fn curve_count(&self) -> usize {
+        self.tiles.curves().len()
+    }
+
     pub fn tile_count(&self) -> usize {
         self.tiles.tiles().len()
     }

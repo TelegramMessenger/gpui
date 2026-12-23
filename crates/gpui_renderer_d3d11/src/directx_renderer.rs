@@ -173,6 +173,40 @@ struct DirectXResources {
     viewport: D3D11_VIEWPORT,
 }
 
+struct PathUpload {
+    paints: Vec<PathPaint>,
+    curves: Vec<PathCurve>,
+    tiles: Vec<PathTile>,
+}
+
+impl PathUpload {
+    fn new(paths: &[PaintedPath]) -> Result<Self> {
+        let mut curve_count = 0usize;
+        let mut tile_count = 0usize;
+        for path in paths {
+            curve_count = curve_count.saturating_add(path.curve_count());
+            tile_count = tile_count.saturating_add(path.tile_count());
+        }
+        anyhow::ensure!(
+            paths.len() <= MAX_INSTANCE_BUFFER_SIZE / size_of::<PathPaint>()
+                && curve_count <= MAX_INSTANCE_BUFFER_SIZE / size_of::<PathCurve>()
+                && tile_count <= MAX_INSTANCE_BUFFER_SIZE / size_of::<PathTile>(),
+            "path data exceeds the Direct3D instance buffer limit"
+        );
+        let mut paints = Vec::with_capacity(paths.len());
+        let mut curves = Vec::with_capacity(curve_count);
+        let mut tiles = Vec::with_capacity(tile_count);
+        for path in paths {
+            path.append_to(&mut paints, &mut curves, &mut tiles);
+        }
+        Ok(Self {
+            paints,
+            curves,
+            tiles,
+        })
+    }
+}
+
 struct DirectXRenderPipelines {
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
@@ -1161,14 +1195,12 @@ impl D3D11Renderer {
             &scene.quads,
         )?;
 
-        if !scene.paths.is_empty() {
-            let mut paints = Vec::with_capacity(scene.paths.len());
-            let mut curves = Vec::new();
-            let mut tiles = Vec::new();
-            for path in &scene.paths {
-                path.append_to(&mut paints, &mut curves, &mut tiles);
-            }
-
+        {
+            let PathUpload {
+                paints,
+                curves,
+                tiles,
+            } = PathUpload::new(&scene.paths)?;
             shrunk |= self.pipelines.path_tile_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
@@ -1184,20 +1216,6 @@ impl D3D11Renderer {
                 &devices.device_context,
                 &paints,
             )?;
-        } else {
-            shrunk |= self.pipelines.path_tile_pipeline.update_buffer(
-                &devices.device,
-                &devices.device_context,
-                &[],
-            )?;
-            shrunk |=
-                self.pipelines
-                    .path_curves
-                    .write(&devices.device, &devices.device_context, &[])?;
-            shrunk |=
-                self.pipelines
-                    .path_paints
-                    .write(&devices.device, &devices.device_context, &[])?;
         }
 
         shrunk |= self.pipelines.underline_pipeline.update_buffer(
@@ -2594,6 +2612,37 @@ mod tests {
             mask,
             gpui::blue().into(),
         ))
+    }
+
+    #[test]
+    fn path_upload_reserves_only_the_entries_appended() -> Result<()> {
+        let mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(64.0), gpui::px(64.0)),
+            },
+        };
+        let paths = [
+            triangle_path(0.0, mask)?,
+            triangle_path(8.0, mask)?,
+            triangle_path(17.0, mask)?,
+        ];
+        for count in 0..=paths.len() {
+            let upload = PathUpload::new(&paths[..count])?;
+            let mut paints = Vec::new();
+            let mut curves = Vec::new();
+            let mut tiles = Vec::new();
+            for path in &paths[..count] {
+                path.append_to(&mut paints, &mut curves, &mut tiles);
+            }
+            assert_eq!(upload.paints, paints);
+            assert_eq!(upload.curves, curves);
+            assert_eq!(upload.tiles, tiles);
+            assert_eq!(upload.paints.capacity(), paints.len());
+            assert_eq!(upload.curves.capacity(), curves.len());
+            assert_eq!(upload.tiles.capacity(), tiles.len());
+        }
+        Ok(())
     }
 
     #[test]
