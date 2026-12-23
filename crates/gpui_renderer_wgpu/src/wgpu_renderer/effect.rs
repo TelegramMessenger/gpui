@@ -783,12 +783,10 @@ impl Effects {
                 };
                 let visibility = if compute {
                     wgpu::ShaderStages::COMPUTE
-                } else if matches!(ty, wgpu::BindingType::Buffer { ty, .. }
-                    if ty == wgpu::BufferBindingType::Uniform || self.vertex_storage)
-                {
-                    wgpu::ShaderStages::VERTEX_FRAGMENT
-                } else {
+                } else if !self.vertex_storage && matches!(resource, EffectBinding::Storage(_)) {
                     wgpu::ShaderStages::FRAGMENT
+                } else {
+                    wgpu::ShaderStages::VERTEX_FRAGMENT
                 };
                 Ok(wgpu::BindGroupLayoutEntry {
                     binding: binding as u32,
@@ -1758,6 +1756,34 @@ mod tests {
         assert!(renderer.render_scene_to_image(&scene, size()).is_err());
         let rendered = renderer.render_scene_to_image(&scene, size())?;
         assert_eq!(pixel(&rendered, 48, 32), GREEN);
+        Ok(())
+    }
+
+    #[test]
+    fn effect_vertex_bindings_are_visible_to_both_shader_stages() -> anyhow::Result<()> {
+        let renderer = WgpuHeadlessRenderer::new()?;
+        let step = EffectStep::Draw {
+            shader: EffectShader {
+                label: "effect_binding_visibility",
+                half_source: None,
+                source: "",
+            },
+            vertex: "vertex",
+            fragment: "fragment",
+            bindings: vec![EffectBinding::Texture(0), EffectBinding::LinearSampler],
+            target: EffectTarget::Frame,
+            blend: EffectBlend::Replace,
+            vertices: 0..3,
+            area: None,
+        };
+        let textures = [EffectTexture {
+            size: [1, 1],
+            format: EffectFormat::Rgba8Unorm,
+            mip_levels: 1,
+        }];
+        let layout = renderer.core.effects.layout(&step, &textures, None)?;
+        assert_eq!(layout[0].visibility, wgpu::ShaderStages::VERTEX_FRAGMENT);
+        assert_eq!(layout[1].visibility, wgpu::ShaderStages::VERTEX_FRAGMENT);
         Ok(())
     }
 
