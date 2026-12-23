@@ -3041,11 +3041,10 @@ impl WgpuRendererCore {
     }
 
     fn create_texture_bind_group(
-        &self,
+        resources: &WgpuResources,
         label: &str,
         texture_view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        let resources = self.resources();
         resources
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3065,41 +3064,55 @@ impl WgpuRendererCore {
     }
 
     fn prepare_texture_bind_groups(&mut self, scene: &Scene) {
-        self.prepare_sprite_textures(&scene.monochrome_sprites, |sprite| sprite.tile.texture_id);
-        self.prepare_sprite_textures(&scene.subpixel_sprites, |sprite| sprite.tile.texture_id);
-        self.prepare_sprite_textures(&scene.polychrome_sprites, |sprite| sprite.tile.texture_id);
-        self.resources_mut()
-            .atlas_texture_bind_groups
-            .retain(|_, group| std::mem::take(&mut group.used));
+        let partial = self.instance_scratch.active;
+        let slices = if partial {
+            self.instance_scratch.slices(scene)
+        } else {
+            InstanceSlices::from_scene(scene)
+        };
+        let resources = &mut self.resources;
+        let atlas = &self.atlas;
+        Self::prepare_sprite_textures(resources, atlas, slices.monochrome_sprites, |sprite| {
+            sprite.tile.texture_id
+        });
+        Self::prepare_sprite_textures(resources, atlas, slices.subpixel_sprites, |sprite| {
+            sprite.tile.texture_id
+        });
+        Self::prepare_sprite_textures(resources, atlas, slices.polychrome_sprites, |sprite| {
+            sprite.tile.texture_id
+        });
+        resources.atlas_texture_bind_groups.retain(|id, group| {
+            std::mem::take(&mut group.used)
+                || (partial && atlas.texture_generation(*id) == Some(group.texture_generation))
+        });
     }
 
     fn prepare_sprite_textures<T>(
-        &mut self,
+        resources: &mut WgpuResources,
+        atlas: &WgpuAtlas,
         sprites: &[T],
         texture: impl Fn(&T) -> AtlasTextureId,
     ) {
         for run in sprites.chunk_by(|a, b| texture(a) == texture(b)) {
             let texture_id = texture(&run[0]);
-            let cached = self
-                .resources
-                .atlas_texture_bind_groups
-                .get_mut(&texture_id);
-            if cached.as_ref().is_some_and(|group| group.used) {
-                continue;
-            }
-            let Some(texture_info) = self.atlas.get_texture_info(texture_id) else {
-                continue;
-            };
+            let cached = resources.atlas_texture_bind_groups.get_mut(&texture_id);
             if let Some(cached) = cached
-                && cached.texture_generation == texture_info.generation
+                && (cached.used
+                    || atlas.texture_generation(texture_id) == Some(cached.texture_generation))
             {
                 cached.used = true;
                 continue;
             }
 
-            let bind_group =
-                self.create_texture_bind_group("atlas_texture_bind_group", &texture_info.view);
-            self.resources_mut().atlas_texture_bind_groups.insert(
+            let Some(texture_info) = atlas.get_texture_info(texture_id) else {
+                continue;
+            };
+            let bind_group = Self::create_texture_bind_group(
+                resources,
+                "atlas_texture_bind_group",
+                &texture_info.view,
+            );
+            resources.atlas_texture_bind_groups.insert(
                 texture_id,
                 CachedTextureBindGroup {
                     texture_generation: texture_info.generation,
@@ -4847,9 +4860,29 @@ mod tests {
         let first = insert(1)?;
         let second = insert(2)?;
         let mut scene = Scene::default();
-        scene
-            .polychrome_sprites
-            .extend([sprite(first), sprite(second), sprite(first)]);
+        let mut left = sprite(first);
+        left.bounds = scaled_bounds(0., 0., 8., 8.);
+        left.content_mask.bounds = left.bounds;
+        let mut right = sprite(second);
+        right.bounds = scaled_bounds(20., 0., 8., 8.);
+        right.content_mask.bounds = right.bounds;
+        scene.polychrome_sprites.extend([left, right, left]);
+        renderer.core.prepare_texture_bind_groups(&scene);
+        let groups = &mut renderer.core.resources.atlas_texture_bind_groups;
+        assert_eq!(groups.len(), 2);
+        groups.clear();
+
+        let damage = |x| DamageRect::from_scissor((x, 0, 8, 8));
+        renderer.core.instance_scratch.prepare(&scene, &[damage(0)]);
+        renderer.core.prepare_texture_bind_groups(&scene);
+        let groups = &renderer.core.resources().atlas_texture_bind_groups;
+        assert_eq!(groups.len(), 1);
+        assert!(groups.contains_key(&first.texture_id));
+
+        renderer
+            .core
+            .instance_scratch
+            .prepare(&scene, &[damage(20)]);
         renderer.core.prepare_texture_bind_groups(&scene);
         let groups = &renderer.core.resources().atlas_texture_bind_groups;
         assert_eq!(groups.len(), 2);
@@ -4858,6 +4891,12 @@ mod tests {
         atlas.remove(&key(1));
         let replacement = insert(3)?;
         assert_eq!(replacement.texture_id, first.texture_id);
+        renderer.core.prepare_texture_bind_groups(&scene);
+        let groups = &renderer.core.resources().atlas_texture_bind_groups;
+        assert_eq!(groups.len(), 1);
+        assert!(groups.contains_key(&second.texture_id));
+
+        renderer.core.instance_scratch.active = false;
         scene.polychrome_sprites.clear();
         scene.polychrome_sprites.push(sprite(replacement));
         renderer.core.prepare_texture_bind_groups(&scene);
