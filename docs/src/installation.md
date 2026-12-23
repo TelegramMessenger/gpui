@@ -44,14 +44,25 @@ To use a local copy of GPUI instead, follow the
 
 ## `gpui_platform` features {#platform-features}
 
-If you target one OS, enable only the features you need:
+Set the features for your desktop target on the `gpui_platform` dependency:
 
-| OS      | Features                  | Notes                         |
-| ------- | ------------------------- | ----------------------------- |
-| macOS   | `font-kit`                | Required to draw text glyphs. |
-| Windows | None                      | Uses Win32 and DirectWrite.   |
-| Linux   | `wayland`, `x11`, or both | Required for visible windows. |
-| FreeBSD | `wayland`, `x11`, or both | Required for visible windows. |
+| OS      | Extra `gpui_platform` features | What they enable                      |
+| ------- | ------------------------------ | ------------------------------------- |
+| macOS   | `font-kit`                     | Text glyph rendering                  |
+| Windows | None                           | Win32, Direct3D 11, and DirectWrite   |
+| Linux   | `wayland`, `x11`, or both       | Windows on the chosen display servers |
+| FreeBSD | `wayland`, `x11`, or both       | Windows on the chosen display servers |
+
+`gpui_platform` enables `image` and `multithreaded` by default. `image` forwards
+to `gpui/image`. `multithreaded` affects only WebAssembly builds.
+
+On Linux and FreeBSD, the `gpui` dependency can show `wayland` and `x11` in
+Cargo's feature tree even when neither display backend is compiled. To see
+which display backends your app builds, inspect the backend crate:
+
+```sh
+cargo tree -e features -i gpui_platform_linux
+```
 
 Optional features:
 
