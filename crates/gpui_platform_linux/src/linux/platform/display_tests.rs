@@ -15,7 +15,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeSet,
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod compose;
@@ -182,6 +182,39 @@ fn check_refresh_rate_after_mode_change() {
         .check()
         .unwrap();
     assert_eq!(after, at_144_hz);
+    check_idle_refresh(&mut event_loop, &mut *window);
+}
+
+// A visible window that wants no frame is not asked for one, until it wants one again.
+#[cfg(feature = "x11")]
+fn check_idle_refresh(
+    event_loop: &mut calloop::EventLoop<()>,
+    window: &mut dyn gpui::PlatformWindow,
+) {
+    let ticks = Rc::new(Cell::new(0));
+    window.on_request_frame(Box::new({
+        let ticks = ticks.clone();
+        move |_| ticks.set(ticks.get() + 1)
+    }));
+    let interval = Duration::from_millis(17);
+    let mut run_for = |duration: Duration| {
+        let start = Instant::now();
+        ticks.set(0);
+        while let Some(left) = duration.checked_sub(start.elapsed()) {
+            event_loop.dispatch(Some(left), &mut ()).unwrap();
+        }
+        ticks.get()
+    };
+    run_for(interval * 10);
+    assert_eq!(run_for(interval * 30), 0, "an idle window kept refreshing");
+    let waker = window
+        .frame_waker()
+        .expect("X11 windows have a frame waker");
+    for wake in [&*waker, &|| window.schedule_frame()] {
+        wake();
+        assert_eq!(run_for(interval), 1, "no frame within one interval");
+        assert_eq!(run_for(interval * 10), 0, "an idle window kept refreshing");
+    }
 }
 
 async fn exercise_display(cx: &mut AsyncApp) {
@@ -261,6 +294,7 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_pointer_grab(handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
+        check_notify_after_idle(cx).await;
         #[cfg(feature = "x11")]
         check_arrow_cursor(cx).await;
         #[cfg(feature = "x11")]
@@ -1189,6 +1223,28 @@ impl Render for CountRenders {
         self.0.set(self.0.get() + 1);
         div().size_full()
     }
+}
+
+// An idle window has no refresh timer, so a change has to wake it.
+async fn check_notify_after_idle(cx: &mut AsyncApp) {
+    let renders = Rc::new(Cell::new(0));
+    let handle = open_window(cx, point(px(40.), px(320.)), {
+        let renders = renders.clone();
+        move |_| CountRenders(renders)
+    })
+    .await;
+    let settle = || Duration::from_millis(200);
+    cx.background_executor().timer(settle()).await;
+    let before = renders.get();
+    handle.update(cx, |_, _, cx| cx.notify()).unwrap();
+    cx.background_executor().timer(settle()).await;
+    assert!(
+        renders.get() > before,
+        "a notify did not draw an idle window"
+    );
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 // Simulate a compositing window manager that keeps minimized windows mapped.

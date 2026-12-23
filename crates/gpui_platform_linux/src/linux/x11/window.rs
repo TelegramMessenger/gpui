@@ -28,7 +28,15 @@ use x11rb::{
     xcb_ffi::XCBConnection,
 };
 
-use std::{cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc};
+use calloop::ping::Ping;
+use std::{
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    fmt::Display,
+    num::NonZeroU32,
+    ptr::NonNull,
+    rc::Rc,
+};
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
 
@@ -280,6 +288,25 @@ struct RawWindow {
 unsafe impl Send for RawWindow {}
 unsafe impl Sync for RawWindow {}
 
+/// Whether a window wants a frame. It is apart from the window state, so that GPUI can ask
+/// for one at any time.
+pub(super) struct FrameDemand {
+    /// Whether a frame was asked for since the last tick of the refresh timer began.
+    pub(super) requested: Cell<bool>,
+    /// Whether the window has no refresh timer because it is idle.
+    pub(super) parked: Cell<bool>,
+    ping: Ping,
+}
+
+impl FrameDemand {
+    fn request(&self) {
+        self.requested.set(true);
+        if self.parked.get() {
+            self.ping.ping();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Callbacks {
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
@@ -431,6 +458,7 @@ impl X11WindowState {
 pub(crate) struct X11WindowStatePtr {
     pub(super) state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
+    pub(super) demand: Rc<FrameDemand>,
     xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
 }
@@ -1091,6 +1119,7 @@ impl X11Window {
         parent_window: Option<X11WindowStatePtr>,
         supports_xinput_gestures: bool,
         is_bgr: bool,
+        frame_ping: Ping,
     ) -> anyhow::Result<Self> {
         let ptr = X11WindowStatePtr {
             state: Rc::new(RefCell::new(X11WindowState::new(
@@ -1112,6 +1141,11 @@ impl X11Window {
                 supports_xinput_gestures,
                 is_bgr,
             )?)),
+            demand: Rc::new(FrameDemand {
+                requested: Cell::new(false),
+                parked: Cell::new(false),
+                ping: frame_ping,
+            }),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             xcb: xcb.clone(),
             x_window,
@@ -1259,6 +1293,7 @@ impl X11WindowStatePtr {
             if state.edge_constraints != edges {
                 state.edge_constraints = edges;
                 state.redraw_requested = true;
+                self.demand.request();
             }
         } else {
             log::error!("Failed to parse GTK_EDGE_CONSTRAINTS");
@@ -1341,6 +1376,7 @@ impl X11WindowStatePtr {
 
     pub(super) fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
+        self.demand.request();
     }
 
     pub(crate) fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
@@ -1901,6 +1937,7 @@ impl PlatformWindow for X11Window {
         state.background_appearance = background_appearance;
         state.update_transparency();
         state.redraw_requested = true;
+        self.0.demand.request();
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
@@ -1972,6 +2009,15 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow().wm_state.fullscreen
     }
 
+    fn schedule_frame(&self) {
+        self.0.demand.request();
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let demand = self.0.demand.clone();
+        Some(Rc::new(move || demand.request()))
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.callbacks.borrow_mut().request_frame = Some(callback);
     }
@@ -2033,6 +2079,8 @@ impl PlatformWindow for X11Window {
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
+        // Keeps the timer for one more tick, which also serves a redraw asked for here.
+        self.0.demand.request();
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;
         let Some(renderer) = &mut inner.renderer else {
