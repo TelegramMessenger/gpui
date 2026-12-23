@@ -9,7 +9,9 @@ use gpui::{
 };
 use wasm_bindgen::prelude::*;
 
-use crate::event_translation::{is_modifier_only_key, keystroke_modifiers, wheel_delta};
+use crate::event_translation::{
+    input_element_repeats_key, is_modifier_only_key, keystroke_modifiers, wheel_delta,
+};
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
 
@@ -697,6 +699,7 @@ impl WebWindowInner {
                 return;
             }
 
+            let repeats_in_element = input_element_repeats_key(&key);
             let keystroke = Keystroke {
                 modifiers: keystroke_modifiers(&key, modifiers),
                 key,
@@ -732,6 +735,9 @@ impl WebWindowInner {
                 // side-effects for the same keystroke (space scrolling the
                 // page, quick-find, etc.). Everything not handled above falls
                 // through so browser shortcuts keep their defaults.
+                event.prevent_default();
+            }
+            if repeats_in_element {
                 event.prevent_default();
             }
             this.schedule_ime_mirror_sync();

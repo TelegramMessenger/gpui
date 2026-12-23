@@ -73,6 +73,14 @@ pub(crate) fn is_modifier_only_key(key: &str) -> bool {
     )
 }
 
+/// Whether the hidden input element would send a key to GPUI a second time if a key press
+/// that was already dispatched kept its default action.
+pub(crate) fn input_element_repeats_key(key: &str) -> bool {
+    // The element turns `Enter` into a line break, and `beforeinput` dispatches that as `enter`
+    // without the modifiers.
+    key == "enter"
+}
+
 /// The CSS `cursor` value for a GPUI cursor style.
 pub(crate) fn css_cursor(style: CursorStyle) -> &'static str {
     match style {
@@ -238,6 +246,17 @@ mod tests {
         }
         for key in ["a", "enter", "@"] {
             assert!(!is_modifier_only_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_dispatched_enter_does_not_reach_the_input_element() {
+        // The element would turn it into a line break, which `beforeinput` dispatches as
+        // another `enter`.
+        assert!(input_element_repeats_key("enter"));
+        // The element's default editing is how unbound editing keys work.
+        for key in ["backspace", "delete", "left", "tab", "space", "a"] {
+            assert!(!input_element_repeats_key(key), "{key}");
         }
     }
 
