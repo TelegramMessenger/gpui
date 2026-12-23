@@ -3060,13 +3060,14 @@ impl WgpuRenderer {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface_config.alpha_mode = alpha_mode;
+        if let Some(mode) = config.preferred_present_mode {
+            self.surface_config.present_mode = mode;
+        }
         if let Some(shared) = &self.context
             && let Some(context) = shared.borrow().as_ref()
         {
-            self.surface_config.usage = surface_usage(&surface.get_capabilities(&context.adapter));
-        }
-        if let Some(mode) = config.preferred_present_mode {
-            self.surface_config.present_mode = mode;
+            let capabilities = surface.get_capabilities(&context.adapter);
+            fit_surface_config(&mut self.surface_config, &capabilities);
         }
 
         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
@@ -3806,6 +3807,19 @@ trait FrameQueries {
 /// Backdrop effects copy the frame, which not every surface allows.
 fn surface_usage(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::TextureUsages {
     wgpu::TextureUsages::RENDER_ATTACHMENT | (capabilities.usages & wgpu::TextureUsages::COPY_SRC)
+}
+
+/// Adapts the configuration of a replaced surface to the `capabilities` of the new one.
+#[cfg(not(target_family = "wasm"))]
+fn fit_surface_config(
+    config: &mut wgpu::SurfaceConfiguration,
+    capabilities: &wgpu::SurfaceCapabilities,
+) {
+    config.usage = surface_usage(capabilities);
+    if !capabilities.present_modes.contains(&config.present_mode) {
+        // Every surface supports this mode.
+        config.present_mode = wgpu::PresentMode::Fifo;
+    }
 }
 
 fn instance_range(range: Range<usize>) -> Range<u32> {
@@ -4682,6 +4696,36 @@ mod tests {
                 view: Bgra8UnormSrgb,
             })
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_replaced_surface_is_configured_with_a_present_mode_it_supports() {
+        use wgpu::PresentMode::{Fifo, Mailbox};
+
+        for (supported, expected) in [(vec![Fifo], Fifo), (vec![Fifo, Mailbox], Mailbox)] {
+            let mut config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                color_space: wgpu::SurfaceColorSpace::Auto,
+                width: 1,
+                height: 1,
+                present_mode: Mailbox,
+                desired_maximum_frame_latency: 2,
+                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                view_formats: Vec::new(),
+            };
+            let capabilities = wgpu::SurfaceCapabilities {
+                present_modes: supported,
+                ..Default::default()
+            };
+            super::fit_surface_config(&mut config, &capabilities);
+            assert_eq!(
+                config.present_mode, expected,
+                "with {:?}",
+                capabilities.present_modes
+            );
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
