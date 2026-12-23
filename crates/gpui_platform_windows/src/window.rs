@@ -4776,6 +4776,70 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn every_quick_title_bar_press_reaches_the_app() -> anyhow::Result<()> {
+        use gpui::{DispatchEventResult, MouseButton, PlatformInput};
+        use std::{cell::RefCell, rc::Rc};
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::WindowsAndMessaging::{
+                HTCAPTION, SendMessageW, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP,
+                WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
+            },
+        };
+
+        let events = with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let events = Rc::new(RefCell::new(Vec::new()));
+            inner.state.callbacks.input.set(Some(Box::new({
+                let events = events.clone();
+                move |event| {
+                    match event {
+                        PlatformInput::MouseDown(event) => {
+                            events.borrow_mut().push(("down", event.button))
+                        }
+                        PlatformInput::MouseUp(event) => {
+                            events.borrow_mut().push(("up", event.button))
+                        }
+                        _ => {}
+                    }
+                    // Taking the event keeps the window menu closed.
+                    DispatchEventResult {
+                        propagate: false,
+                        default_prevented: true,
+                    }
+                }
+            })));
+            // Windows reports the second of two quick presses as a double click.
+            for message in [
+                WM_NCRBUTTONDOWN,
+                WM_NCRBUTTONUP,
+                WM_NCRBUTTONDBLCLK,
+                WM_NCRBUTTONUP,
+                WM_NCMBUTTONDOWN,
+                WM_NCMBUTTONUP,
+                WM_NCMBUTTONDBLCLK,
+                WM_NCMBUTTONUP,
+            ] {
+                // SAFETY: These mouse messages carry coordinates, not pointers.
+                unsafe { SendMessageW(hwnd, message, Some(WPARAM(HTCAPTION as usize)), None) };
+            }
+            events.take()
+        })?;
+        let click = |button| [("down", button), ("up", button)];
+        assert_eq!(
+            events,
+            [
+                click(MouseButton::Right),
+                click(MouseButton::Right),
+                click(MouseButton::Middle),
+                click(MouseButton::Middle),
+            ]
+            .concat()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn custom_caption_requests_the_window_menu_at_the_release_point() -> anyhow::Result<()> {
         use crate::messages::WM_GPUI_SHOW_WINDOW_MENU;
         use crate::util::HiLoWord;

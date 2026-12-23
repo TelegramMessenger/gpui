@@ -99,10 +99,10 @@ impl WindowsWindowInner {
             WM_NCLBUTTONDBLCLK | WM_NCLBUTTONDOWN => {
                 self.handle_nc_mouse_down_msg(handle, MouseButton::Left, wparam, lparam)
             }
-            WM_NCRBUTTONDOWN => {
+            WM_NCRBUTTONDBLCLK | WM_NCRBUTTONDOWN => {
                 self.handle_nc_mouse_down_msg(handle, MouseButton::Right, wparam, lparam)
             }
-            WM_NCMBUTTONDOWN => {
+            WM_NCMBUTTONDBLCLK | WM_NCMBUTTONDOWN => {
                 self.handle_nc_mouse_down_msg(handle, MouseButton::Middle, wparam, lparam)
             }
             WM_NCLBUTTONUP => {
