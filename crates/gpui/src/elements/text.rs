@@ -1361,10 +1361,22 @@ struct InteractiveTextClickEvent {
     mouse_up_index: usize,
 }
 
+#[derive(Clone, Copy)]
+struct InteractiveTextPress {
+    index: usize,
+    generation: Option<u64>,
+}
+
+impl InteractiveTextPress {
+    fn is_current(self, window: &Window) -> bool {
+        self.generation == window.button_press_generation(MouseButton::Left)
+    }
+}
+
 #[doc(hidden)]
 #[derive(Default)]
 pub struct InteractiveTextState {
-    mouse_down_index: Rc<Cell<Option<usize>>>,
+    mouse_down: Rc<Cell<Option<InteractiveTextPress>>>,
     hovered_index: Rc<Cell<Option<usize>>>,
     active_tooltip: Rc<RefCell<Option<ActiveTooltip>>>,
     long_press_tooltip_active: Rc<Cell<bool>>,
@@ -1525,7 +1537,7 @@ impl Element for InteractiveText {
                     window.on_mouse_event({
                         let hitbox = hitbox.clone();
                         let text_layout = text_layout.clone();
-                        let mouse_down = interactive_state.mouse_down_index.clone();
+                        let mouse_down = interactive_state.mouse_down.clone();
                         move |event: &MouseDownEvent, phase, window, _| {
                             if phase == DispatchPhase::Bubble
                                 && event.button == MouseButton::Left
@@ -1533,7 +1545,10 @@ impl Element for InteractiveText {
                                 && let Some(index) =
                                     text_layout.source_index_for_position(event.position)
                             {
-                                mouse_down.set(Some(index));
+                                mouse_down.set(Some(InteractiveTextPress {
+                                    index,
+                                    generation: window.button_press_generation(event.button),
+                                }));
                                 window.refresh();
                             }
                         }
@@ -1542,7 +1557,7 @@ impl Element for InteractiveText {
                     window.on_mouse_event({
                         let hitbox = hitbox.clone();
                         let text_layout = text_layout.clone();
-                        let mouse_down = interactive_state.mouse_down_index.clone();
+                        let mouse_down = interactive_state.mouse_down.clone();
                         let clickable_ranges = mem::take(&mut self.clickable_ranges);
                         let mut captured_mouse_down = None;
                         move |event: &MouseUpEvent, phase, window, cx| {
@@ -1554,7 +1569,11 @@ impl Element for InteractiveText {
                                 DispatchPhase::Capture => {
                                     let press = mouse_down.take();
                                     // A drop handler can consume the drag during bubbling.
-                                    captured_mouse_down = press.filter(|_| !cx.has_active_drag());
+                                    captured_mouse_down = press
+                                        .filter(|press| {
+                                            press.is_current(window) && !cx.has_active_drag()
+                                        })
+                                        .map(|press| press.index);
                                     if press.is_some() {
                                         window.refresh();
                                     }
@@ -1648,11 +1667,20 @@ impl Element for InteractiveText {
                         }
                     });
 
+                    let is_pressed = {
+                        let mouse_down = interactive_state.mouse_down.clone();
+                        move |window: &Window| {
+                            mouse_down
+                                .get()
+                                .is_some_and(|press| press.is_current(window))
+                        }
+                    };
+
                     // This is called during prepaint, before the window's hit test is updated,
                     // so test the hitboxes of this frame.
                     let check_is_hovered_during_prepaint = Rc::new({
                         let tooltip_source = interactive_state.tooltip_source.clone();
-                        let pending_mouse_down = interactive_state.mouse_down_index.clone();
+                        let is_pressed = is_pressed.clone();
                         move |window: &Window| {
                             let position = window.mouse_position();
                             tooltip_source.borrow().as_ref().is_some_and(
@@ -1660,20 +1688,19 @@ impl Element for InteractiveText {
                                     hitbox_id.is_hovered_at(position, window)
                                         && text_layout.index_for_position(position).is_ok()
                                 },
-                            ) && pending_mouse_down.get().is_none()
+                            ) && !is_pressed(window)
                         }
                     });
 
                     let check_is_hovered = Rc::new({
                         let hitbox = hitbox.clone();
                         let text_layout = text_layout.clone();
-                        let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
                             text_layout
                                 .index_for_position(window.mouse_position())
                                 .is_ok()
                                 && hitbox.is_hovered(window)
-                                && pending_mouse_down.get().is_none()
+                                && !is_pressed(window)
                         }
                     });
 
@@ -3143,6 +3170,71 @@ mod tests {
             up(window, cx, first, MouseButton::Left);
             assert_eq!(*links.clicks.borrow(), [0]);
         });
+    }
+
+    #[crate::test]
+    fn interactive_text_ignores_a_press_after_a_missed_release(cx: &mut TestAppContext) {
+        with_links(cx, |links, window, cx| {
+            let first = links.at(1);
+            let outside = point(px(5.), px(200.));
+            for repaint in [false, true] {
+                down(window, cx, first, MouseButton::Left);
+                if repaint {
+                    window.dispatch_mouse_move(outside, cx);
+                    window.draw(cx).clear(cx);
+                }
+                down(window, cx, outside, MouseButton::Left);
+                up(window, cx, first, MouseButton::Left);
+            }
+            let second = links.at(11);
+            down(window, cx, second, MouseButton::Left);
+            up(window, cx, second, MouseButton::Left);
+            assert_eq!(*links.clicks.borrow(), [1]);
+        });
+    }
+
+    #[crate::test]
+    fn interactive_text_shows_tooltips_again_after_a_missed_release(cx: &mut TestAppContext) {
+        use crate::InteractiveElement as _;
+
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                div().size(px(20.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        struct Links(TextLayout);
+
+        impl Render for Links {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let text = StyledText::new("first and second");
+                self.0 = text.layout().clone();
+                InteractiveText::new("links", text)
+                    .on_click(vec![0..5, 10..16], |_, _, _| {})
+                    .tooltip(|_, _, cx| Some(cx.new(|_| Tooltip).into()))
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| Links(TextLayout::default()));
+        let link = view.read_with(cx, |view, _| {
+            view.0.position_for_index(1).unwrap() + point(px(1.), px(1.))
+        });
+        let wait = |cx: &mut crate::VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+        cx.simulate_mouse_down(link, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(link, MouseButton::Left, Default::default());
+        wait(cx);
+        assert!(cx.debug_bounds("tooltip").is_none());
+
+        cx.simulate_mouse_move(point(px(5.), px(200.)), None, Default::default());
+        cx.simulate_mouse_move(link, None, Default::default());
+        wait(cx);
+        assert!(cx.debug_bounds("tooltip").is_some());
     }
 
     #[crate::test]
