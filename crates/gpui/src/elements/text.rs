@@ -2412,6 +2412,40 @@ mod tests {
     }
 
     #[crate::test]
+    fn hard_lines_size_the_ellipsis_in_their_own_fonts(cx: &mut TestAppContext) {
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            Arc::new(TestTextSystem::default()),
+        );
+        let window = cx.add_empty_window();
+        for (overflow, expected) in [
+            (TextOverflow::Truncate("…".into()), "abcdef…"),
+            (TextOverflow::TruncateStart("…".into()), "…efghij"),
+            (TextOverflow::TruncateMiddle("…".into()), "abcd…ij"),
+        ] {
+            for (source, wide, expected) in [
+                ("abcdefghij\nX", 11..12, format!("{expected}\nX")),
+                ("X\nabcdefghij", 0..1, format!("X\n{expected}")),
+            ] {
+                let text =
+                    StyledText::new(source).with_font_family_overrides([(wide, "Override".into())]);
+                let layout = text.layout().clone();
+                window.draw(point(px(0.), px(0.)), size(px(90.), px(100.)), |_, _| {
+                    div()
+                        .w_full()
+                        .text_size(px(20.))
+                        .whitespace_nowrap()
+                        .text_overflow(overflow.clone())
+                        .child(text)
+                });
+                assert_eq!(layout.text(), expected.as_str(), "{source:?}");
+            }
+        }
+        cx.quit();
+    }
+
+    #[crate::test]
     fn text_layout_maps_byte_offsets_across_hard_lines(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         let origin = point(px(13.), px(23.));

@@ -390,7 +390,8 @@ impl LineWrapper {
         truncate_from: TruncateFrom,
     ) -> Option<Range<usize>> {
         let mut width = px(0.);
-        let suffix_width = self.affix_width(truncation_affix, fonts);
+        let suffix_width =
+            self.line_affix_width(truncation_affix, fonts, line_start..line_start + line.len());
         let mut truncate_ix = 0;
 
         match truncate_from {
@@ -838,6 +839,29 @@ impl LineWrapper {
             fonts.runs.push((end, wrapper_ix));
         }
         fonts
+    }
+
+    fn line_affix_width(
+        &mut self,
+        affix: &str,
+        fonts: &mut RunFonts,
+        line: Range<usize>,
+    ) -> Pixels {
+        if line.start == 0 && fonts.runs.last().is_none_or(|&(end, _)| end <= line.end) {
+            return self.affix_width(affix, fonts);
+        }
+        let first = fonts.runs.partition_point(|&(end, _)| end <= line.start);
+        let mut width = Pixels::ZERO;
+        for &(end, wrapper) in &fonts.runs[first..] {
+            width = width.max(match wrapper {
+                Some(ix) => fonts.wrappers[ix].width_for_text(affix),
+                None => self.width_for_text(affix),
+            });
+            if end >= line.end {
+                break;
+            }
+        }
+        width
     }
 
     /// The affix takes the font of the run at the cut, so make room for the widest one.
