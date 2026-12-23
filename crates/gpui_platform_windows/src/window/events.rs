@@ -1430,6 +1430,13 @@ impl WindowsWindowInner {
                         .caption_button_press
                         .set(CaptionButtonPress::AppHandled);
                 }
+                if !captured && button == MouseButton::Left && self.hide_title_bar {
+                    // `DefWindowProc` never sees this press. Capture the mouse as for a
+                    // client press, or a drag from the title bar loses its moves and
+                    // release once the pointer leaves the window.
+                    // SAFETY: The receiving HWND belongs to this UI thread.
+                    unsafe { SetCapture(handle) };
+                }
                 return Some(0);
             }
         }
