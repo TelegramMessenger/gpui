@@ -11,12 +11,19 @@ use gpui::{
     BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
     SystemNotificationResponse, Task,
 };
+use notify_rust::Hint;
 
 /// The XDG action key invoked when the user activates the notification body
 /// rather than a specific action button.
 const DEFAULT_ACTION: &str = "default";
 
 type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
+
+/// The values given to `App::set_app_identity`.
+pub(crate) struct AppIdentity {
+    pub(crate) identifier: String,
+    pub(crate) name: String,
+}
 
 pub(crate) struct SystemNotificationState {
     response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
@@ -39,24 +46,16 @@ impl SystemNotificationState {
     pub(crate) fn show(
         &self,
         executor: &BackgroundExecutor,
-        app_name: Option<&str>,
+        app_identity: Option<&AppIdentity>,
         notification: SystemNotification,
     ) {
-        let mut builder = notify_rust::Notification::new();
-        if let Some(app_name) = app_name {
-            builder.appname(app_name);
-        }
-        builder
-            .summary(&notification.title)
-            .body(&notification.body)
-            .action(DEFAULT_ACTION, DEFAULT_ACTION);
+        let mut built = build_notification(app_identity, &notification);
         let mut action_ids = FxHashMap::default();
         for (index, action) in notification.actions.iter().enumerate() {
             let transport_id = format!("gpui-action-{index}");
-            builder.action(&transport_id, &action.label);
+            built.action(&transport_id, &action.label);
             action_ids.insert(transport_id, action.id.clone());
         }
-        let mut built = builder.finalize();
 
         let sender = self.response_sender.clone();
         let tag = notification.tag.clone();
@@ -128,6 +127,24 @@ impl SystemNotificationState {
     }
 }
 
+/// Builds everything but the caller's action buttons.
+fn build_notification(
+    app_identity: Option<&AppIdentity>,
+    notification: &SystemNotification,
+) -> notify_rust::Notification {
+    let mut built = notify_rust::Notification::new();
+    if let Some(AppIdentity { identifier, name }) = app_identity {
+        built
+            .appname(name)
+            .hint(Hint::DesktopEntry(identifier.clone()));
+    }
+    built
+        .summary(&notification.title)
+        .body(&notification.body)
+        .action(DEFAULT_ACTION, DEFAULT_ACTION);
+    built
+}
+
 /// Escapes `body` for servers that read it as markup, so that they show it as written.
 /// <https://specifications.freedesktop.org/notification/latest/markup.html>
 fn plain_body(body: &str, capabilities: &[String]) -> String {
@@ -166,6 +183,30 @@ mod tests {
             "Tom &amp;amp; Jerry &lt;b&gt;S01&lt;/b&gt; &lt;new"
         );
         assert_eq!(plain_body(body, &[plain]), body);
+    }
+
+    #[test]
+    fn notifications_name_the_desktop_entry_of_the_app() {
+        let notification = SystemNotification {
+            tag: "chat".into(),
+            title: "Alice".into(),
+            body: "Hello".into(),
+            actions: Vec::new(),
+        };
+        let identity = AppIdentity {
+            identifier: "com.example.Chat".to_string(),
+            name: "Chat".to_string(),
+        };
+
+        let built = build_notification(Some(&identity), &notification);
+        assert_eq!(built.appname, "Chat");
+        assert_eq!(
+            Vec::from_iter(built.hints),
+            [Hint::DesktopEntry("com.example.Chat".to_string())]
+        );
+
+        let built = build_notification(None, &notification);
+        assert!(built.hints.is_empty());
     }
 
     #[test]

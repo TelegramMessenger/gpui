@@ -29,6 +29,7 @@ use xkbcommon::xkb::{self, Keycode, Keysym, State};
 use crate::linux::{
     Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
     select_backend,
+    system_notifications::{AppIdentity, SystemNotificationState},
 };
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
@@ -93,8 +94,8 @@ pub(crate) struct LinuxCommon {
     pub(crate) text_scale_factor: f32,
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
-    app_name: Option<String>,
-    system_notifications: crate::linux::system_notifications::SystemNotificationState,
+    app_identity: Option<AppIdentity>,
+    system_notifications: SystemNotificationState,
     #[cfg_attr(
         not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))),
         allow(dead_code)
@@ -144,9 +145,8 @@ impl LinuxCommon {
             text_scale_factor: 1.0,
             callbacks,
             signal,
-            app_name: None,
-            system_notifications: crate::linux::system_notifications::SystemNotificationState::new(
-            ),
+            app_identity: None,
+            system_notifications: SystemNotificationState::new(),
             power_sender,
             #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
             power_event_listener: None,
@@ -964,15 +964,20 @@ impl Platform for LinuxPlatform {
         });
     }
 
-    fn set_app_identity(&self, _identifier: &str, name: &str) {
-        self.with_common(|common| common.app_name = Some(name.to_string()));
+    fn set_app_identity(&self, identifier: &str, name: &str) {
+        self.with_common(|common| {
+            common.app_identity = Some(AppIdentity {
+                identifier: identifier.to_string(),
+                name: name.to_string(),
+            });
+        });
     }
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         self.with_common(|common| {
             common.system_notifications.show(
                 &common.foreground_executor.background_executor(),
-                common.app_name.as_deref(),
+                common.app_identity.as_ref(),
                 notification,
             )
         });
