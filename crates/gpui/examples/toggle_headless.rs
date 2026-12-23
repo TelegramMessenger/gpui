@@ -300,9 +300,18 @@ fn main() {
                     cx.background_executor()
                         .timer(Duration::from_millis(25))
                         .await;
-                    while let Ok(command) = command_receiver.try_recv() {
-                        if let Err(error) = run_command(command, &todos, cx).await {
-                            println!("error: {error:#}");
+                    loop {
+                        match command_receiver.try_recv() {
+                            Ok(command) => {
+                                if let Err(error) = run_command(command, &todos, cx).await {
+                                    println!("error: {error:#}");
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                cx.update(|cx| cx.quit());
+                                return;
+                            }
                         }
                     }
                 }

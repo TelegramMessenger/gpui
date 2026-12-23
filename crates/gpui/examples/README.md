@@ -157,6 +157,7 @@ best starting point for new applications:
   display server in the process environment and opens the window; while headless,
   `open DISPLAY=:1` (or `WAYLAND_DISPLAY=… XDG_RUNTIME_DIR=…`) targets another one.
   `close` closes the window and returns to headless mode.
+  End input (Ctrl+D in a Linux terminal) to exit after queued commands finish.
 - `layer_shell` demonstrates Linux layer-shell windows.
 - `list_example` demonstrates bottom-aligned list state and scrollbar behavior.
 - `native_view` composites a live `WKWebView` into a GPUI window on macOS and
