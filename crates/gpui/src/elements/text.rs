@@ -1739,12 +1739,14 @@ impl Element for InteractiveText {
                         let is_pressed = is_pressed.clone();
                         move |window: &Window| {
                             let position = window.mouse_position();
-                            tooltip_source.borrow().as_ref().is_some_and(
-                                |(text_layout, hitbox_id)| {
-                                    hitbox_id.is_hovered_at(position, window)
-                                        && text_layout.index_for_position(position).is_ok()
-                                },
-                            ) && !is_pressed(window)
+                            !window.last_input_was_keyboard()
+                                && !is_pressed(window)
+                                && tooltip_source.borrow().as_ref().is_some_and(
+                                    |(text_layout, hitbox_id)| {
+                                        hitbox_id.is_hovered_at(position, window)
+                                            && text_layout.index_for_position(position).is_ok()
+                                    },
+                                )
                         }
                     });
 
@@ -2661,6 +2663,47 @@ mod tests {
         set_menu_open(cx, true);
         wait(cx);
         assert!(cx.debug_bounds("tooltip").is_none(), "shown over the menu");
+    }
+
+    #[crate::test]
+    fn interactive_text_tooltip_hides_after_a_key_press(cx: &mut TestAppContext) {
+        use crate::{AppContext as _, InteractiveElement as _};
+        use std::time::Duration;
+
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                InteractiveText::new("text", StyledText::new("some text"))
+                    .tooltip(|_, _, cx| Some(cx.new(|_| Tooltip).into()))
+            }
+        }
+
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                div().size(px(20.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        let wait = |cx: &mut crate::VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+
+        cx.simulate_mouse_move(point(px(2.), px(2.)), None, Default::default());
+        wait(cx);
+        assert!(cx.debug_bounds("tooltip").is_some());
+        cx.simulate_keystrokes("a");
+        let kept = cx.debug_bounds("tooltip").is_some();
+
+        cx.simulate_mouse_move(point(px(3.), px(2.)), None, Default::default());
+        cx.simulate_keystrokes("a");
+        wait(cx);
+        let shown = cx.debug_bounds("tooltip").is_some();
+        assert_eq!((kept, shown), (false, false));
     }
 
     #[crate::test]
