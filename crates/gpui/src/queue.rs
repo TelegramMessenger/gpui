@@ -18,6 +18,8 @@ struct PriorityQueues<T> {
     high_priority: VecDeque<T>,
     medium_priority: VecDeque<T>,
     low_priority: VecDeque<T>,
+    waiters: usize,
+    pending_wakes: usize,
 }
 
 impl<T> PriorityQueues<T> {
@@ -80,7 +82,14 @@ impl<T> PriorityQueueState<T> {
             Priority::Medium => queues.medium_priority.push_back(item),
             Priority::Low => queues.low_priority.push_back(item),
         };
-        self.condvar.notify_one();
+        let should_notify = queues.waiters > queues.pending_wakes;
+        if should_notify {
+            queues.pending_wakes += 1;
+        }
+        drop(queues);
+        if should_notify {
+            self.condvar.notify_one();
+        }
         Ok(())
     }
 
@@ -93,10 +102,13 @@ impl<T> PriorityQueueState<T> {
             if self.sender_count.load(std::sync::atomic::Ordering::Acquire) == 0 {
                 return Err(crate::queue::RecvError);
             }
+            queues.waiters += 1;
             queues = self
                 .condvar
                 .wait(queues)
                 .unwrap_or_else(PoisonError::into_inner);
+            queues.waiters -= 1;
+            queues.pending_wakes = queues.pending_wakes.saturating_sub(1);
         }
 
         Ok(queues)
@@ -169,17 +181,20 @@ impl<T> Drop for PriorityQueueSender<T> {
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         if previous == 1 {
             // A receiver checks the sender count and starts waiting under the queue lock,
-            // atomically. Acquiring that lock once, even with nothing to do under it,
-            // means any receiver that saw a live sender is already waiting, so the
-            // notification below reaches it; without this, a receiver between its check
-            // and its wait would miss the wake-up and block forever.
-            drop(
-                self.state
-                    .queues
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
-            self.state.condvar.notify_all();
+            // atomically. Acquiring that lock once means any receiver that saw a live sender
+            // has already incremented `waiters`, so skipping `notify_all` when `waiters == 0`
+            // cannot miss a blocking receiver.
+            let mut queues = self
+                .state
+                .queues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let should_notify = queues.waiters > 0;
+            queues.pending_wakes = queues.waiters;
+            drop(queues);
+            if should_notify {
+                self.state.condvar.notify_all();
+            }
         }
     }
 }
@@ -236,6 +251,8 @@ impl<T> PriorityQueueReceiver<T> {
                 high_priority: VecDeque::new(),
                 medium_priority: VecDeque::new(),
                 low_priority: VecDeque::new(),
+                waiters: 0,
+                pending_wakes: 0,
             }),
             condvar: Condvar::new(),
             receiver_count: AtomicUsize::new(1),
@@ -643,5 +660,109 @@ mod tests {
         tx.send(Priority::High, 3).unwrap();
         assert_eq!(rx.pop().unwrap(), 3);
         assert_eq!(rx.pop().unwrap(), 1);
+    }
+
+    #[test]
+    fn waiter_tracking_wakes_blocked_receivers_across_bursts_and_disconnect() {
+        fn wait_for_waiters<T>(sender: &PriorityQueueSender<T>, expected: usize) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                {
+                    let queues = sender.state.queues.lock().unwrap();
+                    if queues.waiters == expected && queues.pending_wakes == 0 && queues.is_empty()
+                    {
+                        return;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {expected} parked receivers"
+                );
+                std::thread::yield_now();
+            }
+        }
+
+        const WORKERS: usize = 4;
+        const BURST: usize = 64;
+
+        // Non-blocking use leaves waiter counters at zero and still drains after sender drop.
+        {
+            let (sender, mut receiver) = PriorityQueueReceiver::new();
+            sender.send(Priority::Medium, 1u32).unwrap();
+            sender.spin_send(Priority::High, 2u32).unwrap();
+            {
+                let queues = sender.state.queues.lock().unwrap();
+                assert_eq!(queues.waiters, 0);
+                assert_eq!(queues.pending_wakes, 0);
+            }
+            drop(sender);
+            let mut drained = Vec::new();
+            while let Ok(Some(item)) = receiver.try_pop() {
+                drained.push(item);
+            }
+            drained.sort_unstable();
+            assert_eq!(drained, [1, 2]);
+            assert!(matches!(receiver.try_pop(), Err(RecvError)));
+        }
+
+        // Blocked workers wake for single items, spin_send, bursts larger than the worker count,
+        // and final sender drop without losing any wake-up or leaking waiter counts.
+        let (sender, receiver) = PriorityQueueReceiver::<usize>::new();
+        let (item_tx, item_rx) = std::sync::mpsc::channel();
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                let mut rx = receiver.clone();
+                let item_tx = item_tx.clone();
+                std::thread::spawn(move || {
+                    while let Ok(item) = rx.pop() {
+                        item_tx.send(item).unwrap();
+                    }
+                })
+            })
+            .collect();
+        drop(receiver);
+
+        wait_for_waiters(&sender, WORKERS);
+
+        sender.send(Priority::High, 1000).unwrap();
+        sender.spin_send(Priority::Low, 1001).unwrap();
+        let mut pair = [
+            item_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("first blocked worker should wake"),
+            item_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("second blocked worker should wake"),
+        ];
+        pair.sort_unstable();
+        assert_eq!(pair, [1000, 1001]);
+
+        wait_for_waiters(&sender, WORKERS);
+
+        let priorities = [Priority::High, Priority::Medium, Priority::Low];
+        for i in 0..BURST {
+            sender.send(priorities[i % priorities.len()], i).unwrap();
+        }
+        let mut received = Vec::with_capacity(BURST);
+        for _ in 0..BURST {
+            received.push(
+                item_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("burst item should wake and be delivered"),
+            );
+        }
+        received.sort_unstable();
+        assert_eq!(received, (0..BURST).collect::<Vec<_>>());
+
+        wait_for_waiters(&sender, WORKERS);
+
+        let state = Arc::clone(&sender.state);
+        drop(sender);
+        for worker in workers {
+            worker.join().expect("worker should exit on sender drop");
+        }
+        let queues = state.queues.lock().unwrap();
+        assert_eq!(queues.waiters, 0);
+        assert_eq!(queues.pending_wakes, 0);
     }
 }
