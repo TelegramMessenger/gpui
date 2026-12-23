@@ -1414,15 +1414,115 @@ fn compose_state_from_env(
 
 #[cfg(any(feature = "x11", feature = "wayland"))]
 pub(super) fn is_utf8_plain_text(mime_type: &str) -> bool {
-    let Some((media_type, parameter)) = mime_type.split_once(';') else {
+    const OWS: [char; 2] = [' ', '\t'];
+
+    let Some((media_type, mut rest)) = mime_type.split_once(';') else {
         return false;
     };
-    let parameter = parameter.trim_matches([' ', '\t']);
-    media_type
-        .trim_matches([' ', '\t'])
+    if !media_type
+        .trim_matches(OWS)
         .eq_ignore_ascii_case("text/plain")
-        && (parameter.eq_ignore_ascii_case("charset=utf-8")
-            || parameter.eq_ignore_ascii_case("charset=\"utf-8\""))
+    {
+        return false;
+    }
+
+    let mut has_utf8_charset = false;
+    loop {
+        rest = rest.trim_start_matches(OWS);
+        if rest.is_empty() {
+            return has_utf8_charset;
+        }
+        if let Some(after_semicolon) = rest.strip_prefix(';') {
+            rest = after_semicolon;
+            continue;
+        }
+
+        let Some(eq_index) = rest.find(['=', ';']) else {
+            return false;
+        };
+        if rest.as_bytes()[eq_index] != b'=' {
+            return false;
+        }
+        let name = rest[..eq_index].trim_end_matches(OWS);
+        if !is_mime_token(name) {
+            return false;
+        }
+        rest = rest[eq_index + 1..].trim_start_matches(OWS);
+
+        let is_charset = name.eq_ignore_ascii_case("charset");
+        let is_utf8_value = if let Some(after_quote) = rest.strip_prefix('"') {
+            let Some((raw_value, after_closing_quote)) = parse_quoted_string(after_quote) else {
+                return false;
+            };
+            rest = after_closing_quote.trim_start_matches(OWS);
+            if !rest.is_empty() {
+                let Some(after_semicolon) = rest.strip_prefix(';') else {
+                    return false;
+                };
+                rest = after_semicolon;
+            }
+            is_charset && quoted_value_eq_ignore_ascii_case(raw_value, "utf-8")
+        } else {
+            let (raw_value, next_rest) = rest.split_once(';').unwrap_or((rest, ""));
+            rest = next_rest;
+            let value = raw_value.trim_end_matches(OWS);
+            if !is_mime_token(value) {
+                return false;
+            }
+            is_charset && value.eq_ignore_ascii_case("utf-8")
+        };
+
+        if is_charset {
+            if has_utf8_charset || !is_utf8_value {
+                return false;
+            }
+            has_utf8_charset = true;
+        }
+    }
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
+fn is_mime_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(&byte))
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
+fn parse_quoted_string(input: &str) -> Option<(&str, &str)> {
+    let mut escaped = false;
+    for (index, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some((&input[..index], &input[index + 1..]));
+        }
+    }
+    None
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
+fn quoted_value_eq_ignore_ascii_case(raw_value: &str, expected: &str) -> bool {
+    let mut expected_bytes = expected.bytes();
+    let mut escaped = false;
+    for ch in raw_value.chars() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        let Some(expected_byte) = expected_bytes.next() else {
+            return false;
+        };
+        if !ch.is_ascii() || !(ch as u8).eq_ignore_ascii_case(&expected_byte) {
+            return false;
+        }
+    }
+    !escaped && expected_bytes.next().is_none()
 }
 
 #[cfg(any(feature = "x11", feature = "wayland"))]
@@ -2491,6 +2591,72 @@ mod tests {
             paths_from_uri_list(uri_list).as_slice(),
             [PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/c.txt")]
         );
+    }
+
+    #[cfg(any(feature = "x11", feature = "wayland"))]
+    #[test]
+    fn is_utf8_plain_text_accepts_valid_mime_parameters() {
+        for mime_type in [
+            "text/plain;charset=utf-8",
+            "text/plain; charset=UTF-8",
+            "Text/Plain; Charset=\"utf-8\"",
+            " text/plain ; charset=utf-8 ",
+            "\tTEXT/PLAIN\t;\tcharset\t=\t\"UTF-8\"\t",
+            "text/plain; charset=utf-8; format=flowed",
+            "text/plain; format=flowed; charset=utf-8",
+            "text/plain; charset=\"utf-8\"; delsp=yes",
+            "text/plain; charset = utf-8",
+            "text/plain; charset = \"utf-8\"",
+            "text/plain; charset=utf-8;",
+            "text/plain;; charset=utf-8; ; format=flowed;",
+            "text/plain; note=\"a;b\"; charset=utf-8",
+            "text/plain; note=\"a\\\"b;c\"; charset=utf-8",
+            "text/plain; note=\"a\\\\\"; charset=utf-8",
+            "text/plain; note=\"\"; charset=utf-8",
+            "text/plain; charset=\"utf\\-8\"",
+        ] {
+            assert!(
+                is_utf8_plain_text(mime_type),
+                "expected true for {mime_type:?}"
+            );
+        }
+    }
+
+    #[cfg(any(feature = "x11", feature = "wayland"))]
+    #[test]
+    fn is_utf8_plain_text_rejects_invalid_or_non_utf8_mime_types() {
+        for mime_type in [
+            "text/plain",
+            "text/plain;",
+            "text/plain; ;",
+            "text/html; charset=utf-8",
+            "text/plain; charset=utf-8-sig",
+            "text/plain; charset=\"utf-8-sig\"",
+            "text/plain; charset=latin1",
+            "text/plain; charset=\" utf-8 \"",
+            "text/plain; x=charset=utf-8",
+            "text/plain; note=\"a; charset=utf-8\"",
+            "text/plain; note=\"a\\\"; charset=utf-8\"",
+            "text/plain; note=\"a\\\"; charset=utf-8",
+            "text/plain; charset=\"utf-8",
+            "text/plain; charset=\"utf-8\\\"",
+            "text/plain; charset=\"utf-8\\\\\"",
+            "text/plain; charset=utf-8; note=\"unclosed",
+            "text/plain; charset=\"utf-8\"extra",
+            "text/plain; note=\"a;b\"extra; charset=utf-8",
+            "text/plain; charset=utf-8; charset=latin1",
+            "text/plain; charset=latin1; charset=utf-8",
+            "text/plain; charset=utf-8; charset=utf-8",
+            "text/plain; charset=",
+            "text/plain; broken; charset=utf-8",
+            "text/plain; =utf-8; charset=utf-8",
+            "text/plain; charset=utf-8\n",
+        ] {
+            assert!(
+                !is_utf8_plain_text(mime_type),
+                "expected false for {mime_type:?}"
+            );
+        }
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
