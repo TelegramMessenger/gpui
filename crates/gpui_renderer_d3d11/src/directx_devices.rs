@@ -15,8 +15,8 @@ use windows::Win32::{
             ID3D11Device, ID3D11DeviceContext,
         },
         Dxgi::{
-            CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-            IDXGIAdapter1, IDXGIFactory6,
+            CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
+            DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory6,
         },
     },
 };
@@ -82,6 +82,17 @@ pub(crate) fn max_texture_dimension(device: &ID3D11Device) -> u32 {
     } else {
         8192
     }
+}
+
+/// Whether Direct3D draws on the processor with this adapter.
+///
+/// Without a display driver that renders, as in many virtual machines, the primary adapter is the
+/// Microsoft Basic Render Driver. DXGI flags that driver as software only where it has no outputs:
+/// <https://learn.microsoft.com/windows/win32/direct3ddxgi/d3d10-graphics-programming-guide-dxgi>.
+pub(crate) fn is_software_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    const BASIC_RENDER_DRIVER: (u32, u32) = (0x1414, 0x8c);
+    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        || (desc.VendorId, desc.DeviceId) == BASIC_RENDER_DRIVER
 }
 
 #[inline]
@@ -202,5 +213,26 @@ fn get_device(
         Err(anyhow::anyhow!(
             "Required feature StructuredBuffer is not supported by GPU/driver"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_basic_render_driver_is_software_with_and_without_outputs() {
+        let adapter = |vendor, device, flags: i32| DXGI_ADAPTER_DESC1 {
+            VendorId: vendor,
+            DeviceId: device,
+            Flags: flags as u32,
+            ..Default::default()
+        };
+        let render_only = adapter(0x1414, 0x8c, DXGI_ADAPTER_FLAG_SOFTWARE.0);
+        let primary_without_gpu = adapter(0x1414, 0x8c, 0);
+        let gpu = adapter(0x10de, 0x1f95, 0);
+        assert!(is_software_adapter(&render_only));
+        assert!(is_software_adapter(&primary_without_gpu));
+        assert!(!is_software_adapter(&gpu));
     }
 }
