@@ -882,7 +882,9 @@ impl TaffyLayoutEngine {
         let outer_origin = self.absolute_layout(id, scale_factor).outer_origin;
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
         // Округляем края после применения обоих отступов, как для обычного дочернего элемента.
-        let insets = layout.padding + layout.border;
+        let mut insets = layout.padding + layout.border;
+        insets.right += layout.scrollbar_size.width;
+        insets.bottom += layout.scrollbar_size.height;
         let origin = outer_origin
             + Point {
                 x: insets.left,

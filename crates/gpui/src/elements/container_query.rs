@@ -195,8 +195,8 @@ impl Styled for ContainerQuery {
 mod tests {
     use super::ContainerQuery;
     use crate::{
-        Bounds, ScaledPixels, TestAppContext, black, canvas, container_query, div, point,
-        prelude::*, px, red, relative, rems, size,
+        Bounds, Overflow, ScaledPixels, TestAppContext, Window, black, canvas, container_query,
+        div, point, prelude::*, px, red, relative, rems, size,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -277,6 +277,67 @@ mod tests {
             Some(Bounds::new(point(px(6.), px(12.)), size(px(38.), px(36.))))
         );
         assert_eq!(queried_size.get(), Some(size(px(38.), px(36.))));
+    }
+
+    #[gpui::test]
+    fn query_reserves_the_scrollbar_gutter_when_resizing(cx: &mut TestAppContext) {
+        struct ResponsivePanel;
+
+        impl Render for ResponsivePanel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut query = container_query(|available, _, _| {
+                    let card = || div().h(px(20.)).bg(black());
+                    let content = div().size_full().gap(px(8.));
+                    let content = if available.width < px(312.) {
+                        content.flex().flex_col()
+                    } else {
+                        content.grid().grid_cols(2)
+                    };
+                    content
+                        .debug_selector(|| "panel content".into())
+                        .child(card())
+                        .child(card().debug_selector(|| "second card".into()))
+                })
+                .size_auto()
+                .m(px(3.))
+                .p(px(8.))
+                .border_2()
+                .border_color(red())
+                .scrollbar_width(px(18.));
+                query.style().overflow.y = Some(Overflow::Scroll);
+
+                div()
+                    .grid()
+                    .grid_cols(1)
+                    .grid_rows(1)
+                    .p(px(4.))
+                    .child(query)
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| ResponsivePanel);
+        for (window_width, content_width, card_x, card_y) in [
+            (362., 310., 17., 45.),
+            (366., 314., 178., 17.),
+            (362., 310., 17., 45.),
+        ] {
+            cx.simulate_resize(size(px(window_width), px(120.)));
+            cx.run_until_parked();
+
+            assert_eq!(
+                cx.debug_bounds("panel content"),
+                Some(Bounds::new(
+                    point(px(17.), px(17.)),
+                    size(px(content_width), px(86.))
+                )),
+                "window width {window_width}"
+            );
+            assert_eq!(
+                cx.debug_bounds("second card").map(|bounds| bounds.origin),
+                Some(point(px(card_x), px(card_y))),
+                "window width {window_width}"
+            );
+        }
     }
 
     #[gpui::test]
