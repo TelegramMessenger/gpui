@@ -78,7 +78,8 @@ cargo run --example uniform_list
 - `move_entity_between_windows`: display the same view in another window.
 - `set_menus`: connect application menus to actions.
 - `system_notifications`: post, replace, and dismiss OS notifications.
-- `layer_shell`: open a layer-shell surface on a compatible Linux compositor.
+- `layer_shell`: open a layer-shell surface on Linux or FreeBSD. Requires the
+  `wayland` feature and a Wayland compositor that supports layer shell.
 - `toggle_headless`: attach and detach a Linux display without dropping app
   state.
 - `native_view`: embed a native web view in a macOS window.
