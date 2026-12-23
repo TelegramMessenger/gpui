@@ -1,4 +1,4 @@
-use std::ops::Deref;
+use std::{cmp::Reverse, ops::Deref};
 
 use skrifa::{
     FontRef, Tag,
@@ -115,11 +115,15 @@ impl FontFaceInfo {
             ColorBitmapSupport::NotDrawn => (None, None, None),
         };
         let cbdt = read::<Cbdt>(cbdt.as_deref()).zip(read::<Cblc>(cblc.as_deref()));
-        let strike = sbix
+        let mut strikes = Vec::new();
+        if let Some(sbix) = sbix
             .as_deref()
             .and_then(|data| Sbix::read(data.into(), count.into()).ok())
-            .and_then(|sbix| sbix.strikes().iter().flatten().max_by_key(Strike::ppem));
-        if layers.is_none() && strike.is_none() && cbdt.is_none() {
+        {
+            strikes.extend(sbix.strikes().iter().flatten());
+            strikes.sort_by_key(|strike| Reverse(strike.ppem()));
+        }
+        if layers.is_none() && strikes.is_empty() && cbdt.is_none() {
             return Self {
                 fallback_class,
                 color_glyphs: Box::default(),
@@ -134,8 +138,8 @@ impl FontFaceInfo {
                         && layers.v1_base_glyph(glyph).is_some())
             });
             in_colr
-                || if let Some(strike) = &strike {
-                    has_sbix_image(strike, glyph)
+                || if !strikes.is_empty() {
+                    strikes.iter().any(|strike| has_sbix_image(strike, glyph))
                 } else {
                     cbdt.as_ref()
                         .is_some_and(|(data, locations)| has_cbdt_image(data, locations, glyph))
@@ -210,37 +214,34 @@ fn has_sbix_image(strike: &Strike, mut glyph: skrifa::GlyphId) -> bool {
 }
 
 fn has_cbdt_image(data: &Cbdt, locations: &Cblc, glyph: skrifa::GlyphId) -> bool {
-    let Some(size) = locations
-        .bitmap_sizes()
-        .iter()
-        .filter(|size| {
-            (size.start_glyph_index().to_u32()..=size.end_glyph_index().to_u32())
-                .contains(&glyph.to_u32())
-        })
-        .max_by_key(|size| size.ppem_x())
-    else {
-        return false;
-    };
-    let Ok(location) = size.location(locations.offset_data(), glyph) else {
-        return false;
-    };
-    // The images are most of an emoji font. Looking into each of them would load the whole font
-    // into memory, so this reads only where they are.
-    let has_metrics = location.metrics.is_some();
-    let is_32_bit = location.bit_depth == 32;
-    let header_len = match location.format {
-        // The length of the PNG follows small, big or no metrics.
-        17 => 5 + 4,
-        18 => 8 + 4,
-        19 if has_metrics => 4,
-        // The pixels follow small, big or no metrics.
-        1 | 2 if is_32_bit => 5,
-        6 | 7 if is_32_bit => 8,
-        5 if is_32_bit && has_metrics => 0,
-        _ => return false,
-    };
-    let end = location.data_offset.checked_add(location.data_size);
-    location.data_size > header_len && end.is_some_and(|end| end <= data.offset_data().len())
+    let glyph_id = glyph.to_u32();
+    locations.bitmap_sizes().iter().rev().any(|size| {
+        if !(size.start_glyph_index().to_u32()..=size.end_glyph_index().to_u32())
+            .contains(&glyph_id)
+        {
+            return false;
+        }
+        let Ok(location) = size.location(locations.offset_data(), glyph) else {
+            return false;
+        };
+        // The images are most of an emoji font. Looking into each of them would load the whole
+        // font into memory, so this reads only where they are.
+        let has_metrics = location.metrics.is_some();
+        let is_32_bit = location.bit_depth == 32;
+        let header_len = match location.format {
+            // The length of the PNG follows small, big or no metrics.
+            17 => 5 + 4,
+            18 => 8 + 4,
+            19 if has_metrics => 4,
+            // The pixels follow small, big or no metrics.
+            1 | 2 if is_32_bit => 5,
+            6 | 7 if is_32_bit => 8,
+            5 if is_32_bit && has_metrics => 0,
+            _ => return false,
+        };
+        let end = location.data_offset.checked_add(location.data_size);
+        location.data_size > header_len && end.is_some_and(|end| end <= data.offset_data().len())
+    })
 }
 
 #[cfg(test)]
@@ -403,6 +404,141 @@ mod tests {
         assert!(has_sbix_image(&strike, skrifa::GlyphId::new(0)));
         assert!(has_sbix_image(&strike, skrifa::GlyphId::new(1)));
         assert!(!has_sbix_image(&strike, skrifa::GlyphId::new(2)));
+    }
+
+    #[test]
+    fn sbix_checks_smaller_and_same_ppem_strikes() {
+        let face = FontRef::new(COLOR_FONT).unwrap();
+        let num_glyphs = usize::from(
+            Maxp::read(face.table_data(Tag::new(b"maxp")).unwrap())
+                .unwrap()
+                .num_glyphs(),
+        );
+        let glyph_a = glyph(COLOR_FONT, 'A');
+        let glyph_m = glyph(COLOR_FONT, 'm');
+
+        let build_strike = |ppem: u16, entries: &[(u32, &[u8; 4], &[u8])]| {
+            let mut strike = Vec::new();
+            strike.extend(ppem.to_be_bytes());
+            strike.extend(72u16.to_be_bytes());
+            let header_len = 4 + (num_glyphs + 1) * 4;
+            let mut data = Vec::new();
+            for id in 0..num_glyphs {
+                strike.extend(((header_len + data.len()) as u32).to_be_bytes());
+                if let Some((_, tag, payload)) = entries
+                    .iter()
+                    .find(|(entry_id, _, _)| *entry_id == id as u32)
+                {
+                    data.extend([0, 0, 0, 0]);
+                    data.extend(*tag);
+                    data.extend(*payload);
+                }
+            }
+            strike.extend(((header_len + data.len()) as u32).to_be_bytes());
+            strike.extend(data);
+            strike
+        };
+
+        let build_sbix = |strikes: &[Vec<u8>]| {
+            let mut sbix = Vec::new();
+            sbix.extend(1u16.to_be_bytes());
+            sbix.extend(1u16.to_be_bytes());
+            sbix.extend((strikes.len() as u32).to_be_bytes());
+            let mut offset = 8 + strikes.len() * 4;
+            for strike in strikes {
+                sbix.extend((offset as u32).to_be_bytes());
+                offset += strike.len();
+            }
+            for strike in strikes {
+                sbix.extend(strike);
+            }
+            sbix
+        };
+
+        let smaller = build_strike(
+            16,
+            &[
+                (glyph_a.0, b"png ", PNG_HEADER),
+                (glyph_m.0, b"png ", PNG_HEADER),
+            ],
+        );
+        let larger = build_strike(32, &[(glyph_a.0, b"png ", PNG_HEADER)]);
+        let trailing_mask = build_strike(32, &[(glyph_a.0, b"mask", &[0; 24])]);
+
+        for (case, sbix) in [
+            (
+                "glyph only in smaller strike",
+                build_sbix(&[smaller.clone(), larger.clone()]),
+            ),
+            (
+                "trailing non-PNG strike at same ppem",
+                build_sbix(&[smaller, larger, trailing_mask]),
+            ),
+        ] {
+            let info = FontFaceInfo::from_tables(
+                |tag| match &tag {
+                    b"COLR" | b"CPAL" | b"CBDT" | b"CBLC" => None,
+                    b"sbix" => Some(sbix.as_slice()),
+                    _ => face.table_data(Tag::new(&tag)).map(|data| data.as_bytes()),
+                },
+                LAYERS,
+            );
+            assert!(info.is_color_glyph(glyph_a), "{case}");
+            assert!(info.is_color_glyph(glyph_m), "{case}");
+            assert!(!info.is_color_glyph(GlyphId(0)), "{case}");
+        }
+    }
+
+    #[test]
+    fn cbdt_checks_all_matching_strikes() {
+        let image_len = 33u32;
+        let build_cblc = |strikes: &[(u8, u8, u16, [u32; 3])]| {
+            let mut table = Vec::new();
+            table.extend(0x00030000u32.to_be_bytes());
+            table.extend((strikes.len() as u32).to_be_bytes());
+            let subtable_base = 8 + strikes.len() * 48;
+            for (index, &(ppem, bit_depth, _, _)) in strikes.iter().enumerate() {
+                let array_offset = (subtable_base + index * 28) as u32;
+                table.extend(array_offset.to_be_bytes());
+                table.extend(28u32.to_be_bytes());
+                table.extend(1u32.to_be_bytes());
+                table.extend([0; 28]);
+                table.extend([0, 1, 0, 2, ppem, ppem, bit_depth, 1]);
+            }
+            for &(_, _, image_format, offsets) in strikes {
+                table.extend([0, 1, 0, 2, 0, 0, 0, 8]);
+                table.extend(1u16.to_be_bytes());
+                table.extend(image_format.to_be_bytes());
+                table.extend(4u32.to_be_bytes());
+                for offset in offsets {
+                    table.extend(offset.to_be_bytes());
+                }
+            }
+            table
+        };
+
+        let mut data = vec![0; 4 + 2 * image_len as usize];
+        data[1] = 3;
+        let data = Cbdt::read(data.as_slice().into()).unwrap();
+
+        // The 32 ppem strike leaves glyph 1 empty, while the 16 ppem strike has images for both.
+        let empty_in_larger = build_cblc(&[
+            (16, 32, 17, [0, image_len, 2 * image_len]),
+            (32, 32, 17, [0, 0, image_len]),
+        ]);
+        let locations = Cblc::read(empty_in_larger.as_slice().into()).unwrap();
+        assert!(has_cbdt_image(&data, &locations, skrifa::GlyphId::new(1)));
+        assert!(has_cbdt_image(&data, &locations, skrifa::GlyphId::new(2)));
+        assert!(!has_cbdt_image(&data, &locations, skrifa::GlyphId::new(0)));
+
+        // The 32 ppem strike is 8-bit grayscale, while the 16 ppem strike is 32-bit color.
+        let grayscale_larger = build_cblc(&[
+            (16, 32, 1, [0, image_len, 2 * image_len]),
+            (32, 8, 1, [0, image_len, 2 * image_len]),
+        ]);
+        let locations = Cblc::read(grayscale_larger.as_slice().into()).unwrap();
+        assert!(has_cbdt_image(&data, &locations, skrifa::GlyphId::new(1)));
+        assert!(has_cbdt_image(&data, &locations, skrifa::GlyphId::new(2)));
     }
 
     #[test]
