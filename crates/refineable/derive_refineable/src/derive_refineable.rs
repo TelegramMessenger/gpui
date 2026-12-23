@@ -525,23 +525,17 @@ fn is_optional_field(f: &Field) -> bool {
 
 fn get_wrapper_type(field: &Field, ty: &Type) -> syn::Type {
     if is_refineable_field(field) {
-        let struct_name = if let Type::Path(tp) = ty {
-            tp.path.segments.last().unwrap().ident.clone()
+        let mut refinement_type = if let Type::Path(tp) = ty {
+            tp.clone()
         } else {
             panic!("Expected struct type for a refineable field");
         };
 
-        let refinement_struct_name = if struct_name.to_string().ends_with("Refinement") {
-            format_ident!("{}", struct_name)
-        } else {
-            format_ident!("{}Refinement", struct_name)
-        };
-        let generics = if let Type::Path(tp) = ty {
-            &tp.path.segments.last().unwrap().arguments
-        } else {
-            &syn::PathArguments::None
-        };
-        parse_quote!(#refinement_struct_name #generics)
+        let struct_name = &mut refinement_type.path.segments.last_mut().unwrap().ident;
+        if !struct_name.to_string().ends_with("Refinement") {
+            *struct_name = format_ident!("{}Refinement", struct_name);
+        }
+        Type::Path(refinement_type)
     } else if is_optional_field(field) {
         ty.clone()
     } else {
