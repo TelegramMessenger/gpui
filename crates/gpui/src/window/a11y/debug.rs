@@ -288,6 +288,12 @@ fn node_to_json(
     }
 
     // Boolean / enum states.
+    if node.is_disabled() {
+        aria.insert("disabled".into(), json!(true));
+    }
+    if node.is_hidden() {
+        aria.insert("hidden".into(), json!(true));
+    }
     if let Some(v) = node.is_selected() {
         aria.insert("selected".into(), json!(v));
     }
@@ -356,4 +362,62 @@ fn ephemeral_id(mut index: usize) -> String {
     }
     bytes.reverse();
     String::from_utf8(bytes).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use crate::{Role, TestAppContext, Window, div, prelude::*};
+
+    #[gpui::test]
+    fn a11y_debug_tree_reports_disabled_and_hidden(cx: &mut TestAppContext) {
+        #[derive(Default)]
+        struct Button {
+            disabled: bool,
+            hidden: bool,
+        }
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("button")
+                    .role(Role::Button)
+                    .aria_disabled(self.disabled)
+                    .when(self.hidden, |button| button.hidden())
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| Button::default());
+        cx.simulate_accessibility_activation();
+
+        for (disabled, hidden) in [
+            (false, false),
+            (true, false),
+            (true, true),
+            (false, true),
+            (false, false),
+        ] {
+            view.update(cx, |button, cx| {
+                *button = Button { disabled, hidden };
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            let json = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+            let snapshot: Value = serde_json::from_str(&json).unwrap();
+            let aria = snapshot["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|node| &node["aria"])
+                .find(|aria| aria["role"] == "Button")
+                .expect("button in the accessibility snapshot");
+
+            for (flag, enabled) in [("disabled", disabled), ("hidden", hidden)] {
+                let expected = enabled.then_some(&Value::Bool(true));
+                assert_eq!(aria.get(flag), expected, "{flag} ({disabled}, {hidden})");
+            }
+        }
+    }
 }
