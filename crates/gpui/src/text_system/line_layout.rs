@@ -4334,7 +4334,7 @@ mod tests {
                     font_id: FontId(second),
                 },
             ];
-            cache.layout_wrapped_line(text.to_owned(), px(14.), &runs, Some(px(width)), limit)
+            cache.layout_wrapped_line(text, px(14.), &runs, Some(px(width)), limit)
         };
         let original = shape("first א", 2, 45., Some(2));
         let same = shape("first א", 2, 45., Some(2));
@@ -8273,7 +8273,7 @@ mod tests {
             ],
             len: 12,
         };
-        let ltr_wraps = vec![
+        let ltr_wraps = [
             WrapBoundary {
                 run_ix: 0,
                 glyph_ix: 3,
@@ -8315,7 +8315,7 @@ mod tests {
             ],
             len: 12,
         };
-        let rtl_wraps = vec![
+        let rtl_wraps = [
             WrapBoundary {
                 run_ix: 0,
                 glyph_ix: 2,

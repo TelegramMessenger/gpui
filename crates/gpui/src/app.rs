@@ -4158,10 +4158,7 @@ mod test {
             let model = model.clone();
             move |_, _| Viewer { model }
         });
-        let second = cx.add_window({
-            let model = model.clone();
-            move |_, _| Viewer { model }
-        });
+        let second = cx.add_window(move |_, _| Viewer { model });
         cx.run_until_parked();
         assert_eq!(
             cx.read(|cx| cx

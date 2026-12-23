@@ -810,7 +810,7 @@ impl DispatchTree {
         keystroke: Keystroke,
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
     ) -> DispatchResult {
-        input.push(keystroke.clone());
+        input.push(keystroke);
         let (bindings, pending, context_stack) = self.bindings_for_input(&input, dispatch_path);
 
         if pending {
