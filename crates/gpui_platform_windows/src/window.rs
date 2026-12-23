@@ -1072,8 +1072,10 @@ impl Drop for WindowsWindow {
             return;
         }
         self.inner.unregister();
-        // Hiding the HWND can report deactivation and visibility changes after
-        // the GPUI window is gone.
+        // Hiding the HWND can report deactivation, visibility changes and a
+        // leaving pointer after the GPUI window is gone.
+        self.inner.state.callbacks.hovered_status_change.take();
+        self.inner.state.callbacks.input.take();
         self.inner.state.callbacks.active_status_change.take();
         self.inner.state.callbacks.visibility_change.take();
         self.inner.state.callbacks.request_frame.take();
@@ -4622,6 +4624,28 @@ pub(crate) mod tests {
         )?;
         assert_eq!(fullscreen.1, fullscreen.0, "fullscreen");
         assert_eq!(maximized.1, maximized.0, "maximized");
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_window_drops_its_pointer_callbacks() -> anyhow::Result<()> {
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let (hover_dropped, input_dropped) = inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                cx.update(|window, _| window.remove_window()).unwrap();
+                let callbacks = &inner.state.callbacks;
+                (
+                    callbacks.hovered_status_change.take().is_none(),
+                    callbacks.input.take().is_none(),
+                )
+            },
+        )?;
+        assert!(hover_dropped);
+        assert!(input_dropped);
         Ok(())
     }
 
