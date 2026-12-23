@@ -686,16 +686,24 @@ impl DispatchTree {
 
     /// В отличие от focus_path, учитываем все узлы с одним и тем же фокусом.
     pub(crate) fn focus_containers(&self, child: FocusId) -> impl Iterator<Item = FocusId> + '_ {
-        let ancestors = self
+        let mut nodes = self
             .focusable_node_ids
             .get(&child)
-            .into_iter()
-            .flatten()
-            .flat_map(|&node| {
-                std::iter::successors(self.node(node).parent, |&id| self.node(id).parent)
-                    .filter_map(|id| self.node(id).focus_id)
-            });
-        std::iter::once(child).chain(ancestors)
+            .map_or(&[][..], |nodes| nodes.as_slice())
+            .iter();
+        let mut parent = None;
+        std::iter::once(child).chain(std::iter::from_fn(move || {
+            loop {
+                while let Some(id) = parent {
+                    let node = self.node(id);
+                    parent = node.parent;
+                    if let Some(focus) = node.focus_id {
+                        return Some(focus);
+                    }
+                }
+                parent = self.node(*nodes.next()?).parent;
+            }
+        }))
     }
 
     /// Whether the element being drawn, or one of its ancestors, tracks `focus_id`.
