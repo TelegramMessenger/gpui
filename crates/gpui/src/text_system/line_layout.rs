@@ -262,7 +262,12 @@ impl ShapedGlyphs {
         }
     }
 
-    fn split_at_index(&self, byte_index: usize, x_offset: Pixels) -> (Self, Self) {
+    fn split_at_index(
+        &self,
+        byte_index: usize,
+        x_offset: Pixels,
+        split_ix: Option<usize>,
+    ) -> (Self, Self) {
         let rebase = |glyph: &ShapedGlyph| ShapedGlyph {
             index: glyph.index - byte_index,
             position: point(glyph.position.x - x_offset, glyph.position.y),
@@ -270,7 +275,9 @@ impl ShapedGlyphs {
         };
         let (left, right) = match self.order {
             GlyphIndexOrder::Constant | GlyphIndexOrder::Ascending => {
-                self.split_at(self.partition_point(|glyph| glyph.index < byte_index))
+                let split = split_ix
+                    .unwrap_or_else(|| self.partition_point(|glyph| glyph.index < byte_index));
+                self.split_at(split)
             }
             GlyphIndexOrder::Descending => {
                 let (right, left) =
@@ -951,18 +958,32 @@ impl LineLayout {
     /// - `font_size`, `ascent`, and `descent` are copied to both halves.
     pub fn split_at(&self, byte_index: usize) -> (LineLayout, LineLayout) {
         let ordered = self.is_byte_ordered();
-        let x_offset = if ordered {
-            self.x_for_index(byte_index)
+        let (boundary, x_offset, left_count, right_count) = if ordered {
+            match self.glyph_for_index(byte_index) {
+                Some(at) => (
+                    Some(at),
+                    self.glyph(at).position.x,
+                    at.run_ix + usize::from(at.glyph_ix != 0),
+                    self.runs.len() - at.run_ix,
+                ),
+                None => (None, self.width, self.runs.len(), 0),
+            }
         } else {
-            Pixels::ZERO
+            (None, Pixels::ZERO, 0, 0)
         };
 
         // Partition glyph runs. A single run may contribute glyphs to both halves.
-        let mut left_runs = Vec::new();
-        let mut right_runs = Vec::new();
+        let mut left_runs = Vec::with_capacity(left_count);
+        let mut right_runs = Vec::with_capacity(right_count);
 
-        for run in &self.runs {
-            let (left_glyphs, right_glyphs) = run.glyphs.split_at_index(byte_index, x_offset);
+        for (ix, run) in self.runs.iter().enumerate() {
+            let split_ix = boundary.map(|at| match ix.cmp(&at.run_ix) {
+                cmp::Ordering::Less => run.glyphs.len(),
+                cmp::Ordering::Equal => at.glyph_ix,
+                cmp::Ordering::Greater => 0,
+            });
+            let (left_glyphs, right_glyphs) =
+                run.glyphs.split_at_index(byte_index, x_offset, split_ix);
 
             if !left_glyphs.is_empty() {
                 left_runs.push(ShapedRun {
@@ -5843,7 +5864,7 @@ mod tests {
                 assert_eq!(glyphs.order, ShapedGlyphs::from_vec(source.clone()).order);
                 assert_eq!(suffix.order, GlyphIndexOrder::Constant);
                 for split in 0..=4 {
-                    let (left, right) = glyphs.split_at_index(split, px(10.));
+                    let (left, right) = glyphs.split_at_index(split, px(10.), None);
                     for (half, is_right) in [(left, false), (right, true)] {
                         assert_eq!(half.order, ShapedGlyphs::from_vec(half.to_vec()).order);
                         let actual = half.iter().map(|g| (g.index, g.position.x));
@@ -8875,7 +8896,7 @@ mod tests {
         assert_eq!(ordered.position_order, GlyphPositionOrder::Unordered);
         assert_eq!(suffix.position_order, GlyphPositionOrder::NonDecreasing);
 
-        let (left, right) = ordered.split_at_index(2, px(10.));
+        let (left, right) = ordered.split_at_index(2, px(10.), None);
         assert_eq!(left.position_order, GlyphPositionOrder::NonDecreasing);
         assert_eq!(right.position_order, GlyphPositionOrder::Unordered);
 
