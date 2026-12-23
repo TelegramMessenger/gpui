@@ -3425,6 +3425,14 @@ impl Interactivity {
     }
 
     pub(crate) fn write_a11y_info(&self, node: &mut accesskit::Node) {
+        // AccessKit leaves the implicit `aria-live` of these roles to its provider.
+        match node.role() {
+            accesskit::Role::Alert => node.set_live(accesskit::Live::Assertive),
+            accesskit::Role::Status | accesskit::Role::Log => {
+                node.set_live(accesskit::Live::Polite)
+            }
+            _ => {}
+        }
         if let Some(aria) = &self.aria {
             aria.write_to(node);
         }
@@ -6740,6 +6748,51 @@ mod tests {
                     .find(|(_, node)| node.label() == Some(label))
                     .unwrap();
                 assert_eq!(node.is_hidden(), hidden, "{label:?}");
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_a11y_live_region_roles_are_live(cx: &mut TestAppContext) {
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let region = |label: &'static str, role: accesskit::Role| {
+                    div().id(label).role(role).aria_label(label)
+                };
+
+                div()
+                    .child(region("alert", accesskit::Role::Alert))
+                    .child(region("status", accesskit::Role::Status))
+                    .child(region("log", accesskit::Role::Log))
+                    .child(region("group", accesskit::Role::Group))
+                    .child(
+                        region("muted", accesskit::Role::Status).a11y_synthetic_children(
+                            |builder| builder.parent_node().set_live(accesskit::Live::Off),
+                        ),
+                    )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let update = window.last_a11y_tree_update().unwrap();
+            for (label, live) in [
+                ("alert", Some(accesskit::Live::Assertive)),
+                ("status", Some(accesskit::Live::Polite)),
+                ("log", Some(accesskit::Live::Polite)),
+                ("group", None),
+                ("muted", Some(accesskit::Live::Off)),
+            ] {
+                let (_, node) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .unwrap();
+                assert_eq!(node.live(), live, "{label:?}");
             }
         });
     }
