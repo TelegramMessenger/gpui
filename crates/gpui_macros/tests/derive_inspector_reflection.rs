@@ -64,22 +64,29 @@ impl Transform for Number {
     }
 }
 
-#[cfg_attr(not(rust_analyzer), gpui_macros::derive_inspector_reflection)]
-trait Motion: Sized {
-    fn r#move(self) -> Self;
-}
+pub mod shadowed_types {
+    use super::Number;
 
-impl Motion for Number {
-    fn r#move(self) -> Self {
-        Number(self.0 + 1)
+    pub struct Box;
+    pub struct Option;
+
+    #[cfg_attr(not(rust_analyzer), gpui_macros::derive_inspector_reflection)]
+    trait Motion: Sized {
+        fn r#move(self) -> Self;
     }
-}
 
-#[test]
-fn methods_named_like_keywords_are_found_without_the_raw_prefix() {
-    let method = motion_reflection::find_method::<Number>("move").unwrap();
-    assert_eq!(method.name, "move");
-    assert_eq!(method.invoke(Number(1)), Number(2));
+    impl Motion for Number {
+        fn r#move(self) -> Self {
+            Number(self.0 + 1)
+        }
+    }
+
+    #[test]
+    fn methods_named_like_keywords_are_found_without_the_raw_prefix() {
+        let method = motion_reflection::find_method::<Number>("move").unwrap();
+        assert_eq!(method.name, "move");
+        assert_eq!(method.invoke(Number(1)), Number(2));
+    }
 }
 
 #[test]

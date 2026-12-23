@@ -106,7 +106,7 @@ fn generate_reflected_trait(trait_item: ItemTrait) -> TokenStream {
         let wrapper_name = format_ident!("__wrapper_{}", method_name);
         quote! {
             #(#cfg_attrs)*
-            fn #wrapper_name<T: #trait_name + 'static>(value: Box<dyn std::any::Any>) -> Box<dyn std::any::Any> {
+            fn #wrapper_name<T: super::#trait_name + 'static>(value: Box<dyn std::any::Any>) -> Box<dyn std::any::Any> {
                 if let Ok(concrete) = value.downcast::<T>() {
                     Box::new(concrete.#method_name())
                 } else {
@@ -141,19 +141,17 @@ fn generate_reflected_trait(trait_item: ItemTrait) -> TokenStream {
 
         /// Implements function reflection
         #vis mod #reflection_mod_name {
-            use super::*;
-
             #(#wrapper_functions)*
 
             /// Get all reflectable methods for a concrete type implementing the trait
-            pub fn methods<T: #trait_name + 'static>() -> Vec<#inspector_reflection_path::FunctionReflection<T>> {
+            pub fn methods<T: super::#trait_name + 'static>() -> Vec<#inspector_reflection_path::FunctionReflection<T>> {
                 vec![
                     #(#method_info_entries),*
                 ]
             }
 
             /// Find a method by name for a concrete type implementing the trait
-            pub fn find_method<T: #trait_name + 'static>(name: &str) -> Option<#inspector_reflection_path::FunctionReflection<T>> {
+            pub fn find_method<T: super::#trait_name + 'static>(name: &str) -> Option<#inspector_reflection_path::FunctionReflection<T>> {
                 methods::<T>().into_iter().find(|m| m.name == name)
             }
         }
