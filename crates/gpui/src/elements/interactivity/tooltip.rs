@@ -25,14 +25,14 @@ pub(in crate::elements) enum ActiveTooltip {
     },
     /// Tooltip is visible, element was hovered or for hoverable tooltips, the tooltip was hovered.
     Visible {
-        tooltip: AnyTooltip,
+        tooltip: Rc<AnyTooltip>,
         is_hoverable: bool,
         drag_generation: u64,
     },
     /// Tooltip is visible and hoverable, but the mouse is no longer hovering. Currently delaying
     /// before hiding it.
     WaitingForHide {
-        tooltip: AnyTooltip,
+        tooltip: Rc<AnyTooltip>,
         drag_generation: u64,
         _task: Task<()>,
     },
@@ -111,13 +111,15 @@ pub(in crate::elements) fn set_tooltip_on_window(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     window: &mut Window,
 ) -> Option<TooltipId> {
-    let tooltip = match active_tooltip.borrow().as_ref() {
+    let active_tooltip = active_tooltip.borrow();
+    let tooltip = match active_tooltip.as_ref() {
         None => return None,
         Some(ActiveTooltip::WaitingForShow { .. }) => return None,
-        Some(ActiveTooltip::Visible { tooltip, .. }) => tooltip.clone(),
-        Some(ActiveTooltip::WaitingForHide { tooltip, .. }) => tooltip.clone(),
+        Some(
+            ActiveTooltip::Visible { tooltip, .. } | ActiveTooltip::WaitingForHide { tooltip, .. },
+        ) => tooltip,
     };
-    Some(window.set_tooltip(tooltip))
+    Some(window.set_managed_tooltip(Rc::downgrade(tooltip)))
 }
 
 pub(in crate::elements) fn register_tooltip_mouse_handlers(
@@ -398,7 +400,7 @@ fn show_tooltip(
         let weak_active_tooltip = Rc::downgrade(active_tooltip);
         let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
         ActiveTooltip::Visible {
-            tooltip: AnyTooltip {
+            tooltip: Rc::new(AnyTooltip {
                 view,
                 mouse_position: window.mouse_position(),
                 check_visible_and_update: Rc::new(move |tooltip_bounds, window, cx| {
@@ -423,7 +425,7 @@ fn show_tooltip(
                         cx,
                     )
                 }),
-            },
+            }),
             is_hoverable: tooltip_is_hoverable,
             drag_generation,
         }
@@ -485,7 +487,11 @@ pub(in crate::elements) fn rebuild_visible_tooltip(
     }
     let new_tooltip =
         build_tooltip(window, cx).map(|(view, is_hoverable)| ActiveTooltip::Visible {
-            tooltip: AnyTooltip { view, ..tooltip },
+            tooltip: Rc::new(AnyTooltip {
+                view,
+                mouse_position: tooltip.mouse_position,
+                check_visible_and_update: tooltip.check_visible_and_update.clone(),
+            }),
             is_hoverable,
             drag_generation,
         });
@@ -524,8 +530,8 @@ fn handle_tooltip_check_visible_and_update(
     enum Action {
         None,
         Hide,
-        ScheduleHide(AnyTooltip),
-        CancelHide(AnyTooltip),
+        ScheduleHide(Rc<AnyTooltip>),
+        CancelHide(Rc<AnyTooltip>),
     }
 
     let is_hovered = !window.pointer_left
@@ -612,6 +618,122 @@ mod tests {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div().child("tip")
         }
+    }
+
+    #[gpui::test]
+    fn pointer_leave_releases_tooltip_before_the_next_frame(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Event {
+            Enter(usize),
+            Show(usize),
+            Paint(usize),
+            Leave(usize),
+        }
+
+        type Events = Rc<RefCell<Vec<Event>>>;
+        type TooltipProbe = Rc<Cell<Option<crate::WeakEntity<Tooltip>>>>;
+
+        struct Tooltip {
+            target: usize,
+            events: Events,
+        }
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let target = self.target;
+                let events = self.events.clone();
+                canvas(
+                    |_, _, _| (),
+                    move |_, (), _, _| events.borrow_mut().push(Event::Paint(target)),
+                )
+                .size(px(10.))
+            }
+        }
+
+        struct Targets {
+            events: Events,
+            tooltip: TooltipProbe,
+        }
+
+        impl Render for Targets {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().children((0..4).map(|target| {
+                    let hover_events = self.events.clone();
+                    let events = self.events.clone();
+                    let probe = self.tooltip.clone();
+                    div()
+                        .id(target)
+                        .size(px(40.))
+                        .on_hover(move |hovered, _, _| {
+                            hover_events.borrow_mut().push(if *hovered {
+                                Event::Enter(target)
+                            } else {
+                                Event::Leave(target)
+                            });
+                        })
+                        .tooltip(move |_, cx| {
+                            events.borrow_mut().push(Event::Show(target));
+                            let tooltip = cx.new(|_| Tooltip {
+                                target,
+                                events: events.clone(),
+                            });
+                            probe.set(Some(tooltip.downgrade()));
+                            tooltip.into()
+                        })
+                }))
+            }
+        }
+
+        let events = Events::default();
+        let probe = TooltipProbe::default();
+        let window = cx.add_window(|_, _| Targets {
+            events: events.clone(),
+            tooltip: probe.clone(),
+        });
+        let move_to = |cx: &mut TestAppContext, x, y| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(x), px(y)),
+                        pressed_button: None,
+                        modifiers: Modifiers::none(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                probe.take().map(|tooltip| {
+                    let live = tooltip.upgrade().is_some();
+                    (tooltip, live)
+                })
+            })
+            .unwrap()
+        };
+
+        move_to(cx, 10., 80.);
+        events.borrow_mut().clear();
+        let mut retained = 0;
+        const CYCLES: usize = 128;
+        for target in (0..4).cycle().take(CYCLES) {
+            assert!(move_to(cx, target as f32 * 40. + 10., 10.).is_none());
+            cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            cx.run_until_parked();
+            let (tooltip, live) = move_to(cx, 10., 80.).unwrap();
+            retained += usize::from(live);
+            assert!(tooltip.upgrade().is_none());
+            assert_eq!(
+                events.take(),
+                [
+                    Event::Enter(target),
+                    Event::Show(target),
+                    Event::Paint(target),
+                    Event::Leave(target)
+                ]
+            );
+        }
+        assert_eq!(
+            retained, 0,
+            "live tooltip views after {CYCLES} pointer leaves"
+        );
     }
 
     #[gpui::test]

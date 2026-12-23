@@ -72,7 +72,7 @@ use std::{
     marker::PhantomData,
     mem,
     ops::{ControlFlow, Index, IndexMut, Range},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{Arc, atomic::AtomicBool},
     thread::AccessError,
     time::Duration,
@@ -911,7 +911,13 @@ pub(crate) struct TooltipBounds {
 #[derive(Clone)]
 pub(crate) struct TooltipRequest {
     id: TooltipId,
-    tooltip: AnyTooltip,
+    tooltip: TooltipContent,
+}
+
+#[derive(Clone)]
+enum TooltipContent {
+    Custom(AnyTooltip),
+    Managed(Weak<AnyTooltip>),
 }
 
 /// The ids of the elements being drawn, root first, with the hash of every
@@ -5457,8 +5463,19 @@ impl Window {
     fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<AnyElement> {
         let requests = self.rendered_frame.records.tooltip_requests_rev();
         for tooltip_request in requests {
-            let mut element = tooltip_request.tooltip.view.clone().into_any_element();
-            let mouse_position = tooltip_request.tooltip.mouse_position;
+            let managed_tooltip;
+            let tooltip = match &tooltip_request.tooltip {
+                TooltipContent::Custom(tooltip) => tooltip,
+                TooltipContent::Managed(tooltip) => {
+                    let Some(tooltip) = tooltip.upgrade() else {
+                        continue;
+                    };
+                    managed_tooltip = tooltip;
+                    &managed_tooltip
+                }
+            };
+            let mut element = tooltip.view.clone().into_any_element();
+            let mouse_position = tooltip.mouse_position;
             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
 
             let mut tooltip_bounds =
@@ -5494,8 +5511,7 @@ impl Window {
             // It's possible for an element to have an active tooltip while not being painted (e.g.
             // via the `visible_on_hover` method). Since mouse listeners are not active in this
             // case, instead update the tooltip's visibility here.
-            let is_visible =
-                (tooltip_request.tooltip.check_visible_and_update)(tooltip_bounds, self, cx);
+            let is_visible = (tooltip.check_visible_and_update)(tooltip_bounds, self, cx);
             if !is_visible {
                 continue;
             }
@@ -5964,6 +5980,14 @@ impl Window {
     /// Sets a tooltip to be rendered for the upcoming frame. This method should only be called
     /// during the paint phase of element drawing.
     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
+        self.push_tooltip_request(TooltipContent::Custom(tooltip))
+    }
+
+    pub(crate) fn set_managed_tooltip(&mut self, tooltip: Weak<AnyTooltip>) -> TooltipId {
+        self.push_tooltip_request(TooltipContent::Managed(tooltip))
+    }
+
+    fn push_tooltip_request(&mut self, tooltip: TooltipContent) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
         self.rendered_frame
