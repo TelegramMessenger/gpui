@@ -305,6 +305,51 @@ mod tests {
     }
 
     #[gpui::test]
+    fn prompt_keeps_keys_from_the_window_beneath(cx: &mut TestAppContext) {
+        use crate::{ParentElement as _, deferred};
+
+        struct View {
+            popover: bool,
+            focus_handle: FocusHandle,
+            keys: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let keys = self.keys.clone();
+                div()
+                    .size_full()
+                    .track_focus(&self.focus_handle)
+                    .on_key_down(move |_, _, _| keys.set(keys.get() + 1))
+                    .children(self.popover.then(|| deferred(div().size(px(10.)))))
+            }
+        }
+
+        for popover in [false, true] {
+            let keys = Rc::new(Cell::new(0));
+            let (_, cx) = cx.add_window_view(|window, cx| {
+                let focus_handle = cx.focus_handle();
+                focus_handle.focus(window, cx);
+                View {
+                    popover,
+                    focus_handle,
+                    keys: keys.clone(),
+                }
+            });
+            cx.simulate_keystrokes("a");
+            assert_eq!(keys.get(), 1);
+
+            let _answer = cx.update(|window, cx| {
+                cx.set_prompt_builder(fallback_prompt_renderer);
+                window.prompt(PromptLevel::Info, "message", None, &["Ok"], cx)
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("a");
+            assert_eq!(keys.get(), 1, "popover: {popover}");
+        }
+    }
+
+    #[gpui::test]
     fn answering_a_prompt_removes_it_when_nothing_was_focused(cx: &mut TestAppContext) {
         struct KeyboardPrompt(FocusHandle);
 

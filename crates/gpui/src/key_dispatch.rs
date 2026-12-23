@@ -369,9 +369,7 @@ impl DispatchTree {
     /// Clears the active traversal stacks before starting a new frame while keeping
     /// the previously committed `root_node` and lookup maps intact for prepaint queries.
     pub(crate) fn deactivate(&mut self) {
-        self.node_stack.clear();
-        self.context_stack.clear();
-        self.view_stack.clear();
+        self.clear_active_node();
         self.pending_updates.clear();
     }
 
@@ -442,6 +440,12 @@ impl DispatchTree {
             self.view_stack.reverse();
             self.node_stack.reverse();
         }
+    }
+
+    pub(crate) fn clear_active_node(&mut self) {
+        self.node_stack.clear();
+        self.context_stack.clear();
+        self.view_stack.clear();
     }
 
     pub(crate) fn set_key_context(&mut self, context: KeyContext) {
