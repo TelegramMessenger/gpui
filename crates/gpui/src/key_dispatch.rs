@@ -3087,6 +3087,78 @@ mod tests {
     }
 
     #[crate::test]
+    fn a_key_sent_by_a_listener_does_not_decide_the_original_key(cx: &mut TestAppContext) {
+        use crate::{InteractiveElement as _, ParentElement as _};
+
+        struct RemappedKeys {
+            input: PendingTextInputTestView,
+            events: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Render for RemappedKeys {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (keys, actions) = (self.events.clone(), self.events.clone());
+                crate::div()
+                    .on_key_down(move |event, _, _| {
+                        keys.borrow_mut().push(event.keystroke.key.clone());
+                    })
+                    .on_action(move |_: &SecondaryTestAction, _, _| {
+                        actions.borrow_mut().push("action".into());
+                    })
+                    .child(
+                        crate::div()
+                            .on_action(|_: &SecondaryTestAction, window, cx| {
+                                window.dispatch_keystroke(Keystroke::parse("down").unwrap(), cx);
+                            })
+                            .on_key_down(|event, window, cx| {
+                                if event.keystroke.key == "x" {
+                                    window.prevent_default();
+                                    let left = Keystroke::parse("left").unwrap();
+                                    window.dispatch_keystroke(left, cx);
+                                }
+                            })
+                            .child(self.input.clone()),
+                    )
+            }
+        }
+
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("j", SecondaryTestAction, None),
+                KeyBinding::new("left", TestAction, None),
+            ]);
+        });
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(PendingTextInputTestView::new).read(cx).clone();
+            window.focus(&input.focus_handle, cx);
+            window.activate_window();
+            RemappedKeys {
+                input,
+                events: events.clone(),
+            }
+        });
+        let input = view.read_with(cx, |view, _| view.input.clone());
+
+        // Nothing handles the sent key, but the action still handled the original one.
+        cx.simulate_keystrokes("j");
+        assert_eq!(events.take(), ["down"]);
+        assert_eq!(input.text.borrow().as_str(), "");
+
+        // An action handles the sent key, but the original one goes on to the parent.
+        let event = PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke::parse("x").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        let result = cx.update(|window, cx| window.dispatch_event(event, cx));
+        assert_eq!(input.action_count.get(), 1);
+        assert_eq!(events.take(), ["x"]);
+        assert!(result.propagate);
+        assert!(result.default_prevented);
+    }
+
+    #[crate::test]
     fn test_replayed_shortcut_keys_type_no_text(cx: &mut TestAppContext) {
         cx.update(|cx| {
             cx.bind_keys(

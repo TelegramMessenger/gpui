@@ -3317,7 +3317,7 @@ impl Window {
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
-            default_prevented: true,
+            default_prevented: false,
             mouse_position,
             mouse_hit_test: HitTest::default(),
             pointer_left: false,
@@ -8161,9 +8161,11 @@ impl Window {
             self.refresh();
         }
 
+        // A listener can dispatch another event, which must not decide what happens to its own.
+        let outer_propagates = cx.is_propagating();
         cx.propagate();
         // Handlers may set this to true by calling `prevent_default`.
-        self.default_prevented = false;
+        let outer_default_prevented = mem::take(&mut self.default_prevented);
 
         // macOS also reports an exit after a drop, when the pointer is still in the window.
         let file_drag_left =
@@ -8358,10 +8360,16 @@ impl Window {
         #[cfg(feature = "profiler")]
         self.window_profiler.end_input(caused_invalidation);
 
-        DispatchEventResult {
+        let result = DispatchEventResult {
             propagate: cx.is_propagating(),
-            default_prevented: self.default_prevented,
+            default_prevented: mem::replace(&mut self.default_prevented, outer_default_prevented),
+        };
+        if outer_propagates {
+            cx.propagate();
+        } else {
+            cx.stop_propagation();
         }
+        result
     }
 
     fn promote_external_drag_to_platform(&mut self, event: &PlatformInput, cx: &mut App) {
