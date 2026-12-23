@@ -64,6 +64,15 @@ const CREDENTIAL_KEY_ATTRIBUTE: &str = "credential-key";
 const FILE_PICKER_PORTAL_MISSING: &str =
     "Couldn't open file picker due to missing xdg-desktop-portal implementation.";
 
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn file_picker_error<T>(error: ashpd::Error) -> Result<Option<T>> {
+    match error {
+        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => Ok(None),
+        ashpd::Error::PortalNotFound(_) => Err(anyhow!(FILE_PICKER_PORTAL_MISSING)),
+        error => Err(error.into()),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PlatformHandlers {
     pub(crate) open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
@@ -847,7 +856,7 @@ impl Platform for LinuxPlatform {
                     "Open File"
                 };
 
-                let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()
+                let response = ashpd::desktop::file_chooser::OpenFileRequest::default()
                     .identifier(identifier.await)
                     .modal(true)
                     .title(title)
@@ -856,19 +865,9 @@ impl Platform for LinuxPlatform {
                     .directory(options.directories)
                     .send()
                     .await
-                {
-                    Ok(request) => request,
-                    Err(err) => {
-                        let result = match err {
-                            ashpd::Error::PortalNotFound(_) => anyhow!(FILE_PICKER_PORTAL_MISSING),
-                            err => err.into(),
-                        };
-                        let _ = done_tx.send(Err(result));
-                        return;
-                    }
-                };
+                    .and_then(|request| request.response());
 
-                let result = match request.response() {
+                let result = match response {
                     Ok(response) => Ok(Some(
                         response
                             .uris()
@@ -877,8 +876,7 @@ impl Platform for LinuxPlatform {
                             .filter_map(|uri: url::Url| uri.to_file_path().ok())
                             .collect::<Vec<_>>(),
                     )),
-                    Err(ashpd::Error::Response(_)) => Ok(None),
-                    Err(e) => Err(e.into()),
+                    Err(error) => file_picker_error(error),
                 };
                 let _ = done_tx.send(result);
             })
@@ -919,28 +917,17 @@ impl Platform for LinuxPlatform {
                         request_builder = request_builder.current_name(suggested_name.as_str());
                     }
 
-                    let request = match request_builder.send().await {
-                        Ok(request) => request,
-                        Err(err) => {
-                            let result = match err {
-                                ashpd::Error::PortalNotFound(_) => {
-                                    anyhow!(FILE_PICKER_PORTAL_MISSING)
-                                }
-                                err => err.into(),
-                            };
-                            let _ = done_tx.send(Err(result));
-                            return;
-                        }
-                    };
-
-                    let result = match request.response() {
+                    let response = request_builder
+                        .send()
+                        .await
+                        .and_then(|request| request.response());
+                    let result = match response {
                         Ok(response) => Ok(response
                             .uris()
                             .first()
                             .and_then(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
                             .and_then(|uri: url::Url| uri.to_file_path().ok())),
-                        Err(ashpd::Error::Response(_)) => Ok(None),
-                        Err(e) => Err(e.into()),
+                        Err(error) => file_picker_error(error),
                     };
                     let _ = done_tx.send(result);
                 }
@@ -2088,6 +2075,21 @@ mod tests {
     use super::*;
     #[cfg(any(feature = "wayland", feature = "x11"))]
     use gpui::{Point, px};
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn file_picker_distinguishes_failure_from_cancellation() {
+        use ashpd::{Error, desktop::ResponseError};
+
+        let cancelled = file_picker_error::<()>(Error::Response(ResponseError::Cancelled));
+        assert!(matches!(cancelled, Ok(None)));
+
+        let error = file_picker_error::<()>(Error::Response(ResponseError::Other)).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::Response(ResponseError::Other))
+        ));
+    }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]
