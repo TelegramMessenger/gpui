@@ -177,7 +177,7 @@ struct PathUpload {
     paints: Vec<PathPaint>,
     curves: Vec<PathCurve>,
     tiles: Vec<PathTile>,
-    tile_offsets: Vec<usize>,
+    tile_offsets: Vec<u32>,
 }
 
 impl PathUpload {
@@ -198,7 +198,7 @@ impl PathUpload {
                 tile_count = tile_count.saturating_add(path.tile_count());
             }
             if partial {
-                tile_offsets.push(tile_count);
+                tile_offsets.push(u32::try_from(tile_count).context("too many path tiles")?);
             }
         }
         anyhow::ensure!(
@@ -928,7 +928,7 @@ impl D3D11Renderer {
                     self.draw_quads(range.start, range.len())
                 }
                 PrimitiveBatch::Paths(range) if !tile_offsets.is_empty() => {
-                    self.draw_paths(tile_offsets[range.start]..tile_offsets[range.end])
+                    self.draw_paths(tile_offsets[range.start] as usize..tile_offsets[range.end] as usize)
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -1228,7 +1228,7 @@ impl D3D11Renderer {
         &mut self,
         scene: &Scene,
         regions: &[DamageRegion],
-    ) -> Result<Vec<usize>> {
+    ) -> Result<Vec<u32>> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let mut shrunk = false;
 
@@ -2730,8 +2730,11 @@ mod tests {
         assert_eq!(upload.paints, expected.paints);
         assert_eq!(upload.curves, expected.curves);
         assert_eq!(upload.tiles, expected.tiles);
-        let first = paths[0].tile_count();
-        assert_eq!(upload.tile_offsets, [0, first, first, expected.tiles.len()]);
+        let first = paths[0].tile_count() as u32;
+        assert_eq!(
+            upload.tile_offsets,
+            [0, first, first, expected.tiles.len() as u32]
+        );
         let empty = PathUpload::new(&paths, &[gap])?;
         assert_eq!(empty.tile_offsets, [0; 4]);
         assert!(empty.paints.is_empty() && empty.tiles.is_empty() && empty.curves.is_empty());
@@ -2776,6 +2779,59 @@ mod tests {
         renderer.render(&updated, TEST_CLEAR_COLOR)?;
         let full = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
         assert_eq!(partial.pixels(), full.pixels());
+        Ok(())
+    }
+
+    #[test]
+    fn separated_updates_preserve_the_clipped_path_between_them() -> Result<()> {
+        let mut renderer = test_renderer(128, 64)?;
+        let paths = [0.0, 48.0, 96.0].map(|x| {
+            triangle_path(
+                x,
+                ContentMask {
+                    bounds: Bounds {
+                        origin: gpui::point(gpui::px(x + 3.5), gpui::px(0.0)),
+                        size: gpui::size(gpui::px(15.0), gpui::px(24.0)),
+                    },
+                },
+            )
+        });
+        let paths = paths.into_iter().collect::<Result<Vec<_>>>()?;
+        let scene = |color| {
+            let mut scene = Scene::default();
+            for x in [0.0, 96.0] {
+                scene.insert_primitive(solid_quad(x, 0.0, 24.0, 24.0, color));
+            }
+            for path in &paths {
+                scene.insert_primitive(path.clone());
+            }
+            scene.finish();
+            scene
+        };
+        let before = scene(gpui::red());
+        let after = scene(gpui::green());
+        let target = FrameTarget {
+            width: 128,
+            height: 64,
+            clear_color: TEST_CLEAR_COLOR,
+        };
+        let mut frames = FrameDamage::default();
+        let atlas = gpui::AtlasChanges::Tiles(Vec::new());
+        frames.advance(&before, &atlas, target, 1);
+        let damage = frames.advance(&after, &atlas, target, 1);
+        let regions = damage.sparse_regions().expect("two separate redraws");
+        assert_eq!(PathUpload::new(&after.paths, regions)?.paints.len(), 2);
+        renderer.render(&after, TEST_CLEAR_COLOR)?;
+        let full = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        for sparse in [true, false] {
+            if !sparse {
+                renderer.devices.as_mut().unwrap().clear_depth_rects = false;
+            }
+            renderer.render(&before, TEST_CLEAR_COLOR)?;
+            renderer.render_region(&after, TEST_CLEAR_COLOR, Some(&damage))?;
+            let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+            assert!(partial.pixels() == full.pixels());
+        }
         Ok(())
     }
 
