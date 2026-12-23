@@ -126,7 +126,7 @@ impl SystemNotificationState {
         let mut action_ids = FxHashMap::default();
         for (index, action) in notification.actions.iter().enumerate() {
             let transport_id = format!("gpui-action-{index}");
-            built.action(&transport_id, &action.label);
+            built.action(&transport_id, &dbus_string(&action.label));
             action_ids.insert(transport_id, action.id.clone());
         }
 
@@ -236,10 +236,15 @@ fn build_notification(
             .hint(Hint::DesktopEntry(identifier.clone()));
     }
     built
-        .summary(&notification.title)
-        .body(&notification.body)
+        .summary(&dbus_string(&notification.title))
+        .body(&dbus_string(&notification.body))
         .action(DEFAULT_ACTION, DEFAULT_ACTION);
     built
+}
+
+/// D-Bus strings can't hold NUL bytes.
+fn dbus_string(text: &str) -> String {
+    text.replace('\0', " ")
 }
 
 /// Escapes `body` for servers that read it as markup, so that they show it as written.
@@ -321,6 +326,23 @@ mod tests {
 
         assert!(posted.finish(&tag, second));
         assert!(!posted.is_latest(&tag, first));
+    }
+
+    #[test]
+    fn notification_text_has_no_nul_bytes() {
+        let built = build_notification(
+            None,
+            &SystemNotification {
+                tag: "chat".into(),
+                title: "Al\0ice".into(),
+                body: "Hel\0lo".into(),
+                actions: Vec::new(),
+            },
+        );
+        assert_eq!(
+            (built.summary.as_str(), built.body.as_str()),
+            ("Al ice", "Hel lo")
+        );
     }
 
     #[test]
