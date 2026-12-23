@@ -1946,10 +1946,29 @@ async fn await_idle_sleep_prevention(
     }
 }
 
+/// The [`gpui::PinchEvent::delta`] between two scales of a pinch, which X11 and Wayland both
+/// report relative to its start.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn pinch_delta(previous_scale: f32, scale: f32) -> f32 {
+    if previous_scale > 0.0 {
+        scale / previous_scale - 1.0
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::{Point, px};
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn pinch_delta_is_relative_to_the_previous_scale() {
+        assert_eq!(pinch_delta(1.0, 1.5), 0.5);
+        assert_eq!(pinch_delta(4.0, 5.0), 0.25);
+        assert_eq!(pinch_delta(4.0, 3.0), -0.25);
+    }
 
     #[test]
     fn power_mode_callbacks_can_reenter_and_replace_themselves() -> anyhow::Result<()> {
