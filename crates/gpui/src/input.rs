@@ -1,6 +1,6 @@
 use crate::{
-    App, Bounds, ClipboardItem, Context, Entity, InputHandler, Pixels, TextInputConfiguration,
-    UTF16Selection, Window,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity, InputHandler, Pixels,
+    TextInputConfiguration, UTF16Selection, Window,
 };
 use std::ops::Range;
 
@@ -53,8 +53,18 @@ pub trait EntityInputHandler: 'static + Sized {
 
     /// See [`InputHandler::paste`] for details
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = item.text() {
-            self.replace_text_in_range(None, &text, window, cx);
+        match item.entries() {
+            [] | [ClipboardEntry::Image(_)] => {}
+            [ClipboardEntry::String(entry)] => {
+                if !entry.text.is_empty() {
+                    self.replace_text_in_range(None, &entry.text, window, cx);
+                }
+            }
+            _ => {
+                if let Some(text) = item.text() {
+                    self.replace_text_in_range(None, &text, window, cx);
+                }
+            }
         }
     }
 
@@ -675,6 +685,22 @@ mod tests {
         })
         .unwrap();
         (view, test_window.take_input_handler().unwrap())
+    }
+
+    #[gpui::test]
+    fn paste_skips_empty_text_and_combines_string_entries(cx: &mut TestAppContext) {
+        let (view, mut handler) = bounded_text_input(cx);
+        view.update(cx, |view, _| view.selection = 1..4);
+        handler.paste(ClipboardItem { entries: vec![] });
+        handler.paste(ClipboardItem::new_image(&crate::Image::empty()));
+        handler.paste(ClipboardItem::new_string(String::new()));
+        view.read_with(cx, |view, _| assert_eq!(view.text, "Lé😀日R"));
+        let item = ClipboardItem::new_string_with_metadata("😀".into(), "m".into());
+        handler.paste(item);
+        handler.paste(ClipboardItem {
+            entries: vec![String::from("a").into(), String::from("b").into()],
+        });
+        view.read_with(cx, |view, _| assert_eq!(view.text, "L😀ab日R"));
     }
 
     #[gpui::test]
