@@ -272,9 +272,20 @@ impl HttpClientWithUrl {
         *self.base_url.lock() = base_url;
     }
 
-    /// Builds a URL using the given path.
+    /// Appends the endpoint to the base URL, keeping any deployment path prefix.
     pub fn build_url(&self, path: &str) -> String {
-        format!("{}{}", self.base_url(), path)
+        let mut base = self.base_url();
+        if base.ends_with('/')
+            && let Some(suffix) = path.strip_prefix('/')
+            && Url::parse(&base).is_ok_and(|url| {
+                url.has_host() && url.query().is_none() && url.fragment().is_none()
+            })
+        {
+            base.push_str(suffix);
+        } else {
+            base.push_str(path);
+        }
+        base
     }
 }
 
@@ -511,6 +522,52 @@ mod tests {
         };
         assert_eq!(status(), StatusCode::OK);
         assert_eq!(status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn joins_endpoint_paths_without_duplicating_the_base_separator() {
+        let client = HttpClientWithUrl::new_url(Arc::new(BlockedHttpClient), "", None);
+        for (base, path, expected) in [
+            ("https://api.test/", "/rpc", "https://api.test/rpc"),
+            ("https://api.test", "/rpc", "https://api.test/rpc"),
+            (
+                "https://api.test/tenant/",
+                "/rpc",
+                "https://api.test/tenant/rpc",
+            ),
+            (
+                "https://api.test/tenant/",
+                "rpc",
+                "https://api.test/tenant/rpc",
+            ),
+            (
+                "https://api.test/tenant/",
+                "/items//a%2Fb?next=//a#part",
+                "https://api.test/tenant/items//a%2Fb?next=//a#part",
+            ),
+            (
+                "https://api.test/tenant/",
+                "?next=/rpc",
+                "https://api.test/tenant/?next=/rpc",
+            ),
+            ("https://api.test/tenant/", "", "https://api.test/tenant/"),
+            (
+                "https://api.test/?next=/",
+                "/rpc",
+                "https://api.test/?next=//rpc",
+            ),
+            (
+                "https://api.test/#view/",
+                "/rpc",
+                "https://api.test/#view//rpc",
+            ),
+            ("", "/rpc", "/rpc"),
+            ("not a URL/", "/rpc", "not a URL//rpc"),
+            ("https://api.test/", "//status", "https://api.test//status"),
+        ] {
+            client.set_base_url(base);
+            assert_eq!(client.build_url(path), expected, "{base} + {path}");
+        }
     }
 
     #[test]
