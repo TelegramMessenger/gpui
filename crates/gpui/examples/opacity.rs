@@ -136,7 +136,7 @@ impl Render for HelloWorld {
                                     .text_decoration_2()
                                     .text_decoration_wavy()
                                     .text_decoration_color(gpui::red())
-                                    .child(format!("opacity: {:.1}", self.opacity)),
+                                    .child(format!("opacity: {}%", (self.opacity * 100.0).floor())),
                             )
                             .child(
                                 svg()
