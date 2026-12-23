@@ -150,16 +150,11 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
     where
         F: FnOnce(&mut V) -> T,
     {
-        let (.., entry) = self
-            .0
-            .find::<MapKeyRef<'_, K>, _>((), &MapKeyRef(Some(key)), Bias::Left);
-        // Return early so that a missing key doesn't clone nodes shared with other trees.
-        if entry?.key != *key {
-            return None;
-        }
-        let mut tree = &mut self.0;
-        loop {
-            match Arc::make_mut(&mut tree.0) {
+        // Глубина узла и число потомков умещаются в u8.
+        let mut path = heapless::Vec::<u8, { u8::MAX as usize }>::new();
+        let mut node = self.0.0.as_ref();
+        let slot = loop {
+            match node {
                 Node::Internal {
                     child_summaries,
                     child_trees,
@@ -168,15 +163,28 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
                     let index = child_summaries
                         .iter()
                         .position(|last_key| last_key.0.as_ref() >= Some(key))?;
-                    tree = &mut child_trees[index];
+                    path.push(index as u8)
+                        .expect("path length fits the node height");
+                    node = child_trees[index].0.as_ref();
                 }
-                // Summaries only contain keys, so they stay as they are.
                 Node::Leaf { items, .. } => {
-                    let entry = items.iter_mut().find(|entry| entry.key == *key)?;
-                    return Some(f(&mut entry.value));
+                    break items.iter().position(|entry| entry.key == *key)?;
                 }
             }
+        };
+
+        // При промахе до Arc::make_mut не доходим.
+        let mut tree = &mut self.0;
+        for &index in &path {
+            let Node::Internal { child_trees, .. } = Arc::make_mut(&mut tree.0) else {
+                unreachable!();
+            };
+            tree = &mut child_trees[usize::from(index)];
         }
+        let Node::Leaf { items, .. } = Arc::make_mut(&mut tree.0) else {
+            unreachable!();
+        };
+        Some(f(&mut items[slot].value))
     }
 
     pub fn retain<F: FnMut(&K, &V) -> bool>(&mut self, mut predicate: F) {
@@ -756,6 +764,43 @@ mod tests {
             map.iter().collect::<Vec<_>>(),
             [(&1, &()), (&3, &()), (&10, &())]
         );
+    }
+
+    #[test]
+    fn update_reuses_the_matching_leaf_slot() {
+        #[derive(Clone)]
+        struct Compared(u8, Rc<Cell<usize>>);
+
+        impl PartialEq for Compared {
+            fn eq(&self, other: &Self) -> bool {
+                self.1.set(self.1.get() + 1);
+                self.0 == other.0
+            }
+        }
+
+        impl Eq for Compared {}
+
+        impl PartialOrd for Compared {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for Compared {
+            fn cmp(&self, other: &Self) -> Ordering {
+                Ord::cmp(&self.0, &other.0)
+            }
+        }
+
+        let comparisons = Rc::new(Cell::new(0));
+        let key = Compared(1, comparisons.clone());
+        let mut map = TreeMap::from_ordered_entries([(key.clone(), 42)]);
+        let snapshot = map.clone();
+        comparisons.set(0);
+        assert_eq!(map.update(&key, |value| mem::replace(value, 99)), Some(42));
+        assert_eq!(comparisons.get(), 1);
+        assert_eq!(snapshot.get(&key), Some(&42));
+        assert_eq!(map.get(&key), Some(&99));
     }
 
     #[test]
