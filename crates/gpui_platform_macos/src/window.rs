@@ -3146,6 +3146,16 @@ fn should_send_key_to_ime_first(
     }
 }
 
+/// The text a held key repeats in a field that turned press-and-hold off.
+fn held_key_text(event: &KeyDownEvent) -> Option<&str> {
+    // Enter, Tab and Space carry a character even as part of a shortcut.
+    let modifiers = event.keystroke.modifiers;
+    if !event.is_held || modifiers.control || modifiers.platform {
+        return None;
+    }
+    event.keystroke.key_char.as_deref()
+}
+
 extern "C" fn handle_key_event(
     this: &AnyObject,
     native_event: *mut AnyObject,
@@ -3231,9 +3241,7 @@ extern "C" fn handle_key_event(
                 return Bool::YES;
             }
 
-            if key_down_event.is_held
-                && let Some(key_char) = key_down_event.keystroke.key_char.as_ref()
-            {
+            if let Some(key_char) = held_key_text(&key_down_event) {
                 let handled = with_input_handler(this, |input_handler| {
                     if !input_handler.apple_press_and_hold_enabled() {
                         input_handler.replace_text_in_range(None, key_char);
@@ -4746,6 +4754,28 @@ mod tests {
                 result, ime_first,
                 "{key} with composition={is_composing} and preference={preference:?}"
             );
+        }
+    }
+
+    #[test]
+    fn held_shortcuts_do_not_repeat_text() {
+        for (key, character, text) in [
+            ("a", "a", Some("a")),
+            ("shift-a", "A", Some("A")),
+            ("alt-a", "å", Some("å")),
+            ("cmd-enter", "\n", None),
+            ("ctrl-enter", "\n", None),
+            ("ctrl-tab", "\t", None),
+            ("cmd-space", " ", None),
+        ] {
+            let mut keystroke = Keystroke::parse(key).expect("valid key");
+            keystroke.key_char = Some(character.to_owned());
+            let event = KeyDownEvent {
+                keystroke,
+                is_held: true,
+                prefer_character_input: false,
+            };
+            assert_eq!(held_key_text(&event), text, "{key}");
         }
     }
 
