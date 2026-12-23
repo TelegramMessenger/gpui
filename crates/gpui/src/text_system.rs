@@ -1502,6 +1502,21 @@ pub(crate) struct GlyphKey {
 }
 
 impl GlyphKey {
+    pub(crate) const EMPTY: Self = Self {
+        font_id: usize::MAX,
+        flags: 0,
+        sizes: 0,
+    };
+
+    /// Fast mixing hash for the run-invariant fields of a [`GlyphKey`].
+    #[inline(always)]
+    pub(crate) fn run_hash(self) -> usize {
+        let mut h = self.font_id as u64;
+        h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ self.sizes;
+        h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ self.flags;
+        (h ^ (h >> 32)) as usize
+    }
+
     /// The key of another glyph for a key without a glyph and subpixel variant.
     #[inline(always)]
     pub(crate) fn with_glyph(self, glyph_id: GlyphId, subpixel_variant: Point<u8>) -> Self {

@@ -2305,6 +2305,18 @@ impl<'a> VisualRow<'a> {
         })
     }
 
+    pub(super) fn runs_with_position_order(
+        self,
+    ) -> impl DoubleEndedIterator<Item = (FontId, &'a [ShapedGlyph], bool)> {
+        self.run_fragments().map(|(run, glyphs)| {
+            (
+                run.font_id,
+                glyphs,
+                run.glyphs.position_order == GlyphPositionOrder::NonDecreasing,
+            )
+        })
+    }
+
     #[inline]
     fn run_slices(
         self,

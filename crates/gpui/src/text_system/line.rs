@@ -550,12 +550,16 @@ fn paint_line(
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
         let mut decorations = DecorationCursor::default();
         let mut glyph_state = window.glyph_paint_state();
+        let has_decorations = decoration_runs
+            .iter()
+            .any(|run| run.underline.is_some() || run.strikethrough.is_some());
         let mut strikethroughs =
             SmallVec::<[(Point<Pixels>, Pixels, StrikethroughStyle); 1]>::new();
         // Each glyph is placed from an anchor, not by adding up the steps from the start of
         // the line: in f32 the sum drifts by whole pixels over thousands of glyphs.
         for placed in line.rows() {
             let row_y = placed.origin.y;
+            let row_x_offset = placed.origin.x - placed.row.start_x();
             let mut active = 0..0;
             let mut color = black();
             let mut current_underline: Option<(Pixels, UnderlineStyle, Range<usize>)> = None;
@@ -563,7 +567,16 @@ fn paint_line(
             let underline_y = row_y + underline_y_offset;
             let strikethrough_y = row_y + baseline_offset - layout.ascent * 0.25;
 
-            for (font_id, mut remaining) in placed.row.runs() {
+            for (font_id, mut remaining, x_ordered) in placed.row.runs_with_position_order() {
+                if !has_decorations && x_ordered {
+                    remaining = window.clip_ordered_glyph_slice(
+                        &glyph_state,
+                        font_id,
+                        layout.font_size,
+                        row_x_offset,
+                        remaining,
+                    );
+                }
                 while let Some(glyph) = remaining.first() {
                     if !active.contains(&glyph.index) {
                         let glyph_x = placed.glyph_x(glyph);
@@ -664,18 +677,31 @@ fn paint_line(
                         .iter()
                         .position(|g| !active.contains(&g.index) || g.is_emoji != is_emoji)
                         .map_or(remaining.len(), |i| i + 1);
-                    let (span, rest) = remaining.split_at(count);
+                    let (mut span, rest) = remaining.split_at(count);
                     remaining = rest;
+                    if has_decorations && x_ordered {
+                        span = window.clip_ordered_glyph_slice(
+                            &glyph_state,
+                            font_id,
+                            layout.font_size,
+                            row_x_offset,
+                            span,
+                        );
+                        if span.is_empty() {
+                            continue;
+                        }
+                    }
                     let run = window.prepare_glyph_run(
                         &mut glyph_state,
                         font_id,
                         layout.font_size,
                         color,
                     );
+                    let baseline_y = row_y + baseline_offset;
                     let glyphs = span.iter().map(|glyph| {
                         let origin = point(
-                            placed.glyph_x(glyph),
-                            row_y + baseline_offset + glyph.position.y,
+                            row_x_offset + glyph.position.x,
+                            baseline_y + glyph.position.y,
                         );
                         (origin, glyph.id)
                     });
@@ -2956,5 +2982,133 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(1, 0.4), (2, 0.7)]
         );
+    }
+
+    #[gpui::test]
+    fn clipped_long_line_matches_per_glyph_paint_oracle(cx: &mut TestAppContext) {
+        use crate::{ContentMask, MonochromeSprite, SubpixelSprite};
+
+        test_underline_handler_at_scales(cx, |window, cx| {
+            let text: SharedString = "abcdefgh".repeat(512).into();
+            let plain_run = TextRun {
+                len: text.len(),
+                font: font("Menlo"),
+                color: black(),
+                ..Default::default()
+            };
+            let decorated_runs: Vec<_> = (0..512)
+                .map(|i| TextRun {
+                    len: 8,
+                    font: font("Menlo"),
+                    color: if i % 2 == 0 {
+                        hsla(0.6, 0.7, 0.5, 1.)
+                    } else {
+                        black()
+                    },
+                    underline: (i % 4 == 0).then_some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(black()),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                })
+                .collect();
+
+            for (label, runs) in [("plain", vec![plain_run]), ("decorated", decorated_runs)] {
+                let line = window
+                    .text_system()
+                    .shape_line(text.clone(), px(12.), &runs, None);
+                let line_height = px(18.);
+                let baseline_offset = line.layout.baseline_offset(line_height);
+                for (origin_x, mask_bounds) in [
+                    (
+                        px(0.),
+                        Bounds::new(point(px(0.), px(0.)), size(px(320.), px(100.))),
+                    ),
+                    (
+                        px(-2400.),
+                        Bounds::new(point(px(40.), px(0.)), size(px(260.), px(100.))),
+                    ),
+                    (
+                        px(0.),
+                        Bounds::new(point(px(9000.), px(0.)), size(px(240.), px(100.))),
+                    ),
+                    (
+                        px(0.),
+                        Bounds::new(point(px(0.), px(0.)), size(px(0.), px(100.))),
+                    ),
+                ] {
+                    let origin = point(origin_x, px(10.));
+                    let mask = ContentMask {
+                        bounds: mask_bounds,
+                    };
+
+                    window.clear_painted_scene();
+                    window.with_content_mask(Some(mask), |window| {
+                        line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                            .unwrap();
+                    });
+                    let actual_scene = window.flatten_painted_scene();
+                    let actual_mono: Vec<(Bounds<ScaledPixels>, crate::AtlasTile, Hsla)> =
+                        actual_scene
+                            .monochrome_sprites
+                            .iter()
+                            .map(|s: &MonochromeSprite| (s.bounds, s.tile, s.color))
+                            .collect();
+                    let actual_sub: Vec<(Bounds<ScaledPixels>, crate::AtlasTile, Hsla)> =
+                        actual_scene
+                            .subpixel_sprites
+                            .iter()
+                            .map(|s: &SubpixelSprite| (s.bounds, s.tile, s.color))
+                            .collect();
+
+                    window.clear_painted_scene();
+                    window.with_content_mask(Some(mask), |window| {
+                        let mut decorations = DecorationCursor::default();
+                        for run in &line.layout.runs {
+                            for glyph in &run.glyphs {
+                                let (_, style) =
+                                    decorations.seek(&line.decoration_runs, glyph.index);
+                                let color = style.map_or(black(), |s| s.color);
+                                window
+                                    .paint_glyph(
+                                        point(
+                                            origin.x + glyph.position.x,
+                                            origin.y + baseline_offset + glyph.position.y,
+                                        ),
+                                        run.font_id,
+                                        glyph.id,
+                                        line.layout.font_size,
+                                        color,
+                                    )
+                                    .unwrap();
+                            }
+                        }
+                    });
+                    let expected_scene = window.flatten_painted_scene();
+                    let expected_mono: Vec<(Bounds<ScaledPixels>, crate::AtlasTile, Hsla)> =
+                        expected_scene
+                            .monochrome_sprites
+                            .iter()
+                            .map(|s: &MonochromeSprite| (s.bounds, s.tile, s.color))
+                            .collect();
+                    let expected_sub: Vec<(Bounds<ScaledPixels>, crate::AtlasTile, Hsla)> =
+                        expected_scene
+                            .subpixel_sprites
+                            .iter()
+                            .map(|s: &SubpixelSprite| (s.bounds, s.tile, s.color))
+                            .collect();
+
+                    assert_eq!(
+                        actual_mono, expected_mono,
+                        "{label} mono mismatch at origin_x={origin_x:?}, mask={mask_bounds:?}"
+                    );
+                    assert_eq!(
+                        actual_sub, expected_sub,
+                        "{label} subpixel mismatch at origin_x={origin_x:?}, mask={mask_bounds:?}"
+                    );
+                }
+            }
+        });
     }
 }

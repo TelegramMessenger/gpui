@@ -1591,6 +1591,43 @@ fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
 }
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
+const HOT_GLYPH_SLOTS: usize = 512;
+const HOT_GLYPH_MASK: usize = HOT_GLYPH_SLOTS - 1;
+const MIN_CLIPPED_RUN_GLYPHS: usize = 32;
+
+const _: () = assert!(SUBPIXEL_VARIANTS_X == 4);
+const _: () = assert!(SUBPIXEL_VARIANTS_Y == 1);
+
+#[inline(always)]
+fn quantize_glyph_x(origin_x: Pixels, scale_factor: f32) -> (ScaledPixels, u8) {
+    let scaled = origin_x.0 * scale_factor;
+    let steps = round_half_toward_zero(scaled * SUBPIXEL_VARIANTS_X as f32);
+    if steps.abs() < 8_388_608.0 {
+        let steps = steps as i32;
+        return (ScaledPixels((steps >> 2) as f32), (steps & 3) as u8);
+    }
+    quantize_glyph_x_slow(steps)
+}
+
+#[cold]
+fn quantize_glyph_x_slow(steps: f32) -> (ScaledPixels, u8) {
+    let quantized = steps / SUBPIXEL_VARIANTS_X as f32;
+    let integer = quantized.floor();
+    let fraction = quantized - integer;
+    (
+        ScaledPixels(integer),
+        (fraction * SUBPIXEL_VARIANTS_X as f32) as u8,
+    )
+}
+
+#[cold]
+fn alloc_hot_glyph_entries() -> Box<[HotGlyphEntry; HOT_GLYPH_SLOTS]> {
+    vec![HotGlyphEntry::EMPTY; HOT_GLYPH_SLOTS]
+        .into_boxed_slice()
+        .try_into()
+        .ok()
+        .expect("hot glyph table length matches HOT_GLYPH_SLOTS")
+}
 
 /// Whether any of `bounds` is inside `mask`. Never for a glyph without a finite position.
 // Compares plain floats, unlike `Bounds::intersects`, since this runs for each glyph.
@@ -1608,6 +1645,40 @@ struct CachedGlyph {
     tile: Option<AtlasTile>,
 }
 
+#[derive(Clone, Copy)]
+struct HotGlyphEntry {
+    key: GlyphKey,
+    generation: u32,
+    raster_origin: Point<ScaledPixels>,
+    /// Pre-converted tile size and atlas tile, or `None` for confirmed zero-ink glyphs.
+    tile: Option<(Size<ScaledPixels>, AtlasTile)>,
+}
+
+impl HotGlyphEntry {
+    const EMPTY: Self = Self {
+        key: GlyphKey::EMPTY,
+        generation: 0,
+        raster_origin: Point {
+            x: ScaledPixels(0.0),
+            y: ScaledPixels(0.0),
+        },
+        tile: None,
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FontMarginKey {
+    font_id: FontId,
+    font_size_bits: u32,
+    scale_factor_bits: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FontMargins {
+    left: f32,
+    right: f32,
+}
+
 /// Foreground-only cache for glyph raster bounds and atlas tiles.
 ///
 /// Every entry in the cache is valid; the window clears it on scale-factor
@@ -1615,6 +1686,9 @@ struct CachedGlyph {
 /// atlas was cleared or glyph tiles were removed.
 struct WindowGlyphCache {
     entries: FxHashMap<GlyphKey, CachedGlyph>,
+    hot_entries: Option<Box<[HotGlyphEntry; HOT_GLYPH_SLOTS]>>,
+    hot_generation: u32,
+    font_margins: FxHashMap<FontMarginKey, FontMargins>,
     /// Bytes of glyph and SVG tiles added to the atlas since unused ones were last evicted.
     added_tile_bytes: usize,
     /// How many bytes may be added before unused tiles are evicted again.
@@ -1625,6 +1699,9 @@ impl WindowGlyphCache {
     fn new() -> Self {
         Self {
             entries: FxHashMap::default(),
+            hot_entries: None,
+            hot_generation: 1,
+            font_margins: FxHashMap::default(),
             added_tile_bytes: 0,
             max_added_tile_bytes: image_atlas::MIN_SPRITE_EVICTION_BYTES,
         }
@@ -1632,7 +1709,60 @@ impl WindowGlyphCache {
 
     fn clear(&mut self) {
         self.entries = FxHashMap::default();
+        self.hot_entries = None;
+        self.hot_generation = 1;
+        self.font_margins = FxHashMap::default();
         self.added_tile_bytes = 0;
+    }
+
+    #[cold]
+    pub(super) fn invalidate_hot_cache(&mut self) {
+        self.hot_generation = self.hot_generation.wrapping_add(1);
+        if self.hot_generation == 0 {
+            self.hot_entries = None;
+            self.hot_generation = 1;
+        }
+    }
+
+    /// Conservative logical-pixel overhang margins around a glyph's origin for horizontal
+    /// culling of x-ordered glyph runs.
+    fn horizontal_clip_margins(
+        &mut self,
+        font_id: FontId,
+        font_size: Pixels,
+        scale_factor: f32,
+        text_system: &WindowTextSystem,
+    ) -> Option<FontMargins> {
+        if !(scale_factor > 0.0 && scale_factor.is_finite() && font_size.0.is_finite()) {
+            return None;
+        }
+        let key = FontMarginKey {
+            font_id,
+            font_size_bits: if font_size.0 == 0.0 {
+                0
+            } else {
+                font_size.0.to_bits()
+            },
+            scale_factor_bits: scale_factor.to_bits(),
+        };
+        if let Some(&margins) = self.font_margins.get(&key) {
+            return Some(margins);
+        }
+        let bbox = text_system.bounding_box(font_id, font_size);
+        if !bbox.origin.x.0.is_finite() || !bbox.size.width.0.is_finite() {
+            return None;
+        }
+        // Variable fonts and hinted/dilated outlines can extend past the OpenType `head`
+        // table bounding box, so pad generously and expand further if a rasterized glyph
+        // ever exceeds these bounds.
+        let extra = 4.0 / scale_factor;
+        let em_pad = font_size.0.abs() * 2.0;
+        let margins = FontMargins {
+            left: (-bbox.left().0).max(0.0) * 2.0 + em_pad + extra,
+            right: bbox.right().0.max(0.0) * 2.0 + em_pad + extra,
+        };
+        self.font_margins.insert(key, margins);
+        Some(margins)
     }
 
     /// Resolve visible ink at the snapped baseline.
@@ -1684,29 +1814,68 @@ impl WindowGlyphCache {
         if mask.is_empty() {
             return Ok(());
         }
+        if self.hot_entries.is_none() {
+            self.hot_entries = Some(alloc_hot_glyph_entries());
+        }
         let run_key = run.params.key();
+        let run_hash = run_key.run_hash();
+        let scale_factor = run.params.scale_factor;
+        let mut last_raw_y = f32::NAN;
+        let mut last_origin_y = ScaledPixels(0.0);
         for (origin, glyph_id) in glyphs {
-            let glyph_origin = origin.scale(run.params.scale_factor);
-            let quantized_origin = Point::new(
-                round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
-                    / SUBPIXEL_VARIANTS_X as f32,
-                round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
-                    / SUBPIXEL_VARIANTS_Y as f32,
-            );
-            // Subpixel offsets are measured from the lower pixel edge, even left of the origin.
-            let integer_origin = quantized_origin.map(f32::floor);
-            let fraction = quantized_origin - integer_origin;
-            let subpixel_variant = Point::new(
-                (fraction.x * SUBPIXEL_VARIANTS_X as f32) as u8,
-                (fraction.y * SUBPIXEL_VARIANTS_Y as f32) as u8,
-            );
-            let origin = integer_origin.map(ScaledPixels);
+            let (origin_x, subpixel_x) = quantize_glyph_x(origin.x, scale_factor);
+            let origin_y = if origin.y.0 == last_raw_y {
+                last_origin_y
+            } else {
+                last_raw_y = origin.y.0;
+                last_origin_y = ScaledPixels(round_half_toward_zero(origin.y.0 * scale_factor));
+                last_origin_y
+            };
+            let origin = Point::new(origin_x, origin_y);
+            let subpixel_variant = Point::new(subpixel_x, 0);
             let key = run_key.with_glyph(glyph_id, subpixel_variant);
-            if let Some(glyph) = self.cached_glyph(&key, origin, &mask) {
-                if let Some((bounds, tile)) = glyph {
-                    paint(bounds, tile);
+            let slot_ix = (run_hash ^ ((glyph_id.0 as usize) << 2) ^ usize::from(subpixel_x))
+                & HOT_GLYPH_MASK;
+            if let Some(hot_entries) = self.hot_entries.as_deref() {
+                let hot = hot_entries[slot_ix];
+                if hot.generation == self.hot_generation && hot.key == key {
+                    if let Some((tile_size, tile)) = hot.tile {
+                        let bounds = Bounds::new(origin + hot.raster_origin, tile_size);
+                        if is_visible(&bounds, &mask) {
+                            paint(bounds, tile);
+                        }
+                    }
+                    continue;
                 }
-                continue;
+            }
+            if let Some(&glyph) = self.entries.get(&key) {
+                if let Some(tile) = glyph.tile {
+                    let raster_origin = glyph.raster_bounds.origin.map(ScaledPixels::from);
+                    let tile_size = tile.bounds.size.map(ScaledPixels::from);
+                    if let Some(hot_entries) = self.hot_entries.as_deref_mut() {
+                        hot_entries[slot_ix] = HotGlyphEntry {
+                            key,
+                            generation: self.hot_generation,
+                            raster_origin,
+                            tile: Some((tile_size, tile)),
+                        };
+                    }
+                    let bounds = Bounds::new(origin + raster_origin, tile_size);
+                    if is_visible(&bounds, &mask) {
+                        paint(bounds, tile);
+                    }
+                    continue;
+                } else if glyph.raster_bounds.is_zero() {
+                    if let Some(hot_entries) = self.hot_entries.as_deref_mut() {
+                        hot_entries[slot_ix] = HotGlyphEntry {
+                            key,
+                            generation: self.hot_generation,
+                            raster_origin: Point::default(),
+                            tile: None,
+                        };
+                    }
+                    continue;
+                }
             }
             let params = RenderGlyphParams {
                 glyph_id,
@@ -1716,6 +1885,15 @@ impl WindowGlyphCache {
             if let Some((bounds, tile)) =
                 self.resolve_new_glyph(params, origin, mask, text_system, sprite_atlas)?
             {
+                let hot_entries = self.hot_entries.get_or_insert_with(alloc_hot_glyph_entries);
+                let raster_origin = bounds.origin - origin;
+                let tile_size = tile.bounds.size.map(ScaledPixels::from);
+                hot_entries[slot_ix] = HotGlyphEntry {
+                    key,
+                    generation: self.hot_generation,
+                    raster_origin,
+                    tile: Some((tile_size, tile)),
+                };
                 paint(bounds, tile);
             }
         }
@@ -1739,9 +1917,13 @@ impl WindowGlyphCache {
             None => {
                 if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES {
                     self.entries = FxHashMap::default();
+                    self.hot_entries = None;
+                    self.hot_generation = 1;
+                    self.font_margins = FxHashMap::default();
                 }
+                let raster_bounds = text_system.raster_bounds(&params)?;
                 self.entries.entry(key).or_insert(CachedGlyph {
-                    raster_bounds: text_system.raster_bounds(&params)?,
+                    raster_bounds,
                     tile: None,
                 })
             }
@@ -1766,6 +1948,25 @@ impl WindowGlyphCache {
             })?
             .context("missing atlas tile for glyph")?;
         entry.tile = Some(tile);
+        if params.scale_factor > 0.0
+            && params.scale_factor.is_finite()
+            && params.font_size.0.is_finite()
+            && let Some(margins) = self.font_margins.get_mut(&FontMarginKey {
+                font_id: params.font_id,
+                font_size_bits: if params.font_size.0 == 0.0 {
+                    0
+                } else {
+                    params.font_size.0.to_bits()
+                },
+                scale_factor_bits: params.scale_factor.to_bits(),
+            })
+        {
+            let left = (-(raster_bounds.origin.x.0 as f32) + 2.0) / params.scale_factor;
+            let right = ((raster_bounds.origin.x.0 + tile.bounds.size.width.0 + 2) as f32)
+                / params.scale_factor;
+            margins.left = margins.left.max(left);
+            margins.right = margins.right.max(right);
+        }
         Ok(Some((
             Bounds::new(origin, tile.bounds.size.map(Into::into)),
             tile,
@@ -6691,6 +6892,52 @@ impl Window {
                 dilation: state.dilation,
             },
         }
+    }
+
+    /// Narrows a non-decreasing-x glyph slice to the range whose ink can intersect the
+    /// active horizontal content mask.
+    #[inline]
+    pub(crate) fn clip_ordered_glyph_slice<'a>(
+        &mut self,
+        state: &GlyphPaintState,
+        font_id: FontId,
+        font_size: Pixels,
+        x_offset: Pixels,
+        glyphs: &'a [crate::ShapedGlyph],
+    ) -> &'a [crate::ShapedGlyph] {
+        let mask = state.content_mask.bounds;
+        if mask.is_empty() {
+            return &[];
+        }
+        if glyphs.len() < MIN_CLIPPED_RUN_GLYPHS
+            || !(self.scale_factor > 0.0 && self.scale_factor.is_finite() && x_offset.0.is_finite())
+        {
+            return glyphs;
+        }
+        let inv_scale = 1.0 / self.scale_factor;
+        let mask_left = mask.left().0 * inv_scale;
+        let mask_right = mask.right().0 * inv_scale;
+        let first_x = x_offset.0 + glyphs[0].position.x.0;
+        let last_x = x_offset.0 + glyphs[glyphs.len() - 1].position.x.0;
+        if first_x >= mask_left && last_x <= mask_right {
+            return glyphs;
+        }
+        let Some(margins) = self.glyph_cache.horizontal_clip_margins(
+            font_id,
+            font_size,
+            self.scale_factor,
+            &self.text_system,
+        ) else {
+            return glyphs;
+        };
+        let min_x = mask_left - margins.right - x_offset.0;
+        let max_x = mask_right + margins.left - x_offset.0;
+        let start = glyphs.partition_point(|glyph| glyph.position.x.0 <= min_x);
+        if start >= glyphs.len() {
+            return &[];
+        }
+        let end = start + glyphs[start..].partition_point(|glyph| glyph.position.x.0 < max_x);
+        &glyphs[start..end]
     }
 
     /// Paints glyphs that share a font and color. The record they go to is found once for all.
@@ -11857,6 +12104,193 @@ mod tests {
             peak_capacity / 4,
             cache.entries.capacity()
         );
+    }
+
+    #[test]
+    fn fast_quantize_glyph_x_matches_reference() {
+        let reference = |origin_x: Pixels, scale_factor: f32| {
+            let scaled = origin_x.0 * scale_factor;
+            let quantized =
+                crate::util::round_half_toward_zero(scaled * crate::SUBPIXEL_VARIANTS_X as f32)
+                    / crate::SUBPIXEL_VARIANTS_X as f32;
+            let integer = quantized.floor();
+            let fraction = quantized - integer;
+            (
+                ScaledPixels(integer),
+                (fraction * crate::SUBPIXEL_VARIANTS_X as f32) as u8,
+            )
+        };
+        let samples = [
+            -1e10_f32,
+            -8_388_608.0,
+            -1024.375,
+            -2.5,
+            -1.25,
+            -0.625,
+            -0.5,
+            -0.375,
+            -0.25,
+            -0.125,
+            -0.01,
+            -0.0,
+            0.0,
+            0.01,
+            0.125,
+            0.25,
+            0.375,
+            0.5,
+            0.625,
+            1.25,
+            2.5,
+            1024.375,
+            8_388_608.0,
+            1e10_f32,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for scale in [1.0_f32, 1.25, 1.5, 2.0, 3.0] {
+            for value in samples {
+                let (actual_x, actual_sub) = super::quantize_glyph_x(px(value), scale);
+                let (expected_x, expected_sub) = reference(px(value), scale);
+                assert_eq!(
+                    actual_sub, expected_sub,
+                    "subpixel mismatch for value={value}, scale={scale}"
+                );
+                if expected_x.0.is_nan() {
+                    assert!(actual_x.0.is_nan());
+                } else {
+                    assert_eq!(
+                        actual_x.0, expected_x.0,
+                        "origin mismatch for value={value}, scale={scale}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glyph_cache_l1_tracks_eviction_empty_glyphs_and_clear() {
+        use crate::{
+            ContentMask, FontId, GlyphId, HeadlessAtlas, RenderGlyphParams, TextSystem,
+            WindowTextSystem, text_system::font_resolution_tests::CountingTextSystem,
+        };
+        use std::sync::{Arc, atomic::Ordering};
+
+        let platform = Arc::new(CountingTextSystem::new(1));
+        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
+        let atlas = HeadlessAtlas::default();
+        let mut cache = super::WindowGlyphCache::new();
+        let run = super::PreparedGlyphRun {
+            content_mask: ContentMask {
+                bounds: Bounds::new(Point::default(), size(ScaledPixels(64.), ScaledPixels(64.))),
+            },
+            color: crate::black(),
+            params: RenderGlyphParams {
+                font_id: FontId(1),
+                glyph_id: GlyphId(0),
+                font_size: px(14.),
+                subpixel_variant: Point::default(),
+                scale_factor: 2.0,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            },
+        };
+
+        // First call populates L1 for both visible glyph (42) and zero-ink glyph (0),
+        // while keeping an offscreen unrasterized glyph (43) out of L1.
+        let mut painted = Vec::new();
+        cache
+            .resolve_run(
+                &run,
+                [
+                    (point(px(2.), px(10.)), GlyphId(42)),
+                    (point(px(6.), px(10.)), GlyphId(0)),
+                    (point(px(200.), px(10.)), GlyphId(43)),
+                ],
+                &text_system,
+                &atlas,
+                |bounds, tile| painted.push((bounds, tile)),
+            )
+            .unwrap();
+        assert_eq!(painted.len(), 1);
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 1);
+
+        // Second call hits L1 for 42 & 0, and now rasterizes 43 once it moves on-screen.
+        painted.clear();
+        cache
+            .resolve_run(
+                &run,
+                [
+                    (point(px(2.), px(10.)), GlyphId(42)),
+                    (point(px(6.), px(10.)), GlyphId(0)),
+                    (point(px(10.), px(10.)), GlyphId(43)),
+                ],
+                &text_system,
+                &atlas,
+                |bounds, tile| painted.push((bounds, tile)),
+            )
+            .unwrap();
+        assert_eq!(painted.len(), 2);
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 2);
+
+        // Evict glyph 42 from both the atlas and `entries` while retaining glyph 43.
+        let evicted_tile = painted[0].1;
+        let kept_tile = painted[1].1;
+        let evicted_params = RenderGlyphParams {
+            glyph_id: GlyphId(42),
+            ..run.params
+        };
+        crate::platform::PlatformAtlas::remove(&atlas, &evicted_params.into());
+        cache
+            .entries
+            .retain(|_, entry| entry.tile == Some(kept_tile));
+        cache.invalidate_hot_cache();
+        assert_eq!(cache.entries.len(), 1);
+
+        // Paint a new glyph through `resolve_glyph` so `entries.len()` returns to 2.
+        let new_glyph = RenderGlyphParams {
+            glyph_id: GlyphId(44),
+            ..run.params
+        };
+        let resolved_new = cache
+            .resolve_glyph(
+                new_glyph,
+                point(ScaledPixels(16.), ScaledPixels(20.)),
+                run.content_mask.bounds,
+                &text_system,
+                &atlas,
+            )
+            .unwrap();
+        assert!(resolved_new.is_some());
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 3);
+
+        // Painting the evicted glyph via `resolve_run` must miss L1 and re-rasterize.
+        painted.clear();
+        cache
+            .resolve_run(
+                &run,
+                [
+                    (point(px(2.), px(10.)), GlyphId(42)),
+                    (point(px(10.), px(10.)), GlyphId(43)),
+                ],
+                &text_system,
+                &atlas,
+                |bounds, tile| painted.push((bounds, tile)),
+            )
+            .unwrap();
+        assert_eq!(painted.len(), 2);
+        assert_ne!(painted[0].1.tile_id, evicted_tile.tile_id);
+        assert_eq!(painted[1].1, kept_tile);
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(cache.entries.len(), 3);
+
+        // Clearing releases L1 and font margin storage.
+        cache.clear();
+        assert!(cache.hot_entries.is_none());
+        assert!(cache.font_margins.is_empty());
     }
 
     struct EmptyView;

@@ -645,6 +645,7 @@ impl Window {
         self.glyph_cache
             .entries
             .retain(|_, glyph| glyph.tile.is_some_and(is_painted));
+        self.glyph_cache.invalidate_hot_cache();
         if self.glyph_cache.entries.capacity()
             > 1024.max(self.glyph_cache.entries.len().saturating_mul(4))
         {
@@ -2381,5 +2382,103 @@ mod tests {
 
     fn make_test_render_image(frame_count: usize, width: u32, height: u32) -> Arc<RenderImage> {
         Arc::new(RenderImage::for_test(frame_count, width, height))
+    }
+
+    #[gpui::test]
+    fn evicting_unused_sprites_invalidates_l1_before_resolve_glyph_and_resolve_run(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        struct Empty;
+        impl Render for Empty {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let platform =
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1));
+        let mut test_cx =
+            TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, platform.clone());
+        let (_, cx) = test_cx.add_window_view(|_, _| Empty);
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+
+            let mask = Bounds::new(Point::default(), size(ScaledPixels(64.), ScaledPixels(64.)));
+            let run = super::super::PreparedGlyphRun {
+                content_mask: crate::ContentMask { bounds: mask },
+                color: crate::black(),
+                params: RenderGlyphParams {
+                    font_id: FontId(1),
+                    glyph_id: GlyphId(0),
+                    font_size: px(16.),
+                    subpixel_variant: Point::default(),
+                    scale_factor: 1.0,
+                    is_emoji: false,
+                    subpixel_rendering: false,
+                    dilation: 0,
+                },
+            };
+
+            let mut painted = Vec::new();
+            window
+                .glyph_cache
+                .resolve_run(
+                    &run,
+                    [(point(px(2.), px(10.)), GlyphId(42))],
+                    &window.text_system,
+                    window.sprite_atlas.as_ref(),
+                    |bounds, tile| painted.push((bounds, tile)),
+                )
+                .unwrap();
+            assert_eq!(painted.len(), 1);
+            let evicted_tile = painted[0].1;
+            assert_eq!(window.glyph_cache.entries.len(), 1);
+            assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 1);
+
+            // Evict the glyph because it is not present in the rendered scene.
+            window.glyph_cache.added_tile_bytes = window.glyph_cache.max_added_tile_bytes + 1;
+            window.evict_unused_sprites();
+            assert!(window.glyph_cache.entries.is_empty());
+
+            // Resolve one new glyph via `resolve_glyph`, restoring `entries.len() == 1`.
+            let new_params = RenderGlyphParams {
+                glyph_id: GlyphId(44),
+                ..run.params
+            };
+            let resolved = window
+                .glyph_cache
+                .resolve_glyph(
+                    new_params,
+                    point(ScaledPixels(16.), ScaledPixels(10.)),
+                    mask,
+                    &window.text_system,
+                    window.sprite_atlas.as_ref(),
+                )
+                .unwrap();
+            assert!(resolved.is_some());
+            assert_eq!(window.glyph_cache.entries.len(), 1);
+            assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 2);
+
+            // Painting the evicted glyph via `resolve_run` must miss L1 and re-rasterize.
+            painted.clear();
+            window
+                .glyph_cache
+                .resolve_run(
+                    &run,
+                    [(point(px(2.), px(10.)), GlyphId(42))],
+                    &window.text_system,
+                    window.sprite_atlas.as_ref(),
+                    |bounds, tile| painted.push((bounds, tile)),
+                )
+                .unwrap();
+            assert_eq!(painted.len(), 1);
+            assert_ne!(painted[0].1.tile_id, evicted_tile.tile_id);
+            assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 3);
+            assert_eq!(window.glyph_cache.entries.len(), 2);
+        });
+        test_cx.quit();
     }
 }
