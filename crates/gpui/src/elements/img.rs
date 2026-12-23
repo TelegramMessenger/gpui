@@ -553,7 +553,7 @@ impl Element for Img {
                 }
                 // A clipped image can't show its next frame. Whatever brings it into
                 // view redraws the window.
-                if bounds.intersects(&window.content_mask().bounds) {
+                if !bounds.intersect(&window.content_mask().bounds).is_empty() {
                     match request_layout.next_frame {
                         NextFrame::Done => {}
                         NextFrame::Immediate => window.request_animation_frame(),

@@ -1197,6 +1197,86 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_animated_image_with_no_visible_area_stops_redrawing(cx: &mut TestAppContext) {
+        struct View {
+            image_size: crate::Size<Pixels>,
+            clip_size: crate::Size<Pixels>,
+            offset: Pixels,
+            image: Arc<RenderImage>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().size_full().child(
+                    div()
+                        .absolute()
+                        .left(px(10.))
+                        .top(px(10.))
+                        .w(self.clip_size.width)
+                        .h(self.clip_size.height)
+                        .overflow_hidden()
+                        .child(
+                            img(self.image.clone())
+                                .id("animation")
+                                .absolute()
+                                .left(self.offset)
+                                .top(self.offset)
+                                .w(self.image_size.width)
+                                .h(self.image_size.height)
+                                .debug_selector(|| "animation".into()),
+                        ),
+                )
+            }
+        }
+
+        let frames = [0, 1].map(|shade| {
+            ImageFrame::from_bgra(1, 1, vec![shade, 0, 0, 255], Duration::from_millis(50)).unwrap()
+        });
+        let renders = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, _| View {
+            image_size: size(px(16.), px(16.)),
+            clip_size: size(px(30.), px(30.)),
+            offset: px(10.),
+            image: Arc::new(RenderImage::from_frames(frames)),
+            renders: renders.clone(),
+        });
+        cx.update(|window, _| window.activate_window());
+
+        let mut rendering = Vec::new();
+        for ((width, height), (clip_width, clip_height), offset) in [
+            ((16., 16.), (30., 30.), 10.),
+            ((0., 16.), (30., 30.), 10.),
+            ((16., 0.), (30., 30.), 10.),
+            ((16., 16.), (30., 30.), 10.),
+            // Just one square pixel is still visible.
+            ((16., 16.), (11., 11.), 10.),
+            // The image spans the clip but the clip itself has no area.
+            ((16., 16.), (0., 11.), -5.),
+            ((16., 16.), (11., 0.), -5.),
+            ((16., 16.), (30., 30.), 10.),
+        ] {
+            view.update(cx, |view, cx| {
+                view.image_size = size(px(width), px(height));
+                view.clip_size = size(px(clip_width), px(clip_height));
+                view.offset = px(offset);
+                cx.notify();
+            });
+            rendering.push(keeps_rendering(&renders, cx));
+            if cfg!(debug_assertions) {
+                let actual = cx.debug_bounds("animation").expect("image was laid out");
+                assert_eq!(actual.origin, point(px(10. + offset), px(10. + offset)));
+                assert_eq!(actual.size, size(px(width), px(height)));
+            }
+        }
+        assert_eq!(
+            rendering,
+            [true, false, false, true, true, false, false, true]
+        );
+    }
+
+    #[gpui::test]
     fn repeating_animation_keeps_subframe_precision_after_days(cx: &mut TestAppContext) {
         let (deltas, window) = open_test_window(cx);
         cx.executor()
