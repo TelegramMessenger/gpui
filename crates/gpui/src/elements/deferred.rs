@@ -782,6 +782,56 @@ mod tests {
     }
 
     #[gpui::test]
+    fn invisible_drop_targets_hide_deferred_children_without_an_active_drag(
+        cx: &mut TestAppContext,
+    ) {
+        struct DropTargets {
+            visible: bool,
+        }
+
+        impl Render for DropTargets {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let popup = || deferred(div().size(px(20.)).bg(crate::red()));
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .group("targets")
+                    .child(
+                        div()
+                            .id("target")
+                            .drag_over::<u32>(|style, _, _, _| style.visible())
+                            .when(!self.visible, |target| target.invisible())
+                            .child(popup()),
+                    )
+                    .child(
+                        div()
+                            .id("group-target")
+                            .group_drag_over::<u32>("targets", |style| style.visible())
+                            .when(!self.visible, |target| target.invisible())
+                            .child(popup()),
+                    )
+            }
+        }
+
+        let (targets, cx) = cx.add_window_view(|_, _| DropTargets { visible: true });
+        let positions = [point(px(10.), px(10.)), point(px(10.), px(30.))];
+        for visible in [true, false, true] {
+            targets.update(cx, |target, cx| {
+                target.visible = visible;
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                assert!(!cx.has_active_drag());
+                window.draw(cx).clear(cx);
+                let colors = positions.map(|position| painted_colors_at(window, position));
+                let expected = if visible { vec![crate::red()] } else { vec![] };
+                assert_eq!(colors, [expected.clone(), expected]);
+            });
+        }
+    }
+
+    #[gpui::test]
     fn an_invisible_list_canvas_or_image_cache_defers_nothing(cx: &mut TestAppContext) {
         use crate::{AnyElement, ListAlignment, ListState, image_cache, list, retain_all};
 

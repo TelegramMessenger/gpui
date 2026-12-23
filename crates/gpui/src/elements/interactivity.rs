@@ -2474,7 +2474,7 @@ impl Interactivity {
                 if let Some(active_tooltip) = element_state.active_tooltip.as_ref() {
                     // An invisible element has no listeners left to hide its tooltip.
                     let invisible = style.visibility == Visibility::Hidden
-                        && !this.pointer_decides_visibility();
+                        && !this.pointer_decides_visibility(cx);
                     if this.tooltip_builder.is_some() && !invisible {
                         this.tooltip_id = set_tooltip_on_window(active_tooltip, window);
                     } else {
@@ -2550,7 +2550,7 @@ impl Interactivity {
                                 false
                             };
                         let invisible = style.visibility == Visibility::Hidden
-                            && !this.pointer_decides_visibility();
+                            && !this.pointer_decides_visibility(cx);
                         let drag = this.drag_drop.as_mut().filter(|drag| {
                             cx.has_active_drag()
                                 && (!drag.drag_over_styles.is_empty()
@@ -2582,16 +2582,17 @@ impl Interactivity {
     }
 
     /// Whether the visibility depends on what the pointer is over, which is only known in paint.
-    fn pointer_decides_visibility(&self) -> bool {
+    fn pointer_decides_visibility(&self, cx: &App) -> bool {
         let sets_visibility = |style: &StyleRefinement| style.visibility.is_some();
         self.hover_style.as_deref().is_some_and(sets_visibility)
             || self
                 .group_hover_style
                 .as_ref()
                 .is_some_and(|group| sets_visibility(&group.style))
-            || self.drag_drop.as_ref().is_some_and(|drag| {
-                !drag.drag_over_styles.is_empty() || !drag.group_drag_over_styles.is_empty()
-            })
+            || (cx.has_active_drag()
+                && self.drag_drop.as_ref().is_some_and(|drag| {
+                    !drag.drag_over_styles.is_empty() || !drag.group_drag_over_styles.is_empty()
+                }))
     }
 
     fn should_insert_hitbox(&self, style: &Style, window: &Window, cx: &App) -> bool {
