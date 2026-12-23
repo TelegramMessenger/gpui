@@ -292,6 +292,7 @@ impl<T> PriorityQueueCalloopSender<T> {
 pub(crate) struct PriorityQueueCalloopReceiver<T> {
     receiver: PriorityQueueReceiver<T>,
     wake_posted: Arc<AtomicBool>,
+    ping: calloop::ping::Ping,
     source: calloop::ping::PingSource,
 }
 
@@ -302,10 +303,11 @@ impl<T> PriorityQueueCalloopReceiver<T> {
         let wake_posted = Arc::new(AtomicBool::new(false));
 
         (
-            PriorityQueueCalloopSender::new(tx, Arc::clone(&wake_posted), ping),
+            PriorityQueueCalloopSender::new(tx, Arc::clone(&wake_posted), ping.clone()),
             Self {
                 receiver: rx,
                 wake_posted,
+                ping,
                 source,
             },
         )
@@ -349,6 +351,15 @@ impl<T> calloop::EventSource for PriorityQueueCalloopReceiver<T> {
         let action = self
             .source
             .process_events(readiness, token, |(), &mut ()| {
+                // `self.source` drains the underlying ping fd before invoking this closure.
+                // If `callback` unwinds before the loop clears `wake_posted`, re-arm the ping
+                // so the next dispatch delivers any remaining items or `Event::Closed` and
+                // clears `wake_posted` once the queue is empty.
+                let rearm_on_unwind = gpui_util::defer(|| {
+                    self.wake_posted.store(true, Ordering::Release);
+                    self.ping.ping();
+                });
+
                 loop {
                     loop {
                         match self.receiver.try_pop() {
@@ -362,7 +373,6 @@ impl<T> calloop::EventSource for PriorityQueueCalloopReceiver<T> {
                     }
 
                     if disconnected {
-                        callback(Event::Closed, &mut ());
                         break;
                     }
 
@@ -376,10 +386,14 @@ impl<T> calloop::EventSource for PriorityQueueCalloopReceiver<T> {
                         Ok(None) => break,
                         Err(_) => {
                             disconnected = true;
-                            callback(Event::Closed, &mut ());
                             break;
                         }
                     }
+                }
+
+                rearm_on_unwind.abort();
+                if disconnected {
+                    callback(Event::Closed, &mut ());
                 }
             })
             .map_err(ChannelError)?;
@@ -754,5 +768,184 @@ mod tests {
             state.closed,
             "receiver must observe closure after all senders drop"
         );
+    }
+
+    #[test]
+    fn calloop_recovers_remaining_and_new_messages_after_callback_unwind() {
+        let mut event_loop = calloop::EventLoop::try_new().unwrap();
+        let (tx, rx) = PriorityQueueCalloopReceiver::<usize>::new();
+        let process_calls = Arc::new(AtomicUsize::new(0));
+        let source = CountingSource {
+            inner: rx,
+            process_calls: Arc::clone(&process_calls),
+        };
+
+        struct State {
+            received: Vec<usize>,
+            closed: bool,
+        }
+
+        let mut state = State {
+            received: Vec::new(),
+            closed: false,
+        };
+
+        event_loop
+            .handle()
+            .insert_source(source, |evt, &mut (), state: &mut State| match evt {
+                Event::Msg(1) => panic!("simulated callback unwind"),
+                Event::Msg(id) => state.received.push(id),
+                Event::Closed => state.closed = true,
+            })
+            .unwrap();
+
+        tx.send(Priority::Medium, 1).unwrap();
+        tx.send(Priority::Medium, 2).unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            event_loop.dispatch(Some(Duration::from_millis(50)), &mut state)
+        }));
+        assert!(result.is_err());
+        assert!(state.received.is_empty());
+
+        tx.send(Priority::Medium, 3).unwrap();
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut state)
+            .unwrap();
+        assert_eq!(state.received, [2, 3]);
+        assert!(!state.closed);
+
+        let calls_after_drain = process_calls.load(Ordering::Relaxed);
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut state)
+            .unwrap();
+        assert_eq!(process_calls.load(Ordering::Relaxed), calls_after_drain);
+
+        drop(tx);
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut state)
+            .unwrap();
+        assert!(state.closed);
+    }
+
+    #[test]
+    fn calloop_recovers_after_unwind_on_last_message_and_disconnect() {
+        let mut event_loop = calloop::EventLoop::try_new().unwrap();
+        let (tx, rx) = PriorityQueueCalloopReceiver::<usize>::new();
+        let process_calls = Arc::new(AtomicUsize::new(0));
+        let source = CountingSource {
+            inner: rx,
+            process_calls: Arc::clone(&process_calls),
+        };
+
+        struct State {
+            received: Vec<usize>,
+            closed: bool,
+        }
+
+        let mut state = State {
+            received: Vec::new(),
+            closed: false,
+        };
+
+        event_loop
+            .handle()
+            .insert_source(source, |evt, &mut (), state: &mut State| match evt {
+                Event::Msg(0) => panic!("simulated callback unwind on last message"),
+                Event::Msg(id) => state.received.push(id),
+                Event::Closed => state.closed = true,
+            })
+            .unwrap();
+
+        // Unwind on the sole queued message, then send a new message immediately.
+        tx.send(Priority::Medium, 0).unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                event_loop.dispatch(Some(Duration::from_millis(50)), &mut state)
+            }))
+            .is_err()
+        );
+        tx.send(Priority::Medium, 1).unwrap();
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut state)
+            .unwrap();
+        assert_eq!(state.received, [1]);
+
+        let calls_after_first = process_calls.load(Ordering::Relaxed);
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut state)
+            .unwrap();
+        assert_eq!(process_calls.load(Ordering::Relaxed), calls_after_first);
+
+        // Unwind on the sole queued message, let an idle dispatch clear wake_posted,
+        // confirm no further spurious wakes, then send another message.
+        tx.send(Priority::Medium, 0).unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                event_loop.dispatch(Some(Duration::from_millis(50)), &mut state)
+            }))
+            .is_err()
+        );
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut state)
+            .unwrap();
+        let calls_after_cleanup = process_calls.load(Ordering::Relaxed);
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut state)
+            .unwrap();
+        assert_eq!(process_calls.load(Ordering::Relaxed), calls_after_cleanup);
+
+        tx.send(Priority::Medium, 2).unwrap();
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut state)
+            .unwrap();
+        assert_eq!(state.received, [1, 2]);
+
+        // Unwind on the sole queued message when the sender has already been dropped.
+        tx.send(Priority::Medium, 0).unwrap();
+        drop(tx);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                event_loop.dispatch(Some(Duration::from_millis(50)), &mut state)
+            }))
+            .is_err()
+        );
+        assert!(!state.closed);
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut state)
+            .unwrap();
+        assert!(state.closed);
+
+        let calls_after_close = process_calls.load(Ordering::Relaxed);
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut state)
+            .unwrap();
+        assert_eq!(process_calls.load(Ordering::Relaxed), calls_after_close);
+
+        // Unwind in Event::Closed itself must not re-arm or fire Event::Closed again.
+        let mut close_loop = calloop::EventLoop::try_new().unwrap();
+        let (close_tx, close_rx) = PriorityQueueCalloopReceiver::<usize>::new();
+        let mut closed_calls = 0usize;
+        close_loop
+            .handle()
+            .insert_source(close_rx, |evt, &mut (), closed_calls: &mut usize| {
+                if matches!(evt, Event::Closed) {
+                    *closed_calls += 1;
+                    panic!("simulated unwind on Event::Closed");
+                }
+            })
+            .unwrap();
+        drop(close_tx);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                close_loop.dispatch(Some(Duration::from_millis(50)), &mut closed_calls)
+            }))
+            .is_err()
+        );
+        assert_eq!(closed_calls, 1);
+        close_loop
+            .dispatch(Some(Duration::ZERO), &mut closed_calls)
+            .unwrap();
+        assert_eq!(closed_calls, 1);
     }
 }
