@@ -52,6 +52,7 @@ x11 = [
     "xkbcommon/x11",
     "xim",
     "open",
+    "uuid/v5",
 ]
 
 

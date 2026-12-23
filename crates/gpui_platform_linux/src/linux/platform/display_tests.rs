@@ -246,6 +246,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
         #[cfg(feature = "x11")]
+        check_monitors(cx).await;
+        #[cfg(feature = "x11")]
         check_display_resize(handle, cx);
         #[cfg(feature = "x11")]
         check_failed_dialog(handle, &mut received, cx).await;
@@ -382,7 +384,7 @@ fn check_display_resize(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     };
     let reported = |cx: &mut AsyncApp| {
         let size = handle.update(cx, |_, window, cx| {
-            let bounds = window.display(cx).unwrap().bounds();
+            let bounds = cx.primary_display().unwrap().bounds();
             bounds.size.to_device_pixels(window.scale_factor())
         });
         let size = size.unwrap();
@@ -397,6 +399,103 @@ fn check_display_resize(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     resize(width, height);
     show(monitor.mode, &monitor.outputs);
     assert_eq!(resized, (width - 100, height - 60));
+}
+
+// Notifications, centered windows and restored positions need the area of one monitor, and an X
+// screen spans all of them.
+#[cfg(feature = "x11")]
+async fn check_monitors(cx: &mut AsyncApp) {
+    use gpui::{Bounds, Empty, PlatformDisplay, WindowBounds, size};
+    use x11rb::{
+        connection::Connection as _,
+        protocol::{
+            randr::{ConnectionExt as _, MonitorInfo},
+            xproto::ConnectionExt as _,
+        },
+    };
+
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let screen = &connection.setup().roots[screen];
+    let resources = connection
+        .randr_get_screen_resources_current(screen.root)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let displays = |cx: &mut AsyncApp| cx.update(|cx| cx.displays());
+    let whole = displays(cx).remove(0);
+    let half = screen.width_in_pixels / 2;
+    let names = ["gpui-test-left", "gpui-test-right"].map(|name| {
+        let atom = connection.intern_atom(false, name.as_bytes()).unwrap();
+        atom.reply().unwrap().atom
+    });
+    for (index, name) in names.into_iter().enumerate() {
+        let monitor = MonitorInfo {
+            name,
+            primary: index == 1,
+            x: (index as u16 * half) as i16,
+            width: half,
+            height: screen.height_in_pixels - 100,
+            // The server adds a monitor for an output that isn't part of one.
+            outputs: resources.outputs[index..].to_vec(),
+            ..Default::default()
+        };
+        connection
+            .randr_set_monitor(screen.root, monitor)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    let found = displays(cx);
+    let [right, left] = &found[..] else {
+        panic!("unexpected displays {found:?}");
+    };
+    assert_eq!(left.bounds().origin, Point::default());
+    assert_eq!(right.bounds().origin, left.bounds().top_right());
+    assert_eq!(right.bounds().size, left.bounds().size);
+    assert_ne!(right.uuid().unwrap(), left.uuid().unwrap());
+    let primary = cx.update(|cx| cx.primary_display()).unwrap();
+    assert_eq!(primary.id(), right.id());
+
+    let on = |display: &Rc<dyn PlatformDisplay>| {
+        Bounds::centered_at(display.bounds().center(), size(px(100.), px(100.)))
+    };
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(on(left))),
+        focus: false,
+        show: false,
+        ..Default::default()
+    };
+    let window = cx
+        .open_window(options, |_, cx| cx.new(|_| Empty))
+        .await
+        .unwrap();
+    let (send, mut shown_on) = mpsc::unbounded();
+    let subscription = window
+        .update(cx, |_, window, cx| {
+            assert_eq!(window.display(cx).unwrap().id(), left.id());
+            window.observe_window_display(move |window, cx| {
+                let _ = send.unbounded_send(window.display(cx).unwrap().id());
+            })
+        })
+        .unwrap();
+    window
+        .update(cx, |_, window, _| window.set_bounds(on(right), None))
+        .unwrap();
+    while shown_on.next().await != Some(right.id()) {}
+
+    for name in names {
+        connection
+            .randr_delete_monitor(screen.root, name)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+    while shown_on.next().await != Some(whole.id()) {}
+    drop(subscription);
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 #[cfg(feature = "x11")]

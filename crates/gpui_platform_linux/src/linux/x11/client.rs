@@ -491,6 +491,17 @@ impl X11Connection {
                 xcb_connection.randr_select_input(screen.root, randr::NotifyMask::SCREEN_CHANGE),
             )
             .log_err();
+            // The root window is told when only the list of monitors changes, e.g. by
+            // `xrandr --setmonitor`.
+            check_reply(
+                || "Failed to select the events of the root window",
+                xcb_connection.change_window_attributes(
+                    screen.root,
+                    &xproto::ChangeWindowAttributesAux::new()
+                        .event_mask(xproto::EventMask::STRUCTURE_NOTIFY),
+                ),
+            )
+            .log_err();
         }
 
         let root = xcb_connection.setup().roots[0].root;
@@ -1016,6 +1027,12 @@ impl X11Client {
             .map(|window_reference| window_reference.window.clone())
     }
 
+    fn is_root_window(&self, window: xproto::Window) -> bool {
+        let state = self.0.borrow();
+        let mut screens = state.xcb_connection.setup().roots.iter();
+        screens.any(|screen| screen.root == window)
+    }
+
     fn read_xdnd_data(
         &self,
         window: xproto::Window,
@@ -1324,7 +1341,7 @@ impl X11Client {
                     self.read_xdnd_data(event.requestor, event.property, Some(event.time));
                 }
             }
-            Event::ConfigureNotify(event) => {
+            Event::ConfigureNotify(event) if !self.is_root_window(event.window) => {
                 let bounds = Bounds {
                     origin: Point {
                         x: event.x.into(),
@@ -1345,12 +1362,14 @@ impl X11Client {
                     .borrow_mut()
                     .follow_monitor_refresh_rate(event.window);
             }
-            Event::RandrScreenChangeNotify(event) => {
+            Event::RandrScreenChangeNotify(randr::ScreenChangeNotifyEvent { root, .. })
+            | Event::ConfigureNotify(xproto::ConfigureNotifyEvent { window: root, .. }) => {
                 let mut state = self.0.borrow_mut();
-                state.query_monitor_refresh_rates(event.root).log_err();
-                let windows = state.windows.keys().copied().collect::<Vec<_>>();
-                for window in windows {
-                    state.follow_monitor_refresh_rate(window);
+                state.query_monitor_refresh_rates(root).log_err();
+                let windows = state.windows.values().map(|window| window.window.clone());
+                let windows = windows.collect::<Vec<_>>();
+                for window in &windows {
+                    state.follow_monitor_refresh_rate(window.x_window);
                 }
                 let common = state.common.clone();
                 // GPUI reads the displays while it handles this.
@@ -1363,6 +1382,9 @@ impl X11Client {
                         .callbacks
                         .displays_changed
                         .get_or_insert(callback);
+                }
+                for window in windows {
+                    window.update_display();
                 }
             }
             Event::PropertyNotify(event) => {
@@ -1978,22 +2000,22 @@ impl X11Client {
             .iter()
             .enumerate()
             .filter_map(|(root_id, _)| {
-                Some(Rc::new(
-                    X11Display::new(&state.xcb_connection, state.scale_factor, root_id).ok()?,
-                ) as Rc<dyn PlatformDisplay>)
+                X11Display::on_screen(&state.xcb_connection, state.scale_factor, root_id).ok()
             })
+            .flatten()
+            .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
             .collect()
     }
 
     pub(crate) fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         let state = self.0.borrow();
-        X11Display::new(
+        let displays = X11Display::on_screen(
             &state.xcb_connection,
             state.scale_factor,
             state.x_root_index,
         )
-        .log_err()
-        .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
+        .log_err()?;
+        Some(Rc::new(displays.into_iter().next()?))
     }
 
     pub(crate) fn open_window(
@@ -2773,20 +2795,26 @@ pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
 /// The refresh interval of the monitor that shows most of the window, or of the first monitor
 /// when the window is on none.
 fn refresh_rate_for(window: Bounds<i32>, monitors: &[(Bounds<i32>, Duration)]) -> Option<Duration> {
-    let visible_area = |monitor: &Bounds<i32>| {
-        let overlap = monitor.intersect(&window).size;
+    monitor_showing(window, monitors, |monitor| monitor.0).map(|(_, refresh_rate)| *refresh_rate)
+}
+
+/// The monitor that shows most of the window, or the first one when the window is on none.
+pub(crate) fn monitor_showing<T>(
+    window: Bounds<i32>,
+    monitors: impl IntoIterator<Item = T>,
+    bounds: impl Fn(&T) -> Bounds<i32>,
+) -> Option<T> {
+    let visible_area = |monitor: &T| {
+        let overlap = bounds(monitor).intersect(&window).size;
         i64::from(overlap.width.max(0)) * i64::from(overlap.height.max(0))
     };
-    monitors
-        .iter()
-        .reduce(|best, monitor| {
-            if visible_area(&monitor.0) > visible_area(&best.0) {
-                monitor
-            } else {
-                best
-            }
-        })
-        .map(|(_, refresh_rate)| *refresh_rate)
+    monitors.into_iter().reduce(|best, monitor| {
+        if visible_area(&monitor) > visible_area(&best) {
+            monitor
+        } else {
+            best
+        }
+    })
 }
 
 /// Applies a visibility change to the refresh loop and reports the
