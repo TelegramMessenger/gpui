@@ -592,6 +592,7 @@ pub(crate) struct CursorStyleRequest {
 pub(crate) struct HitTest {
     pub(crate) ids: SmallVec<[HitboxId; 8]>,
     pub(crate) hover_hitbox_count: usize,
+    next_position: Cell<usize>,
     remaining_comparisons: Cell<usize>,
     positions: RefCell<FxHashMap<HitboxId, usize>>,
 }
@@ -607,9 +608,18 @@ impl HitTest {
         // Строим индекс, только когда суммарный поиск уже стоил полного прохода.
         let remaining = self.remaining_comparisons.get();
         if remaining > 0 {
-            let found = self.ids[..count]
-                .iter()
-                .position(|&candidate| candidate == id);
+            // При всплытии обработчики обычно идут в том же порядке, что и области под мышью.
+            // Проверяем подсказку только в пределах наведения или прокрутки.
+            let ids = &self.ids[..count];
+            let next = self.next_position.get();
+            if ids.get(next) == Some(&id) {
+                self.next_position.set(next + 1);
+                return true;
+            }
+            let found = ids.iter().position(|&candidate| candidate == id);
+            if let Some(index) = found {
+                self.next_position.set(index + 1);
+            }
             let compared = found.map_or(count, |index| index + 1);
             self.remaining_comparisons
                 .set(remaining.saturating_sub(compared));
@@ -1562,6 +1572,7 @@ impl Frame {
         if !set_hover_hitbox_count {
             hit_test.hover_hitbox_count = hit_test.ids.len();
         }
+        hit_test.next_position.set(0);
         hit_test.remaining_comparisons.set(hit_test.ids.len());
         // Переиспользуем память между событиями, но не держим буферы пикового перекрытия.
         let positions = hit_test.positions.get_mut();
@@ -18013,6 +18024,47 @@ mod tests {
         view.clone()
             .cached(crate::StyleRefinement::default().size(px(px_size)))
             .into_any_element()
+    }
+
+    fn overlapping_hits() -> super::HitTest {
+        let mut hits = super::HitTest::default();
+        let mut id = crate::HitboxId::FIRST;
+        for _ in 0..96 {
+            hits.ids.push(id);
+            id = id.next().next();
+        }
+        hits.ids.reverse();
+        hits.ids.swap(5, 63);
+        hits.remaining_comparisons.set(hits.ids.len());
+        hits
+    }
+
+    #[test]
+    fn ordered_hit_queries_skip_the_position_index() {
+        let hits = overlapping_hits();
+        for &id in &hits.ids {
+            assert!(hits.contains(id, hits.ids.len()));
+        }
+        assert!(hits.positions.borrow().is_empty());
+    }
+
+    #[test]
+    fn reordered_hit_queries_respect_hover_and_scroll_boundaries() {
+        let hits = overlapping_hits();
+        let hover = 40;
+        for &id in &hits.ids[..hover] {
+            assert!(hits.contains(id, hover));
+        }
+        let scroll_only = hits.ids[hover];
+        assert!(!hits.contains(scroll_only, hover));
+        assert!(hits.contains(scroll_only, hits.ids.len()));
+
+        for &id in hits.ids.iter().rev() {
+            for count in [hover, hits.ids.len()] {
+                assert_eq!(hits.contains(id, count), hits.ids[..count].contains(&id));
+            }
+        }
+        assert!(!hits.positions.borrow().is_empty());
     }
 
     #[gpui::test]
