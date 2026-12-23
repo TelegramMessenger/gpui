@@ -1336,6 +1336,9 @@ pub struct InteractiveTextState {
     hovered_index: Rc<Cell<Option<usize>>>,
     active_tooltip: Rc<RefCell<Option<ActiveTooltip>>>,
     long_press_tooltip_active: Rc<Cell<bool>>,
+    /// The text and its visible bounds from the latest prepaint. A tooltip is checked
+    /// and built after the frame that scheduled it, when the text may have moved.
+    tooltip_source: Rc<RefCell<Option<(TextLayout, Bounds<Pixels>)>>>,
 }
 
 /// InteractiveTest is a wrapper around StyledText that adds mouse interactions.
@@ -1433,8 +1436,8 @@ impl Element for InteractiveText {
     ) -> Hitbox {
         window.with_optional_state_mut::<InteractiveTextState, _>(
             global_id,
-            |interactive_state, window| {
-                if let Some(interactive_state) = interactive_state {
+            |mut interactive_state, window| {
+                if let Some(interactive_state) = interactive_state.as_deref_mut() {
                     if self.tooltip_builder.is_some() {
                         self.tooltip_id =
                             set_tooltip_on_window(&interactive_state.active_tooltip, window);
@@ -1447,7 +1450,17 @@ impl Element for InteractiveText {
 
                 self.text
                     .prepaint(None, inspector_id, bounds, state, window, cx);
-                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                // Window prepaint checks the active tooltip after this.
+                if self.tooltip_builder.is_some()
+                    && let Some(interactive_state) = interactive_state
+                {
+                    *interactive_state.tooltip_source.borrow_mut() = Some((
+                        self.text.layout().clone(),
+                        hitbox.bounds.intersect(&hitbox.content_mask.bounds),
+                    ));
+                }
+                hitbox
             },
         )
     }
@@ -1590,8 +1603,9 @@ impl Element for InteractiveText {
                     let active_tooltip = interactive_state.active_tooltip.clone();
                     let build_tooltip = Rc::new({
                         let tooltip_is_hoverable = false;
-                        let text_layout = text_layout.clone();
+                        let tooltip_source = interactive_state.tooltip_source.clone();
                         move |window: &mut Window, cx: &mut App| {
+                            let text_layout = tooltip_source.borrow().as_ref()?.0.clone();
                             text_layout
                                 .source_index_for_position(window.mouse_position())
                                 .and_then(|position| tooltip_builder(position, window, cx))
@@ -1601,15 +1615,16 @@ impl Element for InteractiveText {
 
                     // Use bounds instead of testing hitbox since this is called during prepaint.
                     let check_is_hovered_during_prepaint = Rc::new({
-                        let source_bounds = hitbox.bounds;
-                        let text_layout = text_layout.clone();
+                        let tooltip_source = interactive_state.tooltip_source.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
-                            text_layout
-                                .index_for_position(window.mouse_position())
-                                .is_ok()
-                                && source_bounds.contains(&window.mouse_position())
-                                && pending_mouse_down.get().is_none()
+                            let position = window.mouse_position();
+                            tooltip_source.borrow().as_ref().is_some_and(
+                                |(text_layout, visible_bounds)| {
+                                    text_layout.index_for_position(position).is_ok()
+                                        && visible_bounds.contains(&position)
+                                },
+                            ) && pending_mouse_down.get().is_none()
                         }
                     });
 
@@ -2274,6 +2289,67 @@ mod tests {
             .to_platform_input(),
             cx,
         );
+    }
+
+    #[crate::test]
+    fn interactive_text_tooltip_does_not_stay_where_the_text_was(cx: &mut TestAppContext) {
+        use crate::{AppContext as _, InteractiveElement as _};
+        use std::time::Duration;
+
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                div().size(px(20.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        #[derive(Default)]
+        struct View {
+            top: Pixels,
+            layout: TextLayout,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let text = StyledText::new("some text");
+                self.layout = text.layout().clone();
+                div().pt(self.top).child(
+                    InteractiveText::new("text", text)
+                        .tooltip(|_, _, cx| Some(cx.new(|_| Tooltip).into())),
+                )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| View::default());
+        let position = view.read_with(cx, |view, _| {
+            view.layout.position_for_index(1).unwrap() + point(px(1.), px(1.))
+        });
+        let move_text = |view: &crate::Entity<View>, cx: &mut crate::VisualTestContext, top| {
+            view.update(cx, |view, cx| {
+                view.top = top;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let wait = |cx: &mut crate::VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+
+        // The text moves before the tooltip is due.
+        cx.simulate_mouse_move(position, None, Default::default());
+        move_text(&view, cx, px(200.));
+        wait(cx);
+        assert!(cx.debug_bounds("tooltip").is_none());
+
+        // The text moves while the tooltip is visible.
+        move_text(&view, cx, px(0.));
+        cx.simulate_mouse_move(position, None, Default::default());
+        wait(cx);
+        assert!(cx.debug_bounds("tooltip").is_some());
+        move_text(&view, cx, px(200.));
+        assert!(cx.debug_bounds("tooltip").is_none());
     }
 
     #[crate::test]

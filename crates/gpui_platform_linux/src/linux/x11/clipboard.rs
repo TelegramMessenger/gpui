@@ -34,7 +34,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
     connection::Connection,
-    errors::ConnectionError,
+    errors::{ConnectionError, ReplyError},
     protocol::{
         Event,
         xproto::{
@@ -64,6 +64,7 @@ x11rb::atom_manager! {
         CLIPBOARD_MANAGER,
         SAVE_TARGETS,
         TARGETS,
+        MULTIPLE,
         ATOM,
         INCR,
 
@@ -357,6 +358,7 @@ impl Inner {
                     self.atoms.CLIPBOARD_MANAGER,
                     self.atoms.SAVE_TARGETS,
                     self.atoms.TARGETS,
+                    self.atoms.MULTIPLE,
                     self.atoms.ATOM,
                     self.atoms.INCR,
                     self.atoms.ARBOARD_CLIPBOARD,
@@ -674,17 +676,9 @@ impl Inner {
         Ok(false)
     }
 
-    fn handle_selection_request(&self, event: SelectionRequestEvent) -> Result<()> {
-        let selection = match self.kind_of(event.selection) {
-            Some(kind) => kind,
-            None => {
-                log::warn!(
-                    "Received a selection request to a selection other than the CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
-                );
-                return Ok(());
-            }
-        };
-
+    /// Writes the requested target to the requested property. Returns whether the selection has
+    /// this target.
+    fn convert(&self, selection: ClipboardKind, event: SelectionRequestEvent) -> Result<bool> {
         let success;
         // we are asked for a list of supported conversion targets
         if event.target == self.atoms.TARGETS {
@@ -694,6 +688,7 @@ impl Inner {
             );
             let mut targets = Vec::with_capacity(10);
             targets.push(self.atoms.TARGETS);
+            targets.push(self.atoms.MULTIPLE);
             targets.push(self.atoms.SAVE_TARGETS);
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
@@ -762,6 +757,69 @@ impl Inner {
                 success = false;
             }
         }
+        Ok(success)
+    }
+
+    /// Converts the selection to several targets. The requested property lists each of them with
+    /// the property to write it to. Clipboard managers save the data of an application this way.
+    fn convert_multiple(
+        &self,
+        selection: ClipboardKind,
+        event: SelectionRequestEvent,
+    ) -> Result<bool> {
+        let conn = &self.server.conn;
+        let any = AtomEnum::ANY;
+        let list = conn
+            .get_property(false, event.requestor, event.property, any, 0, u32::MAX / 4)
+            .map_err(into_unknown)?;
+        let list = match list.reply() {
+            Ok(list) => list,
+            // The requestor is gone or named a bad property. The connection stays usable.
+            Err(ReplyError::X11Error(_)) => return Ok(false),
+            Err(error) => return Err(into_unknown(error)),
+        };
+        let Some(atoms) = list.value32() else {
+            return Ok(false);
+        };
+        let mut atoms = atoms.collect::<Vec<_>>();
+        for pair in atoms.chunks_exact_mut(2) {
+            let request = SelectionRequestEvent {
+                target: pair[0],
+                property: pair[1],
+                ..event
+            };
+            if !self.convert(selection, request)? {
+                // This is how the requestor learns which targets are missing.
+                pair[0] = NONE;
+            }
+        }
+        conn.change_property32(
+            PropMode::REPLACE,
+            event.requestor,
+            event.property,
+            list.type_,
+            &atoms,
+        )
+        .map_err(into_unknown)?;
+        Ok(true)
+    }
+
+    fn handle_selection_request(&self, event: SelectionRequestEvent) -> Result<()> {
+        let selection = match self.kind_of(event.selection) {
+            Some(kind) => kind,
+            None => {
+                log::warn!(
+                    "Received a selection request to a selection other than the CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
+                );
+                return Ok(());
+            }
+        };
+
+        let success = if event.target == self.atoms.MULTIPLE {
+            self.convert_multiple(selection, event)?
+        } else {
+            self.convert(selection, event)?
+        };
         // on failure we notify the requester of it
         let property = if success {
             event.property

@@ -286,16 +286,17 @@ impl Asset for SvgAsset {
 mod tests {
     use super::{SvgAsset, SvgContent};
     use crate::{
-        Context, DevicePixels, Easing, ImageAssetLoader, ImageCacheError, IntoElement, Render,
-        Resource, SpriteAnimationId, Styled, TestAppContext, TimedTransformation, Transformation,
-        VisualTestContext, Window, div,
+        Bounds, Context, DevicePixels, Easing, ImageAssetLoader, ImageCacheError, IntoElement,
+        Render, Resource, SpriteAnimationId, Styled, TestAppContext, TimedTransformation,
+        Transformation, TransformationMatrix, VisualTestContext, Window, canvas, div,
         file_system::{FileSystem, ReadLimit},
+        point,
         prelude::*,
         px, red, size, svg,
     };
     use futures::future::BoxFuture;
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         f32::consts::FRAC_PI_2,
         io,
         path::{Path, PathBuf},
@@ -475,6 +476,35 @@ mod tests {
 
     const SQUARE_SVG: &[u8] =
         br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="8" height="16"/></svg>"#;
+
+    #[crate::test]
+    fn painting_an_svg_over_no_area_succeeds(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let results = Rc::new(RefCell::new(Vec::new()));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            let results = results.clone();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, cx| {
+                    for (width, height) in [(0., 16.), (16., 0.), (0., 0.), (16., 16.)] {
+                        let result = window.paint_svg(
+                            Bounds::new(point(px(0.), px(0.)), size(px(width), px(height))),
+                            "square.svg".into(),
+                            Some(SQUARE_SVG),
+                            TransformationMatrix::unit(),
+                            red(),
+                            cx,
+                        );
+                        results.borrow_mut().push(result.is_ok());
+                    }
+                },
+            )
+        });
+        assert_eq!(*results.borrow(), [true; 4]);
+        cx.update(|window, _| {
+            assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 1);
+        });
+    }
 
     struct AnimatedSvgView {
         transformation: TimedTransformation,

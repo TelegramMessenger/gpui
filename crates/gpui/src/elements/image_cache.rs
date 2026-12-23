@@ -1,6 +1,7 @@
 use crate::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, ImageCacheProvider,
-    InspectorElementId, LayoutId, ParentElement, Pixels, Style, StyleRefinement, Styled, Window,
+    AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, ImageCacheProvider,
+    InspectorElementId, LayoutId, ParentElement, Pixels, Style, StyleRefinement, Styled,
+    Visibility, Window,
 };
 use refineable::Refineable;
 use smallvec::SmallVec;
@@ -55,15 +56,17 @@ impl Element for ImageCacheElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let image_cache = self.image_cache_provider.provide(window, cx);
         window.with_image_cache(Some(image_cache), |window| {
-            let child_layout_ids = self
-                .children
-                .iter_mut()
-                .map(|child| child.request_layout(window, cx))
-                .collect::<SmallVec<_>>();
             let mut style = Style::default();
             style.refine(&self.style);
-            let layout_id = window.request_layout(style, child_layout_ids.iter().copied(), cx);
-            (layout_id, child_layout_ids)
+            window.with_text_style(style.text_style().cloned(), |window| {
+                let child_layout_ids = self
+                    .children
+                    .iter_mut()
+                    .map(|child| child.request_layout(window, cx))
+                    .collect::<SmallVec<_>>();
+                let layout_id = window.request_layout(style, child_layout_ids.iter().copied(), cx);
+                (layout_id, child_layout_ids)
+            })
         })
     }
 
@@ -71,16 +74,29 @@ impl Element for ImageCacheElement {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let mut style = Style::default();
+        style.refine(&self.style);
+        if style.display == Display::None {
+            return;
+        }
+
         let image_cache = self.image_cache_provider.provide(window, cx);
+        let mask = style.overflow_mask(bounds, window.rem_size());
         window.with_image_cache(Some(image_cache), |window| {
-            for child in &mut self.children {
-                child.prepaint(window, cx);
-            }
+            window.with_element_opacity(style.opacity, |window| {
+                window.with_text_style(style.text_style().cloned(), |window| {
+                    window.with_content_mask(mask, |window| {
+                        for child in &mut self.children {
+                            child.prepaint(window, cx);
+                        }
+                    })
+                })
+            })
         })
     }
 
@@ -88,29 +104,123 @@ impl Element for ImageCacheElement {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         _prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let mut style = Style::default();
+        style.refine(&self.style);
+        if style.display == Display::None || style.visibility == Visibility::Hidden {
+            return;
+        }
+
         let image_cache = self.image_cache_provider.provide(window, cx);
         window.with_image_cache(Some(image_cache), |window| {
-            for child in &mut self.children {
-                child.paint(window, cx);
-            }
+            window.with_element_opacity(style.opacity, |window| {
+                style.paint(bounds, window, cx, |window, cx| {
+                    let mask = style.overflow_mask(bounds, window.rem_size());
+                    window.with_text_style(style.text_style().cloned(), |window| {
+                        window.with_content_mask(mask, |window| {
+                            for child in &mut self.children {
+                                child.paint(window, cx);
+                            }
+                        })
+                    })
+                });
+            })
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::ImageCacheElement;
     use crate::{
         Context, Entity, ImageSource, IntoElement, ListAlignment, ListState, Render,
-        RetainAllImageCache, TestAppContext, Window, image_cache, img, list, prelude::*, px,
-        uniform_list,
+        RetainAllImageCache, TestAppContext, Window, black, canvas, image_cache, img, list, point,
+        prelude::*, px, red, size, uniform_list,
     };
     use http_client::FakeHttpClient;
+    use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn styles_apply_to_the_element_and_its_children(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let cache = cx.update(|_, cx| RetainAllImageCache::new(cx));
+        let child = Rc::new(Cell::new(None));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            let child = child.clone();
+            image_cache(cache.clone())
+                .size(px(50.))
+                .bg(black())
+                .text_color(red())
+                .line_height(px(40.))
+                .opacity(0.5)
+                .overflow_hidden()
+                // One line of text, which puts the canvas below it.
+                .child("text")
+                .child(canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        child.set(Some((
+                            bounds.origin.y,
+                            window.text_style().color,
+                            window.element_opacity(),
+                            window.content_mask().bounds.size,
+                        )));
+                    },
+                ))
+        });
+        assert_eq!(
+            child.get(),
+            Some((px(40.), red(), 0.5, size(px(50.), px(50.))))
+        );
+        cx.update(|window, _| {
+            let [background] = window.rendered_frame.scene.quads.as_slice() else {
+                panic!("expected only the background");
+            };
+            assert_eq!(background.background, black().opacity(0.5).into());
+        });
+    }
+
+    #[gpui::test]
+    fn hidden_and_invisible_elements_paint_nothing(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let cache = cx.update(|_, cx| RetainAllImageCache::new(cx));
+        type Restyle = fn(ImageCacheElement) -> ImageCacheElement;
+        let cases: [(Restyle, usize, usize); 3] = [
+            (|element| element, 1, 1),
+            (Styled::hidden, 0, 0),
+            (Styled::invisible, 1, 0),
+        ];
+        for (case, (restyle, expected_prepaints, expected_paints)) in cases.into_iter().enumerate()
+        {
+            let prepaints = Rc::new(Cell::new(0));
+            let paints = Rc::new(Cell::new(0));
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                let prepaints = prepaints.clone();
+                let paints = paints.clone();
+                restyle(image_cache(cache.clone()).size(px(50.)).bg(black())).child(canvas(
+                    move |_, _, _| prepaints.set(prepaints.get() + 1),
+                    move |_, _, _, _| paints.set(paints.get() + 1),
+                ))
+            });
+            assert_eq!(
+                (prepaints.get(), paints.get()),
+                (expected_prepaints, expected_paints),
+                "case {case}"
+            );
+            cx.update(|window, _| {
+                assert_eq!(
+                    window.rendered_frame.scene.quads.len(),
+                    expected_paints,
+                    "case {case}"
+                );
+            });
+        }
+    }
 
     #[gpui::test]
     fn rows_laid_out_in_prepaint_use_the_image_cache(cx: &mut TestAppContext) {

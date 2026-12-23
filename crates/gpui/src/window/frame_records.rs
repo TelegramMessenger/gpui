@@ -1586,6 +1586,39 @@ mod tests {
     }
 
     #[test]
+    fn replaying_a_cached_layer_clips_an_effect_to_its_group() {
+        use crate::{ContentMask, PaintCustom, point, px, size};
+
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(16.), px(12.))).scale(1.);
+        let mut records = FrameRecords::default();
+        let child = records.begin_prepaint();
+        records.end_record();
+        records.begin_paint(child);
+        records.push_layer();
+        records.insert_primitive(PaintCustom::backdrop_effect(
+            std::rc::Rc::new(crate::test_effects::inversion([0., 0., 16., 12.], [64, 64])),
+            ContentMask { bounds },
+        ));
+        records.pop_layer();
+        records.end_record();
+
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        let viewport = Bounds::new(point(px(4.), px(2.)), size(px(8.), px(6.))).scale(1.);
+        scene.set_viewport(viewport);
+        // Twice, as each frame replays what was recorded once.
+        for _ in 0..2 {
+            scene.clear();
+            scene.set_viewport(viewport);
+            records.flatten_record(child, &mut scene);
+            scene.finish();
+            let custom = scene.customs.first().expect("the effect");
+            assert_eq!(custom.content_mask.bounds, bounds);
+            assert_eq!(custom.effect().expect("an effect").clip.bounds, viewport);
+        }
+    }
+
+    #[test]
     fn finish_frame_sweeps_deep_tree_iteratively() {
         let mut records = FrameRecords::default();
         let prev_root = records.begin_frame();

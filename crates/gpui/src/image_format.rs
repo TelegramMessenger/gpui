@@ -1,5 +1,5 @@
 use crate::SharedString;
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 /// The MIME type of an encoded image, independent of the installed decoder.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -28,19 +28,27 @@ impl ImageFormat {
     /// Parses an image media type, ignoring parameters and normalizing case and aliases.
     /// The subtype must be a concrete [RFC 6838 restricted name](https://www.rfc-editor.org/rfc/rfc6838#section-4.2).
     pub fn from_mime_type(value: &str) -> Option<Self> {
-        let essence = value.split(';').next()?.trim();
-        let (kind, subtype) = essence.split_once('/')?;
-        if !kind.eq_ignore_ascii_case("image")
+        let essence = value.split_once(';').map_or(value, |(mime, _)| mime).trim();
+        let (prefix, subtype) = essence.split_at_checked("image/".len())?;
+        if !prefix.eq_ignore_ascii_case("image/")
             || subtype.len() > 127
             || !subtype.as_bytes().first()?.is_ascii_alphanumeric()
-            || !subtype
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&byte))
         {
             return None;
         }
-        let mime = essence.to_ascii_lowercase();
-        Some(match mime.as_str() {
+        let mut needs_lowercase = prefix != "image/";
+        for byte in subtype.bytes() {
+            if !byte.is_ascii_alphanumeric() && !b"!#$&-^_.+".contains(&byte) {
+                return None;
+            }
+            needs_lowercase |= byte.is_ascii_uppercase();
+        }
+        let mime = if needs_lowercase {
+            Cow::Owned(essence.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(essence)
+        };
+        Some(match mime.as_ref() {
             "image/jpg" => Self::JPEG,
             "image/tif" => Self::TIFF,
             "image/x-icon" | "image/vnd.microsoft.icon" => Self::ICO,
@@ -170,6 +178,22 @@ impl Default for ClipboardImagePreferences {
 mod tests {
     use super::*;
     use crate::Image;
+
+    #[test]
+    fn image_mime_types_normalize_prefix_and_subtype_independently() {
+        for mime in [
+            "image/x-demo",
+            "IMAGE/x-demo",
+            "image/x-Demo",
+            "Image/X-DEMO",
+        ] {
+            assert_eq!(
+                ImageFormat::from_mime_type(mime).unwrap().mime_type(),
+                "image/x-demo"
+            );
+        }
+        assert_eq!(ImageFormat::from_mime_type("imageé/png"), None);
+    }
 
     #[test]
     fn image_mime_types_are_canonical_and_open_ended() {

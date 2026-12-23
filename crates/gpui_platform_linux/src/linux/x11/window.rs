@@ -2214,6 +2214,14 @@ impl PlatformWindow for X11Window {
         client.update_ime_position(bounds);
     }
 
+    fn supports_backdrop_effects(&self) -> bool {
+        let state = self.0.state.borrow();
+        state
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.supports_backdrop_effects())
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.0.state.borrow().renderer.as_ref()?.gpu_specs()
     }

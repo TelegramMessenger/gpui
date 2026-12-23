@@ -6,7 +6,6 @@ use crate::{
 use gpui_util::collections::FxHashMap;
 use std::{
     path::{Path, PathBuf},
-    str::FromStr,
     sync::Arc,
 };
 
@@ -23,39 +22,39 @@ pub enum ImageSource {
     Custom(Arc<dyn Fn(&mut Window, &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>>>),
 }
 
-fn is_uri(uri: &str) -> bool {
-    url::Url::from_str(uri).is_ok()
-}
-
 impl From<SharedUri> for ImageSource {
     fn from(value: SharedUri) -> Self {
         Self::Resource(Resource::Uri(value))
     }
 }
 
-impl<'a> From<&'a str> for ImageSource {
-    fn from(s: &'a str) -> Self {
-        if is_uri(s) {
-            Self::Resource(Resource::Uri(s.to_string().into()))
-        } else {
-            Self::Resource(Resource::Embedded(s.to_string().into()))
-        }
+impl From<&str> for ImageSource {
+    fn from(s: &str) -> Self {
+        Self::from_string(s)
     }
 }
 
 impl From<String> for ImageSource {
+    #[inline]
     fn from(s: String) -> Self {
-        if is_uri(&s) {
-            Self::Resource(Resource::Uri(s.into()))
-        } else {
-            Self::Resource(Resource::Embedded(s.into()))
-        }
+        Self::from_string(s)
     }
 }
 
 impl From<SharedString> for ImageSource {
     fn from(s: SharedString) -> Self {
-        s.as_ref().into()
+        Self::from_string(s)
+    }
+}
+
+impl ImageSource {
+    fn from_string(s: impl AsRef<str> + Into<SharedString>) -> Self {
+        let text = s.as_ref();
+        if text.contains(':') && url::Url::parse(text).is_ok() {
+            Self::from(SharedUri::from(s))
+        } else {
+            Self::Resource(Resource::Embedded(s.into()))
+        }
     }
 }
 
@@ -226,5 +225,28 @@ impl Image {
     #[cfg(any(test, feature = "test-support"))]
     pub fn is_asset_cached(self: &Arc<Self>, cx: &App) -> bool {
         ImageSource::Image(self.clone()).is_asset_cached(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_source_reuses_shared_strings() {
+        for (text, is_uri) in [
+            ("assets/theme/backgrounds/wallpaper.png", false),
+            ("assets/theme/backgrounds/a:b.png", false),
+            ("https://example.com/backgrounds/wallpaper.png", true),
+        ] {
+            let name = SharedString::new(text);
+            let source = ImageSource::from(name.clone());
+            let actual = match &source {
+                ImageSource::Resource(Resource::Uri(uri)) if is_uri => uri.as_str(),
+                ImageSource::Resource(Resource::Embedded(path)) if !is_uri => path.as_str(),
+                _ => panic!("unexpected resource for {text}"),
+            };
+            assert!(std::ptr::eq(actual, name.as_str()));
+        }
     }
 }

@@ -1790,6 +1790,10 @@ mod tests {
             Ok(())
         }
 
+        fn supports_backdrop_effects(&self) -> bool {
+            false
+        }
+
         fn sprite_atlas(&self) -> Rc<dyn crate::PlatformAtlas> {
             self.atlas.clone()
         }
@@ -1953,6 +1957,10 @@ mod tests {
                 _size: crate::Size<crate::DevicePixels>,
             ) -> Result<()> {
                 Ok(())
+            }
+
+            fn supports_backdrop_effects(&self) -> bool {
+                false
             }
 
             fn sprite_atlas(&self) -> Rc<dyn crate::PlatformAtlas> {

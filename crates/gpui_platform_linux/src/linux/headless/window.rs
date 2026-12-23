@@ -219,6 +219,11 @@ impl PlatformWindow for HeadlessWindow {
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
 
+    fn supports_backdrop_effects(&self) -> bool {
+        // Nothing is drawn.
+        false
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None
     }

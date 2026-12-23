@@ -631,6 +631,16 @@ impl HitboxId {
         self.hit_test(window)
     }
 
+    /// See [`Hitbox::is_hovered_at`].
+    pub(crate) fn is_hovered_at(self, position: Point<Pixels>, window: &Window) -> bool {
+        let hit_test = window.rendered_frame.hit_test(position);
+        hit_test
+            .ids
+            .iter()
+            .take(hit_test.hover_hitbox_count)
+            .any(|id| self == *id)
+    }
+
     fn hit_test(self, window: &Window) -> bool {
         if window.pointer_left {
             return false;
@@ -692,12 +702,7 @@ impl Hitbox {
     /// Checks whether this hitbox would be hovered at `position`, regardless of the current input
     /// modality or mouse position.
     pub fn is_hovered_at(&self, position: Point<Pixels>, window: &Window) -> bool {
-        let hit_test = window.rendered_frame.hit_test(position);
-        hit_test
-            .ids
-            .iter()
-            .take(hit_test.hover_hitbox_count)
-            .any(|id| self.id == *id)
+        self.id.is_hovered_at(position, window)
     }
 
     /// Checks if the hitbox contains the mouse and should handle scroll events. Typically this
@@ -2424,12 +2429,15 @@ impl Window {
             let hit_test = Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox_id) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(hitbox_id) {
-                                return Some(*area);
-                            }
-                        }
-                        None
+                        let areas = &window.rendered_frame.window_control_hitboxes;
+                        // Hit hitboxes are ordered front to back, so a button wins over the
+                        // drag area behind it.
+                        window.mouse_hit_test.ids.iter().find_map(|hit_id| {
+                            areas
+                                .iter()
+                                .find(|(_, hitbox_id)| hitbox_id == hit_id)
+                                .map(|(area, _)| *area)
+                        })
                     })
                     .with_context(|| {
                         format!(
@@ -4011,6 +4019,7 @@ impl Window {
 
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
+        let focus_at_draw_start = self.focus;
         self.rendered_frame.focus = None;
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -4136,17 +4145,20 @@ impl Window {
         debug_assert!(self.rendered_entity_stack.is_empty());
         // Focus listeners may notify views that this frame drew for the first time.
         cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
+        // Elements may move focus after the focused one was already prepainted.
+        let focus_missed_by_frame =
+            self.focus != focus_at_draw_start && self.focus != self.rendered_frame.focus;
         let focus_before_listeners =
             self.dispatch_focus_events(previous_focus_path, previous_window_active, cx);
 
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
-        // Focus listeners may move focus (e.g. a dock forwarding focus to its active
-        // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
+        // Elements and focus listeners may move focus (e.g. a dock forwarding focus to
+        // its active panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
         // schedule another frame here to render the new focus state and dispatch the
         // resulting focus events.
-        if self.focus != focus_before_listeners {
+        if focus_missed_by_frame || self.focus != focus_before_listeners {
             self.refresh();
         }
         self.needs_present.set(true);
@@ -5222,10 +5234,11 @@ impl Window {
     ) -> R {
         self.with_tab_group(index, |window| {
             if let Some(focus_handle) = focus_handle {
-                window
-                    .rendered_frame
-                    .records
-                    .push_tab_stop(tab_stop::TabStopOperation::Insert(focus_handle));
+                let operation = match index {
+                    Some(_) => tab_stop::TabStopOperation::InsertContainer(focus_handle),
+                    None => tab_stop::TabStopOperation::Insert(focus_handle),
+                };
+                window.rendered_frame.records.push_tab_stop(operation);
             }
             f(window)
         })
@@ -5908,6 +5921,9 @@ impl Window {
         let mask_size = bounds
             .size
             .map(|pixels| DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32));
+        if mask_size.is_zero() {
+            return Ok(());
+        }
         let key = RenderSvgParams {
             path: content.atlas_path(&path),
             size: mask_size,
@@ -6304,6 +6320,16 @@ impl Window {
             .as_ref()
             .unwrap()
             .snapped_border(layout_id, self.scale_factor())
+    }
+
+    pub(crate) fn element_scrollbar_gutter(&self) -> Size<Pixels> {
+        let layout_id = self
+            .prepaint_layout_id
+            .expect("element scrollbar gutter requires prepaint");
+        self.layout_engine
+            .as_ref()
+            .unwrap()
+            .scrollbar_gutter(layout_id, self.scale_factor())
     }
 
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
@@ -6955,6 +6981,7 @@ impl Window {
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
         }
+        let had_momentum = self.touch_gestures.has_momentum();
         let recognized_gestures = self.touch_gestures.handle_event(&event);
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
@@ -6984,7 +7011,8 @@ impl Window {
         if tapped && self.invalidator.is_dirty() {
             self.draw(cx).clear(cx);
         }
-        if self.touch_gestures.has_momentum() {
+        // A running fling already schedules its own ticks.
+        if !had_momentum && self.touch_gestures.has_momentum() {
             self.schedule_touch_momentum_tick();
         }
     }
@@ -6994,10 +7022,17 @@ impl Window {
             RecognizedTouchGesture::Scroll(scroll_wheel) => {
                 self.mouse_position = scroll_wheel.position;
                 cx.propagate();
+                let update_count_before = self.invalidator.update_count();
                 self.dispatch_mouse_event(&scroll_wheel, cx);
+                if scroll_wheel.touch_phase == crate::TouchPhase::Moved {
+                    let moved = self.invalidator.update_count() > update_count_before;
+                    self.touch_gestures.set_momentum_moves_content(moved);
+                }
             }
-            RecognizedTouchGesture::Tap { down, up } => {
+            RecognizedTouchGesture::Tap { mut down, mut up } => {
                 self.mouse_position = up.position;
+                down.modifiers = self.modifiers;
+                up.modifiers = self.modifiers;
                 cx.propagate();
                 self.dispatch_mouse_event(&down, cx);
                 cx.propagate();
@@ -7088,6 +7123,11 @@ impl Window {
             self.handle_inspector_mouse_event(event, cx);
             // When inspector is picking, all other mouse handling is skipped.
             return;
+        }
+
+        // An exit says the pointer is no longer here, so it can't claim the drag preview.
+        if !event.is::<crate::MouseExitEvent>() {
+            cx.move_drag_pointer(self.handle.window_id());
         }
 
         if let Some(mouse_down) = event.downcast_ref::<crate::MouseDownEvent>() {
@@ -7754,16 +7794,14 @@ impl Window {
         f: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Subscription {
         let window_handle = self.handle;
-        let (subscription, activate) = cx.global_observers.insert_pending(
+        cx.new_global_observer(
             TypeId::of::<G>(),
             Box::new(move |cx| {
                 window_handle
                     .update(cx, |_, window, cx| f(window, cx))
                     .is_ok()
             }),
-        );
-        cx.defer(move |_| activate());
-        subscription
+        )
     }
 
     /// Focus the current window and bring it to the foreground at the platform level.
@@ -8062,6 +8100,12 @@ impl Window {
     /// Currently returns None on Mac and Windows.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.platform_window.gpu_specs()
+    }
+
+    /// Whether this window draws what is painted with [`Self::paint_backdrop_effect`]. Paint something else if it
+    /// doesn't. Ask when painting: the answer can change when the renderer recovers from a lost device.
+    pub fn supports_backdrop_effects(&self) -> bool {
+        self.platform_window.supports_backdrop_effects()
     }
 
     /// Performs the platform's titlebar double-click action where supported.
@@ -12240,6 +12284,154 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_resting_finger_does_not_multiply_momentum_ticks(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| crate::Empty);
+        let start = gpui_scheduler::Instant::now() - Duration::from_millis(100);
+        let events = [
+            (1, TouchPhase::Started, 100.),
+            (2, TouchPhase::Started, 200.),
+            (1, TouchPhase::Moved, 70.),
+            (1, TouchPhase::Moved, 40.),
+            (1, TouchPhase::Ended, 40.),
+            (2, TouchPhase::Moved, 201.),
+            (2, TouchPhase::Moved, 202.),
+            (2, TouchPhase::Ended, 202.),
+        ];
+
+        window
+            .update(cx, |_, window, cx| {
+                for (step, (id, phase, y)) in events.into_iter().enumerate() {
+                    let event = TouchEvent {
+                        id: TouchId(id),
+                        phase,
+                        position: point(px(0.), px(y)),
+                        predicted_position: None,
+                        force: None,
+                        timestamp: Some(start + Duration::from_millis(step as u64 * 10)),
+                    };
+                    window.dispatch_event(event.to_platform_input(), cx);
+                }
+
+                assert_eq!(window.simulate_next_frame(cx), 1);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn tap_after_a_fling_reached_the_end_is_a_click(cx: &mut TestAppContext) {
+        use crate::{ListAlignment, ListState, VisualTestContext, list};
+
+        struct Scroller {
+            list: Option<ListState>,
+            content_height: Pixels,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for Scroller {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let height = self.content_height;
+                let clicks = self.clicks.clone();
+                let content = match &self.list {
+                    Some(state) => list(state.clone(), move |_, _, _| {
+                        div().h(height).into_any_element()
+                    })
+                    .size_full()
+                    .into_any_element(),
+                    None => div().h(height).into_any_element(),
+                };
+                div()
+                    .id("scroller")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                    .child(content)
+            }
+        }
+
+        for (is_list, content_height, expected_clicks) in [
+            (false, px(120.), 1),
+            (false, px(9000.), 0),
+            (true, px(120.), 1),
+            (true, px(9000.), 0),
+        ] {
+            let clicks = Rc::new(Cell::new(0));
+            let (_, cx) = cx.add_window_view(|_, _| Scroller {
+                list: is_list.then(|| ListState::new(1, ListAlignment::Top, px(0.))),
+                content_height,
+                clicks: clicks.clone(),
+            });
+            let start = gpui_scheduler::Instant::now() - Duration::from_millis(40);
+            let touch = |cx: &mut VisualTestContext, id, phase, y, millis| {
+                cx.simulate_event(TouchEvent {
+                    id: TouchId(id),
+                    phase,
+                    position: point(px(50.), px(y)),
+                    predicted_position: None,
+                    force: None,
+                    timestamp: Some(start + Duration::from_millis(millis)),
+                });
+            };
+            touch(cx, 1, TouchPhase::Started, 90., 0);
+            touch(cx, 1, TouchPhase::Moved, 60., 10);
+            touch(cx, 1, TouchPhase::Moved, 30., 20);
+            touch(cx, 1, TouchPhase::Ended, 30., 30);
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                assert!(window.touch_gestures.has_momentum());
+            });
+            touch(cx, 2, TouchPhase::Started, 50., 40);
+            touch(cx, 2, TouchPhase::Ended, 50., 40);
+            assert_eq!(
+                clicks.get(),
+                expected_clicks,
+                "list: {is_list}, content height: {content_height:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn tap_carries_the_held_modifiers(cx: &mut TestAppContext) {
+        use crate::Modifiers;
+
+        struct TapTarget {
+            clicks: Rc<RefCell<Vec<Modifiers>>>,
+        }
+
+        impl Render for TapTarget {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                div()
+                    .id("target")
+                    .size_full()
+                    .on_click(move |event, _, _| clicks.borrow_mut().push(event.modifiers()))
+            }
+        }
+
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let clicks = clicks.clone();
+            move |_, _| TapTarget { clicks }
+        });
+        for modifiers in [Modifiers::shift(), Modifiers::default()] {
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_event(
+                        crate::ModifiersChangedEvent {
+                            modifiers,
+                            capslock: crate::Capslock::default(),
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                })
+                .unwrap();
+            dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 10.);
+            dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 10.);
+        }
+        assert_eq!(*clicks.borrow(), [Modifiers::shift(), Modifiers::default()]);
+    }
+
+    #[gpui::test]
     fn back_gesture_is_claimed_by_the_innermost_listener(cx: &mut TestAppContext) {
         let claims = Rc::new(RefCell::new(Vec::new()));
         let window = cx.add_window({
@@ -13570,6 +13762,12 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_window_without_a_renderer_supports_no_backdrop_effects(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|window, _| assert!(!window.supports_backdrop_effects()));
+    }
+
+    #[gpui::test]
     fn cached_view_replay_keeps_backdrop_effects(cx: &mut TestAppContext) {
         struct Glass {
             renders: usize,
@@ -13760,6 +13958,44 @@ mod tests {
         // the hover.
         let widen = |root: &mut Root, _: &mut Window, _: &mut Context<Root>| root.width = px(300.);
         assert_eq!(update_and_draw(window, &child, cx, widen).0, 1.);
+    }
+
+    #[gpui::test]
+    fn window_control_in_front_wins_over_the_drag_area_behind_it(cx: &mut TestAppContext) {
+        use crate::WindowControlArea;
+
+        struct TitleBar;
+
+        impl Render for TitleBar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(200.))
+                    .h(px(32.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .size(px(32.))
+                            .window_control_area(WindowControlArea::Close),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|_, _| TitleBar);
+        let mut platform_window = cx.platform().expect_window(window.into());
+        for (position, expected) in [
+            (point(px(16.), px(16.)), WindowControlArea::Close),
+            (point(px(100.), px(16.)), WindowControlArea::Drag),
+        ] {
+            platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }));
+            assert_eq!(
+                platform_window.simulate_window_control_hit_test(),
+                Some(expected)
+            );
+        }
     }
 
     #[gpui::test]

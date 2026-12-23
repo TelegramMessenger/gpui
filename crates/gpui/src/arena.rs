@@ -115,6 +115,11 @@ impl Arena {
         self.chunks.len() * self.chunk_size.get()
     }
 
+    /// Returns whether nothing has been allocated since the arena was last cleared.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.elements.is_empty()
+    }
+
     /// Include worst-case padding because chunks are allocated with byte alignment.
     pub(crate) fn fits_in_chunk<T>(&self) -> bool {
         size_of::<T>() + align_of::<T>() - 1 <= self.chunk_size.get()
