@@ -3571,15 +3571,19 @@ impl TryFrom<&'_ str> for AbsoluteLength {
     type Error = anyhow::Error;
 
     fn try_from(value: &'_ str) -> Result<Self, Self::Error> {
-        if let Ok(pixels) = value.try_into() {
-            Ok(Self::Pixels(pixels))
-        } else if let Ok(rems) = value.try_into() {
-            Ok(Self::Rems(rems))
-        } else {
-            Err(anyhow!(
-                "invalid AbsoluteLength '{value}', expected {EXPECTED_ABSOLUTE_LENGTH}"
-            ))
+        if value.ends_with("rem") {
+            if let Ok(rems) = Rems::try_from(value) {
+                return Ok(Self::Rems(rems));
+            }
+        } else if value.ends_with("px") {
+            if let Ok(pixels) = Pixels::try_from(value) {
+                return Ok(Self::Pixels(pixels));
+            }
         }
+
+        Err(anyhow!(
+            "invalid AbsoluteLength '{value}', expected {EXPECTED_ABSOLUTE_LENGTH}"
+        ))
     }
 }
 
