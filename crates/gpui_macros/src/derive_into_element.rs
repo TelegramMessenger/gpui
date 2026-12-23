@@ -21,7 +21,7 @@ pub(crate) fn derive_into_element(input: TokenStream) -> TokenStream {
             #[track_caller]
             #[inline(never)]
             fn into_any_element(self) -> ::gpui::AnyElement {
-                ::gpui::Element::into_any(self.into_element())
+                ::gpui::Element::into_any(::gpui::IntoElement::into_element(self))
             }
         }
     };
