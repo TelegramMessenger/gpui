@@ -46,8 +46,14 @@ fn disabled_binding_matches_context(disabled_binding: &KeyBinding, binding: &Key
     }
 }
 
+/// The keystrokes that are matched against input. On Windows, how they're displayed
+/// depends on how the binding was loaded.
+fn typed_keystrokes(binding: &KeyBinding) -> impl Iterator<Item = &Keystroke> {
+    binding.keystrokes.iter().map(KeybindingKeystroke::inner)
+}
+
 fn binding_is_unbound(disabled_binding: &KeyBinding, binding: &KeyBinding) -> bool {
-    disabled_binding.keystrokes == binding.keystrokes
+    typed_keystrokes(disabled_binding).eq(typed_keystrokes(binding))
         && disabled_binding
             .action()
             .as_any()
@@ -146,7 +152,7 @@ impl Keymap {
             for disabled_ix in &self.disabled_binding_indices {
                 if disabled_ix > ix {
                     let disabled_binding = &self.bindings[*disabled_ix];
-                    if disabled_binding.keystrokes != binding.keystrokes {
+                    if !typed_keystrokes(disabled_binding).eq(typed_keystrokes(binding)) {
                         continue;
                     }
 
@@ -288,7 +294,7 @@ impl Keymap {
     ) -> (SmallVec<[(BindingIndex, &'a KeyBinding); 1]>, bool) {
         let mut matched_bindings = SmallVec::<[(usize, BindingIndex, &KeyBinding); 1]>::new();
         let mut pending_bindings = FxHashMap::<
-            &[KeybindingKeystroke],
+            SmallVec<[&Keystroke; 2]>,
             SmallVec<[(usize, BindingIndex, &KeyBinding); 1]>,
         >::default();
 
@@ -304,7 +310,7 @@ impl Keymap {
                 matched_bindings.push((depth, BindingIndex(ix), binding));
             } else {
                 pending_bindings
-                    .entry(binding.keystrokes())
+                    .entry(typed_keystrokes(binding).collect())
                     .or_default()
                     .push((depth, BindingIndex(ix), binding));
             }
@@ -1220,6 +1226,44 @@ mod tests {
 
         let (bindings, _) = keymap.bindings_for_input(&[Keystroke::parse("tab").unwrap()], &[]);
         assert!(bindings.is_empty());
+    }
+
+    /// On Windows, a binding loaded for the keyboard layout shows `ctrl-}` as `ctrl-shift-]`,
+    /// while one from [`KeyBinding::new`] shows it as written. Both are typed the same way.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_disabling_bindings_ignore_how_keystrokes_are_displayed() {
+        let displayed_with_shift = |mut binding: KeyBinding| {
+            let keystroke = binding.keystrokes.last_mut().unwrap();
+            *keystroke = KeybindingKeystroke::new(
+                keystroke.inner().clone(),
+                gpui::Modifiers::control_shift(),
+                "]".into(),
+            );
+            binding
+        };
+        let chord = ["ctrl-k", "ctrl-}"].map(|key| Keystroke::parse(key).unwrap());
+
+        for disabling in [
+            KeyBinding::new("ctrl-k ctrl-}", NoAction, None),
+            KeyBinding::new(
+                "ctrl-k ctrl-}",
+                Unbind("test_only::ActionAlpha".into()),
+                None,
+            ),
+        ] {
+            let keymap = Keymap::new(vec![
+                KeyBinding::new("ctrl-k ctrl-}", ActionAlpha {}, None),
+                displayed_with_shift(disabling),
+            ]);
+
+            let (bindings, _) = keymap.bindings_for_input(&chord, &[]);
+            let (_, pending) = keymap.bindings_for_input(&chord[..1], &[]);
+            let shortcuts = keymap.bindings_for_action(&ActionAlpha {}).count();
+            assert!(bindings.is_empty());
+            assert!(!pending);
+            assert_eq!(shortcuts, 0);
+        }
     }
 
     #[test]
