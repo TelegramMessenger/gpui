@@ -177,20 +177,19 @@ impl LinuxKeyboardMapper {
             if Some(code) != iso && shifted_text.key_char == iso_symbol {
                 iso_symbol = None;
             }
-            let direct = text.key_char.as_ref() == Some(&text.key);
-            let shifted_direct = shifted_text.key_char.as_ref() == Some(&shifted_text.key);
             let record = |keys: &mut Candidates, base: &str, shifted: &str| {
-                if Some(code) != iso && base != shifted && shift_is_part_of_key(&text.key) {
-                    let map = if direct {
+                if Some(code) != iso && base != shifted && shift_is_part_of_key(base) {
+                    let map = if text.key_char.as_deref() == Some(base) {
                         &mut keys.direct
                     } else {
                         &mut keys.fallback
                     };
-                    map.entry(text.key.clone())
+                    map.entry(base.to_owned())
                         .or_insert_with(|| shifted.to_owned());
                 }
                 let digit_row = shifted.chars().any(|key| key.is_ascii_digit())
-                    || text.key.chars().any(|key| key.is_ascii_digit());
+                    || base.chars().any(|key| key.is_ascii_digit());
+                let shifted_direct = shifted_text.key_char.as_deref() == Some(shifted);
                 if shift_is_part_of_key(shifted) && (shifted_direct || base != shifted) {
                     if digit_row {
                         keys.digit_row_symbols.insert(shifted.to_owned());
@@ -382,6 +381,24 @@ mod mapper_tests {
                 "{binding} on {name}: {typed:?}"
             );
         }
+    }
+
+    #[test]
+    fn shifted_bindings_use_the_base_key_reported_with_control() {
+        let german = Keyboard::new("us,de", "", 1);
+        let russian = Keyboard::new("de,ru", "", 1);
+        for (keyboard, binding, key, expected) in [
+            (&german, "ctrl-shift-=", "AE12", "ctrl-+"),
+            (&russian, "ctrl-shift-+", "AD12", "ctrl-*"),
+        ] {
+            let stroke = parse(binding);
+            let typed = keyboard.press(key, stroke.modifiers, false);
+            let target = keyboard.load(stroke);
+            assert_eq!(target.unparse(OperatingSystem::Linux), expected);
+            assert!(typed.should_match(&target));
+        }
+        let bracket = russian.load(parse("ctrl-shift-]"));
+        assert_eq!(bracket.unparse(OperatingSystem::Linux), "ctrl-shift-]");
     }
 
     #[test]
