@@ -1,4 +1,4 @@
-use std::{rc::Rc, time::Duration};
+use std::{ops::Range, rc::Rc, time::Duration};
 
 use gpui::{
     Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
@@ -10,8 +10,8 @@ use gpui::{
 use wasm_bindgen::prelude::*;
 
 use crate::event_translation::{
-    clipboard_text, input_element_repeats_key, input_method_handles_key, is_modifier_only_key,
-    keystroke_inserts_text, keystroke_modifiers, modifiers_allow_key_char,
+    clipboard_text, composition_caret, input_element_repeats_key, input_method_handles_key,
+    is_modifier_only_key, keystroke_inserts_text, keystroke_modifiers, modifiers_allow_key_char,
     should_defer_keydown_to_ime_mirror, wheel_delta,
 };
 use crate::ime_mirror::ImeMirror;
@@ -883,9 +883,18 @@ impl WebWindowInner {
             // the mirror is reconciled once on compositionend.
             if this.is_composing.get() || event.is_composing() {
                 if event.input_type() == "insertCompositionText" {
-                    if let Some(text) = this.unconfirmed_composition.take() {
+                    let unconfirmed = this.unconfirmed_composition.take();
+                    let is_new = unconfirmed.is_some();
+                    let text = unconfirmed.or_else(|| event.data()).unwrap_or_default();
+                    // A `compositionupdate` has only the text. The browser moves the caret of
+                    // the element after it, before this event.
+                    let caret = this.composition_caret(&text);
+                    if is_new || caret.is_some() {
                         this.with_input_handler(|handler| {
-                            handler.replace_and_mark_text_in_range(None, &text, None);
+                            // The app can have ended the composition, for example after a press.
+                            if is_new || handler.marked_text_range().is_some() {
+                                handler.replace_and_mark_text_in_range(None, &text, caret);
+                            }
                         });
                         this.follow_ime_caret();
                     }
@@ -1171,6 +1180,13 @@ impl WebWindowInner {
         })
     }
 
+    fn composition_caret(&self, text: &str) -> Option<Range<usize>> {
+        let start = self.ime_mirror.selection_start()?;
+        let end = self.ime_mirror.element_selection_end()?;
+        let length = text.encode_utf16().count();
+        composition_caret(start..end, self.composition_start.get(), length)
+    }
+
     fn register_composition_start(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
         self.listen_input("compositionstart", move |_event: JsValue| {
@@ -1188,6 +1204,8 @@ impl WebWindowInner {
             let is_unconfirmed = this.with_input_handler(|handler| {
                 let mut target = None;
                 if handler.marked_text_range().is_none() {
+                    let start = this.ime_mirror.selection_start().unwrap_or(0);
+                    this.composition_start.set(start);
                     target = this.ime_mirror.composition_target(handler);
                     // Without a target, an empty update would replace the selection,
                     // for example one made after a press ended the composition.

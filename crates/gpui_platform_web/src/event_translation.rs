@@ -3,6 +3,7 @@ use gpui::{
     px, size,
 };
 use gpui_util::collections::FxHashMap;
+use std::ops::Range;
 use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -313,6 +314,18 @@ pub(crate) fn ime_mirror_bounds(caret: Bounds<Pixels>, canvas: Bounds<Pixels>) -
         point(canvas.origin.x + x, canvas.origin.y + y),
         size(px(1.), caret.size.height.max(px(1.))),
     )
+}
+
+/// Where an input method has its caret in a composed text of `length` UTF-16 units, or `None`
+/// if that is the end of the text. `selection` and `start` are positions in the hidden input.
+pub(crate) fn composition_caret(
+    selection: Range<u32>,
+    start: u32,
+    length: usize,
+) -> Option<Range<usize>> {
+    let caret =
+        selection.start.checked_sub(start)? as usize..selection.end.checked_sub(start)? as usize;
+    (caret != (length..length) && caret.end <= length).then_some(caret)
 }
 
 pub(crate) struct ClickState {
@@ -833,6 +846,19 @@ mod tests {
         // A caret that is scrolled out of view leaves the element inside the canvas.
         assert_eq!(placed(-50., 700.).origin, point(px(10.), px(602.)));
         assert_eq!(placed(900., -30.).origin, point(px(810.), px(20.)));
+    }
+
+    #[test]
+    fn a_composition_reports_a_caret_that_is_not_at_its_end() {
+        let caret = |selection| composition_caret(selection, 4, 5);
+        assert_eq!(caret(6..6), Some(2..2));
+        // A clause that the input method converts.
+        assert_eq!(caret(4..6), Some(0..2));
+        assert_eq!(caret(4..9), Some(0..5));
+        assert_eq!(caret(9..9), None);
+        // The selection left the composed text.
+        assert_eq!(caret(3..3), None);
+        assert_eq!(caret(10..10), None);
     }
 
     #[test]

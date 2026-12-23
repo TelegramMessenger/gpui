@@ -70,6 +70,8 @@ pub(crate) struct WebWindowInner {
     /// The text of a composition that the hidden input already had. The app gets it only when
     /// the element changes: the input method may have taken over the text that is there.
     pub(crate) unconfirmed_composition: RefCell<Option<String>>,
+    /// Where the text of the composition in progress starts in the hidden input.
+    pub(crate) composition_start: Cell<u32>,
     /// Set while the hidden input is refocused to show or hide the keyboard.
     /// That is a keyboard-visibility hint, not a real activity change;
     /// letting the focus/blur listeners report it would re-enter GPUI
@@ -228,6 +230,7 @@ impl WebWindow {
             notify_scale: Cell::new(false),
             is_composing: Cell::new(false),
             unconfirmed_composition: RefCell::new(None),
+            composition_start: Cell::new(0),
             suppress_focus_status_events: Cell::new(false),
             gesture_start_visual_viewport_height: Cell::new(0.0),
             touch_tap_candidate: Cell::new(None),

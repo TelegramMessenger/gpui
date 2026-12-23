@@ -193,6 +193,16 @@ try {
     await takeOver(["compositionstart", ""], ["compositionupdate", "Hello"]);
     await compose("Help", { replacementStart: 0, replacementEnd: 5 });
     assert.equal(await readText(), "Help!", "A composition should replace the word under it");
+    // The hidden input follows GPUI's caret, which the input method moves inside "nihao".
+    const caretAt = async offset => {
+        await call("Input.imeSetComposition", { text: "nihao", selectionStart: offset, selectionEnd: offset });
+        await delay(200);
+        return evaluate('document.querySelector("textarea").getBoundingClientRect().left');
+    };
+    const carets = [await caretAt(0), await caretAt(2), await caretAt(5)];
+    assert.ok(carets[0] < carets[1] && carets[1] < carets[2], `Carets in a composition: ${carets}`);
+    await insert("nihao");
+    assert.equal(await readText(), "Help!nihao");
     await replaceAll("😀😀😀");
     await delay(200);
     assert.equal(await rasterCount("😀"), 1, "Repeated emoji should share one atlas image");
