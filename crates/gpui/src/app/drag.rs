@@ -36,6 +36,8 @@ pub(super) struct DragState {
     platform: Option<PlatformDrag>,
     /// The window that last received the pointer. Other windows only know where it used to be.
     pointer_window: Option<WindowId>,
+    /// Incremented whenever a local or external drag activates.
+    generation: u64,
 }
 
 struct ActiveDrag {
@@ -140,7 +142,12 @@ impl App {
         self.drag.active.as_ref().map(|drag| &drag.item.value)
     }
 
+    pub(crate) fn drag_generation(&self) -> u64 {
+        self.drag.generation
+    }
+
     pub(crate) fn start_local_drag(&mut self, source_window: WindowId, item: AnyDrag) {
+        self.drag.generation = self.drag.generation.wrapping_add(1);
         self.drag.active = Some(ActiveDrag {
             owner: DragOwner::Source(source_window),
             item,
@@ -301,6 +308,7 @@ impl App {
                 },
             )
         };
+        self.drag.generation = self.drag.generation.wrapping_add(1);
         self.drag.active = Some(ActiveDrag { owner, item });
     }
 
