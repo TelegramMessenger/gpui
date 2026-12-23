@@ -696,6 +696,8 @@ struct MacWindowState {
     appearance_changed_callback: Option<Box<dyn FnMut()>>,
     input_handler: Option<PlatformInputHandler>,
     last_key_equivalent: Option<KeyDownEvent>,
+    // Whether the input context has yet to see the "key down" of `last_key_equivalent`.
+    key_equivalent_skipped_input_context: bool,
     last_left_mouse_down_event: Option<Retained<AnyObject>>,
     left_mouse_down_control: Option<bool>,
     synthetic_drag_counter: usize,
@@ -1225,6 +1227,7 @@ impl MacWindow {
                     appearance_changed_callback: None,
                     input_handler: None,
                     last_key_equivalent: None,
+                    key_equivalent_skipped_input_context: false,
                     last_left_mouse_down_event: None,
                     left_mouse_down_control: None,
                     synthetic_drag_counter: 0,
@@ -3156,6 +3159,18 @@ fn held_key_text(event: &KeyDownEvent) -> Option<&str> {
     event.keystroke.key_char.as_deref()
 }
 
+fn send_to_input_context(this: &AnyObject, native_event: *mut AnyObject) -> Bool {
+    // SAFETY: AppKit calls the view on the main thread, with an event that outlives the call.
+    unsafe {
+        let input_context: *mut AnyObject = msg_send![this, inputContext];
+        if input_context.is_null() {
+            Bool::NO
+        } else {
+            msg_send![input_context, handleEvent: native_event]
+        }
+    }
+}
+
 extern "C" fn handle_key_event(
     this: &AnyObject,
     native_event: *mut AnyObject,
@@ -3190,8 +3205,17 @@ extern "C" fn handle_key_event(
             // the "key down" event if we've already just processed its "key equivalent" version.
             if key_equivalent {
                 lock.last_key_equivalent = Some(key_down_event.clone());
+                lock.key_equivalent_skipped_input_context = false;
             } else if lock.last_key_equivalent.take().as_ref() == Some(&key_down_event) {
-                return Bool::NO;
+                let skipped_input_context =
+                    mem::take(&mut lock.key_equivalent_skipped_input_context);
+                drop(lock);
+                // GPUI has dispatched this key. Only the input context may still need it.
+                return if skipped_input_context {
+                    send_to_input_context(this, native_event)
+                } else {
+                    Bool::NO
+                };
             }
 
             drop(lock);
@@ -3256,18 +3280,19 @@ extern "C" fn handle_key_event(
 
             // Don't send key equivalents to the input handler if there are key modifiers other
             // than Function key, or macOS shortcuts like cmd-` will stop working.
-            if key_equivalent && key_down_event.keystroke.modifiers != Modifiers::function() {
+            let modifiers = key_down_event.keystroke.modifiers;
+            if key_equivalent && modifiers != Modifiers::function() {
+                // The "key down" that follows is the one input methods take their Control
+                // shortcuts from, such as the Japanese mode switches.
+                window_state
+                    .as_ref()
+                    .lock()
+                    .key_equivalent_skipped_input_context =
+                    modifiers.control && !modifiers.platform;
                 return Bool::NO;
             }
 
-            unsafe {
-                let input_context: *mut AnyObject = msg_send![this, inputContext];
-                if input_context.is_null() {
-                    Bool::NO
-                } else {
-                    msg_send![input_context, handleEvent: native_event]
-                }
-            }
+            send_to_input_context(this, native_event)
         }
 
         PlatformInput::KeyUp(_) => {
