@@ -1,18 +1,23 @@
-use gpui_util::post_inc;
+use gpui_util::{
+    collections::{FxHashMap, FxHashSet},
+    post_inc,
+};
+use smallvec::SmallVec;
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
-    fmt::Debug,
+    hash::Hash,
     mem,
     rc::Rc,
 };
 
+const COMPACT_REMOVE_LIMIT: usize = 32;
+
 /// Stores subscriptions for a single emitter.
-pub(crate) struct SingleSubscriberSet<Callback>(Rc<RefCell<SingleSubscriberSetState<Callback>>>);
+pub(crate) struct SingleSubscriberSet<Callback>(Rc<Registry<SubscriberList<Callback>>>);
 
 /// Stores subscriptions for emitters.
 pub(crate) struct SubscriberSet<EmitterKey, Callback>(
-    Rc<RefCell<SubscriberSetState<EmitterKey, Callback>>>,
+    Rc<Registry<FxHashMap<EmitterKey, SubscriberList<Callback>>>>,
 );
 
 impl<EmitterKey, Callback> Clone for SubscriberSet<EmitterKey, Callback> {
@@ -21,40 +26,298 @@ impl<EmitterKey, Callback> Clone for SubscriberSet<EmitterKey, Callback> {
     }
 }
 
-struct SubscriberSetState<EmitterKey, Callback> {
-    subscribers: BTreeMap<EmitterKey, BTreeMap<usize, Subscriber<Callback>>>,
-    next_subscriber_id: usize,
+#[derive(Default)]
+struct RetainScratch {
+    dropped: FxHashSet<usize>,
+    activated: FxHashSet<usize>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SubscriberState {
-    Pending,
-    Active,
+#[derive(Default)]
+struct RetainState {
+    next_subscriber_id: usize,
+    active_retains: usize,
+    scratch: Option<Box<RetainScratch>>,
+}
+
+enum RetainEvent {
+    None,
+    Activated,
     Dropped,
 }
 
+impl RetainState {
+    fn next_id(&mut self) -> usize {
+        post_inc(&mut self.next_subscriber_id)
+    }
+
+    fn record_drop(&mut self, subscriber_id: usize, events: &Cell<usize>) {
+        if self.active_retains > 0 {
+            let scratch = self.scratch.get_or_insert_default();
+            scratch.activated.remove(&subscriber_id);
+            scratch.dropped.insert(subscriber_id);
+            events.set(events.get().wrapping_add(1));
+        }
+    }
+
+    fn record_activate(&mut self, subscriber_id: usize, events: &Cell<usize>) {
+        if self.active_retains > 0 {
+            let scratch = self.scratch.get_or_insert_default();
+            if !scratch.dropped.contains(&subscriber_id) {
+                scratch.activated.insert(subscriber_id);
+                events.set(events.get().wrapping_add(1));
+            }
+        }
+    }
+
+    fn take_event(&mut self, subscriber_id: usize) -> RetainEvent {
+        let Some(scratch) = self.scratch.as_mut() else {
+            return RetainEvent::None;
+        };
+        if scratch.dropped.remove(&subscriber_id) {
+            RetainEvent::Dropped
+        } else if scratch.activated.remove(&subscriber_id) {
+            RetainEvent::Activated
+        } else {
+            RetainEvent::None
+        }
+    }
+
+    fn take_dropped(&mut self, subscriber_id: usize) -> bool {
+        self.scratch
+            .as_mut()
+            .is_some_and(|scratch| scratch.dropped.remove(&subscriber_id))
+    }
+
+    fn finish_retain(&mut self) {
+        self.active_retains -= 1;
+        if self.active_retains == 0
+            && let Some(scratch) = self.scratch.as_mut()
+        {
+            scratch.dropped.clear();
+            scratch.activated.clear();
+        }
+    }
+}
+
+struct Registry<S> {
+    state: RefCell<RegistryState<S>>,
+    retain_events: Cell<usize>,
+}
+
+struct RegistryState<S> {
+    subscribers: S,
+    retain: RetainState,
+}
+
+struct ActiveBatch<S>(Rc<Registry<S>>);
+
+impl<S> ActiveBatch<S> {
+    fn take_event(&self, id: usize) -> RetainEvent {
+        self.0.state.borrow_mut().retain.take_event(id)
+    }
+}
+
+impl<S> Drop for ActiveBatch<S> {
+    fn drop(&mut self) {
+        self.0.state.borrow_mut().retain.finish_retain();
+    }
+}
+
 struct Subscriber<Callback> {
-    state: Rc<Cell<SubscriberState>>,
-    callback: Callback,
+    active: bool,
+    callback: Option<Callback>,
+}
+
+struct SubscriberList<Callback> {
+    entries: SmallVec<[(usize, Subscriber<Callback>); 1]>,
+    dead: usize,
+}
+
+impl<Callback> Default for SubscriberList<Callback> {
+    fn default() -> Self {
+        Self {
+            entries: SmallVec::new(),
+            dead: 0,
+        }
+    }
+}
+
+impl<Callback> SubscriberList<Callback> {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn push(&mut self, id: usize, active: bool, callback: Callback) {
+        debug_assert!(self.entries.last().is_none_or(|(last_id, _)| *last_id < id));
+        self.entries.push((
+            id,
+            Subscriber {
+                active,
+                callback: Some(callback),
+            },
+        ));
+    }
+
+    fn activate(&mut self, subscriber_id: usize) -> bool {
+        let Ok(idx) = self
+            .entries
+            .binary_search_by_key(&subscriber_id, |(id, _)| *id)
+        else {
+            return false;
+        };
+        let subscriber = &mut self.entries[idx].1;
+        if subscriber.callback.is_some() {
+            subscriber.active = true;
+        }
+        true
+    }
+
+    fn remove_by_id(&mut self, subscriber_id: usize) -> Option<Callback> {
+        let idx = self
+            .entries
+            .binary_search_by_key(&subscriber_id, |(id, _)| *id)
+            .ok()?;
+        let removed = if idx + 1 == self.entries.len() {
+            self.entries
+                .pop()
+                .and_then(|(_, subscriber)| subscriber.callback)
+        } else if self.entries.len() <= COMPACT_REMOVE_LIMIT {
+            self.entries.remove(idx).1.callback
+        } else {
+            let callback = self.entries[idx].1.callback.take();
+            if callback.is_some() {
+                self.dead += 1;
+            }
+            callback
+        };
+        if self.dead > 0 && self.dead * 2 >= self.entries.len() {
+            self.entries
+                .retain(|(_, subscriber)| subscriber.callback.is_some());
+            self.dead = 0;
+        }
+        removed
+    }
+
+    fn into_active<S>(
+        self,
+        registry: &Rc<Registry<S>>,
+    ) -> impl Iterator<Item = Callback> + use<S, Callback> {
+        registry.state.borrow_mut().retain.active_retains += 1;
+        let batch = ActiveBatch(registry.clone());
+        let events_before = registry.retain_events.get();
+        self.entries
+            .into_iter()
+            .filter_map(move |(id, subscriber)| {
+                let active = if batch.0.retain_events.get() == events_before {
+                    subscriber.active
+                } else {
+                    match batch.take_event(id) {
+                        RetainEvent::Dropped => false,
+                        RetainEvent::Activated => true,
+                        RetainEvent::None => subscriber.active,
+                    }
+                };
+                if active { subscriber.callback } else { None }
+            })
+    }
+
+    fn retain_in_place(
+        &mut self,
+        events: &Cell<usize>,
+        events_before: usize,
+        mut take_event: impl FnMut(usize) -> RetainEvent,
+        mut take_dropped: impl FnMut(usize) -> bool,
+        f: &mut impl FnMut(&mut Callback) -> bool,
+    ) {
+        self.dead = 0;
+        self.entries.retain_mut(|(id, subscriber)| {
+            if subscriber.callback.is_none() {
+                return false;
+            }
+            if events.get() != events_before {
+                match take_event(*id) {
+                    RetainEvent::Dropped => return false,
+                    RetainEvent::Activated => subscriber.active = true,
+                    RetainEvent::None => {}
+                }
+            }
+            if !subscriber.active {
+                return true;
+            }
+            let keep = f(subscriber.callback.as_mut().unwrap());
+            if !keep {
+                return false;
+            }
+            if events.get() != events_before && take_dropped(*id) {
+                return false;
+            }
+            true
+        });
+    }
+
+    /// Extract callbacks cancelled by later subscribers and apply deferred activations
+    /// so cancelled callbacks can be dropped after restoring the batch and releasing the borrow.
+    fn apply_retain_events(&mut self, retain: &mut RetainState) -> Vec<Callback> {
+        let Some(scratch) = retain.scratch.as_mut() else {
+            return Vec::new();
+        };
+        let mut cancelled = Vec::new();
+        if !scratch.dropped.is_empty() {
+            self.entries.retain_mut(|(id, subscriber)| {
+                if scratch.dropped.remove(id) {
+                    if let Some(callback) = subscriber.callback.take() {
+                        cancelled.push(callback);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if !scratch.activated.is_empty() {
+            for (id, subscriber) in &mut self.entries {
+                if scratch.activated.remove(id) {
+                    subscriber.active = true;
+                }
+            }
+        }
+        cancelled
+    }
+
+    fn prepend_older(&mut self, mut older: Self) {
+        if self.is_empty() {
+            *self = older;
+            return;
+        }
+        debug_assert!(older.entries.last().is_none_or(|(last_old, _)| {
+            self.entries
+                .first()
+                .is_none_or(|(first_new, _)| *last_old < *first_new)
+        }));
+        older.entries.extend(self.entries.drain(..));
+        older.dead += self.dead;
+        *self = older;
+    }
 }
 
 impl<EmitterKey, Callback> SubscriberSet<EmitterKey, Callback>
 where
-    EmitterKey: 'static + Ord + Clone + Debug,
+    EmitterKey: 'static + Eq + Hash + Clone,
     Callback: 'static,
 {
     pub(crate) fn new() -> Self {
-        Self(Rc::new(RefCell::new(SubscriberSetState {
-            subscribers: Default::default(),
-            next_subscriber_id: 0,
-        })))
+        Self(Rc::new(Registry {
+            state: RefCell::new(RegistryState {
+                subscribers: FxHashMap::default(),
+                retain: RetainState::default(),
+            }),
+            retain_events: Cell::new(0),
+        }))
     }
 
     /// Inserts an immediately active subscription for the given emitter.
     pub(crate) fn insert(&self, emitter_key: EmitterKey, callback: Callback) -> Subscription {
-        let (subscription, activate) = self.insert_pending(emitter_key, callback);
-        activate();
-        subscription
+        self.insert_with_state(emitter_key, callback, true).0
     }
 
     /// Inserts a pending subscription and returns its handle and activation function.
@@ -65,67 +328,80 @@ where
         emitter_key: EmitterKey,
         callback: Callback,
     ) -> (Subscription, impl FnOnce() + use<EmitterKey, Callback>) {
-        let state = Rc::new(Cell::new(SubscriberState::Pending));
-        let mut lock = self.0.borrow_mut();
-        let subscriber_id = post_inc(&mut lock.next_subscriber_id);
+        let activate_key = emitter_key.clone();
+        let (subscription, subscriber_id) = self.insert_with_state(emitter_key, callback, false);
+        let this = Rc::downgrade(&self.0);
+
+        (subscription, move || {
+            let Some(this) = this.upgrade() else {
+                return;
+            };
+            let mut lock = this.state.borrow_mut();
+            if let Some(subscribers) = lock.subscribers.get_mut(&activate_key)
+                && subscribers.activate(subscriber_id)
+            {
+                return;
+            }
+            lock.retain
+                .record_activate(subscriber_id, &this.retain_events);
+        })
+    }
+
+    fn insert_with_state(
+        &self,
+        emitter_key: EmitterKey,
+        callback: Callback,
+        active: bool,
+    ) -> (Subscription, usize) {
+        let mut lock = self.0.state.borrow_mut();
+        let subscriber_id = lock.retain.next_id();
         lock.subscribers
             .entry(emitter_key.clone())
             .or_default()
-            .insert(
-                subscriber_id,
-                Subscriber {
-                    state: state.clone(),
-                    callback,
-                },
-            );
+            .push(subscriber_id, active, callback);
         let this = Rc::downgrade(&self.0);
 
         let subscription = Subscription {
-            unsubscribe: Some(Box::new({
-                let state = state.clone();
-                move || {
-                    state.set(SubscriberState::Dropped);
-
-                    let Some(this) = this.upgrade() else {
-                        return;
-                    };
-                    let mut lock = this.borrow_mut();
-                    let Some(subscribers) = lock.subscribers.get_mut(&emitter_key) else {
-                        return;
-                    };
-
-                    let removed = subscribers.remove(&subscriber_id);
-                    if subscribers.is_empty() {
+            unsubscribe: Some(Box::new(move || {
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                let mut lock = this.state.borrow_mut();
+                let removed = if let Some(subscribers) = lock.subscribers.get_mut(&emitter_key) {
+                    let removed = subscribers.remove_by_id(subscriber_id);
+                    if removed.is_some() && subscribers.is_empty() {
                         lock.subscribers.remove(&emitter_key);
                     }
-                    drop(lock);
-                    drop(removed);
+                    removed
+                } else {
+                    None
+                };
+                if removed.is_none() {
+                    lock.retain.record_drop(subscriber_id, &this.retain_events);
                 }
+                drop(lock);
+                drop(removed);
             })),
         };
-        (subscription, move || {
-            if state.get() == SubscriberState::Pending {
-                state.set(SubscriberState::Active);
-            }
-        })
+        (subscription, subscriber_id)
     }
 
     pub(crate) fn remove(
         &self,
         emitter: &EmitterKey,
     ) -> impl IntoIterator<Item = Callback> + use<EmitterKey, Callback> {
-        let subscribers = self.0.borrow_mut().subscribers.remove(emitter);
+        let subscribers = {
+            let mut lock = self.0.state.borrow_mut();
+            if lock.subscribers.is_empty() {
+                None
+            } else {
+                lock.subscribers.remove(emitter)
+            }
+        };
         subscribers
-            .map(|s| s.into_values())
+            .map(|list| list.into_active(&self.0))
             .into_iter()
             .flatten()
-            .filter_map(|subscriber| {
-                if subscriber.state.get() == SubscriberState::Active {
-                    Some(subscriber.callback)
-                } else {
-                    None
-                }
-            })
     }
 
     /// Call the given callback for each subscriber to the given emitter.
@@ -134,42 +410,56 @@ where
     where
         F: FnMut(&mut Callback) -> bool,
     {
-        // We do not remove here upfront to reduce BTreeMap shuffling churn
-        let Some(mut subscribers) = self
-            .0
-            .borrow_mut()
-            .subscribers
-            .get_mut(emitter)
-            .map(mem::take)
-        else {
-            return;
-        };
-
-        let _cancelled = Subscriber::retain_batch(&mut subscribers, &mut f);
-        let mut lock = self.0.borrow_mut();
-
-        if subscribers.is_empty() {
-            if lock
-                .subscribers
-                .get(emitter)
-                .is_some_and(|subscribers| subscribers.is_empty())
-            {
-                lock.subscribers.remove(emitter);
+        // Keep the slot in the map to avoid rehashing on restore.
+        let (mut subscribers, events_before) = {
+            let mut lock = self.0.state.borrow_mut();
+            if lock.subscribers.is_empty() {
+                return;
             }
-            return;
+            let Some(slot) = lock.subscribers.get_mut(emitter) else {
+                return;
+            };
+            if slot.is_empty() {
+                return;
+            }
+            let subscribers = mem::take(slot);
+            lock.retain.active_retains += 1;
+            (subscribers, self.0.retain_events.get())
+        };
+        let guard = ActiveBatch(self.0.clone());
+
+        subscribers.retain_in_place(
+            &self.0.retain_events,
+            events_before,
+            |id| guard.take_event(id),
+            |id| self.0.state.borrow_mut().retain.take_dropped(id),
+            &mut f,
+        );
+
+        let _cancelled;
+        {
+            let mut lock = self.0.state.borrow_mut();
+            _cancelled = if self.0.retain_events.get() != events_before {
+                subscribers.apply_retain_events(&mut lock.retain)
+            } else {
+                Vec::new()
+            };
+            if subscribers.is_empty() {
+                if lock
+                    .subscribers
+                    .get(emitter)
+                    .is_some_and(SubscriberList::is_empty)
+                {
+                    lock.subscribers.remove(emitter);
+                }
+            } else if let Some(slot) = lock.subscribers.get_mut(emitter) {
+                slot.prepend_older(subscribers);
+            } else {
+                lock.subscribers.insert(emitter.clone(), subscribers);
+            }
         }
-
-        // Add any new subscribers that were added while invoking the callback.
-        lock.subscribers
-            .entry(emitter.clone())
-            .or_default()
-            .append(&mut subscribers);
+        drop(guard);
     }
-}
-
-struct SingleSubscriberSetState<Callback> {
-    subscribers: BTreeMap<usize, Subscriber<Callback>>,
-    next_subscriber_id: usize,
 }
 
 impl<Callback> Clone for SingleSubscriberSet<Callback> {
@@ -180,17 +470,18 @@ impl<Callback> Clone for SingleSubscriberSet<Callback> {
 
 impl<Callback: 'static> SingleSubscriberSet<Callback> {
     pub(crate) fn new() -> Self {
-        Self(Rc::new(RefCell::new(SingleSubscriberSetState {
-            subscribers: BTreeMap::new(),
-            next_subscriber_id: 0,
-        })))
+        Self(Rc::new(Registry {
+            state: RefCell::new(RegistryState {
+                subscribers: SubscriberList::default(),
+                retain: RetainState::default(),
+            }),
+            retain_events: Cell::new(0),
+        }))
     }
 
     /// Inserts an immediately active subscription.
     pub(crate) fn insert(&self, callback: Callback) -> Subscription {
-        let (subscription, activate) = self.insert_pending(callback);
-        activate();
-        subscription
+        self.insert_with_state(callback, true).0
     }
 
     /// Inserts a pending subscription and returns its handle and activation function.
@@ -200,83 +491,84 @@ impl<Callback: 'static> SingleSubscriberSet<Callback> {
         &self,
         callback: Callback,
     ) -> (Subscription, impl FnOnce() + use<Callback>) {
-        let state = Rc::new(Cell::new(SubscriberState::Pending));
-        let mut lock = self.0.borrow_mut();
-        let subscriber_id = post_inc(&mut lock.next_subscriber_id);
-        lock.subscribers.insert(
-            subscriber_id,
-            Subscriber {
-                state: state.clone(),
-                callback,
-            },
-        );
+        let (subscription, subscriber_id) = self.insert_with_state(callback, false);
+        let this = Rc::downgrade(&self.0);
+
+        (subscription, move || {
+            let Some(this) = this.upgrade() else {
+                return;
+            };
+            let mut lock = this.state.borrow_mut();
+            if lock.subscribers.activate(subscriber_id) {
+                return;
+            }
+            lock.retain
+                .record_activate(subscriber_id, &this.retain_events);
+        })
+    }
+
+    fn insert_with_state(&self, callback: Callback, active: bool) -> (Subscription, usize) {
+        let mut lock = self.0.state.borrow_mut();
+        let subscriber_id = lock.retain.next_id();
+        lock.subscribers.push(subscriber_id, active, callback);
         let this = Rc::downgrade(&self.0);
 
         let subscription = Subscription {
-            unsubscribe: Some(Box::new({
-                let state = state.clone();
-                move || {
-                    state.set(SubscriberState::Dropped);
-                    let Some(this) = this.upgrade() else {
-                        return;
-                    };
-                    let removed = this.borrow_mut().subscribers.remove(&subscriber_id);
-                    drop(removed);
+            unsubscribe: Some(Box::new(move || {
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                let mut lock = this.state.borrow_mut();
+                let removed = lock.subscribers.remove_by_id(subscriber_id);
+                if removed.is_none() {
+                    lock.retain.record_drop(subscriber_id, &this.retain_events);
                 }
+                drop(lock);
+                drop(removed);
             })),
         };
-        (subscription, move || {
-            if state.get() == SubscriberState::Pending {
-                state.set(SubscriberState::Active);
-            }
-        })
+        (subscription, subscriber_id)
     }
 
     /// Removes all subscriptions and returns the active callbacks in registration order.
     pub(crate) fn remove(&self) -> impl IntoIterator<Item = Callback> + use<Callback> {
-        let subscribers = mem::take(&mut self.0.borrow_mut().subscribers);
-        subscribers.into_values().filter_map(|subscriber| {
-            if subscriber.state.get() == SubscriberState::Active {
-                Some(subscriber.callback)
-            } else {
-                None
-            }
-        })
+        let subscribers = mem::take(&mut self.0.state.borrow_mut().subscribers);
+        subscribers.into_active(&self.0)
     }
 
     /// Invokes each active callback, removing subscriptions for which `f` returns false.
     pub(crate) fn retain(&self, mut f: impl FnMut(&mut Callback) -> bool) {
-        let mut subscribers = mem::take(&mut self.0.borrow_mut().subscribers);
-        let _cancelled = Subscriber::retain_batch(&mut subscribers, &mut f);
-        self.0.borrow_mut().subscribers.append(&mut subscribers);
-    }
-}
+        let (mut subscribers, events_before) = {
+            let mut lock = self.0.state.borrow_mut();
+            if lock.subscribers.is_empty() {
+                return;
+            }
+            lock.retain.active_retains += 1;
+            (mem::take(&mut lock.subscribers), self.0.retain_events.get())
+        };
+        let guard = ActiveBatch(self.0.clone());
 
-impl<Callback> Subscriber<Callback> {
-    /// Drop callbacks cancelled by later subscribers only after restoring the batch
-    /// and releasing the registry borrow. Their captures may cancel more subscribers.
-    fn retain_batch(
-        subscribers: &mut BTreeMap<usize, Self>,
-        f: &mut impl FnMut(&mut Callback) -> bool,
-    ) -> Vec<Self> {
-        subscribers.retain(|_, subscriber| subscriber.retain(f));
-        subscribers
-            .extract_if(.., |_, subscriber| {
-                subscriber.state.get() == SubscriberState::Dropped
-            })
-            .map(|(_, subscriber)| subscriber)
-            .collect()
-    }
+        subscribers.retain_in_place(
+            &self.0.retain_events,
+            events_before,
+            |id| guard.take_event(id),
+            |id| self.0.state.borrow_mut().retain.take_dropped(id),
+            &mut f,
+        );
 
-    fn retain(&mut self, f: &mut impl FnMut(&mut Callback) -> bool) -> bool {
-        match self.state.get() {
-            SubscriberState::Pending => true,
-            SubscriberState::Dropped => false,
-            SubscriberState::Active => {
-                let keep = f(&mut self.callback);
-                keep && self.state.get() != SubscriberState::Dropped
+        let _cancelled;
+        {
+            let mut lock = self.0.state.borrow_mut();
+            _cancelled = if self.0.retain_events.get() != events_before {
+                subscribers.apply_retain_events(&mut lock.retain)
+            } else {
+                Vec::new()
+            };
+            if !subscribers.is_empty() {
+                lock.subscribers.prepend_older(subscribers);
             }
         }
+        drop(guard);
     }
 }
 
@@ -339,6 +631,32 @@ impl std::fmt::Debug for Subscription {
 mod tests {
     use super::*;
     use crate::{EmptyView, Global, TestApp, TestAppContext};
+
+    #[test]
+    fn remove_skips_subscribers_dropped_by_an_earlier_callback() {
+        let set = SubscriberSet::new();
+        let _first = set.insert(1usize, 10);
+        let mut second = Some(set.insert(1, 20));
+        let mut visited = Vec::new();
+        for value in set.remove(&1) {
+            visited.push(value);
+            drop(second.take());
+        }
+        assert_eq!(visited, [10]);
+    }
+
+    #[test]
+    fn single_remove_skips_subscribers_dropped_by_an_earlier_callback() {
+        let set = SingleSubscriberSet::new();
+        let _first = set.insert(10);
+        let mut second = Some(set.insert(20));
+        let mut visited = Vec::new();
+        for value in set.remove() {
+            visited.push(value);
+            drop(second.take());
+        }
+        assert_eq!(visited, [10]);
+    }
 
     fn nested_subscription(
         insert: impl Fn(Box<dyn FnMut()>) -> Subscription,
@@ -720,5 +1038,182 @@ mod tests {
 
         app.update(|cx| cx.set_global(TestGlobal));
         assert_eq!(count.get(), 0, "should not fire after drop");
+    }
+
+    #[test]
+    fn large_subscriber_set_fifo_drop_compacts_and_preserves_order() {
+        let subscribers = SubscriberSet::new();
+        let captures: Vec<Rc<()>> = (0..128).map(|_| Rc::new(())).collect();
+        let mut subscriptions = Vec::with_capacity(128);
+        for (index, capture) in captures.iter().enumerate() {
+            let capture = capture.clone();
+            subscriptions.push(subscribers.insert(
+                1usize,
+                (
+                    index,
+                    Box::new(move || {
+                        let _keep_alive = &capture;
+                    }) as Box<dyn FnMut()>,
+                ),
+            ));
+        }
+
+        // Drop the first 96 subscriptions in FIFO order to cross the compaction threshold.
+        for (index, subscription) in subscriptions.drain(..96).enumerate() {
+            drop(subscription);
+            assert_eq!(
+                Rc::strong_count(&captures[index]),
+                1,
+                "callback capture {index} should drop immediately on unsubscribe"
+            );
+        }
+
+        let mut visited = Vec::new();
+        subscribers.retain(&1, |(index, callback)| {
+            callback();
+            visited.push(*index);
+            true
+        });
+        assert_eq!(visited, (96..128).collect::<Vec<_>>());
+
+        // Drop the rest and verify the emitter entry is cleaned up.
+        drop(subscriptions);
+        assert!(subscribers.0.state.borrow().subscribers.is_empty());
+    }
+
+    #[test]
+    fn tombstoned_pending_subscriber_does_not_reactivate() {
+        let subscribers = SubscriberSet::new();
+        let mut subscriptions = Vec::new();
+        let mut activates = Vec::new();
+        for index in 0..64usize {
+            let (subscription, activate) = subscribers.insert_pending(1usize, index);
+            subscriptions.push(subscription);
+            activates.push(activate);
+        }
+
+        // Drop the first entry (creates a tombstone because len > COMPACT_REMOVE_LIMIT),
+        // then run its activation closure and activate the remaining entries.
+        drop(subscriptions.remove(0));
+        (activates.remove(0))();
+        for activate in activates {
+            activate();
+        }
+
+        let mut visited = Vec::new();
+        subscribers.retain(&1, |index| {
+            visited.push(*index);
+            true
+        });
+        assert_eq!(visited, (1..64).collect::<Vec<_>>());
+        drop(subscriptions);
+    }
+
+    #[test]
+    fn pending_activation_during_retain_in_both_directions() {
+        let subscribers = SubscriberSet::new();
+        let (early_sub, activate_early) = subscribers.insert_pending(1usize, 10);
+        let middle_sub = subscribers.insert(1, 20);
+        let (late_sub, activate_late) = subscribers.insert_pending(1, 30);
+
+        let mut activate_early = Some(activate_early);
+        let mut activate_late = Some(activate_late);
+        let mut first_pass = Vec::new();
+        subscribers.retain(&1, |value| {
+            first_pass.push(*value);
+            if *value == 20 {
+                (activate_early.take().unwrap())();
+                (activate_late.take().unwrap())();
+            }
+            true
+        });
+        // `late` was activated before it was visited in this pass; `early` was already skipped.
+        assert_eq!(first_pass, [20, 30]);
+
+        let mut second_pass = Vec::new();
+        subscribers.retain(&1, |value| {
+            second_pass.push(*value);
+            true
+        });
+        assert_eq!(second_pass, [10, 20, 30]);
+        drop((early_sub, middle_sub, late_sub));
+    }
+
+    #[test]
+    fn reentrant_retain_with_cross_batch_backward_cancellation() {
+        let subscribers = SubscriberSet::new();
+        let capture = Rc::new(());
+        let first_sub = Rc::new(RefCell::new(Some(subscribers.insert(
+            1usize,
+            Box::new({
+                let capture = capture.clone();
+                move |visited: &mut Vec<usize>| {
+                    let _keep_alive = &capture;
+                    visited.push(1);
+                }
+            }) as Box<dyn FnMut(&mut Vec<usize>)>,
+        ))));
+
+        let subscribers_clone = subscribers.clone();
+        let mut triggered_nested = false;
+        let second_sub = subscribers.insert(
+            1usize,
+            Box::new(move |visited: &mut Vec<usize>| {
+                visited.push(2);
+                if !triggered_nested {
+                    triggered_nested = true;
+                    let first_sub_inner = first_sub.clone();
+                    subscribers_clone
+                        .insert(
+                            1,
+                            Box::new(move |visited: &mut Vec<usize>| {
+                                visited.push(3);
+                                first_sub_inner.borrow_mut().take();
+                            }),
+                        )
+                        .detach();
+                    subscribers_clone.retain(&1, |cb| {
+                        cb(visited);
+                        true
+                    });
+                }
+            }),
+        );
+
+        let mut visited = Vec::new();
+        subscribers.retain(&1, |cb| {
+            cb(&mut visited);
+            true
+        });
+        assert_eq!(visited, [1, 2, 3]);
+        assert_eq!(Rc::strong_count(&capture), 1);
+
+        visited.clear();
+        subscribers.retain(&1, |cb| {
+            cb(&mut visited);
+            true
+        });
+        assert_eq!(visited, [2, 3]);
+        drop(second_sub);
+    }
+
+    #[test]
+    fn retain_recovers_after_callback_panic() {
+        let subscribers = SingleSubscriberSet::new();
+        let _first = subscribers.insert(1usize);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            subscribers.retain(|_| panic!("boom"));
+        }));
+        assert!(result.is_err());
+        assert_eq!(subscribers.0.state.borrow().retain.active_retains, 0);
+
+        let second = subscribers.insert(2usize);
+        let mut visited = Vec::new();
+        subscribers.retain(|value| {
+            visited.push(*value);
+            true
+        });
+        assert_eq!(visited, [2]);
+        drop(second);
     }
 }
