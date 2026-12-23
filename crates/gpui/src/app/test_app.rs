@@ -404,12 +404,16 @@ impl<V: 'static + Render> TestAppWindow<V> {
         }
     }
 
-    /// Simulate a mouse move.
+    /// Simulate a mouse move, reporting a button that is still held.
     pub fn simulate_mouse_move(&mut self, position: Point<Pixels>) {
+        let pressed_button = self
+            .platform
+            .expect_window(self.handle.into())
+            .pressed_button();
         self.simulate_event(MouseMoveEvent {
             position,
             modifiers: Default::default(),
-            pressed_button: None,
+            pressed_button,
         });
     }
 
@@ -580,6 +584,52 @@ mod tests {
         assert!(!app.platform.is_cursor_visible());
         window.simulate_mouse_move(crate::point(crate::px(10.), crate::px(10.)));
         assert!(app.platform.is_cursor_visible());
+        drop(window);
+        app.update(|cx| cx.shutdown());
+    }
+
+    #[derive(Default)]
+    struct MoveRecorder {
+        pressed: Vec<Option<MouseButton>>,
+    }
+
+    impl Render for MoveRecorder {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+                    this.pressed.push(event.pressed_button);
+                }))
+        }
+    }
+
+    #[test]
+    fn simulated_mouse_motion_reports_the_held_button() {
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, _| MoveRecorder::default());
+        window.draw();
+        let position = crate::point(crate::px(10.), crate::px(10.));
+
+        window.simulate_mouse_move(position);
+        window.simulate_mouse_down(position, MouseButton::Left);
+        window.simulate_mouse_move(position);
+        window.simulate_mouse_down(position, MouseButton::Right);
+        window.simulate_mouse_up(position, MouseButton::Left);
+        window.simulate_mouse_move(position);
+        window.simulate_mouse_up(position, MouseButton::Right);
+        window.simulate_mouse_move(position);
+
+        window.read(|recorder, _| {
+            assert_eq!(
+                recorder.pressed,
+                [
+                    None,
+                    Some(MouseButton::Left),
+                    Some(MouseButton::Right),
+                    None
+                ]
+            );
+        });
         drop(window);
         app.update(|cx| cx.shutdown());
     }

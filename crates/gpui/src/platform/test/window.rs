@@ -1,7 +1,5 @@
 #[cfg(any(target_os = "windows", test, feature = "test-support"))]
 use crate::WindowControlArea;
-#[cfg(any(test, feature = "test-support"))]
-use crate::platform::test::TestDisplay;
 use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId,
     DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
@@ -10,6 +8,8 @@ use crate::{
     TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowInsets,
     WindowParams, WindowVisibility, platform::test::TestPlatform,
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::{MouseButton, platform::test::TestDisplay};
 use gpui_util::ResultExt as _;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -72,6 +72,8 @@ pub(super) struct TestWindowState {
     is_maximized: bool,
     scale_factor: f32,
     mouse_position: Point<Pixels>,
+    #[cfg(any(test, feature = "test-support"))]
+    pressed_buttons: Vec<MouseButton>,
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
     supports_subpixel_rendering: bool,
@@ -232,6 +234,8 @@ impl TestWindow {
             // Preserve the test platform's historical 2x default.
             scale_factor: 2.0,
             mouse_position: Point::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            pressed_buttons: Vec::new(),
             appearance: WindowAppearance::Light,
             background_appearance: WindowBackgroundAppearance::Opaque,
             supports_subpixel_rendering: false,
@@ -534,6 +538,13 @@ impl TestWindow {
         if let Some(position) = pointer_position(&event) {
             lock.mouse_position = position;
         }
+        match &event {
+            PlatformInput::MouseDown(event) => lock.pressed_buttons.push(event.button),
+            PlatformInput::MouseUp(event) => lock
+                .pressed_buttons
+                .retain(|button| *button != event.button),
+            _ => {}
+        }
         let Some(mut callback) = lock.input_callback.take() else {
             return false;
         };
@@ -541,6 +552,12 @@ impl TestWindow {
         let result = callback(event);
         self.0.lock().input_callback = Some(callback);
         !result.propagate
+    }
+
+    /// Returns the button a mouse move reports: the one held the longest.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn pressed_button(&self) -> Option<MouseButton> {
+        self.0.lock().pressed_buttons.first().copied()
     }
 
     /// Returns the window control under the pointer using the platform hit-test callback.
