@@ -247,13 +247,12 @@ impl Clipboard {
         }
     }
 
-    pub(super) fn send_primary(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self
-            .primary_contents
-            .as_ref()
-            .and_then(|contents| contents.text())
+    pub(super) fn send_primary(&self, mime_type: String, fd: OwnedFd) {
+        if TEXT_MIME_TYPES.contains(&mime_type.as_str())
+            && let Some(contents) = &self.primary_contents
+            && let Some(text) = contents.text()
         {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+            self.send_bytes(fd, text.into_bytes());
         }
     }
 
@@ -353,6 +352,30 @@ mod tests {
     use super::*;
     use calloop::EventLoop;
     use std::{io::Read as _, os::unix::net::UnixStream, sync::mpsc, time::Duration};
+
+    #[test]
+    fn primary_selection_sends_only_offered_text_formats() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let mut clipboard = Clipboard::new(connection, event_loop.handle());
+        clipboard.set_primary(ClipboardItem::new_string("sample".into()));
+
+        let mut receive = |mime: &str| {
+            let (mut reader, writer) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            clipboard.send_primary(mime.into(), writer.into());
+            event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        for mime in TEXT_MIME_TYPES {
+            assert_eq!(receive(mime), b"sample");
+        }
+        assert!(receive(&clipboard.self_mime()).is_empty());
+        assert!(receive("image/png").is_empty());
+    }
 
     #[test]
     fn written_items_can_be_read_before_the_compositor_answers() {
