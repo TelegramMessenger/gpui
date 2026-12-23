@@ -1801,35 +1801,41 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     return out;
 }
 
+fn sprite_color(color: vec4<f32>, styles: u32) -> vec4<f32> {
+    if ((styles >> 16u) != 0u && color.a > 0.0) {
+        return vec4<f32>(color.rgb / color.a, color.a);
+    }
+    return color;
+}
+
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     // An image drawn bigger than it is samples past its outermost texel centers.
     let tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     var color = textureSample(t_sprite, s_sprite, tile_position);
-    if ((input.styles.y >> 16u) != 0u && color.a > 0.0) {
-        color = vec4<f32>(color.rgb / color.a, color.a);
+    if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+        return blend_color(sprite_color(color, input.styles.y), input.opacity);
     }
     var alpha = input.opacity;
-    if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
-        if (input.styles.x != 0u) {
-            color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
+    let half_size = input.bounds.zw * 0.5;
+    let center_to_point = input.position.xy - input.bounds.xy - half_size;
+    let corner_radius = pick_corner_radius(center_to_point, vec4_to_corners(input.corner_radii));
+    let corner_to_point = abs(center_to_point) - half_size;
+    let continuous = (input.styles.y & 0xffffu) == CORNER_CURVE_CONTINUOUS;
+    let corner_size = select(corner_radius, CONTINUOUS_CORNER_REACH * corner_radius, continuous);
+    if (any(corner_to_point > vec2<f32>(-0.5)) || all(corner_to_point >= vec2<f32>(-corner_size))) {
+        var distance: f32;
+        if (continuous && corner_radius > 0.0) {
+            distance = continuous_corner_sdf(corner_to_point, half_size, vec2<f32>(corner_radius));
+        } else {
+            distance = quad_sdf_impl(corner_to_point + corner_radius, corner_radius);
         }
-        let half_size = input.bounds.zw * 0.5;
-        let center_to_point = input.position.xy - input.bounds.xy - half_size;
-        let corner_radius = pick_corner_radius(center_to_point, vec4_to_corners(input.corner_radii));
-        let corner_to_point = abs(center_to_point) - half_size;
-        let continuous = (input.styles.y & 0xffffu) == CORNER_CURVE_CONTINUOUS;
-        let corner_size = select(corner_radius, CONTINUOUS_CORNER_REACH * corner_radius, continuous);
-        if (any(corner_to_point > vec2<f32>(-0.5)) || all(corner_to_point >= vec2<f32>(-corner_size))) {
-            var distance: f32;
-            if (continuous && corner_radius > 0.0) {
-                distance = continuous_corner_sdf(corner_to_point, half_size, vec2<f32>(corner_radius));
-            } else {
-                distance = quad_sdf_impl(corner_to_point + corner_radius, corner_radius);
-            }
-            alpha *= saturate(0.5 - distance);
-        }
+        alpha *= saturate(0.5 - distance);
+    }
+    color = sprite_color(color, input.styles.y);
+    if (input.styles.x != 0u) {
+        color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }
     return blend_color(color, alpha);
 }
