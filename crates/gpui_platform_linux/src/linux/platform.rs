@@ -1265,22 +1265,26 @@ pub(super) fn reveal_path_internal(
                     .activation_token(activation_token.clone().map(ashpd::ActivationToken::from))
                     .send(&dir.as_fd())
                     .await
+                    .and_then(|request| request.response())
                 {
-                    Ok(_) => return,
+                    Ok(())
+                    | Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
+                        return;
+                    }
                     Err(e) => log::error!("Failed to open with dbus: {}", e),
                 }
-                let directory = if path.is_dir() {
-                    path.as_path()
-                } else {
-                    path.parent().unwrap_or(Path::new(""))
-                };
-                run_open_commands(
-                    directory.as_os_str(),
-                    activation_token.as_deref(),
-                    &environment,
-                )
-                .await;
             }
+            let directory = if path.is_dir() {
+                path.as_path()
+            } else {
+                path.parent().unwrap_or(Path::new(""))
+            };
+            run_open_commands(
+                directory.as_os_str(),
+                activation_token.as_deref(),
+                &environment,
+            )
+            .await;
         })
         .detach();
 }
@@ -2062,6 +2066,150 @@ mod tests {
         })?;
         std::fs::remove_dir_all(directory)?;
         Ok(())
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    const OPENED_ENV: &str = "GPUI_TEST_OPENED";
+
+    /// The portal and the launchers come from the environment, so this runs in a child process
+    /// with a private bus and its own `xdg-open`.
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn revealing_a_path_falls_back_to_opening_its_folder() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        if let Some(opened) = env::var_os(OPENED_ENV) {
+            check_revealed_folders(Path::new(&opened));
+            return Ok(());
+        }
+
+        let directory = env::temp_dir().join(format!("gpui-reveal-{}", std::process::id()));
+        fs::create_dir_all(&directory)?;
+        fs::write(directory.join("file"), "")?;
+        std::os::unix::fs::symlink("missing", directory.join("dangling"))?;
+        let launcher = directory.join("xdg-open");
+        fs::write(
+            &launcher,
+            format!("#!/bin/sh\nprintf %s \"$1\" >\"${OPENED_ENV}\"\n"),
+        )?;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+        let opened = directory.join("opened");
+
+        let mut search_path = directory.clone().into_os_string();
+        search_path.push(":");
+        search_path.push(env::var_os("PATH").unwrap_or_default());
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, module)| module);
+        let test_name = format!("{module}::revealing_a_path_falls_back_to_opening_its_folder");
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the test thread has nothing else to do while the children run"
+        )]
+        let output = {
+            assert!(new_std_command("mkfifo").arg(&opened).status()?.success());
+            new_std_command("dbus-run-session")
+                .arg("--")
+                .arg(env::current_exe()?)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(OPENED_ENV, &opened)
+                .env("PATH", search_path)
+                .output()?
+        };
+        fs::remove_dir_all(&directory)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(())
+    }
+
+    /// A portal that has no program to show a folder with.
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    struct RefusingPortal;
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[ashpd::zbus::interface(name = "org.freedesktop.portal.OpenURI", crate = "ashpd::zbus")]
+    impl RefusingPortal {
+        #[zbus(property, name = "version")]
+        fn version(&self) -> u32 {
+            4
+        }
+
+        async fn open_directory(
+            &self,
+            #[zbus(connection)] connection: &ashpd::zbus::Connection,
+            #[zbus(header)] header: ashpd::zbus::message::Header<'_>,
+            _parent_window: String,
+            _file: ashpd::zbus::OwnedFd,
+            options: gpui_util::collections::FxHashMap<String, ashpd::zbus::OwnedVariant>,
+        ) -> ashpd::zbus::fdo::Result<ashpd::zbus::OwnedObjectPath> {
+            const OTHER: u32 = 2;
+            let sender = header.sender().expect("a bus names the sender");
+            let token: &str = options["handle_token"]
+                .downcast_ref()
+                .expect("the token is a string");
+            let request = format!(
+                "/org/freedesktop/portal/desktop/request/{}/{token}",
+                sender.trim_start_matches(':').replace('.', "_"),
+            );
+            let request =
+                ashpd::zbus::OwnedObjectPath::try_from(request).expect("a valid object path");
+            let results =
+                gpui_util::collections::FxHashMap::<&str, ashpd::zbus::Variant>::default();
+            connection
+                .emit_signal(
+                    Some(sender),
+                    &request,
+                    "org.freedesktop.portal.Request",
+                    "Response",
+                    &(OTHER, results),
+                )
+                .await?;
+            Ok(request)
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "real D-Bus I/O requires a wall-clock timeout, not a GPUI scheduler timer"
+    )]
+    fn check_revealed_folders(opened: &Path) {
+        use futures::future::{Either, select};
+        use std::pin::pin;
+
+        let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+        let executor = platform.foreground_executor().background_executor();
+        let directory = opened.parent().expect("a file in a directory");
+        let scenario = pin!(async {
+            let _portal = ashpd::zbus::connection::Builder::session()
+                .serve_at("/org/freedesktop/portal/desktop", RefusingPortal)
+                .name("org.freedesktop.portal.Desktop")
+                .build()
+                .await
+                .expect("serve the portal");
+            for name in ["file", "dangling"] {
+                reveal_path_internal(
+                    executor.clone(),
+                    directory.join(name),
+                    None,
+                    GraphicalEnvironment::detect(),
+                );
+                let opened = opened.to_owned();
+                let folder = executor
+                    .spawn_blocking(move || std::fs::read_to_string(opened))
+                    .await
+                    .expect("read what xdg-open got");
+                assert_eq!(Path::new(&folder), directory, "{name}");
+            }
+        });
+        let timeout = async_io::Timer::after(Duration::from_secs(15));
+        if let Either::Right(_) = async_io::block_on(select(scenario, timeout)) {
+            panic!("timed out waiting for xdg-open");
+        }
     }
 
     #[test]
