@@ -211,6 +211,27 @@ fn decode_static_image(
         log::warn!("Ignoring unreadable image orientation: {error}");
         Orientation::NoTransforms
     });
+    if orientation == Orientation::NoTransforms && decoder.color_type() == image::ColorType::Rgb8 {
+        let (width, height) = decoder.dimensions();
+        let count = u64::from(width) * u64::from(height);
+        anyhow::ensure!(
+            count <= (isize::MAX / 4) as u64,
+            "image too large for a BGRA buffer"
+        );
+        let count = count as usize;
+        let rgb_len = count * 3;
+        let mut pixels = vec![[0u8; 4]; count];
+        decoder
+            .read_image(&mut pixels.as_flattened_mut()[..rgb_len])
+            .context("decoding image")?;
+        // Expand backwards so each four-byte write leaves the unread RGB prefix intact.
+        for index in (0..count).rev() {
+            let [r, g, b] = pixels.as_flattened()[..rgb_len].as_chunks::<3>().0[index];
+            pixels[index] = [b, g, r, 255];
+        }
+        let frame = ImageFrame::from_bgra(width, height, pixels.into_flattened(), Duration::ZERO)?;
+        return Ok(RenderImage::from_frames([frame]));
+    }
     let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
     if let DynamicImage::ImageRgb8(rgb) = &image
         && matches!(
@@ -338,6 +359,56 @@ fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb8_png_expands_in_the_decoders_output_buffer() -> Result<()> {
+        use std::cell::Cell;
+
+        struct TrackedPng<'a> {
+            png: image::codecs::png::PngDecoder<Cursor<Vec<u8>>>,
+            output: &'a Cell<*const u8>,
+        }
+
+        impl image::ImageDecoder for TrackedPng<'_> {
+            fn dimensions(&self) -> (u32, u32) {
+                self.png.dimensions()
+            }
+
+            fn color_type(&self) -> image::ColorType {
+                self.png.color_type()
+            }
+
+            fn read_image(self, buf: &mut [u8]) -> image::ImageResult<()> {
+                self.output.set(buf.as_ptr());
+                self.png.read_image(buf)
+            }
+
+            fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> image::ImageResult<()> {
+                (*self).read_image(buf)
+            }
+        }
+
+        for (width, height) in [(1, 1), (2, 1), (3, 1), (4, 1), (35, 7)] {
+            let rgb =
+                image::RgbImage::from_fn(width, height, |x, y| image::Rgb([x as u8, y as u8, 123]));
+            let mut encoded = Cursor::new(Vec::new());
+            rgb.write_to(&mut encoded, image::ImageFormat::Png)?;
+            encoded.set_position(0);
+            let output = Cell::new(std::ptr::null());
+            let decoder = TrackedPng {
+                png: image::codecs::png::PngDecoder::new(encoded)?,
+                output: &output,
+            };
+            let image = decode_static_image(decoder, rgba_bytes(width, height))?;
+            let pixels = image.as_bytes(0).unwrap();
+            assert_eq!(
+                pixels,
+                DynamicImage::ImageRgb8(rgb).into_rgba8().into_raw_bgra()
+            );
+            assert_eq!(pixels.as_ptr(), output.get());
+        }
+        Ok(())
+    }
 
     #[test]
     fn rotated_rgb_matches_image_orientation() {
