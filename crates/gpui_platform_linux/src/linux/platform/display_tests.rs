@@ -29,6 +29,11 @@ thread_local! {
 #[test]
 #[ignore = "requires a private display and input devices"]
 fn isolated_display_input_and_clipboard() {
+    #[cfg(feature = "x11")]
+    if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11") {
+        // Take cursors from the X server's font, in case no cursor theme is installed.
+        super::change_environment("XCURSOR_THEME", Some("core"));
+    }
     run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
         Box::pin(async move {
             let timeout = cx.background_executor().timer(Duration::from_secs(30));
@@ -112,6 +117,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_pointer_grab(handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
+        #[cfg(feature = "x11")]
+        check_arrow_cursor(cx).await;
         #[cfg(feature = "x11")]
         file_drop::check(cx).await;
     }
@@ -652,6 +659,77 @@ async fn open_window<V: Render + 'static>(
         .unwrap();
     ready.await.unwrap();
     handle
+}
+
+// A window without a cursor of its own shows the one of the root window.
+#[cfg(feature = "x11")]
+async fn check_arrow_cursor(cx: &mut AsyncApp) {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::{
+            xfixes::ConnectionExt as _,
+            xproto::{ChangeWindowAttributesAux, ConnectionExt as _},
+        },
+    };
+
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    connection
+        .xfixes_query_version(5, 0)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let shown_cursor = || {
+        let reply = connection.xfixes_get_cursor_image().unwrap().reply();
+        reply.unwrap().cursor_image
+    };
+    let root = connection.setup().roots[screen].root;
+    let (font, cursor) = (
+        connection.generate_id().unwrap(),
+        connection.generate_id().unwrap(),
+    );
+    connection.open_font(font, b"cursor").unwrap();
+    // The glyph of `XC_watch` and its mask.
+    connection
+        .create_glyph_cursor(
+            cursor, font, font, 150, 151, 0, 0, 0, 0xffff, 0xffff, 0xffff,
+        )
+        .unwrap();
+    let set_root_cursor = |cursor| {
+        connection
+            .change_window_attributes(root, &ChangeWindowAttributesAux::new().cursor(cursor))
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    set_root_cursor(cursor);
+    let status = Command::new("xdotool")
+        .args(["mousemove", "600", "400"])
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    let root_cursor = shown_cursor();
+
+    let handle = open_window(cx, point(px(440.), px(320.)), |_| gpui::EmptyView).await;
+    let mut frames = 0;
+    // The cursor is set with a frame that is drawn after the pointer entered the window.
+    while frames < 3 {
+        let (send, frame) = oneshot::channel();
+        handle
+            .update(cx, |_, window, _| {
+                frames += usize::from(window.is_window_hovered());
+                window.on_next_frame(move |_, _| {
+                    let _ = send.send(());
+                });
+            })
+            .unwrap();
+        frame.await.unwrap();
+    }
+    assert!(shown_cursor() != root_cursor, "shows the root cursor");
+    set_root_cursor(x11rb::NONE);
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 async fn check_pointer(
