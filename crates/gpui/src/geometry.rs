@@ -2519,7 +2519,7 @@ impl Corners<Pixels> {
 }
 
 impl<T: Div<f32, Output = T> + Ord + Clone + Debug + Default + PartialEq> Corners<T> {
-    /// Clamps corner radii to be less than or equal to half the shortest side of a quad.
+    /// Clamps corner radii to `[0, max(0, min(width, height) / 2)]` (zero when a radius is negative or either quad side is non-positive).
     ///
     /// # Arguments
     ///
@@ -2530,12 +2530,13 @@ impl<T: Div<f32, Output = T> + Ord + Clone + Debug + Default + PartialEq> Corner
     /// Anchor radii values clamped to fit.
     #[must_use]
     pub fn clamp_radii_for_quad_size(self, size: Size<T>) -> Corners<T> {
-        let max = cmp::min(size.width, size.height) / 2.;
+        let zero = T::default();
+        let max = cmp::max(cmp::min(size.width, size.height) / 2., zero.clone());
         Corners {
-            top_left: cmp::min(self.top_left, max.clone()),
-            top_right: cmp::min(self.top_right, max.clone()),
-            bottom_right: cmp::min(self.bottom_right, max.clone()),
-            bottom_left: cmp::min(self.bottom_left, max),
+            top_left: self.top_left.clamp(zero.clone(), max.clone()),
+            top_right: self.top_right.clamp(zero.clone(), max.clone()),
+            bottom_right: self.bottom_right.clamp(zero.clone(), max.clone()),
+            bottom_left: self.bottom_left.clamp(zero, max),
         }
     }
 }
@@ -4481,5 +4482,91 @@ mod tests {
         assert!(point(px(f32::NAN), px(1.0)).magnitude().is_nan());
         assert!(point(px(1.0), px(f32::NAN)).magnitude().is_nan());
         assert!(point(px(f32::NAN), px(f32::NAN)).magnitude().is_nan());
+    }
+
+    #[test]
+    fn test_corners_clamp_radii_for_quad_size() {
+        let quad = size(px(100.0), px(60.0));
+        assert_eq!(
+            Corners {
+                top_left: px(-12.0),
+                top_right: px(10.0),
+                bottom_right: px(80.0),
+                bottom_left: px(-4.0),
+            }
+            .clamp_radii_for_quad_size(quad),
+            Corners {
+                top_left: px(0.0),
+                top_right: px(10.0),
+                bottom_right: px(30.0),
+                bottom_left: px(0.0),
+            }
+        );
+
+        let scaled_quad = size(ScaledPixels(100.0), ScaledPixels(60.0));
+        assert_eq!(
+            Corners::all(ScaledPixels(-16.0)).clamp_radii_for_quad_size(scaled_quad),
+            Corners::all(ScaledPixels(0.0))
+        );
+
+        let inset_past_center =
+            Bounds::new(point(px(0.0), px(0.0)), size(px(20.0), px(20.0))).inset(px(15.0));
+        for degenerate in [
+            size(px(0.0), px(40.0)),
+            size(px(40.0), px(0.0)),
+            size(px(-10.0), px(40.0)),
+            size(px(40.0), px(-10.0)),
+            inset_past_center.size,
+        ] {
+            assert_eq!(
+                Corners::all(px(12.0)).clamp_radii_for_quad_size(degenerate),
+                Corners::all(px(0.0)),
+                "degenerate size {degenerate:?} must clamp positive radii to zero"
+            );
+            assert_eq!(
+                Corners::all(px(-5.0)).clamp_radii_for_quad_size(degenerate),
+                Corners::all(px(0.0)),
+                "degenerate size {degenerate:?} must clamp negative radii to zero"
+            );
+        }
+    }
+
+    #[crate::test]
+    fn test_negative_rounded_div_clamps_quad_corner_radii_to_zero(cx: &mut crate::TestAppContext) {
+        use crate::{Styled as _, div, red};
+
+        let cx = cx.add_empty_window();
+        cx.draw(
+            point(px(0.0), px(0.0)),
+            size(px(100.0), px(60.0)),
+            |_, _| {
+                div()
+                    .w(px(100.0))
+                    .h(px(60.0))
+                    .border(px(4.0))
+                    .border_dashed()
+                    .border_color(red())
+                    .rounded_tl(px(-12.0))
+                    .rounded_tr(px(10.0))
+                    .rounded_br(px(80.0))
+                    .rounded_bl(px(-4.0))
+            },
+        );
+
+        cx.update(|window, _| {
+            let scale = window.scale_factor();
+            let quads = &window.rendered_frame.scene.quads;
+            assert!(!quads.is_empty(), "expected painted border quads");
+            let expected = Corners {
+                top_left: px(0.0),
+                top_right: px(10.0),
+                bottom_right: px(30.0),
+                bottom_left: px(0.0),
+            }
+            .scale(scale);
+            for quad in quads {
+                assert_eq!(quad.corner_radii, expected);
+            }
+        });
     }
 }
