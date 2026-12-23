@@ -1715,10 +1715,12 @@ fn has_package_identity() -> bool {
 
 fn open_target(target: impl AsRef<OsStr>) -> Result<()> {
     let target = target.as_ref();
+    // Without a verb the shell runs the default action, as a double click in Explorer does.
+    // Some file types, such as fonts and disk images, have no `open` action.
     let ret = unsafe {
         ShellExecuteW(
             None,
-            windows::core::w!("open"),
+            None,
             &HSTRING::from(target),
             None,
             None,
@@ -2691,6 +2693,83 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(opened.exists(), "the file was not opened");
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn open_with_system_uses_the_default_action_of_a_file_type() -> anyhow::Result<()> {
+        use gpui::Platform as _;
+        use std::time::{Duration, Instant};
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CLASSES_ROOT, KEY_ALL_ACCESS, RegLoadAppKeyW, RegOverridePredefKey,
+        };
+        use windows::core::HSTRING;
+
+        const FOLDER_ENV: &str = "GPUI_OPEN_FOLDER";
+        const COMPLETED: &str = "The file was opened";
+
+        if let Some(folder) = std::env::var_os(FOLDER_ENV) {
+            let folder = std::path::PathBuf::from(folder);
+            let platform = super::WindowsPlatform::new(true)?;
+            // Give this process its own file types, so the user's aren't touched.
+            let mut key = HKEY::default();
+            // SAFETY: The path is null-terminated and `key` receives the handle, which stays
+            // open until the process exits.
+            unsafe {
+                RegLoadAppKeyW(
+                    &HSTRING::from(folder.join("classes.dat").as_os_str()),
+                    &mut key,
+                    KEY_ALL_ACCESS.0,
+                    0,
+                    None,
+                )
+                .ok()?;
+                RegOverridePredefKey(HKEY_CLASSES_ROOT, Some(key)).ok()?;
+            }
+            // Fonts have a `preview` action and disk images a `mount` action. Neither has `open`.
+            windows_registry::CLASSES_ROOT
+                .create(".gpui-test")?
+                .set_string("", "gpui-test")?;
+            windows_registry::CLASSES_ROOT
+                .create(r"gpui-test\shell\preview\command")?
+                .set_string("", "cmd.exe /c type nul > \"%1.opened\"")?;
+
+            let file = folder.join("file.gpui-test");
+            std::fs::write(&file, "")?;
+            platform.open_with_system(&file);
+
+            let opened = folder.join("file.gpui-test.opened");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !opened.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            anyhow::ensure!(opened.exists(), "the file was not opened");
+            println!("{COMPLETED}");
+            return Ok(());
+        }
+
+        let folder = std::env::temp_dir().join(format!("gpui-open-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let output = super::new_std_command(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "platform::tests::open_with_system_uses_the_default_action_of_a_file_type",
+                "--nocapture",
+            ])
+            .env(FOLDER_ENV, &folder)
+            .output();
+        std::fs::remove_dir_all(&folder)?;
+        let output = output?;
+
+        // libtest also exits successfully when the exact filter matches no tests.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(COMPLETED),
+            "child test did not complete (status {:?})\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
         Ok(())
     }
 
