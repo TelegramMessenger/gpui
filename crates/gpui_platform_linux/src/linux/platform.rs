@@ -956,22 +956,19 @@ impl Platform for LinuxPlatform {
 
     fn open_with_system(&self, path: &Path) {
         let path = path.to_owned();
-        let environment = self.connection.borrow().graphical_environment();
+        let connection = self.connection.borrow();
+        #[cfg(feature = "wayland")]
+        if let DisplayConnection::Wayland(connection) = &*connection {
+            connection.open_with_system(path);
+            return;
+        }
         self.foreground_executor()
             .background_executor()
-            .spawn(async move {
-                let mut command = new_std_command("xdg-open");
-                command.arg(path);
-                if let Some(environment) = environment {
-                    environment.apply_to(&mut command);
-                }
-                // Without a desktop environment, `xdg-open` only exits when the program does.
-                async_process::Command::from(command)
-                    .status()
-                    .await
-                    .context("invoking xdg-open")
-                    .log_err();
-            })
+            .spawn(open_with_system_internal(
+                path,
+                None,
+                connection.graphical_environment(),
+            ))
             .detach();
     }
 
@@ -1197,6 +1194,27 @@ fn strip_deleted_suffix(path: PathBuf, exists: impl Fn(&Path) -> bool) -> PathBu
         Some(original) if !exists(&path) => PathBuf::from(OsStr::from_bytes(original)),
         Some(_) | None => path,
     }
+}
+
+pub(super) async fn open_with_system_internal(
+    path: PathBuf,
+    activation_token: Option<String>,
+    environment: Option<GraphicalEnvironment>,
+) {
+    let mut command = new_std_command("xdg-open");
+    command.arg(path);
+    if let Some(environment) = environment {
+        environment.apply_to(&mut command);
+    }
+    if let Some(token) = activation_token {
+        command.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    // Without a desktop environment, `xdg-open` only exits when the program does.
+    async_process::Command::from(command)
+        .status()
+        .await
+        .context("invoking xdg-open")
+        .log_err();
 }
 
 /// Opens `target` with the first of the desktop's launchers that succeeds. Returns whether one

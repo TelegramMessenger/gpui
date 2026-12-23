@@ -95,8 +95,8 @@ use crate::linux::{
     ClickState, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
     apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
-    open_uri_internal, paths_from_uri_list, pinch_delta, read_fd_with_timeout,
-    reveal_path_internal,
+    open_uri_internal, open_with_system_internal, paths_from_uri_list, pinch_delta,
+    read_fd_with_timeout, reveal_path_internal,
     wayland::{
         clipboard::{
             Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer, remove_offer,
@@ -872,6 +872,8 @@ pub(crate) enum PendingActivation {
     Uri(String),
     /// Path to open in the file explorer.
     Path(PathBuf),
+    /// File to open in its default program.
+    File(PathBuf),
     /// A window from ourselves to raise.
     Window(ObjectId),
 }
@@ -1851,6 +1853,29 @@ impl WaylandConnection {
         }
     }
 
+    pub(crate) fn open_with_system(&self, path: PathBuf) {
+        let state = self.0.borrow();
+        if let (Some(activation), Some(context)) = (
+            state.globals.activation.clone(),
+            state.serial_tracker.activation_context(),
+        ) {
+            let token =
+                activation.get_activation_token(&state.globals.qh, PendingActivation::File(path));
+            token.set_serial(context.serial.as_raw(), &state.wl_seat);
+            token.set_surface(&context.requesting_surface);
+            token.commit();
+        } else {
+            let environment = state.graphical_environment.clone();
+            state
+                .common
+                .borrow()
+                .foreground_executor
+                .background_executor()
+                .spawn(open_with_system_internal(path, None, Some(environment)))
+                .detach();
+        }
+    }
+
     pub(crate) fn write_to_primary(&self, item: gpui::ClipboardItem) {
         let mut state = self.0.borrow_mut();
         let (Some(primary_selection_manager), Some(primary_selection)) = (
@@ -2393,6 +2418,13 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
                 PendingActivation::Path(path) => {
                     reveal_path_internal(executor, path.clone(), Some(token), environment)
                 }
+                PendingActivation::File(path) => executor
+                    .spawn(open_with_system_internal(
+                        path.clone(),
+                        Some(token),
+                        Some(environment),
+                    ))
+                    .detach(),
                 PendingActivation::Window(window) => {
                     let activation = state.globals.activation.clone();
                     if let (Some(window), Some(activation)) =
@@ -6412,6 +6444,142 @@ mod tests {
         client.send_with_data(&second, wl_data_source::Event::DndFinished, &second_kind);
         assert_eq!(ended.get(), 1);
         assert!(client.state().external_drag.is_none());
+    }
+
+    const OPENED_ENV: &str = "GPUI_TEST_OPENED_FILE";
+
+    /// `xdg-open` is found in the environment, so this runs in a child process that has its own.
+    #[test]
+    fn a_program_that_opens_a_file_can_take_the_focus() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        if let Some(opened) = std::env::var_os(OPENED_ENV) {
+            check_opened_files(opened.into());
+            return;
+        }
+
+        let directory = std::env::temp_dir().join(format!("gpui-focus-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("a directory");
+        let launcher = directory.join("xdg-open");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s %s' \"$XDG_ACTIVATION_TOKEN\" \"$1\" >\"${OPENED_ENV}\"\n"
+        );
+        fs::write(&launcher, script).expect("write the launcher");
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).expect("permissions");
+        let opened = directory.join("opened");
+        let mut search_path = directory.clone().into_os_string();
+        search_path.push(":");
+        search_path.push(std::env::var_os("PATH").unwrap_or_default());
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, module)| module);
+        let test_name = format!("{module}::a_program_that_opens_a_file_can_take_the_focus");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test thread has nothing else to do while the children run"
+        )]
+        let output = {
+            let made = gpui_util::new_std_command("mkfifo").arg(&opened).status();
+            assert!(made.expect("make a pipe").success());
+            gpui_util::new_std_command(std::env::current_exe().expect("current test executable"))
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(OPENED_ENV, &opened)
+                .env("PATH", search_path)
+                .output()
+                .expect("run the test with its own launcher")
+        };
+        fs::remove_dir_all(&directory).expect("remove the directory");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "real processes require a wall-clock timeout, not a GPUI scheduler timer"
+    )]
+    fn check_opened_files(opened: PathBuf) {
+        use futures::future::{Either, select};
+
+        let mut client =
+            TestClient::connect_with(&[RegistryEvent::Global(6, "xdg_activation_v1", 1)], &[]);
+        let executor = {
+            let state = client.state();
+            let common = state.common.borrow();
+            common.foreground_executor.background_executor()
+        };
+        let opened = || {
+            let opened = opened.clone();
+            let read = executor.spawn_blocking(move || std::fs::read_to_string(opened));
+            let timeout = async_io::Timer::after(Duration::from_secs(15));
+            match async_io::block_on(select(read, timeout)) {
+                Either::Left((read, _)) => read.expect("read what xdg-open got"),
+                Either::Right(_) => panic!("timed out waiting for xdg-open"),
+            }
+        };
+        let window = client.open_window();
+
+        // Without a press, there is no token to ask for.
+        client.wayland.open_with_system("log.txt".into());
+        assert_eq!(opened(), " log.txt");
+
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 30.0,
+                surface_y: 40.0,
+            },
+        );
+        client.send(
+            &pointer,
+            wl_pointer::Event::Button {
+                serial: 2,
+                time: 0,
+                button: 0x110,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            },
+        );
+        client.wayland.open_with_system("report.pdf".into());
+
+        let (activation, seat) = {
+            let state = client.state();
+            let activation = state.globals.activation.as_ref().expect("an activation");
+            (activation.id(), state.wl_seat.id())
+        };
+        let request = client.last_request(
+            activation.protocol_id(),
+            xdg_activation_v1::REQ_GET_ACTIVATION_TOKEN_OPCODE,
+        );
+        let token = request.expect("a request for a token")[0];
+        for (opcode, arguments) in [
+            (
+                xdg_activation_token_v1::REQ_SET_SERIAL_OPCODE,
+                vec![2, seat.protocol_id()],
+            ),
+            (
+                xdg_activation_token_v1::REQ_SET_SURFACE_OPCODE,
+                vec![window.0.surface().id().protocol_id()],
+            ),
+            (xdg_activation_token_v1::REQ_COMMIT_OPCODE, vec![]),
+        ] {
+            assert_eq!(client.last_request(token, opcode), Some(arguments));
+        }
+        client.emit(
+            token,
+            xdg_activation_token_v1::EVT_DONE_OPCODE,
+            &[
+                6,
+                u32::from_ne_bytes(*b"focu"),
+                u32::from_ne_bytes(*b"s\0\0\0"),
+            ],
+        );
+        assert_eq!(opened(), "focus report.pdf");
     }
 
     #[test]
