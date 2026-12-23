@@ -67,6 +67,9 @@ use gpui::*;
 /// How long other messages can hold back a waiting paint.
 const MAX_PAINT_DELAY: Duration = Duration::from_millis(10);
 
+/// How long foreground tasks run before the UI thread returns to native messages.
+const FOREGROUND_BUDGET: Duration = Duration::from_millis(10);
+
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     /// Absent only for a platform created headless. These resources survive GPU detachment.
@@ -1333,7 +1336,7 @@ impl WindowsPlatformInner {
             }
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => {
                 self.foreground
-                    .handle_wake(Duration::from_millis(10), || self.pump_paint_and_input());
+                    .handle_wake(FOREGROUND_BUDGET, || self.pump_paint_and_input());
                 Some(0)
             }
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
@@ -1496,7 +1499,7 @@ impl WindowsPlatformInner {
     }
 
     pub(crate) fn drain_during_resize(&self) {
-        self.foreground.drain_during_resize();
+        self.foreground.drain_during_resize(FOREGROUND_BUDGET);
     }
 
     fn handle_dock_action_event(&self, action_idx: usize) -> Option<isize> {
@@ -2046,7 +2049,7 @@ mod tests {
 
         enqueue();
         enqueue();
-        platform.inner.drain_during_resize();
+        queue.drain_during_resize(Duration::MAX);
         assert_eq!(completed.get(), 2);
         enqueue();
         assert!(take_wake().is_some());
@@ -2083,6 +2086,32 @@ mod tests {
             }
         }
         assert_eq!(completed.get(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_a_window_leaves_queued_work_for_later() -> anyhow::Result<()> {
+        use std::{cell::Cell, rc::Rc, time::Instant};
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let completed = Rc::new(Cell::new(0));
+        for _ in 0..2 {
+            let completed = completed.clone();
+            platform
+                .foreground_executor
+                .spawn(async move {
+                    let start = Instant::now();
+                    while start.elapsed() < super::FOREGROUND_BUDGET {
+                        std::hint::spin_loop();
+                    }
+                    completed.set(completed.get() + 1);
+                })
+                .detach();
+        }
+        for expected in [1, 2] {
+            platform.inner.drain_during_resize();
+            assert_eq!(completed.get(), expected);
+        }
         Ok(())
     }
 

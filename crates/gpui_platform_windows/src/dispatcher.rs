@@ -109,9 +109,14 @@ impl ForegroundQueue {
     }
 
     /// The size/move timer does not consume the posted wake or own its flag.
-    pub(crate) fn drain_during_resize(&self) {
+    /// What doesn't fit in `budget` waits for the next timer message or wake.
+    pub(crate) fn drain_during_resize(&self, budget: Duration) {
+        let start = Instant::now();
         for runnable in self.receiver.clone().try_iter().map_while(Result::ok) {
             WindowsDispatcher::execute_runnable(runnable);
+            if start.elapsed() >= budget {
+                break;
+            }
         }
     }
 }
