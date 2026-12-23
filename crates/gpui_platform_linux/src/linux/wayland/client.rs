@@ -2407,7 +2407,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     );
                 }
                 state.keymap_state = Some(keymap_state);
-                state.compose_state = get_xkb_compose_state(&xkb_context);
+                // Compose sequences come from the locale, so one can go on with a new keymap.
+                if state.compose_state.is_none() {
+                    state.compose_state = get_xkb_compose_state(&xkb_context);
+                }
                 drop(state);
 
                 this.handle_keyboard_layout_change();
@@ -4147,6 +4150,40 @@ mod tests {
         send_keymap();
         assert_eq!(keyboard_state(), shifted_russian);
         assert_eq!(client.state().modifiers, Modifiers::control_shift());
+    }
+
+    #[test]
+    fn a_new_keymap_keeps_a_dead_key() {
+        let client = TestClient::connect();
+        let keyboard = wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+        let context = new_xkb_context().expect("xkb context");
+        let table = xkb::compose::Table::new_from_buffer(
+            &context,
+            "<dead_acute> <e> : \"é\"\n",
+            "C",
+            xkb::compose::FORMAT_TEXT_V1,
+            xkb::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("test compose table");
+        let mut compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+        compose.feed(xkb::Keysym::dead_acute);
+        client.wayland.0.borrow_mut().compose_state = Some(compose);
+
+        // Sent when the user turns to another keyboard, for example.
+        let keymap = TEST_KEYMAP.as_bytes();
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd: keymap_file(keymap),
+                size: keymap.len() as u32,
+            },
+        );
+
+        let mut state = client.wayland.0.borrow_mut();
+        let compose = state.compose_state.as_mut().expect("compose state");
+        compose.feed(xkb::Keysym::e);
+        assert_eq!(compose.utf8().as_deref(), Some("é"));
     }
 
     #[test]
