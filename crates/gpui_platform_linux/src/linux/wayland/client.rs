@@ -524,6 +524,9 @@ pub(crate) struct WaylandClientState {
     enter_token: Option<()>,
     held_buttons: HeldButtons,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
+    /// The window that the compositor sends the keys to.
+    keyboard_entered_window: Option<WaylandWindowStatePtr>,
+    /// The window that gets the keys: the one above, or a popup with a grab over it.
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
     loop_handle: LoopHandle<'static, ()>,
     cursor_style: Option<CursorStyle>,
@@ -554,6 +557,21 @@ impl WaylandClientState {
         }
         self.pre_edit_text = None;
         self.keyboard_focused_window.take()
+    }
+
+    /// The window that should get the keys. In xdg-shell the topmost popup with a grab always has
+    /// the keyboard focus, but wlroots leaves the focus on the window below it.
+    fn keyboard_target(&self) -> Option<WaylandWindowStatePtr> {
+        let mut target = self.keyboard_entered_window.clone()?;
+        while let Some((_, popup)) = self
+            .windows
+            .values()
+            .filter_map(|window| Some((window.popup_grab_over(&target)?, window)))
+            .max_by_key(|(serial, _)| *serial)
+        {
+            target = popup.clone();
+        }
+        Some(target)
     }
 
     /// Where the pointer is in `window`, if it is over that window.
@@ -900,6 +918,39 @@ impl WaylandClientStatePtr {
             .expect("The pointer should always be valid when dispatching in wayland")
     }
 
+    /// Moves the keyboard after a popup opened or closed, or the compositor moved its focus.
+    pub(super) fn update_keyboard_focus(&self) {
+        let Some(client) = self.try_get_client() else {
+            return;
+        };
+        let mut state = client.borrow_mut();
+        let target = state.keyboard_target();
+        let unchanged = match (&target, &state.keyboard_focused_window) {
+            (Some(target), Some(focused)) => target.ptr_eq(focused),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        let modifiers = state.modifiers;
+        let previous = state.take_keyboard_focus();
+        if target.is_some() {
+            // The compositor doesn't send them again.
+            state.modifiers = modifiers;
+        }
+        state.keyboard_focused_window = target.clone();
+        drop(state);
+
+        if let Some(previous) = previous {
+            previous.handle_ime(ImeInput::DeleteText);
+            previous.set_focused(false);
+        }
+        if let Some(target) = target {
+            target.set_focused(true);
+        }
+    }
+
     /// Reports that the outputs may have changed. The client state and
     /// `LinuxCommon` must not be borrowed, since GPUI reads the displays while
     /// handling it.
@@ -1185,6 +1236,11 @@ impl WaylandClientStatePtr {
             && !window.ptr_eq(&closed_window)
         {
             state.mouse_focused_window = Some(window);
+        }
+        if let Some(window) = state.keyboard_entered_window.take()
+            && !window.ptr_eq(&closed_window)
+        {
+            state.keyboard_entered_window = Some(window);
         }
         if let Some(window) = state.keyboard_focused_window.take()
             && !window.ptr_eq(&closed_window)
@@ -1521,6 +1577,7 @@ impl WaylandConnection {
             horizontal_modifier: -1.0,
             held_buttons: HeldButtons::default(),
             mouse_focused_window: None,
+            keyboard_entered_window: None,
             keyboard_focused_window: None,
             loop_handle: handle.clone(),
             enter_token: None,
@@ -2258,20 +2315,21 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ObjectId> for WaylandClientStatePtr 
 
 impl Dispatch<xdg_surface::XdgSurface, ObjectId> for WaylandClientStatePtr {
     fn event(
-        state: &mut Self,
+        this: &mut Self,
         _: &xdg_surface::XdgSurface,
         event: xdg_surface::Event,
         surface_id: &ObjectId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let client = state.get_client();
+        let client = this.get_client();
         let mut state = client.borrow_mut();
         let Some(window) = get_window(&mut state, surface_id) else {
             return;
         };
         drop(state);
         window.handle_xdg_surface_event(event);
+        this.update_keyboard_focus();
     }
 }
 
@@ -2426,6 +2484,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
             if !capabilities.contains(wl_seat::Capability::Keyboard) {
                 if let Some(wl_keyboard) = state.wl_keyboard.take() {
                     wl_keyboard.release();
+                    state.keyboard_entered_window = None;
                     if let Some(window) = state.take_keyboard_focus() {
                         drop(state);
                         window.handle_ime(ImeInput::DeleteText);
@@ -2576,15 +2635,31 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 this.handle_keyboard_layout_change();
             }
             wl_keyboard::Event::Enter { surface, .. } => {
-                state.keyboard_focused_window = get_window(&mut state, &surface.id());
+                state.keyboard_entered_window = get_window(&mut state, &surface.id());
+                if state.keyboard_focused_window.is_none() {
+                    // The modifiers that follow activate the window.
+                    state.keyboard_focused_window = state.keyboard_target();
+                } else {
+                    drop(state);
+                    this.update_keyboard_focus();
+                    state = client.borrow_mut();
+                }
                 state.enter_token = Some(());
             }
             wl_keyboard::Event::Leave { surface, .. } => {
-                if state
-                    .keyboard_focused_window
-                    .as_ref()
-                    .is_some_and(|window| window.surface() != surface)
-                {
+                let entered = state.keyboard_entered_window.as_ref();
+                if entered.is_some_and(|window| window.surface() != surface) {
+                    return;
+                }
+                let popup_has_keyboard = entered
+                    .zip(state.keyboard_focused_window.as_ref())
+                    .is_some_and(|(entered, focused)| !entered.ptr_eq(focused));
+                state.keyboard_entered_window = None;
+                if popup_has_keyboard {
+                    // The popup stays active if the compositor is moving the focus to it.
+                    let this = this.clone();
+                    let update = async move { this.update_keyboard_focus() };
+                    state.globals.executor.spawn(update).detach();
                     return;
                 }
                 if let Some(window) = state.take_keyboard_focus() {
@@ -2643,7 +2718,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             } => {
                 if key_state == wl_keyboard::KeyState::Pressed {
                     let focused_surface = state
-                        .keyboard_focused_window
+                        .keyboard_entered_window
                         .as_ref()
                         .map(|window| window.surface());
                     state.serial_tracker.update_with_focused_surface(
@@ -5417,6 +5492,225 @@ mod tests {
         assert_eq!(send_key(e, Pressed), composed_press);
         assert_eq!(send_key(e, Repeated), composed_repeat);
         send_key(e, Released);
+    }
+
+    /// A client with a keyboard, and what its windows report about keys and activation.
+    struct KeyboardTest {
+        client: TestClient,
+        keyboard: wl_keyboard::WlKeyboard,
+        log: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl KeyboardTest {
+        fn new() -> Self {
+            let client = TestClient::connect_with_foreground_executor(&[]);
+            let keyboard = client.enable_keyboard();
+            let keymap = xkb::Keymap::new_from_string(
+                &new_xkb_context().expect("xkb context"),
+                TEST_KEYMAP.to_owned(),
+                xkb::KEYMAP_FORMAT_TEXT_V1,
+                KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .expect("keymap");
+            client.wayland.0.borrow_mut().keymap_state = Some(xkb::State::new(&keymap));
+            Self {
+                client,
+                keyboard,
+                log: Default::default(),
+            }
+        }
+
+        fn watch(&self, name: &'static str, window: WaylandWindow) -> WaylandWindow {
+            let log = self.log.clone();
+            window.on_active_status_change(Box::new(move |active| {
+                let status = if active { "active" } else { "inactive" };
+                log.borrow_mut().push(format!("{name} {status}"));
+            }));
+            let log = self.log.clone();
+            window.on_input(Box::new(move |input| {
+                if let PlatformInput::KeyDown(event) = input {
+                    log.borrow_mut()
+                        .push(format!("{name} {}", event.keystroke.key));
+                }
+                gpui::DispatchEventResult::default()
+            }));
+            window
+        }
+
+        /// Opens a popup, which the compositor then configures.
+        fn popup(
+            &mut self,
+            name: &'static str,
+            parent: &WaylandWindow,
+            grab: bool,
+        ) -> WaylandWindow {
+            let kind = WindowKind::AnchoredPopup(gpui::popup::PopupOptions {
+                parent: parent.0.handle(),
+                anchor_rect: Bounds::new(Point::default(), size(px(1.), px(1.))),
+                anchor: Default::default(),
+                gravity: Default::default(),
+                constraint_adjustment: Default::default(),
+                offset: Default::default(),
+                grab,
+            });
+            let popup = self.watch(name, self.client.open_window_of_kind(kind, Some(parent)));
+            let xdg_surface = popup.0.xdg_surface().expect("an xdg_surface").id();
+            self.client.emit(
+                xdg_surface.protocol_id(),
+                xdg_surface::EVT_CONFIGURE_OPCODE,
+                &[1],
+            );
+            popup
+        }
+
+        fn enter(&self, window: &WaylandWindow) {
+            self.client.send(
+                &self.keyboard,
+                wl_keyboard::Event::Enter {
+                    serial: 1,
+                    surface: window.0.surface(),
+                    keys: Vec::new(),
+                },
+            );
+            self.hold_modifiers(0);
+        }
+
+        fn hold_modifiers(&self, mask: u32) {
+            self.client.send(
+                &self.keyboard,
+                wl_keyboard::Event::Modifiers {
+                    serial: 1,
+                    mods_depressed: mask,
+                    mods_latched: 0,
+                    mods_locked: 0,
+                    group: 0,
+                },
+            );
+        }
+
+        fn leave(&self, window: &WaylandWindow) {
+            self.client.send(
+                &self.keyboard,
+                wl_keyboard::Event::Leave {
+                    serial: 1,
+                    surface: window.0.surface(),
+                },
+            );
+        }
+
+        fn press_a(&self) {
+            self.client.send(
+                &self.keyboard,
+                wl_keyboard::Event::Key {
+                    serial: 1,
+                    time: 0,
+                    key: 38 - MIN_KEYCODE,
+                    state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                },
+            );
+        }
+
+        fn close(&mut self, window: WaylandWindow) {
+            drop(window);
+            self.client.dispatch();
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.log.take()
+        }
+    }
+
+    // wlroots leaves the keyboard focus on the window below a popup with a grab.
+    #[test]
+    fn a_popup_with_a_grab_takes_the_keyboard_from_the_window_below_it() {
+        let mut test = KeyboardTest::new();
+        let window = test.watch("window", test.client.open_window());
+        test.enter(&window);
+        test.press_a();
+        assert_eq!(test.log(), ["window active", "window a"]);
+
+        let menu = test.popup("menu", &window, true);
+        test.press_a();
+        assert_eq!(test.log(), ["window inactive", "menu active", "menu a"]);
+
+        let tooltip = test.popup("tooltip", &menu, false);
+        test.press_a();
+        assert_eq!(test.log(), ["menu a"]);
+
+        const CONTROL: u32 = 1 << 2;
+        test.hold_modifiers(CONTROL);
+        let submenu = test.popup("submenu", &menu, true);
+        assert_eq!(test.client.state().modifiers, Modifiers::control());
+        test.press_a();
+        assert_eq!(test.log(), ["menu inactive", "submenu active", "submenu a"]);
+        // The compositor gave the serial of the press to the window.
+        let context = test.client.state().serial_tracker.activation_context();
+        assert_eq!(
+            context.expect("a press").requesting_surface,
+            window.0.surface()
+        );
+
+        let held_key = test.client.state().repeat.current_id;
+        test.close(submenu);
+        assert_eq!(test.log(), ["menu active"]);
+        assert_eq!(test.client.state().repeat.interval_for(held_key), None);
+        test.press_a();
+        assert_eq!(test.log(), ["menu a"]);
+
+        let other_menu = test.popup("other menu", &window, true);
+        assert_eq!(test.log(), ["menu inactive", "other menu active"]);
+        test.close(other_menu);
+        assert_eq!(test.log(), ["menu active"]);
+
+        test.close(tooltip);
+        test.close(menu);
+        test.press_a();
+        assert_eq!(test.log(), ["window active", "window a"]);
+    }
+
+    #[test]
+    fn a_popup_loses_the_keyboard_with_the_window_below_it() {
+        let mut test = KeyboardTest::new();
+        let window = test.watch("window", test.client.open_window());
+        test.enter(&window);
+        let menu = test.popup("menu", &window, true);
+        assert_eq!(
+            test.log(),
+            ["window active", "window inactive", "menu active"]
+        );
+
+        test.leave(&window);
+        test.client.dispatch();
+        assert_eq!(test.log(), ["menu inactive"]);
+
+        test.enter(&window);
+        test.press_a();
+        assert_eq!(test.log(), ["menu active", "menu a"]);
+        test.close(menu);
+        assert_eq!(test.log(), ["window active"]);
+    }
+
+    // Mutter moves the keyboard focus to the popup and back, as xdg-shell says.
+    #[test]
+    fn a_popup_that_the_compositor_focuses_stays_active() {
+        let mut test = KeyboardTest::new();
+        let window = test.watch("window", test.client.open_window());
+        test.enter(&window);
+        let menu = test.popup("menu", &window, true);
+        test.leave(&window);
+        test.enter(&menu);
+        test.client.dispatch();
+        test.press_a();
+        assert_eq!(
+            test.log(),
+            ["window active", "window inactive", "menu active", "menu a"]
+        );
+
+        test.close(menu);
+        assert_eq!(test.log(), Vec::<String>::new());
+        test.enter(&window);
+        test.press_a();
+        assert_eq!(test.log(), ["window active", "window a"]);
     }
 
     #[test]

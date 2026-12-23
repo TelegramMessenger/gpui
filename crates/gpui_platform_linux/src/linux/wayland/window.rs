@@ -252,8 +252,8 @@ impl WaylandSurfaceState {
             };
             positioner.destroy();
 
-            if let Some((serial, seat)) = popup_grab {
-                xdg_popup.grab(&seat, serial);
+            if let Some((serial, seat)) = &popup_grab {
+                xdg_popup.grab(seat, *serial);
             }
 
             // Non-blocking: the parent keeps its input so it can dismiss the popup on
@@ -264,6 +264,7 @@ impl WaylandSurfaceState {
                 xdg_surface,
                 xdg_popup,
                 options: options.clone(),
+                grab_serial: popup_grab.map(|(serial, _)| serial),
                 next_reposition_token: Cell::new(0),
             }));
         }
@@ -396,6 +397,8 @@ pub(super) struct WaylandPopupSurfaceState {
     xdg_popup: xdg_popup::XdgPopup,
     // Kept so the popup can be re-anchored via `xdg_popup.reposition` when resized.
     options: PopupOptions,
+    /// The serial of the press that the popup took a grab with.
+    grab_serial: Option<u32>,
     next_reposition_token: Cell<u32>,
 }
 
@@ -937,6 +940,7 @@ impl Drop for WaylandWindow {
             .executor
             .spawn(async move {
                 state_ptr.close();
+                client.update_keyboard_focus();
             })
             .detach();
         drop(state);
@@ -1062,6 +1066,19 @@ impl WaylandWindowStatePtr {
             WaylandSurfaceState::Popup(_) => state.parent.clone(),
             WaylandSurfaceState::Xdg(_) | WaylandSurfaceState::LayerShell(_) => None,
         }
+    }
+
+    /// The serial of the grab of this window, if it is an open popup with a grab that is anchored
+    /// to `parent`.
+    pub(crate) fn popup_grab_over(&self, parent: &Self) -> Option<u32> {
+        let state = self.state.borrow();
+        let WaylandSurfaceState::Popup(popup) = &state.surface_state else {
+            return None;
+        };
+        let anchored = state.parent.as_ref().is_some_and(|it| it.ptr_eq(parent));
+        popup
+            .grab_serial
+            .filter(|_| anchored && self.is_configured())
     }
 
     /// Destroys the popups anchored to this window, the innermost first. Their windows close

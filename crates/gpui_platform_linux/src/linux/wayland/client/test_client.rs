@@ -131,8 +131,11 @@ impl TestClient {
         let pointer = WaylandClientStatePtr(Rc::downgrade(&self.wayland.0));
         let mut state = self.wayland.0.borrow_mut();
         let id = state.windows.len() as u64 + 1;
+        let popup_grab = matches!(&kind, WindowKind::AnchoredPopup(options) if options.grab)
+            .then(|| (id as u32, state.wl_seat.clone()));
+        let globals = state.globals.clone();
         let window =
-            WaylandWindow::without_renderer(id, state.globals.clone(), pointer, kind, parent);
+            WaylandWindow::without_renderer(id, globals, pointer, kind, parent, popup_grab);
         let surface_id = window.0.surface().id();
         state.windows.insert(surface_id, window.0.clone());
         window

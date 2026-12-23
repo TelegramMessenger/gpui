@@ -11,6 +11,7 @@ impl WaylandWindow {
         client: WaylandClientStatePtr,
         kind: WindowKind,
         parent: Option<WaylandWindowStatePtr>,
+        popup_grab: Option<(u32, wl_seat::WlSeat)>,
     ) -> Self {
         let bounds = Bounds::new(Point::default(), size(px(800.), px(600.)));
         let params = WindowParams {
@@ -29,9 +30,15 @@ impl WaylandWindow {
             window_min_size: None,
         };
         let surface = globals.compositor.create_surface(&globals.qh, ());
-        let surface_state =
-            WaylandSurfaceState::new(&surface, &globals, &params, parent.clone(), None, None)
-                .unwrap();
+        let surface_state = WaylandSurfaceState::new(
+            &surface,
+            &globals,
+            &params,
+            parent.clone(),
+            popup_grab,
+            None,
+        )
+        .unwrap();
         let frame_ping = globals.frame_ping.clone();
         let state = WaylandWindowState {
             surface_state,
