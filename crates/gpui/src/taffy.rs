@@ -1357,19 +1357,26 @@ fn gap_to_taffy(
 ) -> TaffySize<taffy::style::LengthPercentage> {
     // In device pixels. Sums of whole pixels and multiples of this power of two stay exact.
     const LINE_BREAK_TOLERANCE: f32 = 1. / 1024.;
+    // Of the container's size, which the error of a fractional gap grows with.
+    const FRACTION_TOLERANCE: f32 = 2. * f32::EPSILON;
 
     let mut gap = style.gap.to_taffy(rem_size, scale_factor);
     if !wraps_fractions {
         return gap;
     }
     let axis = main_axis(style.flex_direction);
-    if let DefiniteLength::Absolute(length) = style.gap.along(axis) {
-        let length: f32 = length.to_taffy(rem_size, scale_factor);
-        let narrower = taffy::style::LengthPercentage::length(length - LINE_BREAK_TOLERANCE);
-        match axis {
-            Axis::Horizontal => gap.width = narrower,
-            Axis::Vertical => gap.height = narrower,
+    let narrower = match style.gap.along(axis) {
+        DefiniteLength::Absolute(length) => {
+            let length: f32 = length.to_taffy(rem_size, scale_factor);
+            taffy::style::LengthPercentage::length(length - LINE_BREAK_TOLERANCE)
         }
+        DefiniteLength::Fraction(fraction) => {
+            taffy::style::LengthPercentage::percent(fraction - FRACTION_TOLERANCE)
+        }
+    };
+    match axis {
+        Axis::Horizontal => gap.width = narrower,
+        Axis::Vertical => gap.height = narrower,
     }
     gap
 }
@@ -2470,31 +2477,34 @@ mod tests {
     #[crate::test]
     fn fractions_that_fill_a_wrapping_container_stay_on_one_line(cx: &mut TestAppContext) {
         const LENGTHS: Range<u16> = 20..400;
-        const COUNTS: [usize; 2] = [3, 6];
+        // The number of items on a line and the gap between them, as a fraction of the line.
+        const LINES: [(usize, f32); 3] = [(3, 0.), (6, 0.), (3, 0.04)];
 
         let window = cx.open_window(size(px(800.), px(600.)), |_, _| FrameView {
             frame: Rc::default(),
             frames: Rc::new(vec![frame(|_| {
                 let containers = LENGTHS.flat_map(|length| {
-                    COUNTS.into_iter().flat_map(move |count| {
-                        let fraction = relative(1. / count as f32);
+                    LINES.into_iter().flat_map(move |(count, gap)| {
+                        let fraction = relative((1. - gap * (count - 1) as f32) / count as f32);
+                        let gap_length = if gap == 0. {
+                            px(0.).into()
+                        } else {
+                            relative(gap)
+                        };
                         let items = |name: &'static str| {
                             (0..count).map(move |index| {
                                 div().size(px(10.)).debug_selector(move || {
-                                    format!("{name}-{length}-{count}-{index}")
+                                    format!("{name}-{length}-{count}-{gap}-{index}")
                                 })
                             })
                         };
+                        let container = || div().flex().flex_wrap().gap(gap_length);
                         [
-                            div()
-                                .flex()
-                                .flex_wrap()
+                            container()
                                 .w(px(length.into()))
                                 .children(items("row").map(|item| item.w(fraction))),
-                            div()
-                                .flex()
+                            container()
                                 .flex_col()
-                                .flex_wrap()
                                 .h(px(length.into()))
                                 .children(items("column").map(|item| item.h(fraction))),
                         ]
@@ -2513,17 +2523,48 @@ mod tests {
                 })
                 .unwrap();
             for length in LENGTHS {
-                for count in COUNTS {
+                for (count, gap) in LINES {
                     let origin = |name, index: usize| {
-                        bounds[format!("{name}-{length}-{count}-{index}").as_str()].origin
+                        bounds[format!("{name}-{length}-{count}-{gap}-{index}").as_str()].origin
                     };
                     assert_eq!(
                         (origin("row", 0).y, origin("column", 0).x),
                         (origin("row", count - 1).y, origin("column", count - 1).x),
-                        "{count} items in {length}px at {scale_factor}"
+                        "{count} items with a gap of {gap} in {length}px at {scale_factor}"
                     );
                 }
             }
+        }
+    }
+
+    #[crate::test]
+    fn many_fractional_gaps_do_not_hide_an_overflow(cx: &mut TestAppContext) {
+        // 512 items of 7px and 511 gaps of 1px.
+        const LENGTH: f32 = 4095.;
+
+        for (container, y) in [(LENGTH, 0.), (LENGTH - 1., 4.)] {
+            let line = frame(move |window| {
+                window.set_scale_factor(1.);
+                let items = (0..512).map(|index| {
+                    div()
+                        .w(relative(7. / container))
+                        .h(px(4.))
+                        .debug_selector(move || format!("item-{index}"))
+                });
+                let row = div().flex().flex_wrap().gap_x(relative(1. / container));
+                div()
+                    .child(row.w(px(container)).children(items))
+                    .into_any_element()
+            });
+            assert_frames_match_uncached_with(
+                cx,
+                vec![line],
+                |_| {},
+                |window| {
+                    let last = window.rendered_frame.debug_bounds["item-511"];
+                    assert_eq!(last.origin.y, px(y), "in {container}px");
+                },
+            );
         }
     }
 
