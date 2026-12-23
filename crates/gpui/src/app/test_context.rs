@@ -988,16 +988,18 @@ impl VisualTestContext {
 
     /// Simulate a modifiers changed event
     pub fn simulate_modifiers_change(&mut self, modifiers: Modifiers) {
+        let capslock = self.update(|window, _| window.capslock());
         self.simulate_event(ModifiersChangedEvent {
             modifiers,
-            capslock: Capslock { on: false },
+            capslock,
         })
     }
 
     /// Simulate a capslock changed event
     pub fn simulate_capslock_change(&mut self, on: bool) {
+        let modifiers = self.update(|window, _| window.modifiers());
         self.simulate_event(ModifiersChangedEvent {
-            modifiers: Modifiers::none(),
+            modifiers,
             capslock: Capslock { on },
         })
     }
@@ -1325,6 +1327,24 @@ mod tests {
         cx.simulate_resize(size(px(500.), px(400.)));
 
         cx.update(|window, _| assert_eq!(window.mouse_position(), position));
+    }
+
+    #[gpui::test]
+    fn modifier_and_capslock_changes_keep_each_other(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        cx.simulate_capslock_change(true);
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.update(|window, _| {
+            assert!(window.capslock().on);
+            assert_eq!(window.modifiers(), Modifiers::shift());
+        });
+
+        cx.simulate_capslock_change(false);
+        cx.update(|window, _| {
+            assert!(!window.capslock().on);
+            assert_eq!(window.modifiers(), Modifiers::shift());
+        });
     }
 
     #[gpui::test]
