@@ -4,8 +4,7 @@ use anyhow::{Error, bail};
 use etagere::euclid::{Point2D, Vector2D};
 use lyon_path::geom::{Angle, CubicBezierSegment, QuadraticBezierSegment, SvgArc};
 use lyon_path::math::{Vector, vector};
-use lyon_path::traits::SvgPathBuilder;
-use lyon_path::{ArcFlags, Event, Polygon};
+use lyon_path::{ArcFlags, Event};
 pub(crate) use winding::PathTiles;
 
 pub use lyon_path::math::Transform;
@@ -244,11 +243,18 @@ impl PathBuilder {
 
     /// Adds a polygon.
     pub fn add_polygon(&mut self, points: &[Point<Pixels>], closed: bool) {
-        let points = points.iter().copied().map(|p| p.into()).collect::<Vec<_>>();
-        self.raw.add_polygon(Polygon {
-            points: points.as_ref(),
-            closed,
-        });
+        let Some((&first, rest)) = points.split_first() else {
+            return;
+        };
+        // Lyon дописывает команду конца контура и, при замыкании, первую точку.
+        self.raw.reserve(points.len() + 1, 0);
+        self.move_to(first);
+        for &vertex in rest {
+            self.line_to(vertex);
+        }
+        if closed {
+            self.close();
+        }
     }
 
     /// Close the current sub-path.
@@ -785,6 +791,40 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn polygons_preserve_svg_commands_between_subpaths() {
+        use lyon_path::traits::SvgPathBuilder;
+
+        let vertices = [
+            point(px(1.), px(2.)),
+            point(px(4.), px(6.)),
+            point(px(4.), px(6.)),
+            point(px(-3.), px(5.)),
+            point(px(1.), px(2.)),
+        ];
+        for count in 0..=vertices.len() {
+            let points = &vertices[..count];
+            let converted: Vec<_> = points.iter().copied().map(Into::into).collect();
+            for closed in [false, true] {
+                let mut builder = PathBuilder::fill();
+                let mut reference = lyon_path::Path::svg_builder();
+                let start = point(px(8.), px(7.));
+                builder.move_to(start);
+                reference.move_to(start.into());
+                for _ in 0..2 {
+                    builder.add_polygon(points, closed);
+                    reference.add_polygon(lyon_path::Polygon {
+                        points: &converted,
+                        closed,
+                    });
+                    builder.line_to(start);
+                    reference.line_to(start.into());
+                }
+                assert!(builder.raw.build().iter().eq(reference.build().iter()));
+            }
+        }
     }
 
     #[test]
