@@ -39,26 +39,33 @@ fn atlas_upload(criterion: &mut Criterion<BenchMeasurement>) {
         (AtlasTextureKind::Monochrome, "a8"),
         (AtlasTextureKind::Polychrome, "bgra8"),
     ] {
-        for (width, height, count) in [
-            (1, 1, 128),
-            (3, 2, 128),
-            (16, 16, 128),
-            (48, 48, 128),
-            (64, 64, 100),
-            (256, 256, 8),
+        for (width, height, count, population) in [
+            (1, 1, 128, None),
+            (3, 2, 128, None),
+            (16, 16, 128, None),
+            (48, 48, 128, None),
+            (64, 64, 100, None),
+            (256, 256, 8, None),
+            (64, 64, 16, Some(256)),
+            (64, 64, 16, Some(1024)),
+            (64, 64, 16, Some(4096)),
         ] {
             let dimensions = size(DevicePixels(width), DevicePixels(height));
             let mut fixture = Fixture::new(kind, dimensions, count).expect("create atlas fixture");
             fixture
                 .validate_pixels(kind)
                 .expect("validate atlas pixels");
+            let mut workload = format!("{width}x{height}_{count}");
+            if let Some(total) = population {
+                fixture
+                    .fill_after_batch(kind, total)
+                    .expect("populate atlas");
+                workload.push_str(&format!("_of_{total}"));
+            }
             group.throughput(Throughput::Elements(count as u64));
             for (misses, mode) in [(true, "miss"), (false, "hit")] {
                 let report = MetricReport::new();
-                let id = BenchmarkId::new(
-                    format!("{mode}_{format}"),
-                    format!("{width}x{height}_{count}"),
-                );
+                let id = BenchmarkId::new(format!("{mode}_{format}"), &workload);
                 group.bench_function(id, |bencher| {
                     let mut iterations = 0u64;
                     report.discard_pending();
@@ -182,6 +189,20 @@ impl Fixture {
                 .map(|index| make_entry(kind, dimensions, index))
                 .collect(),
         })
+    }
+
+    fn fill_after_batch(&self, kind: AtlasTextureKind, total: usize) -> Result<()> {
+        let first = self.entries.len() + 1;
+        let mut built = 0;
+        for index in first..total {
+            self.insert(&make_entry(kind, self.dimensions, index), &mut built)?;
+            if built.is_multiple_of(256) {
+                self.drain_uploads();
+            }
+        }
+        assert_eq!(built, total - first);
+        self.drain_uploads();
+        Ok(())
     }
 
     fn drain_uploads(&self) {
