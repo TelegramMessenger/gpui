@@ -411,6 +411,8 @@ pub(crate) struct X11WindowState {
     edge_constraints: Option<EdgeConstraints>,
     pub(super) handle: AnyWindowHandle,
     last_insets: [u32; 4],
+    min_size: Option<Size<Pixels>>,
+    input_region: Option<Vec<Bounds<Pixels>>>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
 
@@ -999,6 +1001,8 @@ impl X11WindowState {
                 supports_net_moveresize_window,
                 decorations: WindowDecorations::Server,
                 last_insets: [0, 0, 0, 0],
+                min_size: params.window_min_size,
+                input_region: None,
                 edge_constraints: None,
                 accesskit_adapter: None,
                 counter_id: sync_request_counter,
@@ -1481,6 +1485,114 @@ impl X11WindowStatePtr {
         }
 
         Ok(())
+    }
+
+    /// Keeps the logical size, as GTK does, and the position on the screen.
+    pub(super) fn set_scale_factor(&self, scale_factor: f32) {
+        let mut state = self.state.borrow_mut();
+        let old_scale_factor = std::mem::replace(&mut state.scale_factor, scale_factor);
+        let size = state.bounds.size;
+        let rescale = |bounds: Bounds<Pixels>| {
+            let device_bounds = bounds.to_device_pixels(old_scale_factor);
+            device_bounds.to_pixels(scale_factor)
+        };
+        state.bounds = rescale(state.bounds);
+        state.restore_bounds = rescale(state.restore_bounds);
+
+        // Window managers apply a new minimum at once, so it must never exceed the size.
+        let grows = scale_factor > old_scale_factor;
+        if !grows {
+            self.update_min_size(&state).log_err();
+        }
+        // A maximized or fullscreen window keeps its size on the screen. So does one whose window
+        // manager refuses the new size, and tells the window (ICCCM §4.1.5).
+        if !state.wm_state.fullscreen && !state.wm_state.is_maximized() {
+            state.bounds.size = size;
+            state.restore_bounds = state.bounds;
+            let size = size.to_device_pixels(scale_factor);
+            check_reply(
+                || format!("X11 ConfigureWindow failed. size: {size:?}"),
+                self.xcb.configure_window(
+                    self.x_window,
+                    &xproto::ConfigureWindowAux::new()
+                        .width(size.width.0.max(1) as u32)
+                        .height(size.height.0.max(1) as u32),
+                ),
+            )
+            .log_err();
+        }
+        if grows {
+            self.update_min_size(&state).log_err();
+        }
+        let has_input_region = state.input_region.is_some();
+        drop(state);
+        if has_input_region {
+            self.apply_input_region();
+        }
+        self.notify_resize();
+    }
+
+    fn update_min_size(&self, state: &X11WindowState) -> anyhow::Result<()> {
+        let Some(min_size) = state.min_size else {
+            return Ok(());
+        };
+        let hints = WmSizeHints::get_normal_hints(&*self.xcb, self.x_window)?.reply()?;
+        let mut hints = hints.unwrap_or_default();
+        hints.min_size = Some(min_size_hint(min_size, state.scale_factor));
+        check_reply(
+            || "X11 change of WM_NORMAL_HINTS failed.",
+            hints.set_normal_hints(&*self.xcb, self.x_window),
+        )
+    }
+
+    fn apply_input_region(&self) {
+        let xcb = self.xcb.as_ref();
+        let window = self.x_window;
+        let state = self.state.borrow();
+        let request = match &state.input_region {
+            None => shape::mask(
+                xcb,
+                shape::SO::SET,
+                shape::SK::INPUT,
+                window,
+                0,
+                0,
+                x11rb::NONE,
+            ),
+            Some(bounds) => {
+                let scale = state.scale_factor;
+                let rectangles = bounds
+                    .iter()
+                    .map(|rect| input_region_bounds(*rect, scale))
+                    .filter(|rect| !rect.is_empty())
+                    .map(|rect| {
+                        Ok(xproto::Rectangle {
+                            x: rect.origin.x.0.try_into()?,
+                            y: rect.origin.y.0.try_into()?,
+                            width: rect.size.width.0.try_into()?,
+                            height: rect.size.height.0.try_into()?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, std::num::TryFromIntError>>();
+                let Some(rectangles) = rectangles
+                    .context("input region exceeds X11 coordinate limits")
+                    .log_err()
+                else {
+                    return;
+                };
+                shape::rectangles(
+                    xcb,
+                    shape::SO::SET,
+                    shape::SK::INPUT,
+                    xproto::ClipOrdering::UNSORTED,
+                    window,
+                    0,
+                    0,
+                    &rectangles,
+                )
+            }
+        };
+        check_reply(|| "X11 setting the window input shape failed", request).log_err();
     }
 
     fn notify_resize(&self) {
@@ -2159,52 +2271,8 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
-        let xcb = self.0.xcb.as_ref();
-        let window = self.0.x_window;
-        let request = match region {
-            None => shape::mask(
-                xcb,
-                shape::SO::SET,
-                shape::SK::INPUT,
-                window,
-                0,
-                0,
-                x11rb::NONE,
-            ),
-            Some(bounds) => {
-                let scale = self.scale_factor();
-                let rectangles = bounds
-                    .iter()
-                    .map(|rect| input_region_bounds(*rect, scale))
-                    .filter(|rect| !rect.is_empty())
-                    .map(|rect| {
-                        Ok(xproto::Rectangle {
-                            x: rect.origin.x.0.try_into()?,
-                            y: rect.origin.y.0.try_into()?,
-                            width: rect.size.width.0.try_into()?,
-                            height: rect.size.height.0.try_into()?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, std::num::TryFromIntError>>();
-                let Some(rectangles) = rectangles
-                    .context("input region exceeds X11 coordinate limits")
-                    .log_err()
-                else {
-                    return;
-                };
-                shape::rectangles(
-                    xcb,
-                    shape::SO::SET,
-                    shape::SK::INPUT,
-                    xproto::ClipOrdering::UNSORTED,
-                    window,
-                    0,
-                    0,
-                    &rectangles,
-                )
-            }
-        };
-        check_reply(|| "X11 setting the window input shape failed", request).log_err();
+        self.0.state.borrow_mut().input_region = region.map(<[_]>::to_vec);
+        self.0.apply_input_region();
     }
 
     fn set_client_inset(&self, inset: Pixels) {

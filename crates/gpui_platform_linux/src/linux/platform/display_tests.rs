@@ -248,6 +248,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_display_resize(handle, cx);
         #[cfg(feature = "x11")]
+        check_scale_change(handle, cx).await;
+        #[cfg(feature = "x11")]
         check_failed_dialog(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_held_key(handle, &mut received, cx).await;
@@ -397,6 +399,164 @@ fn check_display_resize(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     resize(width, height);
     show(monitor.mode, &monitor.outputs);
     assert_eq!(resized, (width - 100, height - 60));
+}
+
+#[cfg(feature = "x11")]
+type ScaleChange = (&'static str, f32, (f32, f32));
+
+#[cfg(feature = "x11")]
+fn observe_scale<V: Render + 'static>(
+    name: &'static str,
+    window: WindowHandle<V>,
+    changes: mpsc::UnboundedSender<ScaleChange>,
+    cx: &mut AsyncApp,
+) {
+    let subscribe = window.update(cx, |_, window, cx| {
+        cx.observe_window_bounds(window, move |_, window, _| {
+            let size = window.viewport_size().map(f32::from);
+            let change = (name, window.scale_factor(), (size.width, size.height));
+            let _ = changes.unbounded_send(change);
+        })
+        .detach();
+    });
+    subscribe.unwrap();
+}
+
+// The desktop's settings change the scale or the size of text while the app runs.
+#[cfg(feature = "x11")]
+async fn check_scale_change(first: WindowHandle<Probe>, cx: &mut AsyncApp) {
+    use x11rb::{
+        connection::Connection as _,
+        properties::WmSizeHints,
+        protocol::{
+            shape,
+            xproto::{Atom, AtomEnum, ConnectionExt as _, PropMode},
+        },
+        wrapper::ConnectionExt as _,
+    };
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let root = connection.setup().roots[0].root;
+    let set_dpi = |dpi: u32| {
+        let resources = format!("Xft.dpi:\t{dpi}\n");
+        connection
+            .change_property8(
+                PropMode::REPLACE,
+                root,
+                AtomEnum::RESOURCE_MANAGER,
+                AtomEnum::STRING,
+                resources.as_bytes(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    let open_limited = async |cx: &mut AsyncApp| {
+        let options = WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                point(px(440.), px(40.)),
+                gpui::size(px(200.), px(100.)),
+            ))),
+            window_min_size: Some(gpui::size(px(120.), px(80.))),
+            focus: false,
+            ..Default::default()
+        };
+        let window = cx.open_window(options, |_, cx| cx.new(|_| gpui::Empty));
+        window.await.unwrap()
+    };
+    // The size on the screen and the smallest size that the window manager allows.
+    let device_sizes = |id: &str| {
+        let id = id.parse().unwrap();
+        let size = connection.get_geometry(id).unwrap().reply().unwrap();
+        let hints = WmSizeHints::get_normal_hints(&connection, id).unwrap();
+        let hints = hints.reply().unwrap().unwrap();
+        ((size.width, size.height), hints.min_size)
+    };
+
+    let second = open_limited(cx).await;
+    let (first_id, second_id) = (x11_window(first, cx), x11_window(second, cx));
+    let (send, mut changes) = mpsc::unbounded();
+    observe_scale("first", first, send.clone(), cx);
+    observe_scale("second", second, send, cx);
+    let (send, mut displays) = mpsc::unbounded();
+    let _observer = cx.update(|cx| {
+        cx.observe_displays(move |_, _| {
+            let _ = send.unbounded_send(());
+        })
+    });
+    let next_two = async |changes: &mut mpsc::UnboundedReceiver<ScaleChange>| {
+        let mut both = [changes.next().await.unwrap(), changes.next().await.unwrap()];
+        both.sort_by_key(|(name, ..)| *name);
+        both
+    };
+
+    let input = |cx: &mut AsyncApp| {
+        let id = x11_window(first, cx).parse().unwrap();
+        let shape = shape::get_rectangles(&connection, id, shape::SK::INPUT).unwrap();
+        let input = shape.reply().unwrap().rectangles[0];
+        (input.x, input.y, input.width, input.height)
+    };
+    let set_input_region = |region: Option<&[gpui::Bounds<Pixels>]>, cx: &mut AsyncApp| {
+        let set = first.update(cx, |_, window, _| window.set_input_region(region));
+        set.unwrap();
+    };
+    let region = gpui::Bounds::new(point(px(12.), px(8.)), gpui::size(px(80.), px(40.)));
+    set_input_region(Some(&[region]), cx);
+
+    // Both windows keep their logical size.
+    set_dpi(192);
+    let scaled = [("first", 2., (360., 240.)), ("second", 2., (200., 100.))];
+    assert_eq!(next_two(&mut changes).await, scaled);
+    assert_eq!(device_sizes(&first_id), ((720, 480), None));
+    assert_eq!(device_sizes(&second_id), ((400, 200), Some((240, 160))));
+    assert_eq!(input(cx), (24, 16, 160, 80));
+    displays.next().await.unwrap();
+    let display = first.update(cx, |_, window, cx| window.display(cx).unwrap().bounds());
+    assert_eq!(display.unwrap().size, gpui::size(px(512.), px(384.)));
+    let third = open_limited(cx).await;
+    let third_id = x11_window(third, cx);
+    assert_eq!(device_sizes(&third_id), ((400, 200), Some((240, 160))));
+
+    // The same scale again, as after a change of another setting, tells the windows nothing.
+    set_dpi(192);
+    // The window manager decides the size of a fullscreen window, so its logical size changes.
+    let atom = |name: &[u8]| -> Atom {
+        let cookie = connection.intern_atom(false, name).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let state = atom(b"_NET_WM_STATE");
+    let set_states = |states: &[Atom]| {
+        let id = second_id.parse().unwrap();
+        connection
+            .change_property32(PropMode::REPLACE, id, state, AtomEnum::ATOM, states)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    set_states(&[atom(b"_NET_WM_STATE_FULLSCREEN")]);
+    let fullscreen = changes.next().await.unwrap();
+    assert_eq!(fullscreen, ("second", 2., (200., 100.)));
+    set_dpi(96);
+    let scaled = [("first", 1., (360., 240.)), ("second", 1., (400., 200.))];
+    assert_eq!(next_two(&mut changes).await, scaled);
+    assert_eq!(device_sizes(&first_id), ((360, 240), None));
+    assert_eq!(device_sizes(&second_id), ((400, 200), Some((120, 80))));
+    assert_eq!(input(cx), (12, 8, 80, 40));
+    set_input_region(None, cx);
+    let bounds = second.update(cx, |_, window, _| window.window_bounds());
+    let restored = gpui::Bounds::new(point(px(440.), px(40.)), gpui::size(px(400.), px(200.)));
+    assert_eq!(bounds.unwrap(), gpui::WindowBounds::Fullscreen(restored));
+
+    connection
+        .delete_property(root, AtomEnum::RESOURCE_MANAGER.into())
+        .unwrap()
+        .check()
+        .unwrap();
+    for window in [second, third] {
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
 }
 
 #[cfg(feature = "x11")]

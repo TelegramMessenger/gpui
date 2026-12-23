@@ -494,6 +494,15 @@ impl X11Connection {
         }
 
         let root = xcb_connection.setup().roots[0].root;
+        // The desktop's settings, such as the scale, are in a property of the first root window.
+        check_reply(
+            || "Failed to select property events of the root window",
+            xcb_connection.change_window_attributes(
+                root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            ),
+        )
+        .log_err();
         let compositor_present = check_compositor_present(&xcb_connection, x_root_index);
         let supported_atoms = read_net_supported(&xcb_connection, &atoms, root);
         let gtk_frame_extents_supported = supported_atoms.contains(&atoms._GTK_FRAME_EXTENTS);
@@ -1352,18 +1361,15 @@ impl X11Client {
                 for window in windows {
                     state.follow_monitor_refresh_rate(window);
                 }
-                let common = state.common.clone();
-                // GPUI reads the displays while it handles this.
                 drop(state);
-                let callback = common.borrow_mut().callbacks.displays_changed.take();
-                if let Some(mut callback) = callback {
-                    callback();
-                    common
-                        .borrow_mut()
-                        .callbacks
-                        .displays_changed
-                        .get_or_insert(callback);
-                }
+                self.report_displays_changed();
+            }
+            Event::PropertyNotify(event)
+                if event.atom == xproto::Atom::from(AtomEnum::RESOURCE_MANAGER) =>
+            {
+                self.reload_resource_database()
+                    .context("X11: Failed to follow the desktop's settings")
+                    .log_err();
             }
             Event::PropertyNotify(event) => {
                 if event.state == xproto::Property::NEW_VALUE {
@@ -1907,6 +1913,48 @@ impl X11Client {
         state.restore_xim(ximc, xim_handler);
         drop(state);
         Some(())
+    }
+
+    /// GPUI reads the displays while it handles this, so the state must not be borrowed.
+    fn report_displays_changed(&self) {
+        let common = self.0.borrow().common.clone();
+        let callback = common.borrow_mut().callbacks.displays_changed.take();
+        if let Some(mut callback) = callback {
+            callback();
+            common
+                .borrow_mut()
+                .callbacks
+                .displays_changed
+                .get_or_insert(callback);
+        }
+    }
+
+    /// Follows the scale factor when the desktop's settings change it. They rewrite the whole
+    /// database for any change, so mostly it stays the same.
+    fn reload_resource_database(&self) -> anyhow::Result<()> {
+        let mut state = self.0.borrow_mut();
+        state.resource_database = x11rb::resource_manager::new_from_default(&state.xcb_connection)?;
+        let scale_factor = get_scale_factor(
+            &state.xcb_connection,
+            &state.resource_database,
+            state.x_root_index,
+        );
+        if scale_factor == state.scale_factor {
+            return Ok(());
+        }
+        state.scale_factor = scale_factor;
+        state
+            .reload_cursors()
+            .context("Failed to load cursors for the new scale factor")
+            .log_err();
+        let windows: Vec<_> = state.windows.values().map(|w| w.window.clone()).collect();
+        drop(state);
+
+        for window in windows {
+            window.set_scale_factor(scale_factor);
+        }
+        self.report_displays_changed();
+        Ok(())
     }
 
     /// Tells the focused window about modifiers that changed since the last report.
@@ -2677,6 +2725,22 @@ impl X11ClientState {
 
         self.cursor_cache.insert(style, cursor);
         cursor
+    }
+
+    /// Without a size of their own, cursors follow the scale factor.
+    fn reload_cursors(&mut self) -> anyhow::Result<()> {
+        self.cursor_handle = cursor::Handle::new(
+            &self.xcb_connection,
+            self.x_root_index,
+            &self.resource_database,
+        )?
+        .reply()?;
+        // Each window takes its new cursor with its next style.
+        self.cursor_styles.clear();
+        for cursor in self.cursor_cache.drain().filter_map(|(_, cursor)| cursor) {
+            self.xcb_connection.free_cursor(cursor)?;
+        }
+        Ok(())
     }
 
     fn get_or_create_invisible_cursor(&mut self) -> Option<xproto::Cursor> {
