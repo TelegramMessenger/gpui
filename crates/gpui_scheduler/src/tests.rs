@@ -1038,7 +1038,7 @@ fn test_nondeterministic_wake_allowed_with_parking() {
     let (waker_tx, waker_rx) = std::sync::mpsc::channel::<Waker>();
 
     // Spawn a real OS thread that will call wake() on the waker
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         if let Ok(waker) = waker_rx.recv() {
             // With allow_parking, this should NOT panic
             waker.wake();
@@ -1050,6 +1050,34 @@ fn test_nondeterministic_wake_allowed_with_parking() {
         waker_sent: false,
         waker_tx: Some(waker_tx),
     });
+    handle.join().unwrap();
+    scheduler.end_test();
+}
+
+#[test]
+fn test_config_allow_parking_permits_off_thread_scheduling_after_forbid_and_end() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig {
+        allow_parking: true,
+        ..Default::default()
+    }));
+    scheduler.forbid_parking();
+    let background = scheduler.background();
+
+    let task = std::thread::spawn({
+        let background = background.clone();
+        move || background.spawn(async { 42 })
+    })
+    .join()
+    .unwrap();
+    scheduler.run();
+    assert_eq!(task.now_or_never(), Some(42));
+    scheduler.end_test();
+
+    let late_task = std::thread::spawn(move || background.spawn(async { 99 }))
+        .join()
+        .unwrap();
+    scheduler.run();
+    assert_eq!(late_task.now_or_never(), Some(99));
 }
 
 #[test]

@@ -179,7 +179,7 @@ impl TestScheduler {
                 num_cpus_override: None,
                 non_determinism_error: None,
                 finished: false,
-                parking_allowed_once: false,
+                parking_allowed_once: config.allow_parking,
                 unparked: false,
             })),
             clock: Arc::new(TestClock::new()),
