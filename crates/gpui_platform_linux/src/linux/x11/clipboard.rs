@@ -54,8 +54,6 @@ use gpui_util::collections::{FxHashMap, FxHashSet};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-static CLIPBOARD: Mutex<Option<GlobalClipboard>> = Mutex::new(None);
-
 x11rb::atom_manager! {
     pub Atoms: AtomCookies {
         CLIPBOARD,
@@ -103,13 +101,6 @@ enum ManagerHandoverState {
     Idle,
     InProgress,
     Finished,
-}
-
-struct GlobalClipboard {
-    inner: Arc<Inner>,
-
-    /// Join handle to the thread which serves selection requests.
-    server_handle: JoinHandle<()>,
 }
 
 struct XContext {
@@ -271,7 +262,7 @@ impl Inner {
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
-        if self.serve_stopped.load(Ordering::Relaxed) {
+        if self.serve_stopped.load(Ordering::Acquire) {
             return Err(Error::unknown(
                 "The clipboard handler thread seems to have stopped. Logging messages may reveal the cause. (See the `log` crate.)",
             ));
@@ -1071,7 +1062,7 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
     log::trace!("Started serve requests thread.");
 
     let _guard = gpui_util::defer(|| {
-        context.serve_stopped.store(true, Ordering::Relaxed);
+        context.serve_stopped.store(true, Ordering::Release);
     });
 
     let mut written = false;
@@ -1173,18 +1164,13 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
 
 pub(crate) struct Clipboard {
     inner: Arc<Inner>,
+    server_handle: Option<JoinHandle<()>>,
 }
 
 impl Clipboard {
-    /// Returns the process's clipboard, connecting it to `display` if it doesn't exist yet.
+    /// Connects a new clipboard to the given X display.
     pub(crate) fn new(display: &str) -> Result<Self> {
-        let mut global_cb = CLIPBOARD.lock();
-        if let Some(global_cb) = &*global_cb {
-            return Ok(Self {
-                inner: Arc::clone(&global_cb.inner),
-            });
-        }
-        // At this point we know that the clipboard does not exist.
+        reap_finished_handovers();
         let ctx = Arc::new(Inner::new(display)?);
         let join_handle = std::thread::Builder::new()
             .name("Clipboard".to_owned())
@@ -1197,11 +1183,10 @@ impl Clipboard {
                 }
             })
             .unwrap();
-        *global_cb = Some(GlobalClipboard {
-            inner: Arc::clone(&ctx),
-            server_handle: join_handle,
-        });
-        Ok(Self { inner: ctx })
+        Ok(Self {
+            inner: ctx,
+            server_handle: Some(join_handle),
+        })
     }
 
     pub(crate) fn set(
@@ -1274,36 +1259,19 @@ impl Clipboard {
 
 impl Drop for Clipboard {
     fn drop(&mut self) {
-        // There are always at least 3 owners:
-        // the global, the server thread, and one `Clipboard::inner`
-        const MIN_OWNERS: usize = 3;
-
-        // We start with locking the global guard to prevent race
-        // conditions below.
-        let mut global_cb = CLIPBOARD.lock();
-        if Arc::strong_count(&self.inner) == MIN_OWNERS {
-            // If the are the only owners of the clipboard are ourselves and
-            // the global object, then we should destroy the global object,
-            // and send the data to the clipboard manager.
-            //
-            // The handover waits for the clipboard manager, so it runs on its own thread rather
-            // than blocking this one, which can be the UI thread switching display modes. A
-            // clipboard created meanwhile is independent of this one.
-            let Some(global_cb) = global_cb.take() else {
-                return;
-            };
-            let inner = Arc::clone(&self.inner);
-            match std::thread::Builder::new()
-                .name("Clipboard handover".to_owned())
-                .spawn(move || shut_down(inner, global_cb))
-            {
-                Ok(handover) => HANDOVERS.lock().push(handover),
-                Err(error) => {
-                    log::error!(
-                        "Failed to hand the clipboard over to the clipboard manager: {error}"
-                    )
-                }
-            }
+        reap_finished_handovers();
+        let server_handle = self.server_handle.take().unwrap();
+        if server_handle.is_finished() {
+            return join_server_thread(server_handle);
+        }
+        // Waiting for the clipboard manager must not block the UI during a display switch.
+        let inner = Arc::clone(&self.inner);
+        match std::thread::Builder::new()
+            .name("Clipboard handover".to_owned())
+            .spawn(move || shut_down(inner, server_handle))
+        {
+            Ok(handover) => HANDOVERS.lock().push(handover),
+            Err(error) => log::error!("Failed to start clipboard handover: {error}"),
         }
     }
 }
@@ -1315,7 +1283,22 @@ static HANDOVERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 ///
 /// Called before the process exits, which would otherwise lose data still being handed over.
 pub(crate) fn wait_for_clipboard_handovers() {
+    // Headless platform tests also drain this list on exit.
+    #[cfg(test)]
+    let _guard = tests::CLIPBOARD_TEST.lock();
     let handovers = std::mem::take(&mut *HANDOVERS.lock());
+    join_handovers(handovers);
+}
+
+fn reap_finished_handovers() {
+    let finished = HANDOVERS
+        .lock()
+        .extract_if(.., |h| h.is_finished())
+        .collect();
+    join_handovers(finished);
+}
+
+fn join_handovers(handovers: Vec<JoinHandle<()>>) {
     for handover in handovers {
         if handover.join().is_err() {
             log::error!("The clipboard handover thread panicked.");
@@ -1324,12 +1307,12 @@ pub(crate) fn wait_for_clipboard_handovers() {
 }
 
 /// Hands the clipboard's data to the clipboard manager, then stops serving it.
-fn shut_down(inner: Arc<Inner>, global_cb: GlobalClipboard) {
+fn shut_down(inner: Arc<Inner>, server_handle: JoinHandle<()>) {
+    if inner.serve_stopped.load(Ordering::Acquire) {
+        return join_server_thread(server_handle);
+    }
     if let Err(e) = inner.ask_clipboard_manager_to_request_our_data() {
-        log::error!(
-            "Could not hand the clipboard data over to the clipboard manager: {}",
-            e
-        );
+        log::error!("Could not hand the clipboard data over to the clipboard manager: {e}");
     }
     if let Err(e) = inner.server.conn.destroy_window(inner.server.win_id) {
         log::error!("Failed to destroy the clipboard window. Error: {}", e);
@@ -1339,21 +1322,14 @@ fn shut_down(inner: Arc<Inner>, global_cb: GlobalClipboard) {
         log::error!("Failed to flush the clipboard window. Error: {}", e);
         return;
     }
-    if let Err(e) = global_cb.server_handle.join() {
-        // Let's try extracting the error message
-        let message;
-        if let Some(msg) = e.downcast_ref::<&'static str>() {
-            message = Some((*msg).to_string());
-        } else if let Some(msg) = e.downcast_ref::<String>() {
-            message = Some(msg.clone());
-        } else {
-            message = None;
-        }
-        if let Some(message) = message {
-            log::error!(
-                "The clipboard server thread panicked. Panic message: '{}'",
-                message,
-            );
+    join_server_thread(server_handle);
+}
+
+fn join_server_thread(server_handle: JoinHandle<()>) {
+    if let Err(e) = server_handle.join() {
+        let message = e.downcast_ref::<&str>().copied();
+        if let Some(message) = message.or_else(|| e.downcast_ref::<String>().map(String::as_str)) {
+            log::error!("The clipboard server thread panicked. Panic message: '{message}'");
         } else {
             log::error!("The clipboard server thread panicked.");
         }
@@ -1484,6 +1460,148 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use x11rb::x11_utils::Serialize;
+
+    pub(super) static CLIPBOARD_TEST: Mutex<()> = Mutex::new(());
+
+    struct MockX11 {
+        display: String,
+        connection: mpsc::Receiver<TcpStream>,
+    }
+
+    impl MockX11 {
+        fn new() -> Self {
+            let listener = (50..=5000)
+                .find_map(|d| TcpListener::bind(("127.0.0.1", 6000 + d)).ok())
+                .unwrap();
+            let display = format!("127.0.0.1:{}", listener.local_addr().unwrap().port() - 6000);
+            let (sender, connection) = mpsc::channel();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+                if wait_for_readable(listener.as_raw_fd(), deadline).unwrap() {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    sender.send(stream.try_clone().unwrap()).unwrap();
+                    Self::serve(&mut stream);
+                }
+            });
+            Self {
+                display,
+                connection,
+            }
+        }
+
+        fn disconnect(self) {
+            let stream = self.connection.recv().unwrap();
+            stream.shutdown(Shutdown::Both).unwrap();
+        }
+
+        fn serve(stream: &mut TcpStream) {
+            use std::io::{Read, Write};
+            use x11rb::protocol::xproto::*;
+
+            let mut setup = [0; 12];
+            stream.read_exact(&mut setup).unwrap();
+            for field in [[setup[6], setup[7]], [setup[8], setup[9]]] {
+                let len = usize::from(u16::from_ne_bytes(field)).next_multiple_of(4);
+                stream.read_exact(&mut vec![0; len]).unwrap();
+            }
+            let setup = Setup {
+                status: 1,
+                protocol_major_version: 11,
+                length: 18,
+                resource_id_base: 0x0020_0000,
+                resource_id_mask: 0x001f_ffff,
+                maximum_request_length: u16::MAX,
+                roots: vec![Screen {
+                    root: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            stream.write_all(&setup.serialize()).unwrap();
+
+            for sequence in 1u16.. {
+                let mut header = [0; 4];
+                if stream.read_exact(&mut header).is_err() {
+                    return;
+                }
+                let [opcode, _, lo, hi] = header;
+                let mut body = vec![0; usize::from(u16::from_ne_bytes([lo, hi])) * 4 - 4];
+                stream.read_exact(&mut body).unwrap();
+                let mut reply = [0; 32];
+                reply[0] = 1;
+                reply[2..4].copy_from_slice(&sequence.to_ne_bytes());
+                match opcode {
+                    QUERY_EXTENSION_REQUEST
+                    | GET_SELECTION_OWNER_REQUEST
+                    | GET_INPUT_FOCUS_REQUEST => {}
+                    INTERN_ATOM_REQUEST => {
+                        reply[8..12].copy_from_slice(&u32::from(sequence).to_ne_bytes())
+                    }
+                    DESTROY_WINDOW_REQUEST => {
+                        reply[0] = DESTROY_NOTIFY_EVENT;
+                        reply[4..8].copy_from_slice(&body);
+                        reply[8..12].copy_from_slice(&body);
+                    }
+                    _ => continue,
+                }
+                stream.write_all(&reply).unwrap();
+            }
+        }
+    }
+
+    fn wait_until(done: impl Fn() -> bool) {
+        let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+        while !done() {
+            assert!(Instant::now() < deadline, "clipboard worker did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn reconnect_after_server_disconnect_creates_live_clipboard() {
+        let guard = CLIPBOARD_TEST.lock();
+        let server_a = MockX11::new();
+        let cb_a = Clipboard::new(&server_a.display).unwrap();
+        let initial_refs = Arc::strong_count(&cb_a.inner);
+        let server_b = MockX11::new();
+        server_a.disconnect();
+        wait_until(|| {
+            cb_a.inner.serve_stopped.load(Ordering::Acquire)
+                && Arc::strong_count(&cb_a.inner) < initial_refs
+        });
+        drop(cb_a);
+
+        let cb_b = Clipboard::new(&server_b.display).unwrap();
+        assert_eq!(cb_b.inner.display, server_b.display);
+        assert!(!cb_b.inner.serve_stopped.load(Ordering::Acquire));
+        let item = ClipboardItem::new_string("ok".into());
+        cb_b.set(&item, ClipboardKind::Clipboard, WaitConfig::None)
+            .unwrap();
+        drop(cb_b);
+        drop(guard);
+        wait_for_clipboard_handovers();
+    }
+
+    #[test]
+    fn reconnect_reaps_finished_clipboard_handovers() {
+        let guard = CLIPBOARD_TEST.lock();
+        let mut clipboard = Clipboard::new(&MockX11::new().display).unwrap();
+        for _ in 0..2 {
+            drop(clipboard);
+            wait_until(|| {
+                let handovers = HANDOVERS.lock();
+                !handovers.is_empty() && handovers.iter().all(JoinHandle::is_finished)
+            });
+            clipboard = Clipboard::new(&MockX11::new().display).unwrap();
+            assert!(HANDOVERS.lock().is_empty());
+        }
+        drop(clipboard);
+        drop(guard);
+        wait_for_clipboard_handovers();
+    }
 
     #[test]
     fn waiting_for_readable_preserves_the_pending_byte() {
