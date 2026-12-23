@@ -523,18 +523,12 @@ impl DispatchTree {
             match update {
                 PendingDispatchUpdate::Focus(focus_id, node_id) => {
                     if self.nodes.get(node_id.0).and_then(|node| node.focus_id) == Some(focus_id) {
-                        let entries = self.focusable_node_ids.entry(focus_id).or_default();
-                        if !entries.contains(&node_id) {
-                            entries.push(node_id);
-                        }
+                        Self::insert_lookup_entry(&mut self.focusable_node_ids, focus_id, node_id);
                     }
                 }
                 PendingDispatchUpdate::View(view_id, node_id) => {
                     if self.nodes.get(node_id.0).and_then(|node| node.view_id) == Some(view_id) {
-                        let entries = self.view_node_ids.entry(view_id).or_default();
-                        if !entries.contains(&node_id) {
-                            entries.push(node_id);
-                        }
+                        Self::insert_lookup_entry(&mut self.view_node_ids, view_id, node_id);
                     }
                 }
                 PendingDispatchUpdate::Reparent { node, parent } => {
@@ -545,6 +539,26 @@ impl DispatchTree {
             }
         }
         self.shrink_idle_buffers(pending_used);
+    }
+
+    fn insert_lookup_entry<K: Eq + std::hash::Hash>(
+        map: &mut FxHashMap<K, SmallVec<[DispatchNodeId; 1]>>,
+        key: K,
+        node_id: DispatchNodeId,
+    ) {
+        use std::collections::hash_map::Entry;
+
+        match map.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(SmallVec::from_buf([node_id]));
+            }
+            Entry::Occupied(mut entry) => {
+                let entries = entry.get_mut();
+                if !entries.contains(&node_id) {
+                    entries.push(node_id);
+                }
+            }
+        }
     }
 
     fn shrink_idle_buffers(&mut self, pending_used: usize) {
