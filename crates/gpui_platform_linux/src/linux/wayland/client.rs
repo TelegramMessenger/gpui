@@ -115,7 +115,7 @@ use gpui::{
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
     ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowAppearance,
-    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
+    WindowButtonLayout, WindowKind, WindowParams, point, popup::PopupOptions, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -1695,32 +1695,16 @@ impl WaylandConnection {
         handle: AnyWindowHandle,
         params: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
-        let mut state = self.0.borrow_mut();
-
         // Popups name their parent explicitly. Other kinds are parented to the focused window.
         let (parent, popup_grab) = match &params.kind {
             WindowKind::AnchoredPopup(options) => {
-                let parent = state
-                    .windows
-                    .values()
-                    .find(|window| window.handle() == options.parent)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("popup parent window not found"))?;
-                // A popup grab must reference a press event or the compositor declines it and
-                // immediately dismisses the popup, so use the most recent press serial, or no
-                // grab before any press.
-                let popup_grab = options.grab.then(|| {
-                    let serial = state
-                        .serial_tracker
-                        .get(SerialKind::MousePress)
-                        .as_raw()
-                        .max(state.serial_tracker.get(SerialKind::KeyPress).as_raw());
-                    (serial != 0).then(|| (serial, state.wl_seat.clone()))
-                });
-                (Some(parent), popup_grab.flatten())
+                let (parent, popup_grab) = self.popup_parent_and_grab(options)?;
+                (Some(parent), popup_grab)
             }
             _ => {
-                let parent = state
+                let parent = self
+                    .0
+                    .borrow()
                     .keyboard_focused_window
                     .clone()
                     .map(|focused| outside_popups(focused, WaylandWindowStatePtr::popup_parent));
@@ -1728,6 +1712,7 @@ impl WaylandConnection {
             }
         };
 
+        let mut state = self.0.borrow_mut();
         let target_output = params.display_id.and_then(|display_id| {
             let target_protocol_id: u64 = display_id.into();
             state
@@ -1759,6 +1744,51 @@ impl WaylandConnection {
         state.windows.insert(surface_id, window.0.clone());
 
         Ok(Box::new(window))
+    }
+
+    /// Finds the window that a popup is anchored to, and the press that lets the popup take a
+    /// grab. Closes the open popups that keep it from taking one.
+    fn popup_parent_and_grab(
+        &self,
+        options: &PopupOptions,
+    ) -> anyhow::Result<(WaylandWindowStatePtr, Option<(u32, wl_seat::WlSeat)>)> {
+        let state = self.0.borrow();
+        let parent = state
+            .windows
+            .values()
+            .find(|window| window.handle() == options.parent && !window.is_dismissed())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("popup parent window not found"))?;
+        // A popup grab must reference a press event or the compositor declines it and
+        // immediately dismisses the popup, so use the most recent press serial, or no
+        // grab before any press.
+        let serial = state
+            .serial_tracker
+            .get(SerialKind::MousePress)
+            .as_raw()
+            .max(state.serial_tracker.get(SerialKind::KeyPress).as_raw());
+        if !options.grab || serial == 0 {
+            return Ok((parent, None));
+        }
+        let popup_grab = (serial, state.wl_seat.clone());
+
+        // Only the popup that took the last grab can be the parent of the next one. Any other
+        // parent is a protocol error, which disconnects the application.
+        let is_below = |popup: &WaylandWindowStatePtr| {
+            std::iter::successors(Some(parent.clone()), WaylandWindowStatePtr::popup_parent)
+                .any(|window| window.ptr_eq(popup))
+        };
+        let popups_above = state
+            .windows
+            .values()
+            .filter(|window| window.is_grabbing_popup() && !is_below(window))
+            .cloned()
+            .collect::<Vec<_>>();
+        drop(state);
+        for popup in popups_above {
+            popup.dismiss_popup();
+        }
+        Ok((parent, Some(popup_grab)))
     }
 
     pub(crate) fn set_cursor_style(&self, style: CursorStyle) {
@@ -4842,6 +4872,67 @@ mod tests {
         popup.resize(size(px(200.), px(100.)));
         configure(&mut client, &popup);
         assert_eq!(popup.content_size(), size(px(200.), px(100.)));
+    }
+
+    #[test]
+    fn a_popup_with_a_grab_closes_those_it_is_not_anchored_to() {
+        let client = TestClient::connect();
+        let mut popups = Vec::new();
+        // Also tells which of the popups are on the screen now, the first one first.
+        let mut open = |parent: &WaylandWindow, grab| {
+            let popup = Rc::new(client.open_popup(parent, grab).expect("a popup"));
+            let is_closed = Rc::new(Cell::new(false));
+            popup.on_close(Box::new({
+                let is_closed = is_closed.clone();
+                move || is_closed.set(true)
+            }));
+            popups.push((popup.clone(), is_closed));
+            let on_screen = popups
+                .iter()
+                .map(|(popup, is_closed)| {
+                    assert_eq!(popup.0.is_dismissed(), is_closed.get());
+                    !is_closed.get()
+                })
+                .collect::<Vec<_>>();
+            (popup, on_screen)
+        };
+
+        let window = client.open_window();
+        // Nothing was pressed yet, so this one gets no grab.
+        let (_first, on_screen) = open(&window, true);
+        assert_eq!(on_screen, [true]);
+        client
+            .wayland
+            .0
+            .borrow_mut()
+            .serial_tracker
+            .update(SerialKind::MousePress, 1);
+
+        let (menu, on_screen) = open(&window, true);
+        assert_eq!(on_screen, [true, true]);
+        let (_submenu, on_screen) = open(&menu, true);
+        assert_eq!(on_screen, [true, true, true]);
+        let (_other_submenu, on_screen) = open(&menu, true);
+        assert_eq!(on_screen, [true, true, false, true]);
+        let (_tooltip_in_menu, on_screen) = open(&menu, false);
+        assert_eq!(on_screen, [true, true, false, true, true]);
+        let (_tooltip, on_screen) = open(&window, false);
+        assert_eq!(on_screen, [true, true, false, true, true, true]);
+        let (_other_menu, on_screen) = open(&window, true);
+        assert_eq!(on_screen, [true, false, false, false, false, true, true]);
+
+        assert!(client.open_popup(&menu, true).is_err());
+
+        let grabs = popups.iter().map(|(popup, _)| {
+            let xdg_surface = popup.0.xdg_surface().expect("an xdg_surface").id();
+            let get_popup = client
+                .last_request(xdg_surface.protocol_id(), xdg_surface::REQ_GET_POPUP_OPCODE)
+                .expect("an xdg_popup");
+            client
+                .requests(get_popup[0], xdg_popup::REQ_GRAB_OPCODE)
+                .len()
+        });
+        assert!(grabs.eq([0, 1, 1, 1, 0, 0, 1]));
     }
 
     #[test]
