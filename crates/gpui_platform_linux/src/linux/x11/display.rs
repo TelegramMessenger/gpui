@@ -11,7 +11,6 @@ use gpui::{Bounds, DisplayId, Pixels, PlatformDisplay, Size, px};
 pub(crate) struct X11Display {
     x_screen_index: usize,
     bounds: Bounds<Pixels>,
-    uuid: Uuid,
 }
 
 impl X11Display {
@@ -39,7 +38,6 @@ impl X11Display {
                     height: px(root.height as f32 / scale_factor),
                 },
             },
-            uuid: Uuid::from_bytes([0; 16]),
         })
     }
 }
@@ -55,10 +53,24 @@ impl PlatformDisplay for X11Display {
     }
 
     fn uuid(&self) -> anyhow::Result<Uuid> {
-        Ok(self.uuid)
+        Ok(Uuid::from_u64_pair(
+            u64::from_be_bytes(*b"gpui-x11"),
+            self.x_screen_index as u64,
+        ))
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
         self.bounds
     }
+}
+
+#[test]
+#[ignore = "requires an X11 server with two screens"]
+fn x_screen_uuids_are_stable_and_distinct() -> anyhow::Result<()> {
+    let (xcb, _) = XCBConnection::connect(None)?;
+    let first = X11Display::new(&xcb, 1.0, 0)?.uuid()?;
+    let second = X11Display::new(&xcb, 1.0, 1)?.uuid()?;
+    assert_ne!(first, second);
+    assert_eq!(second, X11Display::new(&xcb, 2.0, 1)?.uuid()?);
+    Ok(())
 }
