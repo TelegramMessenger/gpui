@@ -873,7 +873,9 @@ impl Default for Background {
     }
 }
 
-/// Creates a hash pattern background
+/// Creates a hash pattern background with stripes `width` logical pixels wide and `interval`
+/// apart, both measured along an edge of the box. The pattern repeats without a seam between
+/// stacked boxes whose height is a multiple of `width + interval`.
 pub fn pattern_slash(color: impl Into<Hsla>, width: f32, interval: f32) -> Background {
     let width_scaled = (width * 255.0) as u32;
     let interval_scaled = (interval * 255.0) as u32;
@@ -887,7 +889,7 @@ pub fn pattern_slash(color: impl Into<Hsla>, width: f32, interval: f32) -> Backg
     }
 }
 
-/// Creates a checkerboard pattern background
+/// Creates a checkerboard pattern background with squares of `size` logical pixels.
 pub fn checkerboard(color: impl Into<Hsla>, size: f32) -> Background {
     Background {
         tag: BackgroundTag::Checkerboard,
@@ -1004,6 +1006,27 @@ impl Background {
             self.colors[0].opacity(factor),
             self.colors[1].opacity(factor),
         ];
+        background
+    }
+
+    /// Converts a pattern's lengths from logical to device pixels. Colors and gradients, which
+    /// follow the size of the box, stay as they are.
+    pub(crate) fn scale(&self, factor: f32) -> Self {
+        let mut background = *self;
+        match self.tag {
+            BackgroundTag::Solid | BackgroundTag::LinearGradient => {}
+            BackgroundTag::PatternSlash => {
+                // The width and the interval share a number, as `pattern_slash` encodes them.
+                let encoded = self.gradient_angle_or_pattern_height;
+                let width = (encoded / 65535.).floor();
+                let interval = encoded % 65535.;
+                background.gradient_angle_or_pattern_height =
+                    (width * factor).round() * 65535. + (interval * factor).round();
+            }
+            BackgroundTag::Checkerboard => {
+                background.gradient_angle_or_pattern_height *= factor;
+            }
+        }
         background
     }
 

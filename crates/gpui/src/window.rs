@@ -5963,7 +5963,7 @@ impl Window {
             order: 0,
             bounds: snapped_bounds,
             content_mask: self.snapped_content_mask(),
-            background: quad.background.opacity(opacity),
+            background: quad.background.opacity(opacity).scale(self.scale_factor()),
             border_color: quad.border_color.opacity(opacity),
             corner_radii,
             border_widths: snapped_border_widths,
@@ -6077,7 +6077,7 @@ impl Window {
             path,
             scale_factor,
             content_mask,
-            color.opacity(opacity),
+            color.opacity(opacity).scale(scale_factor),
         ));
     }
 
@@ -14849,6 +14849,57 @@ mod tests {
         assert_eq!(actual.wavy, expected.wavy);
         assert_eq!(actual.color, expected.color);
         assert_eq!(actual.wave_thickness, expected.wave_thickness);
+    }
+
+    #[gpui::test]
+    fn patterns_grow_with_the_scale_factor(cx: &mut TestAppContext) {
+        let ink = crate::red();
+        let gradient = crate::linear_gradient(
+            90.,
+            crate::linear_color_stop(crate::red(), 0.),
+            crate::linear_color_stop(crate::blue(), 1.),
+        );
+        let cx = cx.add_empty_window();
+        cx.simulate_scale_factor_change(1.5);
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    window.clear_painted_scene();
+                    for background in [
+                        crate::pattern_slash(ink, 4., 2.),
+                        crate::checkerboard(ink, 5.),
+                        gradient,
+                    ] {
+                        window.paint_quad(crate::fill(bounds, background));
+                    }
+                    let mut path = crate::PathBuilder::fill();
+                    path.move_to(bounds.origin);
+                    path.line_to(bounds.top_right());
+                    path.line_to(bounds.bottom_right());
+                    path.close();
+                    window.paint_path(path.build().unwrap(), crate::checkerboard(ink, 5.));
+
+                    let scene = window.flatten_painted_scene();
+                    assert_eq!(
+                        scene
+                            .quads
+                            .iter()
+                            .map(|quad| quad.background)
+                            .collect::<Vec<_>>(),
+                        [
+                            crate::pattern_slash(ink, 6., 3.),
+                            crate::checkerboard(ink, 7.5),
+                            gradient,
+                        ]
+                    );
+                    let mut paints = Vec::new();
+                    scene.paths[0].append_to(&mut paints, &mut Vec::new(), &mut Vec::new());
+                    assert_eq!(paints[0].color, crate::checkerboard(ink, 7.5));
+                },
+            )
+            .size_full()
+        });
     }
 
     struct WavyUnderlineWave {
