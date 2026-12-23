@@ -457,14 +457,14 @@ impl Effects {
                 }
             }
             let entries = self.layout(step, textures, image)?;
-            let target_format = match step.target() {
-                EffectTarget::Frame => frame_format,
+            let offscreen_format = match step.target() {
+                EffectTarget::Frame => None,
                 EffectTarget::Texture { index, mip } => {
                     let description = textures.get(index).context("no such effect texture")?;
                     anyhow::ensure!(mip < description.mip_levels, "no such mip level");
-                    texture_format(description.format)
+                    Some(description.format)
                 }
-                EffectTarget::Image => texture_format(image.context("no image to draw to")?.format),
+                EffectTarget::Image => Some(image.context("no image to draw to")?.format),
             };
             pipelines.push(match step {
                 EffectStep::Compute { shader, entry, .. } => {
@@ -479,14 +479,20 @@ impl Effects {
                     vertex,
                     fragment,
                     blend,
-                    target,
                     area,
                     ..
                 } => {
-                    anyhow::ensure!(
-                        *target != EffectTarget::Frame || area.is_some(),
-                        "a draw to the frame needs an area"
-                    );
+                    let target_format = if let Some(format) = offscreen_format {
+                        anyhow::ensure!(
+                            effect_texture_usage(format)
+                                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
+                            "can't draw to a {format:?} effect texture"
+                        );
+                        texture_format(format)
+                    } else {
+                        anyhow::ensure!(area.is_some(), "a draw to the frame needs an area");
+                        frame_format
+                    };
                     self.draw_pipeline(
                         device,
                         shader,
@@ -1358,6 +1364,46 @@ mod tests {
         scene.insert_primitive(quad(24., 24., 16., 16., gpui::rgb(0x00ff00).into()));
         scene.finish();
         scene
+    }
+
+    #[test]
+    fn offscreen_draws_require_render_attachments() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let area = [0., 0., 64., 64.];
+        let mut effect = test_effects::inversion(area, SIZE);
+        let EffectStep::Draw { target, .. } = &mut effect.steps[0] else {
+            unreachable!()
+        };
+        *target = EffectTarget::Texture { index: 0, mip: 0 };
+
+        for (format, drawable) in [
+            (EffectFormat::R8Unorm, false),
+            (EffectFormat::R32Float, false),
+            (EffectFormat::Rgba8Unorm, true),
+            (EffectFormat::Rgba16Float, true),
+        ] {
+            let mut image = test_effects::green_image();
+            Rc::get_mut(&mut image).unwrap().texture.format = format;
+            let device = &renderer.context.device;
+            let prepared = renderer.core.effects.prepare(
+                device,
+                &renderer.context.queue,
+                &mut device.create_command_encoder(&Default::default()),
+                renderer.core.target_format,
+                &[image.texture],
+                None,
+                &effect.steps,
+            );
+            assert_eq!(prepared.is_ok(), drawable, "{format:?}");
+
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+            paint(&mut scene, test_effects::image_over(image, area, SIZE), 64.);
+            scene.finish();
+            let frame = renderer.render_scene_to_image(&scene, size())?;
+            assert_eq!(pixel(&frame, 32, 32), if drawable { GREEN } else { RED });
+        }
+        Ok(())
     }
 
     #[test]
