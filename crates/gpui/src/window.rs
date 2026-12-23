@@ -7416,10 +7416,12 @@ impl Window {
 
         let bounds = self.snap_bounds(bounds);
         let content_mask = self.snapped_content_mask();
+        let opacity = self.element_opacity();
         self.rendered_frame.insert_primitive(PaintSurface {
             order: 0,
             bounds,
             content_mask,
+            opacity,
             image_buffer,
         });
     }

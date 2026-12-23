@@ -2487,11 +2487,13 @@ fn write_instances<'a>(
         surfaces: writer.write_iter(scene.surfaces.iter().map(|surface| SurfaceBounds {
             bounds: surface.bounds,
             content_mask: surface.content_mask,
+            opacity: surface.opacity,
         }))?,
         native_views: writer.write_iter(scene.native_views.iter().map(|native_view| {
             SurfaceBounds {
                 bounds: native_view.bounds,
                 content_mask: native_view.content_mask,
+                opacity: 1.,
             }
         }))?,
     };
@@ -2698,11 +2700,12 @@ enum PathTileInputIndex {
     Paints = 4,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[repr(C)]
 pub struct SurfaceBounds {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    pub opacity: f32,
 }
 
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -3164,6 +3167,7 @@ mod tests {
             order: 0,
             bounds,
             content_mask: ContentMask { bounds },
+            opacity: 1.,
             image_buffer: image_buffer.clone(),
         });
         drop(image_buffer);
@@ -3229,6 +3233,36 @@ mod tests {
     }
 
     #[test]
+    fn translucent_surface_blends_with_the_content_beneath_it() {
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(16.0), ScaledPixels(16.0)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            opacity: 0.5,
+            image_buffer: surface_pixel_buffer(),
+        });
+        scene.finish();
+
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        let image = renderer
+            .render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))
+            .unwrap();
+        // The gray surface has a level of 128, over a transparent black target.
+        for [blue, green, red, _] in image.pixels() {
+            for channel in [blue, green, red] {
+                assert!(channel.abs_diff(64) <= 2, "{channel}");
+            }
+        }
+    }
+
+    #[test]
     fn surface_textures_are_released_once_no_frame_shows_them() -> Result<()> {
         let mut renderer = MetalRenderer::new_headless(Default::default())?;
         let viewport = size(DevicePixels(16), DevicePixels(16));
@@ -3261,6 +3295,7 @@ mod tests {
                 order: 0,
                 bounds,
                 content_mask: ContentMask { bounds },
+                opacity: 1.,
                 image_buffer,
             });
             scene.finish();
@@ -3296,6 +3331,7 @@ mod tests {
             order: 0,
             bounds: quad.bounds,
             content_mask: quad.content_mask,
+            opacity: 1.,
             // SAFETY: The successful create call transfers ownership of the buffer.
             image_buffer: unsafe { CFRetained::from_raw(image_buffer) },
         });
@@ -3376,6 +3412,7 @@ mod tests {
                 order: 0,
                 bounds,
                 content_mask: ContentMask { bounds },
+                opacity: 1.,
                 image_buffer,
             });
             scene.finish();

@@ -118,8 +118,10 @@ impl Element for Surface {
                 );
                 let new_bounds = self.object_fit.get_bounds(bounds, size);
                 // TODO: Add support for corner_radii
-                window.with_content_mask(Some(crate::ContentMask { bounds }), |window| {
-                    window.paint_surface(new_bounds, surface.clone())
+                window.with_element_opacity(style.opacity, |window| {
+                    window.with_content_mask(Some(crate::ContentMask { bounds }), |window| {
+                        window.paint_surface(new_bounds, surface.clone())
+                    })
                 });
             }
             #[allow(unreachable_patterns)]
@@ -136,7 +138,10 @@ impl Styled for Surface {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use crate::{ObjectFit, Styled as _, Surface, TestAppContext, point, px, size, surface};
+    use crate::{
+        ObjectFit, ParentElement as _, Styled as _, Surface, TestAppContext, div, point, px, size,
+        surface,
+    };
     use objc2_core_foundation::CFRetained;
     use objc2_core_video::{
         CVPixelBuffer, CVPixelBufferCreate, kCVPixelFormatType_32BGRA, kCVReturnSuccess,
@@ -179,6 +184,22 @@ mod tests {
                 painted.content_mask.bounds,
                 element.scale(window.scale_factor())
             );
+        });
+    }
+
+    #[gpui::test]
+    fn surface_takes_its_own_and_its_parents_opacity(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            div()
+                .opacity(0.5)
+                .child(surface(wide_buffer()).size(px(20.)).opacity(0.5))
+        });
+        cx.update(|window, _| {
+            let [painted] = window.rendered_frame.scene.surfaces.as_slice() else {
+                panic!("expected one surface");
+            };
+            assert_eq!(painted.opacity, 0.25);
         });
     }
 
