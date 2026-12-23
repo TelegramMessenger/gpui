@@ -6,7 +6,7 @@ use crate::{
     BorderStyle, Bounds, ContentMask, CornerCurve, Corners, Edges, Hsla, Pixels, Quad,
     ScaledPixels, Scene, Size, point, rgba, size, transparent_black,
 };
-use std::{collections::VecDeque, time::Duration};
+use std::{cell::RefCell, collections::VecDeque, fmt::Write as _, time::Duration};
 
 #[allow(missing_docs)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -54,6 +54,7 @@ fn panel_color() -> Hsla {
 pub(crate) struct DebugFrameOverlay {
     mode: DebugFrameOverlayMode,
     draw_durations: VecDeque<Duration>,
+    scratch: RefCell<Vec<Duration>>,
     total_frame_count: u64,
 }
 
@@ -62,6 +63,7 @@ impl DebugFrameOverlay {
         Self {
             mode: DebugFrameOverlayMode::default(),
             draw_durations: VecDeque::new(),
+            scratch: RefCell::new(Vec::new()),
             total_frame_count: 0,
         }
     }
@@ -97,8 +99,9 @@ impl DebugFrameOverlay {
             return;
         }
 
-        let lines = self.lines();
-        let max_line_chars = lines.iter().map(|line| line.len()).max().unwrap_or(0);
+        let (lines, line_count) = self.format_lines();
+        let lines = &lines[..line_count];
+        let max_line_chars = lines.iter().map(|line| line.as_str().len()).max().unwrap_or(0);
         // Ensure at least one physical pixel per cell so the text stays legible
         // at fractional downscale factors.
         let cell = (CELL_SIZE * scale_factor).max(1.0);
@@ -125,7 +128,7 @@ impl DebugFrameOverlay {
         let text_color = text_color();
         for (line_index, line) in lines.iter().enumerate() {
             let line_top = panel_top + cell * (PANEL_PADDING + line_index as f32 * LINE_ADVANCE);
-            for (char_index, character) in line.chars().enumerate() {
+            for (char_index, character) in line.as_str().chars().enumerate() {
                 let Some(rows) = glyph(character) else {
                     continue;
                 };
@@ -160,48 +163,110 @@ impl DebugFrameOverlay {
         }
     }
 
-    fn lines(&self) -> Vec<String> {
+    fn format_lines(&self) -> ([LineBuf; 5], usize) {
+        let mut lines = [LineBuf::new(); 5];
         let current = self.draw_durations.back().copied();
         match self.mode {
-            DebugFrameOverlayMode::Hidden => Vec::new(),
-            DebugFrameOverlayMode::Minimal => vec![format_ms(current)],
+            DebugFrameOverlayMode::Hidden => (lines, 0),
+            DebugFrameOverlayMode::Minimal => {
+                write_ms(&mut lines[0], current);
+                (lines, 1)
+            }
             DebugFrameOverlayMode::Full => {
-                let mut sorted: Vec<Duration> = self.draw_durations.iter().copied().collect();
-                sorted.sort_unstable();
-                let percentile = |numerator: usize| {
-                    (!sorted.is_empty())
-                        .then(|| sorted[(sorted.len() * numerator).div_ceil(100) - 1])
+                let (p99, p90, max) = {
+                    let mut buf = self.scratch.borrow_mut();
+                    buf.clear();
+                    buf.extend(self.draw_durations.iter().copied());
+                    frame_stats(&mut buf)
                 };
-                // Past five digits the count would break the column
-                // alignment, so it saturates instead.
-                let frame_count = if self.total_frame_count > 99_999 {
-                    "LOTS".to_string()
+                let _ = lines[0].write_str("CUR ");
+                write_ms(&mut lines[0], current);
+                let _ = lines[1].write_str("1%  ");
+                write_ms(&mut lines[1], p99);
+                let _ = lines[2].write_str("10% ");
+                write_ms(&mut lines[2], p90);
+                let _ = lines[3].write_str("MAX ");
+                write_ms(&mut lines[3], max);
+                if self.total_frame_count > 99_999 {
+                    let _ = lines[4].write_str("FRAMES  LOTS");
                 } else {
-                    self.total_frame_count.to_string()
-                };
-                // Labels are padded to a uniform width so the fixed-width
-                // durations start in the same column on every line.
-                vec![
-                    format!("CUR {}", format_ms(current)),
-                    format!("1%  {}", format_ms(percentile(99))),
-                    format!("10% {}", format_ms(percentile(90))),
-                    format!("MAX {}", format_ms(sorted.last().copied())),
-                    format!("FRAMES {frame_count:>5}"),
-                ]
+                    let _ = write!(lines[4], "FRAMES {:>5}", self.total_frame_count);
+                }
+                (lines, 5)
             }
         }
     }
+
+    #[cfg(test)]
+    fn lines(&self) -> Vec<String> {
+        let (lines, count) = self.format_lines();
+        lines[..count]
+            .iter()
+            .map(|line| line.as_str().to_string())
+            .collect()
+    }
 }
 
-/// Formats as `abc.d MS`, right-aligned in room for three integer digits and
-/// one decimal (padded with spaces, not zeroes), so stacked readouts align.
-fn format_ms(duration: Option<Duration>) -> String {
+#[derive(Copy, Clone)]
+struct LineBuf {
+    bytes: [u8; 32],
+    len: u8,
+}
+
+impl LineBuf {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; 32],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Write for LineBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let start = self.len as usize;
+        let available = self.bytes.len() - start;
+        let mut copy_len = s.len().min(available);
+        while copy_len > 0 && !s.is_char_boundary(copy_len) {
+            copy_len -= 1;
+        }
+        self.bytes[start..start + copy_len].copy_from_slice(&s.as_bytes()[..copy_len]);
+        self.len = (start + copy_len) as u8;
+        Ok(())
+    }
+}
+
+fn frame_stats(buf: &mut [Duration]) -> (Option<Duration>, Option<Duration>, Option<Duration>) {
+    if buf.is_empty() {
+        return (None, None, None);
+    }
+    let n = buf.len();
+    let p99_idx = (n * 99).div_ceil(100) - 1;
+    let p90_idx = (n * 90).div_ceil(100) - 1;
+    let (_, p99_ref, tail) = buf.select_nth_unstable(p99_idx);
+    let p99 = *p99_ref;
+    let max = tail.iter().copied().max().unwrap_or(p99);
+    let p90 = if p90_idx == p99_idx {
+        p99
+    } else {
+        *buf[..p99_idx].select_nth_unstable(p90_idx).1
+    };
+    (Some(p99), Some(p90), Some(max))
+}
+
+fn write_ms(out: &mut LineBuf, duration: Option<Duration>) {
     match duration {
         Some(duration) => {
             let ms = duration.as_secs_f32() * 1000.0;
-            format!("{ms:>5.1} MS")
+            let _ = write!(out, "{ms:>5.1} MS");
         }
-        None => "   -- MS".into(),
+        None => {
+            let _ = out.write_str("   -- MS");
+        }
     }
 }
 
@@ -438,5 +503,88 @@ mod tests {
         overlay.record_frame(Duration::from_millis(10));
         overlay.set_mode(DebugFrameOverlayMode::Minimal);
         assert_eq!(overlay.lines(), vec![" 10.0 MS".to_string()]);
+    }
+
+    #[test]
+    fn frame_stats_matches_sorted_oracle_across_lengths() {
+        let lengths = [0usize, 1, 2, 3, 7, 10, 99, 100, 101, 500, 1000];
+        let mut state: u64 = 0x243f_6a88_85a3_08d3;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for len in lengths {
+            for pattern in 0..3 {
+                let samples: Vec<Duration> = (0..len)
+                    .map(|i| match pattern {
+                        0 => Duration::from_micros(next_u64() % 50_000),
+                        1 => Duration::from_micros((next_u64() % 5) * 1_000),
+                        _ => Duration::from_micros(((len - i) as u64) * 37 % 20_000),
+                    })
+                    .collect();
+
+                let mut sorted = samples.clone();
+                sorted.sort_unstable();
+                let expected = if sorted.is_empty() {
+                    (None, None, None)
+                } else {
+                    let p99 = sorted[(sorted.len() * 99).div_ceil(100) - 1];
+                    let p90 = sorted[(sorted.len() * 90).div_ceil(100) - 1];
+                    let max = *sorted.last().unwrap();
+                    (Some(p99), Some(p90), Some(max))
+                };
+
+                let mut buf = samples;
+                let actual = frame_stats(&mut buf);
+                assert_eq!(actual, expected, "mismatch for len={len} pattern={pattern}");
+            }
+        }
+    }
+
+    #[test]
+    fn paint_works_across_modes_and_reuses_scratch_capacity() {
+        let mut overlay = DebugFrameOverlay::new();
+        let viewport = size(crate::px(800.0), crate::px(600.0));
+
+        let mut hidden_scene = Scene::default();
+        overlay.set_mode(DebugFrameOverlayMode::Hidden);
+        overlay.paint(&mut hidden_scene, viewport, 1.0);
+        assert_eq!(overlay.scratch.borrow().capacity(), 0);
+
+        for i in 0..MAX_SAMPLES {
+            overlay.record_frame(Duration::from_micros((i as u64 % 250) * 100));
+        }
+
+        let mut minimal_scene = Scene::default();
+        overlay.set_mode(DebugFrameOverlayMode::Minimal);
+        overlay.paint(&mut minimal_scene, viewport, 1.0);
+        assert_eq!(overlay.scratch.borrow().capacity(), 0);
+
+        overlay.set_mode(DebugFrameOverlayMode::Full);
+        let mut full_scene = Scene::default();
+        overlay.paint(&mut full_scene, viewport, 1.0);
+        let initial_cap = overlay.scratch.borrow().capacity();
+        let initial_ptr = overlay.scratch.borrow().as_ptr();
+        assert!(initial_cap >= MAX_SAMPLES);
+
+        for extra in 0..200 {
+            overlay.record_frame(Duration::from_micros((extra as u64) * 73));
+            let mut scene = Scene::default();
+            overlay.paint(&mut scene, viewport, 1.0);
+            let buf = overlay.scratch.borrow();
+            assert_eq!(buf.capacity(), initial_cap);
+            assert_eq!(buf.as_ptr(), initial_ptr);
+        }
+
+        overlay.total_frame_count = 150_000;
+        let (lines, count) = overlay.format_lines();
+        assert_eq!(count, 5);
+        assert_eq!(lines[4].as_str(), "FRAMES  LOTS");
+        let mut big_dur_buf = LineBuf::new();
+        write_ms(&mut big_dur_buf, Some(Duration::from_secs(999_999)));
+        assert!(!big_dur_buf.as_str().is_empty());
     }
 }

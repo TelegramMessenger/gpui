@@ -496,13 +496,11 @@ impl SerializedHangIncident {
                     .take(max_contributors)
                     .collect();
                 kept.sort_by_key(|event| event.start_time());
+                let depths = nesting_depths(&kept, &snapshot.events);
                 kept.into_iter()
-                    .map(|event| {
-                        SerializedHangContributor::convert(
-                            startup,
-                            event,
-                            nesting_depth(event, &snapshot.events),
-                        )
+                    .zip(depths)
+                    .map(|(event, depth)| {
+                        SerializedHangContributor::convert(startup, event, depth)
                     })
                     .collect()
             },
@@ -511,18 +509,61 @@ impl SerializedHangIncident {
     }
 }
 
-/// How many events in `events` strictly contain `event`'s span. Events with
-/// identical spans don't count as containing each other, so `event`'s own
-/// presence in `events` contributes nothing.
-fn nesting_depth(event: &ForegroundEvent, events: &[ForegroundEvent]) -> usize {
-    let (start, end) = (event.start_time(), event.end_time());
-    events
+fn nesting_depths(kept: &[&ForegroundEvent], events: &[ForegroundEvent]) -> Vec<usize> {
+    if kept.is_empty() || events.is_empty() {
+        return vec![0; kept.len()];
+    }
+
+    let mut ends: Vec<Instant> = events
         .iter()
-        .filter(|other| {
-            let (other_start, other_end) = (other.start_time(), other.end_time());
-            other_start <= start && end <= other_end && (other_start < start || end < other_end)
-        })
-        .count()
+        .map(|event| event.end_time())
+        .chain(kept.iter().map(|event| event.end_time()))
+        .collect();
+    ends.sort_unstable();
+    ends.dedup();
+    let m = ends.len();
+
+    let mut event_spans: Vec<(Instant, Instant)> = events
+        .iter()
+        .map(|event| (event.start_time(), event.end_time()))
+        .collect();
+    event_spans.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+
+    let mut queries: Vec<(Instant, Instant, usize)> = kept
+        .iter()
+        .enumerate()
+        .map(|(index, event)| (event.start_time(), event.end_time(), index))
+        .collect();
+    queries.sort_unstable_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
+
+    let mut bit = vec![0usize; m + 1];
+    let mut depths = vec![0usize; kept.len()];
+    let mut ei = 0;
+
+    for (q_start, q_end, q_idx) in queries {
+        while ei < event_spans.len()
+            && (event_spans[ei].0 < q_start
+                || (event_spans[ei].0 == q_start && event_spans[ei].1 > q_end))
+        {
+            let rev = m - 1 - ends.binary_search(&event_spans[ei].1).unwrap();
+            let mut idx = rev + 1;
+            while idx <= m {
+                bit[idx] += 1;
+                idx += idx & idx.wrapping_neg();
+            }
+            ei += 1;
+        }
+        let rev = m - 1 - ends.binary_search(&q_end).unwrap();
+        let mut idx = rev + 1;
+        let mut count = 0usize;
+        while idx > 0 {
+            count += bit[idx];
+            idx &= idx - 1;
+        }
+        depths[q_idx] = count;
+    }
+
+    depths
 }
 
 impl SerializedHangContributor {
@@ -2144,5 +2185,141 @@ mod tests {
             draw_end,
             phases: Default::default(),
         }
+    }
+
+    fn brute_force_nesting_depth(event: &ForegroundEvent, events: &[ForegroundEvent]) -> usize {
+        let (start, end) = (event.start_time(), event.end_time());
+        events
+            .iter()
+            .filter(|other| {
+                let (other_start, other_end) = (other.start_time(), other.end_time());
+                other_start <= start && end <= other_end && (other_start < start || end < other_end)
+            })
+            .count()
+    }
+
+    fn assert_nesting_depths_match_oracle(
+        kept: &[&ForegroundEvent],
+        events: &[ForegroundEvent],
+        label: &str,
+    ) {
+        let expected: Vec<usize> = kept
+            .iter()
+            .map(|event| brute_force_nesting_depth(event, events))
+            .collect();
+        let actual = super::nesting_depths(kept, events);
+        assert_eq!(actual, expected, "mismatch in {label}");
+    }
+
+    #[test]
+    fn nesting_depths_edge_cases_match_oracle() {
+        let base = gpui_scheduler::Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let ev = |s: u64, e: u64| task_poll_event(at(s), at(e));
+
+        assert_nesting_depths_match_oracle(&[], &[], "both empty");
+        let single = [ev(10, 20)];
+        assert_nesting_depths_match_oracle(&[], &single, "empty kept");
+        let single_kept = [&single[0]];
+        assert_nesting_depths_match_oracle(&single_kept, &[], "empty events");
+        assert_nesting_depths_match_oracle(&single_kept, &single, "single event");
+
+        let nested = [ev(0, 100), ev(10, 90), ev(20, 80), ev(30, 70), ev(40, 60)];
+        let nested_kept: Vec<&ForegroundEvent> = nested.iter().collect();
+        assert_nesting_depths_match_oracle(&nested_kept, &nested, "nested chain");
+        assert_eq!(super::nesting_depths(&nested_kept, &nested), vec![0, 1, 2, 3, 4]);
+
+        let same_start = [ev(10, 100), ev(10, 60), ev(10, 40), ev(10, 40), ev(10, 10)];
+        let same_start_kept: Vec<&ForegroundEvent> = same_start.iter().collect();
+        assert_nesting_depths_match_oracle(&same_start_kept, &same_start, "same start and zero");
+        assert_eq!(
+            super::nesting_depths(&same_start_kept, &same_start),
+            vec![0, 1, 2, 2, 4]
+        );
+
+        let same_end = [ev(0, 50), ev(10, 50), ev(20, 50), ev(20, 50), ev(50, 50)];
+        let same_end_kept: Vec<&ForegroundEvent> = same_end.iter().collect();
+        assert_nesting_depths_match_oracle(&same_end_kept, &same_end, "same end and zero");
+        assert_eq!(
+            super::nesting_depths(&same_end_kept, &same_end),
+            vec![0, 1, 2, 2, 4]
+        );
+
+        let partials = [ev(0, 30), ev(10, 40), ev(20, 50), ev(5, 25), ev(25, 25), ev(25, 25)];
+        let partials_kept: Vec<&ForegroundEvent> = partials.iter().collect();
+        assert_nesting_depths_match_oracle(&partials_kept, &partials, "partial overlaps");
+
+        let query_outside = [ev(5, 15), ev(0, 20), ev(15, 15), ev(30, 40)];
+        let query_outside_kept: Vec<&ForegroundEvent> = query_outside.iter().collect();
+        assert_nesting_depths_match_oracle(
+            &query_outside_kept,
+            &partials,
+            "queries not in events",
+        );
+
+        let dup_zeros = [ev(5, 5), ev(5, 5), ev(5, 5), ev(0, 10), ev(0, 5), ev(5, 10)];
+        let dup_zeros_kept: Vec<&ForegroundEvent> = dup_zeros.iter().collect();
+        assert_nesting_depths_match_oracle(&dup_zeros_kept, &dup_zeros, "duplicate zero durations");
+        assert_eq!(
+            super::nesting_depths(&dup_zeros_kept, &dup_zeros),
+            vec![3, 3, 3, 0, 1, 1]
+        );
+    }
+
+    #[test]
+    fn nesting_depths_randomized_and_large_match_oracle() {
+        use rand::SeedableRng as _;
+
+        let base = gpui_scheduler::Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let mut rng = StdRng::seed_from_u64(0x9e37_79b9_7f4a_7c15);
+
+        for case in 0..120 {
+            let max_t = match case % 4 {
+                0 => 4,
+                1 => 10,
+                2 => 40,
+                _ => 120,
+            };
+            let event_count = rng.random_range(0..=50);
+            let events: Vec<ForegroundEvent> = (0..event_count)
+                .map(|_| {
+                    let a = rng.random_range(0..=max_t);
+                    let b = rng.random_range(0..=max_t);
+                    task_poll_event(at(a.min(b)), at(a.max(b)))
+                })
+                .collect();
+
+            let extra_count = rng.random_range(0..=15);
+            let extras: Vec<ForegroundEvent> = (0..extra_count)
+                .map(|_| {
+                    let a = rng.random_range(0..=max_t);
+                    let b = rng.random_range(0..=max_t);
+                    task_poll_event(at(a.min(b)), at(a.max(b)))
+                })
+                .collect();
+
+            let mut kept: Vec<&ForegroundEvent> = Vec::new();
+            for event in &events {
+                if rng.random_bool(0.5) {
+                    kept.push(event);
+                }
+            }
+            kept.extend(extras.iter());
+
+            assert_nesting_depths_match_oracle(&kept, &events, &format!("random case {case}"));
+        }
+
+        let large_events: Vec<ForegroundEvent> = (0..500)
+            .map(|_| {
+                let a = rng.random_range(0..=200);
+                let b = rng.random_range(0..=200);
+                task_poll_event(at(a.min(b)), at(a.max(b)))
+            })
+            .collect();
+        let mut large_kept: Vec<&ForegroundEvent> = large_events.iter().step_by(2).collect();
+        let large_extra = task_poll_event(at(50), at(150));
+        large_kept.push(&large_extra);
+        assert_nesting_depths_match_oracle(&large_kept, &large_events, "large 500-event snapshot");
     }
 }
