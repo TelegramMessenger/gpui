@@ -57,9 +57,10 @@ struct ResidentImageTile {
 #[derive(Default)]
 struct InactiveTextureGroup {
     has_active: bool,
+    has_inactive: bool,
     max_last_used_frame: u64,
-    tile_bytes_sum: usize,
-    inactive_keys: Vec<ImageTileKey>,
+    bytes: usize,
+    eviction_index: Option<usize>,
 }
 
 struct ImageOwner {
@@ -267,54 +268,59 @@ impl WindowImageAtlasCache {
             true
         });
 
-        if has_inactive {
-            let mut texture_groups = FxHashMap::<AtlasTextureId, InactiveTextureGroup>::default();
-            for (key, tile) in &self.resident_tiles {
-                let group = texture_groups.entry(tile.texture_id).or_default();
-                if tile.last_used_frame == current_frame {
-                    group.has_active = true;
-                } else {
-                    group.max_last_used_frame = group.max_last_used_frame.max(tile.last_used_frame);
-                    group.tile_bytes_sum = group.tile_bytes_sum.saturating_add(tile.bytes);
-                    group.inactive_keys.push(*key);
+        if !has_inactive {
+            return;
+        }
+        let mut texture_groups = FxHashMap::<AtlasTextureId, InactiveTextureGroup>::default();
+        for tile in self.resident_tiles.values() {
+            let group = texture_groups.entry(tile.texture_id).or_default();
+            if tile.last_used_frame == current_frame {
+                group.has_active = true;
+            } else {
+                group.has_inactive = true;
+                group.max_last_used_frame = group.max_last_used_frame.max(tile.last_used_frame);
+                group.bytes = group.bytes.saturating_add(tile.bytes);
+            }
+        }
+
+        let mut total_inactive_bytes = 0usize;
+        for (&texture_id, group) in &mut texture_groups {
+            if !group.has_active {
+                let bytes = sprite_atlas.texture_bytes(texture_id);
+                if bytes != 0 {
+                    group.bytes = bytes;
                 }
             }
+            total_inactive_bytes = total_inactive_bytes.saturating_add(group.bytes);
+        }
+        if total_inactive_bytes <= self.max_inactive_bytes {
+            return;
+        }
 
-            let mut total_inactive_bytes = 0usize;
-            let mut inactive_groups = Vec::new();
-            for (texture_id, group) in texture_groups {
-                if group.inactive_keys.is_empty() {
-                    continue;
-                }
-                let retained_bytes = if group.has_active {
-                    group.tile_bytes_sum
-                } else {
-                    match sprite_atlas.texture_bytes(texture_id) {
-                        0 => group.tile_bytes_sum,
-                        bytes => bytes,
-                    }
-                };
-                total_inactive_bytes = total_inactive_bytes.saturating_add(retained_bytes);
-                inactive_groups.push((
-                    group.max_last_used_frame,
-                    retained_bytes,
-                    group.inactive_keys,
-                ));
+        let mut evictions = texture_groups
+            .iter()
+            .filter(|(_, group)| group.has_inactive)
+            .map(|(&id, group)| (group.max_last_used_frame, id, Vec::new()))
+            .collect::<Vec<_>>();
+        evictions.sort_unstable_by_key(|(frame, _, _)| *frame);
+        for (index, (_, id, _)) in evictions.iter().enumerate() {
+            if total_inactive_bytes <= self.max_inactive_bytes {
+                break;
             }
-
-            if total_inactive_bytes > self.max_inactive_bytes {
-                inactive_groups.sort_unstable_by_key(|(last_used_frame, _, _)| *last_used_frame);
-                for (_, retained_bytes, keys) in inactive_groups {
-                    if total_inactive_bytes <= self.max_inactive_bytes {
-                        break;
-                    }
-                    for key in keys {
-                        if let Some(tile) = self.remove_tile(key) {
-                            sprite_atlas.remove(&AtlasKey::from(tile.params));
-                        }
-                    }
-                    total_inactive_bytes = total_inactive_bytes.saturating_sub(retained_bytes);
-                }
+            let group = texture_groups.get_mut(id).expect("group from this frame");
+            group.eviction_index = Some(index);
+            total_inactive_bytes = total_inactive_bytes.saturating_sub(group.bytes);
+        }
+        for (&key, tile) in &self.resident_tiles {
+            if tile.last_used_frame != current_frame
+                && let Some(index) = texture_groups[&tile.texture_id].eviction_index
+            {
+                evictions[index].2.push(key);
+            }
+        }
+        for key in evictions.into_iter().flat_map(|(_, _, keys)| keys) {
+            if let Some(tile) = self.remove_tile(key) {
+                sprite_atlas.remove(&AtlasKey::from(tile.params));
             }
         }
     }
@@ -1354,6 +1360,58 @@ mod tests {
     }
 
     #[test]
+    fn mixed_texture_charges_only_inactive_tiles_and_keeps_its_painted_tile() {
+        let atlas = FixedTextureBytesAtlas::new(4096);
+        let mut cache = super::WindowImageAtlasCache::new(2 * 8 * 8 * 4);
+        let images = std::array::from_fn::<_, 3, _>(|_| make_test_render_image(1, 8, 8));
+        let [a, b, active] = images
+            .each_ref()
+            .map(|image| atlas.record(&mut cache, image, 0));
+        cache.finish_frame(&atlas, &[a, b, active]);
+        cache.finish_frame(&atlas, &[active]);
+        assert_eq!(cache.resident_tiles.len(), 3);
+
+        cache.max_inactive_bytes -= 1;
+        cache.finish_frame(&atlas, &[active]);
+        assert_eq!(cache.resident_tiles.len(), 1);
+        assert!(cache.resident_tiles.contains_key(&active));
+        assert!(atlas.contains(&AtlasKey::from(cache.resident_tiles[&active].params)));
+        assert_eq!(atlas.keys.borrow().len(), 1);
+    }
+
+    #[test]
+    fn inactive_textures_are_evicted_together_by_their_most_recent_tile() {
+        let atlas = FixedTextureBytesAtlas::new(4096);
+        let mut cache = super::WindowImageAtlasCache::new(4096 + 8 * 8 * 4);
+        let images = std::array::from_fn::<_, 4, _>(|_| make_test_render_image(1, 8, 8));
+        let [a, b, c, d] =
+            [0, 1, 2, 3].map(|i| atlas.record(&mut cache, &images[i], (i / 2) as u32));
+        cache.finish_frame(&atlas, &[a, b, c, d]);
+        cache.finish_frame(&atlas, &[b, c, d]);
+        cache.finish_frame(&atlas, &[b]);
+        assert_eq!(cache.resident_tiles.len(), 4);
+        cache.finish_frame(&atlas, &[]);
+        assert_eq!(cache.resident_tiles.len(), 2);
+        assert!(cache.resident_tiles.contains_key(&a));
+        assert!(cache.resident_tiles.contains_key(&b));
+        assert_eq!(atlas.keys.borrow().len(), 2);
+    }
+
+    #[test]
+    fn unavailable_texture_size_falls_back_to_the_inactive_tile_bytes() {
+        let atlas = FixedTextureBytesAtlas::new(0);
+        let mut cache = super::WindowImageAtlasCache::new(8 * 8 * 4);
+        let image = make_test_render_image(1, 8, 8);
+        atlas.record(&mut cache, &image, 0);
+        cache.finish_frame(&atlas, &[]);
+        assert_eq!(cache.resident_tiles.len(), 1);
+        cache.max_inactive_bytes -= 1;
+        cache.finish_frame(&atlas, &[]);
+        assert!(cache.resident_tiles.is_empty());
+        assert!(atlas.keys.borrow().is_empty());
+    }
+
+    #[test]
     fn test_large_animated_frame_is_charged_for_its_whole_texture() {
         const TEXTURE_BYTES: usize = 4 * 1024 * 1024;
         let atlas = FixedTextureBytesAtlas::new(TEXTURE_BYTES);
@@ -1384,6 +1442,22 @@ mod tests {
     }
 
     impl FixedTextureBytesAtlas {
+        fn record(
+            &self,
+            cache: &mut super::WindowImageAtlasCache,
+            image: &Arc<RenderImage>,
+            texture_index: u32,
+        ) -> super::ImageTileKey {
+            let params = crate::RenderImageParams {
+                image_id: image.id,
+                frame_index: 0,
+            };
+            let key = super::ImageTileKey::Frame(params);
+            let tile = self.insert_image_on_texture(params, texture_index).unwrap();
+            cache.record_tile(image, key, params, self, tile);
+            key
+        }
+
         fn new(texture_bytes: usize) -> Self {
             Self {
                 texture_bytes,
