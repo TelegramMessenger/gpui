@@ -1,11 +1,17 @@
 use crate::register_action::generate_register_action;
 use proc_macro::TokenStream;
+use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Data, DeriveInput, LitStr, Path, Token, parse::ParseStream};
 
 pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(input as DeriveInput);
+    expand_action(input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
+fn expand_action(input: DeriveInput) -> syn::Result<TokenStream2> {
     let struct_name = &input.ident;
     let mut name_argument = None;
     let mut deprecated_aliases = Vec::new();
@@ -31,7 +37,17 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
                     }
                     meta.input.parse::<Token![=]>()?;
                     let lit: LitStr = meta.input.parse()?;
-                    name_argument = Some(lit.value());
+                    let name = lit.value();
+                    if name.contains("::") {
+                        return Err(syn::Error::new(
+                            lit.span(),
+                            format!(
+                                "`name = \"{name}\"` must not contain `::`, \
+                                also specify `namespace` instead"
+                            ),
+                        ));
+                    }
+                    name_argument = Some(name);
                 } else if meta.path.is_ident("namespace") {
                     if namespace.is_some() {
                         return Err(meta.error("'namespace' argument specified multiple times"));
@@ -41,7 +57,11 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
                     if path.leading_colon.is_some() {
                         return Err(meta.error("'namespace' must not have a leading `::`"));
                     }
-                    if path.segments.iter().any(|segment| !segment.arguments.is_none()) {
+                    if path
+                        .segments
+                        .iter()
+                        .any(|segment| !segment.arguments.is_none())
+                    {
                         return Err(meta.error("'namespace' must not have path arguments"));
                     }
                     let segments = path
@@ -83,15 +103,13 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
                     let lit: LitStr = meta.input.parse()?;
                     deprecated = Some(lit.value());
                 } else {
-                    return Err(meta.error(format!(
-                        "'{:?}' argument not recognized, expected \
-                        'namespace', 'no_json', 'no_register, 'deprecated_aliases', or 'deprecated'",
-                        meta.path
-                    )));
+                    return Err(meta.error(
+                        "argument not recognized, expected 'name', 'namespace', 'no_json', \
+                        'no_register', 'deprecated_aliases', or 'deprecated'",
+                    ));
                 }
                 Ok(())
-            })
-            .unwrap_or_else(|e| panic!("in #[action] attribute: {}", e));
+            })?;
         } else if attr.path().is_ident("doc") {
             use syn::{Expr::Lit, ExprLit, Lit::Str, Meta, MetaNameValue};
             if let Meta::NameValue(MetaNameValue {
@@ -112,13 +130,6 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
     }
 
     let name = name_argument.unwrap_or_else(|| struct_name.to_string());
-
-    if name.contains("::") {
-        panic!(
-            "in #[action] attribute: `name = \"{name}\"` must not contain `::`, \
-            also specify `namespace` instead"
-        );
-    }
 
     let full_name = if let Some(namespace) = namespace {
         format!("{namespace}::{name}")
@@ -169,7 +180,7 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
         generate_register_action(struct_name)
     };
 
-    TokenStream::from(quote! {
+    Ok(quote! {
         #registration
 
         impl ::gpui::Action for #struct_name {
@@ -218,4 +229,41 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_action;
+    use syn::parse_quote;
+
+    #[test]
+    fn wrong_arguments_are_reported_in_readable_errors() {
+        let error = |input| {
+            expand_action(input)
+                .expect_err("the argument is wrong")
+                .to_string()
+        };
+        assert_eq!(
+            error(parse_quote! {
+                #[action(namspace = editor)]
+                struct Paste;
+            }),
+            "argument not recognized, expected 'name', 'namespace', 'no_json', \
+            'no_register', 'deprecated_aliases', or 'deprecated'"
+        );
+        assert_eq!(
+            error(parse_quote! {
+                #[action(name = "editor::Paste")]
+                struct Paste;
+            }),
+            "`name = \"editor::Paste\"` must not contain `::`, also specify `namespace` instead"
+        );
+        assert_eq!(
+            error(parse_quote! {
+                #[action(no_json, no_json)]
+                struct Paste;
+            }),
+            "'no_json' argument specified multiple times"
+        );
+    }
 }
