@@ -344,11 +344,17 @@ fn parse_proxy_url(value: &str) -> Option<Url> {
     if value.is_empty() {
         return None;
     }
-    if value.contains("://") {
-        value.parse().ok()
+    let has_scheme_separator = value.split_once("://").is_some_and(|(prefix, _)| {
+        !prefix
+            .bytes()
+            .any(|byte| matches!(byte, b'/' | b'?' | b'#' | b':'))
+    });
+    let url: Url = if has_scheme_separator {
+        value.parse().ok()?
     } else {
-        format!("http://{value}").parse().ok()
-    }
+        format!("http://{value}").parse().ok()?
+    };
+    url.has_host().then_some(url)
 }
 
 pub fn read_no_proxy_from_env() -> Option<String> {
@@ -785,5 +791,119 @@ mod tests {
             });
             assert_eq!(no_proxy.as_deref(), expected, "{vars:?}");
         }
+    }
+
+    #[test]
+    fn parse_proxy_url_rejects_hostless_non_special_schemes() {
+        for (value, expected) in [
+            ("socks5://", None),
+            ("socks5h:///path", None),
+            ("socks4://", None),
+            ("file:///etc/hosts", None),
+            ("socks5://proxy.test:1080", Some("socks5://proxy.test:1080")),
+            ("http://proxy.test:3128", Some("http://proxy.test:3128/")),
+            ("proxy.test:3128", Some("http://proxy.test:3128/")),
+        ] {
+            assert_eq!(
+                parse_proxy_url(value).as_ref().map(Url::as_str),
+                expected,
+                "{value:?}"
+            );
+        }
+
+        let transport = Arc::new(BlockedHttpClient);
+        let env_proxy = read_proxy_from_env();
+        let client = HttpClientWithProxy::new(transport.clone(), Some("socks5://".into()));
+        assert_eq!(client.proxy(), env_proxy.as_ref());
+        let client =
+            HttpClientWithUrl::new(transport, "https://api.test", Some("socks5://".into()));
+        assert_eq!(client.proxy(), env_proxy.as_ref());
+    }
+
+    #[test]
+    fn proxy_from_vars_falls_back_past_hostless_and_invalid_proxy_values() {
+        let cases: [(&[(&str, &str)], Option<&str>); 4] = [
+            (
+                &[
+                    ("ALL_PROXY", "socks5://"),
+                    ("HTTPS_PROXY", "http://proxy.test:3128"),
+                ],
+                Some("http://proxy.test:3128/"),
+            ),
+            (
+                &[
+                    ("ALL_PROXY", "socks5h:///path"),
+                    ("all_proxy", "socks4://"),
+                    ("HTTPS_PROXY", "socks5://proxy.test:1080"),
+                ],
+                Some("socks5://proxy.test:1080"),
+            ),
+            (
+                &[
+                    ("ALL_PROXY", "user:p://w@proxy.test:3128"),
+                    ("HTTPS_PROXY", "http://proxy.test:3128"),
+                ],
+                Some("http://proxy.test:3128/"),
+            ),
+            (
+                &[
+                    ("ALL_PROXY", "socks5://"),
+                    (
+                        "HTTPS_PROXY",
+                        "proxy.test:3128/path?next=https://example.com",
+                    ),
+                ],
+                Some("http://proxy.test:3128/path?next=https://example.com"),
+            ),
+        ];
+        for (vars, expected) in cases {
+            let proxy = proxy_from_vars(|name| {
+                vars.iter()
+                    .find(|(var, _)| *var == name)
+                    .map(|(_, value)| value.to_string())
+            });
+            assert_eq!(proxy.as_ref().map(Url::as_str), expected, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn parse_proxy_url_handles_embedded_scheme_separators_and_malformed_schemes() {
+        for (value, expected) in [
+            (
+                "proxy.test:3128/path?next=https://example.com",
+                Some("http://proxy.test:3128/path?next=https://example.com"),
+            ),
+            (
+                "proxy.test/path?next=https://example.com",
+                Some("http://proxy.test/path?next=https://example.com"),
+            ),
+            (
+                "user:pass@proxy.test:3128/path?next=https://example.com",
+                Some("http://user:pass@proxy.test:3128/path?next=https://example.com"),
+            ),
+            ("user:p://w@proxy.test:3128", None),
+            ("http://user:p://w@proxy.test:3128", None),
+            ("http:p://w@proxy.test:3128", None),
+            (
+                "user:p%3A%2F%2Fw@proxy.test:3128",
+                Some("http://user:p%3A%2F%2Fw@proxy.test:3128/"),
+            ),
+            ("1http://proxy.test:3128", None),
+            ("http_bad://proxy.test:3128", None),
+        ] {
+            assert_eq!(
+                parse_proxy_url(value).as_ref().map(Url::as_str),
+                expected,
+                "{value:?}"
+            );
+        }
+
+        let transport = Arc::new(BlockedHttpClient);
+        let address = "proxy.test:3128/path?next=https://example.com";
+        let expected = Some("http://proxy.test:3128/path?next=https://example.com");
+        let client = HttpClientWithProxy::new(transport.clone(), Some(address.into()));
+        assert_eq!(client.proxy().map(Url::as_str), expected);
+        let client = HttpClientWithUrl::new(transport, "https://api.test", Some(address.into()));
+        assert_eq!(client.proxy().map(Url::as_str), expected);
     }
 }
