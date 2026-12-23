@@ -182,6 +182,20 @@ impl Window {
         self.focus.and_then(|id| cx.focus_handle_for_id(id))
     }
 
+    /// Whether the element being drawn with `handle` is focused or inside the focused element.
+    pub(crate) fn draws_within_focused(&self, handle: &FocusHandle, cx: &App) -> bool {
+        // Painting can see elements that the last frame did not have.
+        if self.invalidator.is_paint() {
+            self.focus.is_some_and(|focused| {
+                self.rendered_frame
+                    .dispatch_tree
+                    .active_path_contains_focus(focused)
+            })
+        } else {
+            handle.id.within_focused(self, cx)
+        }
+    }
+
     /// While focus-lost listeners are being dispatched, returns the closest ancestor of the
     /// previously focused element that can still receive focus, making it a suitable target
     /// for focus restoration. Returns `None` at all other times, or when no such ancestor exists.

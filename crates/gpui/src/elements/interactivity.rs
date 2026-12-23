@@ -3307,7 +3307,7 @@ impl Interactivity {
 
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             if let Some(in_focus_style) = self.in_focus_style.as_ref()
-                && focus_handle.within_focused(window, cx)
+                && window.draws_within_focused(focus_handle, cx)
             {
                 style.refine(in_focus_style);
             }
@@ -7142,6 +7142,65 @@ mod tests {
             .unwrap();
 
         assert_eq!(focused, Some(item_b.id));
+    }
+
+    #[gpui::test]
+    fn in_focus_styles_an_element_in_the_frame_it_appears(cx: &mut TestAppContext) {
+        struct Panel {
+            panel: FocusHandle,
+            row: FocusHandle,
+            show_row: bool,
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .track_focus(&self.panel)
+                    .size_full()
+                    .when(self.show_row, |panel| {
+                        panel.child(
+                            div()
+                                .track_focus(&self.row)
+                                .size(px(20.))
+                                .in_focus(|row| row.bg(crate::red())),
+                        )
+                    })
+            }
+        }
+
+        for focus_before_first_frame in [true, false] {
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                let panel = cx.focus_handle();
+                if focus_before_first_frame {
+                    window.focus(&panel, cx);
+                }
+                Panel {
+                    panel,
+                    row: cx.focus_handle(),
+                    show_row: focus_before_first_frame,
+                }
+            });
+            if !focus_before_first_frame {
+                view.update_in(cx, |view, window, cx| window.focus(&view.panel, cx));
+                cx.run_until_parked();
+                view.update(cx, |view, cx| {
+                    view.show_row = true;
+                    cx.notify();
+                });
+            }
+            cx.run_until_parked();
+
+            let red = crate::Background::from(crate::red());
+            cx.update(|window, _| {
+                assert!(
+                    window
+                        .painted_quads()
+                        .iter()
+                        .any(|quad| quad.background == red),
+                    "focus_before_first_frame: {focus_before_first_frame}"
+                );
+            });
+        }
     }
 
     #[gpui::test]

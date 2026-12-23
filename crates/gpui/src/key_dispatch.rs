@@ -665,6 +665,13 @@ impl DispatchTree {
         std::iter::once(child).chain(ancestors)
     }
 
+    /// Whether the element being drawn, or one of its ancestors, tracks `focus_id`.
+    pub(crate) fn active_path_contains_focus(&self, focus_id: FocusId) -> bool {
+        self.node_stack
+            .iter()
+            .any(|node_id| self.nodes[node_id.0].focus_id == Some(focus_id))
+    }
+
     pub(crate) fn focus_contains(&self, parent: FocusId, child: FocusId) -> bool {
         if parent == child {
             return true;
