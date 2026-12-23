@@ -5494,15 +5494,15 @@ impl Window {
             // It's possible for an element to have an active tooltip while not being painted (e.g.
             // via the `visible_on_hover` method). Since mouse listeners are not active in this
             // case, instead update the tooltip's visibility here.
+            let layout_origin = tooltip_bounds.origin;
+            tooltip_bounds.origin = self.pixel_snap_point(layout_origin);
             let is_visible =
                 (tooltip_request.tooltip.check_visible_and_update)(tooltip_bounds, self, cx);
             if !is_visible {
                 continue;
             }
 
-            self.with_absolute_element_offset(tooltip_bounds.origin, |window| {
-                element.prepaint(window, cx)
-            });
+            self.with_absolute_element_offset(layout_origin, |window| element.prepaint(window, cx));
 
             self.tooltip_bounds = Some(TooltipBounds {
                 id: tooltip_request.id,
@@ -8520,8 +8520,9 @@ impl Window {
         let Some((touch_id, duration)) = self.touch_gestures.pending_long_press(now) else {
             return;
         };
+        let timer = cx.background_executor().timer(duration);
         self.long_press_timer = Some(self.spawn(cx, async move |cx| {
-            cx.background_executor.timer(duration).await;
+            timer.await;
             cx.update(move |window, cx| {
                 window.long_press_timer.take();
                 if let Some(gesture) = window.touch_gestures.offer_long_press(touch_id) {
@@ -9041,8 +9042,9 @@ impl Window {
 
     fn start_pending_input_timeout(&self, remaining: Duration, cx: &App) -> (Instant, Task<()>) {
         let started_at = cx.background_executor().now();
+        let timer = cx.background_executor().timer(remaining);
         let task = self.spawn(cx, async move |cx| {
-            cx.background_executor.timer(remaining).await;
+            timer.await;
             cx.update(move |window, cx| window.flush_pending_input(cx))
                 .with_context(|| {
                     format!(
@@ -15668,6 +15670,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn long_press_deadline_does_not_wait_for_the_first_task_poll(cx: &mut TestAppContext) {
+        let phases = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let phases = phases.clone();
+            move |_, _| LongPressListener {
+                phases,
+                response: LongPressResponse::PreventDefault,
+            }
+        });
+        cx.run_until_parked();
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.0);
+
+        let clock = cx
+            .executor()
+            .as_ref()
+            .scheduler()
+            .as_test()
+            .expect("тестовый планировщик")
+            .clock();
+        clock.advance(Duration::from_millis(250));
+        cx.run_until_parked();
+        assert!(phases.borrow().is_empty());
+
+        clock.advance(Duration::from_millis(250));
+        cx.run_until_parked();
+        assert_eq!(phases.borrow().as_slice(), [TouchPhase::Started]);
+    }
+
+    #[gpui::test]
     fn stale_long_press_timer_cannot_affect_replacement_touch(cx: &mut TestAppContext) {
         let phases = Rc::new(RefCell::new(Vec::new()));
         let window = cx.add_window({
@@ -16063,6 +16094,43 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[gpui::test]
+    fn hovering_the_snapped_tooltip_edge_keeps_it_open(cx: &mut TestAppContext) {
+        let (_, ref mut cx) = cx.add_window_view(|_, _| {
+            FnView(Box::new(|_, _| {
+                div()
+                    .id("hover-target")
+                    .size(px(50.))
+                    .hoverable_tooltip(|_, cx| {
+                        fn_view(cx, |_, _| {
+                            div()
+                                .size(px(100.))
+                                .debug_selector(|| "tooltip".into())
+                                .into_any_element()
+                        })
+                        .into()
+                    })
+                    .into_any_element()
+            }))
+        });
+        cx.update(|window, _| window.set_scale_factor(1.5));
+        cx.simulate_mouse_move(point(px(40.), px(40.)), None, crate::Modifiers::default());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = cx.debug_bounds("tooltip").unwrap();
+
+        cx.simulate_mouse_move(
+            point(bounds.left(), px(80.)),
+            None,
+            crate::Modifiers::default(),
+        );
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(cx.debug_bounds("tooltip"), Some(bounds));
     }
 
     #[gpui::test]

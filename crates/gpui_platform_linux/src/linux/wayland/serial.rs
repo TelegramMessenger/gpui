@@ -87,10 +87,13 @@ impl SerialTracker {
         self.serials.get(&kind).copied().unwrap_or(Serial(0))
     }
 
+    /// Presses are ordered by arrival. A serial can wrap to zero.
+    pub(super) fn latest_press_serial(&self) -> Option<Serial> {
+        self.latest_press.as_ref().map(|press| press.serial)
+    }
+
     pub(super) fn selection_serial(&self) -> Option<SelectionSerial> {
-        self.latest_press
-            .as_ref()
-            .map(|press| SelectionSerial(press.serial))
+        self.latest_press_serial().map(SelectionSerial)
     }
 
     /// Returns the latest press if a still-alive surface had focus when it arrived.
@@ -165,5 +168,17 @@ mod tests {
         serial_tracker.update(SerialKind::KeyPress, 0);
 
         assert_eq!(raw_selection_serial(&serial_tracker), Some(0));
+    }
+
+    #[test]
+    fn popup_grab_follows_press_order_across_serial_rollover() {
+        let mut tracker = SerialTracker::new();
+        assert_eq!(tracker.latest_press_serial(), None);
+        tracker.update(SerialKind::KeyPress, u32::MAX);
+        tracker.update(SerialKind::MousePress, 0);
+        tracker.update(SerialKind::MouseEnter, 1);
+        assert_eq!(tracker.latest_press_serial(), Some(Serial(0)));
+        tracker.update(SerialKind::KeyPress, 2);
+        assert_eq!(tracker.latest_press_serial(), Some(Serial(2)));
     }
 }

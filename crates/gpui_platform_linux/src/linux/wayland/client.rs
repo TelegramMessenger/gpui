@@ -1709,15 +1709,12 @@ impl WaylandConnection {
                 // A popup grab must reference a press event or the compositor declines it and
                 // immediately dismisses the popup, so use the most recent press serial, or no
                 // grab before any press.
-                let popup_grab = options.grab.then(|| {
-                    let serial = state
-                        .serial_tracker
-                        .get(SerialKind::MousePress)
-                        .as_raw()
-                        .max(state.serial_tracker.get(SerialKind::KeyPress).as_raw());
-                    (serial != 0).then(|| (serial, state.wl_seat.clone()))
-                });
-                (Some(parent), popup_grab.flatten())
+                let popup_grab = state
+                    .serial_tracker
+                    .latest_press_serial()
+                    .filter(|_| options.grab)
+                    .map(|serial| (serial.as_raw(), state.wl_seat.clone()));
+                (Some(parent), popup_grab)
             }
             _ => {
                 let parent = state
