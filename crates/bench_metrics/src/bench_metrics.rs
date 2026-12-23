@@ -1472,8 +1472,18 @@ impl BenchMeasurement {
     /// Names the primary so ratios can refer to it, e.g. `named("cycles")`
     /// then `with_ratio("IPC", "instructions", "cycles")`. The primary is not
     /// itself reported as a secondary; Criterion already reports it.
+    /// Ratios that refer to the primary keep tracking it after a rename.
     pub fn named(mut self, name: &'static str) -> Self {
-        self.secondaries_mut().primary_name = name;
+        let secondaries = self.secondaries_mut();
+        for ratio in &mut secondaries.ratios {
+            if ratio.numerator == secondaries.primary_name {
+                ratio.numerator = name;
+            }
+            if ratio.denominator == secondaries.primary_name {
+                ratio.denominator = name;
+            }
+        }
+        secondaries.primary_name = name;
         self
     }
 
@@ -1497,7 +1507,7 @@ impl BenchMeasurement {
         self
     }
 
-    /// Adds `name` to reports as the ratio of two secondaries' totals over
+    /// Adds `name` to reports as the ratio of two measurement totals over
     /// each sample, e.g. `with_ratio("IPC", "instructions", "cycles")`.
     /// Unknown names are reported as unavailable rather than failing, so a
     /// ratio can be declared even when one input was skipped on this machine.
@@ -2268,6 +2278,27 @@ mod tests {
             "secondary 11 per iteration over primary 1 per iteration: {per_primary:?}"
         );
         assert!(values("unavailable ratio").is_none());
+    }
+
+    #[test]
+    fn renaming_primary_preserves_existing_ratios() {
+        let instructions = Arc::new(AtomicU64::new(0));
+        let cycles = Arc::new(AtomicU64::new(0));
+        let measurement = BenchMeasurement::new(FakeCounter::new(instructions.clone()))
+            .named("instructions")
+            .with_secondary("cycles", FakeCounter::new(cycles.clone()))
+            .with_ratio("IPC", "instructions", "cycles")
+            .with_ratio("CPI", "cycles", "instructions")
+            .named("work");
+        measurement.start();
+        instructions.fetch_add(8, Ordering::SeqCst);
+        cycles.fetch_add(4, Ordering::SeqCst);
+        measurement.end(());
+
+        let report = MetricReport::new();
+        report.record_sample(1);
+        assert_eq!(report.values("IPC"), Some(vec![2.0]));
+        assert_eq!(report.values("CPI"), Some(vec![0.5]));
     }
 
     #[test]
