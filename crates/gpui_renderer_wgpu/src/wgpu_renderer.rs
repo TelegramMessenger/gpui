@@ -97,29 +97,6 @@ struct DepthTexture {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct PodBounds {
-    origin: [f32; 2],
-    size: [f32; 2],
-}
-
-impl From<Bounds<ScaledPixels>> for PodBounds {
-    fn from(bounds: Bounds<ScaledPixels>) -> Self {
-        Self {
-            origin: [bounds.origin.x.0, bounds.origin.y.0],
-            size: [bounds.size.width.0, bounds.size.height.0],
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct SurfaceParams {
-    bounds: PodBounds,
-    content_mask: PodBounds,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
 struct GammaParams {
     gamma_ratios: [f32; 4],
     grayscale_enhanced_contrast: f32,
@@ -140,22 +117,77 @@ pub struct WgpuSurfaceConfig {
     pub preferred_present_mode: Option<wgpu::PresentMode>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PipelineMask(u16);
+
+impl PipelineMask {
+    const EMPTY: Self = Self(0);
+    const QUADS: Self = Self(1 << 0);
+    const OPAQUE_QUADS: Self = Self(1 << 1);
+    const CLEAR_OPAQUE: Self = Self(1 << 2);
+    const CLEAR_TRANSPARENT: Self = Self(1 << 3);
+    const SHADOWS: Self = Self(1 << 4);
+    const PATH_TILES: Self = Self(1 << 5);
+    const UNDERLINES: Self = Self(1 << 6);
+    const MONO_SPRITES: Self = Self(1 << 7);
+    const SUBPIXEL_SPRITES: Self = Self(1 << 8);
+    const POLY_SPRITES: Self = Self(1 << 9);
+
+    const MAIN_SHADERS: Self = Self(
+        Self::QUADS.0
+            | Self::OPAQUE_QUADS.0
+            | Self::SHADOWS.0
+            | Self::PATH_TILES.0
+            | Self::UNDERLINES.0
+            | Self::MONO_SPRITES.0
+            | Self::POLY_SPRITES.0,
+    );
+    const CLEAR_SHADERS: Self = Self(Self::CLEAR_OPAQUE.0 | Self::CLEAR_TRANSPARENT.0);
+
+    const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    #[cfg(test)]
+    const fn count(self) -> u32 {
+        self.0.count_ones()
+    }
+}
+
 struct WgpuPipelines {
-    quads: wgpu::RenderPipeline,
-    opaque_quads: wgpu::RenderPipeline,
-    clear_opaque: wgpu::RenderPipeline,
-    clear_transparent: wgpu::RenderPipeline,
-    shadows: wgpu::RenderPipeline,
-    path_tiles: wgpu::RenderPipeline,
-    underlines: wgpu::RenderPipeline,
-    mono_sprites: wgpu::RenderPipeline,
+    quads: Option<wgpu::RenderPipeline>,
+    opaque_quads: Option<wgpu::RenderPipeline>,
+    clear_opaque: Option<wgpu::RenderPipeline>,
+    clear_transparent: Option<wgpu::RenderPipeline>,
+    shadows: Option<wgpu::RenderPipeline>,
+    path_tiles: Option<wgpu::RenderPipeline>,
+    underlines: Option<wgpu::RenderPipeline>,
+    mono_sprites: Option<wgpu::RenderPipeline>,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
-    poly_sprites: wgpu::RenderPipeline,
-    #[allow(dead_code)]
-    surfaces: wgpu::RenderPipeline,
+    poly_sprites: Option<wgpu::RenderPipeline>,
+    compiled: PipelineMask,
+    surface_format: wgpu::TextureFormat,
     premultiplied_alpha: bool,
     alpha_mode: wgpu::CompositeAlphaMode,
     depth_format: wgpu::TextureFormat,
+    dual_source_blending: bool,
+    uses_texture_instance_data: bool,
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -199,7 +231,6 @@ struct WgpuBindGroupLayouts {
     instances: wgpu::BindGroupLayout,
     path_tiles: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
-    surfaces: wgpu::BindGroupLayout,
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -355,6 +386,8 @@ struct WgpuRendererCore {
     peak_low_instance_bytes: u64,
     #[cfg(test)]
     instance_data_reallocations: u64,
+    #[cfg(test)]
+    pipeline_compilations: u64,
     uses_texture_instance_data: bool,
     rendering_params: RenderingParameters,
     is_bgr: bool,
@@ -579,6 +612,19 @@ impl WgpuRenderer {
         Self::new_internal(None, context, surface, config, false, None, atlas)
     }
 
+    /// Returns the desired swapchain latency for `device_type`.
+    ///
+    /// On a CPU software adapter the processor finishes each frame before
+    /// presenting, so a third swapchain image only adds memory without hiding
+    /// GPU work.
+    fn desired_maximum_frame_latency(device_type: wgpu::DeviceType) -> u32 {
+        if device_type == wgpu::DeviceType::Cpu {
+            1
+        } else {
+            2
+        }
+    }
+
     /// Returns the surface configuration for `config`, along with the transparent and
     /// opaque alpha modes that the surface supports.
     pub(crate) fn surface_configuration(
@@ -666,7 +712,9 @@ impl WgpuRenderer {
                 .preferred_present_mode
                 .filter(|mode| surface_caps.present_modes.contains(mode))
                 .unwrap_or(wgpu::PresentMode::Fifo),
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: Self::desired_maximum_frame_latency(
+                adapter.get_info().device_type,
+            ),
             alpha_mode,
             view_formats: formats.view_formats(),
         };
@@ -822,56 +870,11 @@ impl WgpuRendererCore {
             ],
         });
 
-        let surfaces = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("surfaces_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(
-                            std::mem::size_of::<SurfaceParams>() as u64
-                        ),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
         WgpuBindGroupLayouts {
             globals,
             instances,
             path_tiles,
             texture,
-            surfaces,
         }
     }
 
@@ -925,13 +928,32 @@ impl WgpuRendererCore {
 
     fn create_pipelines(
         device: &wgpu::Device,
-        layouts: &WgpuBindGroupLayouts,
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
         depth_format: wgpu::TextureFormat,
         dual_source_blending: bool,
         uses_texture_instance_data: bool,
     ) -> WgpuPipelines {
+        WgpuPipelines::new(
+            device,
+            surface_format,
+            alpha_mode,
+            depth_format,
+            dual_source_blending,
+            uses_texture_instance_data,
+        )
+    }
+}
+
+impl WgpuPipelines {
+    fn new(
+        device: &wgpu::Device,
+        surface_format: wgpu::TextureFormat,
+        alpha_mode: wgpu::CompositeAlphaMode,
+        depth_format: wgpu::TextureFormat,
+        dual_source_blending: bool,
+        uses_texture_instance_data: bool,
+    ) -> Self {
         // Diagnostic guard: verify the device actually has
         // DUAL_SOURCE_BLENDING. We have a crash report (ZED-5G1) where a
         // feature mismatch caused a wgpu-hal abort, but we haven't
@@ -952,39 +974,93 @@ impl WgpuRendererCore {
                 device.features(),
             );
         }
-        let dual_source_blending = dual_source_blending && device_has_feature;
 
-        let (shader_source, subpixel_shader_source) = if uses_texture_instance_data {
-            (WEBGL_SHADERS, SUBPIXEL_WEBGL_SHADERS)
-        } else {
-            (STORAGE_BUFFER_SHADERS, SUBPIXEL_STORAGE_BUFFER_SHADERS)
-        };
-        let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gpui_shaders"),
-            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-        });
+        Self {
+            quads: None,
+            opaque_quads: None,
+            clear_opaque: None,
+            clear_transparent: None,
+            shadows: None,
+            path_tiles: None,
+            underlines: None,
+            mono_sprites: None,
+            subpixel_sprites: None,
+            poly_sprites: None,
+            compiled: PipelineMask::EMPTY,
+            surface_format,
+            premultiplied_alpha: alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+            alpha_mode,
+            depth_format,
+            dual_source_blending: dual_source_blending && device_has_feature,
+            uses_texture_instance_data,
+        }
+    }
 
-        let subpixel_shader_module = if dual_source_blending {
-            Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("gpui_subpixel_shaders"),
-                source: wgpu::ShaderSource::Wgsl(subpixel_shader_source.into()),
-            }))
-        } else {
-            None
-        };
+    fn needed_for_frame(
+        &self,
+        scene: &Scene,
+        has_path_tiles: bool,
+        has_scissor: bool,
+        clear_color: wgpu::Color,
+    ) -> PipelineMask {
+        let mut needed = PipelineMask::EMPTY;
+        if has_scissor {
+            needed = needed.union(if clear_color.a >= 1.0 {
+                PipelineMask::CLEAR_OPAQUE
+            } else {
+                PipelineMask::CLEAR_TRANSPARENT
+            });
+        }
+        if !scene.quads.is_empty() {
+            needed = needed.union(PipelineMask::OPAQUE_QUADS.union(PipelineMask::QUADS));
+        }
+        if !scene.shadows.is_empty() {
+            needed = needed.union(PipelineMask::SHADOWS);
+        }
+        if has_path_tiles {
+            needed = needed.union(PipelineMask::PATH_TILES);
+        }
+        if !scene.underlines.is_empty() {
+            needed = needed.union(PipelineMask::UNDERLINES);
+        }
+        if !scene.monochrome_sprites.is_empty() {
+            needed = needed.union(PipelineMask::MONO_SPRITES);
+        }
+        if !scene.subpixel_sprites.is_empty() {
+            needed = needed.union(if self.dual_source_blending {
+                PipelineMask::SUBPIXEL_SPRITES
+            } else {
+                PipelineMask::MONO_SPRITES
+            });
+        }
+        if !scene.polychrome_sprites.is_empty() {
+            needed = needed.union(PipelineMask::POLY_SPRITES);
+        }
+        needed
+    }
 
-        let premultiplied_alpha = alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
-        let blend_mode = if premultiplied_alpha {
+    fn ensure(
+        &mut self,
+        device: &wgpu::Device,
+        layouts: &WgpuBindGroupLayouts,
+        needed: PipelineMask,
+    ) -> u64 {
+        let missing = needed.without(self.compiled);
+        if missing.is_empty() {
+            return 0;
+        }
+
+        let blend_mode = if self.premultiplied_alpha {
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
         } else {
             wgpu::BlendState::ALPHA_BLENDING
         };
-
         let color_target = wgpu::ColorTargetState {
-            format: surface_format,
+            format: self.surface_format,
             blend: Some(blend_mode),
             write_mask: wgpu::ColorWrites::ALL,
         };
+        let depth_format = self.depth_format;
 
         let create_pipeline = |name: &str,
                                vs_entry: &str,
@@ -1041,89 +1117,147 @@ impl WgpuRendererCore {
             })
         };
 
-        let quads = create_pipeline(
-            "quads",
-            "vs_quad",
-            "fs_quad",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
+        let mut compiled_count = 0u64;
 
-        let opaque_quads = create_pipeline(
-            "opaque_quads",
-            "vs_opaque_quad",
-            "fs_opaque_quad",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(wgpu::ColorTargetState {
-                format: surface_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            true,
-            &shader_module,
-        );
+        if missing.intersects(PipelineMask::MAIN_SHADERS) {
+            let shader_source = if self.uses_texture_instance_data {
+                WEBGL_SHADERS
+            } else {
+                STORAGE_BUFFER_SHADERS
+            };
+            let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui_shaders"),
+                source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+            });
 
-        let shadows = create_pipeline(
-            "shadows",
-            "vs_shadow",
-            "fs_shadow",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
+            if missing.contains(PipelineMask::QUADS) {
+                self.quads = Some(create_pipeline(
+                    "quads",
+                    "vs_quad",
+                    "fs_quad",
+                    &layouts.globals,
+                    &layouts.instances,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target.clone())],
+                    false,
+                    &shader_module,
+                ));
+                self.compiled = self.compiled.union(PipelineMask::QUADS);
+                compiled_count += 1;
+            }
+            if missing.contains(PipelineMask::OPAQUE_QUADS) {
+                self.opaque_quads = Some(create_pipeline(
+                    "opaque_quads",
+                    "vs_opaque_quad",
+                    "fs_opaque_quad",
+                    &layouts.globals,
+                    &layouts.instances,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(wgpu::ColorTargetState {
+                        format: self.surface_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    true,
+                    &shader_module,
+                ));
+                self.compiled = self.compiled.union(PipelineMask::OPAQUE_QUADS);
+                compiled_count += 1;
+            }
+            if missing.contains(PipelineMask::SHADOWS) {
+                self.shadows = Some(create_pipeline(
+                    "shadows",
+                    "vs_shadow",
+                    "fs_shadow",
+                    &layouts.globals,
+                    &layouts.instances,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target.clone())],
+                    false,
+                    &shader_module,
+                ));
+                self.compiled = self.compiled.union(PipelineMask::SHADOWS);
+                compiled_count += 1;
+            }
+            if missing.contains(PipelineMask::PATH_TILES) {
+                self.path_tiles = Some(create_pipeline(
+                    "path_tiles",
+                    "vs_path_tile",
+                    "fs_path_tile",
+                    &layouts.globals,
+                    &layouts.path_tiles,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target.clone())],
+                    false,
+                    &shader_module,
+                ));
+                self.compiled = self.compiled.union(PipelineMask::PATH_TILES);
+                compiled_count += 1;
+            }
+            if missing.contains(PipelineMask::UNDERLINES) {
+                self.underlines = Some(create_pipeline(
+                    "underlines",
+                    "vs_underline",
+                    "fs_underline",
+                    &layouts.globals,
+                    &layouts.instances,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target.clone())],
+                    false,
+                    &shader_module,
+                ));
+                self.compiled = self.compiled.union(PipelineMask::UNDERLINES);
+                compiled_count += 1;
+            }
+            if missing.contains(PipelineMask::MONO_SPRITES) {
+                self.mono_sprites = Some(create_pipeline(
+                    "mono_sprites",
+                    "vs_mono_sprite",
+                    "fs_mono_sprite",
+                    &layouts.globals,
+                    &layouts.instances,
+                    Some(&layouts.texture),
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target.clone())],
+                    false,
+                    &shader_module,
+                ));
+                self.compiled = self.compiled.union(PipelineMask::MONO_SPRITES);
+                compiled_count += 1;
+            }
+            if missing.contains(PipelineMask::POLY_SPRITES) {
+                self.poly_sprites = Some(create_pipeline(
+                    "poly_sprites",
+                    "vs_poly_sprite",
+                    "fs_poly_sprite",
+                    &layouts.globals,
+                    &layouts.instances,
+                    Some(&layouts.texture),
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target)],
+                    false,
+                    &shader_module,
+                ));
+                self.compiled = self.compiled.union(PipelineMask::POLY_SPRITES);
+                compiled_count += 1;
+            }
+        }
 
-        let path_tiles = create_pipeline(
-            "path_tiles",
-            "vs_path_tile",
-            "fs_path_tile",
-            &layouts.globals,
-            &layouts.path_tiles,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let underlines = create_pipeline(
-            "underlines",
-            "vs_underline",
-            "fs_underline",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let mono_sprites = create_pipeline(
-            "mono_sprites",
-            "vs_mono_sprite",
-            "fs_mono_sprite",
-            &layouts.globals,
-            &layouts.instances,
-            Some(&layouts.texture),
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let subpixel_sprites = if let Some(subpixel_module) = &subpixel_shader_module {
+        if missing.contains(PipelineMask::SUBPIXEL_SPRITES) && self.dual_source_blending {
+            let subpixel_shader_source = if self.uses_texture_instance_data {
+                SUBPIXEL_WEBGL_SHADERS
+            } else {
+                SUBPIXEL_STORAGE_BUFFER_SHADERS
+            };
+            let subpixel_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui_subpixel_shaders"),
+                source: wgpu::ShaderSource::Wgsl(subpixel_shader_source.into()),
+            });
             let subpixel_blend = wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::Src1,
@@ -1136,8 +1270,7 @@ impl WgpuRendererCore {
                     operation: wgpu::BlendOperation::Add,
                 },
             };
-
-            Some(create_pipeline(
+            self.subpixel_sprites = Some(create_pipeline(
                 "subpixel_sprites",
                 "vs_mono_sprite",
                 "fs_subpixel_sprite",
@@ -1146,128 +1279,98 @@ impl WgpuRendererCore {
                 Some(&layouts.texture),
                 wgpu::PrimitiveTopology::TriangleStrip,
                 &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
+                    format: self.surface_format,
                     blend: Some(subpixel_blend),
                     write_mask: wgpu::ColorWrites::COLOR,
                 })],
                 false,
-                subpixel_module,
-            ))
-        } else {
-            None
-        };
-
-        let poly_sprites = create_pipeline(
-            "poly_sprites",
-            "vs_poly_sprite",
-            "fs_poly_sprite",
-            &layouts.globals,
-            &layouts.instances,
-            Some(&layouts.texture),
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let surfaces = create_pipeline(
-            "surfaces",
-            "vs_surface",
-            "fs_surface",
-            &layouts.globals,
-            &layouts.surfaces,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target)],
-            false,
-            &shader_module,
-        );
-
-        let clear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gpui_clear_rect_shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                "
-                @vertex
-                fn vs_clear(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4<f32> {
-                    let x = select(-1.0, 1.0, (vertex_index & 1u) != 0u);
-                    let y = select(-1.0, 1.0, (vertex_index & 2u) != 0u);
-                    return vec4<f32>(x, y, 0.0, 1.0);
-                }
-
-                @fragment
-                fn fs_clear_opaque() -> @location(0) vec4<f32> {
-                    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-                }
-
-                @fragment
-                fn fs_clear_transparent() -> @location(0) vec4<f32> {
-                    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-                }
-                "
-                .into(),
-            ),
-        });
-        let clear_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("clear_rect_layout"),
-            bind_group_layouts: &[],
-            immediate_size: 0,
-        });
-        let clear_target = wgpu::ColorTargetState {
-            format: surface_format,
-            blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
-        };
-        let make_clear = |label: &str, entry_point: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&clear_layout),
-                vertex: wgpu::VertexState {
-                    module: &clear_shader,
-                    entry_point: Some("vs_clear"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &clear_shader,
-                    entry_point: Some(entry_point),
-                    targets: &[Some(clear_target.clone())],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_format,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let clear_opaque = make_clear("clear_rect_opaque", "fs_clear_opaque");
-        let clear_transparent = make_clear("clear_rect_transparent", "fs_clear_transparent");
-
-        WgpuPipelines {
-            quads,
-            opaque_quads,
-            clear_opaque,
-            clear_transparent,
-            shadows,
-            path_tiles,
-            underlines,
-            mono_sprites,
-            subpixel_sprites,
-            poly_sprites,
-            surfaces,
-            premultiplied_alpha,
-            alpha_mode,
-            depth_format,
+                &subpixel_module,
+            ));
+            self.compiled = self.compiled.union(PipelineMask::SUBPIXEL_SPRITES);
+            compiled_count += 1;
         }
+
+        if missing.intersects(PipelineMask::CLEAR_SHADERS) {
+            let clear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui_clear_rect_shader"),
+                source: wgpu::ShaderSource::Wgsl(
+                    "
+                    @vertex
+                    fn vs_clear(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4<f32> {
+                        let x = select(-1.0, 1.0, (vertex_index & 1u) != 0u);
+                        let y = select(-1.0, 1.0, (vertex_index & 2u) != 0u);
+                        return vec4<f32>(x, y, 0.0, 1.0);
+                    }
+
+                    @fragment
+                    fn fs_clear_opaque() -> @location(0) vec4<f32> {
+                        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                    }
+
+                    @fragment
+                    fn fs_clear_transparent() -> @location(0) vec4<f32> {
+                        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+                    }
+                    "
+                    .into(),
+                ),
+            });
+            let clear_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("clear_rect_layout"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            });
+            let clear_target = wgpu::ColorTargetState {
+                format: self.surface_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            };
+            let make_clear = |label: &str, entry_point: &str| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&clear_layout),
+                    vertex: wgpu::VertexState {
+                        module: &clear_shader,
+                        entry_point: Some("vs_clear"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &clear_shader,
+                        entry_point: Some(entry_point),
+                        targets: &[Some(clear_target.clone())],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: depth_format,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::Always),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            if missing.contains(PipelineMask::CLEAR_OPAQUE) {
+                self.clear_opaque = Some(make_clear("clear_rect_opaque", "fs_clear_opaque"));
+                self.compiled = self.compiled.union(PipelineMask::CLEAR_OPAQUE);
+                compiled_count += 1;
+            }
+            if missing.contains(PipelineMask::CLEAR_TRANSPARENT) {
+                self.clear_transparent =
+                    Some(make_clear("clear_rect_transparent", "fs_clear_transparent"));
+                self.compiled = self.compiled.union(PipelineMask::CLEAR_TRANSPARENT);
+                compiled_count += 1;
+            }
+        }
+
+        compiled_count
     }
 }
 
@@ -1291,11 +1394,18 @@ impl WgpuRenderer {
                 width, height, self.max_texture_size, clamped_width, clamped_height
             );
         }
+        let new_width = clamped_width.max(1);
+        let new_height = clamped_height.max(1);
+        let size_changed =
+            new_width != self.surface_config.width || new_height != self.surface_config.height;
         self.shown = None;
-        self.surface_config.width = clamped_width.max(1);
-        self.surface_config.height = clamped_height.max(1);
+        self.surface_config.width = new_width;
+        self.surface_config.height = new_height;
 
-        if let RendererState::Ready { surface, core } = &self.state {
+        if let RendererState::Ready { surface, core } = &mut self.state {
+            if size_changed {
+                core.depth_texture = None;
+            }
             surface.configure(&core.resources.device, &self.surface_config);
         }
     }
@@ -1492,7 +1602,6 @@ impl WgpuRendererCore {
             Self::create_bind_group_layouts(&device, uses_texture_instance_data);
         let pipelines = Self::create_pipelines(
             &device,
-            &bind_group_layouts,
             target_format,
             alpha_mode,
             DEPTH16_FORMAT,
@@ -1602,6 +1711,8 @@ impl WgpuRendererCore {
             peak_low_instance_bytes: 0,
             #[cfg(test)]
             instance_data_reallocations: 0,
+            #[cfg(test)]
+            pipeline_compilations: 0,
             uses_texture_instance_data,
             rendering_params,
             is_bgr: false,
@@ -1641,7 +1752,6 @@ impl WgpuRendererCore {
         self.target_format = surface_format;
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
-            &self.resources.bind_group_layouts,
             surface_format,
             alpha_mode,
             depth_format,
@@ -1852,6 +1962,26 @@ impl WgpuRendererCore {
             });
         let damage_rect = scissor.map(DamageRect::from_scissor);
 
+        let needed_pipelines = self.resources.pipelines.needed_for_frame(
+            scene,
+            instance_bindings.path_tiles.tiles.bind_group.is_some(),
+            scissor.is_some(),
+            clear_color,
+        );
+        let compiled_pipelines = self.resources.pipelines.ensure(
+            &self.resources.device,
+            &self.resources.bind_group_layouts,
+            needed_pipelines,
+        );
+        #[cfg(test)]
+        {
+            self.pipeline_compilations = self
+                .pipeline_compilations
+                .saturating_add(compiled_pipelines);
+        }
+        #[cfg(not(test))]
+        let _ = compiled_pipelines;
+
         {
             let color_load = if scissor.is_some() {
                 wgpu::LoadOp::Load
@@ -1868,9 +1998,17 @@ impl WgpuRendererCore {
             if let Some((x, y, w, h)) = scissor {
                 pass.set_scissor_rect(x, y, w, h);
                 let pipeline = if clear_color.a >= 1.0 {
-                    &self.resources().pipelines.clear_opaque
+                    self.resources()
+                        .pipelines
+                        .clear_opaque
+                        .as_ref()
+                        .expect("clear_opaque pipeline compiled")
                 } else {
-                    &self.resources().pipelines.clear_transparent
+                    self.resources()
+                        .pipelines
+                        .clear_transparent
+                        .as_ref()
+                        .expect("clear_transparent pipeline compiled")
                 };
                 pass.set_pipeline(pipeline);
                 pass.draw(0..4, 0..1);
@@ -1913,9 +2051,16 @@ impl WgpuRendererCore {
                 match batch {
                     PrimitiveBatch::Quads(range) => {
                         quad_cursor += range.len() as u32;
+                        if range.is_empty() {
+                            continue;
+                        }
                         self.draw_instances_visible(
                             &instance_bindings.quads,
-                            &self.resources().pipelines.quads,
+                            self.resources()
+                                .pipelines
+                                .quads
+                                .as_ref()
+                                .expect("quads pipeline compiled"),
                             &scene.quads,
                             range,
                             damage_rect,
@@ -1929,21 +2074,30 @@ impl WgpuRendererCore {
                             &mut pass,
                         );
                     }
-                    PrimitiveBatch::Shadows(range) => self.draw_instances_visible(
-                        &instance_bindings.shadows,
-                        &self.resources().pipelines.shadows,
-                        &scene.shadows,
-                        range,
-                        damage_rect,
-                        |shadow| {
-                            damage_intersects_clipped(
-                                damage_rect,
-                                shadow.bounds,
-                                &shadow.content_mask,
-                            )
-                        },
-                        &mut pass,
-                    ),
+                    PrimitiveBatch::Shadows(range) => {
+                        if range.is_empty() {
+                            continue;
+                        }
+                        self.draw_instances_visible(
+                            &instance_bindings.shadows,
+                            self.resources()
+                                .pipelines
+                                .shadows
+                                .as_ref()
+                                .expect("shadows pipeline compiled"),
+                            &scene.shadows,
+                            range,
+                            damage_rect,
+                            |shadow| {
+                                damage_intersects_clipped(
+                                    damage_rect,
+                                    shadow.bounds,
+                                    &shadow.content_mask,
+                                )
+                            },
+                            &mut pass,
+                        );
+                    }
                     PrimitiveBatch::Paths(range) => {
                         let tiles_start = path_tile_cursor;
                         path_tile_cursor += scene.paths[range.clone()]
@@ -1957,7 +2111,13 @@ impl WgpuRendererCore {
                             damage_rect,
                             |run| {
                                 if !bound {
-                                    pass.set_pipeline(&self.resources().pipelines.path_tiles);
+                                    pass.set_pipeline(
+                                        self.resources()
+                                            .pipelines
+                                            .path_tiles
+                                            .as_ref()
+                                            .expect("path_tiles pipeline compiled"),
+                                    );
                                     pass.set_bind_group(
                                         1,
                                         instance_bindings.path_tiles.tiles.bind_group.as_ref(),
@@ -1975,26 +2135,42 @@ impl WgpuRendererCore {
                             },
                         );
                     }
-                    PrimitiveBatch::Underlines(range) => self.draw_instances_visible(
-                        &instance_bindings.underlines,
-                        &self.resources().pipelines.underlines,
-                        &scene.underlines,
-                        range,
-                        damage_rect,
-                        |underline| {
-                            damage_intersects_clipped(
-                                damage_rect,
-                                underline.bounds,
-                                &underline.content_mask,
-                            )
-                        },
-                        &mut pass,
-                    ),
+                    PrimitiveBatch::Underlines(range) => {
+                        if range.is_empty() {
+                            continue;
+                        }
+                        self.draw_instances_visible(
+                            &instance_bindings.underlines,
+                            self.resources()
+                                .pipelines
+                                .underlines
+                                .as_ref()
+                                .expect("underlines pipeline compiled"),
+                            &scene.underlines,
+                            range,
+                            damage_rect,
+                            |underline| {
+                                damage_intersects_clipped(
+                                    damage_rect,
+                                    underline.bounds,
+                                    &underline.content_mask,
+                                )
+                            },
+                            &mut pass,
+                        );
+                    }
                     PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                        if range.is_empty() {
+                            continue;
+                        }
                         self.draw_sprites_visible(
                             &instance_bindings.monochrome_sprites,
                             texture_id,
-                            &self.resources().pipelines.mono_sprites,
+                            self.resources()
+                                .pipelines
+                                .mono_sprites
+                                .as_ref()
+                                .expect("mono_sprites pipeline compiled"),
                             &scene.monochrome_sprites,
                             range,
                             damage_rect,
@@ -2009,6 +2185,9 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                        if range.is_empty() {
+                            continue;
+                        }
                         let resources = self.resources();
                         self.draw_sprites_visible(
                             &instance_bindings.subpixel_sprites,
@@ -2017,7 +2196,8 @@ impl WgpuRendererCore {
                                 .pipelines
                                 .subpixel_sprites
                                 .as_ref()
-                                .unwrap_or(&resources.pipelines.mono_sprites),
+                                .or(resources.pipelines.mono_sprites.as_ref())
+                                .expect("subpixel or monochrome sprite pipeline compiled"),
                             &scene.subpixel_sprites,
                             range,
                             damage_rect,
@@ -2032,10 +2212,17 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                        if range.is_empty() {
+                            continue;
+                        }
                         self.draw_sprites_visible(
                             &instance_bindings.polychrome_sprites,
                             texture_id,
-                            &self.resources().pipelines.poly_sprites,
+                            self.resources()
+                                .pipelines
+                                .poly_sprites
+                                .as_ref()
+                                .expect("poly_sprites pipeline compiled"),
                             &scene.polychrome_sprites,
                             range,
                             damage_rect,
@@ -2136,7 +2323,13 @@ impl WgpuRendererCore {
         let mut bound = false;
         let mut emit_run = |run: Range<usize>| {
             if !bound {
-                pass.set_pipeline(&self.resources().pipelines.opaque_quads);
+                pass.set_pipeline(
+                    self.resources()
+                        .pipelines
+                        .opaque_quads
+                        .as_ref()
+                        .expect("opaque_quads pipeline compiled"),
+                );
                 pass.set_bind_group(1, instance_bindings.quads.bind_group.as_ref(), &[]);
                 bound = true;
             }
@@ -5272,6 +5465,351 @@ fn fs_main() -> @location(0) vec4<f32> {
         let recovered = renderer.render_scene_to_image(&scene, device_size(64, 48))?;
         assert_eq!(recovered.size(), device_size(64, 48));
         assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 2);
+        Ok(())
+    }
+
+    #[test]
+    fn desired_maximum_frame_latency_uses_two_buffers_for_software_adapters() {
+        assert_eq!(
+            WgpuRenderer::desired_maximum_frame_latency(wgpu::DeviceType::Cpu),
+            1
+        );
+        for device_type in [
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::DeviceType::VirtualGpu,
+            wgpu::DeviceType::Other,
+        ] {
+            assert_eq!(WgpuRenderer::desired_maximum_frame_latency(device_type), 2);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_pipelines_compile_lazily_on_first_use_and_skip_unused_primitives() -> anyhow::Result<()>
+    {
+        use gpui::{
+            AtlasKey, FontId, GlyphId, ImageId, Pixels, PlatformAtlas as _, RenderGlyphParams,
+            RenderImageParams, TransformationMatrix,
+        };
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = device_size(64, 48);
+
+        // Fresh renderer compiles nothing up front.
+        assert_eq!(
+            renderer.core.resources.pipelines.compiled,
+            PipelineMask::EMPTY
+        );
+        assert_eq!(renderer.core.resources.pipelines.compiled.count(), 0);
+        assert_eq!(renderer.core.pipeline_compilations, 0);
+
+        // Transparency changes before the first draw compile nothing.
+        let target_format = renderer.core.target_format;
+        renderer
+            .core
+            .rebuild_pipelines(target_format, wgpu::CompositeAlphaMode::PreMultiplied);
+        renderer
+            .core
+            .rebuild_pipelines(target_format, wgpu::CompositeAlphaMode::Opaque);
+        assert_eq!(
+            renderer.core.resources.pipelines.compiled,
+            PipelineMask::EMPTY
+        );
+        assert_eq!(renderer.core.pipeline_compilations, 0);
+
+        // An empty scene needs no pipelines.
+        renderer.render_scene(&Scene::default(), viewport)?;
+        assert_eq!(
+            renderer.core.resources.pipelines.compiled,
+            PipelineMask::EMPTY
+        );
+        assert_eq!(renderer.core.pipeline_compilations, 0);
+
+        // A quad-only scene compiles only quads and opaque_quads, once.
+        let mut quad_scene = Scene::default();
+        quad_scene.insert_primitive(composite_quad(0.0, 0.0, 64.0, 48.0));
+        quad_scene.finish();
+        let quad_image = renderer.render_scene_to_image(&quad_scene, viewport)?;
+        assert_eq!(quad_image.pixels()[0], [0, 0, 255, 255]);
+        let expected_quad_mask = PipelineMask::QUADS.union(PipelineMask::OPAQUE_QUADS);
+        assert_eq!(
+            renderer.core.resources.pipelines.compiled,
+            expected_quad_mask
+        );
+        assert_eq!(renderer.core.pipeline_compilations, 2);
+
+        renderer.render_scene(&quad_scene, viewport)?;
+        assert_eq!(renderer.core.pipeline_compilations, 2);
+
+        // Add shadows, paths, underlines, monochrome, polychrome, and subpixel sprites.
+        let bounds = Bounds {
+            origin: Point::new(0.0.into(), 0.0.into()),
+            size: Size::new(16.0.into(), 16.0.into()),
+        };
+        let mask = ContentMask {
+            bounds: Bounds {
+                origin: Point::new(0.0.into(), 0.0.into()),
+                size: Size::new(64.0.into(), 48.0.into()),
+            },
+        };
+        let mono_tile = renderer
+            .core
+            .atlas
+            .get_or_insert_with(
+                AtlasKey::Glyph(RenderGlyphParams {
+                    font_id: FontId(0),
+                    glyph_id: GlyphId(1),
+                    font_size: Pixels::from(12.0),
+                    subpixel_variant: Point::default(),
+                    scale_factor: 1.0,
+                    is_emoji: false,
+                    subpixel_rendering: false,
+                    dilation: 0,
+                }),
+                &mut || Ok(Some((device_size(2, 2), vec![255u8; 4].into()))),
+            )?
+            .expect("mono glyph tile");
+        let subpixel_tile = renderer
+            .core
+            .atlas
+            .get_or_insert_with(
+                AtlasKey::Glyph(RenderGlyphParams {
+                    font_id: FontId(0),
+                    glyph_id: GlyphId(2),
+                    font_size: Pixels::from(12.0),
+                    subpixel_variant: Point::default(),
+                    scale_factor: 1.0,
+                    is_emoji: false,
+                    subpixel_rendering: true,
+                    dilation: 0,
+                }),
+                &mut || Ok(Some((device_size(2, 2), vec![255u8; 16].into()))),
+            )?
+            .expect("subpixel glyph tile");
+        let poly_tile = renderer
+            .core
+            .atlas
+            .get_or_insert_with(
+                AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(99),
+                    frame_index: 0,
+                }),
+                &mut || Ok(Some((device_size(2, 2), vec![255u8; 16].into()))),
+            )?
+            .expect("poly image tile");
+
+        let mut builder = gpui::PathBuilder::fill();
+        builder.move_to(gpui::point(gpui::px(4.0), gpui::px(4.0)));
+        builder.line_to(gpui::point(gpui::px(20.0), gpui::px(4.0)));
+        builder.line_to(gpui::point(gpui::px(12.0), gpui::px(20.0)));
+        builder.close();
+        let path = builder.build()?;
+
+        let mut full_scene = Scene::default();
+        full_scene.insert_primitive(composite_quad(0.0, 0.0, 64.0, 48.0));
+        full_scene.insert_primitive(Shadow {
+            order: 1,
+            blur_radius: 4.0.into(),
+            bounds,
+            shape_bounds: bounds,
+            content_mask: mask,
+            color: gpui::hsla(0.0, 0.0, 0.0, 0.5),
+            corner_radii: Corners::default(),
+            shape_corner_radii: Corners::default(),
+            inset: Default::default(),
+            corner_curve: Default::default(),
+            pad: 0,
+        });
+        full_scene.insert_primitive(PaintedPath::new(
+            path,
+            1.0,
+            ContentMask {
+                bounds: gpui::Bounds {
+                    origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                    size: gpui::size(gpui::px(64.0), gpui::px(48.0)),
+                },
+            },
+            gpui::green().into(),
+        ));
+        full_scene.insert_primitive(Underline {
+            order: 3,
+            wave_thickness: 2.0.into(),
+            bounds,
+            content_mask: mask,
+            color: gpui::blue(),
+            thickness: 2.0.into(),
+            wavy: Default::default(),
+        });
+        full_scene.insert_primitive(MonochromeSprite {
+            order: 4,
+            animation: Default::default(),
+            bounds,
+            content_mask: mask,
+            color: gpui::white(),
+            tile: mono_tile,
+            transformation: TransformationMatrix::unit(),
+        });
+        full_scene.insert_primitive(SubpixelSprite {
+            order: 5,
+            pad: 0,
+            bounds,
+            content_mask: mask,
+            color: gpui::white(),
+            tile: subpixel_tile,
+            transformation: TransformationMatrix::unit(),
+        });
+        full_scene.insert_primitive(PolychromeSprite {
+            order: 6,
+            corner_curve: Default::default(),
+            pad: 0,
+            bounds,
+            content_mask: mask,
+            tile: poly_tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            corner_radii: Corners::default(),
+        });
+        full_scene.finish();
+
+        renderer.render_scene_to_image(&full_scene, viewport)?;
+        let expected_full_mask = expected_quad_mask
+            .union(PipelineMask::SHADOWS)
+            .union(PipelineMask::PATH_TILES)
+            .union(PipelineMask::UNDERLINES)
+            .union(PipelineMask::MONO_SPRITES)
+            .union(PipelineMask::POLY_SPRITES)
+            .union(if renderer.core.resources.pipelines.dual_source_blending {
+                PipelineMask::SUBPIXEL_SPRITES
+            } else {
+                PipelineMask::EMPTY
+            });
+        assert_eq!(
+            renderer.core.resources.pipelines.compiled,
+            expected_full_mask
+        );
+        assert!(
+            !renderer
+                .core
+                .resources
+                .pipelines
+                .compiled
+                .intersects(PipelineMask::CLEAR_SHADERS)
+        );
+        let compilations_before_damage = renderer.core.pipeline_compilations;
+
+        // Partial damage compiles only clear_opaque (not clear_transparent).
+        let damage = Bounds::new(Point::default(), device_size(16, 16));
+        renderer.render_scene_damaged(&quad_scene, viewport, Some(damage))?;
+        assert!(
+            renderer
+                .core
+                .resources
+                .pipelines
+                .compiled
+                .contains(PipelineMask::CLEAR_OPAQUE)
+        );
+        assert!(
+            !renderer
+                .core
+                .resources
+                .pipelines
+                .compiled
+                .contains(PipelineMask::CLEAR_TRANSPARENT)
+        );
+        assert_eq!(
+            renderer.core.pipeline_compilations,
+            compilations_before_damage + 1
+        );
+
+        // Transparent clear and non-dual-source subpixel fallback request the right pipelines.
+        let mut fallback_pipelines = WgpuPipelines::new(
+            &renderer.core.resources.device,
+            target_format,
+            wgpu::CompositeAlphaMode::PreMultiplied,
+            DEPTH16_FORMAT,
+            false,
+            renderer.core.uses_texture_instance_data,
+        );
+        let mut subpixel_only_scene = Scene::default();
+        subpixel_only_scene.insert_primitive(SubpixelSprite {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: mask,
+            color: gpui::white(),
+            tile: subpixel_tile,
+            transformation: TransformationMatrix::unit(),
+        });
+        subpixel_only_scene.finish();
+        assert_eq!(
+            fallback_pipelines.needed_for_frame(
+                &subpixel_only_scene,
+                false,
+                true,
+                wgpu::Color::TRANSPARENT,
+            ),
+            PipelineMask::MONO_SPRITES.union(PipelineMask::CLEAR_TRANSPARENT)
+        );
+        fallback_pipelines.ensure(
+            &renderer.core.resources.device,
+            &renderer.core.resources.bind_group_layouts,
+            PipelineMask::CLEAR_TRANSPARENT,
+        );
+        assert!(fallback_pipelines.clear_transparent.is_some());
+        assert!(fallback_pipelines.clear_opaque.is_none());
+
+        // Switching to depth32 for a custom-only scene compiles zero main pipelines.
+        let compilations_before_custom = renderer.core.pipeline_compilations;
+        let mut custom_scene = Scene::default();
+        let uniforms = [0.0; 4];
+        renderer.paint_custom(
+            &mut custom_scene,
+            CustomPass {
+                bounds,
+                content_mask: mask,
+                source: r#"
+struct Uniforms {
+    values: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(positions[index], 0.0, 1.0);
+}
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(uniforms.values.x, 0.0, 0.0, 1.0);
+}
+"#,
+                vertex: "vs_main",
+                fragment: "fs_main",
+                uniforms: &uniforms,
+                vertices: &[],
+                vertex_count: 3,
+            },
+            None,
+        )?;
+        custom_scene.finish();
+        renderer.render_scene(&custom_scene, viewport)?;
+        assert_eq!(
+            renderer.core.resources.pipelines.depth_format,
+            DEPTH32_FORMAT
+        );
+        assert_eq!(
+            renderer.core.resources.pipelines.compiled,
+            PipelineMask::EMPTY
+        );
+        assert_eq!(
+            renderer.core.pipeline_compilations,
+            compilations_before_custom
+        );
+
         Ok(())
     }
 }
