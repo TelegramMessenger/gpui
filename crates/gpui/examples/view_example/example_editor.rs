@@ -11,9 +11,10 @@ use std::ops::Range;
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
-    InteractiveElement, LayoutId, PaintQuad, Pixels, ShapedLine, SharedString, Subscription, Task,
-    TextRun, UTF16Selection, Window, fill, hsla, point, prelude::*, px, relative, size,
+    App, Bounds, ContentMask, Context, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Focusable, InteractiveElement, LayoutId, PaintQuad, Pixels, ShapedLine,
+    SharedString, Subscription, Task, TextRun, UTF16Selection, Window, fill, hsla, point,
+    prelude::*, px, relative, size,
 };
 use unicode_segmentation::*;
 
@@ -363,6 +364,7 @@ struct EditorText {
 
 struct EditorTextPrepaint {
     lines: Vec<ShapedLine>,
+    horizontal_offset: Pixels,
     cursor: Option<PaintQuad>,
 }
 
@@ -452,33 +454,33 @@ impl Element for EditorText {
                 .collect()
         };
 
-        let cursor = if is_focused && cursor_visible && !is_placeholder {
+        let (cursor_line, cursor_x) = if is_placeholder {
+            (0, Pixels::ZERO)
+        } else {
             let (cursor_line, offset_in_line) = cursor_line_and_offset(&content, cursor_offset);
             let cursor_line = cursor_line.min(lines.len().saturating_sub(1));
-            let cursor_x = lines[cursor_line].x_for_index(offset_in_line);
-            Some(fill(
+            (cursor_line, lines[cursor_line].x_for_index(offset_in_line))
+        };
+        let cursor_width = px(1.5);
+        let horizontal_offset = (cursor_x + cursor_width - bounds.size.width).max(Pixels::ZERO);
+        let cursor = (is_focused && cursor_visible).then(|| {
+            fill(
                 Bounds::new(
                     point(
-                        bounds.left() + cursor_x,
+                        bounds.left() + cursor_x - horizontal_offset,
                         bounds.top() + line_height * cursor_line as f32,
                     ),
-                    size(px(1.5), line_height),
+                    size(cursor_width, line_height),
                 ),
                 text_color,
-            ))
-        } else if is_focused && cursor_visible && is_placeholder {
-            Some(fill(
-                Bounds::new(
-                    point(bounds.left(), bounds.top()),
-                    size(px(1.5), line_height),
-                ),
-                text_color,
-            ))
-        } else {
-            None
-        };
+            )
+        });
 
-        EditorTextPrepaint { lines, cursor }
+        EditorTextPrepaint {
+            lines,
+            horizontal_offset,
+            cursor,
+        }
     }
 
     fn paint(
@@ -499,15 +501,25 @@ impl Element for EditorText {
         );
 
         let line_height = window.line_height();
-        for (i, line) in prepaint.lines.iter().enumerate() {
-            let origin = point(bounds.left(), bounds.top() + line_height * i as f32);
-            line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx)
-                .unwrap();
-        }
+        let inherited_clip = window.content_mask().bounds;
+        let clip = ContentMask {
+            bounds: Bounds::from_corners(
+                point(bounds.left(), inherited_clip.top()),
+                point(bounds.right(), inherited_clip.bottom()),
+            ),
+        };
+        window.with_content_mask(Some(clip), |window| {
+            let text_x = bounds.left() - prepaint.horizontal_offset;
+            for (i, line) in prepaint.lines.iter().enumerate() {
+                let origin = point(text_x, bounds.top() + line_height * i as f32);
+                line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx)
+                    .unwrap();
+            }
 
-        if let Some(cursor) = prepaint.cursor.take() {
-            window.paint_quad(cursor);
-        }
+            if let Some(cursor) = prepaint.cursor.take() {
+                window.paint_quad(cursor);
+            }
+        });
     }
 }
 

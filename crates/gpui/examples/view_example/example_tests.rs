@@ -86,6 +86,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn long_input_keeps_the_caret_visible(cx: &mut TestAppContext) {
+        let (_, value, _, cx) = setup(cx);
+        let caret = |cx: &mut gpui::VisualTestContext, operation: &str| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let quad = window
+                    .painted_quads()
+                    .into_iter()
+                    .find(|quad| quad.background == gpui::hsla(0., 0., 0.1, 1.).into())
+                    .unwrap_or_else(|| panic!("the caret should be visible after {operation}"));
+                assert!(quad.bounds.left() >= quad.content_mask.bounds.left());
+                assert!(quad.bounds.right() <= quad.content_mask.bounds.right());
+                quad.bounds.origin.x
+            })
+        };
+
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("home");
+        let start = caret(cx, "Home on a short line");
+
+        let text = "w".repeat(100);
+        cx.simulate_input(&text);
+        cx.read_entity(&value, |value, _| assert_eq!(*value, text.clone() + "a"));
+        assert!(caret(cx, "typing") > start);
+
+        cx.simulate_keystrokes("home");
+        assert_eq!(caret(cx, "Home on a long line"), start);
+        cx.simulate_keystrokes("end");
+        assert!(caret(cx, "End on a long line") > start);
+    }
+
+    #[gpui::test]
     fn sibling_inputs_are_isolated(cx: &mut TestAppContext) {
         let (_editor, a_value, b_value, cx) = setup(cx);
 
