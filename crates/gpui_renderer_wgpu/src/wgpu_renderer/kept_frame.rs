@@ -137,6 +137,15 @@ pub(super) fn uncovered(quads: &[Quad], scissor: Scissor) -> SmallVec<[Scissor; 
         if !is_opaque {
             continue;
         }
+        // Intersecting first can hide a non-finite edge behind the other rectangle.
+        if [&quad.bounds, &quad.content_mask.bounds]
+            .into_iter()
+            .any(|rect| {
+                rect.is_empty() || !rect.right().0.is_finite() || !rect.bottom().0.is_finite()
+            })
+        {
+            continue;
+        }
         let area = quad.bounds.intersect(&quad.content_mask.bounds);
         let area = [
             area.left().0.ceil(),
@@ -515,6 +524,48 @@ mod tests {
         let (partial, full) = partial_and_full(&mut renderer, &scene([background()]))?;
         assert!(partial == full);
         Ok(())
+    }
+
+    #[test]
+    fn a_non_finite_quad_does_not_hide_a_removed_rectangle() -> Result<()> {
+        let mut renderer = renderer(64, 64)?;
+        let red = quad(bounds(8.0, 8.0, 16.0, 16.0), gpui::red());
+        keep_frame(&mut renderer, &scene([red]))?;
+
+        let masked = Quad {
+            bounds: bounds(f32::NAN, 8.0, 16.0, 16.0),
+            content_mask: ContentMask {
+                bounds: bounds(80.0, 8.0, 16.0, 16.0),
+            },
+            background: gpui::white().into(),
+            ..Quad::default()
+        };
+        let (partial, full) = partial_and_full(&mut renderer, &scene([masked.into()]))?;
+        assert!(partial == full);
+        Ok(())
+    }
+
+    #[test]
+    fn non_finite_quads_leave_the_region_uncovered() {
+        let region = (0, 0, 16, 16);
+        let open = |bounds, mask| {
+            let quad = Quad {
+                bounds,
+                content_mask: ContentMask { bounds: mask },
+                background: gpui::white().into(),
+                ..Quad::default()
+            };
+            uncovered(&[quad], region)
+        };
+        let full = bounds(0.0, 0.0, 16.0, 16.0);
+        assert!(open(full, full).is_empty());
+        for invalid in [
+            bounds(0.0, 0.0, f32::NAN, 16.0),
+            bounds(0.0, 0.0, 16.0, f32::INFINITY),
+        ] {
+            assert_eq!(open(invalid, full).as_slice(), [region]);
+            assert_eq!(open(full, invalid).as_slice(), [region]);
+        }
     }
 
     #[test]
