@@ -385,10 +385,8 @@ impl PartialEq for Hsla {
     fn eq(&self, other: &Self) -> bool {
         // Match total_cmp for signed zero and NaN payloads without ordering the channels.
         let Self { h, s, l, a } = self;
-        h.to_bits() == other.h.to_bits()
-            && s.to_bits() == other.s.to_bits()
-            && l.to_bits() == other.l.to_bits()
-            && a.to_bits() == other.a.to_bits()
+        [h.to_bits(), s.to_bits()] == [other.h.to_bits(), other.s.to_bits()]
+            && [l.to_bits(), a.to_bits()] == [other.l.to_bits(), other.a.to_bits()]
     }
 }
 
