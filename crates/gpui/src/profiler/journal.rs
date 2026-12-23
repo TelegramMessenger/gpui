@@ -329,7 +329,7 @@ pub enum ForegroundJournalEntry {
 #[derive(Debug, Clone)]
 pub struct FrameSnapshot {
     /// When the interval started (the previous seal, or the end of the idle
-    /// stretch preceding the interval's first event).
+    /// stretch preceding the earliest event start).
     pub interval_start: Instant,
     /// The semantic event that completed the interval, including its metadata.
     pub boundary: IntervalBoundary,
@@ -1636,11 +1636,12 @@ impl ForegroundJournalCollector {
 ///
 /// Feed it drained entries in recording order. Work is carried across calls
 /// until an explicit [`IntervalBoundary`] arrives. Idle time before an
-/// interval's first event is excluded without relying on an elapsed-time
+/// interval's earliest event start is excluded without relying on an elapsed-time
 /// heuristic.
 #[derive(Debug)]
 pub struct IntervalSealer {
-    interval_start: Instant,
+    previous_seal: Instant,
+    interval_start: Option<Instant>,
     events: Vec<ForegroundEvent>,
     small_polls: Vec<SmallPollFlush>,
     dropped_events: u64,
@@ -1652,7 +1653,8 @@ impl IntervalSealer {
     /// the moment the consumer's collector was created).
     pub fn new(start: Instant) -> Self {
         Self {
-            interval_start: start,
+            previous_seal: start,
+            interval_start: None,
             events: Vec::new(),
             small_polls: Vec::new(),
             dropped_events: 0,
@@ -1677,26 +1679,13 @@ impl IntervalSealer {
         let mut snapshots = Vec::new();
         for entry in entries {
             match entry {
-                ForegroundJournalEntry::Event(event) => {
-                    if self.is_empty() {
-                        self.interval_start = self.interval_start.max(event.start_time());
-                    }
-                    match event {
-                        ForegroundEvent::SmallPolls(flush) => self.push_small_polls(flush),
-                        event => self.push_event(event),
-                    }
-                }
+                ForegroundJournalEntry::Event(event) => self.push_event(event),
                 ForegroundJournalEntry::Boundary(boundary) => {
                     if let IntervalBoundary::Presented(presented) = boundary {
-                        if self.is_empty() {
-                            self.interval_start = self
-                                .interval_start
-                                .max(presented.presentation.present_start);
-                        }
                         self.push_event(ForegroundEvent::Present(presented.presentation));
                     }
                     if self.is_empty() {
-                        self.interval_start = self.interval_start.max(boundary.end_time());
+                        self.previous_seal = self.previous_seal.max(boundary.end_time());
                     } else {
                         snapshots.push(self.seal(boundary));
                     }
@@ -1715,14 +1704,19 @@ impl IntervalSealer {
     }
 
     fn is_empty(&self) -> bool {
-        self.events.is_empty()
-            && self.small_polls.is_empty()
-            && self.dropped_events == 0
-            && !self.journal_discontinuous
+        self.interval_start.is_none() && !self.journal_discontinuous
     }
 
     fn push_event(&mut self, event: ForegroundEvent) {
-        if self.events.len() >= MAX_INTERVAL_EVENTS {
+        let start = event.start_time();
+        let earliest = self
+            .interval_start
+            .map_or(start, |current| current.min(start));
+        self.interval_start = Some(earliest.max(self.previous_seal));
+
+        if let ForegroundEvent::SmallPolls(flush) = event {
+            self.push_small_polls(flush);
+        } else if self.events.len() >= MAX_INTERVAL_EVENTS {
             self.dropped_events += 1;
         } else {
             self.events.push(event);
@@ -1747,14 +1741,14 @@ impl IntervalSealer {
     fn seal(&mut self, boundary: IntervalBoundary) -> FrameSnapshot {
         let ended = boundary.end_time();
         let snapshot = FrameSnapshot {
-            interval_start: self.interval_start,
+            interval_start: self.interval_start.take().unwrap_or(self.previous_seal),
             boundary,
             events: std::mem::take(&mut self.events),
             small_polls: std::mem::take(&mut self.small_polls),
             dropped_events: std::mem::take(&mut self.dropped_events),
             journal_discontinuous: std::mem::take(&mut self.journal_discontinuous),
         };
-        self.interval_start = ended;
+        self.previous_seal = ended;
         snapshot
     }
 }
@@ -2585,6 +2579,47 @@ mod tests {
         )));
     }
 
+    fn nested_action_entries(origin: Instant) -> [ForegroundJournalEntry; 3] {
+        let at = |ms| origin + Duration::from_millis(ms);
+        [
+            ForegroundJournalEntry::Event(ForegroundEvent::Action(ActionTiming {
+                name: "test.action",
+                start: at(108),
+                end: at(110),
+            })),
+            input_entry(at(100), at(115)),
+            ForegroundJournalEntry::Boundary(IntervalBoundary::Idle { ended_at: at(115) }),
+        ]
+    }
+
+    #[test]
+    fn nested_action_keeps_the_entire_input_interval() {
+        let origin = Instant::now();
+        let mut sealer = IntervalSealer::new(origin);
+        let snapshots = sealer.push_entries(nested_action_entries(origin));
+
+        assert_eq!(
+            snapshots[0].interval_start,
+            origin + Duration::from_millis(100)
+        );
+        assert_eq!(snapshots[0].occupancy(), Duration::from_millis(15));
+    }
+
+    #[test]
+    fn nested_action_clamps_input_to_the_previous_boundary() {
+        let origin = Instant::now();
+        let mut sealer = IntervalSealer::new(origin);
+        let ended_at = origin + Duration::from_millis(105);
+        sealer.push_entries([
+            input_entry(origin, ended_at),
+            ForegroundJournalEntry::Boundary(IntervalBoundary::Idle { ended_at }),
+        ]);
+        let snapshots = sealer.push_entries(nested_action_entries(origin));
+
+        assert_eq!(snapshots[0].interval_start, ended_at);
+        assert_eq!(snapshots[0].occupancy(), Duration::from_millis(10));
+    }
+
     #[test]
     fn note_lost_is_reported_on_the_next_snapshot_only() {
         let start = Instant::now();
@@ -3019,7 +3054,11 @@ mod tests {
 
     fn normalize_tail(origin: Instant, sealer: &IntervalSealer) -> NormalizedSealerTail {
         NormalizedSealerTail {
-            interval_start: sealer.interval_start.duration_since(origin).as_micros() as u64,
+            interval_start: sealer
+                .interval_start
+                .unwrap_or(sealer.previous_seal)
+                .duration_since(origin)
+                .as_micros() as u64,
             events: sealer
                 .events
                 .iter()
@@ -3041,7 +3080,21 @@ mod tests {
         origin: Instant,
         entries: &[ForegroundJournalEntry],
     ) -> (Vec<NormalizedSnapshot>, NormalizedSealerTail) {
-        let mut interval_start = 0;
+        fn interval_start(
+            previous_seal: u64,
+            events: &[NormalizedEvent],
+            polls: &[NormalizedSmallPolls],
+        ) -> u64 {
+            events
+                .iter()
+                .map(|event| event.start)
+                .chain(polls.iter().map(|flush| flush.since))
+                .min()
+                .unwrap_or(previous_seal)
+                .max(previous_seal)
+        }
+
+        let mut previous_seal = 0;
         let mut events = Vec::new();
         let mut small_polls = Vec::new();
         let mut snapshots = Vec::new();
@@ -3050,35 +3103,15 @@ mod tests {
 
         for entry in entries {
             match *entry {
-                ForegroundJournalEntry::Event(event) => {
-                    let event_start = event.start_time().duration_since(origin).as_micros() as u64;
-                    if events.is_empty()
-                        && small_polls.is_empty()
-                        && dropped_events == 0
-                        && !journal_discontinuous
-                    {
-                        interval_start = interval_start.max(event_start);
+                ForegroundJournalEntry::Event(event) => match event {
+                    ForegroundEvent::SmallPolls(flush) => {
+                        small_polls.push(normalize_small_polls(origin, flush));
                     }
-                    match event {
-                        ForegroundEvent::SmallPolls(flush) => {
-                            small_polls.push(normalize_small_polls(origin, flush));
-                        }
-                        event => events.push(normalize_event(origin, event)),
-                    }
-                }
+                    event => events.push(normalize_event(origin, event)),
+                },
                 ForegroundJournalEntry::Boundary(boundary) => {
                     if let IntervalBoundary::Presented(presented) = boundary {
                         let present = ForegroundEvent::Present(presented.presentation);
-                        if events.is_empty()
-                            && small_polls.is_empty()
-                            && dropped_events == 0
-                            && !journal_discontinuous
-                        {
-                            interval_start =
-                                interval_start
-                                    .max(present.start_time().duration_since(origin).as_micros()
-                                        as u64);
-                        }
                         events.push(normalize_event(origin, present));
                     }
 
@@ -3089,10 +3122,10 @@ mod tests {
                         && dropped_events == 0
                         && !journal_discontinuous
                     {
-                        interval_start = interval_start.max(interval_end);
+                        previous_seal = previous_seal.max(interval_end);
                     } else {
                         snapshots.push(NormalizedSnapshot {
-                            interval_start,
+                            interval_start: interval_start(previous_seal, &events, &small_polls),
                             boundary_kind: match boundary {
                                 IntervalBoundary::Idle { .. } => 0,
                                 IntervalBoundary::Presented(_) => 1,
@@ -3105,7 +3138,7 @@ mod tests {
                             dropped_events: std::mem::take(&mut dropped_events),
                             journal_discontinuous: std::mem::take(&mut journal_discontinuous),
                         });
-                        interval_start = interval_end;
+                        previous_seal = interval_end;
                     }
                 }
                 ForegroundJournalEntry::FrameState(_)
@@ -3114,7 +3147,7 @@ mod tests {
                 | ForegroundJournalEntry::PresentationDeferred { .. } => {}
                 ForegroundJournalEntry::Discontinuity { lost } => {
                     dropped_events += lost;
-                    journal_discontinuous = true;
+                    journal_discontinuous |= lost > 0;
                 }
             }
         }
@@ -3122,7 +3155,7 @@ mod tests {
         (
             snapshots,
             NormalizedSealerTail {
-                interval_start,
+                interval_start: interval_start(previous_seal, &events, &small_polls),
                 events,
                 small_polls,
                 dropped_events,
