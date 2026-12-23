@@ -17,7 +17,7 @@ use gpui::{
     LineLayout, MissingGlyphSink, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
     SUBPIXEL_VARIANTS_Y, ShapedGlyph, SharedString, Size, TextRenderingMode, point, size,
 };
-use gpui::{Font, FontStyle, Pixels};
+use gpui::{Font, FontStyle, FontWeight, Pixels};
 #[cfg(target_family = "wasm")]
 use gpui_renderer_wgpu::CosmicTextSystem;
 #[cfg(target_family = "wasm")]
@@ -509,9 +509,15 @@ impl CanvasFont {
             FontStyle::Italic => "italic",
             FontStyle::Oblique => "oblique",
         };
+        // CSS Fonts Level 4 accepts numeric weights in [1, 1000]; Canvas 2D
+        // silently ignores the entire `ctx.font` assignment otherwise.
+        let weight = if self.descriptor.weight.0.is_finite() {
+            self.descriptor.weight.0.clamp(1.0, 1000.0)
+        } else {
+            FontWeight::NORMAL.0
+        };
         Ok(format!(
-            "{style} {} {font_size}px {}",
-            self.descriptor.weight.0,
+            "{style} {weight} {font_size}px {}",
             if color {
                 &self.color_families
             } else {
@@ -574,7 +580,7 @@ fn subpixel_offset(params: &RenderGlyphParams) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::CanvasFont;
-    use gpui::{FontFallbacks, font, px};
+    use gpui::{FontFallbacks, FontWeight, font, px};
 
     fn canvas_font(family: &str, fallbacks: &[&str], monospace: bool) -> CanvasFont {
         let mut descriptor = font(family);
@@ -592,6 +598,19 @@ mod tests {
             descriptor,
             monospace,
         )
+    }
+
+    fn css_font_with_weight(weight: f32) -> String {
+        let mut descriptor = font("IBM Plex Sans");
+        descriptor.weight = FontWeight(weight);
+        CanvasFont::new(
+            #[cfg(target_family = "wasm")]
+            gpui::FontId(0),
+            descriptor,
+            false,
+        )
+        .css_font(px(12.), false)
+        .unwrap()
     }
 
     #[test]
@@ -617,5 +636,35 @@ mod tests {
             monospace.css_font(px(12.), false).unwrap(),
             "normal 400 12px \"Code\", monospace"
         );
+    }
+
+    #[test]
+    fn css_font_clamps_out_of_range_weights() {
+        for (weight, expected) in [
+            (0.0, "1"),
+            (-100.0, "1"),
+            (1.0, "1"),
+            (400.0, "400"),
+            (650.5, "650.5"),
+            (1000.0, "1000"),
+            (1200.0, "1000"),
+        ] {
+            assert_eq!(
+                css_font_with_weight(weight),
+                format!("normal {expected} 12px \"IBM Plex Sans\", sans-serif"),
+                "weight {weight}"
+            );
+        }
+    }
+
+    #[test]
+    fn css_font_replaces_non_finite_weights_with_normal() {
+        for weight in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                css_font_with_weight(weight),
+                "normal 400 12px \"IBM Plex Sans\", sans-serif",
+                "weight {weight}"
+            );
+        }
     }
 }
