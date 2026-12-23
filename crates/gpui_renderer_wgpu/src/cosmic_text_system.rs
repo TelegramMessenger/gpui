@@ -1646,32 +1646,36 @@ impl CosmicTextSystemState {
         weight: cosmic_text::Weight,
     ) -> Result<FontId> {
         // For a variable face, the font must match the weight the glyph was
-        // shaped at. Results are cached, since fallback glyphs land here on
-        // every layout.
+        // shaped at, clamped to its weight axis. Results are cached, since
+        // fallback glyphs land here on every layout.
         if let Some(&font_id) = self.font_ids_by_cosmic_id.get(&(id, weight.0)) {
             return Ok(font_id);
         }
         if let Some(ix) = self.loaded_fonts.iter().position(|loaded_font| {
             loaded_font.font.id() == id
-                && (loaded_font.weight_axis.is_none() || loaded_font.weight == weight)
+                && loaded_font
+                    .weight_axis
+                    .is_none_or(|axis| loaded_font.weight == axis.clamp(weight))
         }) {
-            self.font_ids_by_cosmic_id
-                .insert((id, weight.0), FontId(ix));
-            Ok(FontId(ix))
+            let font_id = FontId(ix);
+            self.font_ids_by_cosmic_id.insert((id, weight.0), font_id);
+            let loaded_font = &self.loaded_fonts[ix];
+            if loaded_font.weight_axis.is_some() && loaded_font.weight != weight {
+                self.font_ids_by_cosmic_id
+                    .insert((id, loaded_font.weight.0), font_id);
+            }
+            Ok(font_id)
         } else {
             let asked = weight;
             let weight_axis = self
                 .weights_of(id)
                 .iter()
                 .find_map(|(_, weight_axis)| *weight_axis);
-            let weight = if weight_axis.is_some() {
-                weight
-            } else {
-                cosmic_text::Weight::NORMAL
-            };
+            let clamped = weight_axis.map(|axis| axis.clamp(asked));
+            let load_weight = clamped.unwrap_or(cosmic_text::Weight::NORMAL);
             let font = self
                 .font_system
-                .get_font(id, weight)
+                .get_font(id, load_weight)
                 .context("failed to get fallback font from cosmic-text font system")?;
             let face_weight = self
                 .font_system
@@ -1681,11 +1685,7 @@ impl CosmicTextSystemState {
                 .weight;
 
             let font_id = FontId(self.loaded_fonts.len());
-            let weight = if weight_axis.is_some() {
-                weight
-            } else {
-                face_weight
-            };
+            let weight = clamped.unwrap_or(face_weight);
             let coords = coords_of(&font, weight, weight_axis);
             self.loaded_fonts.push(LoadedFont {
                 font,
@@ -1700,6 +1700,11 @@ impl CosmicTextSystemState {
                 coords,
             });
             self.font_ids_by_cosmic_id.insert((id, asked.0), font_id);
+            if let Some(clamped) = clamped
+                && clamped != asked
+            {
+                self.font_ids_by_cosmic_id.insert((id, clamped.0), font_id);
+            }
 
             Ok(font_id)
         }
@@ -6206,6 +6211,198 @@ mod tests {
             dilation: 0,
         })?;
         assert!(!bounds.is_zero());
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_variable_font_clamps_out_of_range_weights() -> Result<()> {
+        const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+        const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
+        const STATIC_FALLBACK: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWithoutM.ttf");
+
+        let system = CosmicTextSystem::new_without_system_fonts("GpuiTestColor");
+        system.add_fonts(vec![
+            Cow::Owned(with_weight(COLOR_FONT, 100)?),
+            Cow::Owned(with_weight(COLOR_FONT, 200)?),
+            Cow::Owned(with_weight(COLOR_FONT, 400)?),
+            Cow::Owned(with_weight(COLOR_FONT, 550)?),
+            Cow::Owned(with_weight(COLOR_FONT, 700)?),
+            Cow::Owned(with_weight(COLOR_FONT, 800)?),
+            Cow::Owned(with_weight(COLOR_FONT, 900)?),
+            Cow::Borrowed(VARIABLE_FONT),
+            Cow::Borrowed(STATIC_FALLBACK),
+        ])?;
+
+        let primary_at = |weight: f32| {
+            system.font_id(&Font {
+                weight: gpui::FontWeight(weight),
+                ..gpui::font("GpuiTestColor")
+            })
+        };
+        let fallback_run_font = |primary_id: FontId, text: &str| -> Result<FontId> {
+            let layout = system.layout_line(
+                text,
+                gpui::px(16.),
+                &[FontRun {
+                    len: text.len(),
+                    font_id: primary_id,
+                }],
+            );
+            layout
+                .runs
+                .iter()
+                .find(|run| run.glyphs.iter().any(|glyph| glyph.index == 1))
+                .map(|run| run.font_id)
+                .context("missing fallback run")
+        };
+
+        let primary_900 = primary_at(900.)?;
+        let primary_800 = primary_at(800.)?;
+        let primary_700 = primary_at(700.)?;
+        let primary_550 = primary_at(550.)?;
+        let primary_200 = primary_at(200.)?;
+        let primary_100 = primary_at(100.)?;
+
+        let fb_900 = fallback_run_font(primary_900, "Al")?;
+        let (var_id, fb_900_weight, fb_900_requested, var_axis, fb_900_font) = {
+            let state = system.0.read();
+            let loaded = state.loaded_font(fb_900);
+            (
+                loaded.font.id(),
+                loaded.weight,
+                loaded.requested_weight,
+                loaded.weight_axis,
+                Arc::clone(&loaded.font),
+            )
+        };
+        assert_eq!(var_axis, Some(WeightAxis { min: 400, max: 700 }));
+        assert_eq!(fb_900_weight, cosmic_text::Weight(700));
+        assert_eq!(fb_900_requested, cosmic_text::Weight(700));
+        assert_eq!(
+            system.font_weight_and_style(fb_900)?,
+            (gpui::FontWeight(700.), gpui::FontStyle::Normal)
+        );
+        {
+            let mut state = system.0.write();
+            let clamped_font = state
+                .font_system
+                .get_font(var_id, cosmic_text::Weight(700))
+                .context("missing clamped variable font")?;
+            assert!(Arc::ptr_eq(&fb_900_font, &clamped_font));
+            assert_eq!(
+                state.font_ids_by_cosmic_id.get(&(var_id, 900)),
+                Some(&fb_900)
+            );
+            assert_eq!(
+                state.font_ids_by_cosmic_id.get(&(var_id, 700)),
+                Some(&fb_900)
+            );
+        }
+
+        let fb_800 = fallback_run_font(primary_800, "Al")?;
+        let fb_700 = fallback_run_font(primary_700, "Al")?;
+        assert_eq!(fb_800, fb_900);
+        assert_eq!(fb_700, fb_900);
+        assert_eq!(system.fallback_font(primary_900, 'l', &[]), Some(fb_900));
+        assert_eq!(system.fallback_font(primary_800, 'l', &[]), Some(fb_900));
+        {
+            let mut state = system.0.write();
+            assert_eq!(
+                state.font_ids_by_cosmic_id.get(&(var_id, 800)),
+                Some(&fb_900)
+            );
+            assert_eq!(
+                state.font_id_for_cosmic_id(var_id, cosmic_text::Weight(900))?,
+                fb_900
+            );
+            assert_eq!(
+                state.font_id_for_cosmic_id(var_id, cosmic_text::Weight(800))?,
+                fb_900
+            );
+            assert_eq!(
+                state.font_id_for_cosmic_id(var_id, cosmic_text::Weight(700))?,
+                fb_900
+            );
+            assert_eq!(
+                state
+                    .loaded_fonts
+                    .iter()
+                    .filter(|loaded| loaded.font.id() == var_id)
+                    .count(),
+                1
+            );
+        }
+
+        let preloaded_400 = system.font_id(&Font {
+            weight: gpui::FontWeight(400.),
+            ..gpui::font("GpuiTestVariable")
+        })?;
+        let fb_100 = fallback_run_font(primary_100, "Al")?;
+        let fb_200 = fallback_run_font(primary_200, "Al")?;
+        assert_eq!(fb_100, preloaded_400);
+        assert_eq!(fb_200, preloaded_400);
+        assert_eq!(
+            system.font_weight_and_style(fb_100)?,
+            (gpui::FontWeight(400.), gpui::FontStyle::Normal)
+        );
+        {
+            let state = system.0.read();
+            assert_eq!(
+                state.font_ids_by_cosmic_id.get(&(var_id, 100)),
+                Some(&preloaded_400)
+            );
+            assert_eq!(
+                state.font_ids_by_cosmic_id.get(&(var_id, 200)),
+                Some(&preloaded_400)
+            );
+            assert_eq!(
+                state.font_ids_by_cosmic_id.get(&(var_id, 400)),
+                Some(&preloaded_400)
+            );
+            assert_eq!(
+                state
+                    .loaded_fonts
+                    .iter()
+                    .filter(|loaded| loaded.font.id() == var_id)
+                    .count(),
+                2
+            );
+        }
+
+        let fb_550 = fallback_run_font(primary_550, "Al")?;
+        assert_ne!(fb_550, fb_900);
+        assert_ne!(fb_550, preloaded_400);
+        assert_eq!(
+            system.font_weight_and_style(fb_550)?,
+            (gpui::FontWeight(550.), gpui::FontStyle::Normal)
+        );
+        assert_eq!(
+            system
+                .0
+                .read()
+                .loaded_fonts
+                .iter()
+                .filter(|loaded| loaded.font.id() == var_id)
+                .count(),
+            3
+        );
+
+        let static_900 = fallback_run_font(primary_900, "Ax")?;
+        let static_100 = fallback_run_font(primary_100, "Ax")?;
+        assert_eq!(static_900, static_100);
+        assert_eq!(
+            system.font_weight_and_style(static_900)?,
+            (gpui::FontWeight(400.), gpui::FontStyle::Normal)
+        );
+        assert!(
+            system
+                .0
+                .read()
+                .loaded_font(static_900)
+                .weight_axis
+                .is_none()
+        );
+
         Ok(())
     }
 }
