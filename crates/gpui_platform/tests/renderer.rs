@@ -825,6 +825,46 @@ fn enlarged_images_hide_the_color_of_transparent_pixels() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn image_cover_keeps_both_colors_when_cropping_between_texels() -> Result<()> {
+    use gpui::{
+        AppContext as _, Context, HeadlessAppContext, ImageFrame, IntoElement, ObjectFit,
+        ParentElement as _, Render, RenderImage, Styled as _, StyledImage as _, Window, div, img,
+    };
+    use std::{sync::Arc, time::Duration};
+
+    struct Cover(Arc<RenderImage>);
+
+    impl Render for Cover {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(gpui::white()).child(
+                img(self.0.clone())
+                    .size(px(64.))
+                    .object_fit(ObjectFit::Cover),
+            )
+        }
+    }
+
+    let frame = ImageFrame::from_bgra(2, 1, [RED, BLUE].map(bgra).concat(), Duration::ZERO)?;
+    let image = Arc::new(RenderImage::from_frames([frame]));
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_platform::current_text_system(),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let window = cx.open_window(size(px(128.), px(64.)), |_, cx| cx.new(|_| Cover(image)))?;
+    let screenshot = cx.capture_screenshot(window.into())?;
+
+    // Cover samples the interval between the two texel centers.
+    let width = screenshot.size().width.0 as usize / 2;
+    assert_pixel(&screenshot, 0, 0, RED);
+    assert_pixel(&screenshot, width / 4, 0, [191, 0, 64, 255]);
+    assert_pixel(&screenshot, width - 1, 0, BLUE);
+    assert_pixel(&screenshot, width, 0, WHITE);
+    Ok(())
+}
+
 #[test]
 fn alpha_mode_leaves_the_corner_curve_alone() -> Result<()> {
     let mut renderer = headless_renderer()?;

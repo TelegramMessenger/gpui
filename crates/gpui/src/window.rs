@@ -6672,7 +6672,7 @@ impl Window {
         } else {
             image_bounds_snapped
         };
-        let content_mask = self.snapped_content_mask();
+        let mut content_mask = self.snapped_content_mask();
         if visible_bounds_snapped
             .intersect(&content_mask.bounds)
             .is_empty()
@@ -6688,6 +6688,7 @@ impl Window {
             return Ok(());
         };
 
+        let mut sprite_bounds = visible_bounds_snapped;
         let sub_tile = if !cropped {
             tile
         } else if tile.bounds.size == image_bounds_snapped.size.map(DevicePixels::from) {
@@ -6715,28 +6716,48 @@ impl Window {
             let tile_width = tile.bounds.size.width.0;
             let tile_height = tile.bounds.size.height.0;
 
-            let sub_origin_x = tile_origin_x + (x_offset_ratio * tile_width as f32).round() as i32;
-            let sub_origin_y = tile_origin_y + (y_offset_ratio * tile_height as f32).round() as i32;
-            let sub_width = (width_ratio * tile_width as f32).round() as i32;
-            let sub_height = (height_ratio * tile_height as f32).round() as i32;
+            // A fractional crop can need samples from both sides of a texel boundary.
+            // Beyond the first or last texel center the sampler clamps to the edge color.
+            let needs_mask = |offset: f32, extent: f32, texels: i32| {
+                let texels = texels as f32;
+                let start = offset * texels;
+                let end = start + extent * texels;
+                start < texels - 0.5 && end > 0.5 && (start.fract() != 0. || end.fract() != 0.)
+            };
+            if data.svg.is_none()
+                && corner_radii == Corners::default()
+                && (needs_mask(x_offset_ratio, width_ratio, tile_width)
+                    || needs_mask(y_offset_ratio, height_ratio, tile_height))
+            {
+                sprite_bounds = image_bounds_snapped;
+                content_mask.bounds = content_mask.bounds.intersect(&visible_bounds_snapped);
+                tile
+            } else {
+                let sub_origin_x =
+                    tile_origin_x + (x_offset_ratio * tile_width as f32).round() as i32;
+                let sub_origin_y =
+                    tile_origin_y + (y_offset_ratio * tile_height as f32).round() as i32;
+                let sub_width = (width_ratio * tile_width as f32).round() as i32;
+                let sub_height = (height_ratio * tile_height as f32).round() as i32;
 
-            let max_x = tile_origin_x + tile_width;
-            let max_y = tile_origin_y + tile_height;
+                let max_x = tile_origin_x + tile_width;
+                let max_y = tile_origin_y + tile_height;
 
-            let clamped_origin_x = sub_origin_x.clamp(tile_origin_x, max_x - 1);
-            let clamped_origin_y = sub_origin_y.clamp(tile_origin_y, max_y - 1);
-            let clamped_width = sub_width.clamp(1, max_x - clamped_origin_x);
-            let clamped_height = sub_height.clamp(1, max_y - clamped_origin_y);
+                let clamped_origin_x = sub_origin_x.clamp(tile_origin_x, max_x - 1);
+                let clamped_origin_y = sub_origin_y.clamp(tile_origin_y, max_y - 1);
+                let clamped_width = sub_width.clamp(1, max_x - clamped_origin_x);
+                let clamped_height = sub_height.clamp(1, max_y - clamped_origin_y);
 
-            AtlasTile {
-                bounds: Bounds {
-                    origin: point(
-                        DevicePixels(clamped_origin_x),
-                        DevicePixels(clamped_origin_y),
-                    ),
-                    size: size(DevicePixels(clamped_width), DevicePixels(clamped_height)),
-                },
-                ..tile
+                AtlasTile {
+                    bounds: Bounds {
+                        origin: point(
+                            DevicePixels(clamped_origin_x),
+                            DevicePixels(clamped_origin_y),
+                        ),
+                        size: size(DevicePixels(clamped_width), DevicePixels(clamped_height)),
+                    },
+                    ..tile
+                }
             }
         };
 
@@ -6750,7 +6771,7 @@ impl Window {
             corner_curve: CornerCurve::Circular,
             pad: 0,
             grayscale: grayscale.into(),
-            bounds: visible_bounds_snapped,
+            bounds: sprite_bounds,
             content_mask,
             corner_radii,
             tile: sub_tile,
