@@ -2439,10 +2439,13 @@ impl Interactivity {
                             .get_or_insert_with(Default::default);
                     }
                     if let Some(active_tooltip) = element_state.active_tooltip.as_ref() {
-                        if self.tooltip_builder.is_some() {
+                        // An invisible element has no listeners left to hide its tooltip.
+                        let invisible = style.visibility == Visibility::Hidden
+                            && !self.pointer_decides_visibility();
+                        if self.tooltip_builder.is_some() && !invisible {
                             self.tooltip_id = set_tooltip_on_window(active_tooltip, window);
                         } else {
-                            // If there is no longer a tooltip builder, remove the active tooltip.
+                            // If there is nothing to describe, remove the active tooltip.
                             if let Some(long_press_tooltip_active) =
                                 element_state.long_press_tooltip_active.as_ref()
                             {
@@ -8682,6 +8685,46 @@ mod tests {
             ),
             (false, false, false)
         );
+    }
+
+    #[gpui::test]
+    fn tooltip_goes_away_when_its_element_turns_invisible(cx: &mut TestAppContext) {
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(20.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        struct View {
+            invisible: bool,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .id("target")
+                        .size(px(50.))
+                        .when(self.invisible, |this| this.invisible())
+                        .tooltip(|_, cx| cx.new(|_| Tooltip).into()),
+                )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| View { invisible: false });
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tooltip").is_some());
+
+        view.update(cx, |view, cx| {
+            view.invisible = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("tooltip"), None);
     }
 
     #[gpui::test]
