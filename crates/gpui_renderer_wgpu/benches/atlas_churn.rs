@@ -34,6 +34,35 @@ fn main() {
     });
     println!("adapter: {adapter_name}");
 
+    if std::env::args().any(|arg| arg == "--large-image") {
+        let atlas = WgpuAtlas::new(
+            device.clone(),
+            queue.clone(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let size = Size {
+            width: DevicePixels(4096),
+            height: DevicePixels(4096),
+        };
+        let pixels = vec![0x7f; 4096 * 4096 * 4];
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(0),
+            frame_index: 0,
+        });
+        let start = Instant::now();
+        atlas
+            .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))
+            .expect("image insert")
+            .expect("image tile");
+        atlas.before_frame();
+        queue.submit([]);
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("device poll");
+        println!("4096x4096 RGBA upload: {:?}", start.elapsed());
+        return;
+    }
+
     // A full window per frame is a fling; eight sprites per frame is a slow scroll.
     for step in [WINDOW, 8] {
         for glyph_interval in [None, Some(8), Some(1)] {

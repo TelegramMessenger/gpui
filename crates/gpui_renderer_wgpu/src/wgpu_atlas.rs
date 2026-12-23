@@ -27,6 +27,7 @@ const INITIAL_NON_IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
+const MAX_UPLOAD_BAND_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGE_UPLOAD_BYTES: usize = 256 * 1024;
 /// wgpu keeps the staging memory and destination textures of queued writes until the
 /// next submit, and no frame is submitted while a window is hidden, so the atlas submits
@@ -458,7 +459,14 @@ impl AtlasBackend for WgpuAtlasTextures {
         let tile = self
             .allocate(size, kind, is_image)
             .context("failed to allocate")?;
-        self.upload_texture(tile.texture_id, tile.bounds, bytes);
+        let pixels = &bytes[..required];
+        if required <= MAX_UPLOAD_BAND_BYTES {
+            self.upload_texture(tile.texture_id, tile.bounds, pixels);
+        } else {
+            for (bounds, band) in upload_bands(tile.bounds, bytes_per_pixel, pixels) {
+                self.upload_texture(tile.texture_id, bounds, band);
+            }
+        }
         Ok(tile)
     }
 
@@ -904,12 +912,32 @@ fn swap_red_blue(bytes: &mut [u8]) {
     }
 }
 
+fn upload_bands(
+    mut bounds: Bounds<DevicePixels>,
+    bytes_per_pixel: usize,
+    pixels: &[u8],
+) -> impl Iterator<Item = (Bounds<DevicePixels>, &[u8])> {
+    let stride = bounds.size.width.0 as usize * bytes_per_pixel;
+    let padded = stride.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+    let rows = (MAX_UPLOAD_BAND_BYTES / padded).max(1);
+    pixels.chunks(rows * stride).map(move |band| {
+        bounds.size.height = DevicePixels((band.len() / stride) as i32);
+        let region = bounds;
+        bounds.origin.y += region.size.height;
+        (region, band)
+    })
+}
+
 fn swizzle_upload_data<'a>(bytes: &'a [u8], format: wgpu::TextureFormat) -> Cow<'a, [u8]> {
     match format {
         wgpu::TextureFormat::Rgba8Unorm => {
-            let mut data = bytes.to_vec();
-            swap_red_blue(&mut data);
-            Cow::Owned(data)
+            let pixels = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[b, g, r, a]| [r, g, b, a])
+                .collect::<Vec<_>>();
+            Cow::Owned(pixels.into_flattened())
         }
         _ => Cow::Borrowed(bytes),
     }
@@ -1234,6 +1262,33 @@ mod tests {
         assert_eq!(second_tile.texture_id, first_tile.texture_id);
         assert_ne!(second_generation, first_generation);
         Ok(())
+    }
+
+    #[test]
+    fn upload_bands_keep_tight_rows_and_offset_the_last_partial_band() {
+        let bounds = Bounds {
+            origin: Point {
+                x: DevicePixels(3),
+                y: DevicePixels(7),
+            },
+            size: Size {
+                width: DevicePixels(1023),
+                height: DevicePixels(2051),
+            },
+        };
+        let stride = 1023 * 4;
+        let pixels = vec![0u8; stride * 2051];
+        let mut bands = upload_bands(bounds, 4, &pixels);
+        for (row, height) in [(0, 1024), (1024, 1024), (2048, 3)] {
+            let (region, bytes) = bands.next().expect("missing rows");
+            assert_eq!(region.origin.x, bounds.origin.x);
+            assert_eq!(region.origin.y, DevicePixels(7 + row));
+            assert_eq!(region.size.width, bounds.size.width);
+            assert_eq!(region.size.height, DevicePixels(height));
+            assert_eq!(bytes.len(), height as usize * stride);
+            assert_eq!(bytes.as_ptr(), pixels[row as usize * stride..].as_ptr());
+        }
+        assert!(bands.next().is_none());
     }
 
     #[test]
@@ -1638,6 +1693,24 @@ mod tests {
             .context("reallocated texture should exist")?
             .generation;
         assert_ne!(second_generation, first_generation);
+        Ok(())
+    }
+
+    #[test]
+    fn large_image_submits_full_bands_before_queuing_the_tail() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+        let size = Size {
+            width: DevicePixels(4096),
+            height: DevicePixels(2049),
+        };
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let pixels = vec![0x31; 4096 * 2049 * 4];
+        atlas.get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?;
+        assert_eq!(atlas.memory_stats().pending_upload_bytes, 4096 * 4);
         Ok(())
     }
 
