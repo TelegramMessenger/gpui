@@ -1287,8 +1287,16 @@ impl WaylandWindowStatePtr {
             state.tiling = configure.tiling;
             let visibility_changed = state.visibility != configure.visibility;
             state.visibility = configure.visibility;
+            // The initial partial configure takes its missing dimension from window_bounds,
+            // which already includes the client's request. Don't replay the old pair.
+            let initial_partial_size = !self.is_configured()
+                && state.surface_state.toplevel().is_some()
+                && configure
+                    .size
+                    .is_some_and(|size| size.width == Pixels::ZERO || size.height == Pixels::ZERO);
             // При интерактивном resize заданный размер ограничивает геометрию.
-            if configure.maximized
+            if initial_partial_size
+                || configure.maximized
                 || configure.fullscreen
                 || (configure.resizing && configure.size.is_some())
             {

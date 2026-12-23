@@ -1,0 +1,1 @@
+gpui_platform_linux: Keep the width or height set by the Wayland compositor when an application resizes a window as it opens. The application still chooses the dimension the compositor leaves unspecified.

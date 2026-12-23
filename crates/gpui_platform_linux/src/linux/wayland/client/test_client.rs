@@ -186,12 +186,17 @@ impl TestClient {
 
     /// Sends an event over the connection and lets the client handle it.
     pub(super) fn emit(&mut self, object: u32, opcode: u16, arguments: &[u32]) {
+        self.queue_event(object, opcode, arguments);
+        self.dispatch();
+    }
+
+    /// Sends one event without dispatching between events in a configure sequence.
+    pub(super) fn queue_event(&mut self, object: u32, opcode: u16, arguments: &[u32]) {
         let arguments = arguments
             .iter()
             .flat_map(|argument| argument.to_ne_bytes())
             .collect::<Vec<_>>();
         send_event(&mut self.compositor, object, opcode.into(), &arguments).expect("event");
-        self.dispatch();
     }
 
     /// The arguments of every such request that the compositor received, in order.

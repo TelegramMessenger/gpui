@@ -4658,6 +4658,70 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_resize_keeps_the_dimension_from_the_first_configure() {
+        use wayland_protocols::xdg::shell::client::xdg_surface;
+
+        for ((width, height), inset, (outer_width, outer_height)) in [
+            ((0, 1000), 0, (1000, 1000)),
+            ((900, 0), 10, (920, 700)),
+            ((0, 0), 10, (1000, 700)),
+        ] {
+            let mut client = TestClient::connect_with_foreground_executor(&[]);
+            let mut window = client.open_window();
+            let surface = window.0.xdg_surface().unwrap().id().protocol_id();
+            let toplevel = window.0.toplevel().unwrap().id().protocol_id();
+            assert!(!window.0.is_configured());
+            window.0.surface().commit();
+            window.set_client_inset(px(inset as f32));
+            window.resize(size(px(1000.), px(700.)));
+
+            client.queue_event(
+                toplevel,
+                xdg_toplevel::EVT_CONFIGURE_OPCODE,
+                &[width, height, 0],
+            );
+            client.queue_event(surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[1]);
+            client.dispatch();
+            client.dispatch();
+            assert!(window.0.is_configured());
+            let expected = size(px(outer_width as f32), px(outer_height as f32));
+            assert_eq!(window.content_size(), expected);
+            let geometry =
+                client.last_request(surface, xdg_surface::REQ_SET_WINDOW_GEOMETRY_OPCODE);
+            assert_eq!(
+                geometry,
+                Some(vec![
+                    inset,
+                    inset,
+                    outer_width - 2 * inset,
+                    outer_height - 2 * inset
+                ])
+            );
+
+            configure_resize_test_window(
+                &client,
+                &window,
+                2,
+                (1920, 1080),
+                xdg_toplevel::State::Maximized,
+            );
+            configure_resize_test_window(
+                &client,
+                &window,
+                3,
+                (0, 0),
+                xdg_toplevel::State::Activated,
+            );
+            assert_eq!(window.content_size(), expected);
+
+            let later = size(px(1060.), px(730.));
+            window.resize(later);
+            client.dispatch();
+            assert_eq!(window.content_size(), later);
+        }
+    }
+
+    #[test]
     fn client_inset_after_resize_with_a_sizeless_configure() {
         use wayland_protocols::xdg::shell::client::xdg_surface;
         use xdg_toplevel::State;
