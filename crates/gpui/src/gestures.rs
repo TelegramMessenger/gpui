@@ -1197,15 +1197,12 @@ impl VelocityTracker {
             let Some(velocity) = quadratic_velocity_at_newest(&times_seconds, values) else {
                 return endpoint_estimate(values);
             };
-            // A parabola through a hard brake turns around before the newest
-            // sample. A finger that never moved that way has merely stopped.
             let newest = values.first().copied().unwrap_or(0.);
             let last_movement = values
                 .iter()
                 .find(|value| **value != newest)
                 .map_or(0., |value| newest - value);
-            let total_movement = newest - values.last().copied().unwrap_or(0.);
-            if velocity * last_movement < 0. && velocity * total_movement < 0. {
+            if velocity * last_movement < 0. {
                 0.
             } else {
                 velocity as f32
@@ -2655,6 +2652,33 @@ mod tests {
         );
 
         assert!(!recognizer.has_momentum());
+    }
+
+    #[test]
+    fn a_swipe_that_reverses_before_release_does_not_fling_in_the_old_direction() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let start = Instant::now();
+        let touch = TouchId(1);
+
+        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 100., 200.), start);
+        for (step, y) in [205., 215., 235., 260., 255., 250.].into_iter().enumerate() {
+            recognizer.handle_event_at(
+                &touch_event(touch, TouchPhase::Moved, 100., y),
+                start + Duration::from_millis((step as u64 + 1) * 16),
+            );
+        }
+        let released = start + Duration::from_millis(104);
+        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Ended, 100., 250.), released);
+
+        if let Some(RecognizedTouchGesture::Scroll(scroll)) =
+            recognizer.tick_momentum_at(released + Duration::from_millis(16))
+        {
+            let delta = scroll.delta.pixel_delta(px(16.));
+            assert!(
+                delta.y <= Pixels::ZERO,
+                "fling reversed the last movement: {delta:?}"
+            );
+        }
     }
 
     #[test]
