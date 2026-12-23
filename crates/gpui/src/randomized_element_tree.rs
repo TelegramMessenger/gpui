@@ -3649,7 +3649,8 @@ mod tests {
                     .element_states
                     .values()
                     .filter_map(|slot| {
-                        let ElementId::NamedInteger(name, element_id) = slot.key.0.last()? else {
+                        let ElementId::NamedInteger(name, element_id) = slot.global_id.last()?
+                        else {
                             return None;
                         };
                         (name.as_ref() == "randomized-element")
