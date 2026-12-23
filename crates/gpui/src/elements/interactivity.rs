@@ -4941,7 +4941,11 @@ impl ScrollHandle {
                     ScrollStrategy::FirstVisible => {
                         if state.overflow.y == Overflow::Scroll {
                             let child_height = bounds.size.height;
-                            if child_height > viewport.size.height
+                            // A child that already fills the viewport stays where it is.
+                            if bounds.top() + scroll_offset.y <= viewport.top()
+                                && bounds.bottom() + scroll_offset.y >= viewport.bottom()
+                            {
+                            } else if child_height > viewport.size.height
                                 || bounds.top() + scroll_offset.y < viewport.top()
                             {
                                 scroll_offset.y = viewport.top() - bounds.top();
@@ -4959,7 +4963,10 @@ impl ScrollHandle {
 
                 if state.overflow.x == Overflow::Scroll {
                     let child_width = bounds.size.width;
-                    if child_width > viewport.size.width
+                    if bounds.left() + scroll_offset.x <= viewport.left()
+                        && bounds.right() + scroll_offset.x >= viewport.right()
+                    {
+                    } else if child_width > viewport.size.width
                         || bounds.left() + scroll_offset.x < viewport.left()
                     {
                         scroll_offset.x = viewport.left() - bounds.left();
@@ -10218,6 +10225,29 @@ mod tests {
         handle.scroll_to_top_of_item(0);
         draw(false);
         assert_eq!(handle.offset().y, px(0.));
+    }
+
+    #[gpui::test]
+    fn scroll_to_item_keeps_a_child_that_fills_the_viewport(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        let mut draw = || {
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let items = div()
+                    .id("items")
+                    .size_full()
+                    .overflow_scroll()
+                    .track_scroll(&handle)
+                    .child(div().w(px(300.)).h(px(300.)).flex_none());
+                ScrollView::wrap(items, cx)
+            });
+        };
+        draw();
+
+        handle.set_offset(point(px(-50.), px(-120.)));
+        handle.scroll_to_item(0);
+        draw();
+        assert_eq!(handle.offset(), point(px(-50.), px(-120.)));
     }
 
     #[gpui::test]
