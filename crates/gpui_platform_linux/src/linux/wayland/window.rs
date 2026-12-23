@@ -225,12 +225,9 @@ impl WaylandSurfaceState {
                 return Err(anyhow::anyhow!("popup parent window not found"));
             };
 
-            let positioner = build_popup_positioner(
-                globals,
-                options,
-                params.window_bounds.get_bounds().size,
-                parent.window_geometry(),
-            );
+            let size = params.window_bounds.get_bounds().size;
+            let positioner =
+                build_popup_positioner(globals, options, size, parent.window_geometry());
 
             let xdg_surface = globals
                 .wm_base
@@ -264,7 +261,9 @@ impl WaylandSurfaceState {
                 xdg_surface,
                 xdg_popup,
                 options: options.clone(),
+                requested_size: Cell::new(size),
                 next_reposition_token: Cell::new(0),
+                is_repositioning: Cell::new(false),
             }));
         }
 
@@ -396,7 +395,11 @@ pub(super) struct WaylandPopupSurfaceState {
     xdg_popup: xdg_popup::XdgPopup,
     // Kept so the popup can be re-anchored via `xdg_popup.reposition` when resized.
     options: PopupOptions,
+    // The size of the last positioner, which leaves out the popup's shadow.
+    requested_size: Cell<Size<Pixels>>,
     next_reposition_token: Cell<u32>,
+    // Whether the compositor still has to answer a reposition.
+    is_repositioning: Cell<bool>,
 }
 
 fn popup_anchor_rect(
@@ -539,13 +542,17 @@ impl WaylandSurfaceState {
         if let WaylandSurfaceState::Popup(WaylandPopupSurfaceState {
             xdg_popup,
             options,
+            requested_size,
             next_reposition_token,
+            is_repositioning,
             ..
         }) = self
             && xdg_popup.version() >= xdg_popup::REQ_REPOSITION_SINCE
         {
+            requested_size.set(size);
             let token = next_reposition_token.get();
             next_reposition_token.set(token.wrapping_add(1));
+            is_repositioning.set(true);
 
             let positioner = build_popup_positioner(globals, options, size, parent_geometry);
             xdg_popup.reposition(&positioner, token);
@@ -811,6 +818,42 @@ impl WaylandWindowState {
             window_geometry.size.width,
             window_geometry.size.height,
         );
+    }
+
+    /// The size of a popup without its shadow, which is what the compositor places.
+    fn popup_geometry_size(&self, size: Size<Pixels>) -> Size<Pixels> {
+        inset_by_tiling(
+            Bounds::new(Point::default(), size),
+            self.inset(),
+            self.tiling,
+        )
+        .size
+    }
+
+    fn reposition_popup(&self, size: Size<Pixels>) {
+        let parent_geometry = self
+            .parent
+            .as_ref()
+            .map(|parent| parent.window_geometry())
+            .unwrap_or_default();
+        self.surface_state.reposition_popup(
+            &self.globals,
+            self.popup_geometry_size(size),
+            parent_geometry,
+        );
+    }
+
+    /// Repositions a popup that was resized or got a shadow since the last positioner. Returns
+    /// whether the compositor still has to answer, which one that can't reposition never has.
+    fn reposition_changed_popup(&self) -> bool {
+        let WaylandSurfaceState::Popup(popup) = &self.surface_state else {
+            return false;
+        };
+        let size = self.window_bounds.size;
+        if popup.requested_size.get() != self.popup_geometry_size(size) {
+            self.reposition_popup(size);
+        }
+        popup.is_repositioning.get()
     }
 
     pub(super) fn inset(&self) -> Pixels {
@@ -1356,6 +1399,12 @@ impl WaylandWindowStatePtr {
 
     pub(crate) fn handle_xdg_surface_event(&self, event: xdg_surface::Event) {
         if let xdg_surface::Event::Configure { serial } = event {
+            // A popup is drawn once before the first configure, and that draw may resize it or
+            // give it a shadow. Wait for the size with these before it appears. KWin also sends
+            // the old size when the parent moves meanwhile.
+            if !self.is_configured() && self.state.borrow().reposition_changed_popup() {
+                return;
+            }
             {
                 let mut state = self.state.borrow_mut();
                 if let Some(window_controls) = state.in_progress_window_controls.take() {
@@ -1558,7 +1607,12 @@ impl WaylandWindowStatePtr {
             }
             xdg_popup::Event::PopupDone => true,
             // Precedes the reposition's Configure, which does the work. The token is not needed.
-            xdg_popup::Event::Repositioned { .. } => false,
+            xdg_popup::Event::Repositioned { .. } => {
+                if let WaylandSurfaceState::Popup(popup) = &self.state.borrow().surface_state {
+                    popup.is_repositioning.set(false);
+                }
+                false
+            }
             _ => false,
         }
     }
@@ -1972,25 +2026,12 @@ impl PlatformWindow for WaylandWindow {
 
         // A popup's placement is the compositor's, so a resize re-runs the positioner and the
         // configure reply drives the buffer resize. Before the first configure the popup is
-        // unmapped and cannot reposition, but the initial positioner already carries the size.
+        // unmapped and cannot reposition, so that configure asks for the size.
         if matches!(state.surface_state, WaylandSurfaceState::Popup(_)) {
             if self.0.is_configured() {
-                let parent_geometry = state
-                    .parent
-                    .as_ref()
-                    .map(|parent| parent.window_geometry())
-                    .unwrap_or_default();
-                // The compositor places the popup without its shadow.
-                let geometry = inset_by_tiling(
-                    Bounds::new(Point::default(), size),
-                    state.inset(),
-                    state.tiling,
-                );
-                state.surface_state.reposition_popup(
-                    &state.globals,
-                    geometry.size,
-                    parent_geometry,
-                );
+                state.reposition_popup(size);
+            } else {
+                state.window_bounds.size = size;
             }
             return;
         }
