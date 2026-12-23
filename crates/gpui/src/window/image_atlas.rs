@@ -730,15 +730,17 @@ mod tests {
     use crate::window::tests::PaintTestView;
     use crate::{
         AppContext as _, AtlasKey, Bounds, ContentMask, Context, Corners, DevicePixels, Entity,
-        FontId, GlyphId, IntoElement, ParentElement, Pixels, PlatformAtlas as _, Point, Render,
-        RenderGlyphParams, RenderImage, RenderSvgParams, ScaledPixels, SharedString, Styled,
-        TestAppContext, Window, canvas, div, point, prelude::FluentBuilder as _, px, size,
+        FontId, GlyphId, Hsla, IntoElement, ParentElement, Pixels, PlatformAtlas as _, Point,
+        Render, RenderGlyphParams, RenderImage, RenderSvgParams, ScaledPixels, SharedString,
+        Styled, TestAppContext, TimedTransformation, Transformation, Window, canvas, div, img,
+        point, prelude::FluentBuilder as _, px, red, size, svg, transparent_black,
     };
     use std::{
         borrow::Cow,
         cell::{Cell, RefCell},
         rc::Rc,
         sync::Arc,
+        time::Duration,
     };
 
     #[gpui::test]
@@ -939,6 +941,74 @@ mod tests {
         });
 
         cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui::test]
+    fn images_and_svgs_without_opacity_are_not_rasterized(cx: &mut TestAppContext) {
+        const ICON: &[u8] =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="4" height="8"/></svg>"#;
+
+        struct Fading {
+            opacity: f32,
+            icon_color: Hsla,
+            image: Arc<RenderImage>,
+        }
+
+        impl Render for Fading {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let spin = TimedTransformation::rotation(
+                    Duration::from_secs(1),
+                    Transformation::default(),
+                );
+                div()
+                    .opacity(self.opacity)
+                    .child(img(self.image.clone()).size(px(8.)))
+                    .child(
+                        svg()
+                            .data(ICON)
+                            .size(px(8.))
+                            .text_color(self.icon_color)
+                            .with_timed_transformation(spin),
+                    )
+            }
+        }
+
+        let image = make_test_render_image(1, 8, 8);
+        let (view, cx) = cx.add_window_view(|_, _| Fading {
+            opacity: 0.,
+            icon_color: red(),
+            image: image.clone(),
+        });
+        for (opacity, icon_color, images, icons) in [
+            (0., red(), 0, 0),
+            (0.5, transparent_black(), 1, 0),
+            (0.5, red().opacity(0.5), 1, 1),
+        ] {
+            view.update(cx, |view, cx| {
+                view.opacity = opacity;
+                view.icon_color = icon_color;
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                assert_eq!(scene.polychrome_sprites.len(), images);
+                assert_eq!(scene.monochrome_sprites.len(), icons);
+                assert_eq!(scene.animation_frame_interval().is_some(), icons > 0);
+                assert_eq!(window.has_image_frame_atlas_entry(image.id, 0), images > 0);
+                let mut masks = 0;
+                window.sprite_atlas.remove_where(&mut |key| {
+                    masks += usize::from(matches!(key, AtlasKey::Svg(_)));
+                    false
+                });
+                assert_eq!(masks, icons);
+            });
+        }
+        cx.update(|window, _| {
+            let scene = &window.rendered_frame.scene;
+            assert_eq!(scene.polychrome_sprites[0].opacity, 0.5);
+            assert_eq!(scene.monochrome_sprites[0].color.a, 0.25);
+        });
     }
 
     #[gpui::test]

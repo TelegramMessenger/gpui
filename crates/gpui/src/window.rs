@@ -7187,7 +7187,10 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let element_opacity = self.element_opacity();
+        let color = color.opacity(self.element_opacity());
+        if color.is_transparent() {
+            return Ok(());
+        }
         let bounds = self.snap_bounds(bounds);
 
         let mask_size = bounds
@@ -7243,7 +7246,7 @@ impl Window {
             animation: SpriteAnimationId::NONE,
             bounds: final_bounds,
             content_mask,
-            color: color.opacity(element_opacity),
+            color,
             tile: entry.tile,
             transformation,
         };
@@ -7276,6 +7279,10 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
+        let opacity = self.element_opacity();
+        if opacity <= 0. {
+            return Ok(());
+        }
         let visible_bounds = bounds.intersect(&image_bounds);
         if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
             return Ok(());
@@ -7383,7 +7390,6 @@ impl Window {
         let corner_radii = corner_radii
             .scale(self.scale_factor())
             .clamp_radii_for_quad_size(visible_bounds_snapped.size);
-        let opacity = self.element_opacity();
 
         let sprite = PolychromeSprite {
             order: 0,
