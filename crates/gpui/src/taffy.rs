@@ -929,16 +929,21 @@ impl TaffyLayoutEngine {
         if style.position == taffy::style::Position::Absolute {
             return Size::default();
         }
-        let origin = self.absolute_layout(id, scale_factor).outer_origin;
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
-        let far = origin + Point::from(Size::from(layout.size));
+        let margin = layout.margin;
+        if margin.right <= 0. && margin.bottom <= 0. {
+            return Size::default();
+        }
+        let size = layout.size;
+        let origin = self.absolute_layout(id, scale_factor).outer_origin;
+        let far = origin + Point::from(Size::from(size));
         let span = |edge: f32, margin: f32| {
             let end = round_half_toward_zero(edge + margin.max(0.));
             Pixels((end - round_half_toward_zero(edge)) / scale_factor)
         };
         Size {
-            width: span(far.x, layout.margin.right),
-            height: span(far.y, layout.margin.bottom),
+            width: span(far.x, margin.right),
+            height: span(far.y, margin.bottom),
         }
     }
 
