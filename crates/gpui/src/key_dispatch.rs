@@ -710,19 +710,22 @@ impl DispatchTree {
     pub(crate) fn is_action_available(
         &self,
         action: &dyn Action,
-        target: Option<DispatchNodeId>,
+        mut target: Option<DispatchNodeId>,
     ) -> bool {
-        for node_id in self.dispatch_path(target) {
-            let node = &self.nodes[node_id.0];
-            if node
-                .action_listeners
-                .iter()
-                .any(|listener| listener.action_type == action.as_any().type_id())
-            {
-                return true;
+        let mut listeners = SmallVec::<[&[DispatchActionListener]; 32]>::new();
+        while let Some(node_id) = target {
+            let node = self.node(node_id);
+            if !node.action_listeners.is_empty() {
+                listeners.push(&node.action_listeners);
             }
+            target = node.parent;
         }
-        false
+        let action_type = action.as_any().type_id();
+        listeners.iter().rev().any(|group| {
+            group
+                .iter()
+                .any(|listener| listener.action_type == action_type)
+        })
     }
 
     /// Returns key bindings that invoke an action on the currently focused element. Bindings are
