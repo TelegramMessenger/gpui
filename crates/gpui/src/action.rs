@@ -204,7 +204,7 @@ impl std::error::Error for ActionBuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ActionBuildError::NotFound { .. } => None,
-            ActionBuildError::BuildError { error, .. } => error.source(),
+            ActionBuildError::BuildError { error, .. } => Some(error.as_ref()),
         }
     }
 }
@@ -455,4 +455,14 @@ mod no_action {
     pub fn is_unbind(action: &dyn gpui::Action) -> bool {
         action.as_any().is::<Unbind>()
     }
+}
+
+#[test]
+fn action_build_error_exposes_json_source() {
+    use std::error::Error as _;
+
+    let error = ActionRegistry::default()
+        .build_action("gpui::Unbind", Some(json!(42)))
+        .unwrap_err();
+    assert!(error.source().unwrap().is::<serde_json::Error>());
 }
