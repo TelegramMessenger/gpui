@@ -41,10 +41,22 @@ impl PlatformKeyboardMapper for MacKeyboardMapper {
         use_key_equivalents: bool,
     ) -> KeybindingKeystroke {
         if use_key_equivalents && let Some(key_equivalents) = &self.key_equivalents {
-            if keystroke.key.chars().count() == 1
-                && let Some(key) = key_equivalents.get(&keystroke.key.chars().next().unwrap())
-            {
-                keystroke.key = key.to_string();
+            if keystroke.key.chars().count() == 1 {
+                let key = keystroke.key.chars().next().unwrap();
+                let equivalent = if keystroke.modifiers.shift && key.is_ascii_lowercase() {
+                    key_equivalents
+                        .get(&key.to_ascii_uppercase())
+                        .or_else(|| key_equivalents.get(&key))
+                } else {
+                    key_equivalents.get(&key)
+                };
+
+                if let Some(equivalent) = equivalent {
+                    keystroke.key = equivalent.to_string();
+                    if keystroke.modifiers.shift && equivalent.is_uppercase() {
+                        keystroke.modifiers.shift = false;
+                    }
+                }
             }
         }
         KeybindingKeystroke::from_keystroke(keystroke)
@@ -92,6 +104,62 @@ impl MacKeyboardMapper {
         let key_equivalents = get_key_equivalents(layout_id);
 
         Self { key_equivalents }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::Modifiers;
+
+    fn mapped(layout: &str, binding: &'static str) -> (Keystroke, KeybindingKeystroke) {
+        let mapper = MacKeyboardMapper::new(layout);
+        let binding = Keystroke::parse(binding).unwrap();
+        let mapped = mapper.map_key_equivalent(binding.clone(), true);
+        (binding, mapped)
+    }
+
+    #[test]
+    fn maps_shifted_uppercase_key_equivalents() {
+        for (layout, binding, typed) in [
+            ("com.apple.keylayout.Azeri", "cmd-shift-w", "cmd-Ü"),
+            ("com.apple.keylayout.NorthernSami", "cmd-shift-q", "cmd-Á"),
+            ("com.apple.keylayout.Sami-PC", "cmd-shift-x", "cmd-Č"),
+            ("com.apple.keylayout.Turkmen", "cmd-shift-c", "cmd-Ç"),
+        ] {
+            let (binding, mapped) = mapped(layout, binding);
+            assert_eq!(mapped.inner().key, typed.strip_prefix("cmd-").unwrap());
+            assert_eq!(
+                mapped.inner().modifiers,
+                Modifiers {
+                    platform: true,
+                    ..Default::default()
+                }
+            );
+            assert!(Keystroke::parse(typed).unwrap().should_match(&mapped));
+            assert_ne!(binding, mapped.inner().clone());
+        }
+    }
+
+    #[test]
+    fn preserves_shift_when_no_uppercase_equivalent_exists() {
+        let mapper = MacKeyboardMapper::new("com.apple.keylayout.Russian");
+        let binding = Keystroke::parse("cmd-shift-a").unwrap();
+        let mapped = mapper.map_key_equivalent(binding.clone(), true);
+        assert_eq!(mapped.inner(), &binding);
+        assert!(
+            Keystroke::parse("cmd-shift-a")
+                .unwrap()
+                .should_match(&mapped)
+        );
+    }
+
+    #[test]
+    fn respects_disabled_key_equivalents() {
+        let mapper = MacKeyboardMapper::new("com.apple.keylayout.Azeri");
+        let binding = Keystroke::parse("cmd-shift-w").unwrap();
+        let mapped = mapper.map_key_equivalent(binding.clone(), false);
+        assert_eq!(mapped.inner(), &binding);
     }
 }
 
