@@ -35,6 +35,7 @@ PAINT_SWEEP_GRADIENT = 8
 PAINT_GLYPH = 10
 PAINT_COLR_GLYPH = 11
 PAINT_TRANSLATE = 14
+PAINT_SCALE = 16
 PAINT_COMPOSITE = 32
 
 
@@ -70,6 +71,13 @@ def moved_square(paint):
         "Paint": square(paint),
         "dx": 300,
         "dy": 300,
+    }
+
+
+def colr_glyph(name):
+    return {
+        "Format": PAINT_COLR_GLYPH,
+        "Glyph": name,
     }
 
 
@@ -140,10 +148,43 @@ PAINTS = {
     "H": radial_gradient(*((stop / 47, stop % 2) for stop in range(48))),
     "O": repeated({"Format": PAINT_COLR_GLYPH, "Glyph": "P"}),
     "P": repeated({"Format": PAINT_GLYPH, "Paint": solid(0), "Glyph": "P"}),
+    "clip_fill": solid(0),
+    "G": {
+        "Format": PAINT_TRANSLATE,
+        "Paint": colr_glyph("clip_fill"),
+        "dx": 100,
+        "dy": 200,
+    },
+    "clip_bg": solid(0),
+    "Y": {
+        "Format": PAINT_COLR_LAYERS,
+        "Layers": [
+            colr_glyph("clip_bg"),
+            {
+                "Format": PAINT_SCALE,
+                "Paint": square(solid(1)),
+                "scaleX": 0.5,
+                "scaleY": 0.5,
+            },
+        ],
+    },
+    "clip_huge": solid(0),
+    "B": square(colr_glyph("clip_huge")),
+    "clip_inner": solid(0),
+    "clip_outer": colr_glyph("clip_inner"),
+    "D": colr_glyph("clip_outer"),
+    "clip_empty": {"Format": PAINT_COLR_LAYERS, "Layers": []},
+    "Z": colr_glyph("clip_empty"),
 }
 CLIP_BOXES = {
     "L": (100, 0, 500, 300),
     "H": (-32768, -32768, 32767, 32767),
+    "clip_fill": (0, 0, 400, 300),
+    "clip_bg": (0, 0, 600, 600),
+    "clip_huge": (-32768, -32768, 32767, 32767),
+    "clip_inner": (400, 400, 600, 600),
+    "clip_outer": (0, 0, 200, 200),
+    "clip_empty": (0, 0, 400, 300),
 }
 
 
@@ -152,7 +193,11 @@ def build(family, outlines, palette, colr, more_glyphs=()):
     builder = FontBuilder(UPEM, isTTF=True)
     builder.setupGlyphOrder(names)
     builder.setupCharacterMap(
-        {0x41: "A", 0x6D: "space", **{ord(name): name for name in more_glyphs}}
+        {
+            0x41: "A",
+            0x6D: "space",
+            **{ord(name): name for name in more_glyphs if len(name) == 1},
+        }
     )
     builder.setupGlyf({name: glyph(outlines.get(name, ())) for name in names})
     builder.setupHorizontalMetrics(

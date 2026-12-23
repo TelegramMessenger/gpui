@@ -82,6 +82,7 @@ pub(crate) fn render(
             .map(|palette| palette.colors())
             .unwrap_or_default(),
         transforms: vec![to_pixels],
+        clip_bounds: Vec::new(),
         bounds: None,
         image: None,
         layers: Vec::new(),
@@ -128,7 +129,9 @@ struct Painter<'a> {
     palette: &'a [PaletteColor],
     /// Transforms from font units to pixels. The last one is in effect.
     transforms: Vec<Transform>,
-    /// The bounds of all outlines so far.
+    /// Intersected active clip bounds while measuring a glyph without a root clip box.
+    clip_bounds: Vec<Option<Rect>>,
+    /// The bounds of all outlines and clipped fills so far.
     bounds: Option<Rect>,
     /// What the glyph is drawn on, or `None` to only measure it.
     image: Option<Pixmap>,
@@ -179,9 +182,26 @@ impl Painter<'_> {
             .log_err()?;
         let outline = pen.0.finish()?.transform(self.transform())?;
         self.spend(WORK_PER_SEGMENT * outline.len() as u64)?;
-        let bounds = outline.bounds();
-        self.bounds = self.bounds.map_or(Some(bounds), |all| all.join(&bounds));
+        self.join_bounds(outline.bounds());
         Some(outline)
+    }
+
+    fn join_bounds(&mut self, bounds: Rect) {
+        self.bounds = self.bounds.map_or(Some(bounds), |all| all.join(&bounds));
+    }
+
+    fn push_clip_bounds(&mut self, clip: Option<&Path>) {
+        if self.image.is_some() {
+            return;
+        }
+        let bounds = clip.map(Path::bounds);
+        let clipped = match self.clip_bounds.last() {
+            Some(Some(parent)) => bounds.and_then(|bounds| parent.intersect(&bounds)),
+            Some(None) => None,
+            None => bounds,
+        }
+        .filter(|bounds| !bounds.is_empty());
+        self.clip_bounds.push(clipped);
     }
 
     fn clip_box(&self, clip_box: BoundingBox<f32>) -> Option<Path> {
@@ -375,20 +395,28 @@ impl ColorPainter for Painter<'_> {
 
     fn push_clip_glyph(&mut self, glyph_id: GlyphId) {
         let clip = self.outline(glyph_id);
+        self.push_clip_bounds(clip.as_ref());
         self.push(clip);
     }
 
     fn push_clip_box(&mut self, clip_box: BoundingBox<f32>) {
-        self.push(self.clip_box(clip_box));
+        let clip = self.clip_box(clip_box);
+        self.push_clip_bounds(clip.as_ref());
+        self.push(clip);
     }
 
     fn pop_clip(&mut self) {
+        if self.image.is_none() {
+            self.clip_bounds.pop();
+        }
         self.pop(BlendMode::SourceOver);
     }
 
     fn fill(&mut self, brush: Brush<'_>) {
         if let Some(canvas) = self.canvas() {
             self.paint(&PathBuilder::from_rect(canvas), brush, self.transform());
+        } else if let Some(&Some(bounds)) = self.clip_bounds.last() {
+            self.join_bounds(bounds);
         }
     }
 
@@ -594,6 +622,45 @@ mod tests {
     #[test]
     fn text_color_is_black() {
         assert_drawn('T', 0, 6, &["kkkkkk"; 6]);
+    }
+
+    #[test]
+    fn unclipped_glyph_measures_clip_boxed_subglyph_fills() {
+        // Translated PaintColrGlyph referencing a clip-boxed solid fill.
+        assert_drawn('G', 1, 5, &["RRRR"; 3]);
+
+        // Unclipped layers combining a clip-boxed red fill and a smaller blue outline.
+        assert_drawn(
+            'Y',
+            0,
+            6,
+            &["RRRRRR", "RRRRRR", "RRRRRR", "BBBRRR", "BBBRRR", "BBBRRR"],
+        );
+
+        // An outer glyph outline bounds an inner subglyph's oversized clip box.
+        assert_drawn('B', 0, 6, &["RRRRRR"; 6]);
+        let bounded_large = render_character('B', 100.).unwrap();
+        assert_eq!(
+            (
+                bounded_large.placement.width,
+                bounded_large.placement.height
+            ),
+            (60, 60)
+        );
+        assert!(
+            bounded_large
+                .data
+                .chunks_exact(4)
+                .all(|pixel| pixel == [255, 0, 0, 255])
+        );
+
+        // Disjoint nested clip boxes paint nothing.
+        let disjoint = render_character('D', 10.).unwrap();
+        assert!(disjoint.data.is_empty());
+
+        // A clip-boxed subglyph that does not fill anything produces an empty image.
+        let empty = render_character('Z', 10.).unwrap();
+        assert!(empty.data.is_empty());
     }
 
     #[test]
