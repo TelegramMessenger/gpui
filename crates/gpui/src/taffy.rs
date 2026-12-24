@@ -85,6 +85,28 @@ where
     Ok(reused)
 }
 
+#[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
+fn with_context_measure_key_mut<K, F, R>(
+    context: &mut NodeContext,
+    f: impl FnOnce(&mut K) -> R,
+) -> Option<R>
+where
+    K: 'static,
+    F: FnMut(
+            &K,
+            Size<Option<Pixels>>,
+            Size<AvailableSpace>,
+            bool,
+            &mut Window,
+            &mut App,
+        ) -> LeafMeasurement
+        + 'static,
+{
+    let context: &mut Box<dyn Measure> = context;
+    let measure = (&mut **context as &mut dyn Any).downcast_mut::<KeyedMeasure<K, F>>()?;
+    Some(f(&mut measure.key))
+}
+
 fn box_measure<K, F>(key: K, measure: F) -> NodeContext
 where
     K: 'static,
@@ -500,6 +522,27 @@ impl TaffyLayoutEngine {
             self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
         }
         id.into()
+    }
+
+    pub(crate) fn with_measure_key_mut<K, F, R>(
+        &mut self,
+        id: LayoutId,
+        f: impl FnOnce(&mut K) -> R,
+    ) -> Option<R>
+    where
+        K: 'static,
+        F: FnMut(
+                &K,
+                Size<Option<Pixels>>,
+                Size<AvailableSpace>,
+                bool,
+                &mut Window,
+                &mut App,
+            ) -> LeafMeasurement
+            + 'static,
+    {
+        let context = self.contexts.get_mut(node_key(id.into()))?;
+        with_context_measure_key_mut::<K, F, R>(context, f)
     }
 
     fn acquire_node(

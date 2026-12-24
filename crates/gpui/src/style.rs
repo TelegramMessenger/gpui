@@ -505,6 +505,38 @@ impl TextStyle {
             strikethrough: self.strikethrough,
         }
     }
+
+    pub(crate) fn to_highlighted_run(
+        &self,
+        style: impl Into<HighlightStyle>,
+        len: usize,
+    ) -> TextRun {
+        let style = style.into();
+        let mut color = self.color;
+        if let Some(highlight_color) = style.color {
+            color = color.blend(highlight_color);
+        }
+        if let Some(factor) = style.fade_out {
+            color.fade_out(factor);
+        }
+        TextRun {
+            len,
+            font: Font {
+                family: self.font_family.clone(),
+                features: self.font_features.clone(),
+                fallbacks: self
+                    .font_fallbacks
+                    .clone()
+                    .filter(|fallbacks| !fallbacks.fallback_list().is_empty()),
+                weight: style.font_weight.unwrap_or(self.font_weight),
+                style: style.font_style.unwrap_or(self.font_style),
+            },
+            color,
+            background_color: style.background_color.or(self.background_color),
+            underline: style.underline.or(self.underline),
+            strikethrough: style.strikethrough.or(self.strikethrough),
+        }
+    }
 }
 
 /// A highlight style to apply, similar to a `TextStyle` except

@@ -170,7 +170,7 @@ macro_rules! text {
 }
 
 impl Element for Text {
-    type RequestLayoutState = TextLayout;
+    type RequestLayoutState = LayoutId;
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -247,7 +247,7 @@ impl Element for Text {
 }
 
 impl Element for &'static str {
-    type RequestLayoutState = TextLayout;
+    type RequestLayoutState = LayoutId;
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -263,11 +263,10 @@ impl Element for &'static str {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let state = TextLayout::default();
-        let layout_id = state.layout(SharedString::new_static(self), None, window, cx);
-        (layout_id, state)
+        let layout_id = layout_inline_text(SharedString::new_static(self), window);
+        (layout_id, layout_id)
     }
 
     fn prepaint(
@@ -275,11 +274,11 @@ impl Element for &'static str {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        text_layout: &mut Self::RequestLayoutState,
+        layout_id: &mut Self::RequestLayoutState,
         window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self, window)
+        prepaint_inline_text(*layout_id, bounds, self, window)
     }
 
     fn paint(
@@ -287,12 +286,12 @@ impl Element for &'static str {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
-        text_layout: &mut TextLayout,
+        layout_id: &mut Self::RequestLayoutState,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
-        text_layout.paint(self, window, cx)
+        paint_inline_text(*layout_id, self, window, cx)
     }
 }
 
@@ -313,7 +312,7 @@ impl IntoElement for Cow<'static, str> {
 }
 
 impl Element for SharedString {
-    type RequestLayoutState = TextLayout;
+    type RequestLayoutState = LayoutId;
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -329,11 +328,10 @@ impl Element for SharedString {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let state = TextLayout::default();
-        let layout_id = state.layout(self.clone(), None, window, cx);
-        (layout_id, state)
+        let layout_id = layout_inline_text(self.clone(), window);
+        (layout_id, layout_id)
     }
 
     fn prepaint(
@@ -341,11 +339,11 @@ impl Element for SharedString {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        text_layout: &mut Self::RequestLayoutState,
+        layout_id: &mut Self::RequestLayoutState,
         window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self.as_ref(), window)
+        prepaint_inline_text(*layout_id, bounds, self.as_ref(), window)
     }
 
     fn paint(
@@ -353,13 +351,176 @@ impl Element for SharedString {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
-        text_layout: &mut Self::RequestLayoutState,
+        layout_id: &mut Self::RequestLayoutState,
         _: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        text_layout.paint(self.as_ref(), window, cx)
+        paint_inline_text(*layout_id, self.as_ref(), window, cx)
     }
+}
+
+type TextMeasureFn = fn(
+    &TextMeasure,
+    Size<Option<Pixels>>,
+    Size<crate::AvailableSpace>,
+    bool,
+    &mut Window,
+    &mut App,
+) -> LeafMeasurement;
+
+enum TextLayoutSlot {
+    Inline(RefCell<Option<TextLayoutInner>>),
+    Shared(TextLayout),
+}
+
+impl TextLayoutSlot {
+    fn borrow(&self) -> std::cell::Ref<'_, Option<TextLayoutInner>> {
+        match self {
+            Self::Inline(cell) => cell.borrow(),
+            Self::Shared(layout) => layout.0.borrow(),
+        }
+    }
+
+    fn borrow_mut(&self) -> std::cell::RefMut<'_, Option<TextLayoutInner>> {
+        match self {
+            Self::Inline(cell) => cell.borrow_mut(),
+            Self::Shared(layout) => layout.0.borrow_mut(),
+        }
+    }
+
+    fn take_for_reuse(&mut self) -> Option<TextLayoutInner> {
+        match self {
+            Self::Inline(cell) => cell.get_mut().take(),
+            Self::Shared(layout) => {
+                // Whoever holds the previous frame's layout, such as an element reading it in an
+                // event handler, keeps it; otherwise it is moved rather than copied.
+                if Rc::strong_count(&layout.0) == 1 {
+                    layout.0.borrow_mut().take()
+                } else {
+                    layout
+                        .0
+                        .borrow()
+                        .as_ref()
+                        .map(TextLayoutInner::clone_measurement)
+                }
+            }
+        }
+    }
+
+    fn store(&mut self, measured: TextLayoutInner) {
+        match self {
+            Self::Inline(cell) => *cell.get_mut() = Some(measured),
+            Self::Shared(layout) => *layout.0.borrow_mut() = Some(measured),
+        }
+    }
+
+    fn take_inline(&mut self) -> Option<TextLayoutInner> {
+        match self {
+            Self::Inline(cell) => cell.get_mut().take(),
+            Self::Shared(layout) => layout.0.borrow_mut().take(),
+        }
+    }
+
+    fn set_placement(&mut self, placement: TextPlacement, text: &str) {
+        match self {
+            Self::Inline(cell) => {
+                cell.get_mut()
+                    .as_mut()
+                    .with_context(|| format!("measurement has not been performed on {text}"))
+                    .unwrap()
+                    .placement = Some(placement);
+            }
+            Self::Shared(layout) => {
+                layout
+                    .0
+                    .borrow_mut()
+                    .as_mut()
+                    .with_context(|| format!("measurement has not been performed on {text}"))
+                    .unwrap()
+                    .placement = Some(placement);
+            }
+        }
+    }
+}
+
+trait DefaultTextRuns {
+    fn default_runs(text: &str, text_style: &TextStyle) -> Self;
+}
+
+impl DefaultTextRuns for Vec<TextRun> {
+    fn default_runs(text: &str, text_style: &TextStyle) -> Self {
+        vec![text_style.to_run(text.len())]
+    }
+}
+
+impl<T> DefaultTextRuns for Option<T> {
+    fn default_runs(_text: &str, _text_style: &TextStyle) -> Self {
+        None
+    }
+}
+
+fn layout_inline_text(text: SharedString, window: &mut Window) -> LayoutId {
+    let text_style = window.text_style();
+    let font_size = text_style.font_size.to_pixels(window.rem_size());
+    let line_height = window.pixel_snap(
+        text_style
+            .line_height
+            .to_pixels(font_size.into(), window.rem_size()),
+    );
+    let runs = DefaultTextRuns::default_runs(&text, &text_style);
+    let measure = TextMeasure {
+        text,
+        runs,
+        text_style,
+        font_size,
+        line_height,
+        scale_factor: window.scale_factor(),
+        font_generation: window.text_system().font_generation(),
+        element_state: TextLayoutSlot::Inline(RefCell::new(None)),
+    };
+    window.request_keyed_measure(
+        &crate::Style::default(),
+        measure,
+        TextMeasure::reuse_measurement,
+        TextMeasure::measure as TextMeasureFn,
+    )
+}
+
+fn prepaint_inline_text(
+    layout_id: LayoutId,
+    bounds: Bounds<Pixels>,
+    text: &str,
+    window: &mut Window,
+) {
+    let found = window
+        .with_layout_measure_key_mut::<TextMeasure, TextMeasureFn, _>(layout_id, |measure| {
+            let align = measure.text_style.text_align;
+            measure
+                .element_state
+                .set_placement(TextPlacement { bounds, align }, text);
+        })
+        .is_some();
+    if !found {
+        panic!("measurement has not been performed on {text}");
+    }
+}
+
+fn paint_inline_text(layout_id: LayoutId, text: &str, window: &mut Window, cx: &mut App) {
+    let element_state = window
+        .with_layout_measure_key_mut::<TextMeasure, TextMeasureFn, _>(layout_id, |measure| {
+            measure.element_state.take_inline()
+        })
+        .flatten()
+        .with_context(|| format!("failed to paint {text}: measurement has not been performed"))
+        .unwrap();
+    let result = TextLayout::paint_layout_inner(&element_state, TextPaintPass::All, window, cx);
+    window.with_layout_measure_key_mut::<TextMeasure, TextMeasureFn, _>(layout_id, |measure| {
+        measure.element_state.store(element_state);
+    });
+    result
+        .with_context(|| format!("failed to paint {text}"))
+        .unwrap();
 }
 
 /// Renders text with runs of different styles.
@@ -471,12 +632,7 @@ impl StyledText {
                 });
             }
             debug_assert!(text.is_char_boundary(range.end));
-            runs.push(
-                default_style
-                    .clone()
-                    .highlight(highlight)
-                    .to_run(range.len()),
-            );
+            runs.push(default_style.to_highlighted_run(highlight, range.len()));
             ix = range.end;
         }
         if ix < text.len() {
@@ -726,7 +882,7 @@ pub(crate) struct TextMeasure {
     line_height: Pixels,
     scale_factor: f32,
     font_generation: usize,
-    element_state: TextLayout,
+    element_state: TextLayoutSlot,
 }
 
 impl TextMeasure {
@@ -743,23 +899,11 @@ impl TextMeasure {
         {
             return false;
         }
-        // Whoever holds the previous frame's layout, such as an element reading it in an
-        // event handler, keeps it; otherwise it is moved rather than copied.
-        let measured = if Rc::strong_count(&previous.element_state.0) == 1 {
-            previous.element_state.0.borrow_mut().take()
-        } else {
-            previous
-                .element_state
-                .0
-                .borrow()
-                .as_ref()
-                .map(TextLayoutInner::clone_measurement)
-        };
-        let Some(mut measured) = measured else {
+        let Some(mut measured) = previous.element_state.take_for_reuse() else {
             return false;
         };
         measured.placement = None;
-        *self.element_state.0.borrow_mut() = Some(measured);
+        self.element_state.store(measured);
         true
     }
 
@@ -840,7 +984,7 @@ impl TextMeasure {
                 (None, "", TruncateFrom::End)
             };
 
-        if let Some(text_layout) = element_state.0.borrow().as_ref()
+        if let Some(text_layout) = element_state.borrow().as_ref()
             && let Some(size) = text_layout.size
             && wrap_width == text_layout.wrap_width
             && truncate_width == text_layout.truncate_width
@@ -1178,8 +1322,8 @@ impl TextMeasure {
             size.width = size.width.max(line_size.width);
         }
         let first_baseline = first_baseline(&lines, line_height);
-        if final_layout || element_state.0.borrow().is_none() {
-            element_state.0.borrow_mut().replace(TextLayoutInner {
+        if final_layout || element_state.borrow().is_none() {
+            element_state.borrow_mut().replace(TextLayoutInner {
                 lines,
                 len,
                 line_height,
@@ -1281,6 +1425,7 @@ impl TextLayoutInner {
 }
 
 impl TextLayout {
+    #[allow(dead_code)]
     fn layout(
         &self,
         text: SharedString,
@@ -1304,7 +1449,7 @@ impl TextLayout {
             &crate::Style::default(),
             self.measurement_with_style(text, runs, text_style, window),
             TextMeasure::reuse_measurement,
-            TextMeasure::measure,
+            TextMeasure::measure as TextMeasureFn,
         )
     }
 
@@ -1345,7 +1490,7 @@ impl TextLayout {
             line_height,
             scale_factor: window.scale_factor(),
             font_generation: window.text_system().font_generation(),
-            element_state: self.clone(),
+            element_state: TextLayoutSlot::Shared(self.clone()),
         }
     }
 
@@ -1389,6 +1534,15 @@ impl TextLayout {
         let element_state = element_state
             .as_ref()
             .context("measurement has not been performed")?;
+        Self::paint_layout_inner(element_state, pass, window, cx)
+    }
+
+    fn paint_layout_inner(
+        element_state: &TextLayoutInner,
+        pass: TextPaintPass,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> anyhow::Result<()> {
         let TextPlacement { bounds, align } = element_state
             .placement
             .context("prepaint has not been performed")?;

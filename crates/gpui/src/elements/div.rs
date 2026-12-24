@@ -97,7 +97,7 @@ impl Div {
 /// a child element of the `Div`. These IDs are used to query the layout engine for the computed
 /// bounds of the children after the layout phase is complete.
 pub struct DivFrameState {
-    child_layout_ids: SmallVec<[LayoutId; 2]>,
+    child_layout_ids: SmallVec<[LayoutId; 8]>,
 }
 
 impl Styled for Div {

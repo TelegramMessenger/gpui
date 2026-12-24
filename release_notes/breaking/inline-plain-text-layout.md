@@ -1,0 +1,1 @@
+gpui: `Element::RequestLayoutState` for `Text`, `&'static str`, and `SharedString` is now `LayoutId` instead of `TextLayout`, storing plain text measurements inline in the layout node instead of allocating an `Rc<RefCell<_>>` per frame. Use `StyledText` and `StyledText::layout` when you need a `TextLayout` handle.

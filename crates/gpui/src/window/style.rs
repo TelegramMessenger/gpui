@@ -54,12 +54,17 @@ impl Style {
         }
 
         let rem_size = window.rem_size();
-        let corner_radii = self
-            .corner_radii
-            .to_pixels(rem_size)
-            .clamp_radii_for_quad_size(bounds.size);
+        let corner_radii = if self.corner_radii == Corners::default() {
+            Corners::default()
+        } else {
+            self.corner_radii
+                .to_pixels(rem_size)
+                .clamp_radii_for_quad_size(bounds.size)
+        };
 
-        window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
+        if !self.box_shadow.is_empty() {
+            window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
+        }
 
         let background_color = self.background.as_ref().and_then(Fill::color);
         if background_color.is_some_and(|color| !color.is_transparent()) {

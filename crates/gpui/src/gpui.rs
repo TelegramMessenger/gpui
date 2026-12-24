@@ -50,6 +50,8 @@ mod geometry;
 mod gestures;
 mod global;
 mod image_format;
+#[cfg(test)]
+mod inline_text_tests;
 mod input;
 mod inspector;
 mod interactive;
@@ -62,6 +64,8 @@ mod scene;
 mod shared_uri;
 mod spring;
 mod style;
+#[cfg(test)]
+mod style_highlight_tests;
 mod styled;
 mod subscription;
 mod svg_renderer;

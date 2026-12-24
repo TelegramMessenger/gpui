@@ -4763,6 +4763,9 @@ impl Window {
         size: Size<Pixels>,
         snapped_size: Size<ScaledPixels>,
     ) -> Corners<ScaledPixels> {
+        if corner_radii == Corners::default() {
+            return Corners::default();
+        }
         let scale_factor = self.scale_factor();
         let max = size.width.min(size.height) / 2.;
         let snapped_max = snapped_size.width.min(snapped_size.height) / 2.;
@@ -4778,6 +4781,9 @@ impl Window {
 
     #[inline]
     fn snap_border_widths(&self, edges: Edges<Pixels>) -> Edges<ScaledPixels> {
+        if edges == Edges::default() {
+            return Edges::default();
+        }
         edges.map(|e| self.snap_stroke(*e))
     }
 
@@ -6793,6 +6799,9 @@ impl Window {
         shadows: &[BoxShadow],
     ) {
         self.invalidator.debug_assert_paint();
+        if shadows.is_empty() {
+            return;
+        }
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
@@ -7773,6 +7782,28 @@ impl Window {
             self.rendered_frame.records.push_layout_scope(scope);
         }
         id
+    }
+
+    pub(crate) fn with_layout_measure_key_mut<K, F, R>(
+        &mut self,
+        id: LayoutId,
+        f: impl FnOnce(&mut K) -> R,
+    ) -> Option<R>
+    where
+        K: 'static,
+        F: FnMut(
+                &K,
+                Size<Option<Pixels>>,
+                Size<AvailableSpace>,
+                bool,
+                &mut Window,
+                &mut App,
+            ) -> LeafMeasurement
+            + 'static,
+    {
+        self.layout_engine
+            .as_mut()?
+            .with_measure_key_mut::<K, F, R>(id, f)
     }
 
     /// Drops the layout nodes kept from earlier frames, so the next frame builds its
