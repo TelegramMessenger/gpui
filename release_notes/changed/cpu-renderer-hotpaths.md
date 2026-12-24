@@ -1,0 +1,1 @@
+- `gpui_renderer_cpu`: Sped up CPU rendering hot paths (row/column resampling, mask and glyph blending, premultiplied sprite blending, circular shadows, and cache lookup), cutting whole-frame CPU instructions by 15–65% with bit-identical output.

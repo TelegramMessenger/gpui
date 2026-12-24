@@ -29,9 +29,14 @@ pub(crate) struct Glyphs {
 
 /// A text color with the weight that every coverage gives it, for each channel of a pixel.
 struct Ink {
+    opaque_pixel: u32,
     channels: [Channels; 4],
-    /// Three tables for the channels of subpixel glyphs, otherwise one for all of them.
-    weights: Vec<[Channels; 256]>,
+    weights: InkWeights,
+}
+
+enum InkWeights {
+    Monochrome([u16; 256]),
+    Subpixel([[u16; 256]; 3]),
 }
 
 impl Default for Glyphs {
@@ -132,52 +137,101 @@ impl Ink {
                 let contrasted = coverage * (contrast + 1.0) / (coverage * contrast + 1.0);
                 let gamma = (x * brightness + y) * contrasted + (z * brightness + w);
                 let corrected = contrasted + contrasted * (1.0 - contrasted) * gamma;
-                [blend::weight(corrected.clamp(0.0, 1.0) * alpha); 4]
+                blend::weight(corrected.clamp(0.0, 1.0) * alpha)
             })
         };
         Self {
+            opaque_pixel: blend::opaque_pixel(color),
             channels: [blend::channels(color); 4],
             weights: if is_subpixel {
-                vec![weights(b), weights(g), weights(r)]
+                InkWeights::Subpixel([weights(b), weights(g), weights(r)])
             } else {
-                vec![weights(brightness)]
+                InkWeights::Monochrome(weights(brightness))
             },
         }
     }
 
     #[inline(never)]
     fn blend_monochrome(&self, pixels: &mut [u32], stride: usize, tile: Tile<'_, u8>) {
-        let [weights] = self.weights.as_slice() else {
+        let InkWeights::Monochrome(weights) = &self.weights else {
             return;
         };
+        let opaque = [self.opaque_pixel; 4];
+        let colors = self.channels;
         for_each_block(pixels, stride, tile, |pixels, coverage| {
-            if *coverage != [0; BLOCK] {
-                let weights = coverage.map(|coverage| weights[usize::from(coverage)]);
-                blend::blend_weighted(pixels, &self.channels, &weights);
+            if *coverage == [0; BLOCK] {
+                return;
             }
+            let block_weights = coverage.map(|coverage| weights[usize::from(coverage)]);
+            if block_weights == [blend::FULL; BLOCK] {
+                *pixels = opaque;
+                return;
+            }
+            let expanded = blend::each_channel(block_weights);
+            let mut bytes = pixels.map(u32::to_le_bytes);
+            for ((byte, color), weight) in bytes
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(colors.as_flattened())
+                .zip(expanded.as_flattened())
+            {
+                *byte = blend::mix(*color, *weight, *byte);
+            }
+            *pixels = bytes.map(u32::from_le_bytes);
         });
     }
 
     #[inline(never)]
     fn blend_subpixel(&self, pixels: &mut [u32], stride: usize, tile: Tile<'_, u32>, is_bgr: bool) {
-        let [blue, green, red] = self.weights.as_slice() else {
+        let InkWeights::Subpixel([blue, green, red]) = &self.weights else {
             return;
         };
-        for_each_block(pixels, stride, tile, |pixels, coverage| {
-            let [a, b, c, d] = *coverage;
-            if (a | b | c | d) & 0x00ff_ffff == 0 {
-                return;
-            }
-            let weights = coverage.map(|coverage| {
-                let [mut b, g, mut r, _] = coverage.to_le_bytes().map(usize::from);
-                if is_bgr {
-                    std::mem::swap(&mut b, &mut r);
+        let colors = self.channels;
+        if is_bgr {
+            for_each_block(pixels, stride, tile, |pixels, coverage| {
+                let [a, b, c, d] = *coverage;
+                if (a | b | c | d) & 0x00ff_ffff == 0 {
+                    return;
                 }
-                // The window stays as transparent as it is.
-                [blue[b][0], green[g][0], red[r][0], 0]
+                let block_weights = coverage.map(|coverage| {
+                    let [r, g, b, _] = coverage.to_le_bytes().map(usize::from);
+                    // The window stays as transparent as it is.
+                    [blue[b], green[g], red[r], 0]
+                });
+                let mut bytes = pixels.map(u32::to_le_bytes);
+                for ((byte, color), weight) in bytes
+                    .as_flattened_mut()
+                    .iter_mut()
+                    .zip(colors.as_flattened())
+                    .zip(block_weights.as_flattened())
+                {
+                    *byte = blend::mix(*color, *weight, *byte);
+                }
+                *pixels = bytes.map(u32::from_le_bytes);
             });
-            blend::blend_weighted(pixels, &self.channels, &weights);
-        });
+        } else {
+            for_each_block(pixels, stride, tile, |pixels, coverage| {
+                let [a, b, c, d] = *coverage;
+                if (a | b | c | d) & 0x00ff_ffff == 0 {
+                    return;
+                }
+                let block_weights = coverage.map(|coverage| {
+                    let [b, g, r, _] = coverage.to_le_bytes().map(usize::from);
+                    // The window stays as transparent as it is.
+                    [blue[b], green[g], red[r], 0]
+                });
+                let mut bytes = pixels.map(u32::to_le_bytes);
+                for ((byte, color), weight) in bytes
+                    .as_flattened_mut()
+                    .iter_mut()
+                    .zip(colors.as_flattened())
+                    .zip(block_weights.as_flattened())
+                {
+                    *byte = blend::mix(*color, *weight, *byte);
+                }
+                *pixels = bytes.map(u32::from_le_bytes);
+            });
+        }
     }
 }
 

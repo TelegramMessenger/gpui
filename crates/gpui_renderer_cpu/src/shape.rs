@@ -211,22 +211,11 @@ impl Shape {
             if columns.is_empty() || cover.whole == 0.0 {
                 continue;
             }
+            let row = canvas.pixels_from(columns.start, y);
             if cover.whole == 1.0 {
-                let row = canvas.pixels_from(columns.start, y);
                 paint.fill(&mut row[..columns.len()], columns.start, y);
-                continue;
-            }
-            for x in columns.clone().step_by(4) {
-                let coverage = std::array::from_fn(|index| {
-                    if x + (index as i32) < columns.end {
-                        cover.whole
-                    } else {
-                        0.0
-                    }
-                });
-                with_four(canvas.pixels_from(x, y), 0, |pixels| {
-                    paint.cover(pixels, x, y, &coverage);
-                });
+            } else {
+                paint.fill_uniform(&mut row[..columns.len()], columns.start, y, cover.whole);
             }
         }
     }

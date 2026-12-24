@@ -22,7 +22,7 @@ pub(crate) struct Shadows {
     strengths: Vec<u16>,
 }
 
-type BlurredCorners = Cache<BlurredCorner, 7, 16>;
+type BlurredCorners = Cache<BlurredCorner, 7, 64>;
 
 /// What an inset shadow leaves out.
 enum Hole {
@@ -313,13 +313,29 @@ impl BlurredCorner {
         let reach = 2.5 / shape.inverse_scale;
         let inner = (reach.min(0.5 * shape.min_edge) - shape.radius).max(0.0) as i32 + 2;
         let outer = (shape.radius + reach) as i32 + 1;
-        let powers =
-            |offset: f32| (0..outer).map(move |pixel| (offset + pixel as f32).powf(shape.exponent));
-        let across = powers(shape.offset[0]).collect::<Vec<_>>();
-        let bent = powers(shape.offset[1])
-            .flat_map(|down| across.iter().map(move |across| across + down))
-            .map(|sum| shape.strength(sum.powf(1.0 / shape.exponent)))
-            .collect();
+        let bent = if shape.exponent == 2.0 {
+            let squares = |offset: f32| {
+                (0..outer).map(move |pixel| {
+                    let distance = offset + pixel as f32;
+                    distance * distance
+                })
+            };
+            let across = squares(shape.offset[0]).collect::<Vec<_>>();
+            squares(shape.offset[1])
+                .flat_map(|down| across.iter().map(move |across| across + down))
+                .map(|sum| shape.strength(sum.sqrt()))
+                .collect()
+        } else {
+            let powers = |offset: f32| {
+                (0..outer).map(move |pixel| (offset + pixel as f32).powf(shape.exponent))
+            };
+            let across = powers(shape.offset[0]).collect::<Vec<_>>();
+            let inv_exponent = 1.0 / shape.exponent;
+            powers(shape.offset[1])
+                .flat_map(|down| across.iter().map(move |across| across + down))
+                .map(|sum| shape.strength(sum.powf(inv_exponent)))
+                .collect()
+        };
         let straight = (-inner..outer)
             .map(|column| shape.strength(shape.offset[0] + column as f32))
             .collect();

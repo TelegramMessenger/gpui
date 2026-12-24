@@ -225,31 +225,10 @@ fn blend_layers<const N: usize>(
     *pixels = bytes.map(u32::from_le_bytes);
 }
 
-/// Blends four colors over four pixels, each as strongly as its weight says.
+/// Blends four colors over the part of four pixels that a shape covers.
 ///
 /// This isn't inlined because LLVM only turns it into good SIMD code while it doesn't know where
 /// the arguments come from.
-#[inline(never)]
-pub(crate) fn blend_weighted(
-    pixels: &mut [u32; 4],
-    colors: &[Channels; 4],
-    weights: &[Channels; 4],
-) {
-    let mut bytes = pixels.map(u32::to_le_bytes);
-    for ((byte, color), weight) in bytes
-        .as_flattened_mut()
-        .iter_mut()
-        .zip(colors.as_flattened())
-        .zip(weights.as_flattened())
-    {
-        *byte = mix(*color, *weight, *byte);
-    }
-    *pixels = bytes.map(u32::from_le_bytes);
-}
-
-/// Blends four colors over the part of four pixels that a shape covers.
-///
-/// Not inlined for the same reason as [`blend_weighted`].
 #[inline(never)]
 pub(crate) fn blend_covered(
     pixels: &mut [u32; 4],
@@ -289,7 +268,7 @@ pub(crate) fn blend_neighbors(
     blend_neighbor_channels(pixels, colors[0], &weights[0], colors[1], &weights[1]);
 }
 
-/// Not inlined for the same reason as [`blend_weighted`].
+/// Not inlined for the same reason as [`blend_covered`].
 #[inline(never)]
 fn blend_neighbor_channels(
     pixels: &mut [u32; 4],
@@ -338,21 +317,50 @@ pub(crate) fn with_four(pixels: &mut [u32], first: usize, draw: impl FnOnce(&mut
 }
 
 /// Blends one color over a row, with a weight for every pixel. `pixels` can go on after them.
+#[inline(never)]
 pub(crate) fn blend_mask(pixels: &mut [u32], color: Color, weights: &[u16]) {
     let pixel = opaque_pixel(color);
     let colors = [channels(color); 4];
-    for (index, weights) in weights.chunks(4).enumerate() {
-        let weights = four_or_fewer(weights);
-        if weights == [0; 4] {
+    let pixels = &mut pixels[..weights.len()];
+    let (pixel_blocks, pixel_rest) = pixels.as_chunks_mut::<4>();
+    let (weight_blocks, weight_rest) = weights.as_chunks::<4>();
+    for (dst, &w) in pixel_blocks.iter_mut().zip(weight_blocks) {
+        if w == [0; 4] {
             continue;
         }
-        with_four(pixels, index * 4, |pixels| {
-            if weights == [FULL; 4] {
-                *pixels = [pixel; 4];
-            } else {
-                blend_weighted(pixels, &colors, &each_channel(weights));
+        if w == [FULL; 4] {
+            *dst = [pixel; 4];
+            continue;
+        }
+        let expanded = each_channel(w);
+        let mut bytes = dst.map(u32::to_le_bytes);
+        for ((byte, color), weight) in bytes
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(colors.as_flattened())
+            .zip(expanded.as_flattened())
+        {
+            *byte = mix(*color, *weight, *byte);
+        }
+        *dst = bytes.map(u32::from_le_bytes);
+    }
+    if !weight_rest.is_empty() {
+        let w = four_or_fewer(weight_rest);
+        if w != [0; 4] {
+            let mut copy = four_or_fewer(pixel_rest);
+            let expanded = each_channel(w);
+            let mut bytes = copy.map(u32::to_le_bytes);
+            for ((byte, color), weight) in bytes
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(colors.as_flattened())
+                .zip(expanded.as_flattened())
+            {
+                *byte = mix(*color, *weight, *byte);
             }
-        });
+            copy = bytes.map(u32::from_le_bytes);
+            pixel_rest.copy_from_slice(&copy[..pixel_rest.len()]);
+        }
     }
 }
 
