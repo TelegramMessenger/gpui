@@ -500,7 +500,13 @@ pub struct KeystrokeDisplay<'a> {
 
 impl std::fmt::Display for KeystrokeDisplay<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        display_modifiers(self.modifiers, self.os, f)?;
+        let mut modifiers = *self.modifiers;
+        // macOS folds Shift into keys like Ö. Both ö and Ö display as Ö.
+        if self.os == OperatingSystem::Mac && self.key.parse::<char>().is_ok_and(char::is_uppercase)
+        {
+            modifiers.shift = true;
+        }
+        display_modifiers(&modifiers, self.os, f)?;
         display_key(self.key, self.os, f)
     }
 }
@@ -738,6 +744,12 @@ impl<T: AsKeystroke + ?Sized> AsKeystroke for &T {
     fn as_keystroke(&self) -> &Keystroke {
         (**self).as_keystroke()
     }
+}
+
+#[test]
+fn displays_shift_for_uppercase_key_equivalents() {
+    let key = Keystroke::parse("cmd-Ö").unwrap();
+    assert_eq!(key.display(OperatingSystem::Mac).to_string(), "⌘⇧Ö");
 }
 
 fn display_modifiers(

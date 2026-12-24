@@ -157,7 +157,7 @@ impl Element for Svg {
     ) where
         Self: Sized,
     {
-        self.interactivity.paint(
+        self.interactivity.paint_visible_svg(
             global_id,
             inspector_id,
             bounds,
@@ -245,6 +245,33 @@ impl InteractiveElement for Svg {
     fn interactivity(&mut self) -> &mut Interactivity {
         self.interactivity.discard_resolved_style();
         &mut self.interactivity
+    }
+}
+
+impl Interactivity {
+    fn paint_visible_svg(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        hitbox: Option<&Hitbox>,
+        window: &mut Window,
+        cx: &mut App,
+        paint: impl FnOnce(&crate::Style, &mut Window, &mut App),
+    ) {
+        self.paint(
+            global_id,
+            inspector_id,
+            bounds,
+            hitbox,
+            window,
+            cx,
+            |style, window, cx| {
+                if style.display != crate::Display::None {
+                    paint(style, window, cx);
+                }
+            },
+        );
     }
 }
 
@@ -723,6 +750,39 @@ mod tests {
             assert!(pose.center_offset.iter().all(|offset| offset.abs() < 1e-3));
         }
         assert_eq!(renders.get(), renders_before_frames);
+    }
+
+    #[crate::test]
+    fn svg_hidden_at_paint_is_not_painted_or_animated(cx: &mut TestAppContext) {
+        struct IconRow;
+
+        impl Render for IconRow {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let spin = TimedTransformation::rotation(
+                    Duration::from_secs(1),
+                    Transformation::default(),
+                );
+                div().group("row").size(px(48.)).child(
+                    svg()
+                        .data(SQUARE_SVG)
+                        .size(px(16.))
+                        .text_color(red())
+                        .with_timed_transformation(spin)
+                        .group_hover("row", |style| style.hidden()),
+                )
+            }
+        }
+
+        let (_, cx) = &mut cx.add_window_view(|_, _| IconRow);
+        for (x, visible) in [(100., true), (8., false), (100., true)] {
+            cx.simulate_mouse_move(crate::point(px(x), px(8.)), None, crate::Modifiers::none());
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                assert_eq!(scene.monochrome_sprites.len(), usize::from(visible));
+                assert_eq!(scene.animation_frame_interval().is_some(), visible);
+            });
+        }
     }
 
     #[crate::test]

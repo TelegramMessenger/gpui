@@ -10,6 +10,7 @@ cfg_select! {
         mod runner;
         #[path = "../../../gpui_platform/tests/desktop/mod.rs"]
         mod desktop;
+        mod quick_look;
 
         fn application() -> gpui::Application {
             let platform = gpui_platform_macos::MacPlatform::new(false);

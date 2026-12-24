@@ -325,6 +325,14 @@ impl LineWrapper {
                         // Keep measured positions local to a row: a long
                         // fractional-width line need not accumulate offsets.
                         width = (width - x) + indent_width;
+                        // Drop the indent if it would push the carried suffix past the edge.
+                        let (next_indent, indent_width) = if width > wrap_width && next_indent != 0
+                        {
+                            width -= indent_width;
+                            (0, Pixels::ZERO)
+                        } else {
+                            (next_indent, indent_width)
+                        };
                         grapheme_start.1 = (grapheme_start.1 - x) + indent_width;
                         wrapping.start.1 = Pixels::ZERO;
                         return Some(Boundary::new(ix, next_indent));
@@ -2170,6 +2178,35 @@ mod tests {
                 "{text:?}",
             );
         }
+    }
+
+    #[test]
+    fn same_indent_leaves_room_for_the_carried_suffix() {
+        let (mut wrapper, _) = fixed_width_system();
+        let mut wrap = |suffix: Vec<LineFragment>| {
+            let mut fragments = vec![
+                LineFragment::text("        a"),
+                LineFragment::element(px(30.), 1),
+            ];
+            fragments.extend(suffix);
+            wrapper
+                .wrap_line(&fragments, px(60.), IndentAdjustment::SameIndent)
+                .collect::<Vec<_>>()
+        };
+        let first = Boundary::new(9, 0);
+        let second = Boundary::new(11, 0);
+        assert_eq!(
+            [
+                wrap(vec![]),
+                wrap(vec![LineFragment::text(" abcde")]),
+                wrap(vec![
+                    LineFragment::text(" "),
+                    LineFragment::element(px(24.), 1),
+                    LineFragment::text("e"),
+                ]),
+            ],
+            [vec![first], vec![first, second], vec![first, second]]
+        );
     }
 
     #[test]

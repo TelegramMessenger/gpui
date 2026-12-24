@@ -55,6 +55,12 @@ impl ImageFormat {
             "image/x-icon" | "image/vnd.microsoft.icon" => Self::ICO,
             _ => Self(mime.into()),
         })
+        .map(|format| match format.mime_type() {
+            "image/x-png" => Self::PNG,
+            "image/x-tiff" => Self::TIFF,
+            "image/x-ico" | "image/icon" => Self::ICO,
+            _ => format,
+        })
     }
 
     /// The canonical MIME type without parameters.
@@ -229,6 +235,48 @@ mod tests {
                 ImageFormat::from_mime_type(invalid).is_none(),
                 "{invalid:?}"
             );
+        }
+    }
+
+    #[test]
+    fn legacy_png_tiff_and_ico_aliases_use_the_canonical_format_preference() {
+        for (offered, expected) in [
+            ("image/x-png", ImageFormat::PNG),
+            ("IMAGE/X-PNG; charset=binary", ImageFormat::PNG),
+            ("image/x-tiff", ImageFormat::TIFF),
+            ("image/x-ico", ImageFormat::ICO),
+            ("IMAGE/X-ICO", ImageFormat::ICO),
+            ("image/icon", ImageFormat::ICO),
+        ] {
+            let preferences = ClipboardImagePreferences::new(std::slice::from_ref(&expected));
+            let format = ImageFormat::from_mime_type(offered).unwrap();
+            assert_eq!(format, expected, "{offered:?}");
+            assert_eq!(preferences.rank(&format), 0, "{offered:?}");
+        }
+    }
+
+    #[cfg(feature = "image")]
+    #[test]
+    fn legacy_png_tiff_and_ico_aliases_decode_with_default_decoder() {
+        use crate::{DefaultImageDecoder, ImageDecodeLimits, ImageDecoder as _};
+        use image::{Rgba, RgbaImage};
+        use std::io::Cursor;
+
+        let pixel = RgbaImage::from_pixel(1, 1, Rgba([1, 2, 3, 255]));
+        for (offered, encoded_format) in [
+            ("image/x-png", image::ImageFormat::Png),
+            ("image/x-tiff", image::ImageFormat::Tiff),
+            ("image/x-ico", image::ImageFormat::Ico),
+            ("image/icon", image::ImageFormat::Ico),
+        ] {
+            let mut bytes = Cursor::new(Vec::new());
+            pixel.write_to(&mut bytes, encoded_format).unwrap();
+            let format = ImageFormat::from_mime_type(offered).unwrap();
+            let decoded = DefaultImageDecoder
+                .decode(bytes.get_ref(), Some(&format), ImageDecodeLimits::default())
+                .unwrap()
+                .expect("alias should decode with DefaultImageDecoder");
+            assert_eq!(decoded.as_bytes(0).unwrap(), [3, 2, 1, 255], "{offered:?}");
         }
     }
 

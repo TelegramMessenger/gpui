@@ -1204,6 +1204,29 @@ impl WindowTextSystem {
         &self,
         text: Text,
         font_size: Pixels,
+        text_runs: &[TextRun],
+        force_width: Option<Pixels>,
+    ) -> Arc<LineLayout>
+    where
+        Text: AsRef<str>,
+        SharedString: From<Text>,
+    {
+        if !text.as_ref().is_empty() && text_runs.iter().any(|run| run.len == 0) {
+            let runs: Vec<_> = text_runs
+                .iter()
+                .filter(|run| run.len != 0)
+                .cloned()
+                .collect();
+            self.layout_line_with_runs(text, font_size, &runs, force_width)
+        } else {
+            self.layout_line_with_runs(text, font_size, text_runs, force_width)
+        }
+    }
+
+    fn layout_line_with_runs<Text>(
+        &self,
+        text: Text,
+        font_size: Pixels,
         runs: &[TextRun],
         force_width: Option<Pixels>,
     ) -> Arc<LineLayout>
@@ -1898,6 +1921,36 @@ pub(crate) mod font_resolution_tests {
         ) -> TextRenderingMode {
             NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
         }
+    }
+
+    #[test]
+    fn layout_line_skips_zero_length_runs_on_non_empty_text() {
+        let platform = Arc::new(CountingTextSystem::new(3));
+        let system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
+        let run = TextRun {
+            len: 1,
+            font: font("Primary"),
+            ..Default::default()
+        };
+        let empty = TextRun {
+            len: 0,
+            font: font("Unused"),
+            color: crate::white(),
+            ..Default::default()
+        };
+        let split = [run.clone(), empty.clone(), run.clone()];
+        let merged = [TextRun { len: 2, ..run }];
+        let line = system.layout_line("==", px(16.), &merged, None);
+        let shaped = system.shape_line("==".into(), px(16.), &split, None);
+        assert!(Arc::ptr_eq(&line, &shaped.layout));
+
+        let only_empty = std::slice::from_ref(&empty);
+        let bare = system.layout_line("x", px(16.), &[], None);
+        let single = system.layout_line("x", px(16.), only_empty, None);
+        assert!(Arc::ptr_eq(&bare, &single));
+        assert_eq!(platform.font_id_calls.load(Ordering::SeqCst), 1);
+        let _ = system.layout_line("", px(16.), only_empty, None);
+        assert_eq!(platform.font_id_calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

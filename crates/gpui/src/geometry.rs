@@ -1113,10 +1113,18 @@ impl<T: PartialOrd + Add<T, Output = T> + Sub<Output = T> + Clone + Debug + Defa
     /// ```
     pub fn intersect(&self, other: &Self) -> Self {
         let upper_left = self.origin.max(&other.origin);
-        let bottom_right = self
-            .bottom_right()
-            .min(&other.bottom_right())
-            .max(&upper_left);
+        let a = self.bottom_right();
+        let b = other.bottom_right();
+        let bottom_right = a.min(&b).max(&upper_left);
+
+        // Subtracting the origin again can change a fractional size even without clipping.
+        if bottom_right.x > upper_left.x
+            && bottom_right.y > upper_left.y
+            && ((upper_left == self.origin && bottom_right == a)
+                || (upper_left == other.origin && bottom_right == b))
+        {
+            return Self::new(upper_left, self.size.min(&other.size));
+        }
         Self::from_corners(upper_left, bottom_right)
     }
 
@@ -4217,6 +4225,20 @@ mod tests {
         assert_eq!(empty.join(&bounds), bounds);
         assert_eq!(Bounds::default().join(&bounds), bounds);
         assert_ne!(bounds.union(&empty), bounds);
+    }
+
+    #[test]
+    fn intersection_preserves_contained_pixel_bounds() {
+        let outer = Bounds::new(Point::default(), size(px(800.), px(600.)));
+        let inner = Bounds::new(point(px(128.), px(128.)), size(px(100.4), px(20.4)));
+        for clipped in [
+            outer.intersect(&inner),
+            inner.intersect(&outer),
+            inner.intersect(&inner),
+        ] {
+            assert_eq!(clipped.to_device_pixels(1.25), inner.to_device_pixels(1.25));
+            assert_eq!(clipped, inner);
+        }
     }
 
     #[test]

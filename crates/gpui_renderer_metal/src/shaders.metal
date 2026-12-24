@@ -234,7 +234,9 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
     float4 border_color = input.border_color;
 
     // Dashed border logic when border_style == 1
-    if (quad.border_style == 1) {
+    if (all(border == 0.0)) {
+      border_color.a = 0.0;
+    } else if (quad.border_style == 1) {
       // Position along the perimeter in "dash space", where each dash
       // period has length 1
       float t = 0.0;

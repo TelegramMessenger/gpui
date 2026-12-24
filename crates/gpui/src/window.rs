@@ -11959,6 +11959,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn default_bounds_uses_visible_bounds() {
+        use crate::PlatformDisplay;
+
+        #[derive(Debug)]
+        struct Display(Bounds<Pixels>);
+
+        impl PlatformDisplay for Display {
+            fn id(&self) -> crate::DisplayId {
+                crate::DisplayId::new(1)
+            }
+
+            fn uuid(&self) -> anyhow::Result<uuid::Uuid> {
+                Ok(uuid::Uuid::nil())
+            }
+
+            fn bounds(&self) -> Bounds<Pixels> {
+                Bounds::new(Point::default(), size(px(1920.), px(1080.)))
+            }
+
+            fn visible_bounds(&self) -> Bounds<Pixels> {
+                self.0
+            }
+
+            fn refresh_interval(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        for (visible, expected) in [
+            (
+                Bounds::new(point(px(60.), px(38.)), size(px(1380.), px(862.))),
+                Bounds::new(point(px(60.), px(38.)), size(px(1380.), px(862.))),
+            ),
+            (
+                Bounds::new(point(px(80.), px(38.)), size(px(1840.), px(1042.))),
+                Bounds::new(point(px(232.), px(38.)), size(px(1536.), px(1042.))),
+            ),
+            (
+                Bounds::new(Point::default(), size(px(1700.), px(1080.))),
+                Bounds::new(point(px(82.), px(0.)), size(px(1536.), px(1080.))),
+            ),
+        ] {
+            let display = Display(visible);
+            assert_eq!(display.default_bounds(), expected);
+            assert_eq!(
+                super::default_bounds(None, Some(&display)).get_bounds(),
+                expected
+            );
+        }
+    }
+
     #[gpui::test]
     fn test_window_set_bounds_and_stable_display_uuid(cx: &mut TestAppContext) {
         use crate::{Bounds, DisplayId, WindowBounds, WindowOptions, point, px, size};

@@ -561,8 +561,8 @@ impl WgpuContext {
     /// adapter that selection on a `VULKAN | GL` instance would have picked:
     ///
     /// - `GPUI_DEVICE_ID` isn't set, because it can name an adapter only the GL backend lists.
-    /// - The adapter is a discrete, integrated or "other" GPU. [`Self::sort_adapters`] ranks
-    ///   those ahead of or level with a GL adapter, but ranks a virtual GPU behind GL's "other".
+    /// - The adapter is discrete or integrated. [`Self::sort_adapters`] ranks those ahead
+    ///   of or level with a GL adapter, but an integrated GL GPU outranks Vulkan's "other".
     /// - The adapter is the compositor's GPU, when the compositor's GPU is known. GL adapters
     ///   report no device ID, so they never match it.
     ///
@@ -981,7 +981,7 @@ fn vulkan_choice_is_final(
 ) -> bool {
     let outranks_gl = matches!(
         info.device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Other
+        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
     );
     let is_compositor_gpu = compositor_gpu.is_none_or(|hint| {
         info.device != 0 && info.vendor == hint.vendor_id && info.device == hint.device_id
@@ -1290,6 +1290,9 @@ mod tests {
         let other_gpu = adapter_info(wgpu::DeviceType::DiscreteGpu, 0x10de, 0x2684);
         assert!(vulkan_choice_is_final(&other_gpu, None));
         assert!(!vulkan_choice_is_final(&other_gpu, Some(&hint)));
+
+        let other = adapter_info(wgpu::DeviceType::Other, 0x1af4, 0x1050);
+        assert!(!vulkan_choice_is_final(&other, None));
 
         // GL reports no device ID, so a virtual GPU behind GL's "other" type loses to it.
         let virtual_gpu = adapter_info(wgpu::DeviceType::VirtualGpu, 0x1af4, 0x1050);

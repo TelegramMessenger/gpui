@@ -34,8 +34,8 @@ impl PlatformKeyboardLayout for MacKeyboardLayout {
     }
 }
 
-impl PlatformKeyboardMapper for MacKeyboardMapper {
-    fn map_key_equivalent(
+impl MacKeyboardMapper {
+    fn map_key_by_layout(
         &self,
         mut keystroke: Keystroke,
         use_key_equivalents: bool,
@@ -62,8 +62,67 @@ impl PlatformKeyboardMapper for MacKeyboardMapper {
         KeybindingKeystroke::from_keystroke(keystroke)
     }
 
+    fn shifted_symbol(&self, key: &str) -> Option<char> {
+        let key = key.parse::<char>().ok()?;
+        if !key.is_ascii_punctuation() && !key.is_ascii_digit() {
+            return None;
+        }
+        let equivalents = self.key_equivalents.as_ref()?;
+        let equivalent = equivalents.get(&key)?;
+        // German maps [ to ö and { to Ö, but Swiss German maps { to é.
+        let mut uppercase = equivalent.to_uppercase();
+        let upper = uppercase.next()?;
+        (equivalent.is_lowercase()
+            && uppercase.next().is_none()
+            && upper.is_uppercase()
+            && equivalents.values().any(|&value| value == upper))
+        .then_some(upper)
+    }
+}
+
+impl PlatformKeyboardMapper for MacKeyboardMapper {
+    fn map_key_equivalent(
+        &self,
+        mut keystroke: Keystroke,
+        use_key_equivalents: bool,
+    ) -> KeybindingKeystroke {
+        if use_key_equivalents
+            && keystroke.modifiers.shift
+            && let Some(upper) = self.shifted_symbol(&keystroke.key)
+        {
+            keystroke.key = upper.to_string();
+            keystroke.modifiers.shift = false;
+            return KeybindingKeystroke::from_keystroke(keystroke);
+        }
+        self.map_key_by_layout(keystroke, use_key_equivalents)
+    }
+
     fn get_key_equivalents(&self) -> Option<&FxHashMap<char, char>> {
         self.key_equivalents.as_ref()
+    }
+}
+
+#[test]
+fn maps_shifted_punctuation_and_digit_equivalents() {
+    for (layout, binding, typed) in [
+        ("com.apple.keylayout.German", "cmd-shift-[", "cmd-Ö"),
+        (
+            "com.apple.keylayout.German",
+            "ctrl-cmd-shift-;",
+            "ctrl-cmd-Ü",
+        ),
+        ("com.apple.keylayout.Hungarian", "cmd-shift-0", "cmd-Ö"),
+        (
+            "com.apple.keylayout.SwissGerman",
+            "cmd-shift-[",
+            "cmd-shift-ö",
+        ),
+        ("com.apple.keylayout.German", "cmd-shift-/", "cmd-shift-ß"),
+    ] {
+        let mapper = MacKeyboardMapper::new(layout);
+        let binding = Keystroke::parse(binding).unwrap();
+        let mapped = mapper.map_key_equivalent(binding, true);
+        assert!(Keystroke::parse(typed).unwrap().should_match(&mapped));
     }
 }
 

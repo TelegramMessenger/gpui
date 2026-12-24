@@ -2400,39 +2400,37 @@ impl X11Client {
 
     pub(crate) fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         let state = self.0.borrow();
-        let root = state.xcb_connection.setup().roots[state.x_root_index].root;
-
-        let reply = state
-            .xcb_connection
-            .get_property(
-                false,
-                root,
-                state.atoms._NET_CLIENT_LIST_STACKING,
-                xproto::AtomEnum::WINDOW,
-                0,
-                u32::MAX,
-            )
-            .ok()?
-            .reply()
-            .ok()?;
-
-        let window_ids = reply
-            .value
-            .chunks_exact(4)
-            .filter_map(|chunk| chunk.try_into().ok().map(u32::from_ne_bytes))
-            .collect::<Vec<xproto::Window>>();
+        let screens = &state.xcb_connection.setup().roots;
+        let first = state
+            .keyboard_focused_window
+            .and_then(|window| state.windows.get(&window))
+            .map_or(state.x_root_index, |window| {
+                window.state.borrow().screen_index()
+            });
 
         let mut handles = Vec::new();
+        // Each screen has its own back-to-front stack. Start with the focused screen.
+        for screen in screens[first..].iter().chain(&screens[..first]) {
+            let reply = state
+                .xcb_connection
+                .get_property(
+                    false,
+                    screen.root,
+                    state.atoms._NET_CLIENT_LIST_STACKING,
+                    xproto::AtomEnum::WINDOW,
+                    0,
+                    u32::MAX,
+                )
+                .ok()?
+                .reply()
+                .ok()?;
 
-        // We need to reverse, since _NET_CLIENT_LIST_STACKING has
-        // a back-to-front order.
-        // See: https://specifications.freedesktop.org/wm-spec/1.3/ar01s03.html
-        for window_ref in window_ids
-            .iter()
-            .rev()
-            .filter_map(|&win| state.windows.get(&win))
-        {
-            handles.push(window_ref.handle());
+            for chunk in reply.value.rchunks_exact(4) {
+                let id = u32::from_ne_bytes(chunk.try_into().ok()?);
+                if let Some(window) = state.windows.get(&id) {
+                    handles.push(window.handle());
+                }
+            }
         }
 
         Some(handles)
@@ -4087,6 +4085,73 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated X11 display with two screens"]
+    fn window_stack_starts_on_the_focused_screen() -> anyhow::Result<()> {
+        use gpui::{
+            DisplayId, Empty, GraphicalEnvironment, WindowBounds, WindowHandle, WindowKind,
+        };
+        use raw_window_handle::RawWindowHandle;
+
+        let event_loop = calloop::EventLoop::try_new()?;
+        let (common, _main, _power) = LinuxCommon::new(event_loop.get_signal());
+        let connection = X11Connection::attach(
+            event_loop.handle(),
+            Rc::new(RefCell::new(common)),
+            &GraphicalEnvironment::detect(),
+        )?;
+        let client: &X11Client = &connection;
+        let open = |id: u64, screen| -> anyhow::Result<_> {
+            let handle = WindowHandle::<Empty>::new(id.into()).into();
+            let window = client.open_window(
+                handle,
+                WindowParams {
+                    window_bounds: WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        gpui::size(px(100.), px(100.)),
+                    )),
+                    titlebar: None,
+                    kind: WindowKind::Normal,
+                    is_movable: true,
+                    app_owns_titlebar_drag: false,
+                    is_resizable: true,
+                    is_minimizable: true,
+                    focus: false,
+                    show: false,
+                    icon: None,
+                    display_id: Some(DisplayId::new(screen)),
+                    app_id: None,
+                    window_min_size: None,
+                },
+            )?;
+            let RawWindowHandle::Xcb(raw) = window.window_handle()?.as_raw() else {
+                panic!("expected an XCB window");
+            };
+            Ok((window, handle, raw.window.get()))
+        };
+        let (_a, a, first) = open(1, 0)?;
+        let (_b, b, second) = open(2, 1)?;
+        let (_c, c, third) = open(3, 1)?;
+        {
+            let state = client.0.borrow();
+            let xcb = &state.xcb_connection;
+            for (screen, ids) in [(0, &[first][..]), (1, &[second, third][..])] {
+                xcb.change_property32(
+                    xproto::PropMode::REPLACE,
+                    xcb.setup().roots[screen].root,
+                    state.atoms._NET_CLIENT_LIST_STACKING,
+                    xproto::AtomEnum::WINDOW,
+                    ids,
+                )?
+                .check()?;
+            }
+        }
+        assert_eq!(client.window_stack(), Some(vec![a, c, b]));
+        client.0.borrow_mut().keyboard_focused_window = Some(third);
+        assert_eq!(client.window_stack(), Some(vec![c, b, a]));
+        Ok(())
     }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {

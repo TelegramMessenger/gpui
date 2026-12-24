@@ -320,7 +320,33 @@ impl Window {
                 dispatch_tree.bindings_for_input(&input, &dispatch_path);
             is_pending || !bindings.is_empty()
         });
+        // Replaying a prefix can change focus, bindings or key contexts.
+        let flush = is_pending && !continues_pending;
+        let (view, node_id) = if flush {
+            drop(view);
+            self.flush_pending_input(cx);
+            if self.invalidator.is_dirty() {
+                self.draw(cx).clear(cx);
+            }
+            let Some(view) = self
+                .native_views
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|view| Some(view.focus_handle.id) == self.focus)
+            else {
+                return false;
+            };
+            (view, self.focus_node_id_in_rendered_frame(self.focus))
+        } else {
+            (view, node_id)
+        };
         let is_reserved = !continues_pending && {
+            let dispatch_tree = &self.rendered_frame.dispatch_tree;
+            let dispatch_path = if flush {
+                dispatch_tree.dispatch_path(node_id)
+            } else {
+                dispatch_path
+            };
             let input = std::slice::from_ref(&event.keystroke);
             let (bindings, _, context_stack) =
                 dispatch_tree.bindings_for_input(input, &dispatch_path);
@@ -342,12 +368,6 @@ impl Window {
                     .iter()
                     .any(is_reserved)
         };
-        if is_pending && !continues_pending {
-            // The pending binding ends here, as it would in the window's own
-            // content. Left pending, it would be completed by a later key even
-            // after the view had used this one.
-            self.flush_pending_input(cx);
-        }
         if !continues_pending && !is_reserved {
             // The key is left for the view like any other. Dispatching it here
             // as well would dispatch it twice when the view then leaves it.
@@ -551,11 +571,6 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        let press = |keystroke: &'static str| KeyDownEvent {
-            keystroke: Keystroke::parse(keystroke).unwrap(),
-            is_held: false,
-            prefer_character_input: false,
-        };
         let actions = |cx: &mut TestAppContext| {
             window
                 .update(cx, |view, _, _| std::mem::take(&mut view.actions))
@@ -747,6 +762,267 @@ mod tests {
             .update(&mut cx, |view, _, _| std::mem::take(&mut view.presses))
             .unwrap();
         assert_eq!(presses, ["outside cover"]);
+    }
+
+    #[gpui::test]
+    fn pending_action_moves_focus_to_gpui_text_input_for_printable_key(cx: &mut TestAppContext) {
+        let window = open_window(cx);
+        let platform_window = cx.platform().expect_window(window.into());
+        window
+            .update(cx, |view, window, cx| {
+                view.context = "Native";
+                window.focus(&view.native_view.focus_handle(cx), cx);
+                cx.bind_keys([
+                    KeyBinding::new("cmd-k", Ordinary, None),
+                    KeyBinding::new("cmd-k o", Ordinary, None),
+                    KeyBinding::new("z", Reserved, Some("Native")),
+                ]);
+                view.native_view.reserve_action::<Reserved>();
+                cx.observe_keystrokes(|view, event, window, cx| {
+                    if event.keystroke.key == "k" {
+                        view.context = "Initial";
+                        window.refresh();
+                        window.focus(&view.other_focus, cx);
+                    }
+                })
+                .detach();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "cmd-k");
+        assert!(!platform_window.simulate_key_down_before_native_view(press("z")));
+        assert_eq!(platform_window.focused_native_view(), None);
+        window
+            .update(cx, |view, window, _| {
+                assert!(view.other_focus.is_focused(window));
+                assert_eq!(view.actions, ["ordinary"]);
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(window.dispatch_keystroke(Keystroke::parse("z").unwrap(), cx));
+        })
+        .unwrap();
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.inserted, ["z"]);
+                assert_eq!(view.actions, ["ordinary"]);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pending_action_moves_focus_to_gpui_content_before_native_view(cx: &mut TestAppContext) {
+        let window = prepare_pending_binding(
+            cx,
+            |view, window, cx| window.focus(&view.other_focus, cx),
+            None,
+            true,
+        );
+        let platform_window = cx.platform().expect_window(window.into());
+        assert!(!platform_window.simulate_key_down_before_native_view(press("cmd-r")));
+        window
+            .update(cx, |view, window, _| {
+                assert_eq!(view.actions, ["ordinary"]);
+                assert!(view.other_focus.is_focused(window));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pending_action_focuses_other_native_view_and_rechecks_reservation(cx: &mut TestAppContext) {
+        let window = open_dual_window(cx, true, false);
+        let platform_window = cx.platform().expect_window(window.into());
+        assert!(!platform_window.simulate_key_down_before_native_view(press("cmd-r")));
+        window
+            .update(cx, |view, _, _| assert!(view.actions.is_empty()))
+            .unwrap();
+
+        let window = open_dual_window(cx, false, true);
+        let platform_window = cx.platform().expect_window(window.into());
+        assert!(platform_window.simulate_key_down_before_native_view(press("cmd-r")));
+        window
+            .update(cx, |view, _, _| assert_eq!(view.actions, ["reserved"]))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pending_action_reserves_key_before_native_view(cx: &mut TestAppContext) {
+        let window = prepare_pending_binding(
+            cx,
+            |view, _, _| view.native_view.reserve_action::<Reserved>(),
+            None,
+            false,
+        );
+        let platform_window = cx.platform().expect_window(window.into());
+        assert!(platform_window.simulate_key_down_before_native_view(press("cmd-r")));
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.actions, ["ordinary", "reserved"])
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pending_action_changes_key_context_before_native_view(cx: &mut TestAppContext) {
+        let window = prepare_pending_binding(
+            cx,
+            |view, window, _| {
+                view.context = "Changed";
+                window.refresh();
+            },
+            Some("Changed"),
+            true,
+        );
+        let platform_window = cx.platform().expect_window(window.into());
+        assert!(platform_window.simulate_key_down_before_native_view(press("cmd-r")));
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.actions, ["ordinary", "reserved"])
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pending_action_drops_native_view_before_native_view(cx: &mut TestAppContext) {
+        let window = open_drop_window(cx);
+        let platform_window = cx.platform().expect_window(window.into());
+        window
+            .update(cx, |view, window, cx| {
+                window.focus(&view.native_view.as_ref().unwrap().focus_handle(cx), cx);
+                cx.bind_keys([
+                    KeyBinding::new("cmd-k", Ordinary, None),
+                    KeyBinding::new("cmd-k o", Ordinary, None),
+                    KeyBinding::new("cmd-r", Reserved, None),
+                ]);
+                view.native_view
+                    .as_ref()
+                    .unwrap()
+                    .reserve_action::<Reserved>();
+                cx.observe_keystrokes(|view, event, window, _| {
+                    if event.keystroke.key == "k" {
+                        view.native_view.take();
+                        window.refresh();
+                    }
+                })
+                .detach();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "cmd-k");
+        assert!(!platform_window.simulate_key_down_before_native_view(press("cmd-r")));
+        window
+            .update(cx, |view, window, _| {
+                assert!(view.native_view.is_none());
+                assert_eq!(
+                    window.focus.and_then(|id| window.native_view_for_focus(id)),
+                    None
+                );
+                assert_eq!(view.actions, ["ordinary"]);
+            })
+            .unwrap();
+    }
+
+    fn prepare_pending_binding(
+        cx: &mut TestAppContext,
+        on_replay: fn(&mut TestView, &mut Window, &mut App),
+        context: Option<&'static str>,
+        reserve_before: bool,
+    ) -> WindowHandle<TestView> {
+        let window = open_window(cx);
+        window
+            .update(cx, |view, window, cx| {
+                window.focus(&view.native_view.focus_handle(cx), cx);
+                cx.bind_keys([
+                    KeyBinding::new("cmd-k", Ordinary, None),
+                    KeyBinding::new("cmd-k o", Ordinary, None),
+                    KeyBinding::new("cmd-r", Reserved, context),
+                ]);
+                if reserve_before {
+                    view.native_view.reserve_action::<Reserved>();
+                }
+                cx.observe_keystrokes(move |view, event, window, cx| {
+                    if event.keystroke.key == "k" {
+                        on_replay(view, window, cx);
+                    }
+                })
+                .detach();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "cmd-k");
+        window
+    }
+
+    struct DualView {
+        first: NativeView,
+        second: NativeView,
+        actions: Vec<&'static str>,
+    }
+    impl Render for DualView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .on_action(cx.listener(|this, _: &Reserved, _, _| this.actions.push("reserved")))
+                .on_action(cx.listener(|this, _: &Ordinary, window, cx| {
+                    window.focus(&this.second.focus_handle(cx), cx);
+                }))
+                .child(self.first.clone())
+                .child(self.second.clone())
+        }
+    }
+    fn open_dual_window(
+        cx: &mut TestAppContext,
+        reserve_first: bool,
+        reserve_second: bool,
+    ) -> WindowHandle<DualView> {
+        let window = cx.add_window(|window, cx| {
+            let first = new_native_view(window, cx);
+            let second = new_native_view(window, cx);
+            if reserve_first {
+                first.reserve_action::<Reserved>();
+            }
+            if reserve_second {
+                second.reserve_action::<Reserved>();
+            }
+            DualView {
+                first,
+                second,
+                actions: Vec::new(),
+            }
+        });
+        window
+            .update(cx, |view, window, cx| {
+                window.focus(&view.first.focus_handle(cx), cx);
+                cx.bind_keys([
+                    KeyBinding::new("cmd-k", Ordinary, None),
+                    KeyBinding::new("cmd-k o", Ordinary, None),
+                    KeyBinding::new("cmd-r", Reserved, None),
+                ]);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "cmd-k");
+        window
+    }
+
+    struct DropView {
+        native_view: Option<NativeView>,
+        actions: Vec<&'static str>,
+    }
+    impl Render for DropView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .on_action(cx.listener(|this, _: &Reserved, _, _| this.actions.push("reserved")))
+                .on_action(cx.listener(|this, _: &Ordinary, _, _| this.actions.push("ordinary")))
+                .children(self.native_view.clone())
+        }
+    }
+    fn open_drop_window(cx: &mut TestAppContext) -> WindowHandle<DropView> {
+        cx.add_window(|window, cx| DropView {
+            native_view: Some(new_native_view(window, cx)),
+            actions: Vec::new(),
+        })
     }
 
     #[gpui::test]
@@ -1094,6 +1370,8 @@ mod tests {
             native_view,
             other_focus: cx.focus_handle(),
             actions: Vec::new(),
+            context: "Initial",
+            inserted: Vec::new(),
             keys: Vec::new(),
             presses: Vec::new(),
             paints_native_view_twice: false,
@@ -1138,6 +1416,8 @@ mod tests {
         native_view: NativeView,
         other_focus: FocusHandle,
         actions: Vec<&'static str>,
+        context: &'static str,
+        inserted: Vec<String>,
         /// The key presses dispatched to the window's content.
         keys: Vec<String>,
         presses: Vec<&'static str>,
@@ -1151,6 +1431,7 @@ mod tests {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div()
                 .size_full()
+                .key_context(self.context)
                 .on_action(cx.listener(|this, _: &Reserved, _, _| this.actions.push("reserved")))
                 .on_action(cx.listener(|this, _: &Ordinary, _, _| this.actions.push("ordinary")))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
@@ -1262,10 +1543,12 @@ mod tests {
         fn replace_text_in_range(
             &mut self,
             _: Option<Range<usize>>,
-            _: &str,
+            input: &str,
             _: &mut Window,
-            _: &mut App,
+            cx: &mut App,
         ) {
+            self.view
+                .update(cx, |view, _| view.inserted.push(input.to_string()));
         }
 
         fn replace_and_mark_text_in_range(
@@ -1301,11 +1584,21 @@ mod tests {
         }
     }
 
+    fn press(keystroke: &'static str) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke::parse(keystroke).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
     fn open_window(cx: &mut TestAppContext) -> WindowHandle<TestView> {
         cx.add_window(|window, cx| TestView {
             native_view: new_native_view(window, cx),
             other_focus: cx.focus_handle(),
             actions: Vec::new(),
+            context: "Initial",
+            inserted: Vec::new(),
             keys: Vec::new(),
             presses: Vec::new(),
             paints_native_view_twice: false,

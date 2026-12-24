@@ -293,8 +293,12 @@ impl<'a, T: 'static> Context<'a, T> {
     ) where
         T: 'static,
     {
-        let view = self.entity();
-        window.on_next_frame(move |window, cx| view.update(cx, |view, cx| f(view, window, cx)));
+        let view = self.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |view, cx| f(view, window, cx));
+            }
+        });
     }
 
     /// Schedules the given function to be run at the end of the current effect cycle, allowing entities
@@ -726,9 +730,11 @@ impl<'a, T: 'static> Context<'a, T> {
     where
         T: Focusable,
     {
-        let view = self.entity();
+        let view = self.weak_entity();
         window.defer(self, move |window, cx| {
-            view.read(cx).focus_handle(cx).focus(window, cx)
+            if let Some(view) = view.upgrade() {
+                view.read(cx).focus_handle(cx).focus(window, cx);
+            }
         })
     }
 }
@@ -933,6 +939,75 @@ fn invoke_subscriber_in<T: 'static, Emitter: 'static, Event: 'static>(
         });
     });
     true
+}
+
+#[test]
+fn on_next_frame_does_not_retain_dropped_entity() {
+    let cx = &mut crate::TestAppContext::single();
+    let window = cx.add_window(|_, _| crate::Empty);
+    let item = window
+        .update(cx, |_, window, cx| {
+            cx.new(|cx| cx.on_next_frame(window, |_, _, _| {}))
+        })
+        .unwrap();
+    let weak = item.downgrade();
+    drop(item);
+    cx.update(|_| {});
+    weak.assert_released();
+}
+
+#[test]
+fn focus_self_skips_dropped_entity_without_clearing_focus() {
+    let cx = &mut crate::TestAppContext::single();
+
+    struct FocusableItem {
+        focus_handle: FocusHandle,
+    }
+
+    impl Focusable for FocusableItem {
+        fn focus_handle(&self, _cx: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    let window = cx.add_window(|_, _| crate::Empty);
+    let other = cx.update(|cx| cx.focus_handle());
+    let item = cx.new(|cx| FocusableItem {
+        focus_handle: cx.focus_handle(),
+    });
+    let item_focus_id = item.read_with(cx, |item, _| item.focus_handle.id);
+    let weak = item.downgrade();
+
+    // When the entity stays alive, `focus_self` focuses it.
+    window
+        .update(cx, |_, window, cx| {
+            item.update(cx, |_, cx| cx.focus_self(window));
+        })
+        .unwrap();
+    window
+        .update(cx, |_, window, cx| {
+            assert_eq!(
+                window.focused(cx).map(|handle| handle.id),
+                Some(item_focus_id)
+            );
+        })
+        .unwrap();
+
+    // When dropped before the deferred focus runs, `focus_self` must not steal and blur focus.
+    window
+        .update(cx, |_, window, cx| {
+            item.update(cx, |_, cx| cx.focus_self(window));
+            drop(item);
+            window.focus(&other, cx);
+        })
+        .unwrap();
+
+    weak.assert_released();
+    window
+        .update(cx, |_, window, cx| {
+            assert_eq!(window.focused(cx), Some(other.clone()));
+        })
+        .unwrap();
 }
 
 #[inline(never)]

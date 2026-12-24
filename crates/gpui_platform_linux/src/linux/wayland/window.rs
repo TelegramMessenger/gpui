@@ -212,7 +212,10 @@ impl WaylandSurfaceState {
 
             layer_surface.set_anchor(super::layer_shell::wayland_anchor(options.anchor));
             layer_surface.set_keyboard_interactivity(
-                super::layer_shell::wayland_keyboard_interactivity(options.keyboard_interactivity),
+                super::layer_shell::wayland_keyboard_interactivity(
+                    options.keyboard_interactivity,
+                    layer_surface.version(),
+                ),
             );
 
             if let Some(margin) = options.margin {
@@ -390,7 +393,13 @@ impl WaylandLayerSurfaceState {
     }
 
     fn request_size(&mut self, size: Size<Pixels>) {
-        let size = size.map(|dimension| f32::from(dimension) as u32);
+        let mut size = size.map(|dimension| f32::from(dimension) as u32);
+        if size.width == 0 && !self.anchor.contains(Anchor::LEFT | Anchor::RIGHT) {
+            size.width = 1;
+        }
+        if size.height == 0 && !self.anchor.contains(Anchor::TOP | Anchor::BOTTOM) {
+            size.height = 1;
+        }
         self.requested_size = size;
         self.layer_surface.set_size(size.width, size.height);
     }
@@ -3196,18 +3205,37 @@ mod layer_shell_size_tests {
     use std::os::unix::net::UnixStream;
     use wayland_client::Connection;
 
-    fn panel(requested: Size<Pixels>) -> WaylandLayerSurfaceState {
+    fn panel(anchor: Anchor, requested: Size<Pixels>) -> WaylandLayerSurfaceState {
         // Exercise the layer role without a display server or a GPU.
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
         let surface =
             zwlr_layer_surface_v1::ZwlrLayerSurfaceV1::inert(connection.backend().downgrade());
-        WaylandLayerSurfaceState::new(surface, Anchor::all(), requested)
+        WaylandLayerSurfaceState::new(surface, anchor, requested)
+    }
+
+    #[test]
+    fn only_opposite_anchors_allow_a_zero_axis() {
+        let mut layer = panel(
+            Anchor::LEFT | Anchor::RIGHT | Anchor::BOTTOM,
+            size(px(0.), px(0.25)),
+        );
+        assert_eq!(layer.requested_size, size(0, 1));
+        assert_eq!(
+            layer.configured_size(1280, 720, size(px(1.), px(1.))),
+            size(px(1280.), px(1.))
+        );
+
+        layer.request_size(size(px(400.), px(0.)));
+        assert_eq!(layer.requested_size, size(400, 1));
+
+        let layer = panel(Anchor::TOP | Anchor::BOTTOM, size(px(-1.), px(0.)));
+        assert_eq!(layer.requested_size, size(1, 0));
     }
 
     #[test]
     fn full_output_configures_do_not_override_panel_height() {
-        let layer = panel(size(px(0.), px(38.)));
+        let layer = panel(Anchor::all(), size(px(0.), px(38.)));
         let mut drawable = size(px(1.), px(38.));
         for (width, height) in [(2560, 1440), (1920, 38), (1920, 1080)] {
             drawable = layer.configured_size(width, height, drawable);
@@ -3217,7 +3245,7 @@ mod layer_shell_size_tests {
 
     #[test]
     fn zero_suggestions_keep_only_the_unspecified_dimension() {
-        let layer = panel(size(px(0.), px(0.)));
+        let layer = panel(Anchor::all(), size(px(0.), px(0.)));
         let mut drawable = size(px(1.), px(1.));
         for (width, height, expected) in [
             (0, 0, size(px(1.), px(1.))),
@@ -3232,7 +3260,7 @@ mod layer_shell_size_tests {
 
     #[test]
     fn resize_changes_which_dimensions_the_compositor_controls() {
-        let mut layer = panel(size(px(0.), px(38.)));
+        let mut layer = panel(Anchor::all(), size(px(0.), px(38.)));
         let mut drawable = layer.configured_size(1280, 38, size(px(1.), px(38.)));
         layer.request_size(size(px(400.), px(0.)));
         drawable = layer.configured_size(1280, 720, drawable);

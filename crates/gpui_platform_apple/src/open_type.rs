@@ -9,6 +9,7 @@ use core_foundation::{
         kCFTypeDictionaryValueCallBacks,
     },
     number::CFNumber,
+    set::CFSet,
     string::{CFString, CFStringRef},
 };
 use core_foundation_sys::locale::CFLocaleCopyPreferredLanguages;
@@ -296,6 +297,28 @@ fn generate_fallback_array(
             let fallback_desc = CTFontDescriptorCreateWithAttributes(attrs);
             CFRelease(attrs as _);
 
+            // Otherwise Core Text can substitute Helvetica for a missing family when
+            // walking the cascade after a face was excluded.
+            if name != CFString::from_static_string(".AppleSystemUIFont") {
+                unsafe extern "C" {
+                    fn CTFontDescriptorCreateMatchingFontDescriptor(
+                        descriptor: CTFontDescriptorRef,
+                        mandatory_attributes: core_foundation_sys::set::CFSetRef,
+                    ) -> CTFontDescriptorRef;
+                }
+                let family_name_key = CFString::wrap_under_get_rule(kCTFontFamilyNameAttribute);
+                let mandatory_attributes = CFSet::from_slice(&[family_name_key]);
+                let matching_desc = CTFontDescriptorCreateMatchingFontDescriptor(
+                    fallback_desc,
+                    mandatory_attributes.as_concrete_TypeRef(),
+                );
+                if matching_desc.is_null() {
+                    CFRelease(fallback_desc as _);
+                    continue;
+                }
+                CFRelease(matching_desc as _);
+            }
+
             CFArrayAppendValue(fallback_array, fallback_desc as _);
             CFRelease(fallback_desc as _);
         }
@@ -490,6 +513,42 @@ pub(crate) fn serialize_face(font: &CTFont) -> Option<Vec<u8>> {
     let adjustment = 0xb1b0_afba_u32.wrapping_sub(checksum);
     data[adjustment_offset..adjustment_offset + 4].copy_from_slice(&adjustment.to_be_bytes());
     Some(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::AppleTextSystem;
+    use gpui::{FontFallbacks, FontWeight, PlatformTextSystem, font};
+    use std::borrow::Cow;
+
+    #[test]
+    fn test_fallback_font_skips_missing_family_in_app_cascade() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![
+                Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
+                Cow::Borrowed(include_bytes!(
+                    "../../gpui/test_fonts/GpuiTestFallback-Regular.ttf"
+                )),
+                Cow::Borrowed(include_bytes!(
+                    "../../gpui/test_fonts/GpuiTestFallback-Bold.ttf"
+                )),
+            ])
+            .unwrap();
+        let mut primary = font("GpuiTestColor");
+        primary.fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "NonExistentGpuiTestFallback".into(),
+            "GpuiTestFallback".into(),
+        ]));
+        let primary = fonts.font_id(&primary).unwrap();
+        let mut fallback = font("GpuiTestFallback");
+        let regular = fonts.font_id(&fallback).unwrap();
+        fallback.weight = FontWeight::BOLD;
+        let bold = fonts.font_id(&fallback).unwrap();
+
+        assert_eq!(fonts.fallback_font(primary, 'y', &[]), Some(regular));
+        assert_eq!(fonts.fallback_font(primary, 'y', &[regular]), Some(bold));
+    }
 }
 
 fn sfnt_checksum(data: &[u8]) -> u32 {

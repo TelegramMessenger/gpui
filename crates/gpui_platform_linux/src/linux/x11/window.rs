@@ -548,6 +548,10 @@ pub(crate) struct X11WindowState {
 }
 
 impl X11WindowState {
+    pub(super) fn screen_index(&self) -> usize {
+        self.x_screen_index
+    }
+
     fn is_transparent(&self) -> bool {
         self.background_appearance != WindowBackgroundAppearance::Opaque
     }
@@ -1279,6 +1283,46 @@ enum WmHintPropertyState {
     Toggle = 2,
 }
 
+fn moveresize_data(pointer: xproto::QueryPointerReply, flag: u32) -> [u32; 5] {
+    let button = if pointer.mask.contains(xproto::KeyButMask::BUTTON1) {
+        1
+    } else if pointer.mask.contains(xproto::KeyButMask::BUTTON2) {
+        2
+    } else if pointer.mask.contains(xproto::KeyButMask::BUTTON3) {
+        3
+    } else {
+        0
+    };
+    const SOURCE_APPLICATION: u32 = 1;
+    [
+        pointer.root_x as u32,
+        pointer.root_y as u32,
+        flag,
+        button,
+        SOURCE_APPLICATION,
+    ]
+}
+
+#[test]
+fn moveresize_reports_pointer_button_and_application_source() {
+    use xproto::KeyButMask;
+
+    for (mask, button) in [
+        (KeyButMask::default(), 0),
+        (KeyButMask::BUTTON1 | KeyButMask::SHIFT, 1),
+        (KeyButMask::BUTTON2, 2),
+        (KeyButMask::BUTTON3, 3),
+    ] {
+        let pointer = xproto::QueryPointerReply {
+            root_x: 10,
+            root_y: 20,
+            mask,
+            ..Default::default()
+        };
+        assert_eq!(moveresize_data(pointer, 8), [10, 20, 8, button, 1]);
+    }
+}
+
 impl X11Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -1397,13 +1441,7 @@ impl X11Window {
             32,
             self.0.x_window,
             state.atoms._NET_WM_MOVERESIZE,
-            [
-                pointer.root_x as u32,
-                pointer.root_y as u32,
-                flag,
-                0, // Left mouse button
-                0,
-            ],
+            moveresize_data(pointer, flag),
         );
         check_reply(
             || "X11 SendEvent to move/resize window failed.",

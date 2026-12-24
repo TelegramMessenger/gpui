@@ -64,6 +64,14 @@ const CREDENTIAL_KEY_ATTRIBUTE: &str = "credential-key";
 const FILE_PICKER_PORTAL_MISSING: &str =
     "Couldn't open file picker due to missing xdg-desktop-portal implementation.";
 
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn file_picker_response_was_cancelled(error: &ashpd::Error) -> bool {
+    matches!(
+        error,
+        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct PlatformHandlers {
     pub(crate) open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
@@ -895,7 +903,7 @@ impl Platform for LinuxPlatform {
                             .filter_map(|uri: url::Url| uri.to_file_path().ok())
                             .collect::<Vec<_>>(),
                     )),
-                    Err(ashpd::Error::Response(_)) => Ok(None),
+                    Err(error) if file_picker_response_was_cancelled(&error) => Ok(None),
                     Err(e) => Err(e.into()),
                 };
                 let _ = done_tx.send(result);
@@ -957,7 +965,7 @@ impl Platform for LinuxPlatform {
                             .first()
                             .and_then(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
                             .and_then(|uri: url::Url| uri.to_file_path().ok())),
-                        Err(ashpd::Error::Response(_)) => Ok(None),
+                        Err(error) if file_picker_response_was_cancelled(&error) => Ok(None),
                         Err(e) => Err(e.into()),
                     };
                     let _ = done_tx.send(result);
@@ -969,7 +977,7 @@ impl Platform for LinuxPlatform {
     }
 
     fn reveal_path(&self, path: &Path) {
-        self.connection.borrow().reveal_path(path.to_owned());
+        self.connection.borrow().reveal_path(path_for_reveal(path));
     }
 
     fn open_with_system(&self, path: &Path) {
@@ -1275,6 +1283,25 @@ pub(super) fn open_uri_internal(
                 }
             })
             .detach();
+    }
+}
+
+fn path_for_reveal(path: &Path) -> PathBuf {
+    // The launcher needs a nonempty directory if the portal cannot reveal the file.
+    if path.parent() == Some(Path::new("")) {
+        Path::new(".").join(path)
+    } else {
+        path.to_owned()
+    }
+}
+
+#[test]
+fn revealing_a_bare_filename_has_a_nonempty_parent() {
+    let path = path_for_reveal(Path::new("download.pdf"));
+    assert_eq!(path.parent(), Some(Path::new(".")));
+    assert_eq!(path.file_name(), Some(std::ffi::OsStr::new("download.pdf")));
+    for file in ["dir/file", "/dir/file"] {
+        assert_eq!(path_for_reveal(Path::new(file)), Path::new(file));
     }
 }
 
@@ -3650,5 +3677,14 @@ mod display_mode_tests {
             format!("{error:#}").contains(expected),
             "expected an error containing {expected:?}, got: {error:#}"
         );
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn file_picker_response_cancellation_is_distinct_from_failure() {
+        let cancelled = ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled);
+        let failure = ashpd::Error::Response(ashpd::desktop::ResponseError::Other);
+        assert!(file_picker_response_was_cancelled(&cancelled));
+        assert!(!file_picker_response_was_cancelled(&failure));
     }
 }

@@ -764,7 +764,7 @@ pub trait PlatformDisplay: Debug {
 
     /// Get the default bounds for this display to place a window
     fn default_bounds(&self) -> Bounds<Pixels> {
-        let bounds = self.bounds();
+        let bounds = self.visible_bounds();
         let center = bounds.center();
         let clipped_window_size = DEFAULT_WINDOW_SIZE.min(&bounds.size);
 
