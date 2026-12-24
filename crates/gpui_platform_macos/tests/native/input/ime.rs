@@ -81,11 +81,27 @@ impl InputHandler for Client {
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
-        _: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
         self.marked.take();
         let _ = self.edits.unbounded_send(Edit::Commit(range, text.into()));
+        if let Some(field) = window.root::<TextField>().flatten()
+            && field.read(cx).after_commit.is_some()
+        {
+            field.update(cx, |field, cx| {
+                match field.after_commit.take().unwrap() {
+                    AfterCommit::Focus(client) => {
+                        field.client = client;
+                        field.focus = cx.focus_handle();
+                        field.focus.focus(window, cx);
+                    }
+                    AfterCommit::Blur => window.blur(cx),
+                }
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        }
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut App) {
@@ -131,9 +147,15 @@ impl InputHandler for Client {
     }
 }
 
+enum AfterCommit {
+    Focus(Client),
+    Blur,
+}
+
 pub(crate) struct TextField {
     focus: FocusHandle,
     client: Client,
+    after_commit: Option<AfterCommit>,
 }
 
 impl Render for TextField {
@@ -158,6 +180,7 @@ pub(crate) async fn field(
     let (edits, received) = mpsc::unbounded();
     let handle = input_window(cx, move |focus| TextField {
         focus,
+        after_commit: None,
         client: Client {
             edits,
             marked: Rc::default(),
@@ -165,6 +188,39 @@ pub(crate) async fn field(
     })
     .await;
     (handle, received)
+}
+
+#[test]
+async fn composition_follows_focus_when_a_commit_redraws_the_window(cx: &mut AsyncApp) {
+    let (handle, _first) = field(cx).await;
+    let (edits, mut second) = mpsc::unbounded();
+    handle
+        .update(cx, |field, _, _| {
+            field.after_commit = Some(AfterCommit::Focus(Client {
+                edits,
+                marked: Rc::default(),
+            }));
+        })
+        .unwrap();
+    driver::compose_acute_e(handle, cx).await;
+    driver::compose_acute_e(handle, cx).await;
+    assert!(matches!(second.try_recv(), Ok(Edit::Mark { .. })));
+    assert_eq!(second.try_recv().unwrap(), Edit::Commit(None, "é".into()));
+}
+
+#[test]
+async fn composition_stops_when_a_commit_blurs_and_redraws_the_window(cx: &mut AsyncApp) {
+    let (handle, mut edits) = field(cx).await;
+    handle
+        .update(cx, |field, _, _| {
+            field.after_commit = Some(AfterCommit::Blur)
+        })
+        .unwrap();
+    driver::compose_acute_e(handle, cx).await;
+    assert!(matches!(edits.try_recv(), Ok(Edit::Mark { .. })));
+    assert_eq!(edits.try_recv().unwrap(), Edit::Commit(None, "é".into()));
+    driver::compose_acute_e(handle, cx).await;
+    assert!(edits.try_recv().is_err());
 }
 
 #[test]
