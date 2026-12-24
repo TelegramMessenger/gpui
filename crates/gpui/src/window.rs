@@ -938,7 +938,12 @@ pub(crate) struct ElementIdStack {
 
 impl ElementIdStack {
     pub(crate) fn push(&mut self, id: ElementId) {
-        self.hashes.push(self.hash().extend(&id));
+        let hash = self.hash().extend(&id);
+        self.push_with_hash(id, hash);
+    }
+
+    pub(crate) fn push_with_hash(&mut self, id: ElementId, hash: PathHash) {
+        self.hashes.push(hash);
         self.ids.push(id);
     }
 
@@ -1121,7 +1126,7 @@ impl DeferredOpacityScope {
 }
 
 pub(crate) struct ElementStateSlot {
-    pub(crate) key: (GlobalElementId, TypeId),
+    pub(crate) global_id: GlobalElementId,
     value: CheckoutSlot<ElementStateBox>,
     owner: FrameRecordId,
 }
@@ -5273,10 +5278,11 @@ impl Window {
                 && self.rendered_frame.records.get(slot.owner).is_none()
             {
                 let slot = self.rendered_frame.element_states.remove(id).unwrap();
-                if let Some(entries) = self.rendered_frame.element_state_ids.get_mut(&slot.key.0) {
-                    entries.retain(|&mut (ty, entry_id)| !(ty == slot.key.1 && entry_id == id));
+                let ids = &mut self.rendered_frame.element_state_ids;
+                if let Some(entries) = ids.get_mut(&slot.global_id) {
+                    entries.retain(|&mut (_, entry_id)| entry_id != id);
                     if entries.is_empty() {
-                        self.rendered_frame.element_state_ids.remove(&slot.key.0);
+                        ids.remove(&slot.global_id);
                     }
                 }
             }
@@ -10632,7 +10638,7 @@ impl Window {
                     return;
                 }
                 let id = self.rendered_frame.element_states.insert(ElementStateSlot {
-                    key: (global_id.clone(), state_type),
+                    global_id: global_id.clone(),
                     value: CheckoutSlot::Present(state),
                     owner: current_record,
                 });

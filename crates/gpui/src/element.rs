@@ -280,6 +280,15 @@ impl GlobalElementId {
         }
     }
 
+    fn push_id(&self, window: &mut Window) {
+        if let Some(id) = self.last() {
+            window
+                .element_id_stack
+                .push_with_hash(id.clone(), self.hash);
+        }
+        debug_assert_eq!(&**self, &*window.element_id_stack);
+    }
+
     pub(crate) fn accesskit_node_id(&self) -> accesskit::NodeId {
         accesskit::NodeId(self.hash.0)
     }
@@ -513,9 +522,8 @@ impl<E: Element> Drawable<E> {
                 mut request_layout,
                 ..
             } => {
-                if let Some(element_id) = self.element.id() {
-                    window.element_id_stack.push(element_id);
-                    debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
+                if let Some(id) = &global_id {
+                    id.push_id(window);
                 }
 
                 let bounds = window.layout_bounds(layout_id);
@@ -626,9 +634,8 @@ impl<E: Element> Drawable<E> {
                 mut prepaint,
                 ..
             } => {
-                if let Some(element_id) = self.element.id() {
-                    window.element_id_stack.push(element_id);
-                    debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
+                if let Some(id) = &global_id {
+                    id.push_id(window);
                 }
 
                 window.paint_dispatch_node(node_id, |window| {
@@ -1066,6 +1073,86 @@ mod global_element_id_tests {
         assert_eq!(&*a, path(8, 1).as_slice());
         assert_eq!(a.to_string(), b.to_string());
         assert_eq!(GlobalElementId::default(), GlobalElementId::new(&[]));
+    }
+
+    #[crate::test]
+    fn changing_id_keeps_the_layout_path(cx: &mut crate::TestAppContext) {
+        struct ChangingId([Option<ElementId>; 3]);
+
+        impl Element for ChangingId {
+            type RequestLayoutState = GlobalElementId;
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<ElementId> {
+                self.0[0].clone()
+            }
+
+            fn source_location(&self) -> Option<&'static panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> (LayoutId, GlobalElementId) {
+                self.0.rotate_left(1);
+                let layout = window.request_layout(Style::default(), None, cx);
+                (layout, window.element_id_stack.global_id())
+            }
+
+            fn prepaint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                path: &mut GlobalElementId,
+                window: &mut Window,
+                _: &mut App,
+            ) {
+                assert_eq!(window.element_id_stack.global_id(), *path);
+                self.0.rotate_left(1);
+            }
+
+            fn paint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                path: &mut GlobalElementId,
+                _: &mut (),
+                window: &mut Window,
+                _: &mut App,
+            ) {
+                assert_eq!(window.element_id_stack.global_id(), *path);
+            }
+        }
+
+        use crate::{InteractiveElement as _, ParentElement as _, div, px, size};
+        cx.add_empty_window().update(|window, cx| {
+            for ids in [
+                [None, Some(1), Some(2)],
+                [Some(1), None, Some(2)],
+                [Some(1), Some(2), None],
+            ] {
+                window.draw_element_for_test(
+                    Point::default(),
+                    size(px(100.), px(100.)).into(),
+                    |_, _| {
+                        div()
+                            .id("parent")
+                            .child(ChangingId(ids.map(|id| id.map(ElementId::Integer))))
+                    },
+                    cx,
+                );
+                assert_eq!(
+                    window.element_id_stack.global_id(),
+                    GlobalElementId::default()
+                );
+            }
+        });
     }
 
     /// A window of `items` columns of `depth` nested stateful divs — the
