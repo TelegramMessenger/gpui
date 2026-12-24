@@ -109,6 +109,10 @@ struct GammaParams {
     _pad: u32,
 }
 
+pub(crate) fn positive_surface_dim(dim: i32) -> u32 {
+    u32::try_from(dim).unwrap_or(0)
+}
+
 pub struct WgpuSurfaceConfig {
     pub size: Size<DevicePixels>,
     pub transparent: bool,
@@ -1053,8 +1057,8 @@ impl WgpuRenderer {
 
         let max_texture_size = device.limits().max_texture_dimension_2d;
 
-        let requested_width = config.size.width.0 as u32;
-        let requested_height = config.size.height.0 as u32;
+        let requested_width = positive_surface_dim(config.size.width.0);
+        let requested_height = positive_surface_dim(config.size.height.0);
         let clamped_width = requested_width.min(max_texture_size);
         let clamped_height = requested_height.min(max_texture_size);
 
@@ -1794,8 +1798,8 @@ impl WgpuRenderer {
     /// Records the new drawable size and reconfigures the surface when one is present.
     /// The size is kept even without GPU resources so that recovery restores it.
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
-        let width = size.width.0 as u32;
-        let height = size.height.0 as u32;
+        let width = positive_surface_dim(size.width.0);
+        let height = positive_surface_dim(size.height.0);
 
         if width == self.surface_config.width && height == self.surface_config.height {
             return;

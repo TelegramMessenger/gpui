@@ -1299,7 +1299,7 @@ impl TextLayout {
             .unwrap();
         element_state.placement = Some(TextPlacement {
             bounds,
-            align: window.text_style().text_align,
+            align: window.text_align(),
         });
     }
 

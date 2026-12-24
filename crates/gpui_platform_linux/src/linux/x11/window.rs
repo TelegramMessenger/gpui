@@ -194,6 +194,31 @@ impl EdgeConstraints {
     }
 }
 
+pub(crate) fn clamp_initial_x11_size(size: Size<DevicePixels>) -> (Size<DevicePixels>, bool) {
+    if size.width.0 <= 0 || size.height.0 <= 0 {
+        (
+            Size {
+                width: DevicePixels(800),
+                height: DevicePixels(600),
+            },
+            true,
+        )
+    } else {
+        (
+            Size {
+                width: DevicePixels(size.width.0.clamp(1, u16::MAX as i32)),
+                height: DevicePixels(size.height.0.clamp(1, u16::MAX as i32)),
+            },
+            false,
+        )
+    }
+}
+
+pub(crate) fn clamp_x11_resize(size: Size<Pixels>, scale_factor: f32) -> (u32, u32) {
+    let device = size.to_device_pixels(scale_factor);
+    (device.width.0.max(1) as u32, device.height.0.max(1) as u32)
+}
+
 #[derive(Copy, Clone, Debug)]
 struct Visual {
     id: xproto::Visualid,
@@ -688,15 +713,15 @@ impl X11WindowState {
             .window_bounds
             .get_bounds()
             .to_device_pixels(scale_factor);
-        if bounds.size.width.0 == 0 || bounds.size.height.0 == 0 {
+        let (clamped_size, fell_back) = clamp_initial_x11_size(bounds.size);
+        if fell_back {
             log::warn!(
-                "Window bounds contain a zero value. height={}, width={}. Falling back to defaults.",
+                "Window bounds contain a non-positive value. height={}, width={}. Falling back to defaults.",
                 bounds.size.height.0,
                 bounds.size.width.0
             );
-            bounds.size.width = 800.into();
-            bounds.size.height = 600.into();
         }
+        bounds.size = clamped_size;
 
         check_reply(
             || {
@@ -1729,9 +1754,7 @@ impl PlatformWindow for X11Window {
 
     fn resize(&mut self, size: Size<Pixels>) {
         let state = self.0.state.borrow();
-        let size = size.to_device_pixels(state.scale_factor);
-        let width = size.width.0 as u32;
-        let height = size.height.0 as u32;
+        let (width, height) = clamp_x11_resize(size, state.scale_factor);
 
         check_reply(
             || {

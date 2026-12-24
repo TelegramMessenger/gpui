@@ -8,7 +8,6 @@ use crate::{
 };
 use anyhow::Result;
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId,
     ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
@@ -1694,36 +1693,45 @@ impl PlatformWindow for MacWindow {
     }
 
     fn merge_all_windows(&self) {
-        let native_window = self.0.lock().native_window;
-        extern "C" fn merge_windows_async(context: *mut std::ffi::c_void) {
-            unsafe {
-                let native_window = context as *mut AnyObject;
-                let _: () = msg_send![native_window, mergeAllWindows:ptr::null_mut::<AnyObject>()];
-            }
-        }
-
-        unsafe {
-            DispatchQueue::main()
-                .exec_async_f(native_window as *mut std::ffi::c_void, merge_windows_async);
-        }
+        let this = self.0.lock();
+        let native_window = this.native_window;
+        let closed = this.closed.clone();
+        this.foreground_executor
+            .spawn(async move {
+                if_window_not_closed(closed, || {
+                    // SAFETY: `native_window` is still open (checked by `if_window_not_closed`)
+                    // and we are on the main thread.
+                    unsafe {
+                        let _: () =
+                            msg_send![native_window, mergeAllWindows: ptr::null_mut::<AnyObject>()];
+                    }
+                })
+            })
+            .detach();
     }
 
     fn move_tab_to_new_window(&self) {
-        let native_window = self.0.lock().native_window;
-        extern "C" fn move_tab_async(context: *mut std::ffi::c_void) {
-            unsafe {
-                let native_window = context as *mut AnyObject;
-                let _: () =
-                    msg_send![native_window, moveTabToNewWindow:ptr::null_mut::<AnyObject>()];
-                let _: () =
-                    msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
-            }
-        }
-
-        unsafe {
-            DispatchQueue::main()
-                .exec_async_f(native_window as *mut std::ffi::c_void, move_tab_async);
-        }
+        let this = self.0.lock();
+        let native_window = this.native_window;
+        let closed = this.closed.clone();
+        this.foreground_executor
+            .spawn(async move {
+                if_window_not_closed(closed, || {
+                    // SAFETY: `native_window` is still open (checked by `if_window_not_closed`)
+                    // and we are on the main thread.
+                    unsafe {
+                        let _: () = msg_send![
+                            native_window,
+                            moveTabToNewWindow: ptr::null_mut::<AnyObject>()
+                        ];
+                        let _: () = msg_send![
+                            native_window,
+                            makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()
+                        ];
+                    }
+                })
+            })
+            .detach();
     }
 
     fn toggle_window_tab_overview(&self) {
@@ -2182,12 +2190,18 @@ impl PlatformWindow for MacWindow {
     fn show_character_palette(&self) {
         let this = self.0.lock();
         let window = this.native_window;
+        let closed = this.closed.clone();
         this.foreground_executor
             .spawn(async move {
-                unsafe {
-                    let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-                    let _: () = msg_send![app, orderFrontCharacterPalette: window];
-                }
+                if_window_not_closed(closed, || {
+                    // SAFETY: `window` is still open (checked by `if_window_not_closed`)
+                    // and we are on the main thread.
+                    unsafe {
+                        let app: *mut AnyObject =
+                            msg_send![class!(NSApplication), sharedApplication];
+                        let _: () = msg_send![app, orderFrontCharacterPalette: window];
+                    }
+                })
             })
             .detach();
     }

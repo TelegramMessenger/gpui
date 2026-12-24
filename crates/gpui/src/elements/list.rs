@@ -468,6 +468,9 @@ impl ListState {
     }
 
     fn remeasure_items_with_scroll_anchor(&self, range: Range<usize>, mode: ScrollAnchorMode) {
+        if range.is_empty() {
+            return;
+        }
         let state = &mut *self.0.borrow_mut();
 
         if let Some(anchor) = state.scroll_anchor.as_mut()
@@ -1035,7 +1038,7 @@ fn replace_item_range(
 ) -> SumTree<ListItem> {
     let mut cursor = items.cursor::<Count>(());
     let mut result = cursor.slice(&Count(range.start), Bias::Right);
-    cursor.seek_forward(&Count(range.end), Bias::Right);
+    cursor.seek_forward(&Count(range.end.max(range.start)), Bias::Right);
     result.extend(replacements, ());
     result.append(cursor.suffix(), ());
     result

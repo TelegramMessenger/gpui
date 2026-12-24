@@ -2101,16 +2101,21 @@ fn read_ime_utf16_string(
 
 #[inline]
 fn retrieve_composition_cursor_position(ctx: HIMC) -> usize {
-    unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) as usize }
+    // SAFETY: `ctx` is an active IME context owned by the current `ImeContext` guard.
+    usize::try_from(unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) })
+        .unwrap_or(usize::MAX)
 }
 
 fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
-    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) } as usize;
-    if attrs_size == 0 {
+    // SAFETY: `ctx` is an active IME context owned by the current `ImeContext` guard.
+    let Some(attrs_size) = crate::util::ime_positive_len(unsafe {
+        ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0)
+    }) else {
         return false;
-    }
+    };
 
     let mut attrs = vec![0u8; attrs_size];
+    // SAFETY: `attrs` has `attrs_size` writable bytes and outlives the call.
     let result = unsafe {
         ImmGetCompositionStringW(
             ctx,
@@ -2119,9 +2124,10 @@ fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
             attrs_size as u32,
         )
     };
-    if result <= 0 {
+    let Some(written) = crate::util::ime_positive_len(result) else {
         return false;
-    }
+    };
+    let attrs = &attrs[..written.min(attrs.len())];
 
     // Keep the cursor adjacent to the inserted text by only using the suggested position
     // if it's adjacent to unconverted text.

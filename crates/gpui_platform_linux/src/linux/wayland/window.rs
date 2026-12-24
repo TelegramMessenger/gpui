@@ -1990,6 +1990,13 @@ impl rwh::HasDisplayHandle for WaylandWindow {
     }
 }
 
+pub(crate) fn inset_window_bounds(bounds: Bounds<Pixels>, inset: Pixels) -> Bounds<Pixels> {
+    let mut inner = bounds.inset(inset);
+    inner.size.width = inner.size.width.max(Pixels::ZERO);
+    inner.size.height = inner.size.height.max(Pixels::ZERO);
+    inner
+}
+
 impl PlatformWindow for WaylandWindow {
     gpui::if_x11! {
         fn map_window(&mut self) -> anyhow::Result<()> {
@@ -2026,7 +2033,7 @@ impl PlatformWindow for WaylandWindow {
         } else {
             let inset = state.inset();
             drop(state);
-            WindowBounds::Windowed(self.bounds().inset(inset))
+            WindowBounds::Windowed(inset_window_bounds(self.bounds(), inset))
         }
     }
 

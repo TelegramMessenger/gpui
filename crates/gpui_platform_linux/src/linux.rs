@@ -12,6 +12,8 @@ mod text_system;
 mod wayland;
 #[cfg(feature = "x11")]
 mod x11;
+#[cfg(test)]
+mod window_bounds_tests;
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod xdg_desktop_portal;

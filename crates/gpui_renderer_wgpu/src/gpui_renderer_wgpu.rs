@@ -5,6 +5,8 @@ mod paint_graph;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;
+#[cfg(test)]
+mod surface_size_tests;
 
 pub use cosmic_text_system::*;
 pub use wgpu;

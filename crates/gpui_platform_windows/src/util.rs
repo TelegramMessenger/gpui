@@ -223,3 +223,23 @@ impl Drop for ComApartment {
         unsafe { CoUninitialize() };
     }
 }
+
+#[inline]
+pub(crate) fn ime_positive_len(raw: i32) -> Option<usize> {
+    usize::try_from(raw).ok().filter(|&len| len > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ime_positive_len;
+
+    #[test]
+    fn ime_positive_len_rejects_negative_errors_and_zero() {
+        assert_eq!(ime_positive_len(-1), None);
+        assert_eq!(ime_positive_len(-2), None);
+        assert_eq!(ime_positive_len(i32::MIN), None);
+        assert_eq!(ime_positive_len(0), None);
+        assert_eq!(ime_positive_len(1), Some(1));
+        assert_eq!(ime_positive_len(64), Some(64));
+    }
+}

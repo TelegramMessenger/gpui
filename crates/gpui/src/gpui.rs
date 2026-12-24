@@ -33,6 +33,8 @@ pub mod profiler;
 
 #[macro_use]
 mod action;
+#[cfg(test)]
+mod text_style_and_list_tests;
 mod app;
 mod arena;
 mod asset_cache;

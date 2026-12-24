@@ -974,6 +974,72 @@ impl std::ops::Deref for ElementIdStack {
     }
 }
 
+struct TextStyleStack {
+    refinements: Vec<TextStyleRefinement>,
+    resolved: RefCell<Vec<TextStyle>>,
+}
+
+impl TextStyleStack {
+    fn new() -> Self {
+        Self {
+            refinements: Vec::new(),
+            resolved: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn push(&mut self, style: TextStyleRefinement) {
+        self.refinements.push(style);
+    }
+
+    fn pop(&mut self) {
+        self.refinements.pop();
+        self.resolved.get_mut().truncate(self.refinements.len());
+    }
+
+    fn clear(&mut self) {
+        self.refinements.clear();
+        self.resolved.get_mut().clear();
+    }
+
+    fn clone(&self) -> Vec<TextStyleRefinement> {
+        self.refinements.clone()
+    }
+
+    fn clone_from(&mut self, source: &[TextStyleRefinement]) {
+        self.refinements.clear();
+        self.refinements.extend_from_slice(source);
+        self.resolved.get_mut().clear();
+    }
+
+    fn ensure_resolved<'a>(&self, resolved: &'a mut Vec<TextStyle>) {
+        while resolved.len() < self.refinements.len() {
+            let mut next = resolved.last().cloned().unwrap_or_default();
+            next.refine(&self.refinements[resolved.len()]);
+            resolved.push(next);
+        }
+    }
+
+    fn current(&self) -> TextStyle {
+        if self.refinements.is_empty() {
+            return TextStyle::default();
+        }
+        let mut resolved = self.resolved.borrow_mut();
+        self.ensure_resolved(&mut resolved);
+        resolved.last().cloned().unwrap_or_default()
+    }
+
+    fn text_align(&self) -> crate::TextAlign {
+        if self.refinements.is_empty() {
+            return crate::TextAlign::default();
+        }
+        let mut resolved = self.resolved.borrow_mut();
+        self.ensure_resolved(&mut resolved);
+        resolved
+            .last()
+            .map_or(crate::TextAlign::default(), |style| style.text_align)
+    }
+}
+
 pub(crate) struct DeferredDraw {
     current_view: EntityId,
     priority: usize,
@@ -2038,7 +2104,7 @@ pub struct Window {
     prepaint_layout_id: Option<LayoutId>,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
-    text_style_stack: Vec<TextStyleRefinement>,
+    text_style_stack: TextStyleStack,
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
     deferred_drag_opacity: Option<DeferredOpacity>,
@@ -3336,7 +3402,7 @@ impl Window {
             prepaint_layout_id: None,
             root: None,
             element_id_stack: ElementIdStack::default(),
-            text_style_stack: Vec::new(),
+            text_style_stack: TextStyleStack::new(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
@@ -3666,11 +3732,11 @@ impl Window {
 
     /// The current text style. Which is composed of all the style refinements provided to `with_text_style`.
     pub fn text_style(&self) -> TextStyle {
-        let mut style = TextStyle::default();
-        for refinement in &self.text_style_stack {
-            style.refine(refinement);
-        }
-        style
+        self.text_style_stack.current()
+    }
+
+    pub(crate) fn text_align(&self) -> crate::TextAlign {
+        self.text_style_stack.text_align()
     }
 
     /// Check if the platform window is maximized.

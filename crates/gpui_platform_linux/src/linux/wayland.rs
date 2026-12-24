@@ -10,6 +10,8 @@ mod window;
 mod layer_shell;
 
 pub(crate) use client::*;
+#[cfg(test)]
+pub(crate) use window::inset_window_bounds;
 
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 
