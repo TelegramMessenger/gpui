@@ -1,0 +1,1 @@
+gpui_platform_apple: Find the color glyphs of Apple Color Emoji without reading every image in it. The first emoji after a cold start no longer blocks the main thread while 77 MB of the font is read from disk.

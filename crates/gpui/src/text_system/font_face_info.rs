@@ -9,8 +9,10 @@ use skrifa::{
             cblc::Cblc,
             colr::Colr,
             cpal::Cpal,
+            glyf::{Glyf, Glyph},
             head::Head,
             hhea::Hhea,
+            loca::Loca,
             maxp::Maxp,
             post::Post,
             sbix::{Sbix, Strike},
@@ -34,6 +36,9 @@ pub enum ColrSupport {
 pub enum ColorBitmapSupport {
     /// Color images are drawn, so glyphs with one are color glyphs.
     Drawn,
+    /// Color images are drawn, also mirrored for the glyphs whose `flip` record in `sbix` names
+    /// the glyph with the image.
+    DrawnAndMirrored,
     /// Color images are not drawn, so glyphs with one are drawn from their outlines, as text.
     NotDrawn,
 }
@@ -107,7 +112,7 @@ impl FontFaceInfo {
         // complete font Skrifa's `BitmapStrikes` requires. `BitmapStrikes` also skips
         // `sbix` glyphs that reference another glyph's image through a `dupe` record.
         let (cbdt, cblc, sbix) = match bitmaps {
-            ColorBitmapSupport::Drawn => {
+            ColorBitmapSupport::Drawn | ColorBitmapSupport::DrawnAndMirrored => {
                 let cbdt = table(*b"CBDT");
                 let cblc = cbdt.as_ref().and_then(|_| table(*b"CBLC"));
                 (cbdt, cblc, table(*b"sbix"))
@@ -115,10 +120,25 @@ impl FontFaceInfo {
             ColorBitmapSupport::NotDrawn => (None, None, None),
         };
         let cbdt = read::<Cbdt>(cbdt.as_deref()).zip(read::<Cblc>(cblc.as_deref()));
+        // Swash draws only PNGs, so with `Drawn` the format of every image has to be checked.
+        let (loca, glyf) = if sbix.is_some() && bitmaps == ColorBitmapSupport::DrawnAndMirrored {
+            (table(*b"loca"), table(*b"glyf"))
+        } else {
+            (None, None)
+        };
+        let outlines = loca
+            .as_deref()
+            .and_then(|data| Loca::read(data.into(), head.index_to_loc_format() == 1).ok())
+            .zip(read::<Glyf>(glyf.as_deref()));
         let strike = sbix
             .as_deref()
             .and_then(|data| Sbix::read(data.into(), count.into()).ok())
-            .and_then(|sbix| sbix.strikes().iter().flatten().max_by_key(Strike::ppem));
+            .and_then(|sbix| sbix.strikes().iter().flatten().max_by_key(Strike::ppem))
+            .map(|strike| SbixImages {
+                strike,
+                outlines,
+                bitmaps,
+            });
         if layers.is_none() && strike.is_none() && cbdt.is_none() {
             return Self {
                 fallback_class,
@@ -190,23 +210,61 @@ fn has_palettes(cpal: Cpal<'_>) -> bool {
             .all(|index| usize::from(index.get()) + entries <= records.len())
 }
 
-fn has_sbix_image(strike: &Strike, mut glyph: skrifa::GlyphId) -> bool {
-    // A duplicate bitmap can itself point to another duplicate. Bound cycles in bad fonts.
+/// The largest strike of an `sbix` table and what tells which of its images are drawn.
+struct SbixImages<'a> {
+    strike: Strike<'a>,
+    /// The outlines of the glyphs. Without them every image is checked.
+    outlines: Option<(Loca<'a>, Glyf<'a>)>,
+    bitmaps: ColorBitmapSupport,
+}
+
+fn has_sbix_image(images: &SbixImages, glyph: skrifa::GlyphId) -> bool {
+    let mut source = glyph;
+    // `dupe` and `flip` records name another glyph whose image they repeat, `flip` mirrored. That
+    // glyph can have such a record too. Bound cycles in bad fonts.
     for _ in 0..10 {
-        let Ok(Some(image)) = strike.glyph_data(glyph) else {
+        let Ok(Some(image)) = images.strike.glyph_data(source) else {
             return false;
         };
-        if image.graphic_type() == Tag::new(b"png ") {
+        let [hi, lo] = image.data() else {
             // An sbix PNG must at least contain the IHDR dimensions.
-            return image.data().len() >= 24 && image.data().starts_with(b"\x89PNG\r\n\x1a\n");
-        }
-        let [hi, lo] = image.data() else { return false };
-        if image.graphic_type() != Tag::new(b"dupe") {
+            return image.data().len() >= 24
+                // The images are most of an emoji font. Looking into each of them would read them
+                // all from disk, so do it only if the glyph has an outline to draw instead.
+                && (has_blank_outline(images, glyph)
+                    || image.graphic_type() == Tag::new(b"png ")
+                        && image.data().starts_with(b"\x89PNG\r\n\x1a\n"));
+        };
+        let is_drawn = match &image.graphic_type().to_be_bytes() {
+            b"dupe" => true,
+            b"flip" => images.bitmaps == ColorBitmapSupport::DrawnAndMirrored,
+            _ => false,
+        };
+        if !is_drawn {
             return false;
         }
-        glyph = u16::from_be_bytes([*hi, *lo]).into();
+        source = u16::from_be_bytes([*hi, *lo]).into();
     }
     false
+}
+
+/// Whether the outline of `glyph` is known to leave no ink. The glyphs of Apple Color Emoji have
+/// two contours of one point each, which only mark the corners of the image.
+fn has_blank_outline(images: &SbixImages, glyph: skrifa::GlyphId) -> bool {
+    let Some(outline) = images
+        .outlines
+        .as_ref()
+        .and_then(|(loca, glyf)| loca.get(glyph, glyf))
+    else {
+        return false;
+    };
+    match outline.glyph() {
+        None => true,
+        Some(Glyph::Simple(outline)) => (0u16..)
+            .zip(outline.end_pts_of_contours())
+            .all(|(contour, last_point)| last_point.get() == contour),
+        Some(Glyph::Composite(_)) => false,
+    }
 }
 
 fn has_cbdt_image(data: &Cbdt, locations: &Cblc, glyph: skrifa::GlyphId) -> bool {
@@ -399,10 +457,96 @@ mod tests {
         bytes.extend(PNG_HEADER);
         bytes.extend(b"\0\0\0\0dupe\0\0");
         bytes.extend(b"\0\0\0\0dupe\0\x02");
-        let strike = Strike::read(bytes.as_slice().into(), 3).unwrap();
-        assert!(has_sbix_image(&strike, skrifa::GlyphId::new(0)));
-        assert!(has_sbix_image(&strike, skrifa::GlyphId::new(1)));
-        assert!(!has_sbix_image(&strike, skrifa::GlyphId::new(2)));
+        let images = SbixImages {
+            strike: Strike::read(bytes.as_slice().into(), 3).unwrap(),
+            outlines: None,
+            bitmaps: ColorBitmapSupport::Drawn,
+        };
+        assert!(has_sbix_image(&images, skrifa::GlyphId::new(0)));
+        assert!(has_sbix_image(&images, skrifa::GlyphId::new(1)));
+        assert!(!has_sbix_image(&images, skrifa::GlyphId::new(2)));
+    }
+
+    fn sbix_strike(records: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut bytes = vec![0, 16, 0, 72];
+        let mut offset = 4 + 4 * (records.len() as u32 + 1);
+        bytes.extend(offset.to_be_bytes());
+        for (_, data) in records {
+            offset += 8 + data.len() as u32;
+            bytes.extend(offset.to_be_bytes());
+        }
+        for (graphic_type, data) in records {
+            bytes.extend([0; 4]);
+            bytes.extend(*graphic_type);
+            bytes.extend(*data);
+        }
+        bytes
+    }
+
+    #[test]
+    fn mirrored_sbix_images_count_only_where_they_are_drawn() {
+        // Whether each glyph has an image where images are drawn, and where they are also mirrored.
+        let glyphs: [(&[u8; 4], &[u8], bool, bool); 7] = [
+            (b"png ", PNG_HEADER, true, true),
+            (b"dupe", &[0, 0], true, true),
+            (b"flip", &[0, 0], false, true),
+            (b"flip", &[0, 1], false, true),
+            (b"dupe", &[0, 4], false, false),
+            (b"flip", &[0, 5], false, false),
+            (b"mask", &[0, 0], false, false),
+        ];
+        let bytes = sbix_strike(&glyphs.map(|(graphic_type, data, ..)| (graphic_type, data)));
+        for (id, (_, _, drawn, mirrored)) in (0u32..).zip(glyphs) {
+            for (bitmaps, has_image) in [
+                (ColorBitmapSupport::Drawn, drawn),
+                (ColorBitmapSupport::DrawnAndMirrored, mirrored),
+            ] {
+                let images = SbixImages {
+                    strike: Strike::read(bytes.as_slice().into(), glyphs.len() as u32).unwrap(),
+                    outlines: None,
+                    bitmaps,
+                };
+                assert_eq!(
+                    has_sbix_image(&images, skrifa::GlyphId::new(id)),
+                    has_image,
+                    "glyph {id}, {bitmaps:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sbix_images_are_read_only_for_glyphs_with_a_visible_outline() {
+        // Glyphs without an outline, with a point in two corners, with a triangle and with a
+        // composite. The points themselves are left out, only their number is looked at.
+        let mut glyf = Vec::new();
+        let mut loca = vec![0; 4];
+        for outline in [
+            &[][..],
+            &[0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
+            &[0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0],
+            &[0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            glyf.extend(outline);
+            loca.extend((glyf.len() as u32).to_be_bytes());
+        }
+        let has_images = |image: &[u8]| {
+            let bytes = sbix_strike(&[(b"png ", image); 4]);
+            let images = SbixImages {
+                strike: Strike::read(bytes.as_slice().into(), 4).unwrap(),
+                outlines: Some((
+                    Loca::read(loca.as_slice().into(), true).unwrap(),
+                    Glyf::read(glyf.as_slice().into()).unwrap(),
+                )),
+                bitmaps: ColorBitmapSupport::DrawnAndMirrored,
+            };
+            [0, 1, 2, 3].map(|id| has_sbix_image(&images, skrifa::GlyphId::new(id)))
+        };
+        assert_eq!(has_images(PNG_HEADER), [true; 4]);
+        assert_eq!(has_images(&PNG_HEADER[..23]), [false; 4]);
+        // Zeros aren't a PNG. The first two glyphs show that nothing has looked at them, the others
+        // are drawn from their outlines.
+        assert_eq!(has_images(&[0; 24]), [true, true, false, false]);
     }
 
     #[test]

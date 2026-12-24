@@ -1467,7 +1467,7 @@ impl<'a> StringIndexConverter<'a> {
 /// The glyphs Core Text draws in color, which include `COLR` version 1 paint graphs.
 const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
     colr: ColrSupport::LayersAndPaintGraphs,
-    bitmaps: ColorBitmapSupport::Drawn,
+    bitmaps: ColorBitmapSupport::DrawnAndMirrored,
 };
 
 fn has_required_font_traits(traits: &CTFontTraits) -> bool {
@@ -1979,6 +1979,43 @@ mod tests {
             assert_eq!(
                 font.as_concrete_TypeRef(),
                 second[key].as_concrete_TypeRef()
+            );
+        }
+    }
+
+    #[test]
+    fn test_mirrored_emoji_keep_their_color() {
+        let fonts = AppleTextSystem::new();
+        let system_font = fonts.font_id(&font(".SystemUIFont")).unwrap();
+        for text in ["🚶", "🚶‍➡️", "🏃🏽‍➡️", "🧑‍🦽‍➡️"] {
+            let run = FontRun {
+                len: text.len(),
+                font_id: system_font,
+            };
+            let line = fonts.layout_line(text, px(26.), &[run]);
+            if line.runs.iter().map(|run| run.glyphs.len()).sum::<usize>() != 1 {
+                // Apple Color Emoji has mirrored emoji since macOS 14.4.
+                continue;
+            }
+            let (font_id, glyph) = (line.runs[0].font_id, &line.runs[0].glyphs[0]);
+            assert!(glyph.is_emoji, "{text}");
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id: glyph.id,
+                font_size: px(26.),
+                subpixel_variant: point(0, 0),
+                scale_factor: 2.,
+                is_emoji: glyph.is_emoji,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+            let (_, bitmap) = fonts.rasterize_glyph(&params, bounds).unwrap();
+            assert!(
+                bitmap
+                    .chunks_exact(4)
+                    .any(|pixel| pixel[3] == 255 && pixel[0].abs_diff(pixel[2]) > 64),
+                "{text}"
             );
         }
     }
