@@ -4835,7 +4835,9 @@ impl UniformChildBounds {
         let top = -offset;
         let start = ((top - PrecisePixels::from(self.padding_top)) / height).floor() as usize;
         let end = ((top + PrecisePixels::from(self.viewport_height)) / height).ceil() as usize;
-        start..end.min(self.count)
+        let end = end.min(self.count);
+        let start = start.min(end);
+        start..end
     }
 
     fn flip_index(self, index: usize) -> usize {

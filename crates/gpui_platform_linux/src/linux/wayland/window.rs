@@ -731,10 +731,7 @@ impl WaylandWindowState {
                     .cast::<c_void>(),
             };
             let config = WgpuSurfaceConfig {
-                size: Size {
-                    width: DevicePixels(f32::from(bounds.size.width) as i32),
-                    height: DevicePixels(f32::from(bounds.size.height) as i32),
-                },
+                size: clamp_wayland_drawable_size(bounds.size),
                 transparent: true,
                 // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
                 preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
@@ -1913,7 +1910,8 @@ impl WaylandWindowStatePtr {
 
         let state = self.state.borrow_mut();
         if let Some(viewport) = &state.viewport {
-            viewport.set_destination(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            let (width, height) = clamp_viewport_destination(size);
+            viewport.set_destination(width, height);
         }
         update_window(state);
     }
@@ -2821,6 +2819,20 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
     }
 }
 
+fn clamp_wayland_drawable_size(size: Size<Pixels>) -> Size<DevicePixels> {
+    Size {
+        width: DevicePixels((f32::from(size.width) as i32).max(1)),
+        height: DevicePixels((f32::from(size.height) as i32).max(1)),
+    }
+}
+
+fn clamp_viewport_destination(size: Size<Pixels>) -> (i32, i32) {
+    (
+        (f32::from(size.width) as i32).max(1),
+        (f32::from(size.height) as i32).max(1),
+    )
+}
+
 fn add_rounded_rect(
     area: Bounds<i32>,
     radii: Corners<Pixels>,
@@ -3549,6 +3561,30 @@ mod rounded_rect_tests {
         assert_eq!(
             rectangles(area, Corners::all(px(-1.0))),
             rectangles(area, Corners::default())
+        );
+    }
+
+    #[test]
+    fn clamps_wayland_protocol_dimensions() {
+        assert_eq!(
+            super::clamp_wayland_drawable_size(size(px(0.0), px(-12.0))),
+            size(gpui::DevicePixels(1), gpui::DevicePixels(1))
+        );
+        assert_eq!(
+            super::clamp_wayland_drawable_size(size(px(f32::NAN), px(0.4))),
+            size(gpui::DevicePixels(1), gpui::DevicePixels(1))
+        );
+        assert_eq!(
+            super::clamp_wayland_drawable_size(size(px(640.0), px(480.0))),
+            size(gpui::DevicePixels(640), gpui::DevicePixels(480))
+        );
+        assert_eq!(
+            super::clamp_viewport_destination(size(px(0.5), px(0.0))),
+            (1, 1)
+        );
+        assert_eq!(
+            super::clamp_viewport_destination(size(px(-10.0), px(120.9))),
+            (1, 120)
         );
     }
 

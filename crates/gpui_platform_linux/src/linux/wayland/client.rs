@@ -1002,7 +1002,9 @@ impl WaylandClientStatePtr {
     }
 
     pub(super) fn get_serial(&self, kind: SerialKind) -> Serial {
-        self.0.upgrade().unwrap().borrow().serial_tracker.get(kind)
+        self.0.upgrade().map_or(Serial::ZERO, |client| {
+            client.borrow().serial_tracker.get(kind)
+        })
     }
 
     /// The seat that the user's input comes from. The compositor can replace it.
@@ -3980,6 +3982,13 @@ mod tests {
     fn ascii_ranges_map_one_to_one() {
         assert_eq!(utf8_byte_range_to_utf16_range("abc", 1, 2), Some(1..2));
         assert_eq!(utf8_byte_range_to_utf16_range("abc", 0, 3), Some(0..3));
+    }
+
+    #[test]
+    fn dropped_client_get_serial_returns_zero() {
+        let ptr = WaylandClientStatePtr(Weak::new());
+        assert_eq!(ptr.get_serial(SerialKind::MousePress), Serial::ZERO);
+        assert_eq!(ptr.get_serial(SerialKind::KeyPress), Serial::ZERO);
     }
 
     #[test]

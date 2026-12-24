@@ -14,6 +14,8 @@ pub(crate) enum SerialKind {
 pub(crate) struct Serial(u32);
 
 impl Serial {
+    pub(super) const ZERO: Self = Self(0);
+
     pub(super) fn as_raw(self) -> u32 {
         self.0
     }

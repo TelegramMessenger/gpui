@@ -23,6 +23,8 @@ mod scroll_handle_tests;
 mod surface;
 mod svg;
 mod text;
+#[cfg(test)]
+mod uniform_child_bounds_tests;
 mod uniform_list;
 
 pub use anchored::*;

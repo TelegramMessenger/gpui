@@ -2832,15 +2832,7 @@ impl X11ClientState {
                     }
                 }
             }
-            if errors.is_empty() {
-                Err(anyhow!(
-                    "errors while loading cursor icons {:?}:\n{}",
-                    cursor_icon_names,
-                    errors
-                ))
-            } else {
-                Err(anyhow!("did not find cursor icons {:?}", cursor_icon_names))
-            }
+            Err(format_cursor_load_error(cursor_icon_names, &errors))
         };
 
         let cursor = match result {
@@ -2851,11 +2843,19 @@ impl X11ClientState {
                     .load_cursor(&self.xcb_connection, DEFAULT_CURSOR_ICON_NAME)
                 {
                     Ok(default) => {
-                        log_cursor_icon_warning(err.context(format!(
-                            "X11: error loading cursor icon, falling back on default icon '{}'",
-                            DEFAULT_CURSOR_ICON_NAME
-                        )));
-                        Some(default)
+                        if let Some(default) = non_none_cursor(default) {
+                            log_cursor_icon_warning(err.context(format!(
+                                "X11: error loading cursor icon, falling back on default icon '{}'",
+                                DEFAULT_CURSOR_ICON_NAME
+                            )));
+                            Some(default)
+                        } else {
+                            log_cursor_icon_warning(err.context(format!(
+                                "X11: error loading cursor icon, default cursor fallback '{}' not found",
+                                DEFAULT_CURSOR_ICON_NAME
+                            )));
+                            None
+                        }
                     }
                     Err(default_err) => {
                         log_cursor_icon_warning(err.context(default_err).context(format!(
@@ -3377,6 +3377,22 @@ fn make_scroll_wheel_event(
         touch_phase: TouchPhase::default(),
         source: gpui::ScrollSource::Pointer,
     }
+}
+
+fn format_cursor_load_error(cursor_icon_names: &[&str], errors: &str) -> anyhow::Error {
+    if !errors.is_empty() {
+        anyhow!(
+            "errors while loading cursor icons {:?}:\n{}",
+            cursor_icon_names,
+            errors
+        )
+    } else {
+        anyhow!("did not find cursor icons {:?}", cursor_icon_names)
+    }
+}
+
+fn non_none_cursor(cursor: xproto::Cursor) -> Option<xproto::Cursor> {
+    (cursor != x11rb::NONE).then_some(cursor)
 }
 
 fn create_invisible_cursor(
@@ -4561,6 +4577,24 @@ mod tests {
         // all key events.
         assert_eq!(server_state.serialize_mods(xkbc::STATE_MODS_EFFECTIVE), 0);
         assert_eq!(server_state.serialize_layout(STATE_LAYOUT_EFFECTIVE), 0);
+    }
+
+    #[test]
+    fn cursor_fallback_filters_none_and_reports_errors() {
+        assert_eq!(non_none_cursor(x11rb::NONE), None);
+        assert_eq!(non_none_cursor(42), Some(42));
+
+        let missing = format_cursor_load_error(&["pointer", "hand2"], "");
+        assert_eq!(
+            missing.to_string(),
+            "did not find cursor icons [\"pointer\", \"hand2\"]"
+        );
+
+        let errored = format_cursor_load_error(&["pointer"], "connection error\n");
+        assert_eq!(
+            errored.to_string(),
+            "errors while loading cursor icons [\"pointer\"]:\nconnection error\n"
+        );
     }
 
     // https://github.com/zed-industries/zed/issues/26468
