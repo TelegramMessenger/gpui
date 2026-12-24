@@ -796,7 +796,11 @@ impl HighlightStyle {
     /// Blend this highlight style with another.
     /// Non-continuous properties, like font_weight and font_style, are overwritten.
     #[must_use]
-    pub fn highlight(self, other: HighlightStyle) -> Self {
+    pub fn highlight(mut self, other: HighlightStyle) -> Self {
+        if other.color.is_some_and(|color| color.a >= 1.) {
+            self.fade_out = None;
+        }
+
         Self {
             color: other
                 .color
@@ -1239,6 +1243,34 @@ impl From<Position> for taffy::style::Position {
 #[cfg(test)]
 mod tests {
     use crate::{Styled, blue, green, px, red, yellow};
+
+    #[test]
+    fn opaque_match_over_dimmed_text_keeps_its_own_opacity() {
+        let base = TextStyle::default();
+        let dimmed = HighlightStyle {
+            fade_out: Some(0.5),
+            ..Default::default()
+        };
+        let matched = HighlightStyle::color(blue());
+        let faded_match = HighlightStyle {
+            fade_out: Some(0.25),
+            ..matched
+        };
+
+        let mut runs = combine_highlights(
+            [(0..12, dimmed)],
+            [(2..7, matched), (8..11, faded_match)],
+        )
+        .map(|(range, highlight)| (range, base.clone().highlight(highlight).color));
+
+        let dimmed_color = base.clone().highlight(dimmed).color;
+        assert_eq!(runs.next(), Some((0..2, dimmed_color)));
+        assert_eq!(runs.next(), Some((2..7, blue())));
+        assert_eq!(runs.next(), Some((7..8, dimmed_color)));
+        assert_eq!(runs.next(), Some((8..11, blue().alpha(0.75))));
+        assert_eq!(runs.next(), Some((11..12, dimmed_color)));
+        assert_eq!(runs.next(), None);
+    }
 
     use super::*;
 

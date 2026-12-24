@@ -69,7 +69,14 @@ impl AppContext for AsyncApp {
     where
         F: FnOnce(AnyView, &mut Window, &mut App) -> T,
     {
-        self.try_update(|cx| cx.update_window(window, f))?
+        self.try_update(|cx| {
+            cx.update_window(window, |root, window, cx| {
+                if window.is_native_close_requested() {
+                    anyhow::bail!("window is closing");
+                }
+                Ok(f(root, window, cx))
+            })
+        })??
     }
 
     #[inline(always)]
@@ -99,6 +106,64 @@ impl AppContext for AsyncApp {
         R: Send + 'static,
     {
         self.background_executor.spawn(future)
+    }
+}
+
+#[cfg(test)]
+mod native_close_tests {
+    use super::*;
+    use crate::{Empty, IntoElement, TestAppContext};
+
+    struct TestView(usize);
+
+    impl Render for TestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            Empty
+        }
+    }
+
+    #[gpui::test]
+    fn async_update_rejects_a_window_after_native_close(cx: &mut TestAppContext) {
+        let closing = cx.add_window(|_, _| TestView(0));
+        let remaining = cx.add_window(|_, _| TestView(0));
+        let native_window = cx.platform().expect_window(closing.into());
+        closing
+            .update(cx, |_, window, cx| {
+                window.on_window_should_close(cx, |_, _| true);
+            })
+            .unwrap();
+        let mut async_cx = cx.to_async();
+
+        assert!(native_window.simulate_should_close());
+        native_window.simulate_close();
+
+        let update = closing.update(&mut async_cx, |view, _, _| view.0 += 1);
+        if update.is_err() {
+            remaining
+                .update(&mut async_cx, |view, _, _| view.0 += 1)
+                .unwrap();
+        }
+
+        assert_eq!(update.unwrap_err().to_string(), "window is closing");
+        assert_eq!(closing.read_with(cx, |view, _| view.0).unwrap(), 0);
+        assert_eq!(remaining.read_with(cx, |view, _| view.0).unwrap(), 1);
+    }
+
+    #[gpui::test]
+    fn cancelled_native_close_preserves_async_updates(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| TestView(0));
+        let native_window = cx.platform().expect_window(window.into());
+        window
+            .update(cx, |_, window, cx| {
+                window.on_window_should_close(cx, |_, _| false);
+            })
+            .unwrap();
+
+        assert!(!native_window.simulate_should_close());
+        window
+            .update(&mut cx.to_async(), |view, _, _| view.0 += 1)
+            .unwrap();
+        assert_eq!(window.read_with(cx, |view, _| view.0).unwrap(), 1);
     }
 }
 

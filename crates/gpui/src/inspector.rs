@@ -119,6 +119,11 @@ mod conditional {
             changed
         }
 
+        pub(crate) fn clear_hovered_element(&mut self) {
+            self.active_element = None;
+            self.pick_depth = Some(0.0);
+        }
+
         /// ID of the currently hovered or selected element.
         pub fn active_element_id(&self) -> Option<&InspectorElementId> {
             self.active_element.as_ref().map(|e| &e.id)

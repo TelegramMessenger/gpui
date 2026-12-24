@@ -2124,6 +2124,7 @@ pub struct Window {
     pub(crate) handle: AnyWindowHandle,
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
+    native_close_requested: Rc<Cell<bool>>,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     pub(crate) display_id: Option<DisplayId>,
     pub(crate) display_observers: SingleSubscriberSet<AnyObserver>,
@@ -2905,10 +2906,13 @@ impl Window {
                 .detach();
         }
 
+        let native_close_requested = Rc::new(Cell::new(false));
         platform_window.on_close(Box::new({
+            let native_close_requested = native_close_requested.clone();
             let window_id = handle.window_id();
             let cx = cx.to_async();
             move || {
+                native_close_requested.set(true);
                 // Native destruction can re-enter while the app is borrowed.
                 // Schedule both operations without borrowing the app here.
                 cx.spawn(async move |cx| {
@@ -3444,6 +3448,7 @@ impl Window {
             handle,
             invalidator,
             removed: false,
+            native_close_requested,
             platform_window,
             display_id,
             display_observers: SingleSubscriberSet::new(),
@@ -3788,6 +3793,10 @@ impl Window {
             #[cfg(feature = "profiler")]
             || self.window_profiler.now(),
         );
+    }
+
+    pub(crate) fn is_native_close_requested(&self) -> bool {
+        self.native_close_requested.get()
     }
 
     /// Close this window.
@@ -5152,6 +5161,8 @@ impl Window {
         } else if self.sprite_atlas.take_glyphs_invalidated() {
             self.glyph_cache.clear();
         }
+        #[cfg(any(feature = "inspector", debug_assertions))]
+        let was_inspector_picking = self.is_inspector_picking(cx);
         self.draw_roots(cx);
 
         self.sweep_freed_records(prev_root);
@@ -5305,6 +5316,11 @@ impl Window {
                 .window_profiler
                 .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations);
             self.debug_frame_overlay.record_frame(draw_duration);
+        }
+
+        #[cfg(any(feature = "inspector", debug_assertions))]
+        if was_inspector_picking {
+            self.clear_missing_inspector_hover(cx);
         }
 
         // Exit the scope to obtain the arena-clear token this draw owes; the
@@ -10525,6 +10541,26 @@ impl Window {
         let instance_id = *next_instance_id;
         *next_instance_id += 1;
         crate::InspectorElementId { path, instance_id }
+    }
+
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    fn clear_missing_inspector_hover(&mut self, cx: &mut App) {
+        let Some(inspector) = self.inspector.as_ref() else {
+            return;
+        };
+        let state = inspector.read(cx);
+        if state.is_picking()
+            && let Some(id) = state.active_element_id()
+            && self
+                .rendered_frame
+                .next_inspector_instance_ids
+                .get(&id.path)
+                .is_none_or(|count| id.instance_id >= *count)
+        {
+            let inspector = inspector.clone();
+            inspector.update(cx, |inspector, _| inspector.clear_hovered_element());
+            self.refresh();
+        }
     }
 
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -21406,6 +21442,63 @@ mod inspector_tests {
                 .flex()
                 .children((0..3).map(|_| div().size(px(10.)).flex_shrink_0()))
         }
+    }
+
+    #[gpui::test]
+    fn removing_the_hovered_element_clears_inspector_state(cx: &mut TestAppContext) {
+        struct Target(bool);
+
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                if self.0 {
+                    div().id("target").size(px(40.)).into_any_element()
+                } else {
+                    crate::Empty.into_any_element()
+                }
+            }
+        }
+
+        let state_count = Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            let state_count = state_count.clone();
+            cx.set_inspector_renderer(Box::new(move |inspector, window, cx| {
+                let states = inspector.render_inspector_states(window, cx);
+                state_count.set(states.len());
+                div().children(states).into_any_element()
+            }));
+            cx.register_inspector_element(|_, _| {
+                |_, _: &DivInspectorState, _: &mut Window, _: &mut App| div()
+            });
+        });
+
+        let (target, mut cx) = cx.add_window_view(|_, _| Target(true));
+        cx.update(|window, cx| window.toggle_inspector(cx));
+        cx.run_until_parked_with_frame();
+        cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::none());
+        cx.run_until_parked_with_frame();
+        assert_eq!(state_count.get(), 1);
+
+        cx.simulate_mouse_move(point(px(60.), px(20.)), None, Modifiers::none());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked_with_frame();
+        assert_eq!(state_count.get(), 1);
+
+        cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::none());
+        cx.update(|_, cx| {
+            target.update(cx, |target, cx| {
+                target.0 = false;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked_with_frame();
+
+        cx.update(|window, cx| {
+            let inspector = window.inspector.as_ref().expect("open inspector").read(cx);
+            assert!(inspector.is_picking());
+            assert_eq!(inspector.active_element_id(), None);
+        });
+        cx.run_until_parked_with_frame();
+        assert_eq!(state_count.get(), 0);
     }
 
     fn assert_closed_inspector(window: AnyWindowHandle, cx: &mut TestAppContext) {
