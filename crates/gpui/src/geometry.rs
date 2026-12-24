@@ -1163,8 +1163,18 @@ impl<T: PartialOrd + Add<T, Output = T> + Sub<Output = T> + Clone + Debug + Defa
     /// ```
     pub fn union(&self, other: &Self) -> Self {
         let top_left = self.origin.min(&other.origin);
-        let bottom_right = self.bottom_right().max(&other.bottom_right());
-        Bounds::from_corners(top_left, bottom_right)
+        let a = self.bottom_right();
+        let b = other.bottom_right();
+        let bottom_right = a.max(&b);
+
+        // Recomputing an unchanged fractional size can lose a device pixel.
+        // Different sizes can round to the same far edge.
+        if (top_left == self.origin && bottom_right == a)
+            || (top_left == other.origin && bottom_right == b)
+        {
+            return Self::new(top_left, self.size.max(&other.size));
+        }
+        Self::from_corners(top_left, bottom_right)
     }
 
     /// Computes the smallest `Bounds` that covers the area of both `Bounds`.
@@ -2527,7 +2537,7 @@ impl Corners<Pixels> {
 }
 
 impl<T: Div<f32, Output = T> + Ord + Clone + Debug + Default + PartialEq> Corners<T> {
-    /// Clamps corner radii to be less than or equal to half the shortest side of a quad.
+    /// Clamps corner radii to `[0, max(0, min(width, height) / 2)]` (zero when a radius is negative or either quad side is non-positive).
     ///
     /// # Arguments
     ///
@@ -2538,12 +2548,13 @@ impl<T: Div<f32, Output = T> + Ord + Clone + Debug + Default + PartialEq> Corner
     /// Anchor radii values clamped to fit.
     #[must_use]
     pub fn clamp_radii_for_quad_size(self, size: Size<T>) -> Corners<T> {
-        let max = cmp::min(size.width, size.height) / 2.;
+        let zero = T::default();
+        let max = cmp::max(cmp::min(size.width, size.height) / 2., zero.clone());
         Corners {
-            top_left: cmp::min(self.top_left, max.clone()),
-            top_right: cmp::min(self.top_right, max.clone()),
-            bottom_right: cmp::min(self.bottom_right, max.clone()),
-            bottom_left: cmp::min(self.bottom_left, max),
+            top_left: self.top_left.clamp(zero.clone(), max.clone()),
+            top_right: self.top_right.clamp(zero.clone(), max.clone()),
+            bottom_right: self.bottom_right.clamp(zero.clone(), max.clone()),
+            bottom_left: self.bottom_left.clamp(zero, max),
         }
     }
 }
@@ -2916,6 +2927,12 @@ impl<'a> std::iter::Sum<&'a Pixels> for Pixels {
     }
 }
 
+fn parse_finite_length(number: &str) -> anyhow::Result<f32> {
+    let value = number.parse::<f32>()?;
+    anyhow::ensure!(value.is_finite(), "expected a finite length");
+    Ok(value)
+}
+
 impl TryFrom<&'_ str> for Pixels {
     type Error = anyhow::Error;
 
@@ -2923,7 +2940,7 @@ impl TryFrom<&'_ str> for Pixels {
         value
             .strip_suffix("px")
             .context("expected 'px' suffix")
-            .and_then(|number| Ok(number.parse()?))
+            .and_then(parse_finite_length)
             .map(Self)
     }
 }
@@ -3504,7 +3521,7 @@ impl TryFrom<&'_ str> for Rems {
         value
             .strip_suffix("rem")
             .context("expected 'rem' suffix")
-            .and_then(|number| Ok(number.parse()?))
+            .and_then(parse_finite_length)
             .map(Self)
     }
 }
@@ -3713,7 +3730,9 @@ impl DefiniteLength {
             DefiniteLength::Absolute(size) => size.to_pixels(rem_size),
             DefiniteLength::Fraction(fraction) => match base_size {
                 AbsoluteLength::Pixels(px) => px * fraction,
-                AbsoluteLength::Rems(rems) => rems * rem_size * fraction,
+                AbsoluteLength::Rems(rems) => {
+                    Pixels::from(f64::from(rems.0) * rem_size.to_f64() * f64::from(fraction))
+                }
             },
         }
     }
@@ -4229,6 +4248,112 @@ mod tests {
     }
 
     #[test]
+    fn absolute_lengths_reject_non_finite_values() {
+        for value in ["NaNpx", "-infpx", "1e39px", "NaNrem", "infrem", "-1e39rem"] {
+            let json = serde_json::to_string(value).unwrap();
+            assert!(serde_json::from_str::<Length>(&json).is_err(), "{value}");
+        }
+
+        assert_eq!(AbsoluteLength::try_from("-1.5px").unwrap(), px(-1.5).into());
+        assert_eq!(
+            AbsoluteLength::try_from("2e1rem").unwrap(),
+            rems(20.).into()
+        );
+    }
+
+    #[test]
+    fn test_corners_clamp_radii_for_quad_size() {
+        let quad = size(px(100.0), px(60.0));
+        assert_eq!(
+            Corners {
+                top_left: px(-12.0),
+                top_right: px(10.0),
+                bottom_right: px(80.0),
+                bottom_left: px(-4.0),
+            }
+            .clamp_radii_for_quad_size(quad),
+            Corners {
+                top_left: px(0.0),
+                top_right: px(10.0),
+                bottom_right: px(30.0),
+                bottom_left: px(0.0),
+            }
+        );
+
+        let scaled_quad = size(ScaledPixels(100.0), ScaledPixels(60.0));
+        assert_eq!(
+            Corners::all(ScaledPixels(-16.0)).clamp_radii_for_quad_size(scaled_quad),
+            Corners::all(ScaledPixels(0.0))
+        );
+
+        let inset_past_center =
+            Bounds::new(point(px(0.0), px(0.0)), size(px(20.0), px(20.0))).inset(px(15.0));
+        for degenerate in [
+            size(px(0.0), px(40.0)),
+            size(px(40.0), px(0.0)),
+            size(px(-10.0), px(40.0)),
+            size(px(40.0), px(-10.0)),
+            inset_past_center.size,
+        ] {
+            assert_eq!(
+                Corners::all(px(12.0)).clamp_radii_for_quad_size(degenerate),
+                Corners::all(px(0.0)),
+                "degenerate size {degenerate:?} must clamp positive radii to zero"
+            );
+            assert_eq!(
+                Corners::all(px(-5.0)).clamp_radii_for_quad_size(degenerate),
+                Corners::all(px(0.0)),
+                "degenerate size {degenerate:?} must clamp negative radii to zero"
+            );
+        }
+    }
+
+    #[crate::test]
+    fn test_negative_rounded_div_clamps_quad_corner_radii_to_zero(cx: &mut crate::TestAppContext) {
+        use crate::{Styled as _, div, red};
+
+        let mut cx = cx.add_empty_window();
+        cx.draw(
+            point(px(0.0), px(0.0)),
+            size(px(100.0), px(60.0)),
+            |_, _| {
+                div()
+                    .w(px(100.0))
+                    .h(px(60.0))
+                    .border(px(4.0))
+                    .border_dashed()
+                    .border_color(red())
+                    .rounded_tl(px(-12.0))
+                    .rounded_tr(px(10.0))
+                    .rounded_br(px(80.0))
+                    .rounded_bl(px(-4.0))
+            },
+        );
+
+        cx.update(|window, _| {
+            let scale = window.scale_factor();
+            let quads = &window.rendered_frame.scene.quads;
+            assert!(!quads.is_empty(), "expected painted border quads");
+            let expected = Corners {
+                top_left: px(0.0),
+                top_right: px(10.0),
+                bottom_right: px(30.0),
+                bottom_left: px(0.0),
+            }
+            .scale(scale);
+            for quad in quads {
+                assert_eq!(quad.corner_radii, expected);
+            }
+        });
+    }
+
+    #[test]
+    fn fractional_rem_base_keeps_whole_pixels() {
+        let length = relative(0.625).to_pixels(rems(7.2).into(), px(14.));
+        assert_eq!(length, px(63.));
+    }
+
+    #[test]
     fn fractional_percentages_round_trip() {
         for value in ["12.5%", "0.5%", "-12.5%", "150.25%"] {
             let length = Length::try_from(value).unwrap();
@@ -4259,6 +4384,19 @@ mod tests {
             (f32::NAN, 0),
         ] {
             assert_eq!(px(value).to_i32(), expected);
+        }
+    }
+
+    #[test]
+    fn union_preserves_enclosing_pixel_bounds() {
+        let outer = Bounds::new(point(px(64.), px(64.)), size(px(96.4), px(19.6)));
+        let inner = Bounds::new(point(px(70.), px(70.)), size(px(30.), px(10.)));
+        let rounded = Bounds::from_corners(outer.origin, outer.bottom_right());
+        for bounds in [inner, outer, rounded] {
+            assert_eq!(outer.union(&bounds), outer);
+            assert_eq!(bounds.union(&outer), outer);
+            assert_eq!(outer.join(&bounds), outer);
+            assert_eq!(bounds.join(&outer), outer);
         }
     }
 

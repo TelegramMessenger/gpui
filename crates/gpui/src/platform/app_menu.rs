@@ -287,20 +287,20 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, app: &Rc<AppCell>) {
         move |action| {
             let app = app.upgrade()?;
             app.try_read(|cx| {
-                if let Some(handle) = cx.active_window() {
+                let keymap = cx.keymap.try_borrow().ok()?;
+                let (enabled, context_stack) = if let Some(handle) = cx.active_window() {
                     let window = cx.windows.get(handle.window_id())?.as_ref()?;
-                    return Some(MenuCommandState {
-                        enabled: window.is_action_available(action, cx),
-                        binding: window.highest_precedence_binding_for_action(action),
-                    });
-                }
+                    (
+                        window.is_action_available(action, cx),
+                        window.context_stack(),
+                    )
+                } else {
+                    (cx.has_global_action_listener(action), Vec::new())
+                };
                 Some(MenuCommandState {
-                    enabled: cx.has_global_action_listener(action),
-                    binding: cx
-                        .keymap
-                        .try_borrow()
-                        .ok()?
-                        .bindings_for_action_in_context(action, &[])
+                    enabled,
+                    binding: keymap
+                        .bindings_for_action_in_context(action, &context_stack)
                         .next_back()
                         .cloned(),
                 })
@@ -368,6 +368,10 @@ mod tests {
             cx.run_until_parked();
             let mut callback = cx.platform().menu_command_state.borrow_mut();
             let validate = callback.as_mut().unwrap();
+            let keymap = cx.read(App::key_bindings);
+            let borrowed = keymap.borrow_mut();
+            assert!(validate(&Run).is_none());
+            drop(borrowed);
             let binding = cx.read(|_| validate(&Run)).unwrap().binding.unwrap();
             assert_eq!(binding.keystrokes()[0].key(), key);
             cx.update(|_| assert!(validate(&Run).is_none()));
