@@ -370,6 +370,7 @@ struct InProgressOutput {
     scale: Option<i32>,
     position: Option<Point<Pixels>>,
     size: Option<Size<DevicePixels>>,
+    logical_position: Option<Point<Pixels>>,
     logical_size: Option<Size<Pixels>>,
     xdg_output: Option<zxdg_output_v1::ZxdgOutputV1>,
     /// Whether the output is turned by 90 or 270 degrees.
@@ -447,7 +448,8 @@ impl InProgressOutput {
             Some(Output {
                 name: self.name.clone(),
                 scale,
-                position,
+                // Compositors based on wlroots place every `wl_output` at (0, 0).
+                position: self.logical_position.unwrap_or(position),
                 size,
                 logical_size,
                 subpixel: self.subpixel,
@@ -2460,10 +2462,21 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ObjectId> for WaylandClientStatePtr 
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
-        if let zxdg_output_v1::Event::LogicalSize { width, height } = event
-            && let Some(output) = state.in_progress_outputs.get_mut(output_id)
-        {
-            output.logical_size = Some(size(px(width as f32), px(height as f32)));
+        let Some(output) = state.in_progress_outputs.get_mut(output_id) else {
+            return;
+        };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                output.logical_position = Some(point(px(x as f32), px(y as f32)));
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                output.logical_size = Some(size(px(width as f32), px(height as f32)));
+            }
+            // The same name as `wl_output` has since version 4.
+            zxdg_output_v1::Event::Name { name } => {
+                output.name = Some(name);
+            }
+            _ => {}
         }
     }
 }
@@ -2675,9 +2688,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
                         cursor_shape_device.destroy();
                     }
-                    if let Some(pinch_gesture) = state.pinch_gesture.take() {
-                        pinch_gesture.destroy();
-                    }
+                    let pinch_gesture = state.pinch_gesture.take();
                     let window = state.mouse_focused_window.clone();
                     drop(state);
                     // The compositor sends nothing more to this pointer, not even that it left.
@@ -2696,6 +2707,22 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                         );
                     }
                     wl_pointer.release();
+                    if let Some(pinch_gesture) = pinch_gesture {
+                        let cancel = zwp_pointer_gesture_pinch_v1::Event::End {
+                            serial: 0,
+                            time: 0,
+                            cancelled: 1,
+                        };
+                        <Self as Dispatch<_, _>>::event(
+                            this,
+                            &pinch_gesture,
+                            cancel,
+                            &(),
+                            connection,
+                            qh,
+                        );
+                        pinch_gesture.destroy();
+                    }
                 }
             } else if state.wl_pointer.is_none() {
                 let pointer = seat.get_pointer(qh, ());
@@ -3166,10 +3193,11 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 {
                     return;
                 }
-                state.composing = pending
+                let composing = pending
                     .preedit
                     .as_ref()
                     .is_some_and(|(text, _)| !text.is_empty());
+                let was_composing = mem::replace(&mut state.composing, composing);
                 let Some(window) = state.keyboard_focused_window.clone() else {
                     return;
                 };
@@ -3187,7 +3215,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     }
                     // IBus can intercept ASCII shortcuts. Keep composed text like `か` or `相`
                     // out of key dispatch so bindings don't consume it.
-                    (None, Some(commit)) if commit.len() == 1 => {
+                    (None, Some(commit)) if commit.len() == 1 && !was_composing => {
                         // Name the key as bindings do, like `space` and `shift-g`.
                         let modifiers = Modifiers {
                             shift: !caps_lock && commit.chars().all(|c| c.is_ascii_uppercase()),
@@ -3941,11 +3969,12 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                             drop(state);
                             if let Some((window, files)) = files {
                                 files.dispatch(|event| {
-                                    if !is_live(&client.borrow(), &window) || window.is_blocked() {
+                                    if !is_live(&client.borrow(), &window) {
                                         return false;
                                     }
+                                    let blocked = window.is_blocked();
                                     window.handle_input(PlatformInput::FileDrop(event));
-                                    true
+                                    !blocked
                                 });
                             }
                             if let Some(done) = read.delivered.take() {
@@ -4203,6 +4232,7 @@ mod tests {
         *,
     };
     use crate::linux::keyboard::tests::TextField;
+    use uuid::Uuid;
 
     #[test]
     fn stale_ime_events_precede_the_session() {
@@ -5127,6 +5157,57 @@ mod tests {
             let displays = client.wayland.displays();
             assert_eq!(displays[0].bounds().size, expected, "{logical:?}");
         }
+    }
+
+    /// Describes the only output with a `wl_output` at (0, 0) and these events of its
+    /// `zxdg_output_v1`. Returns the display that the app gets.
+    fn display_with(events: Vec<zxdg_output_v1::Event>) -> Rc<dyn PlatformDisplay> {
+        const XDG_OUTPUT_MANAGER: RegistryEvent =
+            RegistryEvent::Global(6, "zxdg_output_manager_v1", 3);
+
+        let client = TestClient::connect_with(&[XDG_OUTPUT_MANAGER], &[]);
+        let (id, output, xdg_output) = {
+            let mut state = client.wayland.0.borrow_mut();
+            let (id, output) = state.wl_outputs.iter().next().expect("an output");
+            let (id, output) = (id.clone(), output.clone());
+            let in_progress = state.in_progress_outputs.get_mut(&id).expect("an output");
+            in_progress.position = Some(Point::default());
+            in_progress.size = Some(size(DevicePixels(1920), DevicePixels(1080)));
+            let xdg_output = in_progress.xdg_output.clone().expect("an xdg_output");
+            (id, output, xdg_output)
+        };
+        for event in events {
+            client.send_with_data(&xdg_output, event, &id);
+        }
+        client.send(&output, wl_output::Event::Done);
+        client.wayland.displays().remove(0)
+    }
+
+    #[test]
+    fn outputs_are_where_xdg_output_places_them() {
+        // Compositors based on wlroots, like Sway, place every `wl_output` at (0, 0).
+        let display = display_with(vec![
+            zxdg_output_v1::Event::LogicalPosition { x: 2560, y: -360 },
+            zxdg_output_v1::Event::LogicalSize {
+                width: 1920,
+                height: 1080,
+            },
+        ]);
+        assert_eq!(
+            display.bounds(),
+            Bounds::new(point(px(2560.), px(-360.)), size(px(1920.), px(1080.)))
+        );
+        // Without `zxdg_output_v1`, the position of the `wl_output` counts.
+        assert_eq!(display_with(vec![]).bounds().origin, Point::default());
+    }
+
+    #[test]
+    fn outputs_can_be_named_by_xdg_output() {
+        // A `wl_output` has a name since version 4, and a `zxdg_output_v1` had it before.
+        let name = "DP-1".to_owned();
+        let display = display_with(vec![zxdg_output_v1::Event::Name { name }]);
+        let uuid = Uuid::new_v5(&Uuid::NAMESPACE_DNS, b"DP-1");
+        assert_eq!(display.uuid().ok(), Some(uuid));
     }
 
     #[test]
@@ -7358,6 +7439,27 @@ mod tests {
         assert_eq!(field.0.borrow().marked, None);
     }
 
+    #[gpui::test]
+    fn a_composed_letter_is_typed_even_if_it_is_bound_to_a_key(cx: &mut TestAppContext) {
+        let client = TestClient::connect();
+        let (window, field, text_input) = text_field(&client, cx);
+        // A binding takes every key.
+        window.on_input(Box::new(|_| gpui::DispatchEventResult::default()));
+
+        send_preedit(&client, &text_input);
+        assert_eq!(field.0.borrow().marked, Some(0..1));
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::CommitString {
+                text: Some("a".to_owned()),
+            },
+        );
+        client.send(&text_input, zwp_text_input_v3::Event::Done { serial: 0 });
+
+        assert_eq!(field.0.borrow().text, "a");
+        assert_eq!(field.0.borrow().marked, None);
+    }
+
     #[derive(Default)]
     struct FakeImeCursorRectangleSink {
         cursor_rectangles: RefCell<Vec<(i32, i32, i32, i32)>>,
@@ -7374,6 +7476,46 @@ mod tests {
         fn commit_ime_state(&self) {
             self.commit_count.set(self.commit_count.get() + 1);
         }
+    }
+
+    #[test]
+    fn a_file_drag_ends_in_a_window_that_a_dialog_blocks() {
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let events = events.clone();
+            move |input| {
+                if let PlatformInput::FileDrop(event) = input {
+                    events.borrow_mut().push(event);
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        let send = |event| window.0.handle_input(PlatformInput::FileDrop(event));
+        let position = Point::default();
+        window.0.add_child(window.0.surface().id(), true);
+
+        send(FileDropEvent::Pending { position });
+        assert!(events.borrow().is_empty());
+        for event in [
+            FileDropEvent::Submit { position },
+            FileDropEvent::Exited,
+            FileDropEvent::Ended,
+        ] {
+            send(event);
+        }
+        assert!(
+            matches!(
+                events.borrow().as_slice(),
+                [
+                    FileDropEvent::Exited,
+                    FileDropEvent::Exited,
+                    FileDropEvent::Ended
+                ]
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]

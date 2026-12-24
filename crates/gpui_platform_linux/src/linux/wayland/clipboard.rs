@@ -67,6 +67,9 @@ impl ReceiveData for WlDataOffer {
     }
 }
 
+#[cfg(test)]
+mod empty_text_tests;
+
 impl ReceiveData for ZwpPrimarySelectionOfferV1 {
     fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
         self.receive(mime_type, fd);
@@ -164,7 +167,8 @@ impl<T: ReceiveData> DataOffer<T> {
         // copying from eg: firefox inserts a lot of blank
         // lines, and that is super annoying.
         let result = text_content.replace("\r\n", "\n");
-        Some(ClipboardItem::new_string(result))
+        // Programs can offer an empty text beside an image.
+        (!result.is_empty()).then(|| ClipboardItem::new_string(result))
     }
 
     fn read_image(

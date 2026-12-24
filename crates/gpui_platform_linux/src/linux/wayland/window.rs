@@ -40,11 +40,11 @@ use crate::linux::{
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FocusId, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility,
+    FileDropEvent, FocusId, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     point,
     popup::PopupOptions,
@@ -148,6 +148,8 @@ pub(super) struct WaylandWindowState {
     bounds: Bounds<Pixels>,
     pending_client_resize: Option<Size<Pixels>>,
     scale: f32,
+    /// The scale of the next buffer. The surface gets it together with that buffer.
+    buffer_scale: Option<i32>,
     input_handler: Option<PlatformInputHandler>,
     ime_focus: Option<FocusId>,
     decorations: WindowDecorations,
@@ -811,6 +813,7 @@ impl WaylandWindowState {
             bounds,
             pending_client_resize: None,
             scale: 1.0,
+            buffer_scale: None,
             input_handler: None,
             ime_focus: None,
             decorations: WindowDecorations::Client,
@@ -951,21 +954,31 @@ impl WaylandWindowState {
         self.limit_size();
     }
 
-    /// Tells the compositor to keep the size of a window that the user can't resize, while it is
-    /// neither maximized nor fullscreen.
+    /// Tells the compositor the minimum size of the window, or to keep the size of one that the
+    /// user can't resize, while it is neither maximized nor fullscreen.
     fn limit_size(&self) {
-        let fixed_sizes = self.globals.fixed_sizes.borrow();
-        if !self.is_maximized_or_fullscreen()
-            && let Some(&size) = fixed_sizes.get(&self.surface.id())
-            && let Some(toplevel) = self.surface_state.toplevel()
-        {
-            // The limits, like the window geometry, leave out the shadow around the window.
-            let size = Bounds::new(Point::default(), size)
+        if self.is_maximized_or_fullscreen() {
+            return;
+        }
+        let Some(toplevel) = self.surface_state.toplevel() else {
+            return;
+        };
+        // The limits, like the window geometry, leave out the shadow around the window.
+        let limit = |size| {
+            Bounds::new(Point::default(), size)
                 .inset(self.inset())
                 .size
-                .map(|value| (f32::from(value) as i32).max(1));
+                .map(|value| (f32::from(value) as i32).max(1))
+        };
+        let fixed_sizes = self.globals.fixed_sizes.borrow();
+        if let Some(size) = fixed_sizes.get(&self.surface.id()).copied().map(limit) {
             toplevel.set_min_size(size.width, size.height);
             toplevel.set_max_size(size.width, size.height);
+        } else if let WaylandSurfaceState::Xdg(xdg) = &self.surface_state
+            && xdg.min_size != Size::default()
+        {
+            let size = limit(xdg.min_size);
+            toplevel.set_min_size(size.width, size.height);
         }
     }
 
@@ -1919,7 +1932,7 @@ impl WaylandWindowStatePtr {
             }
             wl_surface::Event::PreferredBufferScale { factor } => {
                 if scale_source == SurfaceScaleSource::PreferredBuffer {
-                    state.surface.set_buffer_scale(factor);
+                    state.buffer_scale = Some(factor);
                     drop(state);
                     self.rescale(factor as f32);
                     self.request_redraw();
@@ -1959,7 +1972,7 @@ impl WaylandWindowStatePtr {
             .filter(|_| scale_source == SurfaceScaleSource::Output && !state.outputs.is_empty());
         let scale_changed = new_buffer_scale.is_some_and(|scale| scale as f32 != state.scale);
         if let Some(scale) = new_buffer_scale {
-            state.surface.set_buffer_scale(scale);
+            state.buffer_scale = Some(scale);
         }
         drop(state);
         if let Some(scale) = new_buffer_scale {
@@ -2117,10 +2130,18 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn handle_input(&self, input: PlatformInput) {
-        // The pointer can still leave a blocked window, which has to end its hover.
-        if self.is_blocked() && !matches!(input, PlatformInput::MouseExited(_)) {
-            return;
-        }
+        let input = match input {
+            input if !self.is_blocked() => input,
+            // The pointer and a file drag can still leave a blocked window, which has to end
+            // its hover and the drag.
+            PlatformInput::MouseExited(_)
+            | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => input,
+            // A dialog opened during the drag. The window takes no files, but the drag is over.
+            PlatformInput::FileDrop(FileDropEvent::Submit { .. }) => {
+                PlatformInput::FileDrop(FileDropEvent::Exited)
+            }
+            _ => return,
+        };
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
@@ -2714,6 +2735,9 @@ impl PlatformWindow for WaylandWindow {
         if state.pending_frame_callback.is_none() {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
+        }
+        if let Some(scale) = state.buffer_scale.take() {
+            state.surface.set_buffer_scale(scale);
         }
         let presented = renderer.draw(scene);
         if presented {

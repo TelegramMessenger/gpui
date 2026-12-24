@@ -3932,8 +3932,9 @@ impl WgpuRenderer {
 
         let surface = create_surface(instance, window_handle.as_raw())?;
 
-        let width = (config.size.width.0 as u32).max(1);
-        let height = (config.size.height.0 as u32).max(1);
+        let max_side = self.max_texture_size as i32;
+        let width = config.size.width.0.clamp(1, max_side) as u32;
+        let height = config.size.height.0.clamp(1, max_side) as u32;
 
         let alpha_mode = if config.transparent {
             self.transparent_alpha_mode

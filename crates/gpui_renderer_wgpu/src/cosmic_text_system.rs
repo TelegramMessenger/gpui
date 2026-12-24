@@ -1735,11 +1735,13 @@ impl CosmicTextSystemState {
         family_name: &'a str,
     ) -> Attrs<'a> {
         let loaded = self.loaded_font(font_id);
-        let style = self
+        let (style, stretch) = self
             .font_system
             .db()
             .face(loaded.font.id())
-            .map_or(properties.style, |face| face.style);
+            .map_or((properties.style, properties.stretch), |face| {
+                (face.style, face.stretch)
+            });
         properties
             .attributes(font_id, family_name)
             .weight(
@@ -1748,6 +1750,7 @@ impl CosmicTextSystemState {
                     .map_or(loaded.weight, |axis| axis.clamp(properties.fallback_weight)),
             )
             .style(style)
+            .stretch(stretch)
     }
 
     /// Returns the weights to load a face at, and its weight axis if it has
@@ -2559,12 +2562,10 @@ impl CosmicTextSystemState {
                     character,
                     family_name.is_some(),
                 )
+                // The file of a font may be gone since the system fonts were listed.
+                && self.promote_system_face(id)
             {
-                return Some(if self.promote_system_face(id) {
-                    SystemFallbackOutcome::Promoted
-                } else {
-                    SystemFallbackOutcome::Covered
-                });
+                return Some(SystemFallbackOutcome::Promoted);
             }
         }
         None

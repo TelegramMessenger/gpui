@@ -123,3 +123,27 @@ fn isolated_display_shows_nothing_behind_opaque_windows() {
         assert_eq!(window.first_pixel(), expected, "transparent: {transparent}");
     }
 }
+
+/// Moves the renderer of a transparent window to another one, like an app does on Android, and
+/// draws.
+fn draw_to_replacement(depth: u8, width: i32) -> bool {
+    let context = GpuContext::default();
+    let window = TestWindow::open(32, 64);
+    let mut renderer = WgpuRenderer::new(context.clone(), &window, config(64, true), None).unwrap();
+    assert!(draw(&mut renderer));
+
+    let replacement = TestWindow::open(depth, 64);
+    let instance = context.borrow().as_ref().unwrap().instance.clone();
+    renderer
+        .replace_surface(&replacement, config(width, true), &instance)
+        .unwrap();
+    draw(&mut renderer)
+}
+
+#[test]
+#[ignore = "requires a private X server"]
+fn isolated_display_draws_to_replacements_of_impossible_sizes() {
+    for width in [-1, 100_000] {
+        assert!(draw_to_replacement(32, width), "with a width of {width}");
+    }
+}

@@ -413,3 +413,68 @@ fn a_click_in_a_closed_menu_lets_another_window_take_the_focus() {
         );
     }
 }
+
+#[test]
+fn the_minimum_size_leaves_out_the_shadow() {
+    use wayland_protocols::xdg::shell::client::xdg_toplevel;
+
+    let client = Client::connect(&[]);
+    let bounds = Bounds::new(Point::default(), size(px(800.), px(600.)));
+    let params = WindowParams {
+        window_bounds: WindowBounds::Windowed(bounds),
+        titlebar: None,
+        kind: WindowKind::Normal,
+        is_movable: true,
+        app_owns_titlebar_drag: false,
+        is_resizable: true,
+        is_minimizable: true,
+        focus: true,
+        show: true,
+        icon: None,
+        display_id: None,
+        app_id: None,
+        window_min_size: Some(size(px(400.), px(300.))),
+    };
+    let handle = WindowHandle::<Empty>::new(1.into());
+    let window = client
+        .connection
+        .open_window(handle.into(), params)
+        .unwrap();
+    let surface = client.last_xdg_surface();
+    let toplevel = client.last_request(surface, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+    let minimum = || client.last_request(toplevel, xdg_toplevel::REQ_SET_MIN_SIZE_OPCODE);
+    assert_eq!(minimum(), [400, 300]);
+
+    // The limits leave out the shadow, so with it the window would stop at 420 by 320.
+    window.set_client_inset(px(10.));
+    assert_eq!(minimum(), [380, 280]);
+    window.set_client_inset(px(0.));
+    assert_eq!(minimum(), [400, 300]);
+}
+
+#[test]
+fn a_new_buffer_scale_waits_for_the_buffer_drawn_at_it() {
+    use gpui::Scene;
+    use wayland_client::protocol::{wl_compositor, wl_surface};
+
+    let mut client = Client::connect(&[]);
+    let window = client
+        .open_window(1, WindowKind::Normal, (801., 600.))
+        .unwrap();
+    let compositor = client.bound("wl_compositor");
+    let create_surface = wl_compositor::REQ_CREATE_SURFACE_OPCODE;
+    let surface = client.last_request(compositor, create_surface)[0];
+    let set_buffer_scale = wl_surface::REQ_SET_BUFFER_SCALE_OPCODE;
+    window.draw(&Scene::default());
+
+    let preferred_scale = wl_surface::EVT_PREFERRED_BUFFER_SCALE_OPCODE;
+    client.emit(surface, preferred_scale, &[2]);
+    assert_eq!(window.scale_factor(), 2.);
+    // This commits the surface with the buffer of the old scale. Its 801 columns can't be halved,
+    // which the protocol calls an error.
+    window.set_input_region(Some(&[]));
+    assert!(client.requests(surface, set_buffer_scale).is_empty());
+
+    window.draw(&Scene::default());
+    assert_eq!(client.requests(surface, set_buffer_scale), [[2]]);
+}

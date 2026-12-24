@@ -229,10 +229,18 @@ struct ClipboardData {
     format: Atom,
 }
 
+impl ClipboardData {
+    /// UTF-8 text as ISO Latin-1, unless it has other characters.
+    fn to_latin1(&self) -> Option<Vec<u8>> {
+        let text = std::str::from_utf8(&self.bytes).ok()?;
+        text.chars().map(|c| u8::try_from(c).ok()).collect()
+    }
+}
+
 struct IncrTransfer {
     // The selection can change between chunks. All readers share the original bytes.
     data: Arc<ClipboardData>,
-    target: Atom,
+    kind: Atom,
     offset: usize,
     deadline: Instant,
 }
@@ -253,6 +261,7 @@ impl IncrTransfers {
         owner: &Inner,
         request: SelectionRequestEvent,
         data: Arc<ClipboardData>,
+        kind: Atom,
     ) -> Result<bool> {
         let window = request.requestor;
         let key = (window, request.property);
@@ -293,7 +302,7 @@ impl IncrTransfers {
             key,
             IncrTransfer {
                 data,
-                target: request.target,
+                kind,
                 offset: 0,
                 deadline: Instant::now() + LONG_TIMEOUT_DUR,
             },
@@ -316,7 +325,7 @@ impl IncrTransfers {
                 PropMode::APPEND,
                 event.window,
                 event.atom,
-                transfer.target,
+                transfer.kind,
                 chunk,
             )
             .map_err(into_unknown)?;
@@ -980,6 +989,10 @@ impl Inner {
                     targets.push(data.format);
                     if data.format == self.atoms.UTF8_STRING {
                         targets.extend(text_aliases);
+                        targets.push(self.atoms.TEXT);
+                        if data.to_latin1().is_some() {
+                            targets.push(self.atoms.STRING);
+                        }
                     }
                 }
             }
@@ -1013,12 +1026,15 @@ impl Inner {
             return Ok(true);
         }
 
-        let format = if text_aliases.contains(&event.target) {
+        let [text, latin1] = [self.atoms.TEXT, self.atoms.STRING];
+        let is_text =
+            text_aliases.contains(&event.target) || [text, latin1].contains(&event.target);
+        let format = if is_text {
             self.atoms.UTF8_STRING
         } else {
             event.target
         };
-        let Some(data) = self
+        let Some(mut data) = self
             .selection_of(selection)
             .data
             .read()
@@ -1028,6 +1044,19 @@ impl Inner {
         else {
             return Ok(false);
         };
+        if event.target == latin1 {
+            let Some(bytes) = data.to_latin1() else {
+                return Ok(false);
+            };
+            let format = latin1;
+            data = Arc::new(ClipboardData { bytes, format });
+        }
+        // ICCCM 2.6.2. The owner chooses the encoding of `TEXT` and names it in the reply.
+        let kind = if event.target == text {
+            format
+        } else {
+            event.target
+        };
         let conn = &self.server.conn;
         // A BIG-REQUESTS ChangeProperty needs an extra four-byte length field.
         // x11rb also computes the data length in bits as a u32.
@@ -1036,13 +1065,13 @@ impl Inner {
             .saturating_sub(CHANGE_PROPERTY_HEADER_BYTES + 4)
             .min((u32::MAX / 8) as usize);
         if data.bytes.len() > direct_limit {
-            return transfers.start(self, event, data);
+            return transfers.start(self, event, data, kind);
         }
         conn.change_property8(
             PropMode::REPLACE,
             event.requestor,
             event.property,
-            event.target,
+            kind,
             &data.bytes,
         )
         .map_err(into_unknown)?;
@@ -1280,6 +1309,7 @@ fn read_representations(
     let mut candidates = candidates.collect::<Vec<_>>();
     candidates.rotate_left(images.len());
     let mut deferred_text = None;
+    let mut damaged_text = None;
     for (target, image) in candidates {
         if Instant::now() >= deadline {
             break;
@@ -1294,10 +1324,15 @@ fn read_representations(
         }
         // Непригодный ответ на новый вариант MIME не должен мешать вставке через STRING.
         let requested_alias = image.is_none() && !text_formats.contains(&target);
-        if requested_alias
-            && format != Atom::from(AtomEnum::STRING)
+        let is_utf8 = text_formats.utf8.contains(&format) || utf8_aliases.contains(&format);
+        if (requested_alias && format != Atom::from(AtomEnum::STRING) || image.is_none() && is_utf8)
             && std::str::from_utf8(&bytes).is_err()
         {
+            if is_utf8 {
+                // A terminal can copy bytes of another encoding. They don't spoil the rest.
+                let bytes = String::from_utf8_lossy(&bytes).into_owned().into_bytes();
+                damaged_text.get_or_insert(ClipboardData { bytes, format });
+            }
             continue;
         }
         if text_formats.contains(&format) || utf8_aliases.contains(&format) {
@@ -1334,6 +1369,7 @@ fn read_representations(
         }
     }
     deferred_text
+        .or(damaged_text)
         .map(ReadData::Text)
         .ok_or(Error::ContentNotAvailable)
 }
@@ -2434,6 +2470,34 @@ mod tests {
             panic!("ожидался текст");
         };
         assert_eq!(data.into_text(4).unwrap(), "é");
+    }
+
+    #[test]
+    fn text_with_damaged_utf8_is_pasted_without_a_better_format() {
+        let (utf8, latin1) = (1, Atom::from(AtomEnum::STRING));
+        for (targets, expected) in [
+            (&[utf8][..], "caf\u{fffd}!"),
+            (&[latin1, utf8], "caf\u{e9}!"),
+        ] {
+            let data = read_representations(
+                &[],
+                &TextFormats {
+                    utf8: &[utf8],
+                    fallback: &[latin1],
+                },
+                &[],
+                Some(targets),
+                Instant::now() + LONG_TIMEOUT_DUR,
+                |format, _| {
+                    let bytes = b"caf\xe9!".to_vec();
+                    Ok(ClipboardData { bytes, format })
+                },
+            );
+            let Ok(ReadData::Text(data)) = data else {
+                panic!("expected text");
+            };
+            assert_eq!(data.into_text(latin1).unwrap(), expected);
+        }
     }
 
     #[test]

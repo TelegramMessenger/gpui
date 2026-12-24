@@ -607,4 +607,33 @@ mod pinch_target_wire {
 
         assert_eq!(&*pinches_b.borrow(), &[]);
     }
+
+    #[test]
+    fn cancels_when_the_touchpad_goes_away() {
+        let test = PinchTargetTest::connect();
+        let window = test.client.open_window();
+        let events = record_pinches(&window);
+        test.enter(&window, 1, 15.0, 25.0);
+        test.begin(&window, 2);
+        test.update(3, 1.5);
+
+        // The compositor sends nothing more to the gesture, not even its end.
+        let seat = test.client.state().wl_seat.clone();
+        test.client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::empty()),
+            },
+        );
+
+        let center = point(px(15.0), px(25.0));
+        assert_eq!(
+            &*events.borrow(),
+            &[
+                (TouchPhase::Started, center, 0.0),
+                (TouchPhase::Moved, center, 0.5),
+                (TouchPhase::Cancelled, center, 0.0),
+            ]
+        );
+    }
 }

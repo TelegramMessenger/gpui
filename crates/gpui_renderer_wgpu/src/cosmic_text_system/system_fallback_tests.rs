@@ -4,6 +4,9 @@ use gpui::{FontWeight, font, px};
 
 const PLEX: &[u8] =
     include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+const LILEX: &[u8] = include_bytes!("../../../../assets/fonts/lilex/Lilex-Regular.ttf");
+const HEBREW: &[u8] =
+    include_bytes!("../../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
 /// Has a glyph for every character.
 const TOFU: &[u8] = include_bytes!("../../../gpui_visual_tests/fonts/GpuiVisualTofu.ttf");
 
@@ -140,5 +143,49 @@ fn semibold_text_keeps_the_fallback_families_of_regular_text() -> Result<()> {
             assert_eq!(families, expected, "{weight:?}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_fallback_face_of_another_width_draws_what_the_nearest_lacks() -> Result<()> {
+    let condensed = |data, family| with_field(&with_family(data, family), b"OS/2", 6, 3);
+    let text_system = CosmicTextSystem::new_without_system_fonts("Narrow");
+    text_system.add_fonts(vec![
+        Cow::Owned(condensed(PLEX, "Narrow")),
+        // Has no Hebrew letters.
+        Cow::Owned(condensed(LILEX, "Fallback")),
+        Cow::Owned(with_family(HEBREW, "Fallback")),
+        // cosmic-text prefers this family for any letter that is still missing.
+        Cow::Owned(with_family(TOFU, "DejaVu Sans")),
+    ])?;
+    let font = Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec!["Fallback".into()])),
+        ..font("Narrow")
+    };
+    let families = families_at(&text_system, "a\u{5d0}", &font, [0, 1]);
+    assert_eq!(families, ["Narrow", "Fallback"]);
+    Ok(())
+}
+
+#[test]
+fn a_fallback_font_whose_file_is_gone_is_skipped() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("gpui-gone-font-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let mut system_db = Database::new();
+    for family in ["First", "Second"] {
+        let path = dir.join(family);
+        std::fs::write(&path, with_family(HEBREW, family))?;
+        system_db.load_font_file(path)?;
+    }
+    let text_system =
+        CosmicTextSystem::from_locale_and_system_db("en-US".to_owned(), system_db, "IBM Plex Sans");
+    text_system.add_fonts(vec![Cow::Borrowed(PLEX)])?;
+    let font = font("IBM Plex Sans");
+    // No font has this letter, and looking for it reads which letters each font has.
+    families_at(&text_system, "\u{e01}", &font, [0]);
+    std::fs::remove_file(dir.join("First"))?;
+    let families = families_at(&text_system, "\u{5d0}", &font, [0]);
+    std::fs::remove_dir_all(&dir)?;
+    assert_eq!(families, ["Second"]);
     Ok(())
 }

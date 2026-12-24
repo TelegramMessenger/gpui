@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{cell::OnceCell, rc::Rc};
 
 use gpui::{
     KeybindingKeystroke, Keystroke, PlatformKeyboardLayout, PlatformKeyboardMapper, SharedString,
@@ -89,7 +89,7 @@ impl LinuxKeyboardLayout {
         let layout = state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE);
         Self {
             name: keymap.layout_get_name(layout).to_string().into(),
-            mapper: Rc::new(LinuxKeyboardMapper::new(&keymap, layout)),
+            mapper: Rc::new(LinuxKeyboardMapper::new(keymap, layout)),
         }
     }
 }
@@ -100,13 +100,47 @@ pub(crate) fn shift_is_part_of_key(key: &str) -> bool {
 }
 
 /// Rewrites bindings such as `alt-shift-1` to the `alt-!` that
-/// `keystroke_from_xkb` reports for that key press.
-#[derive(Default, PartialEq)]
+/// `keystroke_from_xkb` reports for that key press. It reads the keymap when the
+/// first binding needs it.
+#[derive(Default)]
 struct LinuxKeyboardMapper {
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    keymap: Option<(xkb::Keymap, xkb::LayoutIndex)>,
+    tables: OnceCell<ShiftedKeyTables>,
+}
+
+#[derive(Default, PartialEq)]
+struct ShiftedKeyTables {
     shifted_keys: ShiftedKeys,
     /// With several layouts, xkbcommon can take the character from another one
     /// while Ctrl is held.
     shifted_keys_with_control: ShiftedKeys,
+}
+
+impl PartialEq for LinuxKeyboardMapper {
+    fn eq(&self, other: &Self) -> bool {
+        self.tables() == other.tables()
+    }
+}
+
+impl LinuxKeyboardMapper {
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn new(keymap: xkb::Keymap, layout: xkb::LayoutIndex) -> Self {
+        Self {
+            keymap: Some((keymap, layout)),
+            tables: OnceCell::new(),
+        }
+    }
+
+    fn tables(&self) -> &ShiftedKeyTables {
+        self.tables.get_or_init(|| {
+            #[cfg(any(feature = "wayland", feature = "x11"))]
+            if let Some((keymap, layout)) = &self.keymap {
+                return ShiftedKeyTables::new(keymap, *layout);
+            }
+            ShiftedKeyTables::default()
+        })
+    }
 }
 
 /// The key reported while Shift is held, by the digit or symbol of that key.
@@ -120,10 +154,11 @@ impl PlatformKeyboardMapper for LinuxKeyboardMapper {
         mut keystroke: Keystroke,
         _use_key_equivalents: bool,
     ) -> KeybindingKeystroke {
+        let tables = self.tables();
         let shifted_keys = if keystroke.modifiers.control {
-            &self.shifted_keys_with_control
+            &tables.shifted_keys_with_control
         } else {
-            &self.shifted_keys
+            &tables.shifted_keys
         };
         if keystroke.modifiers.shift
             && let Some(shifted_key) = shifted_keys.get(&keystroke.key)
@@ -140,7 +175,7 @@ impl PlatformKeyboardMapper for LinuxKeyboardMapper {
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
-impl LinuxKeyboardMapper {
+impl ShiftedKeyTables {
     fn new(keymap: &xkb::Keymap, layout: xkb::LayoutIndex) -> Self {
         let mask = |name: &str| 1u32.checked_shl(keymap.mod_get_index(name));
         let (Some(shift), Some(ctrl)) = (mask(xkb::MOD_NAME_SHIFT), mask(xkb::MOD_NAME_CTRL))
@@ -319,6 +354,24 @@ mod mapper_tests {
 
     fn parse(binding: &str) -> Keystroke {
         Keystroke::parse_with_os(binding, OperatingSystem::Linux).expect(binding)
+    }
+
+    #[test]
+    fn a_layout_reads_its_keymap_when_a_binding_needs_it() {
+        let layout = Keyboard::new("us", "", 0).layout();
+        assert!(layout.mapper.tables.get().is_none());
+
+        let binding =
+            KeybindingKeystroke::new_with_mapper(parse("shift-1"), false, &*layout.mapper());
+        assert_eq!(binding.inner().key, "!");
+        assert!(layout.mapper.tables.get().is_some());
+    }
+
+    #[test]
+    fn layouts_are_compared_by_what_their_mappers_do() {
+        let us = Keyboard::new("us", "", 0).layout();
+        assert!(us.mapper == Keyboard::new("us", "", 0).layout().mapper);
+        assert!(us.mapper != Keyboard::new("de", "", 0).layout().mapper);
     }
 
     #[test]

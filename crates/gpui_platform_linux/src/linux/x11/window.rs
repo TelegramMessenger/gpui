@@ -1456,6 +1456,13 @@ impl X11Window {
         prop2: u32,
     ) -> anyhow::Result<()> {
         let state = self.0.state.borrow();
+        if state.hidden_until_activated && !state.override_redirect {
+            return self.0.change_initial_state(
+                &state.atoms,
+                wm_hint_property_state,
+                [prop1, prop2],
+            );
+        }
         let message = ClientMessageEvent::new(
             32,
             self.0.x_window,
@@ -1620,6 +1627,38 @@ impl X11WindowStatePtr {
         Ok(WmState::from_atoms(atoms, values))
     }
 
+    /// Changes the state that a hidden window opens in. Window managers ignore state requests
+    /// for unmapped windows and read the property when the window is mapped.
+    fn change_initial_state(
+        &self,
+        atoms: &XcbAtoms,
+        change: WmHintPropertyState,
+        changed: [xproto::Atom; 2],
+    ) -> anyhow::Result<()> {
+        let reply = get_reply(
+            || "X11 GetProperty for _NET_WM_STATE failed.",
+            self.request_wm_state(atoms),
+        )?;
+        let mut states: Vec<xproto::Atom> = reply.value32().into_iter().flatten().collect();
+        let changed = || changed.into_iter().filter(|atom| *atom != x11rb::NONE);
+        let remove = matches!(change, WmHintPropertyState::Toggle)
+            && changed().all(|atom| states.contains(&atom));
+        states.retain(|state| changed().all(|atom| atom != *state));
+        if !remove {
+            states.extend(changed());
+        }
+        check_reply(
+            || "X11 ChangeProperty32 changing the initial window state failed.",
+            self.xcb.change_property32(
+                xproto::PropMode::REPLACE,
+                self.x_window,
+                atoms._NET_WM_STATE,
+                xproto::AtomEnum::ATOM,
+                &states,
+            ),
+        )
+    }
+
     fn set_wm_properties(
         &self,
         mut state: std::cell::RefMut<X11WindowState>,
@@ -1712,6 +1751,20 @@ impl X11WindowStatePtr {
             )
         })
         .log_err();
+    }
+
+    /// Asks the window manager to place the window here when it is mapped.
+    fn set_position_hint(&self, x: i32, y: i32) -> anyhow::Result<()> {
+        let xcb = self.xcb.as_ref();
+        let mut hints = WmSizeHints::get_normal_hints(xcb, self.x_window)?
+            .reply()?
+            .unwrap_or_default();
+        hints.position = Some((WmSizeHintsSpecification::ProgramSpecified, x, y));
+        hints.win_gravity = Some(xproto::Gravity::STATIC);
+        check_reply(
+            || "X11 setting the initial position in WM_NORMAL_HINTS failed.",
+            hints.set_normal_hints(xcb, self.x_window),
+        )
     }
 
     pub(crate) fn add_child(&self, child: xproto::Window) {
@@ -2330,22 +2383,7 @@ impl PlatformWindow for X11Window {
             let state = self.0.state.borrow();
             state.bounds.to_device_pixels(state.scale_factor).origin
         };
-
-        let xcb = self.0.xcb.as_ref();
-        let window = self.0.x_window;
-        let mut hints = WmSizeHints::get_normal_hints(xcb, window)?
-            .reply()?
-            .unwrap_or_default();
-        hints.position = Some((
-            WmSizeHintsSpecification::ProgramSpecified,
-            origin.x.0,
-            origin.y.0,
-        ));
-        hints.win_gravity = Some(xproto::Gravity::STATIC);
-        check_reply(
-            || "X11 setting the initial position in WM_NORMAL_HINTS failed.",
-            hints.set_normal_hints(xcb, window),
-        )
+        self.0.set_position_hint(origin.x.0, origin.y.0)
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
@@ -2366,6 +2404,9 @@ impl PlatformWindow for X11Window {
             )
         };
         self.0.fix_size(&mut self.0.state.borrow_mut(), bounds.size);
+        if self.0.state.borrow().hidden_until_activated {
+            self.0.set_position_hint(x, y).log_err();
+        }
 
         // Prefer `_NET_MOVERESIZE_WINDOW` with `StaticGravity` (10) for mapped,
         // WM-managed windows so EWMH reparenting window managers interpret
@@ -3239,6 +3280,12 @@ mod tests {
     }
 
     impl X11WindowStatePtr {
+        fn wm_state_atoms(&self) -> Vec<xproto::Atom> {
+            let state = self.state.borrow();
+            let reply = self.request_wm_state(&state.atoms).unwrap().reply();
+            reply.unwrap().value32().into_iter().flatten().collect()
+        }
+
         /// Changes `_NET_WM_STATE` like a window manager.
         fn change_wm_state(&self, states: &[xproto::Atom]) {
             let atom = self.state.borrow().atoms._NET_WM_STATE;
@@ -3286,6 +3333,49 @@ mod tests {
             state.change_wm_state(&[]);
             assert_eq!(size(), (200, 200));
         }
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn hidden_windows_open_in_the_state_requested_before() {
+        let (window, state) = x11_window_with(|params| params.kind = WindowKind::Dialog);
+        let atoms = state.state.borrow().atoms;
+        let modal = atoms._NET_WM_STATE_MODAL;
+        let maximized = [
+            modal,
+            atoms._NET_WM_STATE_MAXIMIZED_VERT,
+            atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+        ];
+        assert_eq!(state.wm_state_atoms(), [modal]);
+
+        window.zoom();
+        assert_eq!(state.wm_state_atoms(), maximized);
+        window.zoom();
+        assert_eq!(state.wm_state_atoms(), [modal]);
+
+        window.toggle_fullscreen();
+        assert_eq!(
+            state.wm_state_atoms(),
+            [modal, atoms._NET_WM_STATE_FULLSCREEN]
+        );
+        window.toggle_fullscreen();
+        assert_eq!(state.wm_state_atoms(), [modal]);
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn hidden_windows_open_where_they_were_moved() {
+        let (mut window, state) = x11_window();
+        let hints = || {
+            let request = WmSizeHints::get_normal_hints(&*state.xcb, state.x_window);
+            request.unwrap().reply().unwrap().unwrap()
+        };
+        assert!(hints().position.is_none());
+        let bounds = Bounds::new(point(px(40.), px(30.)), size(px(120.), px(90.)));
+        Rc::get_mut(&mut window).unwrap().set_bounds(bounds, None);
+        let (_, x, y) = hints().position.unwrap();
+        assert_eq!((x, y), (40, 30));
+        assert_eq!(hints().win_gravity, Some(xproto::Gravity::STATIC));
     }
 
     #[test]

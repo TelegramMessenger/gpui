@@ -1,6 +1,7 @@
 use crate::{Empty, area, open_window, pause, run_app, update, wait_until};
 use gpui::{
-    AsyncApp, ClipboardEntry, ExternalPaths, GraphicalEnvironment, WindowHandle, WindowOptions,
+    AsyncApp, ClipboardEntry, ClipboardItem, ClipboardKind, ExternalPaths, GraphicalEnvironment,
+    WindowHandle, WindowOptions,
 };
 use parking_lot::Mutex;
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
@@ -12,7 +13,7 @@ use x11rb::{
     protocol::{
         Event,
         xproto::{
-            AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode,
+            AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, GetPropertyReply, PropMode,
             SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, Window, WindowClass,
         },
     },
@@ -307,5 +308,73 @@ fn text_is_pasted_rather_than_an_image_of_it() {
         );
         let image = paste(cx, &[("image/png", b"image"), ("text/html", b"<img>")]);
         assert!(matches!(&image[..], [ClipboardEntry::Image(image)] if image.bytes == b"image"));
+    });
+}
+
+/// What `target` of the clipboard gives a program with a window of its own, if the owner has it.
+fn convert(client: &Client, target: &str) -> Option<GetPropertyReply> {
+    let window = client.0.generate_id().unwrap();
+    let root = client.0.setup().roots[0].root;
+    let class = WindowClass::INPUT_OUTPUT;
+    let create = client.0.create_window(
+        COPY_DEPTH_FROM_PARENT,
+        window,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        class,
+        0,
+        &CreateWindowAux::new(),
+    );
+    create.unwrap().check().unwrap();
+    let (clipboard, target) = (client.atom("CLIPBOARD"), client.atom(target));
+    let property = client.atom("GPUI_TEST_PASTE");
+    let convert = client
+        .0
+        .convert_selection(window, clipboard, target, property, CURRENT_TIME);
+    convert.unwrap().check().unwrap();
+    loop {
+        if let Event::SelectionNotify(event) = client.0.wait_for_event().unwrap() {
+            assert_eq!(event.target, target);
+            if event.property == NONE {
+                return None;
+            }
+            break;
+        }
+    }
+    let any = AtomEnum::ANY;
+    let cookie = client
+        .0
+        .get_property(true, window, property, any, 0, u32::MAX);
+    Some(cookie.unwrap().reply().unwrap())
+}
+
+#[test]
+#[ignore = "requires an X11 display"]
+fn copied_text_is_offered_to_programs_that_only_know_string_and_text() {
+    let _display = DISPLAY.lock();
+    run_app(GraphicalEnvironment::detect(), async |cx| {
+        let client = Client::connect();
+        let targets = ["TEXT", "STRING"].map(|name| client.atom(name));
+        for (text, latin1) in [("caf\u{e9}", Some(&b"caf\xe9"[..])), ("Привет", None)] {
+            cx.update(|cx| {
+                let item = ClipboardItem::new_string(text.into());
+                cx.write_clipboard(ClipboardKind::Standard, item)
+            });
+            let offered = convert(&client, "TARGETS").unwrap();
+            let offered = offered.value32().unwrap().collect::<Vec<_>>();
+            assert_eq!(
+                targets.map(|target| offered.contains(&target)),
+                [true, latin1.is_some()]
+            );
+            let string = convert(&client, "STRING");
+            assert_eq!(string.map(|reply| reply.value).as_deref(), latin1);
+            let reply = convert(&client, "TEXT").unwrap();
+            assert_eq!(reply.type_, client.atom("UTF8_STRING"));
+            assert_eq!(reply.value, text.as_bytes());
+        }
     });
 }

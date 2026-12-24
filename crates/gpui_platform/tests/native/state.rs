@@ -125,9 +125,14 @@ async fn zoom_twice_restores_the_windowed_frame(cx: &mut AsyncApp) -> Completion
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod initial_state {
     use super::{AsyncApp, Bounds, Completion, EmptyView, Pixels, WindowBounds, test};
-    use crate::{desktop::window_options, transition::change_bounds};
+    use crate::{
+        desktop::window_options,
+        transition::{change_bounds, wait_for_visibility},
+    };
     use futures::channel::oneshot;
-    use gpui::{AppContext as _, Window, WindowHandle, WindowOptions, point, px};
+    use gpui::{
+        AppContext as _, Window, WindowHandle, WindowOptions, WindowVisibility, point, px, size,
+    };
 
     async fn open_larger_than_requested(
         state: fn(Bounds<Pixels>) -> WindowBounds,
@@ -209,6 +214,66 @@ mod initial_state {
     #[test(window_manager)]
     async fn window_opens_fullscreen(cx: &mut AsyncApp) {
         open_larger_than_requested(WindowBounds::Fullscreen, Window::is_fullscreen, cx).await;
+    }
+
+    async fn open_hidden(options: WindowOptions, cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
+        let options = WindowOptions {
+            show: false,
+            ..options
+        };
+        let window = cx.open_window(options, |_, cx| cx.new(|_| EmptyView));
+        window.await.unwrap()
+    }
+
+    #[test(window_manager)]
+    async fn hidden_window_opens_in_the_state_requested_before(cx: &mut AsyncApp) {
+        let window = open_hidden(window_options(), cx).await;
+        let requested = window
+            .update(cx, |_, window, _| {
+                window.toggle_fullscreen();
+                window.bounds().size
+            })
+            .unwrap();
+        change_bounds(
+            window,
+            |window| window.activate_window(),
+            move |window| {
+                let size = window.bounds().size;
+                (window.is_fullscreen() && size.width > requested.width).then_some(())
+            },
+            cx,
+        )
+        .await;
+    }
+
+    #[test(window_manager)]
+    async fn hidden_window_opens_where_it_was_moved(cx: &mut AsyncApp) -> Completion {
+        if cx.update(|cx| cx.compositor_name() == "Wayland") {
+            return Completion::ignored_with("Wayland clients do not place their windows");
+        }
+        let options = WindowOptions {
+            window_bounds: None,
+            ..window_options()
+        };
+        let window = open_hidden(options, cx).await;
+        let bounds = Bounds::new(point(px(210.), px(170.)), size(px(420.), px(280.)));
+        window
+            .update(cx, |_, window, _| {
+                window.set_bounds(bounds, None);
+                window.activate_window();
+            })
+            .unwrap();
+        wait_for_visibility(window, WindowVisibility::Visible, cx).await;
+        let (send, frame) = oneshot::channel();
+        window
+            .update(cx, |_, window, _| {
+                window.on_next_frame(move |window, _| {
+                    let _ = send.send(window.bounds());
+                });
+            })
+            .unwrap();
+        assert_eq!(frame.await.unwrap(), bounds);
+        Completion::Completed
     }
 
     #[test(window_manager)]
