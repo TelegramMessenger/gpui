@@ -101,6 +101,24 @@ impl DirectXAtlas {
         }
     }
 
+    /// Runs `remove`, and destroys the textures that it emptied. D3D11 only destroys released
+    /// objects at the next flush or present, which may never come if the window went idle.
+    fn remove_tiles(&self, remove: impl FnOnce(&mut AtlasState<DirectXAtlasTextures>)) {
+        let released_count = |textures: &DirectXAtlasTextures| {
+            textures.monochrome_textures.free_list.len()
+                + textures.polychrome_textures.free_list.len()
+                + textures.subpixel_textures.free_list.len()
+        };
+        let mut state = self.state.borrow_mut();
+        let count = released_count(&state.backend);
+        remove(&mut state);
+        if released_count(&state.backend) > count {
+            // SAFETY: the immediate context is alive and only used on this thread. A flush
+            // submits what it recorded and leaves the bound state alone.
+            unsafe { state.backend.device_context.Flush() };
+        }
+    }
+
     /// Returns the view backing `id`, or `None` once every tile in it has been
     /// removed. A scene can still reference such a texture when a cached view
     /// replays a paint from before the image was dropped, so callers must skip
@@ -175,11 +193,11 @@ impl PlatformAtlas for DirectXAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.state.borrow_mut().remove(key);
+        self.remove_tiles(|state| state.remove(key));
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.state.borrow_mut().remove_where(predicate);
+        self.remove_tiles(|state| state.remove_where(predicate));
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
@@ -665,6 +683,51 @@ mod tests {
             image_id: ImageId(image_id),
             frame_index: 0,
         })
+    }
+
+    #[test]
+    fn an_emptied_texture_is_destroyed_without_a_present() {
+        use windows::{
+            Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
+            core::{GUID, IUnknown, Interface},
+        };
+
+        const MARKER: GUID = GUID::from_u128(0x2f5c1f0e_7d0b_4b0e_9a53_5b1f5e0c8a41);
+
+        let atlas = create_atlas();
+        let size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let keys = [1, 2].map(make_image_key);
+        let texture_id = insert_tile(&atlas, keys[0].clone(), size).texture_id;
+        assert_eq!(
+            insert_tile(&atlas, keys[1].clone(), size).texture_id,
+            texture_id
+        );
+
+        // The view holds a reference to its private data until D3D11 destroys it.
+        // SAFETY: the call has no preconditions.
+        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.unwrap();
+        let marker: IUnknown = factory.cast().unwrap();
+        let reference_count = || {
+            let reference = std::mem::ManuallyDrop::new(marker.clone());
+            // SAFETY: this releases the reference that `clone` just added.
+            unsafe { (Interface::vtable(&*reference).Release)(Interface::as_raw(&*reference)) }
+        };
+        let unmarked = reference_count();
+        let [view] = atlas.get_texture_view(texture_id).unwrap();
+        // SAFETY: the view retains the marker.
+        unsafe { view.unwrap().SetPrivateDataInterface(&MARKER, &marker) }.unwrap();
+
+        atlas.remove(&keys[0]);
+        assert!(
+            reference_count() > unmarked,
+            "the other tile still needs the texture"
+        );
+
+        atlas.remove(&keys[1]);
+        assert_eq!(reference_count(), unmarked);
     }
 
     fn insert_tile(atlas: &DirectXAtlas, key: AtlasKey, size: Size<DevicePixels>) -> AtlasTile {
