@@ -3,7 +3,7 @@
 //! These tests draw scenes with [`gpui_platform::current_headless_renderer`]: Metal on macOS,
 //! Direct3D 11 on Windows and wgpu on Linux, and read back the pixels.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use anyhow::{Context as _, Result};
 use gpui::{
@@ -1246,6 +1246,42 @@ fn replacing_images_before_the_first_draw_preserves_neighbors() -> Result<()> {
             for y in [0, 31, 63] {
                 assert_pixel(&image, x, y, color);
             }
+        }
+    }
+    Ok(())
+}
+
+/// Some atlases draw large opaque images from the pixels of the image, without a copy.
+#[test]
+fn a_shared_opaque_image_draws_like_a_copy() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let mut id = 0;
+    for (width, height) in [(1024, 301), (1023, 301), (640, 1500)] {
+        let size = device_size(width, height);
+        let pixels: Vec<u8> = (0..width as u32 * height as u32)
+            .flat_map(|index| {
+                let [blue, green, red, _] = index.wrapping_mul(0x9e37_79b1).to_le_bytes();
+                [blue, green, red, 255]
+            })
+            .collect();
+        let pixels = Arc::new(pixels);
+        let mut draw = |share: bool, side: f32| {
+            id += 1;
+            let key = RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            };
+            if share {
+                atlas.share_opaque_image(key, size, &pixels)?;
+            }
+            let tile = insert_image(&*atlas, id, size, &pixels)?;
+            assert_eq!(tile.bounds.size, size);
+            renderer.render_scene_to_image(&sprite_scene(tile, side), device_size(400, 400))
+        };
+        // Magnified, at about its own size and minified.
+        for side in [3000., 1000., 170.] {
+            assert!(draw(true, side)? == draw(false, side)?, "{size:?}, {side}");
         }
     }
     Ok(())

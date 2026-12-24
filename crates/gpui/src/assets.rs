@@ -128,7 +128,8 @@ pub struct RenderImageParams {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BgraImage {
     size: Size<DevicePixels>,
-    pixels: Vec<u8>,
+    /// Shared with the atlases that draw from them. Nothing changes the pixels while they are.
+    pixels: Arc<Vec<u8>>,
     premultiplied: bool,
 }
 
@@ -148,9 +149,9 @@ impl BgraImage {
         self.pixels.as_chunks().0
     }
 
-    /// Returns the backing BGRA8 buffer without copying.
+    /// Returns the backing BGRA8 buffer, without copying unless a clone or a texture shares it.
     pub fn into_bytes(self) -> Vec<u8> {
-        self.pixels
+        Arc::unwrap_or_clone(self.pixels)
     }
 
     /// Whether the colors are already multiplied by their alpha.
@@ -174,7 +175,8 @@ impl BgraImage {
 
         let mut image = Self::from_bgra(width, height, pixels)?;
         static CHANNELS: [OnceLock<[u8; 256]>; 256] = [const { OnceLock::new() }; 256];
-        let (blocks, tail) = image.pixels.as_chunks_mut::<4>().0.as_chunks_mut::<16>();
+        let pixels = Arc::make_mut(&mut image.pixels);
+        let (blocks, tail) = pixels.as_chunks_mut::<4>().0.as_chunks_mut::<16>();
         for block in blocks {
             let alpha = block[0][3];
             let uniform = block.iter().fold(true, |same, p| same & (p[3] == alpha));
@@ -214,7 +216,7 @@ impl BgraImage {
                 DevicePixels(width.try_into()?),
                 DevicePixels(height.try_into()?),
             ),
-            pixels,
+            pixels: Arc::new(pixels),
             premultiplied: false,
         })
     }
@@ -380,6 +382,18 @@ impl RenderImage {
         }
     }
 
+    /// The pixels of a large frame, which an atlas may be able to draw from without a copy.
+    pub(crate) fn shared_pixels(&self, frame_index: usize) -> Option<&Arc<Vec<u8>>> {
+        /// Smaller images aren't worth a memory mapping of their own.
+        const MIN_SHARED_BYTES: usize = 1024 * 1024;
+
+        let ImageData::Frames(frames) = &self.data else {
+            return None;
+        };
+        let pixels = &frames.get(frame_index)?.image.pixels;
+        (pixels.len() >= MIN_SHARED_BYTES).then_some(pixels)
+    }
+
     fn frame_size(&self, frame_index: usize) -> Option<Size<DevicePixels>> {
         match &self.data {
             ImageData::Frames(frames) => frames.get(frame_index).map(ImageFrame::size),
@@ -435,6 +449,7 @@ impl fmt::Debug for RenderImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     #[test]
     fn transparent_readback_matches_each_channel_at_every_alpha() {
@@ -462,6 +477,29 @@ mod tests {
     fn unpremultiplying_rounds_to_the_nearest_channel_value() {
         let image = BgraImage::from_premultiplied_bgra(2, 1, vec![1, 1, 1, 1, 2, 0, 7, 7]).unwrap();
         assert_eq!(image.pixels(), &[[255, 255, 255, 1], [73, 0, 255, 7]]);
+    }
+
+    #[test]
+    fn only_large_frames_are_shared_and_taking_them_leaves_the_shared_pixels() -> Result<()> {
+        let small = RenderImage::for_test(1, 511, 512);
+        assert!(small.shared_pixels(0).is_none());
+
+        let image = BgraImage::from_bgra(512, 512, vec![7; 512 * 512 * 4])?;
+        let large = RenderImage::from_frames([ImageFrame {
+            image: image.clone(),
+            delay: Duration::ZERO,
+        }]);
+        assert!(large.shared_pixels(1).is_none());
+        let shared = large.shared_pixels(0).context("not shared")?.clone();
+        assert_eq!(
+            shared.as_ptr(),
+            large.as_bytes(0).context("no frame")?.as_ptr()
+        );
+
+        let mut taken = image.into_bytes();
+        taken.fill(9);
+        assert!(shared.iter().all(|byte| *byte == 7));
+        Ok(())
     }
 
     #[test]

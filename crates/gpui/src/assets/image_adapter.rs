@@ -10,7 +10,7 @@ use image::metadata::{LoopCount, Orientation};
 use image::{AnimationDecoder as _, DynamicImage, Frame, Rgba, RgbaImage};
 use smallvec::SmallVec;
 use std::io::Cursor;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tiff::tags::{ExtraSamples, SampleFormat, Tag};
 
@@ -46,7 +46,7 @@ impl RenderImage {
             ImageFrame {
                 image: BgraImage {
                     size: size(width.into(), height.into()),
-                    pixels,
+                    pixels: Arc::new(pixels),
                     premultiplied: false,
                 },
                 delay,
@@ -555,7 +555,8 @@ fn decode_tiff_with_alpha(bytes: &[u8], max_image_bytes: u64) -> Result<Option<R
         for ImageFrame { image, .. } in frames {
             let (width, height) = (image.size.width.0 as u32, image.size.height.0 as u32);
             let pixels = std::mem::take(&mut image.pixels);
-            *image = BgraImage::from_premultiplied_bgra(width, height, pixels)?;
+            *image =
+                BgraImage::from_premultiplied_bgra(width, height, Arc::unwrap_or_clone(pixels))?;
         }
     }
     Ok(Some(image))

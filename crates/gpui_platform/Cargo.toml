@@ -85,6 +85,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "large_images"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "list"
 harness = false
 required-features = ["bench-support"]

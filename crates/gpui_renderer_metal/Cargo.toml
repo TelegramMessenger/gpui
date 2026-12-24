@@ -37,7 +37,7 @@ objc2.workspace = true
 objc2-core-foundation = { workspace = true, features = ["std", "CFCGTypes"] }
 objc2-core-graphics = { workspace = true, features = ["CGColorSpace"] }
 objc2-core-video = { workspace = true, features = ["CVPixelBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVReturn", "objc2", "objc2-metal"] }
-objc2-foundation.workspace = true
+objc2-foundation = { workspace = true, features = ["NSZone"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [
     "std",
     "block2",

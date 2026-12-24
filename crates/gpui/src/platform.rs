@@ -2227,6 +2227,19 @@ pub trait PlatformAtlas {
         Ok(tile.map(|tile| AtlasEntry { tile, svg_size }))
     }
 
+    /// Adds a tile that draws a BGRA image from `pixels` themselves, if the image isn't cached yet,
+    /// every pixel is opaque, and the GPU can read them where they are. Otherwise this does
+    /// nothing, and [`Self::get_or_insert_with`] copies the image.
+    #[doc(hidden)]
+    fn share_opaque_image(
+        &self,
+        _key: RenderImageParams,
+        _size: Size<DevicePixels>,
+        _pixels: &Arc<Vec<u8>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn remove(&self, key: &AtlasKey);
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
@@ -2353,6 +2366,21 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                 || Ok(build()?.map(|(size, bytes)| (size, bytes, None))),
             )?;
         Ok(entry.map(|entry| entry.tile))
+    }
+
+    /// Adds the tile that `insert` returns for an image that isn't cached yet.
+    pub fn insert_image_with(
+        &mut self,
+        key: RenderImageParams,
+        insert: impl FnOnce(&mut Backend) -> Result<Option<AtlasTile>>,
+    ) -> Result<()> {
+        if let Entry::Vacant(entry) = self.tiles_by_key.entry(key.into())
+            && let Some(tile) = insert(&mut self.backend)?
+        {
+            let svg_size = None;
+            entry.insert(AtlasEntry { tile, svg_size });
+        }
+        Ok(())
     }
 
     pub fn get_or_insert_svg_with(

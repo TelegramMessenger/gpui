@@ -1,8 +1,11 @@
+mod shared_texture;
+
 use anyhow::{Context as _, Result, ensure};
 use etagere::AtlasAllocator;
 use gpui::{
     AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
-    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
+    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, RenderImageParams,
+    Size, TileId,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
@@ -10,6 +13,7 @@ use objc2_metal::{
     MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use parking_lot::Mutex;
+use shared_texture::{is_opaque, shared_texture};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
@@ -200,6 +204,17 @@ impl PlatformAtlas for MetalAtlas {
         self.state.borrow_mut().get_or_insert_with(key, build)
     }
 
+    fn share_opaque_image(
+        &self,
+        key: RenderImageParams,
+        size: Size<DevicePixels>,
+        pixels: &Arc<Vec<u8>>,
+    ) -> Result<()> {
+        self.state
+            .borrow_mut()
+            .insert_image_with(key, |textures| textures.share_opaque_image(size, pixels))
+    }
+
     fn remove(&self, key: &AtlasKey) {
         self.state.borrow_mut().remove(key);
     }
@@ -301,6 +316,28 @@ impl AtlasBackend for MetalAtlasTextures {
 }
 
 impl MetalAtlasTextures {
+    fn share_opaque_image(
+        &mut self,
+        size: Size<DevicePixels>,
+        pixels: &Arc<Vec<u8>>,
+    ) -> Result<Option<AtlasTile>> {
+        let kind = AtlasTextureKind::Polychrome;
+        // Other GPUs have memory of their own, or keep a second copy of managed textures.
+        if !self.supports_shared_storage || !is_dedicated_size(size) || !is_opaque(pixels) {
+            return Ok(None);
+        }
+        let upload = AtlasUpload::new(kind, size, pixels)?;
+        if size.width > MAX_TEXTURE_SIZE.width || size.height > MAX_TEXTURE_SIZE.height {
+            return Ok(None);
+        }
+        let texture = self.push_texture(size, kind, true, true, Some(pixels))?;
+        let tile = texture.allocate(size).context("allocating atlas tile")?;
+        if !texture.shares_pixels {
+            texture.upload(tile.bounds.origin, &upload)?;
+        }
+        Ok(Some(tile))
+    }
+
     /// Keeps the texture of a released image for the next one of its size.
     fn spare(&mut self, texture: MetalAtlasTexture) {
         let spare_bytes: usize = self
@@ -311,6 +348,7 @@ impl MetalAtlasTextures {
         if self.supports_shared_storage
             && texture.is_large_image()
             && !texture.is_kept_by_scene.get()
+            && !texture.shares_pixels
             && self.spare_textures.len() < MAX_SPARE_TEXTURES
             && spare_bytes.saturating_add(texture.byte_size) <= MAX_SPARE_TEXTURE_BYTES
         {
@@ -416,13 +454,13 @@ impl MetalAtlasTextures {
                 let side = DevicePixels(DEDICATED_TEXTURE_THRESHOLD);
                 // Request an exact size, then allow other glyphs to share the page.
                 let texture =
-                    self.push_texture(gpui::size(side, side), texture_kind, true, false)?;
+                    self.push_texture(gpui::size(side, side), texture_kind, true, false, None)?;
                 texture.dedicated = false;
                 return texture.allocate(size).context("allocating atlas tile");
             }
         }
 
-        let texture = self.push_texture(size, texture_kind, dedicated, is_image)?;
+        let texture = self.push_texture(size, texture_kind, dedicated, is_image, None)?;
         texture.allocate(size).context("allocating atlas tile")
     }
 
@@ -432,6 +470,7 @@ impl MetalAtlasTextures {
         kind: AtlasTextureKind,
         dedicated: bool,
         is_image: bool,
+        shared_pixels: Option<&Arc<Vec<u8>>>,
     ) -> Result<&mut MetalAtlasTexture> {
         let texture_list = match kind {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -521,7 +560,12 @@ impl MetalAtlasTextures {
         } else {
             MTLStorageMode::Managed
         });
-        let metal_texture = if is_image && self.supports_shared_storage {
+        let shared_texture = shared_pixels
+            .and_then(|pixels| shared_texture(&self.device, &texture_descriptor, pixels));
+        let shares_pixels = shared_texture.is_some();
+        let metal_texture = if shares_pixels {
+            shared_texture
+        } else if is_image && self.supports_shared_storage {
             let spare = if dedicated && kind == AtlasTextureKind::Polychrome {
                 self.large_images_since_frame.push(size);
                 self.take_spare_texture(size)
@@ -569,6 +613,7 @@ impl MetalAtlasTextures {
             image_grid: None,
             metal_texture,
             is_kept_by_scene: Cell::new(false),
+            shares_pixels,
             live_atlas_keys: 0,
             allocated_tiles: 0,
         };
@@ -614,6 +659,8 @@ struct MetalAtlasTexture {
     image_grid: Option<(Size<DevicePixels>, etagere::Size)>,
     metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     is_kept_by_scene: Cell<bool>,
+    /// Whether this draws from the pixels of an image, so that nothing else may be written to it.
+    shares_pixels: bool,
     live_atlas_keys: u32,
     allocated_tiles: u32,
 }
@@ -771,7 +818,11 @@ fn point_from_etagere(value: etagere::Point) -> Point<DevicePixels> {
 mod tests {
     use super::*;
     use gpui::{PlatformAtlas, point, size};
-    use objc2_metal::{MTLCreateSystemDefaultDevice, MTLGPUFamily};
+    use objc2::rc::autoreleasepool;
+    use objc2_metal::{
+        MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+        MTLCreateSystemDefaultDevice, MTLGPUFamily, MTLSharedEvent,
+    };
     use std::borrow::Cow;
 
     #[test]
@@ -1068,6 +1119,7 @@ mod tests {
                 kind,
                 false,
                 true,
+                None,
             )?;
             texture.upload(
                 Point::default(),
@@ -1421,6 +1473,179 @@ mod tests {
             assert_eq!(texture.storageMode(), mode);
             atlas.remove(&make_image_key(0, 0));
             assert_eq!(spare_sizes(&atlas).is_empty(), !supports_shared_storage);
+        }
+    }
+
+    fn opaque_pixels(size: Size<DevicePixels>) -> Arc<Vec<u8>> {
+        let count = size.width.0 * size.height.0;
+        let pixels = (0..count).flat_map(|index| {
+            let [blue, green, red, _] = index.to_le_bytes();
+            [blue, green, red, 255]
+        });
+        Arc::new(pixels.collect())
+    }
+
+    /// Has the GPU copy a texture into a buffer with rows of a multiple of 256 bytes.
+    fn copy_texture(
+        texture: &ProtocolObject<dyn MTLTexture>,
+        encode_first: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>),
+    ) -> (
+        Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        Retained<ProtocolObject<dyn MTLBuffer>>,
+    ) {
+        let device = texture.device();
+        let row_bytes = (texture.width() * 4).next_multiple_of(256);
+        let length = row_bytes * texture.height();
+        let copy = device
+            .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        let commands = device.newCommandQueue().unwrap().commandBuffer().unwrap();
+        encode_first(&commands);
+        let blit = commands.blitCommandEncoder().unwrap();
+        let size = MTLSize {
+            width: texture.width(),
+            height: texture.height(),
+            depth: 1,
+        };
+        // SAFETY: The buffer holds every row of the texture.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                texture, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, size, &copy, 0, row_bytes, length,
+            );
+        }
+        blit.endEncoding();
+        commands.commit();
+        (commands, copy)
+    }
+
+    fn assert_copied(copy: &ProtocolObject<dyn MTLBuffer>, width: usize, pixels: &[u8]) {
+        let row_bytes = (width * 4).next_multiple_of(256);
+        // SAFETY: The GPU has finished writing to this shared buffer.
+        let copy =
+            unsafe { std::slice::from_raw_parts(copy.contents().cast().as_ptr(), copy.length()) };
+        for (copied, row) in copy.chunks(row_bytes).zip(pixels.chunks(width * 4)) {
+            let copied: &[u8] = &copied[..row.len()];
+            assert!(copied == row);
+        }
+    }
+
+    fn share(
+        atlas: &MetalAtlas,
+        size: Size<DevicePixels>,
+        pixels: &Arc<Vec<u8>>,
+    ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let AtlasKey::Image(key) = make_image_key(1, 0) else {
+            unreachable!()
+        };
+        atlas.share_opaque_image(key, size, pixels).unwrap();
+        let tile = atlas
+            .get_or_insert_with(key.into(), &mut || Ok(None))
+            .unwrap()?;
+        assert_eq!(tile.bounds.size, size);
+        atlas.metal_texture(tile.texture_id)
+    }
+
+    #[test]
+    fn an_opaque_image_is_drawn_from_its_own_pixels() {
+        let size = size(DevicePixels(1024), DevicePixels(701));
+        let pixels = opaque_pixels(size);
+        let atlas = create_atlas();
+        let texture = share(&atlas, size, &pixels).unwrap();
+        if shares_storage(&atlas) {
+            let start = texture.buffer().unwrap().contents().addr().get();
+            assert_eq!(start + texture.bufferOffset(), pixels.as_ptr().addr());
+        }
+        let (commands, copy) = copy_texture(&texture, |_| {});
+        commands.waitUntilCompleted();
+        assert_copied(&copy, texture.width(), &pixels);
+    }
+
+    #[test]
+    fn dropped_pixels_live_until_the_gpu_has_read_them() {
+        let size = size(DevicePixels(1024), DevicePixels(701));
+        let pixels = opaque_pixels(size);
+        let expected = pixels.to_vec();
+        let owner = Arc::downgrade(&pixels);
+        let atlas = create_atlas();
+        if !shares_storage(&atlas) {
+            return;
+        }
+        let copy = autoreleasepool(|_| {
+            let texture = share(&atlas, size, &pixels).unwrap();
+            let event = texture.device().newSharedEvent().unwrap();
+            let (commands, copy) = copy_texture(&texture, |commands| {
+                commands.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), 1);
+            });
+
+            // The image and its tile go away while the GPU still waits to read them.
+            atlas.remove(&make_image_key(1, 0));
+            drop((texture, pixels));
+            assert!(owner.upgrade().is_some());
+
+            event.setSignaledValue(1);
+            commands.waitUntilCompleted();
+            copy
+        });
+        assert_copied(&copy, 1024, &expected);
+    }
+
+    #[test]
+    fn pixels_are_freed_with_their_tile() {
+        let size = size(DevicePixels(1024), DevicePixels(701));
+        let pixels = opaque_pixels(size);
+        let atlas = create_atlas();
+        autoreleasepool(|_| drop(share(&atlas, size, &pixels).unwrap()));
+        if shares_storage(&atlas) {
+            assert_eq!(Arc::strong_count(&pixels), 2);
+        }
+        autoreleasepool(|_| atlas.remove(&make_image_key(1, 0)));
+        assert_eq!(Arc::strong_count(&pixels), 1);
+    }
+
+    #[test]
+    fn no_later_image_is_written_into_the_pixels_of_another() {
+        let size = size(DevicePixels(1024), DevicePixels(701));
+        let pixels = opaque_pixels(size);
+        let expected = pixels.to_vec();
+        let atlas = create_atlas();
+        if !shares_storage(&atlas) {
+            return;
+        }
+        let shared = share(&atlas, size, &pixels).unwrap();
+        atlas.remove(&make_image_key(1, 0));
+        assert!(spare_sizes(&atlas).is_empty());
+        let next = picture_texture(&atlas, 2, (1024, 701));
+        assert!(!std::ptr::eq(&*next, &*shared));
+        assert!(*pixels == expected);
+    }
+
+    #[test]
+    fn images_that_cannot_be_shared_are_copied() {
+        let aligned = size(DevicePixels(1024), DevicePixels(701));
+        let pixels = opaque_pixels(aligned);
+
+        // Colors of translucent images have to change, and small images share a texture.
+        let mut translucent = pixels.to_vec();
+        translucent[1024 * 700 * 4 + 3] = 254;
+        assert!(share(&create_atlas(), aligned, &Arc::new(translucent)).is_none());
+        let small = size(DevicePixels(512), DevicePixels(512));
+        assert!(share(&create_atlas(), small, &opaque_pixels(small)).is_none());
+
+        // GPUs with memory of their own.
+        let device = MTLCreateSystemDefaultDevice().unwrap();
+        let atlas = MetalAtlas::new(device, false);
+        assert!(share(&atlas, aligned, &pixels).is_none());
+
+        // Rows that don't start at an address the GPU can read from.
+        let atlas = create_atlas();
+        if shares_storage(&atlas) {
+            let odd = size(DevicePixels(1023), DevicePixels(701));
+            let pixels = opaque_pixels(odd);
+            let texture = share(&atlas, odd, &pixels).unwrap();
+            assert_eq!(Arc::strong_count(&pixels), 1);
+            let (commands, copy) = copy_texture(&texture, |_| {});
+            commands.waitUntilCompleted();
+            assert_copied(&copy, 1023, &pixels);
         }
     }
 

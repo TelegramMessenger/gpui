@@ -671,6 +671,14 @@ impl Window {
                     image_id: image.id,
                     frame_index,
                 };
+                if let Some(pixels) = image.shared_pixels(frame_index) {
+                    // The atlas has the tile afterwards, unless it needs a copy of the pixels.
+                    self.sprite_atlas.share_opaque_image(
+                        params,
+                        image.size(frame_index),
+                        pixels,
+                    )?;
+                }
                 let max_dimension = self.sprite_atlas.max_texture_dimension();
                 let tile = self
                     .sprite_atlas
@@ -3160,6 +3168,99 @@ mod tests {
                 )
             })
         }
+    }
+
+    /// Draws every large image from the pixels it is given.
+    #[derive(Default)]
+    struct SharingAtlas {
+        tiles: crate::HeadlessAtlas,
+        shared: RefCell<Vec<(AtlasKey, Arc<Vec<u8>>)>>,
+    }
+
+    impl crate::PlatformAtlas for SharingAtlas {
+        fn get_or_insert_with<'a>(
+            &self,
+            key: AtlasKey,
+            build: &mut dyn FnMut() -> anyhow::Result<
+                Option<(crate::Size<DevicePixels>, Cow<'a, [u8]>)>,
+            >,
+        ) -> anyhow::Result<Option<crate::AtlasTile>> {
+            self.tiles.get_or_insert_with(key, build)
+        }
+
+        fn share_opaque_image(
+            &self,
+            key: crate::RenderImageParams,
+            size: crate::Size<DevicePixels>,
+            pixels: &Arc<Vec<u8>>,
+        ) -> anyhow::Result<()> {
+            let key = AtlasKey::from(key);
+            if !self.tiles.contains(&key) {
+                self.tiles.get_or_insert_with(key.clone(), &mut || {
+                    Ok(Some((size, Cow::Borrowed(&[]))))
+                })?;
+                self.shared.borrow_mut().push((key, pixels.clone()));
+            }
+            Ok(())
+        }
+
+        fn remove(&self, key: &AtlasKey) {
+            self.tiles.remove(key);
+            self.shared.borrow_mut().retain(|(shared, _)| shared != key);
+        }
+
+        fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+            self.tiles.remove_where(predicate);
+        }
+
+        fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {
+            self.tiles.texture_bytes(texture_id)
+        }
+
+        fn take_glyphs_invalidated(&self) -> bool {
+            self.tiles.take_glyphs_invalidated()
+        }
+    }
+
+    #[gpui::test]
+    fn an_atlas_that_shares_pixels_gives_them_back_with_the_image(cx: &mut TestAppContext) {
+        let atlas = Rc::new(SharingAtlas::default());
+        let small = make_test_render_image(1, 16, 16);
+        let large = make_test_render_image(1, 1024, 512);
+        let address = large.as_bytes(0).unwrap().as_ptr();
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
+            window.sprite_atlas = atlas.clone();
+            AtlasTestView {
+                image: Some(small),
+                frame_index: Rc::default(),
+                cached_child: None,
+            }
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(atlas.shared.borrow().is_empty());
+
+        view.update(cx, |view, cx| {
+            view.image = Some(large);
+            cx.notify();
+        });
+        for _ in 0..2 {
+            view.update(cx, |_, cx| cx.notify());
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let shared = atlas.shared.borrow();
+            assert_eq!(shared.len(), 1);
+            assert_eq!(shared[0].1.as_ptr(), address);
+        }
+
+        // The atlas keeps the pixels alive, but not the image.
+        let pixels = Arc::downgrade(&atlas.shared.borrow()[0].1);
+        view.update(cx, |view, cx| {
+            view.image = None;
+            cx.notify();
+        });
+        for _ in 0..2 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        assert!(pixels.upgrade().is_none());
     }
 
     fn make_test_render_image(frame_count: usize, width: u32, height: u32) -> Arc<RenderImage> {
