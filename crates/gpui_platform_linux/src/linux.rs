@@ -1,3 +1,5 @@
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod copied_files;
 mod dispatcher;
 mod display_connection;
 mod headless;

@@ -463,6 +463,7 @@ fn is_printable_key(key: &str) -> bool {
             | "down"
             | "pageup"
             | "pagedown"
+            | "clear"
             | "insert"
             | "home"
             | "end"

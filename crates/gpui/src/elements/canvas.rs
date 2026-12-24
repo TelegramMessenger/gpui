@@ -5,6 +5,7 @@ use crate::{
     StyleRefinement, Styled, Window,
     element::{ElementBox, element_box},
 };
+use crate::{CursorStyle, Hitbox, HitboxBehavior};
 
 /// Construct a canvas element with the given paint callback.
 /// Useful for adding short term custom drawing to a view.
@@ -13,7 +14,15 @@ pub fn canvas<T>(
     paint: impl 'static + FnOnce(Bounds<Pixels>, T, &mut Window, &mut App),
 ) -> Canvas<T> {
     Canvas {
-        callbacks: element_box!((Some(prepaint), Some(paint)), dyn CanvasCallbacks<T>),
+        callbacks: element_box!(
+            Callbacks {
+                prepaint: Some(prepaint),
+                paint: Some(paint),
+                cursor: None,
+                hitbox: None,
+            },
+            dyn CanvasCallbacks<T>
+        ),
         style: StyleRefinement::default(),
     }
 }
@@ -25,22 +34,43 @@ pub struct Canvas<T> {
     style: StyleRefinement,
 }
 
+struct Callbacks<P, F> {
+    prepaint: Option<P>,
+    paint: Option<F>,
+    cursor: Option<CursorStyle>,
+    hitbox: Option<Hitbox>,
+}
+
 trait CanvasCallbacks<T> {
+    /// Sets the cursor to show over the canvas. Call this before `prepaint`.
+    fn set_cursor(&mut self, cursor: Option<CursorStyle>);
     fn prepaint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) -> T;
     fn paint(&mut self, bounds: Bounds<Pixels>, state: T, window: &mut Window, cx: &mut App);
 }
 
-impl<T, P, F> CanvasCallbacks<T> for (Option<P>, Option<F>)
+impl<T, P, F> CanvasCallbacks<T> for Callbacks<P, F>
 where
     P: FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> T,
     F: FnOnce(Bounds<Pixels>, T, &mut Window, &mut App),
 {
+    fn set_cursor(&mut self, cursor: Option<CursorStyle>) {
+        self.cursor = cursor;
+    }
+
     fn prepaint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) -> T {
-        self.0.take().unwrap()(bounds, window, cx)
+        if self.cursor.is_some() {
+            self.hitbox = Some(window.insert_hitbox(bounds, HitboxBehavior::Normal));
+        }
+        self.prepaint.take().unwrap()(bounds, window, cx)
     }
 
     fn paint(&mut self, bounds: Bounds<Pixels>, state: T, window: &mut Window, cx: &mut App) {
-        self.1.take().unwrap()(bounds, state, window, cx)
+        if let Some((cursor, hitbox)) = self.cursor.zip(self.hitbox.as_ref())
+            && !cx.has_active_drag()
+        {
+            window.set_cursor_style(cursor, hitbox);
+        }
+        self.paint.take().unwrap()(bounds, state, window, cx)
     }
 }
 
@@ -65,6 +95,7 @@ impl<T: 'static> Element for Canvas<T> {
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.refine(&self.style);
+        self.callbacks.set_cursor(style.mouse_cursor);
         let layout_id = window.request_layout(style.clone(), [], cx);
         (layout_id, style)
     }

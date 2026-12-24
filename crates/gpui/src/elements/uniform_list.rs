@@ -387,6 +387,8 @@ impl Element for UniformList {
         });
 
         self.interactivity.uniform_scroll_max_y = Some(max_scroll_offset);
+        self.interactivity
+            .update_scroll_anchor(bounds.origin, window);
         self.interactivity.prepaint(
             global_id,
             inspector_id,

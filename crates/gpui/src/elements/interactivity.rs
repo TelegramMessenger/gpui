@@ -2104,6 +2104,60 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
     ) -> R {
+        let pointer_can_show = self.pointer_can_show();
+        let first_hitbox = window.rendered_frame.records.current().hitboxes.len();
+        let mut own_hidden_hitbox = None;
+        let result = self.prepaint_contents(
+            global_id,
+            _inspector_id,
+            bounds,
+            content_size,
+            window,
+            cx,
+            |style, scroll_offset, hitbox, window, cx| {
+                let hidden = style.visibility == Visibility::Hidden && !pointer_can_show;
+                own_hidden_hitbox = hitbox.as_ref().filter(|_| hidden).map(|hitbox| hitbox.id);
+                // Paint skips the contents of a hidden element, so the pointer must not find
+                // them either.
+                let mask = hidden.then(|| crate::ContentMask {
+                    bounds: Bounds::default(),
+                });
+                window.with_content_mask(mask, |window| f(style, scroll_offset, hitbox, window, cx))
+            },
+        );
+        if let Some(id) = own_hidden_hitbox {
+            let hitboxes = &mut window.rendered_frame.records.current().hitboxes;
+            let mut added = hitboxes.iter_mut().skip(first_hitbox);
+            if let Some(hitbox) = added.find(|hitbox| hitbox.id == id) {
+                hitbox.behavior = HitboxBehavior::Normal;
+            }
+        }
+        result
+    }
+
+    /// Whether a style that depends on the pointer, which paint resolves, can show the element.
+    fn pointer_can_show(&self) -> bool {
+        let sets_visibility = |style: &StyleRefinement| style.visibility.is_some();
+        self.hover_style.as_deref().is_some_and(sets_visibility)
+            || self
+                .group_hover_style
+                .as_ref()
+                .is_some_and(|group| sets_visibility(&group.style))
+            || self.drag_drop.as_ref().is_some_and(|drag| {
+                !drag.drag_over_styles.is_empty() || !drag.group_drag_over_styles.is_empty()
+            })
+    }
+
+    fn prepaint_contents<R>(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        content_size: Size<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+        f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
+    ) -> R {
         #[cfg(any(feature = "inspector", debug_assertions))]
         window.with_inspector_state(
             _inspector_id,
@@ -2327,6 +2381,10 @@ impl Interactivity {
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
                 scroll_handle_state.max_offset = scroll_max;
                 scroll_handle_state.bounds = bounds;
+                // Clamping the offset above must not drop the request.
+                if let Some(item) = scroll_handle_state.active_item.as_mut() {
+                    item.waiting_at = Some(*scroll_offset);
+                }
             }
             self.scroll_max = scroll_max;
 
@@ -2345,6 +2403,37 @@ impl Interactivity {
     /// the final computed style will be passed to the provided function, along
     /// with the current scroll offset
     pub fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        hitbox: Option<&Hitbox>,
+        window: &mut Window,
+        cx: &mut App,
+        f: impl FnOnce(&Style, &mut Window, &mut App),
+    ) {
+        // Without a group of that name around it, the element's own group decides whether the
+        // element is dragged over.
+        let own_group = hitbox
+            .filter(|_| cx.has_active_drag())
+            .zip(self.group.clone())
+            .filter(|(_, group)| {
+                let styled = self.drag_drop.as_ref().is_some_and(|drag| {
+                    let mut styles = drag.group_drag_over_styles.iter();
+                    styles.any(|(_, style)| style.group == *group)
+                });
+                styled && GroupHitboxes::get(group, window, cx).is_none()
+            });
+        if let Some((hitbox, group)) = &own_group {
+            GroupHitboxes::push_own(group, hitbox, window, cx);
+        }
+        self.paint_in_groups(global_id, _inspector_id, bounds, hitbox, window, cx, f);
+        if let Some((_, group)) = &own_group {
+            GroupHitboxes::pop(group, cx);
+        }
+    }
+
+    fn paint_in_groups(
         &mut self,
         global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
@@ -3223,6 +3312,11 @@ impl Interactivity {
         }
 
         if !cx.has_active_drag() {
+            // The style of an element that wasn't hovered doesn't depend on the last input.
+            let element_state = element_state.filter(|state| {
+                let hover_state = state.hover_state.as_ref();
+                hover_state.is_some_and(|hover_state| **hover_state != Default::default())
+            });
             if let Some(group_hover) = self.group_hover_style.as_ref() {
                 let is_group_hovered = if let Some(group_hitbox_id) =
                     GroupHitboxes::get(&group_hover.group, window, cx)
@@ -3471,6 +3565,17 @@ pub(crate) struct GroupHitboxes(FxHashMap<SharedString, SmallVec<[(HitboxId, usi
 impl Global for GroupHitboxes {}
 
 impl GroupHitboxes {
+    /// Makes an element's own group available to the styles of the element itself.
+    fn push_own(name: &SharedString, hitbox: &Hitbox, window: &Window, cx: &mut App) {
+        let depth = window.rendered_frame.records.depth();
+        let contains_mouse = hitbox.is_hovered(window);
+        cx.default_global::<Self>()
+            .0
+            .entry(name.clone())
+            .or_default()
+            .push((hitbox.id, depth, contains_mouse));
+    }
+
     fn get(name: &SharedString, window: &mut Window, cx: &mut App) -> Option<GroupHitbox> {
         let Some((hitbox_id, push_depth, contains_mouse)) = cx
             .default_global::<Self>()
@@ -3661,6 +3766,11 @@ impl ScrollAnchor {
     }
     /// Request scroll to this item on the next frame.
     pub fn scroll_to(&self, window: &mut Window, _cx: &mut App) {
+        {
+            let mut state = self.handle.0.borrow_mut();
+            state.scroll_to_bottom = false;
+            state.active_item = None;
+        }
         let this = self.clone();
 
         window.on_next_frame(move |_, _| {
@@ -3825,6 +3935,8 @@ impl ScrollHandleState {
 
 #[derive(Default, Debug, Clone, Copy)]
 struct ScrollActiveItem {
+    /// The scroll offset after the last frame that could not scroll to the item yet.
+    waiting_at: Option<Point<PrecisePixels>>,
     index: usize,
     strategy: ScrollStrategy,
 }
@@ -3912,6 +4024,7 @@ impl ScrollHandle {
     pub fn scroll_to_item(&self, ix: usize) {
         let mut state = self.0.borrow_mut();
         state.active_item = Some(ScrollActiveItem {
+            waiting_at: None,
             index: ix,
             strategy: ScrollStrategy::default(),
         });
@@ -3922,6 +4035,7 @@ impl ScrollHandle {
     pub fn scroll_to_top_of_item(&self, ix: usize) {
         let mut state = self.0.borrow_mut();
         state.active_item = Some(ScrollActiveItem {
+            waiting_at: None,
             index: ix,
             strategy: ScrollStrategy::Top,
         });
@@ -3936,6 +4050,13 @@ impl ScrollHandle {
         let Some(active_item) = state.active_item else {
             return;
         };
+
+        // The user or the app scrolled away while the item did not exist.
+        let offset = *state.offset.borrow();
+        if active_item.waiting_at.is_some_and(|at| at != offset) {
+            state.active_item = None;
+            return;
+        }
 
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {

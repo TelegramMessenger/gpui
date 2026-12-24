@@ -1,13 +1,25 @@
 mod anchored;
 mod animation;
 mod canvas;
+#[cfg(test)]
+mod canvas_cursor_tests;
 mod container_query;
 mod deferred;
 mod div;
+#[cfg(test)]
+mod group_drag_over_tests;
 mod image_cache;
 mod img;
+#[cfg(test)]
+mod img_fallback_tests;
 mod interactivity;
+#[cfg(test)]
+mod invisible_contents_tests;
 mod list;
+#[cfg(test)]
+mod list_scroll_tests;
+#[cfg(test)]
+mod scroll_handle_tests;
 mod surface;
 mod svg;
 mod text;

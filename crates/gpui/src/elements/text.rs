@@ -759,6 +759,7 @@ impl TextMeasure {
                     truncate_from,
                 )
             } else if let Some(unclipped) = window
+                .shape_until_too_wide(truncate_width)
                 .text_system()
                 .shape_text(text.clone(), font_size, &runs, None, None)
                 .log_err()
@@ -822,6 +823,60 @@ impl TextMeasure {
             size,
             first_baseline,
         }
+    }
+}
+
+/// Shapes text of which only the part up to `width` will be shown.
+struct ShapeUntilTooWide<'a> {
+    window: &'a Window,
+    width: Pixels,
+}
+
+impl Window {
+    fn shape_until_too_wide(&self, width: Pixels) -> ShapeUntilTooWide<'_> {
+        ShapeUntilTooWide {
+            window: self,
+            width,
+        }
+    }
+}
+
+impl ShapeUntilTooWide<'_> {
+    fn text_system(&self) -> &Self {
+        self
+    }
+
+    /// Like [`WindowTextSystem::shape_text`], but may only return the start of a long line if
+    /// that is already too wide. Shaping all of it to find that it has to be cut is slow.
+    fn shape_text(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        wrap_width: Option<Pixels>,
+        line_clamp: Option<usize>,
+    ) -> anyhow::Result<SmallVec<[WrappedLine; 1]>> {
+        let Self { window, width } = *self;
+        let shape = |text| {
+            let text_system = window.text_system();
+            text_system.shape_text(text, font_size, runs, wrap_width, line_clamp)
+        };
+        // Rounded so that the shaped start can be reused while the width changes.
+        let start_len = ((width / font_size * 8.) as usize)
+            .checked_next_power_of_two()
+            .filter(|&len| len <= text.len() / 4 && !text.contains('\n'));
+        if let Some(len) = start_len {
+            let start = shape(SharedString::new(&text[..text.floor_char_boundary(len)]))?;
+            // The last cluster can be narrower next to the text that follows it.
+            let certain_width = width + font_size;
+            if start
+                .iter()
+                .any(|line| line.content_width() > certain_width)
+            {
+                return Ok(start);
+            }
+        }
+        shape(text)
     }
 }
 
@@ -1262,6 +1317,12 @@ impl Element for InteractiveText {
     ) {
         let current_view = window.current_view();
         let text_layout = self.text.layout().clone();
+        let link_ranges = self.clickable_ranges.clone();
+        let is_link = move |index: Option<usize>| {
+            index.is_some_and(|index| link_ranges.iter().any(|range| range.contains(&index)))
+        };
+        let painted_on_link = !self.clickable_ranges.is_empty()
+            && is_link(text_layout.index_for_position(window.mouse_position()).ok());
         window.with_element_state_mut::<InteractiveTextState, _>(
             global_id.unwrap(),
             |interactive_state, window| {
@@ -1351,7 +1412,10 @@ impl Element for InteractiveText {
                             if let Some(hover_listener) = hover_listener.as_ref() {
                                 hover_listener(updated, event.clone(), window, cx);
                             }
-                            cx.notify(current_view);
+                            // Without a listener, only the cursor over a link changes.
+                            if hover_listener.is_some() || is_link(updated) != painted_on_link {
+                                cx.notify(current_view);
+                            }
                         }
                     }
                 });

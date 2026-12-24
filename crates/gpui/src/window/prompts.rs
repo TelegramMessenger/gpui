@@ -10,6 +10,9 @@ use crate::{
 
 use super::Window;
 
+#[cfg(test)]
+mod escape_tests;
+
 /// The event emitted when a prompt's option is selected.
 /// The usize is the index of the selected option, from the actions
 /// passed to the prompt.
@@ -106,6 +109,20 @@ impl Render for FallbackPromptRenderer {
             .track_focus(&self.focus)
             .w_72()
             .bg(white())
+            .on_key_down(
+                cx.listener(|this, event: &crate::KeyDownEvent, window, cx| {
+                    let key = &event.keystroke;
+                    if key.key == "escape"
+                        && !key.modifiers.modified()
+                        && !event.is_held
+                        && !window.default_prevented()
+                        && let Some(ix) = this.actions.iter().position(PromptButton::is_cancel)
+                    {
+                        cx.emit(PromptResponse(ix));
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .rounded_lg()
             .overflow_hidden()
             .p_3()

@@ -657,6 +657,11 @@ impl WaylandWindowState {
                 .set_max_size(max_texture_size, max_texture_size);
         }
 
+        if !options.is_resizable {
+            let mut fixed_sizes = globals.fixed_sizes.borrow_mut();
+            fixed_sizes.insert(surface.id(), bounds.size);
+        }
+
         let title = surface_state
             .toplevel()
             .and(options.titlebar)
@@ -743,6 +748,57 @@ impl WaylandWindowState {
         scale
     }
 
+    fn is_maximized_or_fullscreen(&self) -> bool {
+        match &self.in_progress_configure {
+            Some(configure) => configure.maximized || configure.fullscreen,
+            None => self.maximized || self.fullscreen,
+        }
+    }
+
+    /// Resizes a window that the user can't resize to `size`.
+    fn fix_size(&self, size: Size<Pixels>) {
+        if !self.is_maximized_or_fullscreen()
+            && let Some(fixed) = self
+                .globals
+                .fixed_sizes
+                .borrow_mut()
+                .get_mut(&self.surface.id())
+        {
+            *fixed = size;
+        }
+        self.limit_size();
+    }
+
+    /// Tells the compositor to keep the size of a window that the user can't resize, while it is
+    /// neither maximized nor fullscreen.
+    fn limit_size(&self) {
+        let fixed_sizes = self.globals.fixed_sizes.borrow();
+        if !self.is_maximized_or_fullscreen()
+            && let Some(&size) = fixed_sizes.get(&self.surface.id())
+            && let Some(toplevel) = self.surface_state.toplevel()
+        {
+            // The limits, like the window geometry, leave out the shadow around the window.
+            let size = Bounds::new(Point::default(), size)
+                .inset(self.inset())
+                .size
+                .map(|value| (f32::from(value) as i32).max(1));
+            toplevel.set_min_size(size.width, size.height);
+            toplevel.set_max_size(size.width, size.height);
+        }
+    }
+
+    /// Lifts the limits, because compositors may refuse fullscreen to a window with a fixed size.
+    fn lift_size_limits(&self) {
+        let fixed_sizes = self.globals.fixed_sizes.borrow();
+        if fixed_sizes.contains_key(&self.surface.id())
+            && let Some(toplevel) = self.surface_state.toplevel()
+        {
+            toplevel.set_min_size(0, 0);
+            toplevel.set_max_size(0, 0);
+            self.surface.commit();
+        }
+    }
+
     pub(super) fn inset(&self) -> Pixels {
         match self.decorations {
             WindowDecorations::Server => px(0.0),
@@ -778,6 +834,10 @@ impl PresentationState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameLoop {
     Unconfigured,
+    /// Not configured yet, and opened with `show: false`.
+    UnconfiguredHidden,
+    /// Configured, but without a buffer until the window is activated.
+    Hidden,
     Ticking,
     RescheduleRequested,
     PresentationFailed,
@@ -833,6 +893,7 @@ impl Drop for WaylandWindow {
         // The wl_surface itself should always be destroyed last.
         state.surface.destroy();
 
+        state.globals.fixed_sizes.borrow_mut().remove(&surface_id);
         client.drop_window(&surface_id);
         let state_ptr = self.0.clone();
         state
@@ -886,6 +947,13 @@ impl WaylandWindow {
             .as_ref()
             .map(|viewporter| viewporter.get_viewport(&surface, &globals.qh, ()));
 
+        // A popup belongs to a visible window and is not activated on its own.
+        let is_popup = matches!(surface_state, WaylandSurfaceState::Popup(_));
+        let frame_loop = if params.show || is_popup {
+            FrameLoop::Unconfigured
+        } else {
+            FrameLoop::UnconfiguredHidden
+        };
         let frame_ping = globals.frame_ping.clone();
         let this = Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(WaylandWindowState::new(
@@ -902,7 +970,7 @@ impl WaylandWindow {
                 parent,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
-            frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
+            frame_loop: Rc::new(Cell::new(frame_loop)),
             frame_ping,
         });
 
@@ -1064,7 +1132,10 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn is_configured(&self) -> bool {
-        self.frame_loop.get() != FrameLoop::Unconfigured
+        !matches!(
+            self.frame_loop.get(),
+            FrameLoop::Unconfigured | FrameLoop::UnconfiguredHidden
+        )
     }
 
     pub(crate) fn schedule_frame(&self) {
@@ -1078,6 +1149,26 @@ impl WaylandWindowStatePtr {
             }
             // A wake is already armed: a ping or retry timer is in flight, or a
             // presented buffer guarantees a compositor frame callback.
+            _ => {}
+        }
+    }
+
+    /// Runs before each configure is handled.
+    pub(super) fn prepare_configure(&self) {
+        if self.frame_loop.get() == FrameLoop::UnconfiguredHidden {
+            self.frame_loop.set(FrameLoop::Hidden);
+        }
+        self.state.borrow().limit_size();
+    }
+
+    /// Draws the first frame of a window that was opened with `show: false`.
+    fn show(&self) {
+        match self.frame_loop.get() {
+            FrameLoop::UnconfiguredHidden => self.frame_loop.set(FrameLoop::Unconfigured),
+            FrameLoop::Hidden => {
+                self.frame_loop.set(FrameLoop::Parked);
+                self.schedule_frame();
+            }
             _ => {}
         }
     }
@@ -1729,14 +1820,13 @@ impl PlatformWindow for WaylandWindow {
 
     fn inner_window_bounds(&self) -> WindowBounds {
         let state = self.borrow();
+        let inset = state.inset();
         if state.fullscreen {
-            WindowBounds::Fullscreen(state.window_bounds)
+            WindowBounds::Fullscreen(state.window_bounds.inset(inset))
         } else if state.maximized {
-            WindowBounds::Maximized(state.window_bounds)
+            WindowBounds::Maximized(state.window_bounds.inset(inset))
         } else {
-            let inset = state.inset();
-            drop(state);
-            WindowBounds::Windowed(self.bounds().inset(inset))
+            WindowBounds::Windowed(inset_by_tiling(state.bounds, inset, state.tiling))
         }
     }
 
@@ -1746,6 +1836,7 @@ impl PlatformWindow for WaylandWindow {
 
     fn resize(&mut self, size: Size<Pixels>) {
         let mut state = self.borrow_mut();
+        state.fix_size(size);
 
         if let WaylandSurfaceState::LayerShell(layer) = &mut state.surface_state {
             layer.request_size(size);
@@ -1861,6 +1952,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn activate(&self) {
+        self.0.show();
         let state = self.borrow();
         if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
         {
@@ -1977,6 +2069,9 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn toggle_fullscreen(&self) {
+        if !self.is_fullscreen() {
+            self.borrow().lift_size_limits();
+        }
         let state = self.borrow();
         if let Some(toplevel) = state.surface_state.toplevel() {
             if !state.fullscreen {
@@ -2236,6 +2331,7 @@ impl PlatformWindow for WaylandWindow {
             state.client_inset = Some(inset);
             update_window(state);
             self.0.request_redraw();
+            self.borrow().limit_size();
         }
     }
 

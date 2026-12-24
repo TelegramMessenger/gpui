@@ -284,6 +284,41 @@ impl GlobalElementId {
     }
 }
 
+/// An ID path with its hash. A map of [`GlobalElementId`]s can be searched for any such path,
+/// without building the ID, which copies the whole path.
+pub(crate) trait ElementPath {
+    fn ids_and_hash(&self) -> (&[ElementId], PathHash);
+}
+
+impl ElementPath for GlobalElementId {
+    fn ids_and_hash(&self) -> (&[ElementId], PathHash) {
+        (&self.ids, self.hash)
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn ElementPath + 'a> for GlobalElementId {
+    fn borrow(&self) -> &(dyn ElementPath + 'a) {
+        self
+    }
+}
+
+impl std::hash::Hash for dyn ElementPath + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // The same as for a `GlobalElementId`.
+        let (_, hash) = self.ids_and_hash();
+        state.write_u64(hash.0);
+    }
+}
+
+impl PartialEq for dyn ElementPath + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        let ((ids, hash), (other_ids, other_hash)) = (self.ids_and_hash(), other.ids_and_hash());
+        hash == other_hash && ids == other_ids
+    }
+}
+
+impl Eq for dyn ElementPath + '_ {}
+
 impl Default for GlobalElementId {
     fn default() -> Self {
         Self::new(&[])
@@ -933,7 +968,7 @@ impl Element for Empty {
 #[inline(never)]
 fn prepare_element_id(element_id: ElementId, window: &mut Window) -> GlobalElementId {
     window.element_id_stack.push(element_id);
-    window.element_id_stack.global_id()
+    window.current_global_id()
 }
 
 #[cfg(any(feature = "inspector", debug_assertions))]

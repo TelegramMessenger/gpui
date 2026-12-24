@@ -87,6 +87,10 @@ impl App {
         cursor_style: CursorStyle,
         window: &mut Window,
     ) -> bool {
+        // Drag move listeners set the style on every event, mostly the one it already has.
+        if self.active_drag_cursor_style() == Some(cursor_style) {
+            return true;
+        }
         let Some(drag) = &mut self.drag.active else {
             return false;
         };

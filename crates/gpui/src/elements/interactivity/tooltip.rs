@@ -56,6 +56,11 @@ pub(in crate::elements) fn set_tooltip_on_window(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     window: &mut Window,
 ) -> Option<TooltipId> {
+    // Nothing of the element is shown, for example because an element around it is invisible.
+    if window.content_mask().bounds.is_empty() {
+        active_tooltip.borrow_mut().take();
+        return None;
+    }
     let tooltip = match active_tooltip.borrow().as_ref() {
         None => return None,
         Some(ActiveTooltip::WaitingForShow { .. }) => return None,
@@ -76,6 +81,12 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
     window: &mut Window,
 ) {
     let current_view = window.current_view();
+    // A tooltip belongs to the drawing of this view, so showing it leaves the other cached views.
+    let build_tooltip: Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>> =
+        Rc::new(move |window, cx| {
+            cx.notify(current_view);
+            build_tooltip(window, cx)
+        });
     let show_delay = show_delay.unwrap_or(DEFAULT_TOOLTIP_SHOW_DELAY);
 
     window.on_mouse_event({
@@ -319,7 +330,6 @@ fn show_tooltip(
     });
     let did_show = new_tooltip.is_some();
     *active_tooltip.borrow_mut() = new_tooltip;
-    window.refresh();
     did_show
 }
 

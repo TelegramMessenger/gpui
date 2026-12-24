@@ -1,4 +1,4 @@
-use crate::{App, EntityId, SharedString, SharedUri, Task};
+use crate::{App, Entity, EntityId, SharedString, SharedUri, Task};
 use futures::{Future, TryFutureExt};
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
 
@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 pub(crate) struct CachedLoad<T> {
     state: Rc<RefCell<CachedLoadState<T>>>,
+    /// Until the load completes, frames that use it list this among the entities they read.
+    frame_use: Rc<RefCell<Option<Entity<()>>>>,
     // Keep the owner outside the state so publishing a result cannot cancel its own task.
     _task: Task<()>,
 }
@@ -25,9 +27,11 @@ enum CachedLoadState<T> {
 impl<T: Clone + Send + 'static> CachedLoad<T> {
     pub(crate) fn new(future: impl Future<Output = T> + Send + 'static, cx: &App) -> Self {
         let state = Rc::new(RefCell::new(CachedLoadState::Loading(FxHashSet::default())));
+        let frame_use = Rc::<RefCell<Option<Entity<()>>>>::default();
         let task = cx.background_executor().spawn(future);
         let task = cx.spawn({
             let state = Rc::downgrade(&state);
+            let frame_use = frame_use.clone();
             async move |cx| {
                 let result = task.await;
                 let Some(state) = state.upgrade() else {
@@ -38,14 +42,33 @@ impl<T: Clone + Send + 'static> CachedLoad<T> {
                 let CachedLoadState::Loading(views) = previous else {
                     unreachable!("a cached load completes only once");
                 };
+                let frame_use = frame_use.take();
                 cx.update(|cx| {
+                    // Nothing on screen waits for an image that was scrolled away.
+                    if frame_use.is_some_and(|load| !cx.is_read_without_view(load.entity_id())) {
+                        return;
+                    }
                     for view in views {
                         cx.notify(view);
                     }
                 });
             }
         });
-        Self { state, _task: task }
+        Self {
+            state,
+            frame_use,
+            _task: task,
+        }
+    }
+
+    /// From now on, completion only notifies the waiting views if a window's last frame used
+    /// the load. Each use has to record [`Self::frame_use`] as an entity read.
+    pub(crate) fn track_frame_use(&self, load: Entity<()>) {
+        *self.frame_use.borrow_mut() = Some(load);
+    }
+
+    pub(crate) fn frame_use(&self) -> Option<EntityId> {
+        self.frame_use.borrow().as_ref().map(Entity::entity_id)
     }
 
     pub(crate) fn get(&self) -> Option<T> {

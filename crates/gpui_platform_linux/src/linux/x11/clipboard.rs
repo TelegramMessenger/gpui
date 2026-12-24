@@ -78,7 +78,7 @@ x11rb::atom_manager! {
         TEXT_MIME_UNKNOWN: b"text/plain",
 
         // HTML: b"text/html",
-        // URI_LIST: b"text/uri-list",
+        URI_LIST: b"text/uri-list",
 
         // This is just some random name for the property on our window, into which
         // the clipboard owner writes the data we requested.
@@ -132,6 +132,8 @@ struct Inner {
 
     serve_stopped: AtomicBool,
 }
+
+mod copied_files;
 
 impl XContext {
     fn new(display: &str) -> Result<Self> {
@@ -196,6 +198,7 @@ struct ClipboardData {
 }
 
 enum ReadData {
+    Files(ClipboardItem),
     Image(Image),
     Text(ClipboardData),
 }
@@ -315,6 +318,12 @@ impl Inner {
             }
             Ok(_) | Err(_) => None,
         };
+
+        if let Some(targets) = &targets
+            && let Some(files) = self.read_copied_files(&reader, selection, targets)
+        {
+            return Ok(ReadData::Files(files));
+        }
 
         let canonical = preferences
             .formats()
@@ -903,17 +912,14 @@ fn read_representations(
         .iter()
         .map(|(atom, format)| (*atom, Some(format)))
         .chain(text.map(|atom| (*atom, None)));
+    // An application that copies text can offer an image of it as well, as spreadsheets do.
+    let mut candidates = candidates.collect::<Vec<_>>();
+    candidates.rotate_left(images.len());
     let mut deferred_text = None;
     for (target, image) in candidates {
         if Instant::now() >= deadline {
             break;
         }
-        if image.is_none()
-            && let Some(data) = deferred_text
-        {
-            return Ok(ReadData::Text(data));
-        }
-
         let ClipboardData { bytes, format } = match convert(target, deadline) {
             Ok(data) => data,
             Err(Error::ContentNotAvailable) => continue,
@@ -924,10 +930,14 @@ fn read_representations(
         }
         if text_formats.contains(&format) {
             let data = ClipboardData { bytes, format };
-            if image.is_none() {
+            if image.is_none() && (images.is_empty() || !data.bytes.is_empty()) {
                 return Ok(ReadData::Text(data));
             }
             deferred_text.get_or_insert(data);
+            continue;
+        }
+        if image.is_none() && advertised.is_some() && !images.is_empty() {
+            log::trace!("Conversion to atom {target} responded with atom {format}, not text");
             continue;
         }
 
@@ -1153,6 +1163,7 @@ impl Clipboard {
 
         let result = match self.inner.read(selection, preferences, text_format_atoms)? {
             ReadData::Image(image) => return Ok(image.into()),
+            ReadData::Files(files) => return Ok(files),
             ReadData::Text(data) => data,
         };
 
@@ -1448,7 +1459,7 @@ mod tests {
                 assert_eq!(deadline, attempt_deadline);
                 attempts.push(target);
                 match target {
-                    1 => Err(Error::ContentNotAvailable),
+                    1 | 4 => Err(Error::ContentNotAvailable),
                     2 => Ok(ClipboardData {
                         bytes: Vec::new(),
                         format: target,
@@ -1462,7 +1473,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(attempts, [1, 2, 3]);
+        assert_eq!(attempts, [4, 1, 2, 3]);
         let ReadData::Image(image) = result else {
             panic!("expected an image");
         };
@@ -1488,7 +1499,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(attempts, [1, 2]);
+            assert_eq!(attempts, [2, 1]);
             let ReadData::Text(data) = result else {
                 panic!("expected text");
             };

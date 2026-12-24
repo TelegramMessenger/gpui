@@ -25,15 +25,25 @@ pub(super) async fn compose_acute_e<V: gpui::Render + 'static>(
 }
 
 pub(super) async fn press_f8(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
+    press_key(handle, 100, "\u{f70b}", NSEventModifierFlags::Function, cx).await;
+}
+
+pub(super) async fn press_key<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    code: u16,
+    characters: &str,
+    modifiers: NSEventModifierFlags,
+    cx: &mut AsyncApp,
+) {
     // AppKit calls back into GPUI synchronously. Release the app borrow first.
     let view = handle
         .update(cx, |_, window, _| native_view(window))
         .unwrap();
     let number = view.window().unwrap().windowNumber();
-    let key = NSString::from_str("\u{f70b}");
+    let key = NSString::from_str(characters);
     for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            kind, NSPoint::default(), NSEventModifierFlags::Function, 0., number, None, &key, &key, false, 100,
+            kind, NSPoint::default(), modifiers, 0., number, None, &key, &key, false, code,
         ).unwrap();
         if kind == NSEventType::KeyDown {
             view.keyDown(&event);

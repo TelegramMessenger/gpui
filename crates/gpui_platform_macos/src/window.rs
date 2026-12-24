@@ -29,7 +29,7 @@ use futures::channel::oneshot;
 use gpui_platform_apple::display_link::DisplayLinkFrames;
 use gpui_util::ResultExt;
 use objc2::{
-    AnyThread, MainThreadMarker, Message, class, msg_send,
+    AnyThread, MainThreadMarker, MainThreadOnly, Message, class, msg_send,
     rc::{Retained, autoreleasepool},
     runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, ProtocolObject, Sel},
     sel,
@@ -987,8 +987,13 @@ impl MacWindowState {
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
-        let window_frame = self.native_window().frame();
-        let Some(screen) = self.native_window().screen() else {
+        let window = self.native_window();
+        let window_frame = window.frame();
+        // A window outside every screen has none. `set_bounds` uses the main screen then.
+        let Some(screen) = window
+            .screen()
+            .or_else(|| NSScreen::mainScreen(window.mtm()))
+        else {
             return Bounds::new(point(px(0.), px(0.)), gpui::DEFAULT_WINDOW_SIZE);
         };
         bounds_from_ns_rect(window_frame, screen.frame())
@@ -1325,7 +1330,9 @@ impl MacWindow {
             // animates `zoom:` only for a visible window.
             // Position it first, so that it zooms on the right screen and is restored
             // to the right place.
-            let is_maximized = matches!(window_bounds, WindowBounds::Maximized(_));
+            // `zoom:` moves a window that can't be resized.
+            let is_maximized = matches!(window_bounds, WindowBounds::Maximized(_))
+                && style_mask.contains(NSWindowStyleMask::Resizable);
             if is_maximized {
                 let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
                 let _: () = msg_send![native_window, zoom: ptr::null_mut::<AnyObject>()];
@@ -1850,6 +1857,19 @@ impl PlatformWindow for MacWindow {
             }
             let _: () = msg_send![unarchiver, release];
         }
+
+        // Restoring can resize the window. GPUI is updating it during this call and
+        // can't handle the resize callback, so report the size again afterwards.
+        let window_state = self.0.clone();
+        let (executor, closed) = {
+            let lock = window_state.lock();
+            (lock.foreground_executor.clone(), lock.closed.clone())
+        };
+        executor
+            .spawn(async move {
+                if_window_not_closed(closed, || update_window_scale_factor(&window_state));
+            })
+            .detach();
     }
 
     fn set_native_titlebar_visibility(&self, visible: bool) {
@@ -2190,7 +2210,10 @@ impl PlatformWindow for MacWindow {
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
-                    let _: () = msg_send![window, zoom: ptr::null_mut::<AnyObject>()];
+                    let window = &*window.cast::<NSWindow>();
+                    if window.styleMask().contains(NSWindowStyleMask::Resizable) {
+                        window.zoom(None);
+                    }
                 })
             })
             .detach();
@@ -3119,8 +3142,9 @@ fn should_send_key_to_ime_first(
     }
 
     match keystroke.key_char.as_deref() {
-        // A candidate menu can use arrows or Esc even without marked text.
-        None => true,
+        // A candidate menu can use arrows or Esc even without marked text. The Menu key would
+        // come back as text to insert, a control character, and its press would be lost.
+        None => keystroke.key != "menu",
         Some(text) => {
             // Only Option shortcuts can override the IME. Plain letters must
             // still reach it even if the application binds them.

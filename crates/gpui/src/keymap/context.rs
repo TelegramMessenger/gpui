@@ -382,6 +382,12 @@ impl KeyBindingContextPredicate {
 
     fn parse_primary(mut source: &str) -> anyhow::Result<(Self, &str)> {
         let next = source.chars().next().context("unexpected end")?;
+        if is_identifier_char(next)
+            && let Some(index) = child_operator_index(source)
+        {
+            let (identifier, rest) = source.split_at(index);
+            return Ok((Self::Identifier(identifier.to_string().into()), rest));
+        }
         match next {
             '(' => {
                 source = skip_whitespace(&source[1..]);
@@ -507,12 +513,30 @@ fn is_vim_operator_char(c: char) -> bool {
     c == '>' || c == '<' || c == '~' || c == '"' || c == '?'
 }
 
+/// Finds a `>` that ends the identifier at the start of `source` because another predicate
+/// follows it. Any other `>` is part of a vim operator like `g>`.
+fn child_operator_index(source: &str) -> Option<usize> {
+    source
+        .char_indices()
+        .take_while(|&(_, c)| is_identifier_char(c) || is_vim_operator_char(c))
+        .find(|&(index, c)| {
+            let rest = skip_whitespace(&source[index + c.len_utf8()..]);
+            c == '>'
+                && !rest.starts_with("!=")
+                && rest.starts_with(|c| is_identifier_char(c) || c == '(' || c == '!')
+        })
+        .map(|(index, _)| index)
+}
+
 fn skip_whitespace(source: &str) -> &str {
     let len = source
         .find(|c: char| !c.is_whitespace())
         .unwrap_or(source.len());
     &source[len..]
 }
+
+#[cfg(test)]
+mod child_operator_tests;
 
 #[cfg(test)]
 mod tests {

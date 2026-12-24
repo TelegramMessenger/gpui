@@ -261,6 +261,8 @@ pub(crate) struct Globals {
     pub(super) kde_blur_manager: Option<org_kde_kwin_blur_manager::OrgKdeKwinBlurManager>,
     pub(super) background_effects_manager:
         Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
+    /// The sizes of the windows that the user can't resize, by surface.
+    pub(super) fixed_sizes: Rc<RefCell<FxHashMap<ObjectId, Size<Pixels>>>>,
     text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     gesture_manager: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
     pub(super) dialog: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
@@ -312,6 +314,7 @@ impl Globals {
             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
             kde_blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
+            fixed_sizes: Rc::default(),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
@@ -1847,6 +1850,7 @@ impl Dispatch<xdg_surface::XdgSurface, ObjectId> for WaylandClientStatePtr {
             return;
         };
         drop(state);
+        window.prepare_configure();
         window.handle_xdg_surface_event(event);
     }
 }
@@ -1892,6 +1896,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ObjectId> for WaylandCl
         };
 
         drop(state);
+        window.prepare_configure();
         let should_close = window.handle_layersurface_event(event);
 
         if should_close {

@@ -36,6 +36,10 @@ const NUMPAD_ENTER_KEY: u32 = 0x03;
 const TAB_KEY: u32 = 0x09;
 const SHIFT_TAB_KEY: u32 = 0x19;
 
+// `kVK_ContextualMenu` and `kVK_ANSI_KeypadClear`.
+const MENU_KEY_CODE: u16 = 0x6e;
+const KEYPAD_CLEAR_KEY_CODE: u16 = 0x47;
+
 // Menu key equivalents use different character values than the ones NSEvent
 // reports for the same physical keys.
 //
@@ -427,6 +431,8 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
         Some(NSF33FunctionKey) => "f33".to_string(),
         Some(NSF34FunctionKey) => "f34".to_string(),
         Some(NSF35FunctionKey) => "f35".to_string(),
+        _ if native_event.keyCode() == MENU_KEY_CODE => "menu".to_string(),
+        _ if native_event.keyCode() == KEYPAD_CLEAR_KEY_CODE => "clear".to_string(),
         _ => {
             // Cases to test when modifying this:
             //

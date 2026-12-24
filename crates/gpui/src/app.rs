@@ -650,7 +650,7 @@ impl SystemWindowTabController {
         &self.tab_groups
     }
 
-    /// Get the next tab group window handle.
+    /// Get the next tab group window handle, in the order the groups were created.
     pub fn get_next_tab_group_window(cx: &mut App, id: WindowId) -> Option<&AnyWindowHandle> {
         let controller = cx.global::<SystemWindowTabController>();
         let current_group = controller
@@ -659,8 +659,7 @@ impl SystemWindowTabController {
             .find_map(|(group, tabs)| tabs.iter().find(|tab| tab.id == id).map(|_| group));
 
         let current_group = current_group?;
-        // TODO: `.keys()` returns arbitrary order, what does "next" mean?
-        let group_ids: Vec<_> = controller.tab_groups.keys().collect();
+        let group_ids: Vec<_> = controller.tab_groups.keys().sorted().collect();
         let idx = group_ids.iter().position(|g| *g == current_group)?;
         let next_idx = (idx + 1) % group_ids.len();
 
@@ -675,7 +674,7 @@ impl SystemWindowTabController {
             })
     }
 
-    /// Get the previous tab group window handle.
+    /// Get the previous tab group window handle, in the order the groups were created.
     pub fn get_prev_tab_group_window(cx: &mut App, id: WindowId) -> Option<&AnyWindowHandle> {
         let controller = cx.global::<SystemWindowTabController>();
         let current_group = controller
@@ -684,8 +683,7 @@ impl SystemWindowTabController {
             .find_map(|(group, tabs)| tabs.iter().find(|tab| tab.id == id).map(|_| group));
 
         let current_group = current_group?;
-        // TODO: `.keys()` returns arbitrary order, what does "previous" mean?
-        let group_ids: Vec<_> = controller.tab_groups.keys().collect();
+        let group_ids: Vec<_> = controller.tab_groups.keys().sorted().collect();
         let idx = group_ids.iter().position(|g| *g == current_group)?;
         let prev_idx = if idx == 0 {
             group_ids.len() - 1
@@ -926,7 +924,7 @@ impl SystemWindowTabController {
         let initial_tabs_len = initial_tabs.len();
         let mut all_tabs = initial_tabs.clone();
 
-        for (_, mut tabs) in controller.tab_groups.drain() {
+        for (_, mut tabs) in controller.tab_groups.drain().sorted_by_key(|(id, _)| *id) {
             tabs.retain(|tab| !all_tabs[..initial_tabs_len].contains(tab));
             all_tabs.extend(tabs);
         }
@@ -3211,11 +3209,12 @@ impl App {
         self.window_closed_observers.insert(Box::new(on_closed))
     }
 
+    /// Ends pending multi-key bindings in all windows before an app menu opens.
     pub(crate) fn clear_pending_keystrokes(&mut self) {
         for window in self.windows() {
             window
                 .update(self, |_, window, cx| {
-                    window.clear_pending_keystrokes(cx);
+                    window.finish_pending_keystrokes(cx);
                 })
                 .ok();
         }
@@ -3327,12 +3326,16 @@ impl App {
         if !self.loading_assets.contains_key(&asset_id) {
             let future = A::load(source.clone(), self);
             let entry = CachedLoad::new(future, self);
+            entry.track_frame_use(self.entities.insert_internal(()));
             self.loading_assets.insert(asset_id, Box::new(entry));
         }
-        self.loading_assets
+        let load: &CachedLoad<A::Output> = self
+            .loading_assets
             .get(&asset_id)
             .and_then(|entry| entry.downcast_ref())
-            .expect("asset cache entries are keyed by their asset type")
+            .expect("asset cache entries are keyed by their asset type");
+        self.entities.extend_accessed(load.frame_use());
+        load
     }
 
     /// Obtain a new [`FocusHandle`], which allows you to track and manipulate the keyboard focus
@@ -3843,6 +3846,9 @@ impl<'a, T: 'static> std::ops::DerefMut for GpuiBorrow<'a, T> {
         &mut self.guard.0
     }
 }
+
+#[cfg(test)]
+mod tab_group_tests;
 
 #[cfg(test)]
 mod test {

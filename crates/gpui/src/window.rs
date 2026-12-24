@@ -81,12 +81,16 @@ pub(crate) mod a11y;
 mod dispatch;
 mod focus;
 mod frame_records;
+mod hover_readers;
 mod image_atlas;
 mod native_view;
 mod prompts;
+#[cfg(test)]
+mod redraw_tests;
 mod replay;
 mod style;
 mod tab_stop;
+mod waiting_text;
 
 pub use a11y::A11ySubtreeBuilder;
 use focus::AnyWindowFocusListener;
@@ -605,12 +609,14 @@ impl HitboxId {
     pub fn is_hovered(self, window: &Window) -> bool {
         // If this hitbox has captured the pointer, it's always considered hovered
         if window.captured_hitbox == Some(self) {
+            window.record_hover_reader();
             return true;
         }
-        if window.last_input_was_keyboard() {
+        if !self.hit_test(window) {
             return false;
         }
-        self.hit_test(window)
+        // Records that the view draws differently while the keyboard is in use.
+        !window.last_input_was_keyboard()
     }
 
     /// Checks if the hitbox with this ID is currently hovered, regardless of the last
@@ -823,6 +829,12 @@ impl ElementIdStack {
 
     pub(crate) fn global_id(&self) -> GlobalElementId {
         GlobalElementId::with_hash(&self.ids, self.hash())
+    }
+}
+
+impl crate::element::ElementPath for ElementIdStack {
+    fn ids_and_hash(&self) -> (&[ElementId], PathHash) {
+        (&self.ids, self.hash())
     }
 }
 
@@ -1334,6 +1346,7 @@ pub struct Window {
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     input_rate_tracker: Rc<RefCell<InputRateTracker>>,
+    hover_readers: hover_readers::HoverReaders,
     #[cfg(feature = "profiler")]
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
@@ -2307,6 +2320,13 @@ impl Window {
                         window.modifiers = window.platform_window.modifiers();
                         window.capslock = window.platform_window.capslock();
                         window.pending_modifier.reset(window.modifiers);
+                        // Without a timeout, a binding would still wait when the user comes back.
+                        if !active
+                            && let Some(pending) = &window.pending_input
+                            && pending.timeout.is_none()
+                        {
+                            window.clear_pending_keystrokes(cx);
+                        }
                         window
                             .activation_observers
                             .clone()
@@ -2501,6 +2521,7 @@ impl Window {
             needs_present,
             scene_animation_interval,
             input_rate_tracker,
+            hover_readers: hover_readers::HoverReaders::default(),
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
             last_input_modality: InputModality::Mouse,
@@ -2760,6 +2781,11 @@ impl Window {
 
     pub(crate) fn invalidate_for_refresh(&mut self) {
         self.refreshing = true;
+        self.mark_dirty();
+    }
+
+    /// Schedules a frame that keeps cached views unless they were notified.
+    fn mark_dirty(&self) {
         self.invalidator.set_dirty(
             true,
             #[cfg(feature = "profiler")]
@@ -3528,10 +3554,20 @@ impl Window {
         f: impl FnOnce(&GlobalElementId, &mut Self) -> R,
     ) -> R {
         self.with_id(element_id, |this| {
-            let global_id = this.element_id_stack.global_id();
+            let global_id = this.current_global_id();
 
             f(&global_id, this)
         })
+    }
+
+    /// The ID of the element whose path is on the ID stack. An element that kept state in an
+    /// earlier frame gets the ID stored with the state, so its path isn't copied again.
+    pub(crate) fn current_global_id(&self) -> GlobalElementId {
+        let path: &dyn crate::element::ElementPath = &self.element_id_stack;
+        match self.rendered_frame.element_state_ids.get_key_value(path) {
+            Some((global_id, _)) => global_id.clone(),
+            None => self.element_id_stack.global_id(),
+        }
     }
 
     /// Calls the provided closure with the element ID pushed on the stack.
@@ -3871,6 +3907,7 @@ impl Window {
     /// Returns true if the last input event was keyboard-based (key press, tab navigation, etc.)
     /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
     pub fn last_input_was_keyboard(&self) -> bool {
+        self.record_hover_reader();
         self.last_input_modality == InputModality::Keyboard
     }
 
@@ -3904,6 +3941,7 @@ impl Window {
         }
         self.can_use_subpixel_rendering = can_use_subpixel_rendering(self.platform_window.as_ref());
         self.invalidate_entities();
+        self.invalidate_hover_readers();
         cx.clear_accessed_entities();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(
@@ -6509,7 +6547,15 @@ impl Window {
             }
         };
         if self.last_input_modality != old_modality {
-            self.refresh();
+            // A press or a file drag can hover something that no mouse move has reached.
+            if matches!(
+                event,
+                PlatformInput::KeyDown(_) | PlatformInput::MouseMove(_)
+            ) {
+                self.refresh_hover_readers(old_modality, cx);
+            } else {
+                self.refresh();
+            }
         }
 
         cx.propagate();
@@ -7015,8 +7061,9 @@ impl Window {
                             modifiers: Modifiers::default(),
                         });
                         if self.last_input_modality != InputModality::Keyboard {
+                            let old_modality = self.last_input_modality;
                             self.last_input_modality = InputModality::Keyboard;
-                            self.refresh();
+                            self.refresh_hover_readers(old_modality, cx);
                         }
                     }
                 }
@@ -7075,6 +7122,31 @@ impl Window {
         let mut currently_pending = self.pending_input.take().unwrap_or_default();
         if currently_pending.focus.is_some() && currently_pending.focus != self.focus {
             currently_pending = PendingInput::default();
+        }
+        // A modifier tapped between the keys of a binding doesn't break it off.
+        let waits_for_key = currently_pending.keystrokes.last();
+        if event.is::<ModifiersChangedEvent>()
+            && waits_for_key.is_some_and(|key| !key.is_modifier_key())
+        {
+            let mut input = currently_pending.keystrokes.clone();
+            input.push(keystroke.clone());
+            let tree = &self.rendered_frame.dispatch_tree;
+            let is_bound = |input| {
+                let (bindings, pending, _) = tree.bindings_for_input(input, &dispatch_path);
+                pending || !bindings.is_empty()
+            };
+            if !is_bound(&input[..]) && !is_bound(&input[input.len() - 1..]) {
+                self.pending_input = Some(currently_pending);
+                self.finish_dispatch_key_event(
+                    event,
+                    Some(&keystroke),
+                    input_preference,
+                    dispatch_path,
+                    self.context_stack(),
+                    cx,
+                );
+                return;
+            }
         }
 
         let match_result = self.rendered_frame.dispatch_tree.dispatch_key(
@@ -7181,6 +7253,16 @@ impl Window {
                 .log_err();
         });
         (started_at, task)
+    }
+
+    /// Ends a pending multi-key binding before an app menu opens.
+    pub(crate) fn finish_pending_keystrokes(&mut self, cx: &mut App) {
+        let pending = self.pending_input.as_ref();
+        if pending.is_some_and(|pending| pending.timeout.is_some()) {
+            self.flush_pending_input(cx);
+        } else {
+            self.clear_pending_keystrokes(cx);
+        }
     }
 
     /// Ends a pending multi-key binding as its timeout does, dispatching what

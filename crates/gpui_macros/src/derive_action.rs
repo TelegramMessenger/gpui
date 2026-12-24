@@ -111,7 +111,8 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
     }
 
     let full_name = if let Some(namespace) = namespace {
-        format!("{namespace}::{name}")
+        // `r#` is how Rust writes a keyword, not part of the name.
+        format!("{}::{name}", namespace.replace("r#", ""))
     } else {
         name
     };

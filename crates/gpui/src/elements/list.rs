@@ -80,6 +80,8 @@ struct StateInner {
 #[derive(Clone, Copy, Default)]
 struct ScrollAnchor {
     position: ListOffset,
+    /// The item that was revealed since the last layout.
+    revealed_item: Option<usize>,
     pending: Option<PendingScroll>,
     provisional: bool,
     pending_end: bool,
@@ -417,6 +419,8 @@ impl ListState {
 
         if let Some(anchor) = state.scroll_anchor.as_mut()
             && range.contains(&anchor.position.item_ix)
+            // A pending reveal already waits for the item's next height.
+            && !matches!(anchor.pending, Some(PendingScroll::Reveal { .. }))
         {
             anchor.pending = match mode {
                 ScrollAnchorMode::Absolute => {
@@ -514,6 +518,10 @@ impl ListState {
         state.items = replace_item_range(&state.items, old_range.clone(), replacements);
 
         if let Some(anchor) = state.scroll_anchor.as_mut() {
+            anchor.revealed_item = match anchor.revealed_item {
+                Some(ix) if old_range.end <= ix => Some(ix - old_range.len() + spliced_count),
+                revealed_item => revealed_item.filter(|ix| *ix < old_range.start),
+            };
             if anchor.provisional && old_range.start <= anchor.position.item_ix {
                 anchor.provisional = false;
                 anchor.pending = None;
@@ -659,8 +667,10 @@ impl ListState {
 
     /// Scrolls until the item is fully visible, pausing tail-following away from the end.
     pub fn scroll_to_reveal_item(&self, ix: usize) {
-        let state = &mut *self.0.borrow_mut();
+        Self::reveal_item(&mut self.0.borrow_mut(), ix);
+    }
 
+    fn reveal_item(state: &mut StateInner, ix: usize) {
         let item_count = state.items.summary().count;
         if ix >= item_count {
             state.set_scroll_anchor(Some(ListOffset {
@@ -682,7 +692,10 @@ impl ListState {
             offset_in_item: px(0.),
         };
         let mut space_above = Some(px(0.));
-        if ix > scroll_top.item_ix
+        if let Some(filled) = state.position_filled_by(ix) {
+            position = filled;
+            space_above = None;
+        } else if ix > scroll_top.item_ix
             && let Some(bounds) = state.last_layout_bounds
         {
             let padding = state.last_padding.unwrap_or_default();
@@ -725,6 +738,24 @@ impl ListState {
             && let Some(anchor) = &mut state.scroll_anchor
         {
             anchor.pending = Some(PendingScroll::Reveal { space_above });
+        }
+        if let Some(anchor) = &mut state.scroll_anchor {
+            anchor.revealed_item = Some(ix);
+        }
+    }
+
+    /// Repeats a reveal once the height of the viewport is known. The viewport and the rows
+    /// may have changed since it was requested.
+    fn repeat_reveal(state: &mut StateInner, viewport_height: Pixels) {
+        let Some(ix) = state.scroll_anchor.and_then(|anchor| anchor.revealed_item) else {
+            return;
+        };
+        if let Some(last_bounds) = &mut state.last_layout_bounds {
+            last_bounds.size.height = viewport_height;
+        }
+        Self::reveal_item(state, ix);
+        if let Some(anchor) = &mut state.scroll_anchor {
+            anchor.revealed_item = None;
         }
     }
 
@@ -980,6 +1011,26 @@ impl StateInner {
         self.item_measurement_ready
             .as_ref()
             .is_none_or(|ready| ready(index, cx))
+    }
+
+    /// The current scroll position, if the item at `ix` fills the whole viewport there.
+    fn position_filled_by(&self, ix: usize) -> Option<ListOffset> {
+        let bounds = self.last_layout_bounds?;
+        let padding = self.last_padding.unwrap_or_default();
+        let viewport_height = bounds.size.height - padding.top - padding.bottom;
+        let summary = self.items.summary();
+        let mut top = self.logical_scroll_top();
+        if top.item_ix >= summary.count {
+            // A bottom-aligned list that rests at its end.
+            top = self.list_offset_at_y(summary.height - viewport_height);
+        }
+        let (_, _, item) = self.items.find::<Count, _>((), &Count(ix), Bias::Right);
+        let visible_height = item?.size()?.height - top.offset_in_item;
+        (top.item_ix == ix
+            && top.offset_in_item >= px(0.)
+            && viewport_height > px(0.)
+            && visible_height >= viewport_height)
+            .then_some(top)
     }
 
     fn is_provisional(&self) -> bool {
@@ -1328,20 +1379,41 @@ impl StateInner {
                 ListMeasuringBehavior::Measure(true) | ListMeasuringBehavior::Visible => {}
             }
 
+            let mut layout_items = |state: &Self, window: &mut Window, cx: &mut App| {
+                state.layout_items(
+                    Some(item_width),
+                    bounds.size.height,
+                    &padding,
+                    render_item,
+                    window,
+                    cx,
+                )
+            };
+            let waits_for_reveal = |anchor: Option<ScrollAnchor>| {
+                matches!(
+                    anchor.and_then(|anchor| anchor.pending),
+                    Some(PendingScroll::Reveal { .. })
+                )
+            };
+            let mut response = layout_items(self, window, cx);
+            if waits_for_reveal(self.scroll_anchor)
+                && !waits_for_reveal(response.scroll_anchor)
+                && response.layout.scroll_top == ListOffset::default()
+                && response.layout.height_from_start()
+                    < bounds.size.height - padding.top - padding.bottom
+            {
+                // The rows above the revealed one shrank since it was requested, so all of them
+                // fit and leave space below.
+                self.scroll_to(ListOffset::default());
+                response = layout_items(self, window, cx);
+            }
             let LayoutItemsResponse {
                 max_item_width: _,
                 items,
                 scroll_anchor,
                 follow_state,
                 mut layout,
-            } = self.layout_items(
-                Some(item_width),
-                bounds.size.height,
-                &padding,
-                render_item,
-                window,
-                cx,
-            );
+            } = response;
 
             self.scroll_anchor = scroll_anchor;
 
@@ -1584,6 +1656,10 @@ impl Element for List {
     ) -> ListPrepaintState {
         let state = &mut *self.state.0.borrow_mut();
         state.reset = false;
+        // A hidden or collapsed list keeps the request for when it is shown.
+        if self.style.display != Some(crate::Display::None) && bounds.size.height > px(0.) {
+            ListState::repeat_reveal(state, bounds.size.height);
+        }
 
         let mut style = Style::default();
         style.refine(&self.style);
@@ -1651,6 +1727,12 @@ impl Element for List {
     ) {
         let current_view = window.current_view();
 
+        if let Some(cursor) = self.style.mouse_cursor
+            && !cx.has_active_drag()
+        {
+            window.set_cursor_style(cursor, &prepaint.hitbox);
+        }
+
         // Register the scroll listener before painting children so that, in
         // the bubble phase (which runs in reverse registration order),
         // children's scroll-wheel handlers run first and can stop propagation
@@ -1685,6 +1767,17 @@ impl Element for List {
 /// room for earlier rows; positive values consume at most the top padding.
 fn reveal_offset(item_height: Pixels, viewport_height: Pixels, padding: &Edges<Pixels>) -> Pixels {
     (padding.top + item_height + padding.bottom - viewport_height).min(padding.top)
+}
+
+impl ListLayout {
+    /// The height of the rows that follow each other from the first one of the list.
+    fn height_from_start(&self) -> Pixels {
+        self.item_layouts
+            .iter()
+            .enumerate()
+            .take_while(|(ix, item)| *ix == item.index)
+            .fold(px(0.), |height, (_, item)| height + item.size.height)
+    }
 }
 
 impl Styled for List {

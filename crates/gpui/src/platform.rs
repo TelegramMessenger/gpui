@@ -2543,7 +2543,26 @@ impl PlatformInputHandler {
             .flatten()
     }
 
+    /// Types characters that wait for the rest of a multi-key binding, so that
+    /// new text goes after them.
+    fn type_waiting_text(&mut self) {
+        self.cx
+            .update(|window, cx| {
+                if !self.handler.accepts_text_input(window, cx) {
+                    return;
+                }
+                let text = window.take_waiting_text(cx);
+                if !text.is_empty() {
+                    self.handler.replace_text_in_range(None, &text, window, cx);
+                }
+            })
+            .ok();
+    }
+
     pub fn replace_text_in_range(&mut self, replacement_range: Option<Range<usize>>, text: &str) {
+        if replacement_range.is_none() && !text.is_empty() {
+            self.type_waiting_text();
+        }
         self.cx
             .update(|window, cx| {
                 hide_cursor_for_text_input(text, cx);
@@ -2567,6 +2586,9 @@ impl PlatformInputHandler {
         new_text: &str,
         new_selected_range: Option<Range<usize>>,
     ) {
+        if range_utf16.is_none() && !new_text.is_empty() {
+            self.type_waiting_text();
+        }
         self.cx
             .update(|window, cx| {
                 hide_cursor_for_text_input(new_text, cx);

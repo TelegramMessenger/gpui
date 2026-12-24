@@ -314,6 +314,10 @@ pub(crate) struct X11WindowState {
     /// outlive the window, which a display mode switch relies on.
     renderer: Option<WgpuRenderer>,
     display: Rc<dyn PlatformDisplay>,
+    /// The size of a window that the user can't resize, and the scale factor of its limits.
+    fixed_size: Option<(Size<Pixels>, f32)>,
+    /// Whether the window was neither maximized nor fullscreen when `fix_size_if_restored` last ran.
+    was_restored: bool,
     input_handler: Option<PlatformInputHandler>,
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
@@ -819,6 +823,15 @@ impl X11WindowState {
                 size_hints.min_size = Some(min_size_hint(size, scale_factor));
             }
             size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
+            let fixed_size = (!params.is_resizable).then_some(bounds.size);
+            // Window managers may refuse to maximize a window that has a fixed size.
+            if let Some(size) = fixed_size
+                && matches!(params.window_bounds, WindowBounds::Windowed(_))
+            {
+                let size = X11WindowStatePtr::size_limit(size);
+                size_hints.min_size = Some(size);
+                size_hints.max_size = Some(size);
+            }
             check_reply(
                 || {
                     format!(
@@ -863,6 +876,8 @@ impl X11WindowState {
                 client,
                 executor,
                 display,
+                fixed_size: fixed_size.map(|size| (size.to_pixels(scale_factor), scale_factor)),
+                was_restored: true,
                 x_root_window: visual_set.root,
                 x_screen_index,
                 visual_id: visual.id,
@@ -1168,6 +1183,7 @@ impl X11WindowStatePtr {
 
         // Maximized changes without a geometry change get no ConfigureNotify, so report them as a move.
         let maximized_changed = state.wm_state.is_maximized() != was_maximized;
+        self.fix_size_if_restored(&mut state);
         drop(state);
         if maximized_changed {
             let callback = self.callbacks.borrow_mut().moved.take();
@@ -1178,6 +1194,69 @@ impl X11WindowStatePtr {
         }
 
         Ok(())
+    }
+
+    /// Fixes the size of a window that the user can't resize once it is no longer maximized
+    /// or fullscreen.
+    fn fix_size_if_restored(&self, state: &mut X11WindowState) {
+        let restored = !state.wm_state.fullscreen && !state.wm_state.is_maximized();
+        if restored
+            && !state.was_restored
+            && let Some((size, _)) = state.fixed_size
+        {
+            self.fix_size(state, size);
+        }
+        state.was_restored = restored;
+    }
+
+    /// Lets the window manager give a window that the user can't resize only this size.
+    fn fix_size(&self, state: &mut X11WindowState, size: Size<Pixels>) {
+        if state.fixed_size.is_some() {
+            state.fixed_size = Some((size, state.scale_factor));
+            self.set_only_size(Some(size.to_device_pixels(state.scale_factor)));
+        }
+    }
+
+    /// Keeps the logical size of a window that the user can't resize when the scale factor
+    /// changes. Its old limits would keep the window manager from resizing it.
+    fn fix_size_after_scale_change(&self) {
+        let mut state = self.state.borrow_mut();
+        let Some((size, fixed_with)) = state.fixed_size else {
+            return;
+        };
+        if fixed_with == state.scale_factor || !state.was_restored {
+            return;
+        }
+        self.fix_size(&mut state, size);
+        let (width, height) = Self::size_limit(size.to_device_pixels(state.scale_factor));
+        let size = xproto::ConfigureWindowAux::new()
+            .width(width as u32)
+            .height(height as u32);
+        check_reply(
+            || "X11 ConfigureWindow failed after a change of the scale factor.",
+            self.xcb.configure_window(self.x_window, &size),
+        )
+        .log_err();
+    }
+
+    fn size_limit(size: Size<DevicePixels>) -> (i32, i32) {
+        (size.width.0.max(1), size.height.0.max(1))
+    }
+
+    /// Lets the window have only this size, or any size.
+    fn set_only_size(&self, size: Option<Size<DevicePixels>>) {
+        maybe!({
+            let mut size_hints = WmSizeHints::get_normal_hints(&self.xcb, self.x_window)?
+                .reply()?
+                .unwrap_or_default();
+            size_hints.min_size = size.map(Self::size_limit);
+            size_hints.max_size = size_hints.min_size;
+            check_reply(
+                || "X11 change of WM_NORMAL_HINTS failed.",
+                size_hints.set_normal_hints(&self.xcb, self.x_window),
+            )
+        })
+        .log_err();
     }
 
     pub(crate) fn add_child(&self, child: xproto::Window) {
@@ -1364,6 +1443,7 @@ impl X11WindowStatePtr {
             let state = self.state.borrow();
             (state.content_size(), state.scale_factor)
         };
+        self.fix_size_after_scale_change();
         let callback = self.callbacks.borrow_mut().resize.take();
         if let Some(mut fun) = callback {
             fun(content_size, scale_factor);
@@ -1489,8 +1569,13 @@ impl PlatformWindow for X11Window {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let state = self.0.state.borrow();
+        let mut state = self.0.state.borrow_mut();
+        if state.wm_state.fullscreen || state.wm_state.is_maximized() {
+            return;
+        }
+        self.0.fix_size(&mut state, size);
         let size = size.to_device_pixels(state.scale_factor);
+        drop(state);
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
 
@@ -1529,6 +1614,7 @@ impl PlatformWindow for X11Window {
                 state.atoms._NET_MOVERESIZE_WINDOW,
             )
         };
+        self.0.fix_size(&mut self.0.state.borrow_mut(), bounds.size);
 
         // Prefer `_NET_MOVERESIZE_WINDOW` with `StaticGravity` (10) for mapped,
         // WM-managed windows so EWMH reparenting window managers interpret
@@ -1810,6 +1896,10 @@ impl PlatformWindow for X11Window {
 
     fn toggle_fullscreen(&self) {
         let state = self.0.state.borrow();
+        // Window managers may refuse fullscreen to a window that has a fixed size.
+        if state.fixed_size.is_some() && !state.wm_state.fullscreen {
+            self.0.set_only_size(None);
+        }
         self.set_wm_hints(
             || "X11 SendEvent to fullscreen a window failed.",
             WmHintPropertyState::Toggle,

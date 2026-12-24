@@ -8,6 +8,7 @@ use gpui::{
 
 mod capture;
 pub(crate) mod ime;
+mod named_keys;
 
 #[derive(Debug, PartialEq)]
 enum Event {

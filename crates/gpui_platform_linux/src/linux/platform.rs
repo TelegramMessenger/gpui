@@ -78,7 +78,7 @@ pub(crate) enum SystemPowerEvent {
 }
 
 pub(crate) type LinuxTextSystem = cfg_select! {
-    any(feature = "wayland", feature = "x11") => crate::linux::CosmicTextSystem,
+    any(feature = "wayland", feature = "x11") => crate::linux::BackgroundTextSystem,
     _ => gpui::NoopTextSystem,
 };
 
