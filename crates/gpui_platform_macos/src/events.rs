@@ -504,6 +504,10 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
         }
     };
 
+    if first_char == Some(SPACE_KEY) && alt && !control && !command && !function {
+        key_char = native_event.characters().map(|text| text.to_string());
+    }
+
     Keystroke {
         modifiers: Modifiers {
             control,
@@ -873,5 +877,27 @@ mod tests {
         });
 
         assert_eq!(equivalents, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
+    fn option_space_keeps_the_character_from_appkit() {
+        use NSEventModifierFlags as Flags;
+        use objc2_foundation::{NSPoint, NSString};
+
+        for (flags, text) in [
+            (Flags::Option, "\u{a0}"),
+            (Flags::Option | Flags::Shift, "\u{a0}"),
+            (Flags::Option, " "),
+        ] {
+            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown, NSPoint::new(0., 0.), flags, 0., 0, None,
+                &NSString::from_str(text), &NSString::from_str(" "), true, 49,
+            ).unwrap();
+            let stroke = parse_keystroke(&event);
+            assert_eq!(stroke.key, "space");
+            assert!(stroke.modifiers.alt);
+            assert_eq!(stroke.modifiers.shift, flags.contains(Flags::Shift));
+            assert_eq!(stroke.key_char.as_deref(), Some(text));
+        }
     }
 }

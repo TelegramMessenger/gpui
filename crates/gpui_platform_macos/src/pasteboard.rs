@@ -154,6 +154,10 @@ impl Pasteboard {
                 }
             });
 
+        let mut text = text;
+        if metadata.is_none() && text.starts_with('\u{feff}') {
+            text.remove(0);
+        }
         Some(ClipboardEntry::String(ClipboardString { text, metadata }))
     }
 
@@ -179,9 +183,7 @@ impl Pasteboard {
                 ClipboardEntry::String(string) => {
                     if let Some(combined) = &mut text {
                         combined.text.push_str(&string.text);
-                        if combined.metadata.is_none() {
-                            combined.metadata = string.metadata;
-                        }
+                        combined.metadata = None;
                     } else {
                         text = Some(string);
                     }
@@ -363,6 +365,29 @@ mod tests {
     }
 
     #[test]
+    fn joined_text_does_not_inherit_one_fragments_metadata() {
+        let clipboard = TestPasteboard::unique();
+        for marked in 0..3 {
+            let entries = ["☕ ", "hello", "!"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    let mut part = ClipboardString::new(text.into());
+                    if index == marked {
+                        part = part.with_json_metadata(vec![0, text.len()]);
+                    }
+                    ClipboardEntry::String(part)
+                })
+                .collect();
+            clipboard.write(ClipboardItem { entries });
+            assert_eq!(
+                clipboard.read(),
+                Some(ClipboardItem::new_string("☕ hello!".into()))
+            );
+        }
+    }
+
+    #[test]
     fn image_and_text_replace_each_other() {
         let clipboard = TestPasteboard::unique();
         let image = Image::from_bytes(
@@ -410,6 +435,32 @@ mod tests {
         };
         clipboard.write(item.clone());
         assert_eq!(clipboard.read(), Some(item));
+    }
+
+    #[test]
+    fn plain_text_matches_appkit_at_a_utf8_byte_order_mark() {
+        let board = TestPasteboard::unique();
+        let kind = NSString::from_str("public.utf8-plain-text");
+        for text in [
+            "\u{feff}https://t.me/telegram",
+            "\u{feff}ёж 🦀",
+            "a\u{feff}b",
+            "\u{feff}\u{feff}x",
+        ] {
+            board.0.inner.clearContents();
+            let bytes = NSData::with_bytes(text.as_bytes());
+            assert!(board.0.inner.setData_forType(Some(&bytes), &kind));
+            let native = board.0.inner.stringForType(&kind).unwrap().to_string();
+            assert_eq!(board.read().unwrap().text(), Some(native));
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_shift_gpui_metadata() {
+        let board = TestPasteboard::unique();
+        let item = ClipboardItem::new_string_with_json_metadata("\u{feff}two".into(), vec![3, 4]);
+        board.write(item.clone());
+        assert_eq!(board.read(), Some(item));
     }
 
     #[test]
