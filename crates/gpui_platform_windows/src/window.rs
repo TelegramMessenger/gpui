@@ -358,8 +358,7 @@ impl WindowsWindowState {
 
     /// Windows ignores `SetWindowPos` while a window is minimized, so set the
     /// position that the window returns to.
-    fn place_minimized(&self, frame: Bounds<DevicePixels>) -> Result<()> {
-        let rect = self.window_rect_for_frame(frame);
+    fn place_minimized(&self, rect: RECT) -> Result<()> {
         // SAFETY: MonitorFromRect reads the rect only for the duration of the call.
         let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
         let info = get_monitor_info(monitor)?.monitorInfo;
@@ -778,7 +777,8 @@ impl WindowsWindowInner {
                         this.state.place_maximized(display.handle).log_err();
                     // SAFETY: This task runs on the owning thread of the live window.
                     } else if unsafe { IsIconic(this.hwnd) }.as_bool() {
-                        this.state.place_minimized(frame.bounds).log_err();
+                        let rect = this.state.window_rect_for_frame(frame.bounds);
+                        this.state.place_minimized(rect).log_err();
                     } else {
                         this.state.place_frame(frame.bounds, SWP_FRAMECHANGED);
                     }
@@ -1327,6 +1327,17 @@ impl PlatformWindow for WindowsWindow {
                 }
                 let size = size.to_device_pixels(this.state.scale_factor.get());
                 let (left, top, right, bottom) = this.state.border_offset.sides();
+                // SAFETY: The window is alive on its owner thread.
+                if unsafe { IsIconic(this.hwnd) }.as_bool() {
+                    // A window that was maximized before is maximized again.
+                    if this.state.restore.get().is_none() {
+                        let mut rect = this.state.window_rect_for_frame(this.state.frame.get());
+                        rect.right = rect.left + size.width.0 + left + right;
+                        rect.bottom = rect.top + size.height.0 + top + bottom;
+                        this.state.place_minimized(rect).log_err();
+                    }
+                    return;
+                }
                 // SAFETY: The window is still alive and this task runs on its UI thread.
                 unsafe {
                     SetWindowPos(
@@ -5583,6 +5594,54 @@ pub(crate) mod tests {
         )?;
         assert_eq!(fullscreen.1, fullscreen.0, "fullscreen");
         assert_eq!(maximized.1, maximized.0, "maximized");
+        Ok(())
+    }
+
+    #[test]
+    fn a_minimized_window_returns_in_the_size_it_was_given() -> anyhow::Result<()> {
+        use super::{IsIconic, SW_RESTORE, SW_SHOWMINNOACTIVE, ShowWindow};
+
+        let _desktop = private_desktop()?;
+        for maximized in [false, true] {
+            let requested = size(px(520.), px(360.));
+            let (before, minimized, after, scale) = inspect_window(
+                gpui::WindowBounds::Windowed,
+                None,
+                async move |cx, hwnd, _| {
+                    let _ = visible_frame(hwnd);
+                    if maximized {
+                        maximize(hwnd);
+                    }
+                    let state = |cx: &mut gpui::AsyncWindowContext| {
+                        let viewport = cx.update(|window, _| window.viewport_size()).unwrap();
+                        (super::visible_frame_rect(hwnd).unwrap(), viewport)
+                    };
+                    let before = state(cx);
+                    // SAFETY: The test owns this live HWND on its private desktop.
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+                    update_and_wait(cx, |window| window.resize(requested)).await;
+                    // SAFETY: The test owns this live HWND on its private desktop.
+                    let minimized = unsafe {
+                        let minimized = IsIconic(hwnd).as_bool();
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        minimized
+                    };
+                    cx.foreground_executor().spawn(async {}).await;
+                    let scale = cx.update(|window, _| window.scale_factor()).unwrap();
+                    (before, minimized, state(cx), scale)
+                },
+            )?;
+            assert!(minimized, "resizing showed the window");
+            if maximized {
+                assert_eq!(after, before, "maximized");
+            } else {
+                assert_eq!((after.0.left, after.0.top), (before.0.left, before.0.top));
+                assert_eq!(
+                    after.1.to_device_pixels(scale),
+                    requested.to_device_pixels(scale)
+                );
+            }
+        }
         Ok(())
     }
 

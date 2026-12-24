@@ -5,9 +5,12 @@ use windows::{
     Win32::{
         Graphics::Imaging::{
             CLSID_WICImagingFactory, GUID_ContainerFormatGif, GUID_ContainerFormatPng,
-            GUID_WICPixelFormat32bppBGRA, IWICImagingFactory, IWICMetadataQueryReader,
-            IWICPixelFormatInfo, WICBitmapEncoderNoCache, WICConvertBitmapSource,
-            WICDecodeMetadataCacheOnDemand,
+            GUID_WICPixelFormat32bppBGRA, IWICBitmapFrameDecode, IWICBitmapSource,
+            IWICImagingFactory, IWICMetadataQueryReader, IWICPixelFormatInfo, WICBitmapCacheOnLoad,
+            WICBitmapEncoderNoCache, WICBitmapTransformFlipHorizontal,
+            WICBitmapTransformFlipVertical, WICBitmapTransformOptions, WICBitmapTransformRotate0,
+            WICBitmapTransformRotate90, WICBitmapTransformRotate180, WICBitmapTransformRotate270,
+            WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
         },
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, StructuredStorage::PROPVARIANT},
         UI::Shell::{IStream_Read, IStream_Reset, IStream_Size, SHCreateMemStream},
@@ -64,6 +67,10 @@ pub(crate) fn decode_first_frame(bytes: &[u8], limits: ImageDecodeLimits) -> Res
             "clipboard image exceeds the decode limit"
         );
 
+        let transform = orientation(&frame);
+        if transform.0 & WICBitmapTransformRotate90.0 != 0 {
+            (width, height) = (height, width);
+        }
         let (canvas_width, canvas_height, left, top) = if gif {
             let screen = decoder.GetMetadataQueryReader()?;
             let descriptor = frame.GetMetadataQueryReader()?;
@@ -89,7 +96,10 @@ pub(crate) fn decode_first_frame(bytes: &[u8], limits: ImageDecodeLimits) -> Res
             "clipboard canvas exceeds the decode limit"
         );
 
-        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame)?;
+        let mut source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame)?;
+        if transform != WICBitmapTransformRotate0 {
+            source = transformed(&factory, &source, transform)?;
+        }
         // The validated frame fits in the transparent canvas from (left, top) through its
         // final row.
         let mut bgra = vec![0; u32::try_from(area * 4)? as usize];
@@ -101,6 +111,49 @@ pub(crate) fn decode_first_frame(bytes: &[u8], limits: ImageDecodeLimits) -> Res
             height: canvas_height,
             bgra,
         })
+    }
+}
+
+/// How to turn the stored pixels the way the image is shown. Cameras and phones save photos as the
+/// sensor sees them and only note how they were held.
+fn orientation(frame: &IWICBitmapFrameDecode) -> WICBitmapTransformOptions {
+    // SAFETY: The query is a static, null-terminated string, and the initialized output is
+    // cleared by PROPVARIANT's destructor.
+    let value = unsafe {
+        frame.GetMetadataQueryReader().and_then(|reader| {
+            let mut value = PROPVARIANT::default();
+            reader.GetMetadataByName(w!("System.Photo.Orientation"), &mut value)?;
+            u16::try_from(&value)
+        })
+    };
+    // WIC flips before it rotates.
+    let flipped = |rotation: WICBitmapTransformOptions| {
+        WICBitmapTransformOptions(rotation.0 | WICBitmapTransformFlipHorizontal.0)
+    };
+    match value {
+        Ok(2) => WICBitmapTransformFlipHorizontal,
+        Ok(3) => WICBitmapTransformRotate180,
+        Ok(4) => WICBitmapTransformFlipVertical,
+        Ok(5) => flipped(WICBitmapTransformRotate270),
+        Ok(6) => WICBitmapTransformRotate90,
+        Ok(7) => flipped(WICBitmapTransformRotate90),
+        Ok(8) => WICBitmapTransformRotate270,
+        _ => WICBitmapTransformRotate0,
+    }
+}
+
+fn transformed(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmapSource,
+    transform: WICBitmapTransformOptions,
+) -> Result<IWICBitmapSource> {
+    // SAFETY: The objects belong to the calling apartment, and each one holds its source.
+    unsafe {
+        // A rotation reads columns, for which a JPEG would be decoded over and over.
+        let pixels = factory.CreateBitmapFromSource(source, WICBitmapCacheOnLoad)?;
+        let rotator = factory.CreateBitmapFlipRotator()?;
+        rotator.Initialize(&pixels, transform)?;
+        Ok(rotator.cast()?)
     }
 }
 

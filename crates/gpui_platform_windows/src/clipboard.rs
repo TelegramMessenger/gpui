@@ -1150,6 +1150,51 @@ mod tests {
     }
 
     #[test]
+    fn copied_photos_are_pasted_the_way_they_are_shown() {
+        use image::ImageDecoder as _;
+
+        let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
+        let photo = include_bytes!("../../gpui/examples/image/exif-orientation-rotate-180.jpg");
+        // The entry with the tag, its type and its count, before the value.
+        let entry = [0x01, 0x12, 0, 3, 0, 0, 0, 1, 0];
+        let value = photo.windows(entry.len()).position(|bytes| bytes == entry);
+        let value = value.unwrap() + entry.len();
+        for orientation in 1..=8 {
+            let mut photo = photo.to_vec();
+            photo[value] = orientation;
+            let mut decoder =
+                image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(&photo)).unwrap();
+            let shown = decoder.orientation().unwrap();
+            assert_eq!(shown.to_exif(), orientation);
+            let mut expected = image::DynamicImage::from_decoder(decoder).unwrap();
+            expected.apply_orientation(shown);
+            let expected = expected.into_rgb8();
+
+            let item = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::JPEG, photo));
+            let formats = image_fallbacks(&item);
+            let [(_, png), (_, dib)] = formats.as_slice() else {
+                panic!("expected a PNG and a bitmap");
+            };
+            let bmp = convert_dib_to_bmp(dib).unwrap();
+            for (format, bytes) in [
+                (image::ImageFormat::Png, png),
+                (image::ImageFormat::Bmp, &bmp),
+            ] {
+                let pasted = image::load_from_memory_with_format(bytes, format).unwrap();
+                let pasted = pasted.into_rgb8();
+                assert_eq!(pasted.dimensions(), expected.dimensions());
+                // The two JPEG decoders round differently.
+                let difference = pasted.iter().zip(expected.iter());
+                let difference = difference.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(
+                    difference <= 8,
+                    "{format:?} with orientation {orientation} is off by {difference}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn clipboard_png_never_replaces_an_explicit_png() {
         let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
         let item = ClipboardItem {
