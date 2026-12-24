@@ -10,7 +10,13 @@ use objc2_metal::{
     MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use parking_lot::Mutex;
-use std::{borrow::Cow, cell::RefCell, ptr::NonNull, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    mem,
+    ptr::NonNull,
+    sync::Arc,
+};
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(1024),
@@ -29,6 +35,9 @@ const SMALL_IMAGE_SIDE: i32 = 64;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 // Etagere folds gaps of this width or less into the last allocation on a shelf.
 const ITEM_SPLIT_THRESHOLD: i32 = 8;
+/// Enough for the pictures of a few videos that play at once.
+const MAX_SPARE_TEXTURES: usize = 4;
+const MAX_SPARE_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
 
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
@@ -66,6 +75,8 @@ impl MetalAtlas {
             in_flight_frames: Arc::default(),
             oldest_at_last_reclaim: None,
             pending_deallocations: Vec::new(),
+            spare_textures: Vec::new(),
+            large_images_since_frame: Vec::new(),
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         MetalAtlas {
@@ -90,6 +101,7 @@ impl MetalAtlas {
             frame,
         };
         backend.reclaim_tiles(Some(oldest));
+        backend.trim_spare_textures();
         guard
     }
 
@@ -110,6 +122,17 @@ impl MetalAtlas {
                 .clone(),
         )
     }
+
+    /// Returns a texture for a scene that keeps it, so that no later image takes it over.
+    pub(crate) fn metal_texture_to_keep(
+        &self,
+        id: AtlasTextureId,
+    ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let state = self.state.borrow();
+        let texture = state.backend.texture(id)?;
+        texture.is_kept_by_scene.set(true);
+        Some(texture.metal_texture.clone())
+    }
 }
 
 struct PendingTileDeallocation {
@@ -117,6 +140,28 @@ struct PendingTileDeallocation {
     texture_id: AtlasTextureId,
     texture_generation: u64,
     tile_id: TileId,
+}
+
+/// The texture of a large image that was released. A video releases its last picture and adds one of
+/// the same size for every frame, and new memory for it costs more time than the copy.
+struct SpareTexture {
+    metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    byte_size: usize,
+    /// The last frame that may read the texture on the GPU.
+    required_frame: Option<u64>,
+}
+
+impl SpareTexture {
+    fn is_read(&self, oldest_frame: Option<u64>) -> bool {
+        oldest_frame
+            .zip(self.required_frame)
+            .is_some_and(|(oldest, required)| oldest <= required)
+    }
+
+    fn has_size(&self, size: Size<DevicePixels>) -> bool {
+        self.metal_texture.width() == size.width.0 as usize
+            && self.metal_texture.height() == size.height.0 as usize
+    }
 }
 
 struct MetalAtlasTextures {
@@ -129,6 +174,9 @@ struct MetalAtlasTextures {
     in_flight_frames: Arc<Mutex<Vec<u64>>>,
     oldest_at_last_reclaim: Option<u64>,
     pending_deallocations: Vec<PendingTileDeallocation>,
+    spare_textures: Vec<SpareTexture>,
+    /// The sizes of the images with a texture of their own that were added since the last frame.
+    large_images_since_frame: Vec<Size<DevicePixels>>,
 }
 
 impl PlatformAtlas for MetalAtlas {
@@ -221,8 +269,11 @@ impl AtlasBackend for MetalAtlasTextures {
                     entry.texture_id != id || entry.texture_generation != texture.generation
                 });
             }
-            *texture_slot = None;
+            let texture = texture_slot.take();
             textures.free_list.push(id.index as usize);
+            if let Some(texture) = texture {
+                self.spare(texture);
+            }
             return;
         }
 
@@ -246,6 +297,56 @@ impl AtlasBackend for MetalAtlasTextures {
 }
 
 impl MetalAtlasTextures {
+    /// Keeps the texture of a released image for the next one of its size.
+    fn spare(&mut self, texture: MetalAtlasTexture) {
+        let spare_bytes: usize = self
+            .spare_textures
+            .iter()
+            .map(|spare| spare.byte_size)
+            .sum();
+        if self.supports_shared_storage
+            && texture.is_large_image()
+            && !texture.is_kept_by_scene.get()
+            && self.spare_textures.len() < MAX_SPARE_TEXTURES
+            && spare_bytes.saturating_add(texture.byte_size) <= MAX_SPARE_TEXTURE_BYTES
+        {
+            self.spare_textures.push(SpareTexture {
+                required_frame: self.in_flight_frames.lock().last().copied(),
+                byte_size: texture.byte_size,
+                metal_texture: texture.metal_texture,
+            });
+        }
+    }
+
+    /// Takes a texture that the GPU doesn't read anymore.
+    fn take_spare_texture(
+        &mut self,
+        size: Size<DevicePixels>,
+    ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let oldest = self.in_flight_frames.lock().first().copied();
+        let index = self
+            .spare_textures
+            .iter()
+            .position(|spare| spare.has_size(size) && !spare.is_read(oldest))?;
+        Some(self.spare_textures.remove(index).metal_texture)
+    }
+
+    /// Expects as many new images as were added since the last frame, and frees the other spare
+    /// textures. So nothing is kept once a video stops or changes its size.
+    fn trim_spare_textures(&mut self) {
+        let oldest = self.in_flight_frames.lock().first().copied();
+        let added = mem::take(&mut self.large_images_since_frame);
+        let mut expected = added.clone();
+        self.spare_textures.retain(|spare| {
+            if spare.is_read(oldest) {
+                // The GPU keeps its memory anyway.
+                return added.iter().any(|&size| spare.has_size(size));
+            }
+            let index = expected.iter().position(|&size| spare.has_size(size));
+            index.map(|index| expected.swap_remove(index)).is_some()
+        });
+    }
+
     fn reclaim_tiles(&mut self, oldest: Option<u64>) {
         if self.oldest_at_last_reclaim == oldest {
             return;
@@ -416,18 +517,32 @@ impl MetalAtlasTextures {
         } else {
             MTLStorageMode::Managed
         });
-        let metal_texture = if is_image && !dedicated && self.supports_shared_storage {
-            linear_texture(
-                &self.device,
-                &texture_descriptor,
-                size.width.0 as usize * bytes_per_pixel,
-            )
+        let metal_texture = if is_image && self.supports_shared_storage {
+            let spare = if dedicated && kind == AtlasTextureKind::Polychrome {
+                self.large_images_since_frame.push(size);
+                self.take_spare_texture(size)
+            } else {
+                None
+            };
+            spare.or_else(|| {
+                linear_texture(
+                    &self.device,
+                    &texture_descriptor,
+                    size.width.0 as usize * bytes_per_pixel,
+                )
+            })
         } else {
-            self.device.newTextureWithDescriptor(&texture_descriptor)
+            None
         }
+        .or_else(|| self.device.newTextureWithDescriptor(&texture_descriptor))
         .context("allocating atlas texture")?;
         let byte_size = metal_texture.allocatedSize().max(pixel_bytes);
 
+        let texture_list = match kind {
+            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::Subpixel => unreachable!(),
+        };
         let index = texture_list.free_list.pop().unwrap_or_else(|| {
             let index = texture_list.textures.len();
             texture_list.textures.push(None);
@@ -449,6 +564,7 @@ impl MetalAtlasTextures {
             allocator: AtlasAllocator::new(size_to_etagere(size)),
             image_grid: None,
             metal_texture,
+            is_kept_by_scene: Cell::new(false),
             live_atlas_keys: 0,
             allocated_tiles: 0,
         };
@@ -475,10 +591,12 @@ fn linear_texture(
 ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
     let alignment = device.minimumLinearTextureAlignmentForPixelFormat(descriptor.pixelFormat());
     let row_bytes = row_bytes.next_multiple_of(alignment);
-    let buffer = device.newBufferWithLength_options(
-        row_bytes * descriptor.height(),
-        MTLResourceOptions::StorageModeShared,
-    )?;
+    let byte_size = row_bytes * descriptor.height();
+    if byte_size > device.maxBufferLength() {
+        return None;
+    }
+    let buffer =
+        device.newBufferWithLength_options(byte_size, MTLResourceOptions::StorageModeShared)?;
     buffer.newTextureWithDescriptor_offset_bytesPerRow(descriptor, 0, row_bytes)
 }
 
@@ -491,11 +609,16 @@ struct MetalAtlasTexture {
     allocator: AtlasAllocator,
     image_grid: Option<(Size<DevicePixels>, etagere::Size)>,
     metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    is_kept_by_scene: Cell<bool>,
     live_atlas_keys: u32,
     allocated_tiles: u32,
 }
 
 impl MetalAtlasTexture {
+    fn is_large_image(&self) -> bool {
+        self.dedicated && self.is_image && self.id.kind == AtlasTextureKind::Polychrome
+    }
+
     fn page_for_grid(&self, size: Size<DevicePixels>) -> Option<Size<DevicePixels>> {
         let (tile, cell) = self.image_grid?;
         if tile != size || tile.width.0 <= ITEM_SPLIT_THRESHOLD {
@@ -1118,6 +1241,177 @@ mod tests {
             .filter(|slot| slot.is_some())
             .count();
         assert_eq!(live_polychrome_textures, 1);
+    }
+
+    /// The textures of the atlas are only used on Macs and devices with an Apple GPU.
+    fn shares_storage(atlas: &MetalAtlas) -> bool {
+        atlas.state.borrow().backend.supports_shared_storage
+    }
+
+    fn spare_sizes(atlas: &MetalAtlas) -> Vec<(usize, usize)> {
+        let state = atlas.state.borrow();
+        let spares = state.backend.spare_textures.iter();
+        spares
+            .map(|spare| (spare.metal_texture.width(), spare.metal_texture.height()))
+            .collect()
+    }
+
+    fn picture_texture(
+        atlas: &MetalAtlas,
+        image_id: usize,
+        (width, height): (i32, i32),
+    ) -> Retained<ProtocolObject<dyn MTLTexture>> {
+        let extent = size(DevicePixels(width), DevicePixels(height));
+        let tile = insert_tile(atlas, make_image_key(image_id, 0), extent);
+        atlas.metal_texture(tile.texture_id).unwrap()
+    }
+
+    #[test]
+    fn a_video_picture_takes_over_a_texture_that_no_frame_reads() {
+        let atlas = create_atlas();
+        if !shares_storage(&atlas) {
+            return;
+        }
+        let video = (1280, 720);
+        let mut shown = picture_texture(&atlas, 0, video);
+        drop(atlas.begin_frame());
+        for ix in 1..4 {
+            atlas.remove(&make_image_key(ix - 1, 0));
+            let next = picture_texture(&atlas, ix, video);
+            assert!(std::ptr::eq(&*next, &*shown));
+            shown = next;
+            drop(atlas.begin_frame());
+        }
+
+        // The GPU is one frame behind now, so two textures take turns.
+        let mut frame = atlas.begin_frame();
+        atlas.remove(&make_image_key(3, 0));
+        let mut last = shown;
+        shown = picture_texture(&atlas, 4, video);
+        assert!(!std::ptr::eq(&*shown, &*last));
+        for ix in 5..9 {
+            let next_frame = atlas.begin_frame();
+            drop(mem::replace(&mut frame, next_frame));
+            atlas.remove(&make_image_key(ix - 1, 0));
+            let next = picture_texture(&atlas, ix, video);
+            assert!(std::ptr::eq(&*next, &*last));
+            last = mem::replace(&mut shown, next);
+        }
+
+        // Both frames may read the picture, so the end of the first one doesn't release it.
+        let next_frame = atlas.begin_frame();
+        atlas.remove(&make_image_key(8, 0));
+        drop(frame);
+        for ix in 9..11 {
+            let next = picture_texture(&atlas, ix, video);
+            assert!(!std::ptr::eq(&*next, &*shown));
+        }
+        drop(next_frame);
+    }
+
+    #[test]
+    fn textures_are_freed_when_a_video_stops_or_changes_its_size() {
+        let atlas = create_atlas();
+        if !shares_storage(&atlas) {
+            return;
+        }
+        let small = (1280, 720);
+        // The video stops.
+        picture_texture(&atlas, 0, small);
+        drop(atlas.begin_frame());
+        atlas.remove(&make_image_key(0, 0));
+        assert_eq!(spare_sizes(&atlas), [(1280, 720)]);
+        drop(atlas.begin_frame());
+        assert!(spare_sizes(&atlas).is_empty());
+
+        // It gets another size.
+        picture_texture(&atlas, 1, small);
+        drop(atlas.begin_frame());
+        for (width, height) in [(1280, 800), (1920, 800), (1920, 1080)] {
+            atlas.remove(&make_image_key(1, 0));
+            let texture = picture_texture(&atlas, 1, (width, height));
+            let size = (texture.width(), texture.height());
+            assert_eq!(size, (width as usize, height as usize));
+            drop(atlas.begin_frame());
+            assert!(spare_sizes(&atlas).is_empty());
+        }
+
+        // It keeps its last picture while a frame was slow.
+        let slow_frame = atlas.begin_frame();
+        atlas.remove(&make_image_key(1, 0));
+        picture_texture(&atlas, 3, (1920, 1080));
+        drop(atlas.begin_frame());
+        assert_eq!(spare_sizes(&atlas), [(1920, 1080)]);
+        drop(atlas.begin_frame());
+        assert!(spare_sizes(&atlas).is_empty());
+        drop(slow_frame);
+    }
+
+    #[test]
+    fn few_textures_are_kept_and_only_those_of_large_images() {
+        let atlas = create_atlas();
+        if !shares_storage(&atlas) {
+            return;
+        }
+        for (extent, count) in [((800, 600), 4), ((2560, 1440), 2), ((4032, 3024), 0)] {
+            for ix in 0..6 {
+                picture_texture(&atlas, ix, extent);
+            }
+            for ix in 0..6 {
+                atlas.remove(&make_image_key(ix, 0));
+            }
+            assert_eq!(spare_sizes(&atlas).len(), count);
+            drop(atlas.begin_frame());
+            // The images were added since the frame before.
+            assert_eq!(spare_sizes(&atlas).len(), count);
+            drop(atlas.begin_frame());
+            assert!(spare_sizes(&atlas).is_empty());
+        }
+        // A page of small images can still have other tiles.
+        picture_texture(&atlas, 0, (300, 300));
+        atlas.remove(&make_image_key(0, 0));
+        assert!(spare_sizes(&atlas).is_empty());
+    }
+
+    #[test]
+    fn no_more_textures_are_kept_than_images_arrive_in_a_frame() {
+        let atlas = create_atlas();
+        if !shares_storage(&atlas) {
+            return;
+        }
+        let video = (1280, 720);
+        for ix in 0..4 {
+            picture_texture(&atlas, ix, video);
+        }
+        drop(atlas.begin_frame());
+        for ix in 0..3 {
+            atlas.remove(&make_image_key(ix, 0));
+        }
+        picture_texture(&atlas, 4, video);
+        assert_eq!(spare_sizes(&atlas).len(), 2);
+        drop(atlas.begin_frame());
+        assert_eq!(spare_sizes(&atlas).len(), 1);
+    }
+
+    #[test]
+    fn other_gpus_keep_their_texture_layout() {
+        let device = MTLCreateSystemDefaultDevice().expect("no Metal device available");
+        for supports_shared_storage in [false, true] {
+            if supports_shared_storage && !shares_storage(&create_atlas()) {
+                continue;
+            }
+            let atlas = MetalAtlas::new(device.clone(), supports_shared_storage);
+            let texture = picture_texture(&atlas, 0, (1280, 720));
+            assert_eq!(texture.buffer().is_some(), supports_shared_storage);
+            let mode = if supports_shared_storage {
+                MTLStorageMode::Shared
+            } else {
+                MTLStorageMode::Managed
+            };
+            assert_eq!(texture.storageMode(), mode);
+            atlas.remove(&make_image_key(0, 0));
+            assert_eq!(spare_sizes(&atlas).is_empty(), !supports_shared_storage);
+        }
     }
 
     fn create_atlas() -> MetalAtlas {

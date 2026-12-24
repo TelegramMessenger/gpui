@@ -2856,7 +2856,7 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::Point;
+    use gpui::{PlatformAtlas as _, Point};
     use objc2_core_foundation::{CFBoolean, CFDictionary, CFType};
     use objc2_core_video::{
         CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
@@ -2864,6 +2864,7 @@ mod tests {
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
         kCVPixelBufferMetalCompatibilityKey,
     };
+    use objc2_metal::MTLSharedEvent as _;
 
     #[test]
     fn pipelines_are_prepared_only_for_the_scene_being_encoded() -> Result<()> {
@@ -3514,20 +3515,21 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         )
     }
 
+    const COPY_SHADER: &str = "#include <metal_stdlib>
+        using namespace metal;
+        struct Point { float4 position [[position]]; float2 uv; };
+        vertex Point copy_vertex(uint i [[vertex_id]]) {
+          float2 uv = float2((i << 1) & 2, i & 2);
+          return {float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), uv};
+        }
+        fragment float4 copy_fragment(Point in [[stage_in]],
+                                      texture2d<float> source [[texture(0)]],
+                                      sampler smooth [[sampler(0)]]) {
+          return source.sample(smooth, in.uv);
+        }";
+
     #[test]
     fn offscreen_scenes_share_the_command_buffer_of_the_next_frame() -> Result<()> {
-        const SOURCE: &str = "#include <metal_stdlib>
-            using namespace metal;
-            struct Point { float4 position [[position]]; float2 uv; };
-            vertex Point copy_vertex(uint i [[vertex_id]]) {
-              float2 uv = float2((i << 1) & 2, i & 2);
-              return {float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), uv};
-            }
-            fragment float4 copy_fragment(Point in [[stage_in]],
-                                          texture2d<float> source [[texture(0)]],
-                                          sampler smooth [[sampler(0)]]) {
-              return source.sample(smooth, in.uv);
-            }";
         let mut renderer = MetalRenderer::new_headless(Default::default())?;
         let extent = size(DevicePixels(32), DevicePixels(32));
         for (color, expected) in [(gpui::red(), [255, 0, 0]), (gpui::blue(), [0, 0, 255])] {
@@ -3550,7 +3552,7 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             let mut frame = Scene::default();
             let bounds = Bounds::new(Default::default(), extent.map(|v| ScaledPixels(v.0 as f32)));
             let pass = gpui::CustomPass {
-                source: SOURCE,
+                source: COPY_SHADER,
                 vertex: "copy_vertex",
                 fragment: "copy_fragment",
                 bounds,
@@ -3913,6 +3915,175 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             command_buffer.waitUntilCompleted();
         }
         read_texture_to_image(texture, opaque).unwrap()
+    }
+
+    fn picture(width: i32, height: i32, seed: usize) -> (Size<DevicePixels>, Vec<u8>) {
+        let pixels = (0..width as usize * height as usize)
+            .flat_map(|ix| {
+                let color = ix.wrapping_mul(2_654_435_761).wrapping_add(seed * 977) >> 7;
+                [color as u8, (color >> 8) as u8, (color >> 16) as u8, 255]
+            })
+            .collect();
+        (size(DevicePixels(width), DevicePixels(height)), pixels)
+    }
+
+    fn picture_key(image_id: usize) -> gpui::AtlasKey {
+        gpui::AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(image_id),
+            frame_index: 0,
+        })
+    }
+
+    fn insert_picture(
+        renderer: &MetalRenderer,
+        image_id: usize,
+        (extent, pixels): &(Size<DevicePixels>, Vec<u8>),
+    ) -> gpui::AtlasTile {
+        renderer
+            .sprite_atlas
+            .get_or_insert_with(picture_key(image_id), &mut || {
+                Ok(Some((*extent, pixels.into())))
+            })
+            .unwrap()
+            .unwrap()
+    }
+
+    fn picture_scene(tile: gpui::AtlasTile, width: f32, height: f32) -> Scene {
+        let bounds = Bounds::new(
+            Point::default(),
+            size(ScaledPixels(width), ScaledPixels(height)),
+        );
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::PolychromeSprite {
+            order: Default::default(),
+            corner_curve: Default::default(),
+            pad: 0,
+            tile,
+            grayscale: Default::default(),
+            opacity: 1.,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Default::default(),
+        });
+        scene.finish();
+        scene
+    }
+
+    #[test]
+    fn a_picture_is_not_overwritten_while_a_frame_shows_it() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let extent = size(DevicePixels(640), DevicePixels(360));
+        let target = make_shared_test_target(&renderer, extent);
+        let texture = |renderer: &MetalRenderer, tile: gpui::AtlasTile| {
+            renderer
+                .sprite_atlas
+                .metal_texture(tile.texture_id)
+                .unwrap()
+        };
+        let pictures = [1, 2, 3].map(|seed| picture(640, 360, seed));
+
+        let first = insert_picture(&renderer, 1, &pictures[0]);
+        let first_texture = texture(&renderer, first);
+        let first_scene = picture_scene(first, 640., 360.);
+        let expected = renderer.render_scene_to_image(&first_scene, extent)?;
+
+        // The GPU is held up before this frame, which was already committed to it.
+        let event = renderer.device.newSharedEvent().unwrap();
+        let hold_up = renderer.command_queue.commandBuffer().unwrap();
+        hold_up.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), 1);
+        hold_up.commit();
+        let frame = renderer.render_frame(&first_scene, &target, extent)?;
+        frame.commit();
+        renderer.sprite_atlas.remove(&picture_key(1));
+        let second = insert_picture(&renderer, 2, &pictures[1]);
+        let second_texture = texture(&renderer, second);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let status_after_insert = frame.status();
+        event.setSignaledValue(1);
+        frame.waitUntilCompleted();
+        assert_ne!(status_after_insert, MTLCommandBufferStatus::Completed);
+        assert!(read_test_target(&renderer, &target, true) == expected);
+        assert!(!std::ptr::eq(&*second_texture, &*first_texture));
+
+        let second_scene = picture_scene(second, 640., 360.);
+        let shown = renderer.render_scene_to_image(&second_scene, extent)?;
+        assert!(shown != expected);
+        renderer.sprite_atlas.remove(&picture_key(2));
+        let third = insert_picture(&renderer, 3, &pictures[2]);
+        let third_texture = texture(&renderer, third);
+        if test_target_uses_shared_storage(&renderer) {
+            assert!(
+                std::ptr::eq(&*third_texture, &*first_texture)
+                    || std::ptr::eq(&*third_texture, &*second_texture)
+            );
+        }
+        let third_scene = picture_scene(third, 640., 360.);
+        let shown = renderer.render_scene_to_image(&third_scene, extent)?;
+        assert!(shown != expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_custom_pass_keeps_its_picture_after_the_image_is_removed() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let extent = size(DevicePixels(640), DevicePixels(360));
+        let pictures = [picture(640, 360, 1), picture(640, 360, 2)];
+        let mut images = Vec::new();
+        for replaced in [false, true] {
+            let tile = insert_picture(&renderer, 1, &pictures[0]);
+            let bounds = Bounds::new(Default::default(), extent.map(|v| ScaledPixels(v.0 as f32)));
+            let pass = gpui::CustomPass {
+                source: COPY_SHADER,
+                vertex: "copy_vertex",
+                fragment: "copy_fragment",
+                bounds,
+                content_mask: ContentMask { bounds },
+                uniforms: &[0.; 4],
+                vertices: &[],
+                vertex_count: 3,
+            };
+            let mut scene = Scene::default();
+            renderer.paint_tiles(&mut scene, pass, [&tile, &tile])?;
+            scene.finish();
+            if replaced {
+                renderer.sprite_atlas.remove(&picture_key(1));
+                insert_picture(&renderer, 2, &pictures[1]);
+            }
+            images.push(renderer.render_scene_to_image(&scene, extent)?);
+        }
+        assert!(images[0] == images[1]);
+        let other = insert_picture(&renderer, 2, &pictures[1]);
+        let shown = renderer.render_scene_to_image(&picture_scene(other, 640., 360.), extent)?;
+        assert!(images[0] != shown);
+        Ok(())
+    }
+
+    #[test]
+    fn pictures_look_the_same_in_any_texture_layout() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let atlases = [
+            Rc::new(MetalAtlas::new(renderer.device.clone(), false)),
+            renderer.sprite_atlas.clone(),
+        ];
+        let pictures = [(513, 3), (517, 41), (641, 359), (1023, 767), (3, 601)];
+        for (ix, (width, height)) in pictures.into_iter().enumerate() {
+            for (shown_width, shown_height) in [(width, height), (201, 113), (1100, 800)] {
+                let extent = size(DevicePixels(1100), DevicePixels(800));
+                let images = atlases.clone().map(|atlas| {
+                    renderer.sprite_atlas = atlas;
+                    // The second picture may take over the texture of the first one.
+                    insert_picture(&renderer, 0, &picture(width, height, ix + 100));
+                    renderer.sprite_atlas.remove(&picture_key(0));
+                    let tile = insert_picture(&renderer, 1, &picture(width, height, ix));
+                    let scene = picture_scene(tile, shown_width as f32, shown_height as f32);
+                    let image = renderer.render_scene_to_image(&scene, extent).unwrap();
+                    renderer.sprite_atlas.remove(&picture_key(1));
+                    image
+                });
+                assert!(images[0] == images[1], "{width} x {height}, {shown_width}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

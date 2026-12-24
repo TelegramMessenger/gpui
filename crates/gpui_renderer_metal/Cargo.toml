@@ -74,6 +74,7 @@ cbindgen.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 objc2-core-foundation = { workspace = true, features = ["CFDictionary", "CFNumber"] }
 objc2-core-video = { workspace = true, features = ["CVBase"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["MTLEvent"] }
 
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin", "aarch64-apple-ios"]

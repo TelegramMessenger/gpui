@@ -16,8 +16,8 @@
 //! and a chat, moving the selection in the file tree, streaming a chat reply, hovering,
 //! drag-resizing the window, zooming the font size in steps of 1 px and of a tenth,
 //! pressing a key and moving the pointer in turn, moving the pointer along a message
-//! with a link, drawing new one-line previews of long messages, and typing at the end
-//! of a long paragraph.
+//! with a link, drawing new one-line previews of long messages, typing at the end
+//! of a long paragraph, and playing a video.
 //! Set `GPUI_BENCH_SCENE_STATS=1` to print the scene's primitive counts.
 //!
 //! Text needs the platform's real text system: `--features bench-support` enables
@@ -28,15 +28,22 @@
 //! The randomized element tree benchmarks remain the place for adversarial shapes;
 //! this one trades coverage for fidelity.
 
-use std::{borrow::Cow, fmt, ops::Range, sync::LazyLock, time::Duration};
+use std::{
+    borrow::Cow,
+    fmt,
+    ops::Range,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, AssetSource, BenchAppContext, Context, Entity,
-    FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
-    ListAlignment, ListState, Modifiers, MouseMoveEvent, ParentElement as _, PlatformInput, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
-    StyledText, UniformListScrollHandle, Window, anchored, deferred, div, list, point,
+    AnyElement, AnyView, App, AppContext as _, AssetSource, BenchAppContext, BgraImage, Context,
+    Corners, Entity, FontStyle, FontWeight, HighlightStyle, Hsla, ImageFrame,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, Modifiers, MouseMoveEvent,
+    ParentElement as _, PlatformInput, Render, RenderImage, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledText,
+    UniformListScrollHandle, Window, anchored, canvas, deferred, div, list, point,
     prelude::FluentBuilder as _, px, rgb, size, svg, uniform_list,
 };
 
@@ -1710,6 +1717,65 @@ impl Render for Previews {
     }
 }
 
+/// A video that plays over the workspace. Every frame releases the last picture and shows the next.
+struct Video {
+    workspace: Entity<Workspace>,
+    /// The same few pictures again and again. Each is uploaded anew, because it was released.
+    pictures: Vec<Arc<RenderImage>>,
+    shown: usize,
+}
+
+impl Video {
+    fn new(workspace: Entity<Workspace>, width: u32, height: u32) -> Self {
+        let picture = |shift: u32| {
+            let pixels = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .flat_map(|(x, y)| {
+                    let noise = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)) >> 13;
+                    let [blue, green, red] =
+                        [x + shift, y + shift, x + y].map(|value| (value / 8 + noise % 8) as u8);
+                    [blue, green, red, u8::MAX]
+                })
+                .collect();
+            let image = BgraImage::from_premultiplied_bgra(width, height, pixels).unwrap();
+            let delay = Duration::ZERO;
+            Arc::new(RenderImage::from_frames([ImageFrame { image, delay }]))
+        };
+        Self {
+            workspace,
+            pictures: (0..4).map(|ix| picture(ix * 24)).collect(),
+            shown: 0,
+        }
+    }
+}
+
+impl Render for Video {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let count = self.pictures.len();
+        let last = self.pictures[(self.shown + count - 1) % count].clone();
+        let next = self.pictures[self.shown % count].clone();
+        let picture = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                cx.drop_image(last, Some(window));
+                window
+                    .paint_image(bounds, bounds, Corners::default(), next, 0, false)
+                    .unwrap();
+            },
+        );
+        div()
+            .size_full()
+            .child(cached(self.workspace.clone()))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(500.))
+                    .top(px(300.))
+                    .child(picture.w(px(640.)).h(px(360.))),
+            )
+    }
+}
+
 /// A paragraph of 350 words, and how many characters were typed at its end.
 struct Paragraph(usize);
 impl Render for Paragraph {
@@ -1739,6 +1805,8 @@ enum Scenario {
     LinkHover,
     Previews,
     ParagraphTyping,
+    Video720p,
+    Video1080p,
 }
 
 impl fmt::Display for Scenario {
@@ -1759,6 +1827,8 @@ impl fmt::Display for Scenario {
             Scenario::LinkHover => "link-hover",
             Scenario::Previews => "previews",
             Scenario::ParagraphTyping => "paragraph-typing",
+            Scenario::Video720p => "video-720p",
+            Scenario::Video1080p => "video-1080p",
         })
     }
 }
@@ -1780,6 +1850,8 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::LinkHover,
         Scenario::Previews,
         Scenario::ParagraphTyping,
+        Scenario::Video720p,
+        Scenario::Video1080p,
     ]
 }
 
@@ -1988,6 +2060,24 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
                 cx.notify();
             })
         }
+        Scenario::Video720p | Scenario::Video1080p => {
+            let (width, height) = match scenario {
+                Scenario::Video720p => (1280, 720),
+                _ => (1920, 1080),
+            };
+            let root = window.update(|window, cx| {
+                window.replace_root(cx, |_, _| Video::new(workspace.clone(), width, height))
+            });
+            cx.run_until_idle();
+            cx.bench_renderer(root, |video, _, cx| {
+                step += 1;
+                // About 60 frames a second, like a window. Without a pause, frames would queue up,
+                // and the GPU would change its clock rate with the speed of the main thread.
+                std::thread::sleep(Duration::from_millis(15));
+                video.shown += 1;
+                cx.notify();
+            })
+        }
         Scenario::WindowResize => window.bench_window(|window| {
             step += 1;
             window.simulate_resize(resize_viewport(step));
@@ -2023,7 +2113,9 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             | Scenario::KeyHover
             | Scenario::LinkHover
             | Scenario::Previews
-            | Scenario::ParagraphTyping => step,
+            | Scenario::ParagraphTyping
+            | Scenario::Video720p
+            | Scenario::Video1080p => step,
         };
         assert_eq!(completed, step, "{scenario} skipped or repeated work");
     });

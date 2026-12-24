@@ -121,7 +121,7 @@ impl MetalRenderer {
         pass: CustomPass<'_>,
         tiles: [&AtlasTile; 2],
     ) -> Result<()> {
-        let inputs = tiles.map(|tile| self.sprite_atlas.metal_texture(tile.texture_id));
+        let inputs = tiles.map(|tile| self.sprite_atlas.metal_texture_to_keep(tile.texture_id));
         self.paint_inputs(scene, pass, inputs)
     }
 
