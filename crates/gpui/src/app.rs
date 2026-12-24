@@ -37,6 +37,7 @@ pub use visual_test_context::*;
 use gpui_scheduler::Instant;
 use std::{
     any::{Any, TypeId, type_name},
+    borrow::Cow,
     cell::{Cell, RefCell},
     cmp::Reverse,
     collections::VecDeque,
@@ -2464,14 +2465,30 @@ impl App {
         self.platform.prompt_for_new_path(directory, suggested_name)
     }
 
+    // Resolve paths before handing them to another process. A desktop launcher can
+    // interpret a relative filename like `-report.pdf` as an option or `note:1` as a URI.
+    fn path_for_system(path: &Path) -> Option<Cow<'_, Path>> {
+        if path.is_absolute() {
+            Some(Cow::Borrowed(path))
+        } else {
+            std::path::absolute(path).log_err().map(Cow::Owned)
+        }
+    }
+
     /// Reveals the specified path at the platform level, such as in Finder on macOS.
+    /// Relative paths are resolved against the current working directory.
     pub fn reveal_path(&self, path: &Path) {
-        self.platform.reveal_path(path)
+        if let Some(path) = Self::path_for_system(path) {
+            self.platform.reveal_path(&path);
+        }
     }
 
     /// Opens the specified path with the system's default application.
+    /// Relative paths are resolved against the current working directory.
     pub fn open_with_system(&self, path: &Path) {
-        self.platform.open_with_system(path)
+        if let Some(path) = Self::path_for_system(path) {
+            self.platform.open_with_system(&path);
+        }
     }
 
     /// Returns whether the user has configured scrollbars to auto-hide at the platform level.

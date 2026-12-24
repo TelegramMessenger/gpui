@@ -910,7 +910,7 @@ mod tests {
 
     #[gpui::test]
     fn unavailable_and_recorded_platform_paths(cx: &mut TestAppContext) {
-        let path = PathBuf::from("/tmp/revealed");
+        let path = std::env::current_dir().unwrap().join("revealed");
         assert_eq!(cx.platform().revealed_path(), None);
         cx.read(|cx| {
             cx.reveal_path(&path);
@@ -1334,8 +1334,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn open_with_system_resolves_relative_filenames(cx: &mut TestAppContext) {
+        let path = PathBuf::from("-report.pdf");
+        cx.read(|cx| cx.open_with_system(&path));
+        assert_eq!(
+            cx.platform().opened_path(),
+            Some(std::env::current_dir().unwrap().join(path))
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn reveal_path_resolves_relative_directories(cx: &mut TestAppContext) {
+        let path = PathBuf::from("download:2026").join("report.pdf");
+        cx.read(|cx| cx.reveal_path(&path));
+        assert_eq!(
+            cx.platform().revealed_path(),
+            Some(std::env::current_dir().unwrap().join(path))
+        );
+    }
+
+    #[gpui::test]
     async fn test_open_with_system_and_register_url_scheme(cx: &mut TestAppContext) {
-        let path = PathBuf::from("/tmp/gpui-test-platform");
+        let path = std::env::current_dir().unwrap().join("gpui-test-platform");
         cx.update(|cx| cx.open_with_system(&path));
         assert_eq!(cx.platform().opened_path(), Some(path));
 
