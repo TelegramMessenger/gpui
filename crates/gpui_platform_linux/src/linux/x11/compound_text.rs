@@ -118,7 +118,8 @@ fn decode(mut bytes: &[u8]) -> Option<String> {
                     text.push_str(&decode_part(upper, part));
                 } else if let Some(lower) = lower {
                     let part: Vec<u8> = part.iter().map(|byte| byte | 0x80).collect();
-                    text.push_str(&decode_part(lower, &part));
+                    let part = decode_part(lower, &part);
+                    text.extend(part.chars().map(|sign| libx11_sign(lower, sign)));
                 } else {
                     text.push_str(std::str::from_utf8(part).ok()?);
                 }
@@ -159,9 +160,36 @@ fn decode_part(encoding: &'static Encoding, bytes: &[u8]) -> String {
     encoding.decode_without_bom_handling(bytes).0.into_owned()
 }
 
+/// Some signs of these sets stand for another character in libX11 than in `encoding_rs`, which
+/// follows Windows. libX11 writes the characters of Windows in another way.
+fn libx11_sign(set: &'static Encoding, sign: char) -> char {
+    match sign {
+        '～' if set == encoding_rs::EUC_JP => '〜',
+        '－' if set == encoding_rs::EUC_JP => '−',
+        '∥' if set == encoding_rs::EUC_JP => '‖',
+        '—' if set == encoding_rs::GBK => '―',
+        '·' if set == encoding_rs::GBK => '・',
+        _ => sign,
+    }
+}
+
 /// Decodes a character of the Big5 that libX11 uses in Taiwan. Its signs from 0xc6a1 on are in
-/// another order than in `encoding_rs`.
+/// another order than in `encoding_rs`, and a few others are different characters.
 fn decode_big5(bytes: &[u8]) -> String {
+    let sign = match bytes {
+        b"\xa1\x45" => "•",
+        b"\xa1\x4e" => "､",
+        b"\xa1\xc2" => "‾",
+        b"\xa1\xe3" => "∼",
+        b"\xa1\xf2" => "♁",
+        b"\xa1\xf3" => "☉",
+        b"\xa2\x41" => "／",
+        b"\xa2\x42" => "＼",
+        _ => "",
+    };
+    if !sign.is_empty() {
+        return sign.into();
+    }
     if let [first @ 0xc6..=0xc7, second @ 0x40..=0xff] = *bytes {
         // 157 characters start with the same byte.
         let column = second - if second < 0x80 { 0x40 } else { 0x62 };
@@ -223,6 +251,25 @@ mod tests {
             ),
             // Thailand.
             (b"\x1b-T\xe4\xb7\xc2 ok", "ไทย ok"),
+        ] {
+            assert_eq!(decode(bytes).as_deref(), Some(text));
+        }
+    }
+
+    // Written by libX11 1.8.7 too. Windows reads these signs as `10～20`, `－5`, `∕` and so on.
+    #[test]
+    fn keeps_signs_that_windows_reads_as_other_characters() {
+        for (bytes, text) in [
+            (
+                &b"10\x1b$(B!A\x1b(B20\x1b$(B!]\x1b(B5\x1b$(B!B"[..],
+                "10〜20−5‖",
+            ),
+            (b"\x1b$(C\"&#-!+", "～－∥"),
+            (b"\x1b$(A!*!$", "―・"),
+            (
+                b"\x1b%/2\x80\x97big5-0\x02\xa2A\xa2B\xa1E\xa1\xe3\xa1\xc2\xa1N\xa1\xf3\xa1\xf2",
+                "／＼•∼‾､☉♁",
+            ),
         ] {
             assert_eq!(decode(bytes).as_deref(), Some(text));
         }

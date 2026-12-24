@@ -3053,8 +3053,15 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 }
             }
             zwp_text_input_v3::Event::Leave { .. } => {
+                // The input method can leave alone, for example when it exits. It took the
+                // composition with it, and the client has to remove the preedit.
+                let composing = state.composing;
+                let window = state.keyboard_focused_window.clone();
                 drop(state);
                 this.disable_ime();
+                if let Some(window) = window.filter(|_| composing) {
+                    window.handle_ime(ImeInput::DeleteText);
+                }
             }
             zwp_text_input_v3::Event::CommitString { text } => {
                 state.ime_pending.commit = text;
@@ -4095,6 +4102,7 @@ mod tests {
         test_client::{FIRST_SEAT, RegistryEvent, TestClient},
         *,
     };
+    use crate::linux::keyboard::tests::TextField;
 
     #[test]
     fn stale_ime_events_precede_the_session() {
@@ -6822,6 +6830,64 @@ mod tests {
                 "{committed:?}"
             );
         }
+    }
+
+    /// A focused window with a text field, and the input method of a compositor.
+    fn text_field(
+        client: &TestClient,
+        cx: &mut TestAppContext,
+    ) -> (WaylandWindow, TextField, zwp_text_input_v3::ZwpTextInputV3) {
+        let mut window = client.open_window();
+        let field = TextField::default();
+        let handler = cx
+            .add_window(|_, _| Empty)
+            .update(cx, |_, window, cx| {
+                PlatformInputHandler::new(window.to_async(cx), Box::new(field.clone()))
+            })
+            .expect("an input handler");
+        window.set_input_handler(handler);
+        client.send(
+            &client.enable_keyboard(),
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        client.wayland.0.borrow_mut().ime_enabled = Some(true);
+        let backend = client.connection().backend().downgrade();
+        let text_input = zwp_text_input_v3::ZwpTextInputV3::inert(backend);
+        (window, field, text_input)
+    }
+
+    fn send_preedit(client: &TestClient, text_input: &zwp_text_input_v3::ZwpTextInputV3) {
+        client.send(
+            text_input,
+            zwp_text_input_v3::Event::PreeditString {
+                text: Some("a".to_owned()),
+                cursor_begin: 1,
+                cursor_end: 1,
+            },
+        );
+        client.send(text_input, zwp_text_input_v3::Event::Done { serial: 0 });
+    }
+
+    #[gpui::test]
+    fn the_preedit_goes_away_with_the_input_method(cx: &mut TestAppContext) {
+        let client = TestClient::connect();
+        let (window, field, text_input) = text_field(&client, cx);
+        send_preedit(&client, &text_input);
+        assert_eq!(field.0.borrow().text, "a");
+
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::Leave {
+                surface: window.0.surface(),
+            },
+        );
+
+        assert_eq!(field.0.borrow().text, "");
+        assert_eq!(field.0.borrow().marked, None);
     }
 
     #[derive(Default)]

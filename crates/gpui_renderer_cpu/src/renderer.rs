@@ -506,6 +506,34 @@ mod tests {
         Ok(())
     }
 
+    /// An app that zooms in on a circle can make it much larger than the window.
+    #[test]
+    fn a_huge_circle_does_not_hold_up_the_frame() {
+        let (send, frame) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // The edge of the circle runs through the window from corner to corner.
+            let (radius, middle) = (100_000.0, SIDE as f32 / 2.0);
+            let origin = middle - radius * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+            let bounds = square(origin, origin, 2.0 * radius);
+            let circle = scene([Primitive::from(Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: gpui::white().into(),
+                corner_radii: gpui::Corners::all(radius.into()),
+                ..Quad::default()
+            })]);
+            let mut pixels = vec![0; SIDE * SIDE];
+            CpuRenderer::default().draw(&circle, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+            send.send(pixels)
+        });
+        let time = std::time::Duration::from_secs(30);
+        let pixels = frame.recv_timeout(time).expect("the frame takes too long");
+        assert_eq!(pixels[0], 0);
+        assert_eq!(pixels[SIDE * SIDE - 1], 0xffff_ffff);
+        let inside = pixels.iter().filter(|pixel| **pixel != 0).count();
+        assert!(inside.abs_diff(SIDE * SIDE / 2) < 3 * SIDE, "{inside}");
+    }
+
     #[test]
     fn edges_at_the_same_place_leave_no_gap() {
         let whole = DamageRegion {

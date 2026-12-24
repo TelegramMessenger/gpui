@@ -24,6 +24,8 @@ macro_rules! curve {
 }
 pub(crate) use curve;
 
+use std::ops::Range;
+
 use crate::cache::Key;
 
 /// How far from a corner a continuous curve leaves the edge, in radii.
@@ -238,29 +240,34 @@ impl Corner {
             left: Covers::default(),
             right: Covers::default(),
         };
-        let mut covers = Vec::with_capacity(columns as usize);
         for row in 0..=rows {
             let inside = |pixel: i32, axis: usize| pixel as f32 + 0.5 - shape.offset[axis];
             let cover = |column: i32| shape.cover([inside(column, 0), inside(row, 1)]);
-            covers.clear();
-            covers.extend((0..columns).map(cover));
             let middle = cover(columns);
-            let end = covers.iter().rposition(|cover| *cover != middle);
-            let end = end.map_or(0, |last| last + 1);
-            let is_covered = |cover: &Cover| cover.whole > 0.0;
-            let start = covers.iter().position(is_covered).unwrap_or(end).min(end);
+            let is_middle = |column| cover(column) == middle;
+            let is_covered = |column| cover(column).whole > 0.0;
+            // A circle that is larger than the window has millions of pixels at its corner. Its
+            // edges are far apart, so that a search finds them without looking at all of these.
+            let (start, end) = if columns > 64 && shape.opposite[0] == 0.0 {
+                let end = first_past(0..columns, is_middle);
+                (first_past(0..end, is_covered), end)
+            } else {
+                let last = (0..columns).rfind(|column| !is_middle(*column));
+                let end = last.map_or(0, |last| last + 1);
+                let start = (0..end).find(|column| is_covered(*column));
+                (start.unwrap_or(end), end)
+            };
+            let first = corner.left.whole.len();
             corner.rows.push(CornerRow {
-                start: start as i32,
-                end: end as i32,
+                start,
+                end,
                 middle,
-                first: corner.left.whole.len(),
+                first,
             });
-            let pixels = &covers[start..end];
-            pixels.iter().for_each(|cover| corner.left.push(*cover));
-            pixels
-                .iter()
-                .rev()
-                .for_each(|cover| corner.right.push(*cover));
+            (start..end).for_each(|column| corner.left.push(cover(column)));
+            let Covers { whole, border } = &corner.left;
+            corner.right.whole.extend(whole[first..].iter().rev());
+            corner.right.border.extend(border[first..].iter().rev());
         }
         corner
     }
@@ -289,6 +296,20 @@ impl Covers {
         self.whole.push(whole);
         self.border.push(border);
     }
+}
+
+/// The first pixel of a range that is past an edge, if all after it are too.
+fn first_past(pixels: Range<i32>, is_past: impl Fn(i32) -> bool) -> i32 {
+    let Range { mut start, mut end } = pixels;
+    while start < end {
+        let middle = start + (end - start) / 2;
+        if is_past(middle) {
+            end = middle;
+        } else {
+            start = middle + 1;
+        }
+    }
+    start
 }
 
 /// Whether a pixel belongs to the border on the opposite side and not to the one on its own side

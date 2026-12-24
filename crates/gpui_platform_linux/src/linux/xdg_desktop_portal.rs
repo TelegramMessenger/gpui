@@ -28,6 +28,38 @@ const GNOME_INTERFACE: &str = "org.gnome.desktop.interface";
 const FONT_ANTIALIASING: &str = "font-antialiasing";
 const FONT_RGBA_ORDER: &str = "font-rgba-order";
 
+/// Listens to the portal, and starts over whenever one appears on the bus.
+///
+/// A portal only announces the settings that change while it runs, so they have to be read again
+/// when it starts after the app or restarts.
+async fn follow_portal(sender: Sender<Event>) -> anyhow::Result<()> {
+    let connection = ashpd::zbus::Connection::session().await?;
+    let mut owner_changes = ashpd::zbus::fdo::DBusProxy::new(&connection)
+        .await?
+        .receive_name_owner_changed_with_args(&[(0, "org.freedesktop.portal.Desktop")])
+        .await?;
+    loop {
+        let portal_started = std::pin::pin!(async {
+            while let Some(change) = owner_changes.next().await {
+                if change.args()?.new_owner().is_some() {
+                    return anyhow::Ok(());
+                }
+            }
+            anyhow::bail!("the session bus closed")
+        });
+        let listening = std::pin::pin!(listen(sender.clone()));
+        match futures::future::select(portal_started, listening).await {
+            futures::future::Either::Left((started, _)) => started?,
+            futures::future::Either::Right((result, portal_started)) => {
+                if let Err(error) = result {
+                    log::debug!("waiting for another desktop portal: {error:#}");
+                }
+                portal_started.await?;
+            }
+        }
+    }
+}
+
 /// Forwards desktop settings from the portal to the event loop.
 ///
 /// Owns the task that listens to the portal, so removing the source from the loop cancels it and
@@ -41,7 +73,7 @@ impl XDPEventSource {
     pub(super) fn new(executor: &BackgroundExecutor) -> Self {
         let (sender, channel) = calloop::channel::channel();
         let listener = executor.spawn(async move {
-            if let Err(error) = listen(sender).await {
+            if let Err(error) = follow_portal(sender).await {
                 log::debug!("stopped listening to desktop portal settings: {error:#}");
             }
         });
@@ -361,6 +393,9 @@ fn window_appearance_from_color_scheme(cs: ColorScheme) -> WindowAppearance {
         ColorScheme::NoPreference => WindowAppearance::Light,
     }
 }
+
+#[cfg(test)]
+mod start_tests;
 
 #[cfg(test)]
 mod tests {

@@ -550,7 +550,7 @@ mod mapper_tests {
 }
 
 #[cfg(all(test, any(feature = "wayland", feature = "x11")))]
-mod tests {
+pub(super) mod tests {
     use super::ImeInput;
     use gpui::{
         App, Bounds, Empty, InputHandler, Pixels, PlatformInputHandler, Point, TestAppContext,
@@ -560,13 +560,13 @@ mod tests {
 
     /// The text is ASCII, so bytes and UTF-16 units agree.
     #[derive(Clone, Default)]
-    struct TextField(Rc<RefCell<State>>);
+    pub(in crate::linux) struct TextField(pub(in crate::linux) Rc<RefCell<State>>);
 
     #[derive(Default)]
-    struct State {
-        text: String,
-        selected: Range<usize>,
-        marked: Option<Range<usize>>,
+    pub(in crate::linux) struct State {
+        pub(in crate::linux) text: String,
+        pub(in crate::linux) selected: Range<usize>,
+        pub(in crate::linux) marked: Option<Range<usize>>,
     }
 
     impl TextField {

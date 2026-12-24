@@ -71,14 +71,22 @@ async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
 }
 
 async fn maximize(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp) -> Bounds<Pixels> {
-    let initial = handle.update(cx, |_, window, _| window.bounds()).unwrap();
+    let (initial, display) = handle
+        .update(cx, |_, window, cx| {
+            (window.bounds(), window.display(cx).unwrap().bounds())
+        })
+        .unwrap();
     let (frame, saved) = change_bounds(
         handle,
         |window| window.zoom_window(),
         move |window| {
-            // X11 may report the WM state before the new geometry.
-            (window.is_maximized() && window.bounds().size != initial.size)
-                .then(|| (window.bounds(), window.window_bounds()))
+            // X11 may report the WM state before the new geometry. Openbox also resizes a window
+            // before it moves the frame, so it sticks out of the display for a moment.
+            let bounds = window.bounds();
+            let moved = cfg!(any(target_os = "macos", target_os = "windows"))
+                || bounds.is_contained_within(&display);
+            (window.is_maximized() && bounds.size != initial.size && moved)
+                .then(|| (bounds, window.window_bounds()))
         },
         cx,
     )

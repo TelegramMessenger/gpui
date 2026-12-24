@@ -126,6 +126,34 @@ pub(crate) fn atomic_incr_if_not_zero(counter: &AtomicUsize) -> usize {
 }
 
 /// Rounds to the nearest integer with 0.5 ties toward zero.
+///
+/// Layout and painting round thousands of edges per frame. `f32::ceil` is a function call here,
+/// because SSE4.1 isn't part of the x86-64 baseline.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "sse4.1")
+))]
+#[inline]
+pub(crate) fn round_half_toward_zero(value: f32) -> f32 {
+    // From this number on, every `f32` is an integer. Adding it to a smaller number leaves no
+    // bits for a fraction, so the sum is rounded to an integer, with ties to even.
+    const FIRST_WITHOUT_FRACTION: f32 = (1u32 << 23) as f32;
+
+    let magnitude = value.abs();
+    if magnitude < FIRST_WITHOUT_FRACTION {
+        let nearest = magnitude + FIRST_WITHOUT_FRACTION - FIRST_WITHOUT_FRACTION;
+        let is_tie_rounded_up = nearest - magnitude == 0.5;
+        (nearest - f32::from(u8::from(is_tie_rounded_up))).copysign(value)
+    } else {
+        value
+    }
+}
+
+/// Rounds to the nearest integer with 0.5 ties toward zero.
+#[cfg(not(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "sse4.1")
+)))]
 #[inline]
 pub(crate) fn round_half_toward_zero(value: f32) -> f32 {
     if value.abs() >= (1u32 << 23) as f32 {
@@ -192,6 +220,29 @@ mod tests {
     use crate::{Task, TestAppContext};
 
     use super::*;
+
+    #[test]
+    fn round_half_toward_zero_matches_its_definition_with_ceil() {
+        const FIRST_WITHOUT_FRACTION: f32 = (1u32 << 23) as f32;
+        let assert_same = |value: f32| {
+            for value in [value, -value] {
+                let expected = (value.abs() - 0.5).ceil().copysign(value);
+                let rounded = round_half_toward_zero(value);
+                assert_eq!(rounded.to_bits(), expected.to_bits(), "{value:?}");
+            }
+        };
+        for whole in (0..4_096u32).chain((1 << 23) - 4_096..1 << 23) {
+            for value in [whole as f32, whole as f32 + 0.5] {
+                assert_same(value.next_down().max(0.));
+                assert_same(value);
+                assert_same(value.next_up().min(FIRST_WITHOUT_FRACTION.next_down()));
+            }
+        }
+        // Every exponent, with a spread of mantissas.
+        for bits in (0..FIRST_WITHOUT_FRACTION.to_bits()).step_by(4_093) {
+            assert_same(f32::from_bits(bits));
+        }
+    }
 
     #[test]
     fn test_round_half_toward_zero() {

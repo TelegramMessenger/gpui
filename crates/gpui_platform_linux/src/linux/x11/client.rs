@@ -2817,6 +2817,18 @@ impl X11ClientState {
         let Some(window_ref) = self.windows.get_mut(&x_window) else {
             return;
         };
+        // Without RandR, no monitor tells its refresh rate.
+        if window_ref.refresh_state.is_none()
+            && !matches!(
+                self.xcb_connection
+                    .extension_information(randr::X11_EXTENSION_NAME),
+                Ok(Some(_))
+            )
+        {
+            window_ref.refresh_state = Some(RefreshState::Hidden {
+                refresh_rate: Duration::from_micros(1_000_000 / 60),
+            });
+        }
         let is_visible = window_ref.visibility().is_visible();
         match (is_visible, window_ref.refresh_state.take()) {
             (false, refresh_state @ Some(RefreshState::Hidden { .. }))

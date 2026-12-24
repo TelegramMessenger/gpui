@@ -516,6 +516,9 @@ pub(crate) struct X11WindowState {
     fixed_size: Option<(Size<Pixels>, f32)>,
     /// Whether the window was neither maximized nor fullscreen when `fix_size_if_restored` last ran.
     was_restored: bool,
+    /// The size to restore after the scale factor changed. The window manager would restore the
+    /// old size in device pixels.
+    size_when_restored: Option<Size<Pixels>>,
     input_handler: Option<PlatformInputHandler>,
     composed_text: super::ime_text::ComposedText,
     appearance: WindowAppearance,
@@ -1158,6 +1161,7 @@ impl X11WindowState {
                 display: Rc::new(display),
                 fixed_size: fixed_size.map(|size| (size.to_pixels(scale_factor), scale_factor)),
                 was_restored: true,
+                size_when_restored: None,
                 x_root_window: visual_set.root,
                 x_screen_index,
                 visual_id: visual.id,
@@ -1594,6 +1598,9 @@ impl X11WindowStatePtr {
         {
             self.fix_size(state, size);
         }
+        if restored && let Some(size) = state.size_when_restored.take() {
+            self.request_size(size.to_device_pixels(state.scale_factor));
+        }
         state.was_restored = restored;
     }
 
@@ -1616,7 +1623,12 @@ impl X11WindowStatePtr {
             return;
         }
         self.fix_size(&mut state, size);
-        let (width, height) = Self::size_limit(size.to_device_pixels(state.scale_factor));
+        self.request_size(size.to_device_pixels(state.scale_factor));
+    }
+
+    /// Asks for this size after a change of the scale factor.
+    fn request_size(&self, size: Size<DevicePixels>) {
+        let (width, height) = Self::size_limit(size);
         let size = xproto::ConfigureWindowAux::new()
             .width(width as u32)
             .height(height as u32);
@@ -1968,19 +1980,10 @@ impl X11WindowStatePtr {
             // The window manager decides the size on the screen, and it stays the same.
             let device_bounds = state.bounds.to_device_pixels(old_scale_factor);
             state.bounds = device_bounds.to_pixels(scale_factor);
+            state.size_when_restored = Some(state.restore_bounds.size);
         } else {
             // The logical position changes with the ConfigureNotify that follows.
-            let size = state.bounds.size.to_device_pixels(scale_factor);
-            check_reply(
-                || format!("X11 ConfigureWindow failed. size: {size:?}"),
-                self.xcb.configure_window(
-                    self.x_window,
-                    &xproto::ConfigureWindowAux::new()
-                        .width(size.width.0.max(1) as u32)
-                        .height(size.height.0.max(1) as u32),
-                ),
-            )
-            .log_err();
+            self.request_size(state.bounds.size.to_device_pixels(scale_factor));
         }
         if grows {
             self.update_min_size(&state).log_err();
@@ -3019,6 +3022,12 @@ mod tests {
     use gpui::{point, size};
 
     fn x11_window() -> (Rc<dyn PlatformWindow>, X11WindowStatePtr) {
+        x11_window_with(|_| {})
+    }
+
+    fn x11_window_with(
+        change: impl FnOnce(&mut WindowParams),
+    ) -> (Rc<dyn PlatformWindow>, X11WindowStatePtr) {
         use crate::linux::{LinuxCommon, X11Connection};
         use gpui::{Empty, GraphicalEnvironment, WindowHandle};
 
@@ -3030,7 +3039,7 @@ mod tests {
             &GraphicalEnvironment::detect(),
         )
         .unwrap();
-        let params = WindowParams {
+        let mut params = WindowParams {
             window_bounds: WindowBounds::Windowed(Bounds::new(
                 Point::default(),
                 size(px(100.), px(100.)),
@@ -3048,6 +3057,7 @@ mod tests {
             app_id: None,
             window_min_size: None,
         };
+        change(&mut params);
         let handle = WindowHandle::<Empty>::new(1.into());
         let window: Rc<dyn PlatformWindow> =
             client.open_window(handle.into(), params).unwrap().into();
@@ -3056,6 +3066,24 @@ mod tests {
         };
         let state = client.get_window(raw.window.get()).unwrap();
         (window, state)
+    }
+
+    impl X11WindowStatePtr {
+        /// Changes `_NET_WM_STATE` like a window manager.
+        fn change_wm_state(&self, states: &[xproto::Atom]) {
+            let atom = self.state.borrow().atoms._NET_WM_STATE;
+            let (mode, kind) = (xproto::PropMode::REPLACE, xproto::AtomEnum::ATOM);
+            let request = self
+                .xcb
+                .change_property32(mode, self.x_window, atom, kind, states);
+            request.unwrap().check().unwrap();
+            self.property_notify(xproto::PropertyNotifyEvent {
+                window: self.x_window,
+                atom,
+                ..Default::default()
+            })
+            .unwrap();
+        }
     }
 
     #[test]
@@ -3068,6 +3096,25 @@ mod tests {
             ("4123456", None),
         ] {
             assert_eq!(startup_id_time(startup_id), time, "{startup_id}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn restored_windows_keep_their_logical_size_after_a_scale_change() {
+        for is_resizable in [true, false] {
+            let (_window, state) = x11_window_with(|params| params.is_resizable = is_resizable);
+            let size = || {
+                let geometry = state.xcb.get_geometry(state.x_window).unwrap();
+                let geometry = geometry.reply().unwrap();
+                (geometry.width, geometry.height)
+            };
+            let fullscreen = state.state.borrow().atoms._NET_WM_STATE_FULLSCREEN;
+            state.change_wm_state(&[fullscreen]);
+            state.set_scale_factor(2.);
+            assert_eq!(size(), (100, 100));
+            state.change_wm_state(&[]);
+            assert_eq!(size(), (200, 200));
         }
     }
 

@@ -1,6 +1,8 @@
 mod choose_fallback;
 #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
 mod fontconfig;
+#[cfg(test)]
+mod system_fallback_tests;
 
 use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
@@ -400,6 +402,27 @@ impl From<SystemTextRenderingMode> for TextRenderingMode {
     }
 }
 
+/// The spelling of `locale` that cosmic-text picks the font of Han characters by.
+///
+/// cosmic-text 0.19 only knows "ja", "ko", "zh-HK" and "zh-TW". For any other locale, such as
+/// "ja-JP", it picks the Simplified Chinese font. Remove this once we use a version of
+/// cosmic-text that includes <https://github.com/pop-os/cosmic-text/pull/522>.
+fn han_fallback_locale(locale: String) -> String {
+    let has = |names: [&str; 2]| {
+        let mut subtags = locale.split(['-', '_']);
+        subtags.any(|subtag| names.iter().any(|name| subtag.eq_ignore_ascii_case(name)))
+    };
+    match locale.split(['-', '_']).next() {
+        Some("ja") => "ja".to_owned(),
+        Some("ko") => "ko".to_owned(),
+        // Simplified characters are the default, also in Hong Kong if the locale asks for them.
+        Some("zh") if has(["Hans", "CN"]) => locale,
+        Some("zh") if has(["HK", "MO"]) => "zh-HK".to_owned(),
+        Some("zh") if has(["TW", "Hant"]) => "zh-TW".to_owned(),
+        _ => locale,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FontKey {
     family: SharedString,
@@ -465,6 +488,13 @@ struct SystemFallbackProbeKey {
     weight: u16,
     style: Style,
     stretch: Stretch,
+}
+
+/// A face of a family that cosmic-text prefers for a script or for symbols.
+#[derive(Debug, Clone, Copy)]
+struct PreferredFace {
+    id: cosmic_text::fontdb::ID,
+    family: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -558,6 +588,8 @@ struct CosmicTextSystemState {
     /// Compact `cmap` codepoint ranges and `wght` axis bounds parsed lazily on the
     /// first probe of each `system_db` face, avoiding repeated file opens/mmaps.
     system_face_coverage: FxHashMap<cosmic_text::fontdb::ID, SystemFaceCoverage>,
+    /// Caches `face_of_preferred_family`.
+    faces_of_preferred_families: FxHashMap<SystemFallbackProbeKey, Option<PreferredFace>>,
     scratch: ShapeBuffer,
     scratch_line: Option<ShapeLine>,
     /// Bytes of text shaped since `FontSystem::shape_run_cache` was last trimmed.
@@ -752,7 +784,8 @@ impl CosmicTextSystem {
         active_db.set_monospace_family(system_db.family_name(&Family::Monospace));
         active_db.set_cursive_family(system_db.family_name(&Family::Cursive));
         active_db.set_fantasy_family(system_db.family_name(&Family::Fantasy));
-        let font_system = FontSystem::new_with_locale_and_db(locale, active_db);
+        let font_system =
+            FontSystem::new_with_locale_and_db(han_fallback_locale(locale), active_db);
 
         Self(
             RwLock::new(CosmicTextSystemState {
@@ -765,6 +798,7 @@ impl CosmicTextSystem {
                 probed_system_fallbacks: FxHashSet::default(),
                 uncovered_system_chars: FxHashSet::default(),
                 system_face_coverage: FxHashMap::default(),
+                faces_of_preferred_families: FxHashMap::default(),
                 scratch: ShapeBuffer::default(),
                 scratch_line: None,
                 shaped_text_len: 0,
@@ -1341,6 +1375,7 @@ impl CosmicTextSystemState {
         self.family_candidates_cache.clear();
         self.fonts_generation = self.fonts_generation.wrapping_add(1);
         self.emoji_faces = None;
+        self.faces_of_preferred_families.clear();
         self.clear_shaped_words();
         let db = self.font_system.db_mut();
         for bytes in fonts {
@@ -1964,7 +1999,7 @@ impl CosmicTextSystemState {
         self.choose_fallback_fonts(text, font_runs, &mut attrs_list);
 
         // Even a single partial span can split a word from the default attributes.
-        let has_partial_span = attrs_list
+        let mut has_partial_span = attrs_list
             .spans_iter()
             .next()
             .is_some_and(|(range, _)| *range != (0..text.len()));
@@ -1984,6 +2019,12 @@ impl CosmicTextSystemState {
         let mut promoted_any = false;
         while self.promote_missing_system_fallbacks(text, offs, &attrs_list, &line) {
             promoted_any = true;
+            line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
+        }
+        let promoted_faces = self.promoted_system_faces.len();
+        if self.prefer_fallback_families(text, offs, &mut attrs_list, &line) {
+            promoted_any |= self.promoted_system_faces.len() != promoted_faces;
+            has_partial_span = true;
             line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
         }
         let line_is_rtl = line.rtl;
@@ -2721,6 +2762,171 @@ impl CosmicTextSystemState {
         }
 
         false
+    }
+
+    /// Gives the letters that `line` draws in a fallback font a face of a preferred family.
+    ///
+    /// cosmic-text 0.19 skips a family that lacks the weight of the text, and then takes the
+    /// font with the nearest weight, whatever its family. Chinese letters of semibold text
+    /// come from a serif font then, and "▶" is drawn as a color emoji. Returns whether
+    /// `attrs_list` has changed.
+    fn prefer_fallback_families(
+        &mut self,
+        text: &str,
+        covered_len: usize,
+        attrs_list: &mut AttrsList,
+        line: &ShapeLine,
+    ) -> bool {
+        let mut chosen = Vec::new();
+        for word in line.spans.iter().flat_map(|span| &span.words) {
+            for glyph in &word.glyphs {
+                if glyph.glyph_id == 0 || glyph.start >= covered_len {
+                    continue;
+                }
+                let own_font_id = span_font_id(glyph.metadata);
+                let is_own = |loaded: &LoadedFont| loaded.font.id() == glyph.font_id;
+                if self.loaded_fonts.get(own_font_id.0).is_some_and(is_own) {
+                    continue;
+                }
+                let cluster = text.get(glyph.start..glyph.end).unwrap_or_default();
+                let Some(character) = cluster.chars().next() else {
+                    continue;
+                };
+                if charmap_covers(&self.loaded_fonts, own_font_id, character) {
+                    continue;
+                }
+                let word_scripts = word.glyphs.iter().flat_map(|glyph| {
+                    letter_scripts(text.get(glyph.start..glyph.end).unwrap_or_default())
+                });
+                let script = letter_scripts(cluster)
+                    .chain(word_scripts)
+                    .find(|&script| script != Script::Latin);
+                let attrs = attrs_list.get_span(glyph.start);
+                let key = SystemFallbackProbeKey {
+                    character,
+                    script,
+                    weight: attrs.weight.0,
+                    style: attrs.style,
+                    stretch: attrs.stretch,
+                };
+                let face = self.face_of_preferred_family(key, glyph.font_id);
+                if let Some(face) = face.filter(|face| face.id != glyph.font_id) {
+                    chosen.push((glyph.start..glyph.end, face));
+                }
+            }
+        }
+
+        let mut has_changed = false;
+        for (range, PreferredFace { id, family }) in chosen {
+            let Some(face) = self.font_system.db().face(id) else {
+                continue;
+            };
+            let attrs = cosmic_text::AttrsOwned::new(&attrs_list.get_span(range.start));
+            let attrs = attrs
+                .as_attrs()
+                .family(Family::Name(family))
+                .weight(face.weight)
+                .style(face.style)
+                .stretch(face.stretch);
+            attrs_list.add_span(range, &attrs);
+            has_changed = true;
+        }
+        has_changed
+    }
+
+    /// The face nearest to the weight of `key`, from the first preferred family that has its
+    /// character. `None` if a preferred family has the exact weight, which cosmic-text finds.
+    /// `chosen` is the face that cosmic-text draws the character with.
+    fn face_of_preferred_family(
+        &mut self,
+        key: SystemFallbackProbeKey,
+        chosen: cosmic_text::fontdb::ID,
+    ) -> Option<PreferredFace> {
+        if let Some(&face) = self.faces_of_preferred_families.get(&key) {
+            return face;
+        }
+        let script_families = key.script.map_or(&[][..], |script| {
+            PlatformFallback.script_fallback(script, self.font_system.locale())
+        });
+        let families = [script_families, PlatformFallback.common_fallback()].concat();
+        if self
+            .font_system
+            .db()
+            .face(chosen)
+            .is_some_and(|face| face.weight.0 == key.weight && face_in_any_family(face, &families))
+        {
+            self.faces_of_preferred_families.insert(key, None);
+            return None;
+        }
+        let mut nearest = None;
+        for family in families {
+            let Some((id, from_system_db, has_weight)) = self.nearest_face(family, key) else {
+                continue;
+            };
+            if has_weight {
+                nearest = None;
+                break;
+            }
+            nearest = nearest.or(Some((id, from_system_db, family)));
+        }
+        let face = nearest.and_then(|(id, from_system_db, family)| {
+            let id = self.resolve_active_database_id(id, from_system_db)?;
+            Some(PreferredFace { id, family })
+        });
+        self.faces_of_preferred_families.insert(key, face);
+        face
+    }
+
+    /// The face of `family` that has the character of `key` and is nearest to its weight, whether
+    /// it is a face of `system_db`, and whether it has that weight.
+    fn nearest_face(
+        &mut self,
+        family: &str,
+        key: SystemFallbackProbeKey,
+    ) -> Option<(cosmic_text::fontdb::ID, bool, bool)> {
+        let weight = Weight(key.weight);
+        let rank = |face| system_face_sort_key(face, weight, key.style, key.stretch);
+        let active_faces = self.font_system.db().faces();
+        let system_faces = self
+            .system_db
+            .faces()
+            .filter(|face| !self.promoted_system_faces.contains_key(&face.id));
+        let mut faces = active_faces
+            .map(|face| (face, false))
+            .chain(system_faces.map(|face| (face, true)))
+            .filter(|(face, _)| face_has_family(face, family))
+            .map(|(face, from_system_db)| (rank(face), face.id, from_system_db))
+            .collect::<SmallVec<[_; 4]>>();
+        faces.sort_unstable();
+        let mut nearest = None;
+        for (_, id, from_system_db) in faces {
+            let mut covers = |require_weight_match| {
+                if from_system_db {
+                    self.system_face_matches_weight_and_char(
+                        id,
+                        weight,
+                        key.character,
+                        require_weight_match,
+                    )
+                } else {
+                    let db = self.font_system.db();
+                    db_face_matches_weight_and_char(
+                        db,
+                        id,
+                        weight,
+                        key.character,
+                        require_weight_match,
+                    )
+                }
+            };
+            if covers(true) {
+                return Some((id, from_system_db, true));
+            }
+            if nearest.is_none() && covers(false) {
+                nearest = Some((id, from_system_db, false));
+            }
+        }
+        nearest
     }
 
     fn missing_glyphs(
@@ -5780,10 +5986,9 @@ mod tests {
     #[test]
     fn system_fallback_faces_are_ranked_for_the_face_of_the_text() -> Result<()> {
         // The weight, width or selection in the OS/2 table, its value in the font of the text and
-        // in the closer fallback, and the fallback for Hebrew. A Hebrew font is only preferred if
-        // it has the weight of the text.
+        // in the closer fallback, and the fallback for Hebrew. A Hebrew font is always preferred.
         for (field, value, closer_value, hebrew) in [
-            (4, 700, 600, "GpuiVisualSofa"),
+            (4, 700, 600, "Noto Sans Hebrew"),
             (6, 3, 4, "Noto Sans Hebrew"),
             (62, 1, 1, "Noto Sans Hebrew"),
         ] {
@@ -5802,7 +6007,8 @@ mod tests {
                 Cow::Borrowed(IBM_PLEX),
                 Cow::Owned(with_os2_field(&other, field, value)?),
             ])?;
-            let loaded = || system.0.read().font_system.db().len();
+            // cosmic-text picks the closer weight first, which loads that font as well.
+            let loaded = || system.0.read().font_system.db().len() - usize::from(field == 4);
             for letter in ["\u{5d0}", "\u{5d1}"] {
                 assert_eq!(
                     drawn_family(&system, letter, "IBM Plex Some")?,
