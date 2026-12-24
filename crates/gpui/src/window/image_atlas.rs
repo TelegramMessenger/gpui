@@ -53,6 +53,23 @@ pub(super) struct SvgRasterKey {
     size: Size<DevicePixels>,
 }
 
+/// A size at which an SVG image was painted with a raster of another size.
+struct SvgRasterRequest {
+    image: std::sync::Weak<RenderImage>,
+    svg: Arc<ParsedSvg>,
+    size: Size<DevicePixels>,
+    views: FxHashMap<crate::EntityId, RequestedSizes>,
+    task: Option<crate::Task<()>>,
+}
+
+/// The sizes that a view asked for in the last frame that drew it, to draw it again when a
+/// raster is ready.
+#[derive(Default)]
+struct RequestedSizes {
+    frame: u64,
+    sizes: gpui_util::collections::FxHashSet<Size<DevicePixels>>,
+}
+
 struct ResidentImageTile {
     /// Where the tile is stored in the sprite atlas.
     params: RenderImageParams,
@@ -167,6 +184,7 @@ impl ImageOwners {
 
 pub(super) struct WindowImageAtlasCache {
     frame_counter: u64,
+    svg_requests: FxHashMap<ImageId, SvgRasterRequest>,
     max_inactive_bytes: usize,
     resident_tiles: FxHashMap<ImageTileKey, ResidentImageTile>,
     tile_retention: BufferRetention,
@@ -177,6 +195,7 @@ impl WindowImageAtlasCache {
     pub(super) fn new(max_inactive_bytes: usize) -> Self {
         Self {
             frame_counter: 0,
+            svg_requests: FxHashMap::default(),
             max_inactive_bytes,
             resident_tiles: FxHashMap::default(),
             tile_retention: BufferRetention::default(),
@@ -237,6 +256,34 @@ impl WindowImageAtlasCache {
             self.remove_tile(key);
         }
         Some((key, params, tile?))
+    }
+
+    /// The raster to stretch over the size of `key`, if there is one that still looks similar.
+    fn similar_svg_raster(&self, key: SvgRasterKey) -> Option<SvgRasterKey> {
+        /// Smaller images, such as icons, are always rasterized while they are painted.
+        const MIN_PIXELS: i64 = 256 * 256;
+
+        let size = key.size.map(|side| i64::from(side.0));
+        if size.width * size.height <= MIN_PIXELS {
+            return None;
+        }
+        let similar = |side: i64, other: i64| side <= other * 2 && other <= side * 2;
+        self.resident_tiles
+            .keys()
+            .filter_map(|tile| {
+                let ImageTileKey::Svg(tile) = *tile else {
+                    return None;
+                };
+                let other = tile.size.map(|side| i64::from(side.0));
+                let distance =
+                    (size.width - other.width).abs() + (size.height - other.height).abs();
+                (tile.image_id == key.image_id
+                    && similar(size.width, other.width)
+                    && similar(size.height, other.height))
+                .then_some((distance, tile))
+            })
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, tile)| tile)
     }
 
     fn request_drop(
@@ -561,6 +608,74 @@ impl Window {
         Ok(Some(tile))
     }
 
+    /// Starts to rasterize the SVG images that this frame drew with a raster of another size.
+    pub(super) fn rasterize_requested_svgs(&mut self, cx: &crate::App) {
+        let window = self.handle;
+        for (&image_id, request) in &mut self.image_atlas_cache.svg_requests {
+            if request.task.is_some() {
+                continue;
+            }
+            let (svg, size) = (request.svg.clone(), request.size);
+            let raster = cx
+                .background_executor()
+                .spawn(async move { svg.rasterize_for_paint(size).log_err() });
+            request.task = Some(cx.spawn(async move |cx| {
+                let raster = raster.await;
+                window
+                    .update(cx, |_, window, cx| {
+                        window.finish_svg_raster(image_id, raster, cx);
+                    })
+                    .ok();
+            }));
+        }
+    }
+
+    fn finish_svg_raster(
+        &mut self,
+        image_id: ImageId,
+        raster: Option<(Size<DevicePixels>, Vec<u8>)>,
+        cx: &mut crate::App,
+    ) {
+        let sprite_atlas = self.sprite_atlas.as_ref();
+        let cache = &mut self.image_atlas_cache;
+        let Some(mut request) = cache.svg_requests.remove(&image_id) else {
+            return;
+        };
+        let Some(image) = request.image.upgrade() else {
+            return;
+        };
+        let key = SvgRasterKey {
+            image_id,
+            size: request.size,
+        };
+        if !cache.resident_tiles.contains_key(&ImageTileKey::Svg(key)) {
+            let raster =
+                raster.and_then(|raster| Self::insert_svg_raster(key, raster, sprite_atlas));
+            let Some((key, params, tile)) = raster else {
+                // The views of this size would only ask for the same raster again.
+                request.views.retain(|_, requested| {
+                    requested.sizes.remove(&request.size);
+                    !requested.sizes.is_empty()
+                });
+                let next = request.views.values().flat_map(|view| &view.sizes).next();
+                if let Some(&size) = next {
+                    let request = SvgRasterRequest {
+                        size,
+                        task: None,
+                        ..request
+                    };
+                    cache.svg_requests.insert(image_id, request);
+                    self.rasterize_requested_svgs(cx);
+                }
+                return;
+            };
+            cache.record_tile(&image, key, params, sprite_atlas, tile);
+        }
+        for view in request.views.into_keys() {
+            cx.notify(view);
+        }
+    }
+
     fn svg_raster(
         &mut self,
         image: &Arc<RenderImage>,
@@ -576,7 +691,41 @@ impl Window {
             return Some(raster);
         }
         let svg = image.svg.as_ref()?;
-        let (size, bytes) = svg.rasterize_for_paint(key.size).log_err()?;
+        if let Some(view) = self.rendered_entity_stack.last().copied()
+            && let Some(similar) = cache.similar_svg_raster(key)
+            && let Some(raster) = cache.svg_tile(similar, sprite_atlas)
+        {
+            // Later sizes wait for the raster in progress, so a slow one is finished too.
+            let frame = cache.frame_counter;
+            let requested = cache
+                .svg_requests
+                .entry(image.id)
+                .or_insert_with(|| SvgRasterRequest {
+                    image: Arc::downgrade(image),
+                    svg: svg.clone(),
+                    size: key.size,
+                    views: FxHashMap::default(),
+                    task: None,
+                })
+                .views
+                .entry(view)
+                .or_default();
+            if requested.frame != frame {
+                requested.frame = frame;
+                requested.sizes.clear();
+            }
+            requested.sizes.insert(key.size);
+            return Some(raster);
+        }
+        let raster = svg.rasterize_for_paint(key.size).log_err()?;
+        Self::insert_svg_raster(key, raster, sprite_atlas)
+    }
+
+    fn insert_svg_raster(
+        key: SvgRasterKey,
+        (size, bytes): (Size<DevicePixels>, Vec<u8>),
+        sprite_atlas: &dyn PlatformAtlas,
+    ) -> Option<(ImageTileKey, RenderImageParams, AtlasTile)> {
         let params = RenderImageParams {
             image_id: ImageId::next(),
             frame_index: 0,
@@ -671,6 +820,7 @@ impl Window {
 
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+        self.image_atlas_cache.svg_requests.remove(&data.id);
         self.image_atlas_cache.request_drop(
             &data,
             self.sprite_atlas.as_ref(),
@@ -1696,6 +1846,206 @@ mod tests {
                     size(DevicePixels(w2), DevicePixels(h2))
                 );
                 assert_eq!(sprite.tile, tile);
+            });
+        }
+    }
+
+    /// Opens a window that shows nothing until [`draw_resized`] gives its image a size.
+    fn open_resizable(
+        image: &Arc<RenderImage>,
+        atlas: &Rc<ImageUploadAtlas>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<CroppedSvg>, crate::VisualTestContext) {
+        let window = cx.add_window(|window, _| {
+            window.sprite_atlas = atlas.clone();
+            CroppedSvg {
+                image: image.clone(),
+                clip: Bounds::default(),
+                full: Bounds::default(),
+            }
+        });
+        let view = window.root(cx).unwrap();
+        let cx = crate::VisualTestContext::from_window(window.into(), cx);
+        (view, cx)
+    }
+
+    /// Draws the image at a size in device pixels and returns the size of its raster.
+    fn draw_resized(
+        view: &Entity<CroppedSvg>,
+        (width, height): (i32, i32),
+        cx: &mut crate::VisualTestContext,
+    ) -> (i32, i32) {
+        cx.update(|window, cx| {
+            let pixels = |side: i32| px(side as f32 / window.scale_factor());
+            let full = Bounds::new(Point::default(), size(pixels(width), pixels(height)));
+            view.update(cx, |view, cx| {
+                view.full = full;
+                view.clip = full;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+            assert_eq!(
+                sprite.bounds.size.map(DevicePixels::from),
+                size(DevicePixels(width), DevicePixels(height))
+            );
+            let raster = sprite.tile.bounds.size;
+            (raster.width.0, raster.height.0)
+        })
+    }
+
+    /// Finishes the rasters in progress and draws the views that wait for them.
+    fn finish_rasters(cx: &mut crate::VisualTestContext) {
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                if window.invalidator.is_dirty() {
+                    window.draw(cx).clear(cx);
+                }
+            });
+        }
+    }
+
+    fn uploaded_widths(atlas: &ImageUploadAtlas) -> Vec<i32> {
+        let uploads = atlas.uploads.borrow();
+        uploads.iter().map(|(size, _)| size.width.0).collect()
+    }
+
+    #[gpui::test]
+    fn resized_svg_image_is_rasterized_in_the_background(cx: &mut TestAppContext) {
+        let atlas = Rc::new(ImageUploadAtlas::default());
+        let (view, mut cx) = open_resizable(&test_svg_image(cx), &atlas, cx);
+        for side in [400, 410, 420, 430] {
+            assert_eq!(draw_resized(&view, (side, side), &mut cx), (400, 400));
+        }
+        assert_eq!(uploaded_widths(&atlas), [400]);
+
+        // Both rasters draw the view again. The second frame asks for the current size.
+        finish_rasters(&mut cx);
+        assert_eq!(uploaded_widths(&atlas), [400, 410, 430]);
+        cx.update(|window, _| {
+            let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+            assert_eq!(sprite.tile.bounds.size.width, DevicePixels(430));
+        });
+        assert_eq!(draw_resized(&view, (425, 425), &mut cx), (430, 430));
+        assert_eq!(draw_resized(&view, (404, 404), &mut cx), (400, 400));
+    }
+
+    #[gpui::test]
+    fn svg_image_is_rasterized_at_once_without_a_similar_raster(cx: &mut TestAppContext) {
+        // Small rasters are fast. Others are too blurry when a side is stretched by more than 2.
+        let growing = [(200, 200), (256, 256), (513, 512), (1026, 1025)];
+        let shrinking = [(700, 700), (349, 700), (349, 349)];
+        for sizes in [growing.as_slice(), &shrinking] {
+            let atlas = Rc::new(ImageUploadAtlas::default());
+            let (view, mut window) = open_resizable(&test_svg_image(cx), &atlas, cx);
+            for size in sizes {
+                assert_eq!(draw_resized(&view, *size, &mut window), *size);
+            }
+            let other = test_svg_image(cx);
+            view.update(&mut window, |view, _| view.image = other);
+            assert_eq!(draw_resized(&view, (400, 400), &mut window), (400, 400));
+        }
+    }
+
+    #[gpui::test]
+    fn background_raster_of_svg_image_is_uploaded_once_if_needed(cx: &mut TestAppContext) {
+        #[derive(Debug, PartialEq)]
+        enum Meanwhile {
+            AtlasCleared,
+            ImageDropped,
+            UploadFails,
+        }
+        for (meanwhile, expected) in [
+            (Meanwhile::AtlasCleared, [400, 410].as_slice()),
+            (Meanwhile::ImageDropped, &[400]),
+            (Meanwhile::UploadFails, &[400, 410]),
+        ] {
+            let image = test_svg_image(cx);
+            let atlas = Rc::new(ImageUploadAtlas::default());
+            let (view, mut cx) = open_resizable(&image, &atlas, cx);
+            assert_eq!(draw_resized(&view, (400, 400), &mut cx), (400, 400));
+            assert_eq!(draw_resized(&view, (410, 410), &mut cx), (400, 400));
+            match meanwhile {
+                Meanwhile::AtlasCleared => {
+                    // Without a raster to stretch, the next frame doesn't wait for the other one.
+                    atlas.remove_where(&mut |_| true);
+                    assert_eq!(draw_resized(&view, (410, 410), &mut cx), (410, 410));
+                }
+                Meanwhile::ImageDropped => {
+                    cx.update(|window, _| window.drop_image(image).unwrap());
+                }
+                Meanwhile::UploadFails => atlas.reject_next.set(true),
+            }
+            finish_rasters(&mut cx);
+            assert_eq!(uploaded_widths(&atlas), expected, "{meanwhile:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn failed_raster_of_svg_image_does_not_hold_up_another_size(cx: &mut TestAppContext) {
+        struct Copies {
+            image: Arc<RenderImage>,
+            sides: Vec<i32>,
+        }
+
+        impl Render for Copies {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (image, sides) = (self.image.clone(), self.sides.clone());
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        for side in &sides {
+                            let side = px(*side as f32 / window.scale_factor());
+                            let bounds = Bounds::new(Point::default(), size(side, side));
+                            let image = image.clone();
+                            window
+                                .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                                .unwrap();
+                        }
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        // The upload of the raster for 410 fails, once when no view shows that size any more and
+        // once when a view shows it beside another one.
+        for (sides, uploads) in [
+            (vec![430], [400, 410, 430].as_slice()),
+            (vec![430, 410], &[400, 410, 430, 410]),
+        ] {
+            let atlas = Rc::new(ImageUploadAtlas::default());
+            let image = test_svg_image(cx);
+            let window = cx.add_window(|window, _| {
+                window.sprite_atlas = atlas.clone();
+                Copies {
+                    image,
+                    sides: Vec::new(),
+                }
+            });
+            let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+            for sides in [vec![400], vec![410], sides.clone()] {
+                window
+                    .update(&mut cx, |view, window, cx| {
+                        view.sides = sides;
+                        window.refresh();
+                        cx.notify();
+                    })
+                    .unwrap();
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+            }
+            atlas.reject_next.set(true);
+            finish_rasters(&mut cx);
+            assert_eq!(uploaded_widths(&atlas), uploads);
+            cx.update(|window, _| {
+                let sprites = &window.rendered_frame.scene.polychrome_sprites;
+                let drawn: Vec<_> = sprites
+                    .iter()
+                    .map(|sprite| (sprite.bounds.size.width.0, sprite.tile.bounds.size.width.0))
+                    .collect();
+                let exact: Vec<_> = sides.iter().map(|side| (*side as f32, *side)).collect();
+                assert_eq!(drawn, exact);
             });
         }
     }

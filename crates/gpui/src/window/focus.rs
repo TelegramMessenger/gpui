@@ -215,6 +215,7 @@ impl Window {
 
         self.end_composition_when_focus_leaves(cx);
         self.focus = Some(handle.id);
+        self.tab_stop_reveal = super::tab_reveal::TabStopReveal::Idle;
         self.sync_native_view_focus();
         self.focus_generation.advance();
         self.clear_pending_keystrokes(cx);
@@ -276,25 +277,25 @@ impl Window {
         self.focus_enabled = false;
     }
 
-    /// Move focus to next tab stop.
+    /// Move focus to next tab stop. Elements that scroll bring it into view.
     pub fn focus_next(&mut self, cx: &mut App) {
         if !self.focus_enabled {
             return;
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus_tab_stop(&handle, cx)
         }
     }
 
-    /// Move focus to previous tab stop.
+    /// Move focus to previous tab stop. Elements that scroll bring it into view.
     pub fn focus_prev(&mut self, cx: &mut App) {
         if !self.focus_enabled {
             return;
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus_tab_stop(&handle, cx)
         }
     }
 

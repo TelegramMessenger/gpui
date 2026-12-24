@@ -261,7 +261,9 @@ impl Element for Div {
             handle.set_children(scroll_bounds, &request_layout.child_layout_ids, window);
         }
 
-        self.interactivity.prepaint(
+        let looks_for_tab_stop = window.tab_stop_reveal.is_looking();
+        let mut scroll_view = None;
+        let hitbox = self.interactivity.prepaint(
             global_id,
             inspector_id,
             bounds,
@@ -317,9 +319,18 @@ impl Element for Div {
                     }
                 });
 
+                if looks_for_tab_stop {
+                    let border = style.border_widths.to_pixels(window.rem_size());
+                    scroll_view = Some((border, style.overflow));
+                }
                 hitbox
             },
-        )
+        );
+        if let Some((border, overflow)) = scroll_view {
+            self.interactivity
+                .scroll_to_tab_stop(bounds, border, overflow, window, cx);
+        }
+        hitbox
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]

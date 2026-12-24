@@ -1,0 +1,1 @@
+gpui: Keep items on one line of a `flex_wrap` container that they fill exactly together with a fractional gap, such as `gap(relative(0.03))`. Rounding errors moved the last one to another line at some container sizes.

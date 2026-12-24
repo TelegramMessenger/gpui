@@ -114,6 +114,18 @@ impl DisplayConnection {
         dispatch!(self, connection => Some(connection.graphical_environment()), headless => None)
     }
 
+    /// Asks for a token that lets a program take the focus because of the last press. The
+    /// receiver ends without one if the compositor gives none.
+    pub(crate) fn request_activation_token(
+        &self,
+    ) -> Option<futures::channel::mpsc::UnboundedReceiver<String>> {
+        match self {
+            #[cfg(feature = "wayland")]
+            DisplayConnection::Wayland(connection) => connection.request_activation_token(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         dispatch!(
             self,

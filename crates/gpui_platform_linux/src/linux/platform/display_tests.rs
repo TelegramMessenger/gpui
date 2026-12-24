@@ -1023,6 +1023,9 @@ fn drag_target(events: mpsc::UnboundedSender<Event>) -> impl IntoElement {
     .size(px(96.))
 }
 
+#[cfg(feature = "x11")]
+mod input_method;
+
 async fn open_window<V: Render + 'static>(
     cx: &mut AsyncApp,
     origin: Point<Pixels>,

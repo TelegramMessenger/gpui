@@ -26,7 +26,7 @@ use ashpd::desktop::{
     inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
 };
 use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
-use futures::channel::oneshot;
+use futures::{StreamExt as _, channel::oneshot};
 use gpui_util::{ResultExt as _, new_std_command};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use smallvec::SmallVec;
@@ -983,11 +983,17 @@ impl Platform for LinuxPlatform {
     fn open_with_system(&self, path: &Path) {
         let path = path.to_owned();
         let environment = self.connection.borrow().graphical_environment();
+        let activation_token = self.connection.borrow().request_activation_token();
         self.foreground_executor()
             .background_executor()
             .spawn(async move {
                 let mut command = new_std_command("xdg-open");
                 command.arg(path);
+                if let Some(mut token) = activation_token
+                    && let Some(token) = token.next().await
+                {
+                    command.env("XDG_ACTIVATION_TOKEN", token);
+                }
                 if let Some(environment) = environment {
                     environment.apply_to(&mut command);
                 }
@@ -3081,6 +3087,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "wayland"))]
+mod compositor_tests;
 
 #[cfg(all(test, any(feature = "x11", feature = "wayland")))]
 mod display_tests;

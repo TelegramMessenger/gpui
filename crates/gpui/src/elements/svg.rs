@@ -6,7 +6,7 @@ use crate::{
     Styled, TimedTransformation, Transformation, Window, element::ElementBox,
     scene::SpriteAnimation, svg_renderer::SvgContent,
 };
-use gpui_util::ResultExt;
+use gpui_util::{ResultExt, collections::FxHashSet};
 
 /// An SVG element.
 pub struct Svg {
@@ -197,7 +197,7 @@ impl Element for Svg {
                                 color.opacity(alpha),
                                 cx,
                             )
-                            .log_err();
+                            .unwrap_or_else(|error| log_error_once(data, error, cx));
                     }
                 } else if let Some((path, color)) =
                     self.external_path.as_ref().zip(style.text.color)
@@ -217,7 +217,7 @@ impl Element for Svg {
                             color.opacity(alpha),
                             cx,
                         )
-                        .log_err();
+                        .unwrap_or_else(|error| log_error_once(&svg.atlas_path, error, cx));
                 } else if let Some((path, color)) = self.path.as_ref().zip(style.text.color) {
                     window
                         .paint_animated_svg(
@@ -227,7 +227,7 @@ impl Element for Svg {
                             color.opacity(alpha),
                             cx,
                         )
-                        .log_err();
+                        .unwrap_or_else(|error| log_error_once(path, error, cx));
                 }
             },
         )
@@ -302,6 +302,34 @@ impl Asset for SvgAsset {
     }
 }
 
+/// Hashes of the paths and data of the SVGs whose error has been logged.
+#[derive(Default)]
+struct FailedSvgs(FxHashSet<u64>);
+
+impl crate::Global for FailedSvgs {}
+
+/// How many SVGs are remembered. An app that generates SVGs can make any number of broken ones.
+const MAX_FAILED_SVGS: usize = 1000;
+
+/// Logs why an SVG wasn't drawn, unless an earlier frame did. Every frame with this SVG fails.
+fn log_error_once(svg: impl std::hash::Hash, error: anyhow::Error, cx: &mut App) {
+    use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
+
+    let svg = BuildHasherDefault::<DefaultHasher>::default().hash_one(svg);
+    if cx
+        .try_global::<FailedSvgs>()
+        .is_some_and(|failed| failed.0.contains(&svg))
+    {
+        return;
+    }
+    let failed = &mut cx.default_global::<FailedSvgs>().0;
+    if failed.len() >= MAX_FAILED_SVGS {
+        failed.clear();
+    }
+    failed.insert(svg);
+    Err::<(), _>(error).log_err();
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SvgAsset, SvgContent};
@@ -372,6 +400,70 @@ mod tests {
                 Ok(LINKED_SVG.to_vec())
             })
         }
+    }
+
+    #[crate::test]
+    fn svg_that_cannot_be_drawn_is_reported_once(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Debug, Default)]
+        struct Unreadable(Arc<AtomicUsize>);
+
+        impl std::fmt::Display for Unreadable {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                f.write_str("unreadable")
+            }
+        }
+
+        impl std::error::Error for Unreadable {}
+
+        impl crate::AssetSource for Unreadable {
+            fn load(&self, _: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+                Err(self.clone().into())
+            }
+
+            fn list(&self, _: &str) -> anyhow::Result<Vec<crate::SharedString>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct Icons;
+
+        impl Render for Icons {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().children(
+                    ["first.svg", "second.svg"]
+                        .map(|path| svg().path(path).size(px(16.)).text_color(red())),
+                )
+            }
+        }
+
+        let errors = Unreadable::default();
+        cx.update(|cx| {
+            let source = Arc::new(errors.clone());
+            cx.svg_renderer = crate::SvgRenderer::new(source, cx.text_system().clone());
+        });
+        let window = cx.add_window(|_, _| Icons);
+        for _ in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        }
+        assert_eq!(errors.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[crate::test]
+    fn failed_svgs_are_forgotten_above_the_limit(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            for svg in 0..=super::MAX_FAILED_SVGS {
+                super::log_error_once(svg, anyhow::anyhow!("broken"), cx);
+                let expected = svg % super::MAX_FAILED_SVGS + 1;
+                assert_eq!(cx.global::<super::FailedSvgs>().0.len(), expected);
+            }
+        });
     }
 
     #[crate::test]

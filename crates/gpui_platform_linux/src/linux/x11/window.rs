@@ -516,6 +516,7 @@ pub(crate) struct X11WindowState {
     /// Whether the window was neither maximized nor fullscreen when `fix_size_if_restored` last ran.
     was_restored: bool,
     input_handler: Option<PlatformInputHandler>,
+    composed_text: super::ime_text::ComposedText,
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
     wm_state: WmState,
@@ -1156,6 +1157,7 @@ impl X11WindowState {
                 renderer: Some(renderer),
                 atoms: *atoms,
                 input_handler: None,
+                composed_text: Default::default(),
                 wm_state: WmState::default(),
                 // The window is not mapped until the client sees `MapNotify`.
                 visibility: WindowVisibility::Hidden,
@@ -1779,7 +1781,25 @@ impl X11WindowStatePtr {
         }
     }
 
+    /// The focused element if it takes composed text. A list or a password field does not.
+    pub(crate) fn ime_focus(&self) -> Option<gpui::FocusId> {
+        let mut input_handler = self.state.borrow_mut().input_handler.take()?;
+        let accepts_text_input = input_handler.query_accepts_text_input();
+        let focus = input_handler.focus_id().filter(|_| accepts_text_input);
+        let mut state = self.state.borrow_mut();
+        state.input_handler.get_or_insert(input_handler);
+        focus
+    }
+
+    /// Call this when a composition ends because the focus has moved. Its field keeps the text.
+    pub(crate) fn keep_composed_text(&self) {
+        self.state.borrow_mut().composed_text.keep();
+    }
+
     pub(crate) fn handle_ime(&self, ime: ImeInput) {
+        if self.state.borrow_mut().composed_text.is_copy(&ime) {
+            return;
+        }
         if self.is_blocked() {
             return;
         }

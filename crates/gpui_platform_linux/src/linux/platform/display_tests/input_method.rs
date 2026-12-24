@@ -1,0 +1,473 @@
+//! What X11 windows do with the answers of an input method.
+use super::{LinuxPlatform, open_window, press_keys, run_app, x11_window};
+use async_process::Command;
+use futures::{
+    FutureExt, StreamExt,
+    channel::{mpsc, oneshot},
+    future::LocalBoxFuture,
+};
+use gpui::{
+    App, AsyncApp, Bounds, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
+    WindowHandle, WindowingModes, canvas, div, point, prelude::*, px,
+};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+    thread::JoinHandle,
+    time::Duration,
+};
+use x11rb::{
+    connection::Connection as _,
+    protocol::{
+        Event,
+        xproto::{
+            AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask,
+            KEY_PRESS_EVENT, PropMode, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, WindowClass,
+        },
+    },
+    wrapper::ConnectionExt as _,
+};
+use xim::{CommitData, PreeditDrawStatus, Request};
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_click_keeps_composed_text_once() {
+    run(|cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            field.compose(window, cx).await;
+            let id = x11_window(window, cx);
+            let click = Command::new("xdotool")
+                .args(["mousemove", "--window", &id, "60", "60", "click", "1"])
+                .status();
+            assert!(click.await.unwrap().success());
+            field.wait_for(|text| text.composed.is_empty()).await;
+
+            // The answer to the click comes before the one to the next letter.
+            press_keys(window, &["a"], cx).await;
+            let text = field.wait_for(|text| !text.composed.is_empty()).await;
+            assert_eq!([text.committed, text.composed], ["1", "1"]);
+
+            // The same text is no copy when it has been composed again.
+            press_keys(window, &["Return"], cx).await;
+            let text = field.wait_for(|text| text.composed.is_empty()).await;
+            assert_eq!(text.committed, "11");
+        })
+    });
+}
+
+// On Wayland, too, the input method is off while the focused element takes no text.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_input_method_follows_the_focused_field() {
+    run(|cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            field.compose(window, cx).await;
+
+            // The next field starts a composition of its own.
+            let (editor, mut next_field) = Editor::new();
+            window
+                .update(cx, |field, window, cx| {
+                    field.editor = editor;
+                    field.focus = cx.focus_handle();
+                    field.focus.focus(window, cx);
+                })
+                .unwrap();
+            wait_for_frame(window, cx).await;
+            press_keys(window, &["a"], cx).await;
+            let text = next_field.wait_for(|text| !text.composed.is_empty()).await;
+            assert_eq!([text.committed, text.composed], ["", "1"]);
+            let text = field.text.take();
+            assert_eq!(text.committed + &text.composed, "1");
+
+            let (keys, mut pressed) = mpsc::unbounded();
+            let _observer = cx.update(|cx| {
+                cx.observe_keystrokes(move |event, _, _| {
+                    let _ = keys.unbounded_send(event.keystroke.key.clone());
+                })
+            });
+            let list = cx.update(|cx| cx.focus_handle());
+            window
+                .update(cx, |_, window, cx| list.focus(window, cx))
+                .unwrap();
+            wait_for_frame(window, cx).await;
+            press_keys(window, &["b"], cx).await;
+            assert_eq!(pressed.next().await.as_deref(), Some("b"));
+
+            window
+                .update(cx, |field, window, cx| {
+                    field.editor.accepts_text_input.set(false);
+                    field.focus.focus(window, cx);
+                })
+                .unwrap();
+            wait_for_frame(window, cx).await;
+            press_keys(window, &["c"], cx).await;
+            assert_eq!(pressed.next().await.as_deref(), Some("c"));
+        })
+    });
+}
+
+/// A field that gets the focus takes text once it is drawn.
+async fn wait_for_frame(window: WindowHandle<TextField>, cx: &mut AsyncApp) {
+    let (send, drawn) = oneshot::channel();
+    window
+        .update(cx, |_, window, _| {
+            window.on_next_frame(|window, _| {
+                window.on_next_frame(|_, _| {
+                    let _ = send.send(());
+                });
+            });
+        })
+        .unwrap();
+    drawn.await.unwrap();
+}
+
+fn run(scenario: fn(&mut AsyncApp) -> LocalBoxFuture<'_, ()>) {
+    thread_local! {
+        static SCENARIO: RefCell<Option<fn(&mut AsyncApp) -> LocalBoxFuture<'_, ()>>> =
+            const { RefCell::new(None) };
+    }
+    SCENARIO.set(Some(scenario));
+    let _input_method = InputMethod::start();
+    run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
+        Box::pin(async move {
+            let scenario = SCENARIO.take().unwrap();
+            let timeout = cx.background_executor().timer(Duration::from_secs(15));
+            futures::select! {
+                _ = scenario(cx).fuse() => {},
+                _ = timeout.fuse() => panic!("timed out waiting for the input method"),
+            }
+        })
+    });
+}
+
+#[derive(Clone, Default)]
+struct Text {
+    committed: String,
+    composed: String,
+}
+
+#[derive(Clone)]
+struct Editor {
+    text: Rc<RefCell<Text>>,
+    changes: mpsc::UnboundedSender<()>,
+    accepts_text_input: Rc<Cell<bool>>,
+}
+
+impl Editor {
+    fn new() -> (Self, Field) {
+        let text = Rc::<RefCell<Text>>::default();
+        let (sender, changes) = mpsc::unbounded();
+        let editor = Self {
+            text: text.clone(),
+            changes: sender,
+            accepts_text_input: Rc::new(Cell::new(true)),
+        };
+        (editor, Field { text, changes })
+    }
+
+    fn edit(&self, edit: impl FnOnce(&mut Text)) {
+        edit(&mut self.text.borrow_mut());
+        let _ = self.changes.unbounded_send(());
+    }
+}
+
+impl InputHandler for Editor {
+    fn accepts_text_input(&mut self, _: &mut Window, _: &mut App) -> bool {
+        self.accepts_text_input.get()
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+        let length = self.text.borrow().composed.len();
+        (length > 0).then_some(0..length)
+    }
+
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+        self.edit(|current| {
+            current.composed.clear();
+            current.committed.push_str(text);
+        });
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+        self.edit(|current| current.composed = text.into());
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {
+        self.edit(|current| {
+            let composed = std::mem::take(&mut current.composed);
+            current.committed.push_str(&composed);
+        });
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct TextField {
+    focus: FocusHandle,
+    editor: Editor,
+}
+
+impl Render for TextField {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (focus, editor) = (self.focus.clone(), self.editor.clone());
+        div().size_full().track_focus(&self.focus).child(
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, cx| window.handle_input(&focus, editor, cx),
+            )
+            .size_full(),
+        )
+    }
+}
+
+struct Field {
+    text: Rc<RefCell<Text>>,
+    changes: mpsc::UnboundedReceiver<()>,
+}
+
+impl Field {
+    async fn wait_for(&mut self, done: impl Fn(&Text) -> bool) -> Text {
+        while !done(&self.text.borrow()) {
+            self.changes.next().await.unwrap();
+        }
+        self.text.borrow().clone()
+    }
+
+    /// Starts a composition. Until the input method is connected, the field gets the letters.
+    async fn compose(&mut self, window: WindowHandle<TextField>, cx: &mut AsyncApp) {
+        while self.text.borrow().composed.is_empty() {
+            press_keys(window, &["a"], cx).await;
+            self.changes.next().await.unwrap();
+        }
+        self.text.borrow_mut().committed.clear();
+    }
+}
+
+async fn open_field(cx: &mut AsyncApp) -> (WindowHandle<TextField>, Field) {
+    let (editor, field) = Editor::new();
+    let origin = point(px(40.), px(40.));
+    let window = open_window(cx, origin, move |focus| TextField { focus, editor }).await;
+    (window, field)
+}
+
+/// Composes a number that counts the letters. Like IBus, it shows the number in the window and
+/// sends it when the window resets the composition. The Return key ends a composition too.
+struct InputMethod(Option<JoinHandle<()>>);
+
+impl InputMethod {
+    fn start() -> Self {
+        let (started, ready) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || serve(started).unwrap());
+        ready.recv().unwrap();
+        Self(Some(thread))
+    }
+}
+
+impl Drop for InputMethod {
+    fn drop(&mut self) {
+        let (connection, _) = x11rb::connect(None).unwrap();
+        let name = connection.intern_atom(false, SELECTION).unwrap();
+        let name = name.reply().unwrap().atom;
+        connection
+            .set_selection_owner(x11rb::NONE, name, x11rb::CURRENT_TIME)
+            .unwrap();
+        connection.sync().unwrap();
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+const SELECTION: &[u8] = b"@server=gpui-test";
+const RETURN_KEY: u8 = 36;
+
+fn draw_composition(old_length: i32, text: &str) -> Request {
+    Request::PreeditDraw {
+        input_method_id: 1,
+        input_context_id: 1,
+        caret: text.len() as i32,
+        chg_first: 0,
+        chg_length: old_length,
+        status: if text.is_empty() {
+            PreeditDrawStatus::NO_STRING
+        } else {
+            PreeditDrawStatus::NO_FEEDBACK
+        },
+        preedit_string: text.into(),
+        feedbacks: vec![],
+    }
+}
+
+fn commit(text: String) -> Request {
+    Request::Commit {
+        input_method_id: 1,
+        input_context_id: 1,
+        data: CommitData::Chars {
+            commited: text.into(),
+            syncronous: false,
+        },
+    }
+}
+
+fn serve(started: std::sync::mpsc::Sender<()>) -> anyhow::Result<()> {
+    let (connection, screen) = x11rb::connect(None)?;
+    let atom = |name: &[u8]| {
+        let cookie = connection.intern_atom(false, name)?;
+        anyhow::Ok(cookie.reply()?.atom)
+    };
+    let send = |window, kind, data: [u32; 5]| {
+        let event = ClientMessageEvent::new(32, window, kind, data);
+        connection.send_event(false, window, EventMask::NO_EVENT, event)?;
+        connection.flush()
+    };
+    let connect = atom(b"_XIM_XCONNECT")?;
+    let protocol = atom(b"_XIM_PROTOCOL")?;
+    let root = connection.setup().roots[screen].root;
+    let window = connection.generate_id()?;
+    let (class, aux) = (WindowClass::INPUT_ONLY, CreateWindowAux::new());
+    connection.create_window(0, window, root, 0, 0, 1, 1, 0, class, 0, &aux)?;
+    let (names, name) = (atom(b"XIM_SERVERS")?, atom(SELECTION)?);
+    connection.change_property32(PropMode::REPLACE, root, names, AtomEnum::ATOM, &[name])?;
+    connection.set_selection_owner(window, name, x11rb::CURRENT_TIME)?;
+    connection.sync()?;
+    started.send(())?;
+
+    let mut client = x11rb::NONE;
+    let mut letters = 0;
+    let mut answers = 0;
+    loop {
+        let request = match connection.wait_for_event()? {
+            Event::SelectionClear(_) => return Ok(()),
+            Event::SelectionRequest(request) => {
+                let (window, property) = (request.requestor, request.property);
+                // The app doesn't read the answer to its second question, the locales.
+                let (kind, value) = (request.target, b"@transport=X/");
+                connection.change_property8(PropMode::REPLACE, window, property, kind, value)?;
+                let notify = SelectionNotifyEvent {
+                    response_type: SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: request.time,
+                    requestor: window,
+                    selection: request.selection,
+                    target: request.target,
+                    property,
+                };
+                connection.send_event(false, window, EventMask::NO_EVENT, notify)?;
+                connection.flush()?;
+                continue;
+            }
+            Event::ClientMessage(message) if message.type_ == connect => {
+                client = message.data.as_data32()[0];
+                send(client, connect, [window, 0, 0, 0, 0])?;
+                continue;
+            }
+            Event::ClientMessage(message) if message.type_ == protocol => {
+                let [length, property, ..] = message.data.as_data32();
+                let kind = AtomEnum::ANY;
+                let data = connection.get_property(true, window, property, kind, 0, length)?;
+                xim::read(&data.reply()?.value)?
+            }
+            _ => continue,
+        };
+        let replies = match request {
+            Request::Connect { .. } => vec![Request::ConnectReply {
+                server_major_protocol_version: 1,
+                server_minor_protocol_version: 0,
+            }],
+            Request::Open { .. } => vec![Request::OpenReply {
+                input_method_id: 1,
+                im_attrs: vec![],
+                ic_attrs: vec![],
+            }],
+            Request::EncodingNegotiation { .. } => vec![Request::EncodingNegotiationReply {
+                input_method_id: 1,
+                category: 0,
+                index: 0,
+            }],
+            Request::GetImValues { .. } => vec![Request::GetImValuesReply {
+                input_method_id: 1,
+                im_attributes: vec![],
+            }],
+            Request::CreateIc { .. } => vec![Request::CreateIcReply {
+                input_method_id: 1,
+                input_context_id: 1,
+            }],
+            Request::ForwardEvent { xev, .. }
+                if xev.response_type == KEY_PRESS_EVENT && xev.detail != RETURN_KEY =>
+            {
+                letters += 1;
+                vec![draw_composition(
+                    i32::from(letters > 1),
+                    &letters.to_string(),
+                )]
+            }
+            Request::ForwardEvent { xev, .. } if xev.response_type != KEY_PRESS_EVENT => continue,
+            Request::ForwardEvent { .. } | Request::ResetIc { .. } if letters > 0 => {
+                let text = std::mem::take(&mut letters).to_string();
+                vec![draw_composition(1, ""), commit(text)]
+            }
+            _ => continue,
+        };
+        for reply in replies {
+            answers += 1;
+            let property = atom(format!("_server{answers}").as_bytes())?;
+            let (kind, data) = (AtomEnum::STRING, xim::write_to_vec(&reply));
+            connection.change_property8(PropMode::REPLACE, client, property, kind, &data)?;
+            send(client, protocol, [data.len() as u32, property, 0, 0, 0])?;
+        }
+    }
+}

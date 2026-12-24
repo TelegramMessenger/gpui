@@ -277,6 +277,8 @@ pub(crate) struct X11ClientState {
     pub(crate) compose_state: Option<xkbc::compose::State>,
     pub(crate) pre_edit_text: Option<String>,
     pub(crate) composing: bool,
+    /// The field that had the focus at the last key.
+    ime_focus: Option<gpui::FocusId>,
     pub(crate) pre_key_char_down: Option<Keystroke>,
     /// The area and refresh interval of each monitor, as of the last time a window was first
     /// shown.
@@ -661,6 +663,7 @@ impl X11Connection {
                 monitor_refresh_rates: Vec::new(),
                 held_key: None,
                 composing: false,
+                ime_focus: None,
 
                 cursor_handle,
                 cursor_styles: FxHashMap::default(),
@@ -1941,6 +1944,20 @@ impl X11Client {
     }
 
     fn xim_handle_event(&self, event: Event) -> Option<()> {
+        if let Event::KeyPress(key) | Event::KeyRelease(key) = &event {
+            let window = self.get_window(key.event)?;
+            let focus = window.ime_focus();
+            let last_focus = std::mem::replace(&mut self.0.borrow_mut().ime_focus, focus);
+            // A composition belongs to the field that it started in. The input method may show it
+            // in a window of its own without telling us.
+            if focus != last_focus {
+                window.keep_composed_text();
+                self.reset_ime();
+            }
+            if focus.is_none() {
+                return self.handle_event(event);
+            }
+        }
         match event {
             Event::KeyPress(event) | Event::KeyRelease(event) => {
                 let mut state = self.0.borrow_mut();

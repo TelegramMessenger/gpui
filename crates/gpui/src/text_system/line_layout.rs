@@ -21,6 +21,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::LineWrapper;
 
+mod divided_clusters;
+
 /// A laid out and styled line of text
 #[derive(Default, Debug)]
 pub struct LineLayout {

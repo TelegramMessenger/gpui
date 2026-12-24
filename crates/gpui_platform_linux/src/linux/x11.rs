@@ -6,6 +6,7 @@ mod display;
 #[cfg(test)]
 mod display_tests;
 mod event;
+mod ime_text;
 mod window;
 mod xim_handler;
 mod xim_messages;

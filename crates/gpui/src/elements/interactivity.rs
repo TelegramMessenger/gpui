@@ -31,6 +31,7 @@ use std::{
 };
 
 pub(super) mod tooltip;
+mod unpainted_hover;
 
 const DRAG_THRESHOLD: f64 = 2.;
 /// Enough for an element that scrolls under a still pointer in one frame and away in the next.
@@ -2506,6 +2507,7 @@ impl Interactivity {
             },
         );
 
+        self.end_hover_unless_painted(global_id, window, cx);
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
 
@@ -2750,6 +2752,16 @@ impl Interactivity {
                 {
                     let mut scroll_handle_state = scroll_handle.0.borrow_mut();
                     scroll_handle_state.overflow = style.overflow;
+                    // With one scrollbar, only the axis that doesn't scroll gets less room. A
+                    // uniform list lays out its own rows and doesn't keep them off the scrollbars.
+                    let has_both_scrollbars = style.overflow.x == Overflow::Scroll
+                        && style.overflow.y == Overflow::Scroll;
+                    scroll_handle_state.scrollbar_gutter =
+                        if has_both_scrollbars && self.uniform_scroll_max_y.is_none() {
+                            window.pixel_snap(style.scrollbar_width.to_pixels(window.rem_size()))
+                        } else {
+                            Pixels::ZERO
+                        };
                     // Scrolling to an item needs this frame's bounds and overflow.
                     // What the handle remembers is from the last frame, and is
                     // empty the first time the element is drawn.
@@ -4788,6 +4800,8 @@ struct ScrollHandleState {
     bounds: Bounds<Pixels>,
     border: Edges<Pixels>,
     max_offset: Point<PrecisePixels>,
+    /// The width of the scrollbars that take room from the children.
+    scrollbar_gutter: Pixels,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,
     active_item_hidden: bool,
@@ -5125,6 +5139,11 @@ impl ScrollHandle {
                 let mut scroll_offset = state.offset.borrow_mut();
                 let viewport = state.inner_bounds().map(PrecisePixels::from);
 
+                let gutter = PrecisePixels::from(state.scrollbar_gutter);
+                let viewport = Bounds {
+                    size: viewport.size.map(|side| side - gutter),
+                    ..viewport
+                };
                 match active_item.strategy {
                     ScrollStrategy::FirstVisible => {
                         if allows_programmatic_scroll(state.overflow.y) {
@@ -8425,6 +8444,49 @@ mod tests {
         assert_eq!(handle.offset().y, px(-65.));
         column.draw(cx, &rows[..3]);
         assert_eq!(handle.offset().y, px(-20.));
+    }
+
+    #[gpui::test]
+    fn scrolling_to_an_item_keeps_it_clear_of_the_scrollbars(cx: &mut TestAppContext) {
+        struct Items {
+            handle: ScrollHandle,
+            in_column: bool,
+        }
+
+        impl Render for Items {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let in_column = self.in_column;
+                div()
+                    .id("items")
+                    .flex()
+                    .when(in_column, |items| items.flex_col())
+                    .size(px(100.))
+                    .overflow_scroll()
+                    .scrollbar_width(px(10.))
+                    .track_scroll(&self.handle)
+                    .children((0..10).map(|_| {
+                        let (width, height) = if in_column { (300., 40.) } else { (40., 300.) };
+                        div().flex_none().w(px(width)).h(px(height))
+                    }))
+            }
+        }
+
+        for in_column in [true, false] {
+            let handle = ScrollHandle::new();
+            handle.scroll_to_item(4);
+            cx.add_window_view(|_, _| Items {
+                handle: handle.clone(),
+                in_column,
+            });
+            // The item ends at 200px, and the scrollbar leaves 90px to show it in.
+            let offset = handle.offset();
+            let (along, across) = if in_column {
+                (offset.y, offset.x)
+            } else {
+                (offset.x, offset.y)
+            };
+            assert_eq!((along, across), (px(-110.), px(0.)));
+        }
     }
 
     #[gpui::test]

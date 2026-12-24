@@ -502,6 +502,8 @@ pub(crate) struct WaylandClientState {
     ime_session: u32,
     ime_surrounding: Option<(String, usize, usize)>,
     composing: bool,
+    /// The surface with the text input focus, which moves after the keyboard focus.
+    ime_surface: Option<ObjectId>,
     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
     // Surface to Window mapping
     windows: FxHashMap<ObjectId, WaylandWindowStatePtr>,
@@ -883,6 +885,8 @@ pub(crate) enum PendingActivation {
     Uri(String),
     /// Path to open in the file explorer.
     Path(PathBuf),
+    /// A program that starts when it has the token.
+    Program(futures::channel::mpsc::UnboundedSender<String>),
     /// A window from ourselves to raise.
     Window(ObjectId),
 }
@@ -1540,6 +1544,7 @@ impl WaylandConnection {
             ime_session: 0,
             ime_surrounding: None,
             composing: false,
+            ime_surface: None,
             last_ime_cursor_rectangle: None,
             outputs: FxHashMap::default(),
             in_progress_outputs,
@@ -1887,6 +1892,21 @@ impl WaylandConnection {
                 .background_executor();
             open_uri_internal(executor, uri, None, state.graphical_environment.clone());
         }
+    }
+
+    pub(crate) fn request_activation_token(
+        &self,
+    ) -> Option<futures::channel::mpsc::UnboundedReceiver<String>> {
+        let state = self.0.borrow();
+        let activation = state.globals.activation.clone()?;
+        let context = state.serial_tracker.activation_context()?;
+        let (program, receiver) = futures::channel::mpsc::unbounded();
+        let token =
+            activation.get_activation_token(&state.globals.qh, PendingActivation::Program(program));
+        token.set_serial(context.serial.as_raw(), &state.wl_seat);
+        token.set_surface(&context.requesting_surface);
+        token.commit();
+        Some(receiver)
     }
 
     pub(crate) fn reveal_path(&self, path: PathBuf) {
@@ -2471,6 +2491,9 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
                 PendingActivation::Path(path) => {
                     reveal_path_internal(executor, path.clone(), Some(token), environment)
                 }
+                PendingActivation::Program(program) => {
+                    program.unbounded_send(token).log_err();
+                }
                 PendingActivation::Window(window) => {
                     let activation = state.globals.activation.clone();
                     if let (Some(window), Some(activation)) =
@@ -2515,6 +2538,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                 let keyboard = seat.get_keyboard(qh, ());
 
                 if let Some(text_input) = state.text_input.take() {
+                    state.ime_surface = None;
                     text_input.destroy();
                     state.ime_pending = PendingIme::default();
                     state.ime_commits = 0;
@@ -2920,6 +2944,41 @@ fn keymap_from_fd(context: &xkb::Context, fd: OwnedFd, size: usize) -> anyhow::R
     Ok(unsafe { xkb::Keymap::from_raw_ptr(keymap) })
 }
 
+/// GNOME ends the composition of a window that loses the focus, and sends its text after the
+/// keyboard has left the window and before the text input does. Returns whether the event was
+/// about such a composition.
+fn finish_composition_without_keyboard(
+    client: &RefCell<WaylandClientState>,
+    event: &zwp_text_input_v3::Event,
+) -> bool {
+    let mut state = client.borrow_mut();
+    match event {
+        zwp_text_input_v3::Event::Enter { surface } => state.ime_surface = Some(surface.id()),
+        zwp_text_input_v3::Event::Leave { .. } => state.ime_surface = None,
+        _ => {}
+    }
+    let Some(surface) = state.ime_surface.clone() else {
+        return false;
+    };
+    let keyboard_window = state.keyboard_focused_window.as_ref();
+    if keyboard_window.is_some_and(|window| window.surface().id() == surface) {
+        return false;
+    }
+    match event {
+        zwp_text_input_v3::Event::CommitString { text } => {
+            let window = get_window(&mut state, &surface);
+            drop(state);
+            if let (Some(window), Some(text)) = (window, text) {
+                window.handle_ime(ImeInput::InsertText(text.clone()));
+            }
+            true
+        }
+        zwp_text_input_v3::Event::PreeditString { .. }
+        | zwp_text_input_v3::Event::DeleteSurroundingText { .. } => true,
+        _ => false,
+    }
+}
+
 impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -2930,6 +2989,9 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         _: &QueueHandle<Self>,
     ) {
         let client = this.get_client();
+        if finish_composition_without_keyboard(&client, &event) {
+            return;
+        }
         let mut state = client.borrow_mut();
         match event {
             zwp_text_input_v3::Event::Enter { .. } => {

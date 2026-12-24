@@ -1374,6 +1374,11 @@ fn border_widths_to_taffy(
 
 trait ToTaffy<Output> {
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> Output;
+
+    /// Converts the width or the height of a [`Size`].
+    fn side_to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> Output {
+        self.to_taffy(rem_size, scale_factor)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1667,6 +1672,19 @@ impl ToTaffy<taffy::style::LengthPercentage> for DefiniteLength {
             }
         }
     }
+
+    /// The only size of this type is the gap. Items and gaps that exactly fill a line of a
+    /// wrapping container can add up to slightly more than its size in `f32`, and Taffy then
+    /// moves the last item to another line. A slightly narrower gap absorbs that error.
+    fn side_to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentage {
+        const TOLERANCE: f32 = 2. * f32::EPSILON;
+        match self {
+            DefiniteLength::Fraction(gap) if *gap > TOLERANCE => {
+                taffy::style::LengthPercentage::percent(gap - TOLERANCE)
+            }
+            _ => self.to_taffy(rem_size, scale_factor),
+        }
+    }
 }
 
 impl ToTaffy<taffy::style::LengthPercentageAuto> for DefiniteLength {
@@ -1744,8 +1762,8 @@ where
     #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> TaffySize<U> {
         TaffySize {
-            width: self.width.to_taffy(rem_size, scale_factor),
-            height: self.height.to_taffy(rem_size, scale_factor),
+            width: self.width.side_to_taffy(rem_size, scale_factor),
+            height: self.height.side_to_taffy(rem_size, scale_factor),
         }
     }
 }
@@ -2487,6 +2505,83 @@ mod tests {
                 leaf(),
             ],
         );
+    }
+
+    #[crate::test]
+    fn items_and_gaps_in_percent_that_fill_a_line_stay_on_it(cx: &mut TestAppContext) {
+        const GAPS: [f32; 5] = [0.01, 0.02, 0.03, 0.04, 0.05];
+        const WIDTHS: [f32; 5] = [100., 200., 333., 500., 757.];
+
+        let line = |vertical: bool, length: f32, count: usize, gap: f32, extra: f32| {
+            let item = (1. - gap * (count - 1) as f32) / count as f32 + extra;
+            let (item, gap) = (crate::relative(item), crate::relative(gap));
+            let items = (0..count).map(move |_| {
+                let item_box = div().flex_none();
+                if vertical {
+                    item_box.w(px(1.)).h(item)
+                } else {
+                    item_box.w(item).h(px(1.))
+                }
+            });
+            let container = div().absolute().flex().flex_wrap().children(items);
+            if vertical {
+                container.flex_col().h(px(length)).gap_y(gap)
+            } else {
+                container.w(px(length)).gap_x(gap)
+            }
+        };
+        let lines = |window: &Window, name: &str| {
+            let size = window.rendered_frame.debug_bounds[name].size;
+            size.width.min(size.height).0
+        };
+
+        let observed = assert_frames_match_uncached_with(
+            cx,
+            vec![frame(move |_| {
+                let mut container = div().size_full();
+                for vertical in [false, true] {
+                    for count in 2..=12 {
+                        for gap in GAPS {
+                            for length in WIDTHS {
+                                container = container.child(
+                                    line(vertical, length, count, gap, 0.).debug_selector(
+                                        move || format!("{count} {gap} {length} {vertical}"),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                // Many gaps must not hide an item that is one pixel too long.
+                container
+                    .child(
+                        line(false, 757., 256, 0.001, 1. / (757. * 256.))
+                            .debug_selector(|| "too long".into()),
+                    )
+                    .into_any_element()
+            })],
+            |_| {},
+            move |window| {
+                let mut broken = Vec::new();
+                for vertical in [false, true] {
+                    for count in 2..=12 {
+                        for gap in GAPS {
+                            for length in WIDTHS {
+                                let name = format!("{count} {gap} {length} {vertical}");
+                                if lines(window, &name) != 1. {
+                                    broken.push(name);
+                                }
+                            }
+                        }
+                    }
+                }
+                (broken, lines(window, "too long"))
+            },
+        );
+        for (broken, too_long) in observed.into_iter().flatten() {
+            assert!(broken.is_empty(), "wrapped: {broken:?}");
+            assert_eq!(too_long, 2.);
+        }
     }
 
     #[crate::test]

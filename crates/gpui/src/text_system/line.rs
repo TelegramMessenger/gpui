@@ -162,6 +162,7 @@ impl ShapedLine {
         paint_line_background(
             self.layout
                 .placement(origin, line_height, align, align_width),
+            &self.text,
             &self.decoration_runs,
             window,
         )
@@ -426,6 +427,7 @@ impl LineLayout {
         }
         paint_line_background(
             self.placement(origin, line_height, align, align_width),
+            "",
             decoration_runs,
             window,
         )
@@ -496,6 +498,7 @@ impl WrappedLine {
         }
         paint_line_background(
             self.placement(origin, line_height, align, bounds),
+            &self.text,
             &self.decoration_runs,
             window,
         )
@@ -795,6 +798,46 @@ fn has_background(decoration_runs: &[DecorationRun]) -> bool {
         .any(|run| run.background_color.is_some())
 }
 
+/// Paints a background that changes inside of ligatures, whose letters share their width equally.
+/// Returns `false` if there is no such ligature.
+fn paint_background_of_letters(
+    line: PlacedLine<'_>,
+    text: &str,
+    decoration_runs: &[DecorationRun],
+    window: &mut Window,
+) -> bool {
+    let mut end = 0;
+    let edges = decoration_runs.windows(2).filter_map(|runs| {
+        end += runs[0].len as usize;
+        (runs[0].background_color != runs[1].background_color).then_some(end)
+    });
+    let divided = line.layout.clusters_divided_at(edges);
+    if divided.is_empty() {
+        return false;
+    }
+    let mut decorations = DecorationCursor::default();
+    for placed in line.rows() {
+        let mut background: Option<(Pixels, Hsla)> = None;
+        let letters = placed.letters(text, &divided).map(|(index, x)| {
+            let (_, style_run) = decorations.seek(decoration_runs, index);
+            (x, style_run.and_then(|run| run.background_color))
+        });
+        for (x, next) in letters.chain([(placed.end_x(), None)]) {
+            if background.map(|(_, color)| color) == next {
+                continue;
+            }
+            if let Some((start, color)) = background {
+                let start = decoration_start(start, x, line.layout.font_size);
+                let origin = point(start, placed.origin.y);
+                let size = size(x - start, line.line_height);
+                window.paint_quad(fill(Bounds { origin, size }, color));
+            }
+            background = next.map(|color| (x, color));
+        }
+    }
+    true
+}
+
 /// For zero-advance text, extend the decoration half an em to the left so it
 /// stays visible. This fallback scales with the font size without depending
 /// on how far unrelated glyphs in the font overhang.
@@ -821,6 +864,7 @@ fn abutting_width(start: Pixels, end: Pixels, scale_factor: f32) -> Pixels {
 
 fn paint_line_background(
     line: PlacedLine<'_>,
+    text: &str,
     decoration_runs: &[DecorationRun],
     window: &mut Window,
 ) -> Result<()> {
@@ -845,6 +889,9 @@ fn paint_line_background(
         return Ok(());
     }
     window.paint_layer(|window| {
+        if paint_background_of_letters(line, text, decoration_runs, window) {
+            return Ok(());
+        }
         let mut decorations = DecorationCursor::default();
         for placed in rows {
             let row_y = placed.origin.y;
@@ -958,6 +1005,97 @@ mod tests {
             text: SharedString::new(text),
             decoration_runs: SmallVec::from(decorations.to_vec()),
         }
+    }
+
+    #[gpui::test]
+    fn background_covers_its_letters_of_a_ligature(cx: &mut TestAppContext) {
+        test_underline_handler_at_scales(cx, |window, cx| {
+            let painted_spans = |window: &mut Window| {
+                let scale = window.scale_factor();
+                let quads = window.flatten_painted_scene().quads.iter();
+                let spans = quads.map(|quad| {
+                    let bounds = quad.bounds;
+                    [bounds.left(), bounds.right(), bounds.top()].map(|edge| edge.0 / scale)
+                });
+                spans.collect::<Vec<_>>()
+            };
+            let highlighted = |text: &str, glyphs: &[(usize, f32)], highlight: Range<usize>| {
+                let run = |len: usize, background_color| DecorationRun {
+                    len: len as u32,
+                    color: black(),
+                    background_color,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let runs = [
+                    run(highlight.start, None),
+                    run(highlight.len(), Some(black())),
+                    run(text.len() - highlight.end, None),
+                ];
+                make_shaped_line(text, glyphs, 24., &runs)
+            };
+            let (origin, height, align) = (Point::default(), px(20.), TextAlign::Left);
+            // The first two letters share a glyph.
+            let file: &[_] = &[(0, 0.), (2, 8.), (3, 16.)];
+            // The last two letters share the glyph on the left.
+            let bla: &[_] = &[(2, 0.), (0, 8.)];
+            for (text, glyphs, highlight, left, right) in [
+                ("file", file, 0..1, 0., 4.),
+                ("file", file, 1..2, 4., 8.),
+                ("file", file, 1..3, 4., 16.),
+                ("file", file, 0..2, 0., 8.),
+                ("file", file, 2..4, 8., 24.),
+                ("ffi", &[(0, 0.)], 1..2, 8., 16.),
+                // The glyphs of a ligature divide its width together.
+                ("ffi", &[(0, 0.), (0, 6.)], 1..2, 8., 16.),
+                ("->", &[(0, 0.)], 1..2, 12., 24.),
+                ("بلا", bla, 2..4, 4., 8.),
+                ("بلا", bla, 4..6, 0., 4.),
+                ("بلا", bla, 0..4, 4., 24.),
+                ("aبلا", &[(0, 0.), (3, 8.), (1, 16.)], 3..5, 12., 16.),
+                // A mark and a line ending without a glyph have no part of their own.
+                ("e\u{301}a", &[(0, 0.), (3, 12.)], 0..1, 0., 12.),
+                ("ab\r", &[(0, 0.), (1, 12.)], 0..2, 0., 24.),
+            ] {
+                let line = highlighted(text, glyphs, highlight.clone());
+                window.clear_painted_scene();
+                line.paint_background(origin, height, align, None, window, cx)
+                    .unwrap();
+                assert_eq!(
+                    painted_spans(window),
+                    [[left, right, 0.]],
+                    "{highlight:?} of {text:?}"
+                );
+            }
+
+            let line = highlighted("a fi", &[(0, 0.), (1, 8.), (2, 16.)], 3..4);
+            let wrapped = WrappedLine {
+                layout: Arc::new(WrappedLineLayout {
+                    unwrapped_layout: line.layout,
+                    wrap_boundaries: SmallVec::from_buf([WrapBoundary {
+                        run_ix: 0,
+                        glyph_ix: 2,
+                    }]),
+                    wrap_width: Some(px(16.)),
+                }),
+                text: line.text,
+                decoration_runs: line.decoration_runs.into_iter().collect(),
+            };
+            window.clear_painted_scene();
+            wrapped
+                .paint_background(origin, height, align, None, window, cx)
+                .unwrap();
+            assert_eq!(painted_spans(window), [[4., 8., 20.]]);
+
+            // Without the text, the letters of a ligature aren't known.
+            let line = highlighted("file", file, 0..1);
+            let runs = &line.decoration_runs;
+            window.clear_painted_scene();
+            line.layout
+                .paint_background(origin, height, align, None, runs, window, cx)
+                .unwrap();
+            assert_eq!(painted_spans(window), [[0., 8., 0.]]);
+        });
     }
 
     #[gpui::test]
