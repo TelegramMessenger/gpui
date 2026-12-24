@@ -689,6 +689,9 @@ struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
     face_info: FontFaceInfo,
+    primary_family_name: Option<SharedString>,
+    stretch: Stretch,
+    style: Style,
     /// Maps characters to the face's glyphs. `None` for a face without a Unicode `cmap`
     /// subtable.
     charmap: Option<Charmap>,
@@ -726,6 +729,22 @@ fn coords_of(
         .variations()
         .normalized_coords([(WGHT, weight.0 as f32)])
         .collect()
+}
+
+fn font_face_identity(
+    db: &cosmic_text::fontdb::Database,
+    id: cosmic_text::fontdb::ID,
+) -> (Option<SharedString>, Stretch, Style) {
+    match db.face(id) {
+        Some(face) => (
+            face.families
+                .first()
+                .map(|(name, _)| SharedString::from(name.clone())),
+            face.stretch,
+            face.style,
+        ),
+        None => (None, Stretch::Normal, Style::Normal),
+    }
 }
 
 /// The weight axis of a variable font.
@@ -1108,11 +1127,16 @@ impl PlatformTextSystem for CosmicTextSystem {
         let font_id = FontId(state.loaded_fonts.len());
         let coords = coords_of(&font_data, weight, chosen.weight_axis);
         let face_info = font_face_info(state.font_system.db(), database_id);
+        let (primary_family_name, stretch, style) =
+            font_face_identity(state.font_system.db(), database_id);
         let charmap = charmap_of(state.font_system.db(), database_id);
         state.loaded_fonts.push(LoadedFont {
             font: font_data,
             features: cosmic_font_features(&font.features),
             face_info,
+            primary_family_name,
+            stretch,
+            style,
             charmap,
             user_fallback_chain,
             user_fallback_chain_generation: fonts_generation,
@@ -1289,19 +1313,15 @@ impl CosmicTextSystemState {
 
     fn font_match_properties(&self, font_id: FontId) -> Option<FontMatchProperties> {
         let loaded_font = self.loaded_fonts.get(font_id.0)?;
-        let Some(face) = self.font_system.db().face(loaded_font.font.id()) else {
-            log::warn!("font face not found in database for font_id {:?}", font_id);
-            return None;
-        };
-        let Some(first_family) = face.families.first() else {
+        let Some(primary_family_name) = loaded_font.primary_family_name.as_ref() else {
             log::warn!("font face has no family names for font_id {:?}", font_id);
             return None;
         };
 
         Some(FontMatchProperties {
-            primary_family_name: first_family.0.clone().into(),
-            stretch: face.stretch,
-            style: face.style,
+            primary_family_name: primary_family_name.clone(),
+            stretch: loaded_font.stretch,
+            style: loaded_font.style,
             weight: loaded_font.weight,
             fallback_weight: loaded_font.requested_weight,
             features: loaded_font.features.clone(),
@@ -1690,11 +1710,16 @@ impl CosmicTextSystemState {
         let font_id = FontId(self.loaded_fonts.len());
         let coords = coords_of(&font, candidate.weight, candidate.weight_axis);
         let face_info = font_face_info(self.font_system.db(), active_id);
+        let (primary_family_name, stretch, style) =
+            font_face_identity(self.font_system.db(), active_id);
         let charmap = charmap_of(self.font_system.db(), active_id);
         self.loaded_fonts.push(LoadedFont {
             font,
             features: cosmic_font_features(&candidate.features),
             face_info,
+            primary_family_name,
+            stretch,
+            style,
             charmap,
             user_fallback_chain: Arc::from(Vec::new()),
             user_fallback_chain_generation: self.fonts_generation,
@@ -1840,10 +1865,15 @@ impl CosmicTextSystemState {
             let font_id = FontId(self.loaded_fonts.len());
             let weight = clamped.unwrap_or(face_weight);
             let coords = coords_of(&font, weight, weight_axis);
+            let (primary_family_name, stretch, style) =
+                font_face_identity(self.font_system.db(), id);
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: CosmicFontFeatures::new(),
                 face_info: font_face_info(self.font_system.db(), id),
+                primary_family_name,
+                stretch,
+                style,
                 charmap: charmap_of(self.font_system.db(), id),
                 user_fallback_chain: Arc::from(Vec::new()),
                 user_fallback_chain_generation: self.fonts_generation,

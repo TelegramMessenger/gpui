@@ -262,6 +262,12 @@ impl WgpuAtlas {
         queue: Arc<wgpu::Queue>,
         reclaim_poll: Arc<Mutex<ReclaimPollState>>,
     ) {
+        {
+            let state = reclaim_poll.lock();
+            if state.stopped || state.pending.is_some() {
+                return;
+            }
+        }
         let done = Arc::new(AtomicBool::new(false));
         queue.on_submitted_work_done({
             let done = Arc::clone(&done);
@@ -445,10 +451,12 @@ impl PlatformAtlas for WgpuAtlas {
         self.state.borrow_mut().remove(key);
         #[cfg(not(target_family = "wasm"))]
         if let Some((device, queue, reclaim_poll)) = reclaim_targets {
-            match device.poll(wgpu::PollType::Poll) {
-                Ok(wgpu::PollStatus::QueueEmpty) => {}
-                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
-                Err(error) => log::debug!("wgpu atlas remove poll skipped: {error}"),
+            if reclaim_poll.lock().pending.is_none() {
+                match device.poll(wgpu::PollType::Poll) {
+                    Ok(wgpu::PollStatus::QueueEmpty) => {}
+                    Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
+                    Err(error) => log::debug!("wgpu atlas remove poll skipped: {error}"),
+                }
             }
         }
     }
@@ -471,10 +479,12 @@ impl PlatformAtlas for WgpuAtlas {
         self.state.borrow_mut().remove_where(predicate);
         #[cfg(not(target_family = "wasm"))]
         if let Some((device, queue, reclaim_poll)) = reclaim_targets {
-            match device.poll(wgpu::PollType::Poll) {
-                Ok(wgpu::PollStatus::QueueEmpty) => {}
-                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
-                Err(error) => log::debug!("wgpu atlas remove_where poll skipped: {error}"),
+            if reclaim_poll.lock().pending.is_none() {
+                match device.poll(wgpu::PollType::Poll) {
+                    Ok(wgpu::PollStatus::QueueEmpty) => {}
+                    Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
+                    Err(error) => log::debug!("wgpu atlas remove_where poll skipped: {error}"),
+                }
             }
         }
     }

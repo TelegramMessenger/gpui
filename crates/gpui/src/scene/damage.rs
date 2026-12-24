@@ -6,7 +6,7 @@ use std::{
 use gpui_util::collections::{FxHashMap, FxHasher};
 use smallvec::SmallVec;
 
-use super::painted_frame::has_outside_content;
+use super::{BufferRetention, painted_frame::has_outside_content, shrink_vec};
 use crate::{
     AtlasChanges, AtlasTile, Bounds, ContentMask, DevicePixels, MonochromeSprite, PaintCustom,
     PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, SubpixelSprite,
@@ -226,6 +226,9 @@ struct Painted {
 pub struct FrameDamage {
     target: Option<FrameTarget>,
     painted: Vec<Painted>,
+    next_painted: Vec<Painted>,
+    painted_retention: BufferRetention,
+    next_painted_retention: BufferRetention,
     effect_images: EffectImages,
     /// What changed in each of the latest frames, one per buffer of the swap chain.
     /// The buffer about to be drawn into was last drawn that many frames ago.
@@ -237,6 +240,9 @@ impl FrameDamage {
     pub fn reset(&mut self) {
         self.target = None;
         self.painted = Vec::new();
+        self.next_painted = Vec::new();
+        self.painted_retention = BufferRetention::default();
+        self.next_painted_retention = BufferRetention::default();
         self.effect_images = EffectImages::default();
     }
 
@@ -262,11 +268,10 @@ impl FrameDamage {
             bottom: target.height as i32,
         };
         let has_outside_content = has_outside_content(scene);
-        let painted = if has_outside_content {
-            Vec::new()
-        } else {
-            painted_in_order(scene, &self.painted)
-        };
+        self.next_painted.clear();
+        if !has_outside_content {
+            painted_in_order(scene, &self.painted, &mut self.next_painted);
+        }
         if has_outside_content || self.target != Some(target) || buffer_count > self.recent.len() {
             self.target = (!has_outside_content).then_some(target);
             self.recent.clear();
@@ -282,7 +287,7 @@ impl FrameDamage {
             match atlas {
                 AtlasChanges::Tiles(_) => {
                     let mut add = |region: DamageRegion| changed.add(region.intersect(whole));
-                    changed_primitives(&self.painted, &painted, &mut add);
+                    changed_primitives(&self.painted, &self.next_painted, &mut add);
                     repainted_tiles(scene, atlas, add);
                 }
                 AtlasChanges::Everything => changed.add(whole),
@@ -293,7 +298,11 @@ impl FrameDamage {
                 self.recent.pop_front();
             }
         }
-        self.painted = painted;
+        let prev_used = self.painted.len();
+        std::mem::swap(&mut self.painted, &mut self.next_painted);
+        std::mem::swap(&mut self.painted_retention, &mut self.next_painted_retention);
+        self.next_painted.clear();
+        shrink_vec(&mut self.next_painted, &mut self.next_painted_retention, prev_used);
         // Until here the last ones were kept, so that a new image could not have the address of one of them.
         self.effect_images.keep(scene);
         let mut redraw = Damage::default();
@@ -306,8 +315,8 @@ impl FrameDamage {
     }
 }
 
-fn painted_in_order(scene: &Scene, previous: &[Painted]) -> Vec<Painted> {
-    let mut painted = Vec::with_capacity(scene.len());
+fn painted_in_order(scene: &Scene, previous: &[Painted], painted: &mut Vec<Painted>) {
+    painted.reserve(scene.len());
     for batch in scene.batches() {
         let mut push = |key,
                         bounds: &Bounds<ScaledPixels>,
@@ -419,7 +428,6 @@ fn painted_in_order(scene: &Scene, previous: &[Painted]) -> Vec<Painted> {
             PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => {}
         }
     }
-    painted
 }
 
 fn sprite_region(
@@ -1220,5 +1228,68 @@ mod tests {
         assert_eq!(changed(&[1, 2, 3, 4], &[1, 3, 4]), region(2, 0, 3, 1));
         assert_eq!(changed(&[7, 7, 1], &[7, 1]), region(7, 0, 8, 1));
         assert!(changed(&[1, 2, 2, 3], &[1, 2, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn painted_buffers_reuse_capacity_and_shrink_after_low_usage() {
+        let mut damage = FrameDamage::default();
+        let target = FrameTarget {
+            width: 800,
+            height: 600,
+            clear_color: [0.0; 4],
+        };
+        let mut large = Scene::default();
+        for i in 0..2_000 {
+            large.insert_primitive(Quad {
+                bounds: Bounds::new(
+                    point(ScaledPixels((i % 80) as f32 * 10.0), ScaledPixels((i / 80) as f32 * 10.0)),
+                    crate::size(ScaledPixels(8.0), ScaledPixels(8.0)),
+                ),
+                content_mask: ContentMask {
+                    bounds: Bounds::new(
+                        point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                        crate::size(ScaledPixels(800.0), ScaledPixels(600.0)),
+                    ),
+                },
+                ..Default::default()
+            });
+        }
+        large.finish();
+
+        damage.advance(&large, &AtlasChanges::default(), target, 2);
+        damage.advance(&large, &AtlasChanges::default(), target, 2);
+        let peak_cap = damage.painted.capacity();
+        let next_cap = damage.next_painted.capacity();
+        assert!(peak_cap >= 2_000);
+        assert!(next_cap >= 2_000);
+        let ptr_a = damage.painted.as_ptr();
+        let ptr_b = damage.next_painted.as_ptr();
+
+        // Steady frames reuse both buffers without reallocating.
+        damage.advance(&large, &AtlasChanges::default(), target, 2);
+        assert_eq!(damage.painted.as_ptr(), ptr_b);
+        assert_eq!(damage.next_painted.as_ptr(), ptr_a);
+
+        // Sustained low usage shrinks both buffers.
+        let mut small = Scene::default();
+        small.insert_primitive(Quad {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                crate::size(ScaledPixels(10.0), ScaledPixels(10.0)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                    crate::size(ScaledPixels(800.0), ScaledPixels(600.0)),
+                ),
+            },
+            ..Default::default()
+        });
+        small.finish();
+        for _ in 0..140 {
+            damage.advance(&small, &AtlasChanges::default(), target, 2);
+        }
+        assert!(damage.painted.capacity() < peak_cap);
+        assert!(damage.next_painted.capacity() < next_cap);
     }
 }
