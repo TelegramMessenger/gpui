@@ -7138,16 +7138,20 @@ impl Window {
         }
         // The interior's corners sit on the corner arcs. Taking the angle along
         // the arc whose tangent is the quad's aspect ratio stays within 1% of
-        // the largest interior.
+        // the largest interior for circular corners.
         let cos = size.height.0 / diagonal;
         let sin = size.width.0 / diagonal;
 
         // A corner's inner border edge is a quarter ellipse around the
-        // corner's center, with the border widths taken off its radius.
+        // corner's center, with the border widths taken off its radius. A
+        // continuous corner starts farther out, and the ellipse that starts at
+        // the same points lies inside it.
         let corner_inset = |radius: ScaledPixels, width_x: ScaledPixels, width_y: ScaledPixels| {
+            let radius_x = quad.corner_curve.reach(radius, size.width);
+            let radius_y = quad.corner_curve.reach(radius, size.height);
             point(
-                width_x.max(radius - (radius - width_x) * cos),
-                width_y.max(radius - (radius - width_y) * sin),
+                width_x.max(radius_x - (radius_x - width_x) * cos),
+                width_y.max(radius_y - (radius_y - width_y) * sin),
             )
         };
 

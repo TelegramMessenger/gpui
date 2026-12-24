@@ -2277,7 +2277,12 @@ impl PlatformWindow for X11Window {
         bounds.size.width -= left + right;
         bounds.size.height -= top + bottom;
 
-        state.wm_state.window_bounds(bounds, state.restore_bounds)
+        // The restored window has its shadow back, unless the window manager decorates it.
+        let restore_bounds = match state.decorations {
+            WindowDecorations::Client => state.restore_bounds.inset(state.client_inset),
+            WindowDecorations::Server => state.restore_bounds,
+        };
+        state.wm_state.window_bounds(bounds, restore_bounds)
     }
 
     fn content_size(&self) -> Size<Pixels> {

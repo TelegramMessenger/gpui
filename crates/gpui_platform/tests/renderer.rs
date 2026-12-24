@@ -959,6 +959,57 @@ fn scaled_premultiplied_sprites_keep_their_edge_color() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn continuous_corners_of_a_wide_box_have_no_steps() -> Result<()> {
+    use gpui::{
+        App, Context, IntoElement, Pixels, Render, Styled as _, TestAppContext, Window, canvas,
+        fill,
+    };
+
+    const RADIUS: f32 = 60.;
+
+    struct Banner;
+
+    impl Render for Banner {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let paint = |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                window.paint_quad(fill(bounds, gpui::black()));
+                window.with_corner_curve(CornerCurve::Continuous, |window| {
+                    window.paint_quad(fill(bounds, gpui::white()).corner_radii(px(RADIUS)));
+                });
+            };
+            canvas(|_, _, _| (), paint).size_full()
+        }
+    }
+
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_platform::current_text_system())
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
+    let window = cx.open_window(size(px(1000.), px(200.)), |_, _| Banner);
+    let banner = cx.capture_screenshot(window.into())?;
+    let [width, height] = [banner.size().width, banner.size().height].map(|side| side.0);
+
+    // The window draws the inside of a large box apart from its corners.
+    let mut scene = Scene::default();
+    let [right, bottom] = [width as f32, height as f32];
+    scene.insert_primitive(solid_quad(0., 0., right, bottom, gpui::black()));
+    scene.insert_primitive(Quad {
+        corner_curve: CornerCurve::Continuous,
+        corner_radii: Corners::all(ScaledPixels(RADIUS * right / 1000.)),
+        ..solid_quad(0., 0., right, bottom, gpui::white())
+    });
+    scene.finish();
+    let whole = headless_renderer()?.render_scene_to_image(&scene, device_size(width, height))?;
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            assert_pixel(&banner, x, y, rgba_pixel(&whole, x, y));
+        }
+    }
+    Ok(())
+}
+
 // Painting takes a window, and `TestAppContext` needs `test-support`, which dev-dependencies
 // leave off.
 #[cfg(feature = "test-support")]

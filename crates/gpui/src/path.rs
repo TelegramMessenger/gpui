@@ -12,6 +12,7 @@ use lyon_path::{ArcFlags, Event, FillRule, LineCap, LineJoin, Polygon};
 use crate::{Bounds, Pixels, Point, ScaledPixels, point, px};
 use gpui_util::canonical_float_bits;
 use std::{
+    f32::consts::FRAC_PI_4,
     hash::{Hash, Hasher},
     sync::{Arc, Mutex, Weak},
 };
@@ -219,12 +220,25 @@ impl PathBuilder {
         }
         // Begins the path here if this is its first segment.
         self.raw.line_to(arc.from);
-        // `WithSvg::arc_to` starts at the wrong angle when the radii differ.
-        arc.for_each_quadratic_bezier_with_t(&mut |curve, range| {
+        // `WithSvg::arc_to` starts at the wrong angle when the radii differ, and its
+        // pieces of an eighth of a turn bulge out of large arcs.
+        let to = arc.to;
+        let arc = arc.to_arc();
+        let sweep = arc.sweep_angle.radians;
+        let pieces = arc_pieces(arc.radii.x.max(arc.radii.y), sweep);
+        let stretch = (sweep / pieces as f32 / 2.0).cos().recip();
+        for piece in 1..=pieces {
+            // The tangents at both ends meet above the middle of the piece.
+            let middle = arc.sample((piece as f32 - 0.5) / pieces as f32);
+            let ctrl = arc.center + (middle - arc.center) * stretch;
             // Rounding can leave the last curve's end next to the requested point.
-            let to = if range.end == 1.0 { arc.to } else { curve.to };
-            self.raw.quadratic_bezier_to(curve.ctrl, to);
-        });
+            let end = if piece == pieces {
+                to
+            } else {
+                arc.sample(piece as f32 / pieces as f32)
+            };
+            self.raw.quadratic_bezier_to(ctrl, end);
+        }
     }
 
     /// Equivalent to `arc_to` in relative coordinates.
@@ -720,6 +734,18 @@ fn downward(from: Point<f32>, to: Point<f32>) -> (Point<f32>, Point<f32>, f32) {
 /// logical pixels.
 const STROKE_RESOLUTION_SCALE: f32 = 2.0;
 
+/// How many quadratic curves an arc needs to stay within about a twentieth of a
+/// logical pixel of exact, before the path is transformed.
+fn arc_pieces(radius: f32, sweep: f32) -> usize {
+    const TOLERANCE: f32 = 0.05;
+    // A quadratic curve that touches both ends of an arc is about
+    // `radius * (angle / 2)^4 / 8` away from it in the middle.
+    let angle = 2.0 * (8.0 * TOLERANCE / radius).powf(0.25);
+    // The lower limit bounds the work for a radius that no display can show.
+    let angle = angle.clamp(1f32.to_radians(), FRAC_PI_4);
+    ((sweep.abs() / angle).ceil() as usize).max(1)
+}
+
 fn finite_point(point: lyon_path::math::Point) -> Result<(f32, f32), Error> {
     if point.x.is_finite() && point.y.is_finite() {
         Ok((point.x, point.y))
@@ -849,6 +875,33 @@ mod tests {
                     assert!(extent > radius_x * 0.99, "extent {extent}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn large_arcs_stay_on_their_circle() {
+        for (radius, height) in [
+            (24.0f32, 24.0f32),
+            (100.0, 100.0),
+            (400.0, 400.0),
+            (2000.0, 2000.0),
+            (2000.0, 100.0),
+        ] {
+            let radii = point(px(radius), px(height));
+            let (left, right) = (point(px(-radius), px(0.)), point(px(radius), px(0.)));
+            let mut builder = PathBuilder::fill();
+            builder.move_to(right);
+            builder.arc_to(radii, px(0.), false, true, left);
+            builder.arc_to(radii, px(0.), false, true, right);
+
+            let farthest = outline_points(builder)
+                .into_iter()
+                .map(|p| ((p.x / radius).hypot(p.y / height) - 1.0).abs() * radius)
+                .fold(0.0, f32::max);
+            assert!(
+                farthest < 0.06,
+                "radii {radius} and {height}: {farthest} off the arc"
+            );
         }
     }
 

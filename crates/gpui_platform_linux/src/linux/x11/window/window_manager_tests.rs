@@ -268,6 +268,51 @@ fn isolated_display_draws_windows_again_when_only_two_edges_are_tiled() {
 
 #[test]
 #[ignore = "requires a private display and input devices"]
+fn isolated_display_leaves_the_shadow_out_of_restore_bounds() {
+    let _display = DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+    let manager = WindowManager::connect();
+    manager.support_client_decorations();
+    run(manager, async |manager, window, seen, cx| {
+        let (id, outer) = window
+            .update(cx, |_, window, _| {
+                window.set_client_inset(px(10.));
+                (x_window(window), window.bounds())
+            })
+            .unwrap();
+        let inner = outer.inset(px(10.));
+
+        for (states, bounds) in [
+            (
+                &[
+                    "_NET_WM_STATE_MAXIMIZED_VERT",
+                    "_NET_WM_STATE_MAXIMIZED_HORZ",
+                ][..],
+                WindowBounds::Maximized as fn(_) -> _,
+            ),
+            (&["_NET_WM_STATE_FULLSCREEN"], WindowBounds::Fullscreen),
+        ] {
+            manager.set_atoms(id, "_NET_WM_STATE", states);
+            let tiling = Tiling::tiled();
+            wait_for(Seen::Frame(Decorations::Client { tiling }), seen).await;
+            window
+                .update(cx, |_, window, _| {
+                    assert_eq!(window.inner_window_bounds(), bounds(inner));
+                    // The app draws no shadow while the window manager decorates the window.
+                    window.request_decorations(WindowDecorations::Server);
+                    assert_eq!(window.inner_window_bounds(), bounds(outer));
+                    window.request_decorations(WindowDecorations::Client);
+                })
+                .unwrap();
+
+            manager.set_atoms(id, "_NET_WM_STATE", &[]);
+            let tiling = Tiling::default();
+            wait_for(Seen::Frame(Decorations::Client { tiling }), seen).await;
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
 fn isolated_display_rings_the_bell_at_once() {
     use x11rb::protocol::xkb::{self, ConnectionExt as _};
 

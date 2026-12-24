@@ -15,7 +15,7 @@ use std::{
         Arc, Once,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result};
@@ -2118,7 +2118,8 @@ impl CaptionButtonPress {
 #[derive(Debug, Clone)]
 struct ClickState {
     button: Cell<MouseButton>,
-    last_click: Cell<Instant>,
+    /// When Windows received the press, in milliseconds since it started.
+    last_click: Cell<u32>,
     last_position: Cell<Point<DevicePixels>>,
     double_click_spatial_tolerance_width: Cell<i32>,
     double_click_spatial_tolerance_height: Cell<i32>,
@@ -2134,7 +2135,7 @@ impl ClickState {
 
         ClickState {
             button: Cell::new(MouseButton::Left),
-            last_click: Cell::new(Instant::now()),
+            last_click: Cell::new(0),
             last_position: Cell::new(Point::default()),
             double_click_spatial_tolerance_width: Cell::new(double_click_spatial_tolerance_width),
             double_click_spatial_tolerance_height: Cell::new(double_click_spatial_tolerance_height),
@@ -2154,14 +2155,16 @@ impl ClickState {
         }]
     }
 
-    fn update(&self, button: MouseButton, new_position: Point<DevicePixels>) -> usize {
+    /// Counts a press that Windows received at `time`, the time of its message. A slow frame can
+    /// delay handling it.
+    fn update(&self, button: MouseButton, new_position: Point<DevicePixels>, time: u32) -> usize {
         let count = self.count(button);
-        if self.button.get() == button && self.is_double_click(new_position) {
+        if self.button.get() == button && self.is_double_click(new_position, time) {
             count.update(|it| it + 1);
         } else {
             count.set(1);
         }
-        self.last_click.set(Instant::now());
+        self.last_click.set(time);
         self.last_position.set(new_position);
         self.button.set(button);
 
@@ -2187,13 +2190,16 @@ impl ClickState {
     }
 
     #[inline]
-    fn is_double_click(&self, new_position: Point<DevicePixels>) -> bool {
+    fn is_double_click(&self, new_position: Point<DevicePixels>, time: u32) -> bool {
         // SM_CXDOUBLECLK and SM_CYDOUBLECLK give the full size of a rectangle centered
         // on the first click. As in Win32 RECT, the right and bottom edges are excluded.
         let inside = |offset: i32, size: i32| (0..size).contains(&(offset + size / 2));
         let offset = new_position - self.last_position.get();
 
-        self.last_click.get().elapsed() < self.double_click_interval.get()
+        // The clock starts again at zero every 49.7 days.
+        let elapsed = Duration::from_millis(time.wrapping_sub(self.last_click.get()).into());
+
+        elapsed < self.double_click_interval.get()
             && inside(offset.x.0, self.double_click_spatial_tolerance_width.get())
             && inside(offset.y.0, self.double_click_spatial_tolerance_height.get())
     }
@@ -4866,6 +4872,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_press_that_waited_counts_from_when_it_was_made() -> anyhow::Result<()> {
+        use gpui::DispatchEventResult;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            System::{SystemInformation::GetTickCount, SystemServices::MK_LBUTTON},
+            UI::WindowsAndMessaging::{
+                DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_LBUTTONDOWN,
+            },
+        };
+
+        let (counted, made) = with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            inner
+                .state
+                .callbacks
+                .input
+                .set(Some(Box::new(|_| DispatchEventResult {
+                    propagate: false,
+                    default_prevented: true,
+                })));
+            let mut message = MSG::default();
+            // SAFETY: The test owns this window and its thread, the message carries only button
+            // flags and coordinates, and `message` is writable.
+            unsafe {
+                let flags = WPARAM(MK_LBUTTON.0 as usize);
+                PostMessageW(Some(hwnd), WM_LBUTTONDOWN, flags, LPARAM(0)).unwrap();
+                // The press waits in the queue for one step of the clock, as during a slow frame.
+                let posted = GetTickCount();
+                while GetTickCount() == posted {
+                    std::hint::spin_loop();
+                }
+                let (first, last) = (WM_LBUTTONDOWN, WM_LBUTTONDOWN);
+                let found = PeekMessageW(&mut message, Some(hwnd), first, last, PM_REMOVE);
+                assert!(found.as_bool());
+                DispatchMessageW(&message);
+            }
+            (inner.state.click_state.last_click.get(), message.time)
+        })?;
+        assert_eq!(counted, made);
+        Ok(())
+    }
+
+    #[test]
     fn title_bar_releases_keep_the_click_count() -> anyhow::Result<()> {
         use windows::Win32::{
             Foundation::WPARAM,
@@ -7067,30 +7116,24 @@ pub(crate) mod tests {
 
     #[test]
     fn test_double_click_interval() {
+        // The presses are handled at once, as after a slow frame. Only their own time counts.
         let state = ClickState::new();
-        assert_eq!(
-            state.update(MouseButton::Left, point(DevicePixels(0), DevicePixels(0))),
-            1
-        );
-        assert_eq!(
-            state.update(MouseButton::Right, point(DevicePixels(0), DevicePixels(0))),
-            1
-        );
-        assert_eq!(
-            state.update(MouseButton::Left, point(DevicePixels(0), DevicePixels(0))),
-            1
-        );
-        assert_eq!(
-            state.update(MouseButton::Left, point(DevicePixels(0), DevicePixels(0))),
-            2
-        );
-        state
-            .last_click
-            .update(|it| it - Duration::from_millis(700));
-        assert_eq!(
-            state.update(MouseButton::Left, point(DevicePixels(0), DevicePixels(0))),
-            1
-        );
+        state.double_click_interval.set(Duration::from_millis(500));
+        let origin = point(DevicePixels(0), DevicePixels(0));
+        for (button, time, expected) in [
+            (MouseButton::Left, u32::MAX - 200, 1),
+            (MouseButton::Right, u32::MAX - 100, 1),
+            (MouseButton::Left, u32::MAX, 1),
+            (MouseButton::Left, 100, 2),
+            (MouseButton::Left, 800, 1),
+            (MouseButton::Left, 1299, 2),
+            (MouseButton::Left, 1799, 1),
+            // 801 ms apart, although the clock starts again in between.
+            (MouseButton::Left, u32::MAX, 1),
+            (MouseButton::Left, 800, 1),
+        ] {
+            assert_eq!(state.update(button, origin, time), expected, "{time}");
+        }
     }
 
     #[test]
@@ -7112,9 +7155,9 @@ pub(crate) mod tests {
             state.double_click_interval.set(Duration::MAX);
             let first = point(DevicePixels(-10), DevicePixels(10));
             let second = first + point(DevicePixels(dx), DevicePixels(dy));
-            assert_eq!(state.update(MouseButton::Left, first), 1);
+            assert_eq!(state.update(MouseButton::Left, first, 0), 1);
             assert_eq!(
-                state.update(MouseButton::Left, second),
+                state.update(MouseButton::Left, second, 0),
                 expected,
                 "{width}x{height} at offset ({dx}, {dy})"
             );

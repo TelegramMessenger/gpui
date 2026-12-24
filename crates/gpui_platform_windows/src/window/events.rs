@@ -643,7 +643,7 @@ impl WindowsWindowInner {
         let x = lparam.signed_loword();
         let y = lparam.signed_hiword();
         let physical_point = point(DevicePixels(x as i32), DevicePixels(y as i32));
-        let click_count = self.state.click_state.update(button, physical_point);
+        let click_count = self.count_click(button, physical_point);
         let scale_factor = self.state.scale_factor.get();
 
         let input = PlatformInput::MouseDown(MouseDownEvent {
@@ -657,6 +657,13 @@ impl WindowsWindowInner {
         self.state.callbacks.input.set(Some(func));
 
         if handled { Some(0) } else { Some(1) }
+    }
+
+    /// Counts the press of the message being handled.
+    fn count_click(&self, button: MouseButton, position: Point<DevicePixels>) -> usize {
+        // SAFETY: GetMessageTime only reads the state of the calling thread.
+        let time = unsafe { GetMessageTime() } as u32;
+        self.state.click_state.update(button, position, time)
     }
 
     fn handle_mouse_up_msg(
@@ -1576,7 +1583,7 @@ impl WindowsWindowInner {
             // SAFETY: The receiving HWND is live and cursor_point is writable.
             unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
             let physical_point = point(DevicePixels(cursor_point.x), DevicePixels(cursor_point.y));
-            let click_count = self.state.click_state.update(button, physical_point);
+            let click_count = self.count_click(button, physical_point);
 
             let input = PlatformInput::MouseDown(MouseDownEvent {
                 button,

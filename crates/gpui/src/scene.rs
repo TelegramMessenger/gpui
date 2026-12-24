@@ -2839,6 +2839,16 @@ pub enum CornerCurve {
     Continuous = 1,
 }
 
+impl CornerCurve {
+    /// How far from the corner a curve with this radius leaves a side of this length, at most.
+    pub(crate) fn reach(self, radius: ScaledPixels, side: ScaledPixels) -> ScaledPixels {
+        match self {
+            Self::Circular => radius,
+            Self::Continuous => radius.max((radius * 1.53).min(side / 2.)),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
@@ -3327,14 +3337,10 @@ impl Occluder {
             .top_left
             .max(corners.top_right)
             .max(corners.bottom_left)
-            .max(corners.bottom_right)
-            .as_f32()
-            .max(0.);
-        let reach = match quad.corner_curve {
-            CornerCurve::Circular => radius,
-            CornerCurve::Continuous => radius * 1.53,
-        };
+            .max(corners.bottom_right);
         let bounds = quad.bounds;
+        let long_side = bounds.size.width.max(bounds.size.height);
+        let reach = quad.corner_curve.reach(radius, long_side).as_f32().max(0.);
         let (inset_x, inset_y) = if bounds.size.width >= bounds.size.height {
             (reach, 0.)
         } else {
