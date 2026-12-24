@@ -5,7 +5,7 @@ use gpui::{
     ThreadPriority,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -270,7 +270,7 @@ impl PlatformDispatcher for WebDispatcher {
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
         if self.on_main_thread() {
-            schedule_runnable(&browser_window(), runnable);
+            post_task(runnable);
         } else {
             self.main_thread_mailbox
                 .post(priority, MainThreadItem::Runnable(runnable));
@@ -437,4 +437,64 @@ fn schedule_runnable(window: &web_sys::Window, runnable: RunnableVariant) {
     window
         .set_timeout_with_callback_and_timeout_and_arguments_0(callback, 0)
         .ok();
+}
+
+/// Runnables that wait for their own macrotask on the main thread. A message to
+/// the window starts each one without the delay that browsers add to nested and
+/// hidden-page timers.
+///
+/// Safari lets a task open a link after a click only if the click reaches it
+/// through timers or window messages, not through a `MessagePort`. The queue is
+/// first in, first out, so that each runnable gets the message sent for it.
+struct TaskQueue {
+    runnables: RefCell<VecDeque<RunnableVariant>>,
+    window: web_sys::Window,
+    message: JsValue,
+    _on_message: EventListenerHandle,
+}
+
+impl TaskQueue {
+    fn new() -> Self {
+        let window = browser_window();
+        // Another GPUI app on the same page must not answer this message.
+        let message = JsValue::from_str(&format!("gpui-task-{}", js_sys::Math::random()));
+        let on_message = EventListenerHandle::add(&window, "message", |event| {
+            TASK_QUEUE.with(|queue| queue.handle_message(event.unchecked_ref()));
+        });
+        Self {
+            runnables: RefCell::default(),
+            window,
+            message,
+            _on_message: on_message,
+        }
+    }
+
+    fn handle_message(&self, event: &web_sys::MessageEvent) {
+        let is_own = event
+            .source()
+            .is_some_and(|source| js_sys::Object::is(&source, &self.window))
+            && event.data() == self.message;
+        if !is_own {
+            return;
+        }
+        let runnable = self.runnables.borrow_mut().pop_front();
+        if let Some(runnable) = runnable {
+            runnable.run();
+        }
+    }
+}
+
+thread_local! {
+    static TASK_QUEUE: TaskQueue = TaskQueue::new();
+}
+
+/// Runs the runnable in a later macrotask, so the browser can render and handle
+/// input in between.
+fn post_task(runnable: RunnableVariant) {
+    TASK_QUEUE.with(|queue| {
+        queue.runnables.borrow_mut().push_back(runnable);
+        if let Err(error) = queue.window.post_message(&queue.message, "/") {
+            log::error!("postMessage failed: {error:?}");
+        }
+    });
 }

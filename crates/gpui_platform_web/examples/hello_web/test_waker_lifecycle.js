@@ -70,6 +70,13 @@ try {
     dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
     await until(() => settled(256));
     check(state.maximumPending === 1, "More than one dispatcher waiter was active");
+
+    // As nested timers, 100 wakes would take about 400 ms (4 ms each).
+    const started = performance.now();
+    fixture.yield_repeatedly(100);
+    await until(() => fixture.yields() === 100);
+    const elapsed = performance.now() - started;
+    check(elapsed < 200, `100 self-wakes took ${elapsed} ms`);
     state.result = { delivered: fixture.delivered(), pending: state.pending };
     fixture.free();
     await until(() => state.pending === 0);

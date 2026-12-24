@@ -5,9 +5,13 @@
 
 use gpui::{BackgroundExecutor, ForegroundExecutor};
 use gpui_platform_web::WebDispatcher;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    future::poll_fn,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::Poll,
 };
 use wasm_bindgen::prelude::*;
 
@@ -19,6 +23,7 @@ pub struct WakerLifecycle {
     background: BackgroundExecutor,
     submitted: Arc<AtomicUsize>,
     delivered: Arc<AtomicUsize>,
+    yields: Arc<AtomicUsize>,
 }
 
 impl Default for WakerLifecycle {
@@ -40,6 +45,7 @@ impl WakerLifecycle {
             background,
             submitted: Arc::new(AtomicUsize::new(0)),
             delivered: Arc::new(AtomicUsize::new(0)),
+            yields: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -63,6 +69,25 @@ impl WakerLifecycle {
                 })
                 .detach();
         }
+    }
+
+    /// Runs one foreground task that wakes itself `count` times.
+    pub fn yield_repeatedly(&self, count: usize) {
+        let yields = self.yields.clone();
+        self.foreground
+            .spawn(poll_fn(move |cx| {
+                if yields.load(Ordering::SeqCst) == count {
+                    return Poll::Ready(());
+                }
+                yields.fetch_add(1, Ordering::SeqCst);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }))
+            .detach();
+    }
+
+    pub fn yields(&self) -> usize {
+        self.yields.load(Ordering::SeqCst)
     }
 
     pub fn submitted(&self) -> usize {
