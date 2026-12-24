@@ -213,7 +213,7 @@ fn notify(connection: &RustConnection, request: SelectionRequestEvent) {
 
 /// Drags `data` into the window, then moves and drops it as soon as the window answers.
 /// Returns the accept bit of every `XdndStatus`, followed by that of `XdndFinished`.
-fn drag_offer(target: u32, offer: &str, data: &[u8]) -> Vec<u32> {
+pub(super) fn drag_offer(target: u32, offer: &str, data: &[u8]) -> Vec<u32> {
     let (connection, source) = connect_source();
     let atom = |name: &str| atom(&connection, name);
     let send = |name: &str, data: [u32; 5]| send(&connection, target, name, data);

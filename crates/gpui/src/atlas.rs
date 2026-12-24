@@ -79,8 +79,9 @@ impl From<TileId> for etagere::AllocId {
     }
 }
 
-/// How many written tiles are worth telling apart from an atlas that changed everywhere.
-const MAX_TRACKED_TILES: usize = 64;
+/// How many written tiles are worth telling apart from an atlas that changed everywhere. A panel
+/// with dozens of animated images replaces the tiles of all of them in one frame.
+const MAX_TRACKED_TILES: usize = 1024;
 
 /// The parts of a sprite atlas whose pixels may differ from the last drawn frame.
 #[derive(Debug)]
@@ -126,15 +127,16 @@ impl AtlasChanges {
 
         // На коротких списках дешевле обойти записи в исходном порядке.
         const MIN_WRITES: usize = 8;
+        // Above this many, sorting them is cheaper than a pass over all of them for each sprite.
+        const MANY_WRITES: usize = 64;
         let Self::Tiles(writes) = self else {
             return None;
         };
-        if !(MIN_WRITES..=MAX_TRACKED_TILES).contains(&writes.len()) || sprite_count < writes.len()
-        {
+        if writes.len() < MIN_WRITES || sprite_count < writes.len().min(MANY_WRITES) {
             return None;
         }
 
-        let mut index = smallvec::SmallVec::<[_; MAX_TRACKED_TILES]>::new();
+        let mut index = smallvec::SmallVec::<[_; MANY_WRITES]>::new();
         let mut min = point(i32::MAX, i32::MAX);
         let mut max = point(i32::MIN, i32::MIN);
         let mut pages = [(0u64, 0u64); 3];

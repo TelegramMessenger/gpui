@@ -200,11 +200,13 @@ pub(crate) fn first_center(position: f32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gradient::COMPUTED_RAMPS;
     use anyhow::{Context as _, Result};
     use gpui::{
-        AtlasKey, AtlasTile, DevicePixels, FontId, GlyphId, Hsla, ImageId, Pixels,
-        PlatformAtlas as _, Point, PolychromeSprite, Primitive, Quad, RenderGlyphParams,
-        RenderImageParams, SubpixelSprite, TransformationMatrix, point, size,
+        AtlasKey, AtlasTile, Background, ColorSpace, DevicePixels, FontId, GlyphId, Hsla, ImageId,
+        Pixels, PlatformAtlas as _, Point, PolychromeSprite, Primitive, Quad, RenderGlyphParams,
+        RenderImageParams, SubpixelSprite, TransformationMatrix, linear_color_stop,
+        linear_gradient, point, size,
     };
 
     #[cfg(gpui_changing_scene)]
@@ -443,6 +445,113 @@ mod tests {
         renderer.draw(&sprite, Canvas::new(&mut pixels, SIDE, SIDE), 1);
         assert_eq!(pixels[0], 0xff00_00ff);
         Ok(())
+    }
+
+    /// Every frame of an animated image is an image of its own.
+    #[cfg(gpui_frame_damage)]
+    #[test]
+    fn dozens_of_animated_images_leave_the_rest_of_the_window_alone() -> Result<()> {
+        const IMAGES: usize = 48;
+        let mut renderer = CpuRenderer::default();
+        let mut pixels = vec![0; SIDE * SIDE];
+        let mut next_frame = |renderer: &mut CpuRenderer, frame: usize| -> Result<_> {
+            let mut tiles = Vec::new();
+            for index in 0..IMAGES {
+                let texel = [frame as u8, index as u8, 0, 255];
+                tiles.push(insert(renderer, image_key(frame * IMAGES + index), &texel)?);
+                if frame > 0 {
+                    let last = image_key((frame - 1) * IMAGES + index);
+                    renderer.sprite_atlas().remove(&last);
+                }
+            }
+            let scene = scene(tiles.into_iter().enumerate().map(|(index, tile)| {
+                let (column, row) = (index % 12, index / 12);
+                image(tile, square(column as f32 * 10.0, row as f32 * 10.0, 4.0))
+            }));
+            renderer.draw(&scene, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+            // Drawing this pixel again would erase the mark.
+            let mark = std::mem::replace(&mut pixels[SIDE * SIDE - 1], 0x1234_5678);
+            let shown = (0..IMAGES).map(|index| pixels[(index / 12 * SIDE + index % 12) * 10]);
+            Ok((mark, shown.collect::<Vec<_>>()))
+        };
+        next_frame(&mut renderer, 0)?;
+        for frame in 1..4 {
+            let (mark, shown) = next_frame(&mut renderer, frame)?;
+            assert_eq!(mark, 0x1234_5678, "frame {frame} drew the whole window");
+            for (index, pixel) in shown.into_iter().enumerate() {
+                let expected = 0xff00_0000 | (index as u32) << 8 | frame as u32;
+                assert_eq!(pixel, expected, "image {index} of frame {frame}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_parts_of_diagonal_gradients_share_their_colors() {
+        let whole = square(0.0, 0.0, SIDE as f32);
+        let gradients = [
+            (gpui::red(), gpui::blue(), ColorSpace::Srgb),
+            (gpui::red(), gpui::blue().opacity(0.3), ColorSpace::Srgb),
+            (gpui::red(), gpui::blue(), ColorSpace::Oklab),
+        ]
+        .map(|(from, to, color_space)| {
+            let stops = [(from, 0.0), (to, 1.0)].map(|(color, at)| linear_color_stop(color, at));
+            linear_gradient(30.0, stops[0], stops[1]).color_space(color_space)
+        });
+        let part = |background: Background, mask: Bounds<ScaledPixels>| {
+            Primitive::from(Quad {
+                bounds: whole,
+                content_mask: ContentMask { bounds: mask },
+                background,
+                ..Quad::default()
+            })
+        };
+        let draw = |renderer: &mut CpuRenderer, scene: &Scene| {
+            let mut pixels = vec![0; SIDE * SIDE];
+            renderer.forget();
+            renderer.draw(scene, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+            pixels
+        };
+        let expected = gradients.map(|background| {
+            let scene = scene([part(background, whole)]);
+            draw(&mut CpuRenderer::default(), &scene)
+        });
+
+        let rows = scene((0..SIDE).map(|row| {
+            let mut mask = whole;
+            mask.origin.y = (row as f32).into();
+            mask.size.height = 1.0.into();
+            part(gradients[row % gradients.len()], mask)
+        }));
+        let mut renderer = CpuRenderer::default();
+        COMPUTED_RAMPS.set(0);
+        for _ in 0..2 {
+            let pixels = draw(&mut renderer, &rows);
+            for (row, pixels) in pixels.chunks(SIDE).enumerate() {
+                let expected = &expected[row % gradients.len()][row * SIDE..][..SIDE];
+                assert!(pixels == expected, "row {row} differs");
+            }
+        }
+
+        // A large frame is drawn in bands.
+        let everything = DamageRegion {
+            left: 0,
+            top: 0,
+            right: SIDE as i32,
+            bottom: SIDE as i32,
+        };
+        for (background, expected) in gradients.into_iter().zip(&expected) {
+            let mut pixels = vec![0; SIDE * SIDE];
+            let canvas = Canvas::new(&mut pixels, SIDE, SIDE);
+            let plan = Plan {
+                threads: 1,
+                rows: 16,
+            };
+            let scene = scene([part(background, whole)]);
+            renderer.draw_regions(&scene, canvas, &[everything], plan);
+            assert!(pixels == *expected);
+        }
+        assert_eq!(COMPUTED_RAMPS.get(), gradients.len());
     }
 
     #[test]

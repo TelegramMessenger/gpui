@@ -1,5 +1,5 @@
 //! What a window manager and a panel see of a window, over a second X11 client.
-use super::{Probe, open_window, x11_window};
+use super::{Probe, file_drop::drag_offer, open_window, x11_window};
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
     AsyncApp, Pixels, Window, WindowBackgroundAppearance, WindowHandle, WindowOptions, point,
@@ -296,7 +296,7 @@ async fn check_focus_under_the_pointer(handle: WindowHandle<Probe>, cx: &mut Asy
         .unwrap();
 }
 
-/// The window manager is asked for the app's topmost window.
+/// The window manager is asked for the app's topmost window, or for the one that got files.
 async fn check_activating_the_app(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     let below = open_window(cx, point(px(440.), px(40.)), |_| gpui::EmptyView).await;
     let ids = [window_id(below, cx), window_id(handle, cx)];
@@ -316,6 +316,14 @@ async fn check_activating_the_app(handle: WindowHandle<Probe>, cx: &mut AsyncApp
     let activate = manager.atom("_NET_ACTIVE_WINDOW");
     let (window, _) = manager.message(activate, cx).await;
     assert_eq!(window, ids[1]);
+
+    let manager = WindowManager::connect();
+    manager.listen();
+    let target = ids[0];
+    let drag = async move { drag_offer(target, "text/uri-list", b"file:///tmp/file") };
+    cx.background_executor().spawn(drag).await;
+    let (window, _) = manager.message(activate, cx).await;
+    assert_eq!(window, target);
 
     WindowManager::connect().delete(root, "_NET_CLIENT_LIST_STACKING");
     below

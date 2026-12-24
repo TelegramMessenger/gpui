@@ -127,6 +127,23 @@ impl<T> TileList<T> {
         true
     }
 
+    /// Releases the places after the last tile, once most of a large list is free.
+    fn trim(&mut self) {
+        /// How many places are kept for the next tiles.
+        const ROOM: usize = 256;
+        if self.tiles.len() <= ROOM || self.free.len() < self.tiles.len() / 4 * 3 {
+            return;
+        }
+        let used = self.tiles.iter().rposition(Option::is_some);
+        let used = used.map_or(0, |last| last + 1);
+        if used < self.tiles.len() {
+            self.tiles.truncate(used);
+            self.tiles.shrink_to(used + ROOM);
+            self.free.retain(|index| *index < used);
+            self.free.shrink_to(used + ROOM);
+        }
+    }
+
     /// The part of a tile that a sprite shows and whether it is opaque, unless the tile was
     /// removed. A cached view can still paint such a tile once.
     fn get(&self, bounds: &Bounds<DevicePixels>) -> Option<(Tile<'_, T>, bool)> {
@@ -233,6 +250,15 @@ impl PlatformAtlas for CpuAtlas {
         self.state.borrow().texture_bytes(texture_id)
     }
 
+    fn trim_tile_index(&self) {
+        let mut state = self.state.borrow_mut();
+        state.trim_tile_index();
+        let textures = &mut state.backend;
+        textures.monochrome.trim();
+        textures.polychrome.trim();
+        textures.subpixel.trim();
+    }
+
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
     }
@@ -308,5 +334,62 @@ impl AtlasBackend for Textures {
             AtlasTextureKind::Polychrome => self.polychrome.bytes,
             AtlasTextureKind::Subpixel => self.subpixel.bytes,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context as _;
+    use gpui::{ImageId, RenderImageParams, size};
+
+    #[test]
+    fn a_closed_gallery_leaves_no_places_for_its_images() -> Result<()> {
+        let atlas = CpuAtlas::default();
+        let key = |id| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            })
+        };
+        let insert = |id: usize| {
+            let extent = size(DevicePixels(1), DevicePixels(1));
+            let texel = (id as u32).to_le_bytes();
+            atlas.get_or_insert_with(key(id), &mut || Ok(Some((extent, texel.to_vec().into()))))
+        };
+        let places = || {
+            let state = atlas.state.borrow();
+            let TileList { tiles, free, .. } = &state.backend.polychrome;
+            (tiles.capacity(), free.capacity())
+        };
+        let kept = insert(0)?.context("the atlas has no tile")?;
+        for id in 1..4096 {
+            insert(id)?;
+        }
+        atlas.trim_tile_index();
+        assert!(places().0 >= 4096);
+        for id in 1..4096 {
+            atlas.remove(&key(id));
+        }
+        atlas.trim_tile_index();
+        let (tiles, free) = places();
+        assert!(
+            tiles < 512 && free < 512,
+            "{tiles} places, {free} free ones"
+        );
+
+        // What is left keeps its place, and new tiles get places of their own.
+        assert_eq!(insert(0)?, Some(kept));
+        for id in 5000..5010 {
+            let tile = insert(id)?.context("the atlas has no tile")?;
+            atlas.with_tiles(|tiles| {
+                for (tile, texel) in [(tile, id as u32), (kept, 0)] {
+                    let (shown, _) = tiles.polychrome(&tile).context("the tile has no pixels")?;
+                    assert_eq!(shown.texels[0], texel);
+                }
+                anyhow::Ok(())
+            })?;
+        }
+        Ok(())
     }
 }

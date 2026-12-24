@@ -2088,6 +2088,96 @@ mod tests {
     }
 
     #[test]
+    fn subpixel_text_covers_a_frame_that_an_effect_cleared() -> Result<()> {
+        const TEXT_GROUP: EffectShader = EffectShader {
+            label: "text_group",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var frame: texture_2d<f32>;
+                @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    return vec4f(f32(i & 1u) * 4. - 1., f32(i >> 1u) * 4. - 1., 0., 1.);
+                }
+                @fragment fn clear() -> @location(0) vec4f {
+                    return vec4f(0.);
+                }
+                @fragment fn over_white(@builtin(position) at: vec4f) -> @location(0) vec4f {
+                    let text = textureLoad(frame, vec2i(at.xy), 0);
+                    return text + vec4f(1. - text.a);
+                }
+            ",
+        };
+        let mut renderer = test_renderer(64, 64)?;
+        let key = gpui::RenderGlyphParams {
+            font_id: gpui::FontId(0),
+            glyph_id: gpui::GlyphId(1),
+            font_size: gpui::px(16.),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        };
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(key.into(), &mut || {
+                let size = size(gpui::DevicePixels(16), gpui::DevicePixels(16));
+                Ok(Some((size, vec![255; 16 * 16 * 4].into())))
+            })?
+            .context("no glyph tile")?;
+        let area = bounds(0., 0., 64., 64.);
+        let draw = |fragment, bindings| BackdropEffect {
+            bounds: area,
+            textures: Vec::new(),
+            steps: vec![EffectStep::Draw {
+                shader: TEXT_GROUP,
+                vertex: "vertex",
+                fragment,
+                bindings,
+                target: EffectTarget::Frame,
+                blend: EffectBlend::Replace,
+                vertices: 0..3,
+                area: Some(area),
+            }],
+        };
+        for is_cleared in [false, true] {
+            let mut scene = Scene::default();
+            fill(&mut scene, area, gpui::white());
+            if is_cleared {
+                paint(&mut scene, draw("clear", Vec::new()), 64.);
+            }
+            for (x, color) in [(16., gpui::black()), (32., gpui::black().opacity(0.5))] {
+                let bounds = bounds(x, 16., 16., 16.);
+                scene.insert_primitive(gpui::SubpixelSprite {
+                    order: 0,
+                    pad: 0,
+                    bounds,
+                    content_mask: gpui::ContentMask { bounds },
+                    color,
+                    tile,
+                    transformation: gpui::TransformationMatrix::unit(),
+                });
+            }
+            if is_cleared {
+                paint(
+                    &mut scene,
+                    draw("over_white", vec![EffectBinding::Frame]),
+                    64.,
+                );
+            }
+            scene.finish();
+            let image = render(&mut renderer, &scene)?;
+            assert_eq!(pixel(&image, 8, 24), [255; 4], "{is_cleared}");
+            assert_eq!(pixel(&image, 24, 24), BLACK, "{is_cleared}");
+            let [blue, green, red, alpha] = pixel(&image, 40, 24);
+            assert_eq!(alpha, 255, "{is_cleared}");
+            for channel in [blue, green, red] {
+                assert!((126..=129).contains(&channel), "{is_cleared}: {channel}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn overlapping_effects_see_each_other() -> Result<()> {
         let mut renderer = test_renderer(64, 64)?;
         let scene = scene([

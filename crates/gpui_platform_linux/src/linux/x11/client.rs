@@ -83,6 +83,9 @@ pub(crate) const XINPUT_ALL_DEVICES: xinput::DeviceId = 0;
 pub(crate) const XINPUT_ALL_DEVICE_GROUPS: xinput::DeviceId = 1;
 
 const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
+/// How long events are handled before frames, timers and foreground tasks get their turn. Input
+/// can arrive as fast as it is handled, and then the queue never gets empty.
+const EVENT_TIME_SLICE: Duration = Duration::from_millis(4);
 const XDND_TIMEOUT: Duration = Duration::from_secs(5);
 const XDND_MAX_BYTES: usize = 64 * 1024 * 1024;
 
@@ -307,6 +310,10 @@ pub(crate) struct X11ClientState {
     pub(crate) clipboard_item: Option<ClipboardItem>,
     primary_item: Option<ClipboardItem>,
     xdnd_state: Option<Xdnd>,
+    /// The window that is handling a drop.
+    drop_target: Option<xproto::Window>,
+    /// Whether the event loop is about to handle the events that didn't fit in a time slice.
+    resumes_events: bool,
 }
 
 #[derive(Clone)]
@@ -373,12 +380,16 @@ impl X11ClientStatePtr {
         }
     }
 
-    pub(super) fn update_ime_position(&self, bounds: Bounds<gpui::ScaledPixels>) {
+    pub(super) fn update_ime_position(
+        &self,
+        window: xproto::Window,
+        bounds: Bounds<gpui::ScaledPixels>,
+    ) {
         let Some(client) = self.get_client() else {
             return;
         };
         let mut state = client.0.borrow_mut();
-        if state.composing || !state.has_input_context() {
+        if !state.has_input_context() {
             return;
         }
 
@@ -397,8 +408,8 @@ impl X11ClientStatePtr {
                 xim::AttributeName::InputStyle,
                 xim::InputStyle::PREEDIT_CALLBACKS,
             )
-            .push(xim::AttributeName::ClientWindow, xim_handler.window)
-            .push(xim::AttributeName::FocusWindow, xim_handler.window)
+            .push(xim::AttributeName::ClientWindow, window)
+            .push(xim::AttributeName::FocusWindow, window)
             .nested_list(xim::AttributeName::PreeditAttributes, |b| {
                 b.push(
                     xim::AttributeName::SpotLocation,
@@ -409,7 +420,7 @@ impl X11ClientStatePtr {
                 );
             })
             .build();
-        if let Some(input_context_id) = xim_handler.input_context(xim_handler.window) {
+        if let Some(input_context_id) = xim_handler.input_context(window) {
             let _ = ximc
                 .set_ic_values(xim_handler.im_id, input_context_id, ic_attributes)
                 .log_err();
@@ -718,6 +729,8 @@ impl X11Connection {
                 clipboard_item: None,
                 primary_item: None,
                 xdnd_state: None,
+                drop_target: None,
+                resumes_events: false,
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
@@ -859,6 +872,7 @@ impl X11Client {
 
     fn process_x11_events(&self, xcb_connection: &XCBConnection) -> Result<(), EventHandlerError> {
         let detectable_auto_repeat = self.0.borrow().detectable_auto_repeat;
+        let started_at = Instant::now();
         loop {
             let mut events = Vec::new();
             let mut windows_to_refresh = FxHashSet::default();
@@ -927,6 +941,19 @@ impl X11Client {
                                     events.push(release_event);
                                 }
                                 last_keymap_change_event = Some(event);
+                            }
+                            Event::XinputMotion(motion) => {
+                                if let Some(release_event) = last_key_release.take() {
+                                    events.push(release_event);
+                                }
+                                // Many moves can queue up while a frame is drawn.
+                                if let Some(Event::XinputMotion(last)) = events.last_mut()
+                                    && supersedes_motion(&motion, last)
+                                {
+                                    *last = motion;
+                                } else {
+                                    events.push(Event::XinputMotion(motion));
+                                }
                             }
                             _ => {
                                 if let Some(release_event) = last_key_release.take() {
@@ -1045,8 +1072,36 @@ impl X11Client {
                     });
                 }
             }
+
+            if started_at.elapsed() >= EVENT_TIME_SLICE {
+                self.resume_events_later();
+                break;
+            }
         }
         Ok(())
+    }
+
+    /// Handles more events once the event loop has run what else is due. The connection may have
+    /// read them along with a reply, so its socket doesn't wake the loop.
+    fn resume_events_later(&self) {
+        let mut state = self.0.borrow_mut();
+        if state.resumes_events {
+            return;
+        }
+        let this = state.this.clone();
+        let timer = state
+            .loop_handle
+            .insert_source(Timer::immediate(), move |_, (), _| {
+                if let Some(client) = this.get_client() {
+                    let mut state = client.0.borrow_mut();
+                    state.resumes_events = false;
+                    let xcb_connection = state.xcb_connection.clone();
+                    drop(state);
+                    client.process_x11_events(&xcb_connection).log_err();
+                }
+                TimeoutAction::Drop
+            });
+        state.resumes_events = timer.map_err(|err| err.error).log_err().is_some();
     }
 
     /// Connects to the input method if it runs. `enable_ime` follows once it is ready.
@@ -1205,7 +1260,7 @@ impl X11Client {
             .get_window(window)
             .and_then(|window| window.get_ime_area());
         if let Some(area) = area {
-            client.update_ime_position(area);
+            client.update_ime_position(window, area);
         }
     }
 
@@ -1409,7 +1464,10 @@ impl X11Client {
 
         if entered && let Some(window) = self.get_window(target) {
             if success {
+                // GPUI activates the app during the drop.
+                self.0.borrow_mut().drop_target = Some(target);
                 window.handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+                self.0.borrow_mut().drop_target = None;
             } else {
                 window.handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
                 window.handle_input(PlatformInput::FileDrop(FileDropEvent::Exited));
@@ -1449,9 +1507,15 @@ impl X11Client {
                 }
                 return Some(());
             }
+            let state = &mut *state;
+            let item = if event.selection == xproto::Atom::from(AtomEnum::PRIMARY) {
+                &mut state.primary_item
+            } else {
+                &mut state.clipboard_item
+            };
             // The event may be older than our last copy, which the app can still paste.
-            if !state.clipboard.owns_selection(event.selection) {
-                state.clipboard_item = None;
+            if item.is_some() && !state.clipboard.owns_selection(event.selection) {
+                *item = None;
             }
             return Some(());
         }
@@ -1670,11 +1734,14 @@ impl X11Client {
                 }
             }
             // Another client grabbed the keyboard, for example for a global shortcut. The focus
-            // stays with the window, but the release of a held key may never arrive.
+            // stays with the window.
             Event::FocusIn(event) | Event::FocusOut(event)
-                if event.mode == NotifyMode::GRAB || event.mode == NotifyMode::UNGRAB =>
-            {
-                self.0.borrow_mut().held_key = None;
+                if event.mode == NotifyMode::GRAB || event.mode == NotifyMode::UNGRAB => {}
+            // Follows each FocusIn. A release during a grab or without the focus never arrives,
+            // but a key that is still down goes on repeating.
+            Event::KeymapNotify(event) => {
+                let mut state = self.0.borrow_mut();
+                state.held_key.take_if(|key| !is_key_down(&event, *key));
             }
             Event::FocusIn(event) => {
                 let window = self.get_window(event.event)?;
@@ -1683,8 +1750,6 @@ impl X11Client {
                 state.modifiers = modifiers_from_xkb(&state.xkb);
                 state.capslock = capslock_from_xkb(&state.xkb);
                 state.keyboard_focused_window = Some(event.event);
-                // A release that happened while unfocused never arrives.
-                state.held_key = None;
                 if let Some(handler) = state.xim_handler.as_mut() {
                     handler.window = event.event;
                 }
@@ -2626,8 +2691,16 @@ impl X11Client {
             .log_with_level(log::Level::Debug)
     }
 
-    /// Activates the topmost window of the app, unless one of its windows has the focus.
+    /// Activates the topmost window of the app, unless one of its windows has the focus. During a
+    /// drop, activates the window with the files.
     pub(crate) fn activate(&self) {
+        let drop_target = self.0.borrow().drop_target;
+        if let Some(window) = drop_target.and_then(|target| self.get_window(target)) {
+            if self.0.borrow().keyboard_focused_window != drop_target {
+                window.request_activation();
+            }
+            return;
+        }
         if self.active_window().is_some() {
             return;
         }
@@ -3287,6 +3360,27 @@ pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     Duration::from_micros(micros)
 }
 
+/// Whether only the second of two consecutive motions matters. The axes after the first two are
+/// those of scrolling, where every motion counts.
+fn supersedes_motion(motion: &xinput::MotionEvent, last: &xinput::MotionEvent) -> bool {
+    let moves_pointer = |motion: &xinput::MotionEvent| {
+        motion
+            .valuator_mask
+            .first()
+            .is_some_and(|axes| axes & 3 != 0)
+    };
+    let scrolls = |motion: &xinput::MotionEvent| {
+        let mut axes = motion.valuator_mask.iter().copied();
+        axes.next().is_some_and(|axes| axes & !3 != 0) || axes.any(|axes| axes != 0)
+    };
+    moves_pointer(motion)
+        && !scrolls(last)
+        && motion.event == last.event
+        && motion.sourceid == last.sourceid
+        && motion.button_mask == last.button_mask
+        && motion.mods.effective == last.mods.effective
+}
+
 /// The refresh interval of the monitor that shows most of the window, or of the first monitor
 /// when the window is on none.
 fn refresh_rate_for(window: Bounds<i32>, monitors: &[(Bounds<i32>, Duration)]) -> Option<Duration> {
@@ -3783,13 +3877,23 @@ enum DpiMode {
     NotSet,
 }
 
-/// Asks for an event whenever a program copies something.
+/// The keys of the event start at keycode 8, the first one that a keyboard can have.
+fn is_key_down(event: &xproto::KeymapNotifyEvent, key: xproto::Keycode) -> bool {
+    let Some(byte) = usize::from(key / 8).checked_sub(1) else {
+        return false;
+    };
+    event.keys[byte] & (1 << (key % 8)) != 0
+}
+
+/// Asks for an event whenever a program copies or selects something.
 fn watch_clipboard(connection: &XCBConnection, root: xproto::Window) -> anyhow::Result<()> {
     let clipboard = connection.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
     // The server has to know the version before any other request.
     xfixes::query_version(connection, 1, 0)?.reply()?;
     let mask = xfixes::SelectionEventMask::SET_SELECTION_OWNER;
-    xfixes::select_selection_input(connection, root, clipboard, mask)?.check()?;
+    for selection in [clipboard, AtomEnum::PRIMARY.into()] {
+        xfixes::select_selection_input(connection, root, selection, mask)?.check()?;
+    }
     Ok(())
 }
 

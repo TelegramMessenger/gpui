@@ -7,6 +7,7 @@ use crate::{
     Canvas,
     blend::{self, Channels, Color, Wash, with_four},
     corner::{Cover, StraightEdges, inner_edge, is_opposite_deeper},
+    gradient::Ramps,
     paint::{BackgroundPaint, Paint, Strips},
     renderer::covered,
     shape::{Middle, Row, Shape, Shapes, Side},
@@ -16,6 +17,7 @@ pub(crate) fn draw(
     quad: &Quad,
     shapes: &mut Shapes,
     strips: &mut Strips,
+    ramps: &mut Ramps,
     canvas: &mut Canvas<'_>,
     region: DamageRegion,
 ) {
@@ -42,7 +44,7 @@ pub(crate) fn draw(
         StraightEdges::Hard,
         has_border.then_some(&quad.border_widths),
     );
-    let mut paint = BackgroundPaint::new(&quad.background, &quad.bounds, whole, strips);
+    let mut paint = BackgroundPaint::new(&quad.background, &quad.bounds, whole, strips, ramps);
     if has_border {
         Frame::new(quad, shape).draw(&mut paint, canvas, area);
     } else {

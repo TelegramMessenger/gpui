@@ -122,6 +122,14 @@ pub(super) struct TextField {
     client: Client,
 }
 
+impl TextField {
+    /// Moves the caret as far as this many commits do, but without an edit.
+    #[cfg(feature = "x11")]
+    pub(super) fn move_caret(&self, commits: usize) {
+        self.client.commits.update(|count| count + commits);
+    }
+}
+
 impl Render for TextField {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus.clone();

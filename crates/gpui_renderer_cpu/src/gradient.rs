@@ -1,27 +1,39 @@
 //! Linear gradients, dithered like in the shaders of `gpui_renderer_wgpu`.
 
+use std::cell::OnceCell;
+
 use gpui::{Bounds, ColorSpace, ScaledPixels};
 
-use crate::blend::{self, Channels, Color, FULL, Layer, Pattern, with_four};
+use crate::{
+    blend::{self, Channels, Color, FULL, Layer, Pattern, with_four},
+    cache::{Cache, Key},
+};
 
 /// How the color of a gradient changes from pixel to pixel.
 #[derive(Clone, Copy)]
-pub(crate) enum Direction {
+pub(crate) enum Direction<'a> {
     Across,
     Down,
-    Diagonal,
+    Diagonal(&'a LazyRamp),
 }
 
 /// How many colors a [`Ramp`] has. They are close enough that none in between is missed.
 const RAMP: usize = 1024;
 
 /// The colors from one stop to the other in equal steps, without dithering.
-struct Ramp {
+pub(crate) struct Ramp {
     colors: Box<[Channels; RAMP]>,
     weights: Box<[Channels; RAMP]>,
 }
 
-pub(crate) struct Gradient {
+/// Computed when it is needed.
+pub(crate) type LazyRamp = OnceCell<Ramp>;
+
+/// The ramps of the latest diagonal gradients. A box with round corners is drawn in several
+/// parts and a large frame in bands, and each of them needs the same ramp again.
+pub(crate) type Ramps = Cache<LazyRamp, 9, 16>;
+
+pub(crate) struct Gradient<'a> {
     /// The colors at the stops, in the color space they are mixed in.
     colors: [Color; 2],
     /// Where the stops are, as a fraction of the gradient line.
@@ -30,18 +42,17 @@ pub(crate) struct Gradient {
     center: [f32; 2],
     /// How much of the gradient line one pixel to the right and one down are.
     step: [f32; 2],
-    pub(crate) direction: Direction,
+    pub(crate) direction: Direction<'a>,
     pub(crate) is_opaque: bool,
-    /// Computed when it is needed.
-    ramp: Option<Ramp>,
 }
 
-impl Gradient {
+impl<'a> Gradient<'a> {
     pub(crate) fn new(
         angle: f32,
         [(from, start), (to, end)]: [(Color, f32); 2],
         color_space: ColorSpace,
         bounds: &Bounds<ScaledPixels>,
+        ramps: &'a mut Ramps,
     ) -> Self {
         let radians = (angle % 360.0 - 90.0).to_radians();
         // Rounding makes the cosine of a right angle differ from zero.
@@ -66,10 +77,9 @@ impl Gradient {
             } else if down == 0.0 {
                 Direction::Across
             } else {
-                Direction::Diagonal
+                Direction::Diagonal(ramps.get(ramp_key([from, to], color_space), LazyRamp::new))
             },
             is_opaque: from[3] >= 1.0 && to[3] >= 1.0,
-            ramp: None,
         }
     }
 
@@ -130,8 +140,8 @@ impl Gradient {
         }
     }
 
-    pub(crate) fn fill_diagonal(&mut self, row: &mut [u32], x: i32, y: i32) {
-        let ramp = self.ramp.take().unwrap_or_else(|| self.ramp());
+    pub(crate) fn fill_diagonal(&self, ramp: &LazyRamp, row: &mut [u32], x: i32, y: i32) {
+        let ramp = ramp.get_or_init(|| self.ramp());
         let dither = Dither::new(self.is_opaque, x, y);
         for (first, x) in (0..row.len()).step_by(4).zip((x..).step_by(4)) {
             let steps: [usize; 4] = std::array::from_fn(|index| {
@@ -147,10 +157,11 @@ impl Gradient {
                 }
             });
         }
-        self.ramp = Some(ramp);
     }
 
     fn ramp(&self) -> Ramp {
+        #[cfg(test)]
+        COMPUTED_RAMPS.set(COMPUTED_RAMPS.get() + 1);
         let mut ramp = Ramp {
             colors: Box::new([Channels::default(); RAMP]),
             weights: Box::new([Channels::default(); RAMP]),
@@ -170,6 +181,15 @@ impl Gradient {
         }
         ramp
     }
+}
+
+/// Everything that a [`Ramp`] depends on.
+fn ramp_key(stops: [Color; 2], color_space: ColorSpace) -> Key<9> {
+    let mut key = [color_space as u32; 9];
+    for (bits, channel) in key.iter_mut().zip(stops.as_flattened()) {
+        *bits = channel.to_bits();
+    }
+    key
 }
 
 /// What dithering changes in four neighboring pixels.
@@ -301,4 +321,10 @@ fn oklab_to_srgb([b, a, lightness, alpha]: Color) -> Color {
         }
     });
     [b, g, r, alpha]
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// How many ramps the current test has computed.
+    pub(crate) static COMPUTED_RAMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

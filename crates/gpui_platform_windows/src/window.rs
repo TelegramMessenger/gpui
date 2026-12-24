@@ -47,6 +47,7 @@ use crate::messages::{
     WM_GPUI_START_WINDOW_DRAG,
 };
 use crate::platform::WindowsPlatformInner;
+use crate::saved_bounds::display_for_saved_bounds;
 use crate::system_settings::WindowsSystemSettings;
 use crate::util::{
     configure_dwm_dark_mode, get_window_long, logical_point, null_terminated, set_window_long,
@@ -2539,23 +2540,27 @@ fn rect_bounds(rect: RECT) -> Bounds<DevicePixels> {
 }
 
 /// The display ID locates the maximized or fullscreen HWND, not necessarily
-/// its restore frame. Logical coordinates can overlap at different scales;
-/// prefer the target display, then the first matching monitor in enumeration order.
+/// its restore frame. It is the primary display's if the app named none. Logical
+/// coordinates can overlap at different scales; prefer the target display, then
+/// the first matching monitor in enumeration order.
 fn restore_bounds(
     target: WindowsDisplay,
     bounds: WindowBounds,
 ) -> (WindowsDisplay, Bounds<DevicePixels>) {
     let requested = bounds.get_bounds();
-    if target.check_given_bounds(requested) {
-        return (target, requested.to_device_pixels(target.scale_factor()));
-    }
-    if matches!(
-        bounds,
-        WindowBounds::Maximized(_) | WindowBounds::Fullscreen(_)
-    ) && let Some(display) = available_monitors()
-        .into_iter()
-        .filter_map(|monitor| WindowsDisplay::new(WindowsDisplay::display_id_for_monitor(monitor)))
-        .find(|display| display.check_given_bounds(requested))
+    let display_for_monitor =
+        |monitor| WindowsDisplay::new(WindowsDisplay::display_id_for_monitor(monitor));
+    if let Some(display) = display_for_saved_bounds(
+        target.handle,
+        WindowsDisplay::primary_monitor().map_or(target.handle, |display| display.handle),
+        available_monitors(),
+        matches!(bounds, WindowBounds::Windowed(_)),
+        |monitor| {
+            display_for_monitor(monitor)
+                .is_some_and(|display| display.check_given_bounds(requested))
+        },
+    )
+    .and_then(display_for_monitor)
     {
         return (display, requested.to_device_pixels(display.scale_factor()));
     }

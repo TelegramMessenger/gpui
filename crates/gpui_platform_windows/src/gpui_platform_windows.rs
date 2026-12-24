@@ -21,10 +21,12 @@ mod keyboard;
 mod messages;
 #[cfg(target_os = "windows")]
 mod platform;
+mod saved_bounds;
 #[cfg(target_os = "windows")]
 mod system_notifications;
 #[cfg(target_os = "windows")]
 mod system_settings;
+mod touchpad_gesture;
 #[cfg(target_os = "windows")]
 mod util;
 #[cfg(target_os = "windows")]

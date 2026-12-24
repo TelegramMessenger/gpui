@@ -1558,7 +1558,8 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
 
     SubpixelSpriteFragmentOutput output;
     output.foreground = float4(input.color.rgb, 1.0f);
-    output.alpha = float4(input.color.a * alpha_corrected, 1.0f);
+    float coverage = max(alpha_corrected.r, max(alpha_corrected.g, alpha_corrected.b));
+    output.alpha = input.color.a * float4(alpha_corrected, coverage);
     return output;
 }
 

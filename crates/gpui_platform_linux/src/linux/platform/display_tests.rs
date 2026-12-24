@@ -438,7 +438,9 @@ async fn exercise_display(cx: &mut AsyncApp) {
     let image_target = ("image/png", PNG);
     #[cfg(all(target_os = "linux", feature = "x11"))]
     if compositor == "X11" {
-        check_replaced_copy(handle, &mut received, cx).await;
+        for kind in [ClipboardKind::Standard, ClipboardKind::Primary] {
+            check_replaced_copy(handle, &mut received, kind, cx).await;
+        }
     }
     for (item, targets) in [
         (ClipboardItem::new_string(TEXT.into()), &[text_target][..]),
@@ -488,6 +490,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_failed_dialog(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_held_key(handle, &mut received, cx).await;
+        #[cfg(feature = "x11")]
+        check_key_held_during_focus_change(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_incremental_paste(cx).await;
         #[cfg(feature = "x11")]
@@ -835,6 +839,60 @@ async fn check_held_key(
     assert_eq!(events.next().await, Some(Event::Up("b".into())));
 }
 
+// A key that stays down is pressed once, no matter which window or program had the focus or the
+// keyboard in the meantime.
+#[cfg(feature = "x11")]
+async fn check_key_held_during_focus_change(
+    handle: WindowHandle<Probe>,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::xproto::{ConnectionExt as _, GrabMode, GrabStatus, InputFocus},
+    };
+
+    let id = x11_window(handle, cx);
+    let xdotool = async |args: &[&str]| {
+        let status = Command::new("xdotool").args(args).status().await.unwrap();
+        assert!(status.success());
+    };
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let root = connection.setup().roots[screen].root;
+    xdotool(&["windowfocus", &id, "keydown", "F8"]).await;
+    assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
+    for is_grab in [false, true] {
+        if is_grab {
+            let mode = GrabMode::ASYNC;
+            let grab = connection
+                .grab_keyboard(false, root, x11rb::CURRENT_TIME, mode, mode)
+                .unwrap()
+                .reply()
+                .unwrap();
+            assert_eq!(grab.status, GrabStatus::SUCCESS);
+            connection
+                .ungrab_keyboard(x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+        } else {
+            connection
+                .set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+            xdotool(&["windowfocus", &id]).await;
+        }
+        for _ in 0..5 {
+            let event = events.next().await;
+            let held = Some(Event::Down("f8".into(), true));
+            assert_eq!(event, held, "keyboard grab: {is_grab}");
+        }
+    }
+    xdotool(&["keyup", "F8"]).await;
+    while events.next().await != Some(Event::Up("f8".into())) {}
+}
+
 // Window managers and launchers grab the keyboard for their shortcuts. The focus only moves if
 // they also set it.
 #[cfg(feature = "x11")]
@@ -963,11 +1021,12 @@ async fn check_attention(
 const TEXT: &str = "GPUI\n世界 🦀";
 const PNG: &[u8] = include_bytes!("../../../../gpui/examples/image/app-icon.png");
 
-// Another program copies something, and the memory of the app's own copy is free again.
+// Another program copies or selects something, and the memory of the app's own item is free again.
 #[cfg(all(target_os = "linux", feature = "x11"))]
 async fn check_replaced_copy(
     handle: WindowHandle<Probe>,
     received: &mut mpsc::UnboundedReceiver<Event>,
+    kind: ClipboardKind,
     cx: &mut AsyncApp,
 ) {
     const SIZE: usize = 64 << 20;
@@ -981,9 +1040,7 @@ async fn check_replaced_copy(
     };
     let before = used();
     let item = ClipboardItem::new_string("x".repeat(SIZE));
-    handle
-        .update(cx, |probe, _, _| probe.copy = Some(item))
-        .unwrap();
+    cx.update(|cx| cx.write_clipboard(kind, item));
     // By the second press, the app knows that the clipboard has a new owner: itself.
     for _ in 0..2 {
         press_keys(handle, &["F8"], cx).await;
@@ -992,17 +1049,16 @@ async fn check_replaced_copy(
     }
     assert!(used() >= before + SIZE);
     #[allow(deprecated, reason = "`main` has a newer name for it")]
-    let own = cx.update(|cx| cx.read_clipboard(ClipboardKind::Standard));
+    let own = cx.update(|cx| cx.read_clipboard(kind));
     assert_eq!(own.unwrap().text().unwrap().len(), SIZE);
 
     // The program stays in the background to serve its copy, so it must not keep our output open.
-    let copied = Command::new("sh")
-        .args([
-            "-c",
-            "echo other | xclip -selection clipboard >/dev/null 2>&1",
-        ])
-        .status()
-        .await;
+    let selection = match kind {
+        ClipboardKind::Standard => "clipboard",
+        ClipboardKind::Primary => "primary",
+    };
+    let copy = format!("echo other | xclip -selection {selection} >/dev/null 2>&1");
+    let copied = Command::new("sh").args(["-c", &copy]).status().await;
     assert!(copied.unwrap().success());
     while used() > before + SIZE / 2 {
         let pause = Duration::from_millis(10);
@@ -1970,6 +2026,13 @@ async fn check_desktop_settings(first: WindowHandle<Probe>, cx: &mut AsyncApp) {
     assert_eq!(device_sizes(&first_id), ((360, 240), None));
     assert_eq!(device_sizes(&second_id), ((300, 150), Some((120, 80))));
     check_client_inset(10, [10, 10, 340, 220], cx);
+    // Without fullscreen, it is at the same place on the screen again.
+    let restored = second.update(cx, |_, window, _| window.window_bounds());
+    let same_place = bounds(440., 40., 200., 100.);
+    assert_eq!(
+        restored.unwrap(),
+        gpui::WindowBounds::Fullscreen(same_place)
+    );
     next_frames(first, 2, cx).await;
     assert_eq!(input_region(&first_id), (12, 8, 80, 40));
     set_region(None, cx);

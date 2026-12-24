@@ -42,6 +42,7 @@ pub(crate) struct Clipboard {
     confirmed_source: Option<SourceId>,
     superseded_sources: gpui_util::collections::FxHashMap<u32, (SourceId, u64, ClipboardItem)>,
     primary_contents: Option<ClipboardItem>,
+    primary_source: Option<SourceId>,
     /// Whether `contents` is newer than `current_offer`: the compositor has not yet
     /// announced a selection since it was written.
     contents_unannounced: bool,
@@ -217,6 +218,7 @@ impl Clipboard {
             confirmed_source: None,
             superseded_sources: Default::default(),
             primary_contents: None,
+            primary_source: None,
             contents_unannounced: false,
             primary_contents_unannounced: false,
 
@@ -258,6 +260,7 @@ impl Clipboard {
         }
         self.cached_read = None;
         self.contents_unannounced = false;
+        self.drop_replaced_contents();
         self.current_offer = data_offer;
     }
 
@@ -267,7 +270,28 @@ impl Clipboard {
     ) {
         self.cached_primary_read = None;
         self.primary_contents_unannounced = false;
+        self.drop_replaced_contents();
         self.current_primary_offer = data_offer;
+    }
+
+    /// Frees what another program replaced. The app can still paste an item that the compositor
+    /// has not announced, even if it cancelled the source of it.
+    fn drop_replaced_contents(&mut self) {
+        if self.source.is_none() && !self.contents_unannounced {
+            self.contents = None;
+        }
+        if self.primary_source.is_none() && !self.primary_contents_unannounced {
+            self.primary_contents = None;
+        }
+    }
+
+    /// The app's own item, for as long as it is kept in memory.
+    #[cfg(test)]
+    pub(super) fn own_item(&self, kind: gpui::ClipboardKind) -> Option<&ClipboardItem> {
+        match kind {
+            gpui::ClipboardKind::Standard => self.contents.as_ref(),
+            gpui::ClipboardKind::Primary => self.primary_contents.as_ref(),
+        }
     }
 
     /// The files of the contents: the mime types to offer for them, each with its text.
@@ -354,6 +378,19 @@ impl Clipboard {
         self.remove_snapshot(source);
         if self.source.as_ref() == Some(source) {
             self.source = None;
+            self.drop_replaced_contents();
+        }
+    }
+
+    pub(super) fn bind_primary_source(&mut self, source: SourceId) {
+        self.primary_source = Some(source);
+    }
+
+    pub(super) fn cancel_primary_source(&mut self, source: &SourceId) {
+        // Our own next selection cancels the source of the previous one too.
+        if self.primary_source.as_ref() == Some(source) {
+            self.primary_source = None;
+            self.drop_replaced_contents();
         }
     }
 
@@ -455,8 +492,11 @@ impl Clipboard {
         }
         offer.stalled.set(false);
 
-        if offer.has_mime_type(&self.self_mime) {
-            return self.primary_contents.clone();
+        // A clipboard manager can repeat the marker after the contents are gone.
+        if let Some(contents) = &self.primary_contents
+            && offer.has_mime_type(&self.self_mime)
+        {
+            return Some(contents.clone());
         }
 
         let item = offer
@@ -889,7 +929,7 @@ mod tests {
 
         clipboard.cancel_source(&second_source);
         assert_eq!(clipboard.source_contents(&second_source), None);
-        assert_eq!(clipboard.contents.as_ref(), Some(&second_item));
+        assert_eq!(clipboard.contents, None);
 
         // Wayland can hand out the same object ID again after delete_id.
         // The clipboard manager saved the marker of the first message with its text.

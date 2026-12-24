@@ -836,6 +836,7 @@ impl X11WindowState {
                     | xproto::EventMask::FOCUS_CHANGE
                     | xproto::EventMask::KEY_PRESS
                     | xproto::EventMask::KEY_RELEASE
+                    | xproto::EventMask::KEYMAP_STATE
                     | xproto::EventMask::PROPERTY_CHANGE
                     | xproto::EventMask::VISIBILITY_CHANGE,
             );
@@ -2116,6 +2117,9 @@ impl X11WindowStatePtr {
             // The window manager decides the size on the screen, and it stays the same.
             let device_bounds = state.bounds.to_device_pixels(old_scale_factor);
             state.bounds = device_bounds.to_pixels(scale_factor);
+            // It returns to the same place on the screen, in its logical size.
+            let restored = state.restore_bounds.to_device_pixels(old_scale_factor);
+            state.restore_bounds.origin = restored.to_pixels(scale_factor).origin;
             state.size_when_restored = Some(state.restore_bounds.size);
         } else {
             // The logical position changes with the ConfigureNotify that follows.
@@ -3014,7 +3018,7 @@ impl PlatformWindow for X11Window {
         let client = state.client.clone();
         let bounds = bounds.scale(state.scale_factor);
         drop(state);
-        client.update_ime_position(bounds);
+        client.update_ime_position(self.0.x_window, bounds);
     }
 
     fn supports_backdrop_effects(&self) -> bool {

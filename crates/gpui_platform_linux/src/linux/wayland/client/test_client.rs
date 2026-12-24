@@ -214,15 +214,23 @@ impl TestClient {
             &self.connection(),
             &queue,
         );
+        client.send_pending_mouse_move();
     }
 
     /// Sends an event over the connection and lets the client handle it.
-    pub(super) fn emit(&mut self, object: u32, opcode: u16, arguments: &[u32]) {
-        let arguments = arguments
-            .iter()
-            .flat_map(|argument| argument.to_ne_bytes())
-            .collect::<Vec<_>>();
-        send_event(&mut self.compositor, object, opcode.into(), &arguments).expect("event");
+    pub(in crate::linux::wayland) fn emit(&mut self, object: u32, opcode: u16, arguments: &[u32]) {
+        self.emit_together(object, &[(opcode, arguments.to_vec())]);
+    }
+
+    /// Like `emit`, for events that the client finds together, as after it was busy.
+    pub(super) fn emit_together(&mut self, object: u32, events: &[(u16, Vec<u32>)]) {
+        for (opcode, arguments) in events {
+            let arguments = arguments
+                .iter()
+                .flat_map(|argument| argument.to_ne_bytes())
+                .collect::<Vec<_>>();
+            send_event(&mut self.compositor, object, (*opcode).into(), &arguments).expect("event");
+        }
         self.dispatch();
     }
 

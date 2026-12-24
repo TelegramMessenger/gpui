@@ -410,3 +410,82 @@ fn isolated_display_follows_the_scale_of_another_monitor() {
         window.window.scale_factor() == scale_factor
     });
 }
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_handles_the_last_of_the_queued_pointer_moves() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    xdotool(&["mousemove", "10", "10"]);
+    display.wait_until("the pointer enters", || window.is_hovered.get());
+    let scale_factor = window.window.scale_factor();
+    let inputs = Rc::new(RefCell::new(Vec::new()));
+    window.window.on_input(Box::new({
+        let inputs = inputs.clone();
+        move |input| {
+            let (kind, position) = match input {
+                PlatformInput::MouseMove(event) => ("move", event.position),
+                PlatformInput::MouseDown(event) => ("press", event.position),
+                PlatformInput::MouseUp(event) => ("release", event.position),
+                _ => return Default::default(),
+            };
+            let x = f32::from(position.x) * scale_factor;
+            inputs.borrow_mut().push((kind, x.round() as i32));
+            Default::default()
+        }
+    }));
+
+    // All of this happens while the window is busy.
+    let steps = "mousemove 20 50 mousemove 30 50 mousedown 1 mousemove 40 50 mousemove 50 50 \
+                 mouseup 1 mousemove 60 50";
+    xdotool(&steps.split_whitespace().collect::<Vec<_>>());
+    display.wait_until("the pointer stops", || {
+        inputs.borrow().last() == Some(&("move", 60))
+    });
+    let expected = [
+        ("move", 30),
+        ("press", 30),
+        ("move", 50),
+        ("release", 50),
+        ("move", 60),
+    ];
+    assert_eq!(*inputs.borrow(), expected);
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_draws_while_the_pointer_keeps_moving() {
+    const MOVES: usize = 100;
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    xdotool(&["mousemove", "10", "10"]);
+    display.wait_until("the pointer enters", || window.is_hovered.get());
+    let moves = Rc::new(Cell::new(0));
+    window.window.on_input(Box::new({
+        let moves = moves.clone();
+        move |input| {
+            // The pointer moves on before the window has handled the last move.
+            if matches!(input, PlatformInput::MouseMove(_)) && moves.get() < MOVES {
+                moves.set(moves.get() + 1);
+                xdotool(&["mousemove", "50", &(20 + moves.get() % 2).to_string()]);
+            }
+            Default::default()
+        }
+    }));
+    let moves_before_frame = Rc::new(Cell::new(None));
+    window.window.on_request_frame(Box::new({
+        let moves_before_frame = moves_before_frame.clone();
+        move |_| {
+            moves_before_frame.set(moves_before_frame.get().or(Some(moves.get())));
+        }
+    }));
+
+    xdotool(&["mousemove", "50", "50"]);
+    window.window.schedule_frame();
+    display.wait_until("a frame is drawn", || moves_before_frame.get().is_some());
+    let moves_before_frame = moves_before_frame.get().unwrap();
+    assert!(
+        (1..MOVES).contains(&moves_before_frame),
+        "{moves_before_frame} moves"
+    );
+}

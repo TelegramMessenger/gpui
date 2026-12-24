@@ -143,6 +143,8 @@ pub(super) struct WaylandWindowState {
     /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
     /// mustn't outlive the window, which a display mode switch relies on.
     renderer: Option<Renderer<WaylandCpuSurface>>,
+    /// Whether the renderer draws text for subpixels in the order blue, green, red.
+    is_bgr: bool,
     bounds: Bounds<Pixels>,
     pending_client_resize: Option<Size<Pixels>>,
     scale: f32,
@@ -341,9 +343,11 @@ impl WaylandSurfaceState {
             None
         };
 
+        let mut min_size = Size::default();
         if let Some(size) = params.window_min_size {
             let (width, height) = clamp_wayland_min_size(size);
             toplevel.set_min_size(width, height);
+            min_size = gpui::size(px(width as f32), px(height as f32));
         }
 
         // Attempt to set up window decorations based on the requested configuration
@@ -360,6 +364,8 @@ impl WaylandSurfaceState {
             decoration,
             dialog,
             target_output,
+            min_size,
+            configure_bounds: None,
         }))
     }
 }
@@ -371,6 +377,10 @@ pub(super) struct WaylandXdgSurfaceState {
     dialog: Option<XdgDialogV1>,
     /// The output of the display that the window was opened for.
     target_output: Option<wl_output::WlOutput>,
+    min_size: Size<Pixels>,
+    /// The largest window geometry that the compositor has space for, if it told one. It is for
+    /// example the size of the monitor without its panels.
+    configure_bounds: Option<Size<Pixels>>,
 }
 
 impl WaylandXdgSurfaceState {
@@ -663,7 +673,7 @@ impl WaylandSurfaceState {
                 toplevel,
                 decoration: _decoration,
                 dialog,
-                target_output: _,
+                ..
             }) => {
                 // drop the dialog before toplevel so compositor can explicitly unapply it's effects
                 if let Some(dialog) = dialog {
@@ -702,6 +712,15 @@ pub(crate) struct WaylandWindowStatePtr {
 impl WaylandWindowState {
     fn has_toplevel_viewport(&self) -> bool {
         self.viewport.is_some() && self.surface_state.toplevel().is_some()
+    }
+
+    /// Asks the compositor to say when to draw the next frame, without showing a new one.
+    fn request_frame_callback(&mut self) {
+        if self.pending_frame_callback.is_none() {
+            let callback = self.surface.frame(&self.globals.qh, self.surface.id());
+            self.pending_frame_callback = Some(callback);
+        }
+        self.surface.commit();
     }
 
     pub(crate) fn new(
@@ -788,6 +807,7 @@ impl WaylandWindowState {
             outputs: FxHashMap::default(),
             display: None,
             renderer: Some(renderer),
+            is_bgr: false,
             bounds,
             pending_client_resize: None,
             scale: 1.0,
@@ -824,16 +844,21 @@ impl WaylandWindowState {
             || self.background_appearance != WindowBackgroundAppearance::Opaque
     }
 
-    fn update_subpixel_layout(&mut self) {
+    /// Follows the subpixels of the window's output. Returns whether their order changed.
+    fn update_subpixel_layout(&mut self) -> bool {
         use wayland_client::protocol::wl_output::Subpixel;
         let is_bgr = self
             .display
             .as_ref()
             .and_then(|(_, output)| output.subpixel)
             .is_some_and(|s| s == Subpixel::HorizontalBgr);
+        if mem::replace(&mut self.is_bgr, is_bgr) == is_bgr {
+            return false;
+        }
         if let Some(renderer) = &mut self.renderer {
             renderer.set_subpixel_layout(is_bgr);
         }
+        true
     }
 
     fn primary_output_scale(&mut self) -> Option<i32> {
@@ -942,6 +967,21 @@ impl WaylandWindowState {
             toplevel.set_min_size(size.width, size.height);
             toplevel.set_max_size(size.width, size.height);
         }
+    }
+
+    /// The geometry of a new window that is larger than the space that the compositor has for it.
+    fn limited_opening_geometry(&self) -> Option<Size<Pixels>> {
+        let WaylandSurfaceState::Xdg(xdg) = &self.surface_state else {
+            return None;
+        };
+        let fixed_sizes = self.globals.fixed_sizes.borrow();
+        if fixed_sizes.contains_key(&self.surface.id()) {
+            return None;
+        }
+        let limit = xdg.configure_bounds?.max(&xdg.min_size);
+        let geometry = inset_by_tiling(self.bounds, self.inset(), self.tiling).size;
+        let limited = geometry.min(&limit);
+        (limited != geometry).then_some(limited)
     }
 
     /// Lifts the limits, because compositors may refuse fullscreen to a window with a fixed size.
@@ -1357,11 +1397,7 @@ impl WaylandWindowStatePtr {
             if frame_loop == FrameLoop::PresentationFailed
                 && state.presentation == PresentationState::RetryAfterPresent
             {
-                if state.pending_frame_callback.is_none() {
-                    let callback = state.surface.frame(&state.globals.qh, state.surface.id());
-                    state.pending_frame_callback = Some(callback);
-                }
-                state.surface.commit();
+                state.request_frame_callback();
                 self.frame_loop.set(FrameLoop::AwaitingCallback);
                 return;
             }
@@ -1375,6 +1411,14 @@ impl WaylandWindowStatePtr {
         }
 
         if frame_loop == FrameLoop::RescheduleRequested || state.redraw_requested {
+            // As in `draw_if_changed`, the compositor paces a frame that had nothing to draw, for
+            // example while an animation waits for its next step.
+            if state.presentation == PresentationState::Presented && !state.redraw_requested {
+                state.request_frame_callback();
+                self.frame_loop.set(FrameLoop::AwaitingCallback);
+                return;
+            }
+
             self.frame_loop.set(FrameLoop::RetryScheduled);
             let surface_id = state.surface.id();
             let client = state.client.clone();
@@ -1534,6 +1578,10 @@ impl WaylandWindowStatePtr {
             }
             if !configure.fullscreen && !configure.maximized {
                 if state.surface_state.xdg_surface().is_some() {
+                    if configure.size.is_none() && self.frame_loop.get() == FrameLoop::Unconfigured
+                    {
+                        configure.size = state.limited_opening_geometry();
+                    }
                     // Only xdg sizes describe window geometry excluding client insets.
                     configure.size = configure.windowed_size(
                         state.inset(),
@@ -1699,6 +1747,15 @@ impl WaylandWindowStatePtr {
             } => {
                 self.state.borrow_mut().in_progress_configure =
                     Some(InProgressConfigure::toplevel(width, height, &states));
+
+                false
+            }
+            // The following xdg_surface.configure applies it.
+            xdg_toplevel::Event::ConfigureBounds { width, height } => {
+                if let WaylandSurfaceState::Xdg(xdg) = &mut self.state.borrow_mut().surface_state {
+                    xdg.configure_bounds = (width > 0 && height > 0)
+                        .then(|| size(px(width as f32), px(height as f32)));
+                }
 
                 false
             }
@@ -1877,9 +1934,12 @@ impl WaylandWindowStatePtr {
         );
         let scale = state.primary_output_scale();
         let display_changed = state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
-        state.update_subpixel_layout();
+        let subpixels_changed = state.update_subpixel_layout();
 
-        let new_buffer_scale = scale.filter(|_| scale_source == SurfaceScaleSource::Output);
+        // A minimized window leaves every output, and keeps its scale until it is back on one.
+        let new_buffer_scale = scale
+            .filter(|_| scale_source == SurfaceScaleSource::Output && !state.outputs.is_empty());
+        let scale_changed = new_buffer_scale.is_some_and(|scale| scale as f32 != state.scale);
         if let Some(scale) = new_buffer_scale {
             state.surface.set_buffer_scale(scale);
         }
@@ -1890,7 +1950,9 @@ impl WaylandWindowStatePtr {
         if display_changed {
             self.report_display_changed();
         }
-        self.request_redraw();
+        if subpixels_changed || scale_changed {
+            self.request_redraw();
+        }
     }
 
     pub(crate) fn handle_ime(&self, ime: ImeInput) {
@@ -2098,6 +2160,22 @@ impl WaylandWindowStatePtr {
                 .display_changed
                 .get_or_insert(callback);
         }
+    }
+
+    /// Gives a new window the scale that all outputs have. The compositor names the window's own
+    /// output only after the first frame, which would otherwise be drawn for a scale of 1.
+    pub(super) fn expect_output_scale(&self, scale: i32) {
+        let state = self.state.borrow();
+        let scale_source = SurfaceScaleSource::for_surface(
+            state.surface.version(),
+            state.globals.fractional_scale_manager().is_some(),
+        );
+        if scale_source != SurfaceScaleSource::Output {
+            return;
+        }
+        state.surface.set_buffer_scale(scale);
+        drop(state);
+        self.rescale(scale as f32);
     }
 
     /// Updates the window's copy of an output it is on after the compositor
@@ -2579,11 +2657,7 @@ impl PlatformWindow for WaylandWindow {
 
         // As after a presented frame, the compositor paces the next one. The retry timer
         // would cap it at 60 Hz and keep a hidden window drawing.
-        if state.pending_frame_callback.is_none() {
-            let callback = state.surface.frame(&state.globals.qh, state.surface.id());
-            state.pending_frame_callback = Some(callback);
-        }
-        state.surface.commit();
+        state.request_frame_callback();
         self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         gpui::DrawOutcome::Unchanged
     }
@@ -3515,6 +3589,8 @@ mod fullscreen_output_tests {
             decoration: None,
             dialog: None,
             target_output: Some(output.clone()),
+            min_size: Size::default(),
+            configure_bounds: None,
         };
 
         // The request has one argument, the output, or 0 to let the compositor choose.

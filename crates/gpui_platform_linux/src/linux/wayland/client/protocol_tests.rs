@@ -2,9 +2,9 @@
 use super::WaylandConnection;
 use crate::linux::{LinuxCommon, wayland::clipboard::TEXT_MIME_TYPES};
 use gpui::{
-    Bounds, ClipboardEntry, ClipboardItem, Empty, ExternalDragPayload, ExternalPaths,
-    FileDragPaths, GraphicalEnvironment, Pixels, PlatformWindow, Point, Size, WindowBounds,
-    WindowHandle, WindowKind, WindowParams, point, popup::PopupOptions, px, size,
+    Bounds, ClipboardEntry, ClipboardItem, ClipboardKind, Empty, ExternalDragPayload,
+    ExternalPaths, FileDragPaths, GraphicalEnvironment, Pixels, PlatformWindow, Point, Size,
+    WindowBounds, WindowHandle, WindowKind, WindowParams, point, popup::PopupOptions, px, size,
 };
 use std::{
     any::Any,
@@ -20,6 +20,7 @@ use url::Url;
 use wayland_client::{
     Connection, Proxy as _,
     protocol::{
+        wl_data_device,
         wl_data_device_manager::{self, DndAction},
         wl_data_source, wl_display, wl_pointer, wl_registry, wl_seat, wl_shm, wl_surface,
     },
@@ -28,6 +29,10 @@ use wayland_protocols::{
     wp::{
         fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
         linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1,
+        primary_selection::zv1::client::{
+            zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
+            zwp_primary_selection_source_v1,
+        },
         viewporter::client::{wp_viewport, wp_viewporter},
     },
     xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
@@ -60,9 +65,14 @@ static ONLY_SESSION: Mutex<()> = Mutex::new(());
 impl Session {
     /// Connects to a compositor that has these globals beside the ones that every window needs.
     fn connect(more_globals: &[(&'static str, u32)]) -> Self {
+        Self::connect_to_version(6, more_globals)
+    }
+
+    /// Like `connect`, for a compositor with this version of `wl_compositor`.
+    fn connect_to_version(version: u32, more_globals: &[(&'static str, u32)]) -> Self {
         let only_session = ONLY_SESSION.lock().unwrap_or_else(PoisonError::into_inner);
         let mut globals = vec![
-            ("wl_compositor", 6),
+            ("wl_compositor", version),
             ("wl_shm", 1),
             ("wl_seat", 7),
             ("wl_output", 4),
@@ -169,6 +179,20 @@ impl Session {
     fn emit(&mut self, object: u32, opcode: u16, arguments: &[u32]) {
         send(&mut self.socket, object, opcode, arguments).unwrap();
         self.event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
+    }
+
+    /// Clicks the last window. Only then may the app copy something.
+    fn click(&mut self) {
+        let wm_base = self.bound("xdg_wm_base");
+        let surface = self.last_request(wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[1];
+        let seat = self.bound("wl_seat");
+        let capabilities = wl_seat::Capability::Pointer.bits();
+        self.emit(seat, wl_seat::EVT_CAPABILITIES_OPCODE, &[capabilities]);
+        let pointer = self.last_request(seat, wl_seat::REQ_GET_POINTER_OPCODE)[0];
+        let enter = [1, surface, 0, 0];
+        self.emit(pointer, wl_pointer::EVT_ENTER_OPCODE, &enter);
+        let press = [2, 0, 0x110, wl_pointer::ButtonState::Pressed.into()];
+        self.emit(pointer, wl_pointer::EVT_BUTTON_OPCODE, &press);
     }
 
     /// What another program gets when it asks a data source for this type.
@@ -323,17 +347,7 @@ fn dragged_files_are_offered_for_copying_only() {
 fn copied_files_can_be_pasted_in_file_managers() {
     let mut session = Session::connect(&[("wl_data_device_manager", 3)]);
     let _window = session.open_window(1, WindowKind::Normal);
-    // Only a window that was clicked may copy.
-    let wm_base = session.bound("xdg_wm_base");
-    let surface = session.last_request(wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[1];
-    let seat = session.bound("wl_seat");
-    let capabilities = wl_seat::Capability::Pointer.bits();
-    session.emit(seat, wl_seat::EVT_CAPABILITIES_OPCODE, &[capabilities]);
-    let pointer = session.last_request(seat, wl_seat::REQ_GET_POINTER_OPCODE)[0];
-    let enter = [1, surface, 0, 0];
-    session.emit(pointer, wl_pointer::EVT_ENTER_OPCODE, &enter);
-    let press = [2, 0, 0x110, wl_pointer::ButtonState::Pressed.into()];
-    session.emit(pointer, wl_pointer::EVT_BUTTON_OPCODE, &press);
+    session.click();
 
     // Copies files and returns the data source and the types that it offers.
     let copy = |session: &Session, item: &ClipboardItem| {
@@ -371,6 +385,69 @@ fn copied_files_can_be_pasted_in_file_managers() {
     // A path that isn't one of a file is only text.
     let (_, offers) = copy(&session, &files(["/tmp/one.txt", ""]));
     assert_eq!(offers[..3], TEXT_MIME_TYPES);
+}
+
+// An item can be long, and nobody can ask for it once another program has copied something.
+#[test]
+fn an_item_is_freed_when_another_program_replaces_it() {
+    let mut session = Session::connect(&[
+        ("wl_data_device_manager", 3),
+        ("zwp_primary_selection_device_manager_v1", 1),
+    ]);
+    let _window = session.open_window(1, WindowKind::Normal);
+    session.click();
+
+    for (kind, manager, [new_source, get_device], cancelled, selection) in [
+        (
+            ClipboardKind::Standard,
+            "wl_data_device_manager",
+            [
+                wl_data_device_manager::REQ_CREATE_DATA_SOURCE_OPCODE,
+                wl_data_device_manager::REQ_GET_DATA_DEVICE_OPCODE,
+            ],
+            wl_data_source::EVT_CANCELLED_OPCODE,
+            wl_data_device::EVT_SELECTION_OPCODE,
+        ),
+        (
+            ClipboardKind::Primary,
+            "zwp_primary_selection_device_manager_v1",
+            [
+                zwp_primary_selection_device_manager_v1::REQ_CREATE_SOURCE_OPCODE,
+                zwp_primary_selection_device_manager_v1::REQ_GET_DEVICE_OPCODE,
+            ],
+            zwp_primary_selection_source_v1::EVT_CANCELLED_OPCODE,
+            zwp_primary_selection_device_v1::EVT_SELECTION_OPCODE,
+        ),
+    ] {
+        let manager = session.bound(manager);
+        let device = session.last_request(manager, get_device)[0];
+        // Copies the text and returns its source.
+        let copy = |session: &Session, text: &str| {
+            let item = ClipboardItem::new_string(text.into());
+            session.client.write_clipboard(kind, item);
+            session.last_request(manager, new_source)[0]
+        };
+        let kept = |session: &Session| {
+            let state = session.client.0.borrow();
+            state.clipboard.own_item(kind).and_then(ClipboardItem::text)
+        };
+
+        // The app replaces its own item, and then its window loses the focus.
+        let first = copy(&session, "first");
+        let second = copy(&session, "second");
+        session.emit(first, cancelled, &[]);
+        session.emit(device, selection, &[0]);
+        assert_eq!(kept(&session).as_deref(), Some("second"));
+        session.emit(second, cancelled, &[]);
+        assert_eq!(kept(&session), None);
+
+        // The app can still paste an item that the compositor refused.
+        let refused = copy(&session, "refused");
+        session.emit(refused, cancelled, &[]);
+        assert_eq!(kept(&session).as_deref(), Some("refused"));
+        session.emit(device, selection, &[0]);
+        assert_eq!(kept(&session), None);
+    }
 }
 
 #[test]
@@ -497,6 +574,31 @@ fn a_popup_opens_at_the_size_that_its_first_draw_asks_for() {
         let count = repositions(&session).len();
         assert_eq!(count, expected_repositions, "{inset} {resize:?}");
     }
+}
+
+// Before version 6 of `wl_compositor`, a window learns its scale from the output that it enters
+// with the first frame.
+#[test]
+fn a_window_opens_with_the_scale_that_all_outputs_have() {
+    use wayland_client::protocol::{wl_compositor, wl_output, wl_surface};
+
+    let mut session = Session::connect_to_version(5, &[]);
+    let output = session.bound("wl_output");
+    let name = string_arguments("");
+    let geometry = [&[0, 0, 600, 340, 0][..], &name, &name, &[0]].concat();
+    session.emit(output, wl_output::EVT_GEOMETRY_OPCODE, &geometry);
+    let mode = [wl_output::Mode::Current.bits(), 3840, 2160, 60_000];
+    session.emit(output, wl_output::EVT_MODE_OPCODE, &mode);
+    session.emit(output, wl_output::EVT_SCALE_OPCODE, &[2]);
+    session.emit(output, wl_output::EVT_DONE_OPCODE, &[]);
+
+    let window = session.open_window(1, WindowKind::Normal);
+    assert_eq!(window.scale_factor(), 2.);
+    let compositor = session.bound("wl_compositor");
+    let create_surface = wl_compositor::REQ_CREATE_SURFACE_OPCODE;
+    let surface = session.last_request(compositor, create_surface)[0];
+    let set_buffer_scale = wl_surface::REQ_SET_BUFFER_SCALE_OPCODE;
+    assert_eq!(session.last_request(surface, set_buffer_scale), [2]);
 }
 
 // The scale can arrive before the size that the popup's first draw asks for.

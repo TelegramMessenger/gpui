@@ -5808,6 +5808,7 @@ impl Window {
         self.paint_inspector_hitbox(cx);
 
         drop(previous_path_tiles);
+        crate::path::finish_frame();
 
         self.rendered_frame
             .records

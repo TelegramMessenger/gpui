@@ -1,11 +1,11 @@
 //! Where an X11 input method opens its window.
 use super::{
     LinuxPlatform,
-    compose::{Edit, field},
-    press_keys, run_app,
+    compose::{Edit, TextField, field},
+    next_frames, press_keys, run_app,
 };
 use futures::{FutureExt, StreamExt};
-use gpui::{AsyncApp, WindowingModes};
+use gpui::{AsyncApp, Bounds, WindowHandle, WindowingModes, point, px, size};
 use std::{rc::Rc, time::Duration};
 use x11rb::{
     connection::Connection as _,
@@ -18,10 +18,12 @@ use x11rb::{
     },
     wrapper::ConnectionExt as _,
 };
-use xim::{CommitData, Request, attrs};
+use xim::{CommitData, PreeditDrawStatus, Request, attrs};
 
 const WINDOWS: usize = 2;
 const LETTERS: usize = 2;
+/// B starts a composition.
+const COMPOSED_LETTER: u8 = 56;
 
 #[test]
 #[ignore = "requires a private display and input devices"]
@@ -42,27 +44,55 @@ fn isolated_display_candidate_window_opens_at_the_caret() {
 }
 
 async fn type_letters(cx: &mut AsyncApp) {
+    let mut other_window = None;
     for _ in 0..WINDOWS {
         let (window, mut edits) = field(cx).await;
-        let mut answers = 0;
+        let (mut answers, mut commits) = (0, 0);
         // Each letter moves the caret by 10 px.
-        for letters in 0.. {
+        while answers < LETTERS {
             press_keys(window, &["a"], cx).await;
             let answer = edits.next().await.unwrap();
             // The window gets the keys itself until the input method is connected.
             if answer != Edit::Commit(None, "a".into()) {
-                let place = Some([10 * letters, 20]);
+                let place = Some([10 * commits, 20]);
                 assert_eq!(answer, Edit::Commit(None, format!("{place:?}")));
                 answers += 1;
             }
-            if answers == LETTERS {
-                break;
-            }
+            commits += 1;
         }
+
+        // A field can scroll during a composition. Only the one of the composition counts.
+        press_keys(window, &["b"], cx).await;
+        assert!(matches!(edits.next().await, Some(Edit::Mark { .. })));
+        if let Some(other_window) = other_window {
+            move_caret(other_window, 50, cx).await;
+        }
+        move_caret(window, 1, cx).await;
+        let place = Some([10 * (commits + 1), 20]);
+        let answer = edits.next().await.unwrap();
+        assert_eq!(answer, Edit::Commit(None, format!("{place:?}")));
+
+        // Keep it in view, because a covered window draws no frames.
+        let beside = Bounds::new(point(px(420.), px(40.)), size(px(360.), px(240.)));
+        window
+            .update(cx, |_, window, _| window.set_bounds(beside, None))
+            .unwrap();
+        other_window = Some(window);
     }
 }
 
-/// An input method that writes for each key where it would open its window.
+async fn move_caret(window: WindowHandle<TextField>, commits: usize, cx: &mut AsyncApp) {
+    window
+        .update(cx, |field, window, _| {
+            field.move_caret(commits);
+            window.invalidate_character_coordinates();
+        })
+        .unwrap();
+    next_frames(window, 1, cx).await;
+}
+
+/// An input method that writes where it would open its window: for each key, and when the caret
+/// moves during a composition.
 fn serve(started: std::sync::mpsc::Sender<()>) -> anyhow::Result<()> {
     let (connection, screen) = x11rb::connect(None)?;
     let atom = |name: &str| {
@@ -89,7 +119,16 @@ fn serve(started: std::sync::mpsc::Sender<()>) -> anyhow::Result<()> {
     let mut client = x11rb::NONE;
     // Whether each input context has the focus, and the place of its caret.
     let mut contexts = vec![(false, None)];
+    let mut composing = false;
     let mut answers = 0;
+    let commit = |input_context_id, place: Option<[i16; 2]>| Request::Commit {
+        input_method_id: 1,
+        input_context_id,
+        data: CommitData::Chars {
+            commited: format!("{place:?}").into(),
+            syncronous: false,
+        },
+    };
     for index in 0.. {
         let request = match connection.wait_for_event()? {
             Event::SelectionRequest(request) => {
@@ -155,12 +194,19 @@ fn serve(started: std::sync::mpsc::Sender<()>) -> anyhow::Result<()> {
                 contexts[usize::from(input_context_id)].0 = true;
                 continue;
             }
+            Request::UnsetIcFocus {
+                input_context_id, ..
+            } => {
+                contexts[usize::from(input_context_id)].0 = false;
+                continue;
+            }
             Request::SetIcValues {
                 input_context_id,
                 ic_attributes,
                 ..
             } => {
                 let (focused, place) = &mut contexts[usize::from(input_context_id)];
+                let old_place = *place;
                 for attribute in ic_attributes {
                     // Like IBus, ignore the place in a context without the focus. The name and the
                     // length of the spot location come before its value.
@@ -171,7 +217,29 @@ fn serve(started: std::sync::mpsc::Sender<()>) -> anyhow::Result<()> {
                         *place = Some([[x0, x1], [y0, y1]].map(i16::from_ne_bytes));
                     }
                 }
-                continue;
+                if !composing || *place == old_place {
+                    continue;
+                }
+                composing = false;
+                answers += 1;
+                commit(input_context_id, *place)
+            }
+            Request::ForwardEvent {
+                input_context_id,
+                xev,
+                ..
+            } if xev.response_type == KEY_PRESS_EVENT && xev.detail == COMPOSED_LETTER => {
+                composing = true;
+                Request::PreeditDraw {
+                    input_method_id: 1,
+                    input_context_id,
+                    caret: 1,
+                    chg_first: 0,
+                    chg_length: 0,
+                    status: PreeditDrawStatus::NO_FEEDBACK,
+                    preedit_string: "b".into(),
+                    feedbacks: vec![],
+                }
             }
             Request::ForwardEvent {
                 input_context_id,
@@ -180,14 +248,7 @@ fn serve(started: std::sync::mpsc::Sender<()>) -> anyhow::Result<()> {
             } if xev.response_type == KEY_PRESS_EVENT => {
                 answers += 1;
                 let (_, place) = contexts[usize::from(input_context_id)];
-                Request::Commit {
-                    input_method_id: 1,
-                    input_context_id,
-                    data: CommitData::Chars {
-                        commited: format!("{place:?}").into(),
-                        syncronous: false,
-                    },
-                }
+                commit(input_context_id, place)
             }
             _ => continue,
         };
@@ -195,7 +256,7 @@ fn serve(started: std::sync::mpsc::Sender<()>) -> anyhow::Result<()> {
         let data = xim::write_to_vec(&reply);
         connection.change_property8(PropMode::REPLACE, client, property, kind, &data)?;
         send(client, protocol, [data.len() as u32, property, 0, 0, 0])?;
-        if answers == WINDOWS * LETTERS {
+        if answers == WINDOWS * (LETTERS + 1) {
             connection.sync()?;
             break;
         }

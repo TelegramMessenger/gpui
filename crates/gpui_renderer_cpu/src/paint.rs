@@ -5,7 +5,7 @@ use gpui::{Background, BackgroundKind, Bounds, Hsla, ScaledPixels};
 
 use crate::{
     blend::{self, Channels, Color, Layer, Layers, Wash},
-    gradient::{Direction, Gradient},
+    gradient::{Direction, Gradient, Ramps},
 };
 
 /// Fills the pixels of a shape.
@@ -71,6 +71,7 @@ impl<'a> BackgroundPaint<'a> {
         bounds: &Bounds<ScaledPixels>,
         area: DamageRegion,
         strips: &'a mut Strips,
+        ramps: &'a mut Ramps,
     ) -> Self {
         let origin = [bounds.origin.x.as_f32(), bounds.origin.y.as_f32()];
         let background = background.kind();
@@ -85,6 +86,7 @@ impl<'a> BackgroundPaint<'a> {
                 stops.map(|stop| (blend::color(stop.color), stop.percentage)),
                 color_space,
                 bounds,
+                ramps,
             )),
             BackgroundKind::PatternSlash {
                 color,
@@ -169,15 +171,15 @@ impl Paint for BackgroundPaint<'_> {
 
 /// A background whose pixels differ.
 pub(crate) struct VariedPaint<'a> {
-    kind: Kind,
+    kind: Kind<'a>,
     area: DamageRegion,
     /// The rows that repeat, if the background has any.
     strips: Option<&'a mut [Option<Strip>; 4]>,
     four: Four,
 }
 
-enum Kind {
-    Gradient(Gradient),
+enum Kind<'a> {
+    Gradient(Gradient<'a>),
     Slash {
         color: Color,
         origin: [f32; 2],
@@ -267,9 +269,9 @@ impl VariedPaint<'_> {
         let width = area.right - area.left;
         // Which strip the row shows, how far to the left the strip starts, and how long it is.
         let (strip, offset, length) = match self.kind {
-            Kind::Gradient(ref mut gradient) => match gradient.direction {
+            Kind::Gradient(ref gradient) => match gradient.direction {
                 Direction::Down => return gradient.fill_uniform(row, x, y),
-                Direction::Diagonal => return gradient.fill_diagonal(row, x, y),
+                Direction::Diagonal(ramp) => return gradient.fill_diagonal(ramp, row, x, y),
                 // Only the dithering changes from row to row.
                 Direction::Across => (y as usize % 4, 0, width),
             },
@@ -333,9 +335,10 @@ mod tests {
             )
         };
         let fill = |strips: &mut Strips, (end, left, right): (f32, f32, i32)| {
-            let mut row = [0; 32];
+            let (mut row, mut ramps) = ([0; 32], Ramps::default());
+            let (gradient, bounds) = (gradient(end), bounds(left));
             let mut paint =
-                BackgroundPaint::new(&gradient(end), &bounds(left), area(right), strips);
+                BackgroundPaint::new(&gradient, &bounds, area(right), strips, &mut ramps);
             paint.fill(&mut row, 0, 0);
             row[0]
         };

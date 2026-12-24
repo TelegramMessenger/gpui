@@ -5509,6 +5509,131 @@ mod tests {
         );
     }
 
+    /// Paints a triangle through one mask below the other.
+    fn paint_in_bands(path: &crate::Path, shift: f32, color: Hsla) -> Vec<PaintedPath> {
+        use crate::px;
+
+        (1..40)
+            .map(|band| {
+                let mask = ContentMask {
+                    bounds: Bounds {
+                        origin: point(px(0.), px(band as f32 * 5. + shift)),
+                        size: size(px(300.), px(5.)),
+                    },
+                };
+                PaintedPath::scaled(path.clone(), 1.25, mask.scale(1.25), color.into())
+            })
+            .collect()
+    }
+
+    fn triangle() -> crate::Path {
+        use crate::{PathBuilder, px};
+
+        let mut builder = PathBuilder::fill();
+        builder.move_to(point(px(4.), px(6.)));
+        builder.line_to(point(px(260.), px(90.)));
+        builder.line_to(point(px(4.), px(198.)));
+        builder.close();
+        builder.build().expect("a triangle")
+    }
+
+    #[test]
+    fn the_next_frame_reuses_the_tiles_of_a_path_behind_many_masks() {
+        use crate::{black, path::BINNED_PATHS, white};
+
+        let path = triangle();
+        let first = paint_in_bands(&path, 0., black());
+        BINNED_PATHS.set(0);
+        let mut last = paint_in_bands(&path, 0., white());
+        assert_eq!(
+            BINNED_PATHS.get(),
+            0,
+            "the next frame binned the path again"
+        );
+        for (first, last) in first.iter().zip(&last) {
+            assert!(Arc::ptr_eq(&first.tiles, &last.tiles));
+            let mut tiles = path.bin(1.25);
+            tiles.retain_visible(last.content_mask().bounds);
+            assert_eq!(*last.tiles, tiles);
+        }
+        drop(first);
+
+        // The masks that no frame holds anymore are forgotten.
+        for frame in 1..20 {
+            last = paint_in_bands(&path, frame as f32 / 4., black());
+        }
+        assert!(path.remembered_masks() <= 2 * last.len());
+        let mut tiles = path.bin(1.25);
+        tiles.retain_visible(last[7].content_mask().bounds);
+        assert_eq!(*last[7].tiles, tiles);
+
+        // A later frame can paint it through fewer masks.
+        drop(paint_in_bands(&path, 19. / 4., black()));
+        last.truncate(1);
+        last = paint_in_bands(&path, 7., black());
+        assert!(path.remembered_masks() <= last.len() + 1);
+    }
+
+    #[test]
+    fn a_new_path_behind_many_masks_is_not_binned_for_each() {
+        use crate::{black, path::BINNED_PATHS};
+
+        let path = triangle();
+        BINNED_PATHS.set(0);
+        let painted = paint_in_bands(&path, 0., black());
+        // Once for the first mask, and once for all others.
+        assert_eq!(BINNED_PATHS.get(), 2);
+        for painted in painted {
+            let mut tiles = path.bin(1.25);
+            tiles.retain_visible(painted.content_mask().bounds);
+            assert_eq!(*painted.tiles, tiles);
+        }
+    }
+
+    #[test]
+    fn a_path_outside_its_mask_is_not_binned() {
+        use crate::{PathBuilder, black, path::BINNED_PATHS, px};
+
+        let mut builder = PathBuilder::stroke(px(3.));
+        builder.move_to(point(px(40.3), px(60.7)));
+        builder.cubic_bezier_to(
+            point(px(120.), px(140.)),
+            point(px(160.), px(50.)),
+            point(px(20.), px(170.)),
+        );
+        let path = builder.build().expect("a curve");
+        let bounds = path.bin(1.25).bounds();
+        let mask = |left: f32, top: f32, width: f32, height: f32| ContentMask {
+            bounds: Bounds {
+                origin: bounds.origin + point(ScaledPixels(left), ScaledPixels(top)),
+                size: size(ScaledPixels(width), ScaledPixels(height)),
+            },
+        };
+        let (width, height) = (bounds.size.width.0, bounds.size.height.0);
+        for (is_outside, mask) in [
+            (true, mask(-20., 0., 19., height)),
+            (true, mask(width + 1., 0., 20., height)),
+            (true, mask(0., -20., width, 19.)),
+            (true, mask(0., height + 1., width, 20.)),
+            (true, mask(10., 10., 0., 20.)),
+            // What reaches the antialiased edge can still show a part of the path.
+            (false, mask(-20., 0., 19.75, height)),
+            (false, mask(0., height + 0.25, width, 20.)),
+            (false, mask(10., 10., 20., 20.)),
+        ] {
+            BINNED_PATHS.set(0);
+            let painted = PaintedPath::scaled(path.clone(), 1.25, mask, black().into());
+            assert_eq!(BINNED_PATHS.get(), usize::from(!is_outside), "{mask:?}");
+            let mut tiles = path.bin(1.25);
+            tiles.retain_visible(mask.bounds);
+            assert_eq!(*painted.tiles, tiles, "{mask:?}");
+
+            let mut scene = Scene::default();
+            scene.insert_primitive(painted);
+            assert_eq!(scene.paths.is_empty(), is_outside, "{mask:?}");
+        }
+    }
+
     #[gpui::test]
     fn uncached_root_reuses_path_tiles_across_frames(cx: &mut crate::TestAppContext) {
         use crate::{AppContext as _, IntoElement, PathBuilder, Styled as _, black, px, white};

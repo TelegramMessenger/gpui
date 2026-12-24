@@ -80,6 +80,17 @@ impl PartialEq for PathTiles {
 }
 
 impl PathTiles {
+    /// What is left of a path with these bounds, if all of it is outside `mask`.
+    pub(super) fn outside(
+        bounds: Bounds<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+    ) -> Option<Self> {
+        (!bounds.dilate(ScaledPixels(MARGIN)).intersects(&mask)).then(|| Self {
+            bounds,
+            ..Self::default()
+        })
+    }
+
     pub(crate) fn bounds(&self) -> Bounds<ScaledPixels> {
         self.bounds
     }
@@ -107,6 +118,27 @@ impl PathTiles {
 
     pub(super) fn all_visible(&self, mask: Bounds<ScaledPixels>) -> bool {
         self.tiles.iter().all(|tile| visible(tile, mask))
+    }
+
+    /// The tiles that [`Self::retain_visible`] would leave.
+    pub(super) fn visible(&self, mask: Bounds<ScaledPixels>) -> Self {
+        let (mut tiles, mut curves) = (Vec::new(), Vec::new());
+        for tile in self.tiles.iter().filter(|tile| visible(tile, mask)) {
+            tiles.push(PathTile {
+                curve_start: curves.len() as u32,
+                ..*tile
+            });
+            let start = tile.curve_start as usize;
+            curves.extend_from_slice(&self.curves[start..][..tile.curve_count as usize]);
+        }
+        shrink_excess(&mut tiles);
+        shrink_excess(&mut curves);
+        Self {
+            bounds: self.bounds,
+            tiles,
+            curves,
+            geometry_key: OnceLock::new(),
+        }
     }
 
     /// Drops the tiles that lie entirely outside `mask`, along with their curves.
@@ -151,6 +183,8 @@ fn visible(tile: &PathTile, mask: Bounds<ScaledPixels>) -> bool {
 
 pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
     debug_assert!(scale > 0.0 && scale.is_finite(), "invalid scale {scale}");
+    #[cfg(test)]
+    BINNED_PATHS.set(BINNED_PATHS.get() + 1);
     if curves.is_empty() {
         return PathTiles::default();
     }
@@ -314,6 +348,12 @@ struct BinnerRetention {
 
 thread_local! {
     static BINNER: RefCell<Binner> = Default::default();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many paths the current test has binned.
+    pub(crate) static BINNED_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A curve's run of consecutive cells within a row.

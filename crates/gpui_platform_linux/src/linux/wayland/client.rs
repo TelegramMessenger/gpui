@@ -531,6 +531,8 @@ pub(crate) struct WaylandClientState {
     /// What is scrolling in the current pointer frame, when the compositor says so.
     axis_source: Option<AxisSource>,
     mouse_location: Option<Point<Pixels>>,
+    /// Whether the focused window has yet to hear that the pointer moved to `mouse_location`.
+    mouse_move_pending: bool,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
     vertical_modifier: f32,
@@ -1217,6 +1219,29 @@ impl WaylandClientStatePtr {
         }
     }
 
+    /// Tells the focused window where the pointer is now. Many moves can queue up while a frame is
+    /// drawn, so the last of them waits for the next event that is not a move.
+    fn send_pending_mouse_move(&self) {
+        let Some(client) = self.0.upgrade() else {
+            return;
+        };
+        let mut state = client.borrow_mut();
+        if !mem::take(&mut state.mouse_move_pending) {
+            return;
+        }
+        if let Some((window, position)) =
+            state.mouse_focused_window.clone().zip(state.mouse_location)
+        {
+            let input = PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: state.held_buttons.pressed_button(),
+                modifiers: state.modifiers,
+            });
+            drop(state);
+            window.handle_input(input);
+        }
+    }
+
     pub(super) fn drop_window(&self, surface_id: &ObjectId) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
@@ -1604,6 +1629,7 @@ impl WaylandConnection {
             axis_stopped: false,
             axis_source: None,
             mouse_location: None,
+            mouse_move_pending: false,
             continuous_scroll_delta: None,
             discrete_scroll_delta: None,
             vertical_modifier: -1.0,
@@ -1730,7 +1756,11 @@ impl WaylandConnection {
         client.register_source(
             handle.insert_source(WaylandSource::new(conn, event_queue), {
                 let mut client = pointer;
-                move |_, queue, _| queue.dispatch_pending(&mut client)
+                move |_, queue, _| {
+                    let dispatched = queue.dispatch_pending(&mut client);
+                    client.send_pending_mouse_move();
+                    dispatched
+                }
             }),
             "failed to register Wayland connection source",
         )?;
@@ -1849,6 +1879,14 @@ impl WaylandConnection {
             state.consume_startup_activation_token(&window.0.surface());
         }
         state.windows.insert(surface_id, window.0.clone());
+        let mut scales = state.outputs.values().map(|output| output.scale);
+        let scale = scales
+            .next()
+            .filter(|scale| scales.all(|other| other == *scale));
+        drop(state);
+        if let Some(scale) = scale {
+            window.0.expect_output_scale(scale);
+        }
 
         Ok(Box::new(window))
     }
@@ -2027,6 +2065,7 @@ impl WaylandConnection {
             }
             data_source.offer(state.clipboard.self_mime());
             primary_selection.set_selection(Some(&data_source), serial.as_raw());
+            state.clipboard.bind_primary_source(data_source.id());
         }
     }
 
@@ -2317,6 +2356,7 @@ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        state.send_pending_mouse_move();
         let client = state.get_client();
         let mut state = client.borrow_mut();
         let Some(window) = get_window(&mut state, surface_id) else {
@@ -2691,6 +2731,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        this.send_pending_mouse_move();
         let client = this.get_client();
         let mut state = client.borrow_mut();
         // События освобождённой клавиатуры могли остаться в очереди.
@@ -3260,6 +3301,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !matches!(
+            event,
+            wl_pointer::Event::Motion { .. } | wl_pointer::Event::Frame
+        ) {
+            this.send_pending_mouse_move();
+        }
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
@@ -3376,13 +3423,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     {
                         state.enter_token = None;
                     }
-                    let input = PlatformInput::MouseMove(MouseMoveEvent {
-                        position: state.mouse_location.unwrap(),
-                        pressed_button: state.held_buttons.pressed_button(),
-                        modifiers: state.modifiers,
-                    });
-                    drop(state);
-                    window.handle_input(input);
+                    state.mouse_move_pending = true;
                 }
             }
             wl_pointer::Event::Button {
@@ -3631,6 +3672,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
     ) {
         use gpui::PinchEvent;
 
+        this.send_pending_mouse_move();
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
@@ -3762,6 +3804,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        this.send_pending_mouse_move();
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
@@ -4091,13 +4134,16 @@ impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()>
         _: &QueueHandle<Self>,
     ) {
         let client = this.get_client();
-        let state = client.borrow_mut();
+        let mut state = client.borrow_mut();
 
         match event {
             zwp_primary_selection_source_v1::Event::Send { mime_type, fd } => {
                 state.clipboard.send_primary(mime_type, fd);
             }
             zwp_primary_selection_source_v1::Event::Cancelled => {
+                state
+                    .clipboard
+                    .cancel_primary_source(&selection_source.id());
                 selection_source.destroy();
             }
             _ => {}
@@ -4135,7 +4181,8 @@ pub(super) mod test_client;
 #[cfg(test)]
 mod tests {
     use gpui::{
-        App, Empty, InputHandler, PlatformInputHandler, TestAppContext, UTF16Selection, Window,
+        App, Empty, FrameRequestSource, InputHandler, PlatformInputHandler, TestAppContext,
+        UTF16Selection, Window,
     };
     use std::{
         cell::Cell,
@@ -4691,6 +4738,101 @@ mod tests {
         client.send(&output, wl_output::Event::Scale { factor: 2 });
         client.send(&output, wl_output::Event::Done);
         assert_eq!(cursor(), Some((CursorStyle::IBeam, 1)));
+    }
+
+    #[test]
+    fn a_window_is_only_drawn_again_for_an_output_that_looks_different() {
+        let client = TestClient::connect();
+        let output = client.state().wl_outputs.values().next().cloned();
+        let output = output.expect("an output");
+        let describe = |subpixel| {
+            for event in [
+                wl_output::Event::Geometry {
+                    x: 0,
+                    y: 0,
+                    physical_width: 600,
+                    physical_height: 340,
+                    subpixel: WEnum::Value(subpixel),
+                    make: String::new(),
+                    model: String::new(),
+                    transform: WEnum::Value(wl_output::Transform::Normal),
+                },
+                wl_output::Event::Mode {
+                    flags: WEnum::Value(wl_output::Mode::Current),
+                    width: 1920,
+                    height: 1080,
+                    refresh: 60_000,
+                },
+                wl_output::Event::Done,
+            ] {
+                client.send(&output, event);
+            }
+        };
+        describe(wl_output::Subpixel::HorizontalRgb);
+        let window = client.open_window();
+        let surface = window.0.surface();
+        let redraws = Rc::new(Cell::new(false));
+        window.on_request_frame(Box::new({
+            let redraws = redraws.clone();
+            move |options| redraws.set(options.force_render)
+        }));
+        let must_redraw = || {
+            window.0.frame(None, FrameRequestSource::NativeCallback);
+            redraws.get()
+        };
+
+        // It appears, is minimized and comes back.
+        let (entered, left) = (output.clone(), output.clone());
+        client.send(&surface, wl_surface::Event::Enter { output: entered });
+        assert!(!must_redraw());
+        client.send(&surface, wl_surface::Event::Leave { output: left });
+        assert!(!must_redraw());
+        let entered = output.clone();
+        client.send(&surface, wl_surface::Event::Enter { output: entered });
+        assert!(!must_redraw());
+        // The order of the subpixels changes how text is drawn.
+        describe(wl_output::Subpixel::HorizontalBgr);
+        assert!(must_redraw());
+    }
+
+    // Mutter tells a minimized window that it left its output.
+    #[test]
+    fn a_window_on_no_output_keeps_its_scale() {
+        // The scale of a window comes from its outputs before version 6 of `wl_compositor`.
+        let client = TestClient::connect_with(
+            &[
+                RegistryEvent::GlobalRemove(1),
+                RegistryEvent::Global(100, "wl_compositor", 5),
+            ],
+            &[],
+        );
+        let output = {
+            let mut state = client.wayland.0.borrow_mut();
+            for output in state.in_progress_outputs.values_mut() {
+                output.position = Some(Point::default());
+                output.size = Some(size(DevicePixels(3840), DevicePixels(2160)));
+            }
+            state.wl_outputs.values().next().cloned()
+        };
+        let output = output.expect("an output");
+        client.send(&output, wl_output::Event::Scale { factor: 2 });
+        client.send(&output, wl_output::Event::Done);
+        let window = client.open_window();
+        let surface = window.0.surface();
+        let scales = Rc::new(RefCell::new(Vec::new()));
+        window.on_resize(Box::new({
+            let scales = scales.clone();
+            move |_, scale| scales.borrow_mut().push(scale)
+        }));
+
+        for _ in 0..2 {
+            let (entered, left) = (output.clone(), output.clone());
+            client.send(&surface, wl_surface::Event::Enter { output: entered });
+            assert_eq!(window.scale_factor(), 2.);
+            client.send(&surface, wl_surface::Event::Leave { output: left });
+            assert_eq!(window.scale_factor(), 2.);
+        }
+        assert_eq!(*scales.borrow(), [2.]);
     }
 
     #[test]
@@ -6308,6 +6450,80 @@ mod tests {
             [cursor(&[SHAPE]), cursor(&[])],
             [[Some(CursorStyle::Arrow); 2]; 2]
         );
+    }
+
+    #[test]
+    fn only_the_last_of_the_queued_pointer_moves_is_handled() {
+        const BTN_LEFT: u32 = 0x110;
+
+        let mut client = TestClient::connect();
+        let window = client.open_window();
+        let inputs = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let inputs = inputs.clone();
+            move |input| {
+                let (kind, position) = match input {
+                    PlatformInput::MouseMove(event) => ("move", event.position),
+                    PlatformInput::MouseDown(event) => ("press", event.position),
+                    PlatformInput::MouseUp(event) => ("release", event.position),
+                    _ => return Default::default(),
+                };
+                inputs.borrow_mut().push((kind, f32::from(position.x)));
+                Default::default()
+            }
+        }));
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Pointer),
+            },
+        );
+        let pointer = client.state().wl_pointer.clone().expect("pointer");
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 10.,
+                surface_y: 20.,
+            },
+        );
+        assert_eq!(inputs.take(), [("move", 10.)]);
+
+        let frame = || (wl_pointer::EVT_FRAME_OPCODE, vec![]);
+        let motion = |x: u32| (wl_pointer::EVT_MOTION_OPCODE, vec![0, x << 8, 20 << 8]);
+        let button = |serial, state: wl_pointer::ButtonState| {
+            let arguments = vec![serial, 0, BTN_LEFT, state as u32];
+            (wl_pointer::EVT_BUTTON_OPCODE, arguments)
+        };
+        client.emit_together(
+            pointer.id().protocol_id(),
+            &[
+                motion(20),
+                frame(),
+                motion(30),
+                frame(),
+                button(2, wl_pointer::ButtonState::Pressed),
+                frame(),
+                motion(40),
+                frame(),
+                motion(50),
+                frame(),
+                button(3, wl_pointer::ButtonState::Released),
+                frame(),
+                motion(60),
+                frame(),
+            ],
+        );
+        let expected = [
+            ("move", 30.),
+            ("press", 30.),
+            ("move", 50.),
+            ("release", 50.),
+            ("move", 60.),
+        ];
+        assert_eq!(inputs.take(), expected);
     }
 
     #[test]

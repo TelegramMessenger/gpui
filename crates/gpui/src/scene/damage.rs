@@ -650,6 +650,12 @@ mod tests {
             column.add(texture, bounds(12, y * 8, 4));
         }
         check(&column);
+        let mut scattered = AtlasChanges::default();
+        for index in 0..300 {
+            scattered.add(texture, bounds(4 * (index % 25), 100 + 11 * index, 2));
+            scattered.add(texture, bounds(4 * (index % 25), 11 * (index % 7), 2));
+        }
+        check(&scattered);
         assert!(changes.tile_filter(1).is_none());
         changes.add_texture(other);
         check(&changes);

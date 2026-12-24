@@ -18,6 +18,7 @@ use crate::{
     Canvas, DamageRegion,
     atlas::Tiles,
     glyph::{Glyphs, transformed_bounds},
+    gradient::Ramps,
     image,
     paint::Strips,
     path::Paths,
@@ -240,6 +241,7 @@ pub(crate) struct Painter {
     glyphs: Glyphs,
     shapes: Shapes,
     strips: Strips,
+    ramps: Ramps,
     shadows: Shadows,
     paths: Paths,
 }
@@ -283,12 +285,20 @@ impl Painter {
                 // Quads and paths get the whole region, whose first row their patterns start at.
                 Primitives::Quads(quads) => {
                     for quad in &quads[std::mem::take(&mut first_quad)..] {
-                        quad::draw(quad, &mut self.shapes, &mut self.strips, canvas, region);
+                        quad::draw(
+                            quad,
+                            &mut self.shapes,
+                            &mut self.strips,
+                            &mut self.ramps,
+                            canvas,
+                            region,
+                        );
                     }
                 }
                 Primitives::Paths(paths) => {
                     for path in paths {
-                        self.paths.draw(path, &mut self.strips, canvas, region);
+                        self.paths
+                            .draw(path, &mut self.strips, &mut self.ramps, canvas, region);
                     }
                 }
                 Primitives::Underlines(underlines) => {

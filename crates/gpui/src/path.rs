@@ -1,5 +1,7 @@
 mod winding;
 
+#[cfg(test)]
+pub(crate) use winding::BINNED_PATHS;
 pub(crate) use winding::PathTiles;
 
 use anyhow::{Error, bail};
@@ -11,7 +13,9 @@ use lyon_path::{ArcFlags, Event, FillRule, LineCap, LineJoin, Polygon};
 
 use crate::{Bounds, Pixels, Point, ScaledPixels, point, px};
 use gpui_util::canonical_float_bits;
+use smallvec::SmallVec;
 use std::{
+    cell::RefCell,
     f32::consts::FRAC_PI_4,
     hash::{Hash, Hasher},
     sync::{Arc, Mutex, Weak},
@@ -502,9 +506,20 @@ pub struct Path {
 struct PathData {
     /// Closed contours of monotone curves, in logical pixels.
     curves: Box<[PathCurve]>,
+    /// The top left and the bottom right corner of the box around the curves.
+    corners: [Point<f32>; 2],
     even_odd: bool,
     // Буферами владеют только отрисованные кадры. Сам контур их не удерживает.
-    last_tiles: Mutex<Option<PaintedTiles>>,
+    last_tiles: Mutex<LastTiles>,
+}
+
+/// The tiles that painted frames still hold, one entry for each mask.
+#[derive(Debug, Default)]
+struct LastTiles {
+    entries: SmallVec<[PaintedTiles; 1]>,
+    /// The entry after the one found last. A frame paints through the same masks in the same
+    /// order as the frame before it, so the search starts here.
+    next: usize,
 }
 
 #[derive(Debug)]
@@ -515,19 +530,93 @@ struct PaintedTiles {
     tiles: Weak<PathTiles>,
 }
 
+/// What painted frames still hold of a path at one scale.
+enum Painted {
+    /// The tiles for the same mask.
+    Same(Arc<PathTiles>),
+    /// All tiles of the path, for another mask.
+    Whole(Arc<PathTiles>),
+    /// A part of the tiles, for another mask.
+    Part,
+    Nothing,
+}
+
+/// All tiles of the path that this frame paints through one mask after another.
+struct WholePath {
+    data: Weak<PathData>,
+    scale: f32,
+    tiles: PathTiles,
+}
+
+thread_local! {
+    static WHOLE_PATH: RefCell<Option<WholePath>> = const { RefCell::new(None) };
+}
+
+/// Releases what is only needed while a frame is painted.
+pub(crate) fn finish_frame() {
+    WHOLE_PATH.take();
+}
+
+impl LastTiles {
+    fn find(&mut self, scale: f32, mask: Bounds<ScaledPixels>) -> Painted {
+        let mut painted = Painted::Nothing;
+        for index in (self.next..self.entries.len()).chain(0..self.next) {
+            let entry = &self.entries[index];
+            if entry.scale != scale {
+                continue;
+            }
+            if entry.mask == mask {
+                if let Some(tiles) = entry.tiles.upgrade() {
+                    self.next = index + 1;
+                    return Painted::Same(tiles);
+                }
+            } else if !matches!(painted, Painted::Whole(_))
+                && let Some(tiles) = entry.tiles.upgrade()
+            {
+                painted = if entry.complete {
+                    Painted::Whole(tiles)
+                } else {
+                    Painted::Part
+                };
+            }
+        }
+        painted
+    }
+
+    /// Forgets the tiles that no frame holds anymore, so the list doesn't grow from frame to frame.
+    fn insert(&mut self, painted: PaintedTiles) {
+        self.entries.retain(|entry| entry.tiles.strong_count() > 0);
+        self.next = self.next.min(self.entries.len());
+        self.entries.push(painted);
+    }
+}
+
 impl Path {
     fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
+        // The extents of a monotone curve are those of its endpoints.
+        let mut ends = curves.iter().flat_map(|curve| [curve.p0, curve.p1]);
+        let first = ends.next().unwrap_or_default();
+        let corners = ends.fold([first; 2], |[min, max], end| [min.min(&end), max.max(&end)]);
         Self {
             data: Arc::new(PathData {
+                corners,
                 curves: curves.into_boxed_slice(),
                 even_odd: matches!(fill_rule, FillRule::EvenOdd),
-                last_tiles: Mutex::new(None),
+                last_tiles: Mutex::default(),
             }),
         }
     }
 
     pub(crate) fn even_odd(&self) -> bool {
         self.data.even_odd
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remembered_masks(&self) -> usize {
+        let last = self.data.last_tiles.lock();
+        last.unwrap_or_else(|error| error.into_inner())
+            .entries
+            .len()
     }
 
     /// Bin the curves into tiles in device pixels, for painting at the given
@@ -537,39 +626,56 @@ impl Path {
     }
 
     pub(crate) fn visible_tiles(&self, scale: f32, mask: Bounds<ScaledPixels>) -> Arc<PathTiles> {
-        // Один контур могут рисовать в разных окнах. При занятом кэше проще
-        // пересчитать тайлы независимо, чем останавливать отрисовку.
-        if let Ok(last) = self.data.last_tiles.try_lock()
-            && let Some(PaintedTiles {
-                scale: cached_scale,
-                mask: cached_mask,
-                complete,
-                tiles,
-            }) = &*last
-            && *cached_scale == scale
-            && let Some(tiles) = tiles.upgrade()
-        {
-            if *cached_mask == mask {
-                return tiles;
-            }
-            // Сужение и расширение маски безопасны, пока обе оставляют
-            // исходный набор тайлов целиком. Проверяем его вне блокировки.
-            if *complete {
-                drop(last);
-                if tiles.all_visible(mask) {
-                    return tiles;
-                }
-            }
+        // The scene drops a path that is outside its mask, so there are no tiles to find again in
+        // the next frame.
+        let [min, max] = self
+            .data
+            .corners
+            .map(|corner| corner.map(|p| ScaledPixels(p * scale)));
+        if let Some(tiles) = PathTiles::outside(Bounds::from_corners(min, max), mask) {
+            return Arc::new(tiles);
         }
 
-        let mut tiles = self.bin(scale);
-        let total = tiles.tiles().len();
-        tiles.retain_visible(mask);
+        // Один контур могут рисовать в разных окнах. При занятом кэше проще
+        // пересчитать тайлы независимо, чем останавливать отрисовку.
+        let painted = match self.data.last_tiles.try_lock() {
+            Ok(mut last) => last.find(scale, mask),
+            Err(_) => Painted::Nothing,
+        };
+        let (tiles, total) = match painted {
+            Painted::Same(tiles) => return tiles,
+            // Сужение и расширение маски безопасны, пока обе оставляют
+            // исходный набор тайлов целиком. Проверяем его вне блокировки.
+            Painted::Whole(tiles) if tiles.all_visible(mask) => return tiles,
+            Painted::Whole(tiles) => (tiles.visible(mask), tiles.tiles().len()),
+            // The path is painted through several masks, and each shows a part of the same tiles.
+            Painted::Part => WHOLE_PATH.with_borrow_mut(|whole| {
+                let is_this = |whole: &WholePath| {
+                    std::ptr::eq(whole.data.as_ptr(), Arc::as_ptr(&self.data))
+                        && whole.scale == scale
+                };
+                let whole = match whole.take().filter(is_this) {
+                    Some(this) => whole.insert(this),
+                    None => whole.insert(WholePath {
+                        data: Arc::downgrade(&self.data),
+                        scale,
+                        tiles: self.bin(scale),
+                    }),
+                };
+                (whole.tiles.visible(mask), whole.tiles.tiles().len())
+            }),
+            Painted::Nothing => {
+                let mut tiles = self.bin(scale);
+                let total = tiles.tiles().len();
+                tiles.retain_visible(mask);
+                (tiles, total)
+            }
+        };
         let tiles = Arc::new(tiles);
         if Arc::strong_count(&self.data) > 1
             && let Ok(mut last) = self.data.last_tiles.try_lock()
         {
-            *last = Some(PaintedTiles {
+            last.insert(PaintedTiles {
                 scale,
                 mask,
                 complete: tiles.tiles().len() == total,

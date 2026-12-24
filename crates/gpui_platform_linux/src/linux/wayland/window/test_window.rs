@@ -56,6 +56,7 @@ impl WaylandWindow {
             display: None,
             globals,
             renderer: None,
+            is_bgr: false,
             bounds,
             pending_client_resize: None,
             scale: 1.0,
@@ -302,6 +303,41 @@ fn a_zero_dimension_of_a_configure_leaves_only_that_one_to_the_window() {
     assert_eq!(configure(5, 0, 0, &[]), size(px(520.), px(720.)));
 }
 
+#[test]
+fn a_window_opens_no_larger_than_the_space_for_it() {
+    let client = TestClient::connect();
+    let bounds = |window: &WaylandWindow, width, height| {
+        window
+            .0
+            .handle_toplevel_event(xdg_toplevel::Event::ConfigureBounds { width, height });
+    };
+
+    let window = client.open_window();
+    window.set_client_inset(px(10.));
+    bounds(&window, 1000, 500);
+    send_toplevel_configure(&window, 0, 0, &[], 1);
+    assert_eq!(window.bounds().size, size(px(800.), px(520.)));
+    assert_eq!(
+        window.window_bounds().get_bounds().size,
+        size(px(800.), px(520.))
+    );
+
+    // The user can make the window larger than one monitor.
+    send_toplevel_configure(&window, 1500, 700, &[], 2);
+    send_toplevel_configure(&window, 0, 0, &[], 3);
+    assert_eq!(window.bounds().size, size(px(1520.), px(720.)));
+
+    // The compositor does not know the space, or it chose the size.
+    let window = client.open_window();
+    bounds(&window, 0, 0);
+    send_toplevel_configure(&window, 0, 0, &[], 4);
+    assert_eq!(window.bounds().size, size(px(800.), px(600.)));
+    let window = client.open_window();
+    bounds(&window, 1000, 500);
+    send_toplevel_configure(&window, 700, 550, &[], 5);
+    assert_eq!(window.bounds().size, size(px(700.), px(550.)));
+}
+
 fn send_toplevel_configure(
     window: &WaylandWindow,
     width: i32,
@@ -518,4 +554,34 @@ fn throttled_resize_configure_defers_state_mutations_until_frame() {
         last_geometry(&client, xdg_surface),
         Some(vec![0, 0, 1000, 800])
     );
+}
+
+#[test]
+fn the_compositor_paces_frames_that_draw_nothing() {
+    let mut client = TestClient::connect();
+    let window = Rc::new(client.open_window());
+    let surface = window.0.surface().id().protocol_id();
+    window.0.state.borrow_mut().presentation = PresentationState::Presented;
+    let frames = Rc::new(Cell::new(0));
+    window.on_request_frame(Box::new({
+        let window = Rc::downgrade(&window);
+        let frames = frames.clone();
+        move |_| {
+            frames.set(frames.get() + 1);
+            // As for an `on_next_frame` callback that waits for a later frame.
+            window.upgrade().expect("window is alive").schedule_frame();
+        }
+    }));
+
+    window.0.frame(None, FrameRequestSource::NativeCallback);
+    for frame in 1..=3 {
+        assert_eq!(frames.get(), frame);
+        assert_eq!(window.0.frame_loop.get(), FrameLoop::AwaitingCallback);
+        let requested = client.requests(surface, wl_surface::REQ_FRAME_OPCODE);
+        assert_eq!(requested.len(), frame);
+        let commits = client.requests(surface, wl_surface::REQ_COMMIT_OPCODE);
+        assert_eq!(commits.len(), frame);
+        client.emit(requested[frame - 1][0], wl_callback::EVT_DONE_OPCODE, &[0]);
+    }
+    assert_eq!(frames.get(), 4);
 }

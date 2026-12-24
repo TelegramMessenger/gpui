@@ -12,6 +12,7 @@ use windows::Win32::{
 };
 
 use crate::keyboard::current_modifiers;
+use crate::touchpad_gesture::{GestureKind, float_equals};
 use crate::util::{HiLoWord, logical_point};
 
 /// Default viewport size in pixels. The actual content size doesn't matter
@@ -282,13 +283,6 @@ impl Drop for DirectManipulationHandler {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GestureKind {
-    None,
-    Scroll,
-    Pinch,
-}
-
 #[windows_core::implement(
     IDirectManipulationViewportEventHandler,
     IDirectManipulationInteractionEventHandler
@@ -525,14 +519,11 @@ impl DirectManipulationEventHandler {
         let position = self.mouse_position();
         let modifiers = current_modifiers();
 
-        // Direct Manipulation reports both translation and scale in every content update.
-        // Translation values can shift during a pinch due to the zoom center shifting.
-        // We classify each gesture as either scroll or pinch and only emit one type of event.
-        // We allow Scroll -> Pinch (a pinch can start with a small pan) but not the reverse.
-        if !float_equals(scale, 1.0) {
-            if self.gesture_kind.get() != GestureKind::Pinch {
-                self.end_gesture();
-                self.gesture_kind.set(GestureKind::Pinch);
+        let gesture_kind = self.gesture_kind.get().after_update(last_scale, scale);
+        if gesture_kind != self.gesture_kind.get() {
+            self.end_gesture();
+            self.gesture_kind.set(gesture_kind);
+            if gesture_kind == GestureKind::Pinch {
                 self.pending_events
                     .borrow_mut()
                     .push(PlatformInput::Pinch(PinchEvent {
@@ -541,10 +532,9 @@ impl DirectManipulationEventHandler {
                         modifiers,
                         phase: TouchPhase::Started,
                     }));
+            } else {
+                self.scroll_phase.set(TouchPhase::Started);
             }
-        } else if self.gesture_kind.get() == GestureKind::None {
-            self.gesture_kind.set(GestureKind::Scroll);
-            self.scroll_phase.set(TouchPhase::Started);
         }
 
         match self.gesture_kind.get() {
@@ -602,11 +592,6 @@ impl IDirectManipulationInteractionEventHandler_Impl for DirectManipulationEvent
         self.request_paint();
         Ok(())
     }
-}
-
-fn float_equals(f1: f32, f2: f32) -> bool {
-    const EPSILON_SCALE: f32 = 0.00001;
-    (f1 - f2).abs() < EPSILON_SCALE * f1.abs().max(f2.abs()).max(EPSILON_SCALE)
 }
 
 #[cfg(test)]
