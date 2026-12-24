@@ -1,0 +1,1 @@
+gpui: Speed up steady-state layout reuse and absolute layout lookup by storing absolute layouts in a generation-stamped `SecondaryMap` and matching cached Taffy styles directly without constructing temporary rects, sizes, or grid placements.
