@@ -104,6 +104,21 @@ pub(crate) fn key_to_menu_equivalent(key: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf16(&[code as u16]).unwrap())
 }
 
+/// The button that a drag reports while the buttons in `pressed` are held, one bit for each,
+/// as in `NSEvent.pressedMouseButtons`. `None` if GPUI tracks none of them.
+pub(crate) fn held_mouse_button(pressed: usize) -> Option<MouseButton> {
+    [
+        MouseButton::Left,
+        MouseButton::Right,
+        MouseButton::Middle,
+        MouseButton::Navigate(NavigationDirection::Back),
+        MouseButton::Navigate(NavigationDirection::Forward),
+    ]
+    .into_iter()
+    .enumerate()
+    .find_map(|(bit, button)| (pressed & (1 << bit) != 0).then_some(button))
+}
+
 fn read_modifiers(native_event: &NSEvent) -> Modifiers {
     let modifiers = native_event.modifierFlags();
     let control = modifiers.contains(NSEventModifierFlags::Control);
@@ -306,18 +321,19 @@ pub(crate) unsafe fn platform_input_from_native(
             | NSEventType::RightMouseDragged
             | NSEventType::OtherMouseDragged => {
                 let pressed_button = match native_event.buttonNumber() {
-                    0 => MouseButton::Left,
-                    1 => MouseButton::Right,
-                    2 => MouseButton::Middle,
-                    3 => MouseButton::Navigate(NavigationDirection::Back),
-                    4 => MouseButton::Navigate(NavigationDirection::Forward),
-                    // Other mouse buttons aren't tracked currently
-                    _ => return None,
+                    0 => Some(MouseButton::Left),
+                    1 => Some(MouseButton::Right),
+                    2 => Some(MouseButton::Middle),
+                    3 => Some(MouseButton::Navigate(NavigationDirection::Back)),
+                    4 => Some(MouseButton::Navigate(NavigationDirection::Forward)),
+                    // Other mouse buttons aren't tracked currently, but the pointer still moves,
+                    // and it may be dragging something with a button that is.
+                    _ => held_mouse_button(NSEvent::pressedMouseButtons()),
                 };
 
                 window_height.map(|window_height| {
                     PlatformInput::MouseMove(MouseMoveEvent {
-                        pressed_button: Some(pressed_button),
+                        pressed_button,
                         position: point(
                             px(native_event.locationInWindow().x as f32),
                             window_height - px(native_event.locationInWindow().y as f32),

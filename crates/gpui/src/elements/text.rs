@@ -2514,20 +2514,20 @@ mod tests {
         let middle = TextOverflow::TruncateMiddle("…".into());
         // At 20px a character is 12px wide.
         for (overflow, clamps, text, expected) in [
-            (&end, 1..4, "abcdefghij", "abc…"),
-            (&start, 1..4, "abcdefghij", "…hij"),
+            (&end, 1..4, "abcdefghij", "abcd…"),
+            (&start, 1..4, "abcdefghij", "…ghij"),
             (&middle, 1..4, "abcdefghij", "ab…j"),
-            (&end, 3..6, "ab\ncdefghij\nk", "ab\ncde…\nk"),
-            (&start, 3..6, "ab\ncdefghij\nk", "ab\n…hij\nk"),
+            (&end, 3..6, "ab\ncdefghij\nk", "ab\ncdef…\nk"),
+            (&start, 3..6, "ab\ncdefghij\nk", "ab\n…ghij\nk"),
             // The clamp hides a hard line.
             (&start, 2..3, "a\nb\nc", "…b\nc"),
             (&start, 1..2, "a\nb\nc", "…c"),
-            (&start, 2..3, "a\nbbbbbbbb\ncccccccc", "…bbb\n…ccc"),
+            (&start, 2..3, "a\nbbbbbbbb\ncccccccc", "…bbbb\n…cccc"),
             (&start, 2..3, "abcdefghijkl\nmnop\nqrst", "…mnop\nqrst"),
-            (&start, 2..3, "abcdefghijkl\nlmnop\nqrst", "…nop\nqrst"),
+            (&start, 2..3, "abcdefghijkl\nlmnop\nqrst", "…mnop\nqrst"),
             (&start, 2..3, "\nabcde\nxy", "abcde\nxy"),
-            (&start, 2..3, " \r\n\t\nabc\ndefghij", "abc\n…hij"),
-            (&start, 2..3, "\nabcdef\nxy", "…def\nxy"),
+            (&start, 2..3, " \r\n\t\nabc\ndefghij", "abc\n…ghij"),
+            (&start, 2..3, "\nabcdef\nxy", "…cdef\nxy"),
             (&start, 1..2, "\n", ""),
             (&start, 1..2, "text\n\nabc", "…abc"),
         ] {
@@ -2840,10 +2840,10 @@ mod tests {
         let start = TextOverflow::TruncateStart("…".into());
         let middle = TextOverflow::TruncateMiddle("…".into());
         for (overflow, rows, source, expected) in [
-            (end.clone(), None, "abcdefghijkl", "ab…"),
-            (start.clone(), None, "abcdefghijkl", "…kl"),
+            (end.clone(), None, "abcdefghijkl", "abc…"),
+            (start.clone(), None, "abcdefghijkl", "…jkl"),
             (middle.clone(), None, "abcdefghijkl", "ab…l"),
-            (end.clone(), None, "abcdef\nghijkl", "ab…\ngh…"),
+            (end.clone(), None, "abcdef\nghijkl", "abc…\nghi…"),
             (end, Some(2), "abcdefghijkl", "abcdefg…"),
             (start, Some(2), "abcdefghijkl", "…ijkl"),
             (middle, Some(2), "abcdefghijkl", "ab…l"),

@@ -536,7 +536,7 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
-        Self::instance_with_backends(display, wgpu::Backends::VULKAN | wgpu::Backends::GL)
+        Self::instance_with_backends(display, requested_backends())
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -569,6 +569,7 @@ impl WgpuContext {
     /// has the Vulkan backend only, and keeps it when adapter selection on it settles on the
     /// adapter that selection on a `VULKAN | GL` instance would have picked:
     ///
+    /// - `WGPU_BACKEND` doesn't rule out one of the two, because then there is nothing to save.
     /// - `GPUI_DEVICE_ID` isn't set, because it can name an adapter only the GL backend lists.
     /// - The adapter is discrete or integrated. [`Self::sort_adapters`] ranks those ahead
     ///   of or level with a GL adapter, but an integrated GL GPU outranks Vulkan's "other".
@@ -593,6 +594,21 @@ impl WgpuContext {
     where
         W: raw_window_handle::HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
+        let backends = requested_backends();
+        let with_requested_backends = || {
+            let instance = Self::instance_with_backends(Some(Box::new(window.clone())), backends);
+            let surface = create_surface(&instance)?;
+            let context = if reject_software {
+                Self::new_rejecting_software(instance, &surface, config, compositor_gpu)?
+            } else {
+                Self::new(instance, &surface, config, compositor_gpu)?
+            };
+            anyhow::Ok((surface, context))
+        };
+        if backends != WINDOW_BACKENDS {
+            return with_requested_backends();
+        }
+
         if Self::device_id_filter().is_none() {
             let gpu_possible = may_have_gpu(Path::new("/"));
             let vulkan = Self::instance_with_backends(
@@ -630,14 +646,7 @@ impl WgpuContext {
             }
         }
 
-        let instance = Self::instance(Some(Box::new(window.clone())));
-        let surface = create_surface(&instance)?;
-        let context = if reject_software {
-            Self::new_rejecting_software(instance, &surface, config, compositor_gpu)?
-        } else {
-            Self::new(instance, &surface, config, compositor_gpu)?
-        };
-        Ok((surface, context))
+        with_requested_backends()
     }
 
     pub fn check_compatible_with_surface(&self, surface: &wgpu::Surface<'_>) -> anyhow::Result<()> {
@@ -989,6 +998,37 @@ fn gl_supports_instance_buffers(flags: wgpu::DownlevelFlags) -> bool {
             | wgpu::DownlevelFlags::FRAGMENT_STORAGE
             | wgpu::DownlevelFlags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED,
     )
+}
+
+/// The backends that GPUI can draw windows with.
+#[cfg(not(target_family = "wasm"))]
+const WINDOW_BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN.union(wgpu::Backends::GL);
+
+/// The backends to draw windows with, which `WGPU_BACKEND` can narrow down.
+#[cfg(not(target_family = "wasm"))]
+fn requested_backends() -> wgpu::Backends {
+    let Some(requested) = wgpu::Backends::from_env() else {
+        return WINDOW_BACKENDS;
+    };
+    // `wgpu` itself warns about a value without the name of any backend.
+    if !requested.is_empty() && !requested.intersects(WINDOW_BACKENDS) {
+        log::warn!(
+            "Ignoring `WGPU_BACKEND`, because windows can't be drawn with {requested:?}, \
+             only with {WINDOW_BACKENDS:?}"
+        );
+    }
+    window_backends(requested)
+}
+
+/// The backends in `requested` that GPUI can draw windows with, or all of those without any.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn window_backends(requested: wgpu::Backends) -> wgpu::Backends {
+    let usable = requested & WINDOW_BACKENDS;
+    if usable.is_empty() {
+        WINDOW_BACKENDS
+    } else {
+        usable
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]

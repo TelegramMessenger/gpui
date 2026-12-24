@@ -474,7 +474,7 @@ impl LineWrapper {
             TruncateFrom::Start => {
                 truncate_ix = line.len();
                 for (ix, grapheme) in line.grapheme_indices(true).rev() {
-                    if width + suffix_width < truncate_width {
+                    if width + suffix_width <= truncate_width {
                         truncate_ix = ix + grapheme.len();
                     }
 
@@ -487,7 +487,7 @@ impl LineWrapper {
             }
             TruncateFrom::End => {
                 for (ix, grapheme) in line.grapheme_indices(true) {
-                    if width + suffix_width < truncate_width {
+                    if width + suffix_width <= truncate_width {
                         truncate_ix = ix;
                     }
 
@@ -1535,8 +1535,8 @@ mod tests {
         }
         let budget = columns.saturating_sub(affix.encode_utf16().count());
         let (front, back) = match direction {
-            TruncateFrom::Start => (0, budget.saturating_sub(1)),
-            TruncateFrom::End => (budget.saturating_sub(1), 0),
+            TruncateFrom::Start => (0, budget),
+            TruncateFrom::End => (budget, 0),
             TruncateFrom::Middle => (2 * budget / 3, budget / 3),
         };
         let mut start = *boundaries
@@ -1627,13 +1627,37 @@ mod tests {
     }
 
     #[test]
+    fn truncation_keeps_exact_fit_and_is_idempotent() {
+        let (mut wrapper, _) = fixed_width_system();
+        for (text, affix, width, end, start) in [
+            ("abcd", "…", px(18.), "ab…", "…cd"),
+            ("abcd", "", px(12.), "ab", "cd"),
+            ("abc", "…", px(18.), "abc", "abc"),
+        ] {
+            for (direction, expected) in [(TruncateFrom::End, end), (TruncateFrom::Start, start)] {
+                let runs = generate_test_runs(&[text.len()]);
+                let (result, result_runs) =
+                    wrapper.truncate_line(text.into(), width, affix, &runs, direction);
+                assert_eq!(result.as_ref(), expected, "{text:?} {direction:?}");
+                assert_eq!(
+                    result_runs.iter().map(|run| run.len).sum::<usize>(),
+                    result.len()
+                );
+                let runs = generate_test_runs(&[result.len()]);
+                let (again, _) = wrapper.truncate_line(result, width, affix, &runs, direction);
+                assert_eq!(again.as_ref(), expected, "second {direction:?}");
+            }
+        }
+    }
+
+    #[test]
     fn truncation_reserves_the_wrapper_affix_for_unstyled_text() {
         let (mut wrapper, system) = fixed_width_system();
         let mut fonts = wrapper.run_fonts(&[]);
         let end = TruncateFrom::End;
         assert_eq!(
             wrapper.truncation_range_in_fonts("defghij", 4, px(24.), "...", &mut fonts, end),
-            Some(0..7)
+            Some(1..7)
         );
 
         let text = "abc\ndefghij";
@@ -1649,7 +1673,7 @@ mod tests {
         for runs in [vec![], generate_test_runs(&[3])] {
             let (result, _, _) =
                 wrapper.truncate_hard_lines(text, &lines, text.len(), px(24.), "...", &runs, end);
-            assert_eq!(result, "abc\n...");
+            assert_eq!(result, "abc\nd...");
         }
 
         fonts
@@ -2312,13 +2336,13 @@ mod tests {
                     format!("a{cluster}zzzz"),
                     cluster_width + 3.,
                     TruncateFrom::End,
-                    format!("a{cluster}…"),
+                    format!("a{cluster}z…"),
                 ),
                 (
                     format!("zzzz{cluster}a"),
                     cluster_width + 3.,
                     TruncateFrom::Start,
-                    format!("…{cluster}a"),
+                    format!("…z{cluster}a"),
                 ),
                 (
                     cluster.repeat(12),

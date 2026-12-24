@@ -558,6 +558,9 @@ pub(crate) struct X11WindowState {
     decorations: WindowDecorations,
     edge_constraints: Option<EdgeConstraints>,
     pub(super) handle: AnyWindowHandle,
+    /// The inset between the window edge and its content, in logical pixels.
+    client_inset: Pixels,
+    /// The last `_GTK_FRAME_EXTENTS` value sent to the server, in device pixels.
     last_insets: [u32; 4],
     min_size: Option<Size<Pixels>>,
     /// The region set by the app, and the scale factor it was sent to the server with.
@@ -1228,6 +1231,7 @@ impl X11WindowState {
                 is_movable: params.is_movable,
                 is_minimizable: params.is_minimizable,
                 decorations: WindowDecorations::Server,
+                client_inset: px(0.),
                 last_insets: [0, 0, 0, 0],
                 min_size: params.window_min_size,
                 input_region: None,
@@ -1793,6 +1797,34 @@ impl X11WindowStatePtr {
         .log_err();
     }
 
+    /// Sends `_GTK_FRAME_EXTENTS` and updates the blur region for the current inset and scale.
+    fn update_client_inset(&self, state: &mut X11WindowState) {
+        let insets = client_insets(
+            state.client_inset,
+            state.scale_factor,
+            &state.wm_state,
+            state.edge_constraints.as_ref(),
+        );
+        if state.last_insets != insets {
+            state.last_insets = insets;
+
+            check_reply(
+                || "X11 ChangeProperty for _GTK_FRAME_EXTENTS failed.",
+                self.xcb.change_property(
+                    xproto::PropMode::REPLACE,
+                    self.x_window,
+                    state.atoms._GTK_FRAME_EXTENTS,
+                    xproto::AtomEnum::CARDINAL,
+                    size_of::<u32>() as u8 * 8,
+                    4,
+                    bytemuck::cast_slice::<u32, u8>(&insets),
+                ),
+            )
+            .log_err();
+        }
+        self.update_blur_region(state);
+    }
+
     /// Tells KWin where to blur what is behind the window.
     fn update_blur_region(&self, state: &mut X11WindowState) {
         let blurred = state.background_appearance == WindowBackgroundAppearance::Blurred;
@@ -2089,6 +2121,7 @@ impl X11WindowStatePtr {
         if grows {
             self.update_min_size(&state).log_err();
         }
+        self.update_client_inset(&mut state);
         drop(state);
         self.update_display();
         self.notify_resize();
@@ -2225,14 +2258,11 @@ impl PlatformWindow for X11Window {
     fn inner_window_bounds(&self) -> WindowBounds {
         let state = self.0.state.borrow();
         let mut bounds = state.bounds;
-        let [left, right, top, bottom] = state.last_insets;
-
-        let [left, right, top, bottom] = [
-            px((left as f32) / state.scale_factor),
-            px((right as f32) / state.scale_factor),
-            px((top as f32) / state.scale_factor),
-            px((bottom as f32) / state.scale_factor),
-        ];
+        let [left, right, top, bottom] = active_insets(
+            state.client_inset,
+            &state.wm_state,
+            state.edge_constraints.as_ref(),
+        );
 
         bounds.origin.x += left;
         bounds.origin.y += top;
@@ -2909,50 +2939,8 @@ impl PlatformWindow for X11Window {
 
     fn set_client_inset(&self, inset: Pixels) {
         let mut state = self.0.state.borrow_mut();
-
-        let dp = (f32::from(inset) * state.scale_factor) as u32;
-
-        let insets = if state.wm_state.fullscreen {
-            [0, 0, 0, 0]
-        } else if let Some(edge_constraints) = &state.edge_constraints {
-            let left = if edge_constraints.left_tiled { 0 } else { dp };
-            let top = if edge_constraints.top_tiled { 0 } else { dp };
-            let right = if edge_constraints.right_tiled { 0 } else { dp };
-            let bottom = if edge_constraints.bottom_tiled { 0 } else { dp };
-
-            [left, right, top, bottom]
-        } else {
-            let (left, right) = if state.wm_state.maximized_horizontal {
-                (0, 0)
-            } else {
-                (dp, dp)
-            };
-            let (top, bottom) = if state.wm_state.maximized_vertical {
-                (0, 0)
-            } else {
-                (dp, dp)
-            };
-            [left, right, top, bottom]
-        };
-
-        if state.last_insets != insets {
-            state.last_insets = insets;
-
-            check_reply(
-                || "X11 ChangeProperty for _GTK_FRAME_EXTENTS failed.",
-                self.0.xcb.change_property(
-                    xproto::PropMode::REPLACE,
-                    self.0.x_window,
-                    state.atoms._GTK_FRAME_EXTENTS,
-                    xproto::AtomEnum::CARDINAL,
-                    size_of::<u32>() as u8 * 8,
-                    4,
-                    bytemuck::cast_slice::<u32, u8>(&insets),
-                ),
-            )
-            .log_err();
-            self.0.update_blur_region(&mut state);
-        }
+        state.client_inset = inset;
+        self.0.update_client_inset(&mut state);
     }
 
     fn request_decorations(&self, mut decorations: gpui::WindowDecorations) {
@@ -3109,6 +3097,64 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
     fn deactivate_accessibility(&mut self) {
         (self.callback)();
     }
+}
+
+/// The active client insets for `[left, right, top, bottom]`, in logical pixels.
+fn active_insets(
+    inset: Pixels,
+    wm_state: &WmState,
+    edge_constraints: Option<&EdgeConstraints>,
+) -> [Pixels; 4] {
+    let zero = px(0.);
+    if wm_state.fullscreen {
+        [zero; 4]
+    } else if let Some(edge_constraints) = edge_constraints {
+        [
+            if edge_constraints.left_tiled {
+                zero
+            } else {
+                inset
+            },
+            if edge_constraints.right_tiled {
+                zero
+            } else {
+                inset
+            },
+            if edge_constraints.top_tiled {
+                zero
+            } else {
+                inset
+            },
+            if edge_constraints.bottom_tiled {
+                zero
+            } else {
+                inset
+            },
+        ]
+    } else {
+        let horizontal = if wm_state.maximized_horizontal {
+            zero
+        } else {
+            inset
+        };
+        let vertical = if wm_state.maximized_vertical {
+            zero
+        } else {
+            inset
+        };
+        [horizontal, horizontal, vertical, vertical]
+    }
+}
+
+/// The device-pixel client insets for `[left, right, top, bottom]`.
+fn client_insets(
+    inset: Pixels,
+    scale_factor: f32,
+    wm_state: &WmState,
+    edge_constraints: Option<&EdgeConstraints>,
+) -> [u32; 4] {
+    active_insets(inset, wm_state, edge_constraints)
+        .map(|inset| (f32::from(inset) * scale_factor) as u32)
 }
 
 /// The rectangle inside of the shadow that a window draws, given the insets `[left, right, top,
@@ -3381,6 +3427,32 @@ mod tests {
         assert_eq!(opaque_region(size, Transparent, Server), None);
         assert_eq!(opaque_region(size, Blurred, Server), None);
         assert_eq!(opaque_region(size, Opaque, Client), None);
+    }
+
+    #[test]
+    fn client_insets_follow_scale_factor_and_tiling() {
+        let mut wm_state = WmState::default();
+        assert_eq!(active_insets(px(10.25), &wm_state, None), [px(10.25); 4]);
+        assert_eq!(client_insets(px(10.), 1., &wm_state, None), [10; 4]);
+        assert_eq!(client_insets(px(10.), 1.5, &wm_state, None), [15; 4]);
+        assert_eq!(client_insets(px(10.), 2., &wm_state, None), [20; 4]);
+
+        let edges = EdgeConstraints::from_atom((1 << 0) | (1 << 6));
+        assert_eq!(
+            active_insets(px(10.25), &wm_state, Some(&edges)),
+            [px(0.), px(10.25), px(0.), px(10.25)]
+        );
+        assert_eq!(
+            client_insets(px(10.), 2., &wm_state, Some(&edges)),
+            [0, 20, 0, 20]
+        );
+
+        wm_state.maximized_horizontal = true;
+        assert_eq!(client_insets(px(10.), 2., &wm_state, None), [0, 0, 20, 20]);
+        wm_state.maximized_vertical = true;
+        assert_eq!(client_insets(px(10.), 2., &wm_state, None), [0; 4]);
+        wm_state.fullscreen = true;
+        assert_eq!(client_insets(px(10.), 2., &wm_state, Some(&edges)), [0; 4]);
     }
 
     #[test]

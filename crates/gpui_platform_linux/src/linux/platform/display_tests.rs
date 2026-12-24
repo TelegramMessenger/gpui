@@ -1871,6 +1871,27 @@ async fn check_desktop_settings(first: WindowHandle<Probe>, cx: &mut AsyncApp) {
         let input = shape.reply().unwrap().rectangles[0];
         (input.x, input.y, input.width, input.height)
     };
+    let atom = |name: &[u8]| {
+        let cookie = connection.intern_atom(false, name).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let values = |id: &str, property: &[u8]| {
+        let (id, property) = (id.parse().unwrap(), atom(property));
+        let cookie = connection.get_property(false, id, property, AtomEnum::ANY, 0, 4);
+        let reply = cookie.unwrap().reply().unwrap();
+        reply.value32().unwrap().collect::<Vec<_>>()
+    };
+    // The app sets the inset once, and all that depends on it follows the scale.
+    let check_client_inset = |inset: u32, blurred: [u32; 4], cx: &mut AsyncApp| {
+        let id = x11_window(first, cx);
+        assert_eq!(values(&id, b"_GTK_FRAME_EXTENTS"), [inset; 4]);
+        assert_eq!(values(&id, b"_KDE_NET_WM_BLUR_BEHIND_REGION"), blurred);
+        let bounds = first.update(cx, |_, window, _| {
+            (window.bounds(), window.inner_window_bounds().get_bounds())
+        });
+        let (outer, inner) = bounds.unwrap();
+        assert_eq!(inner, outer.inset(px(10.)));
+    };
 
     let second = open_limited(cx).await;
     let (first_id, second_id) = (x11_window(first, cx), x11_window(second, cx));
@@ -1882,6 +1903,13 @@ async fn check_desktop_settings(first: WindowHandle<Probe>, cx: &mut AsyncApp) {
         set.unwrap();
     };
     set_region(Some(&[bounds(12., 8., 80., 40.)]), cx);
+    first
+        .update(cx, |_, window, _| {
+            window.set_background_appearance(gpui::WindowBackgroundAppearance::Blurred);
+            window.set_client_inset(px(10.));
+        })
+        .unwrap();
+    check_client_inset(10, [10, 10, 340, 220], cx);
     let (send, mut displays) = mpsc::unbounded();
     let _observer = cx.update(|cx| {
         cx.observe_displays(move |_, _| {
@@ -1894,6 +1922,7 @@ async fn check_desktop_settings(first: WindowHandle<Probe>, cx: &mut AsyncApp) {
     settle(&mut changes, 2., halved).await;
     assert_eq!(device_sizes(&first_id), ((720, 480), None));
     assert_eq!(device_sizes(&second_id), ((400, 200), Some((240, 160))));
+    check_client_inset(20, [20, 20, 680, 440], cx);
     next_frames(first, 2, cx).await;
     assert_eq!(input_region(&first_id), (24, 16, 160, 80));
     displays.next().await.unwrap();
@@ -1916,12 +1945,9 @@ async fn check_desktop_settings(first: WindowHandle<Probe>, cx: &mut AsyncApp) {
     settle(&mut changes, 1.5, smaller).await;
     assert_eq!(device_sizes(&first_id), ((540, 360), None));
     assert_eq!(device_sizes(&second_id), ((300, 150), Some((180, 120))));
+    check_client_inset(15, [15, 15, 510, 330], cx);
 
     // The window manager decides the size of a fullscreen window, so its logical size changes.
-    let atom = |name: &[u8]| {
-        let cookie = connection.intern_atom(false, name).unwrap();
-        cookie.reply().unwrap().atom
-    };
     let state = atom(b"_NET_WM_STATE");
     let fullscreen = atom(b"_NET_WM_STATE_FULLSCREEN");
     let id = second_id.parse().unwrap();
@@ -1943,9 +1969,16 @@ async fn check_desktop_settings(first: WindowHandle<Probe>, cx: &mut AsyncApp) {
     settle(&mut changes, 1., original).await;
     assert_eq!(device_sizes(&first_id), ((360, 240), None));
     assert_eq!(device_sizes(&second_id), ((300, 150), Some((120, 80))));
+    check_client_inset(10, [10, 10, 340, 220], cx);
     next_frames(first, 2, cx).await;
     assert_eq!(input_region(&first_id), (12, 8, 80, 40));
     set_region(None, cx);
+    first
+        .update(cx, |_, window, _| {
+            window.set_client_inset(px(0.));
+            window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
+        })
+        .unwrap();
 
     // Each loaded cursor has its own serial number, also without an installed cursor theme.
     connection.xfixes_query_version(5, 0).unwrap();
