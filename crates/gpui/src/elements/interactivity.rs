@@ -2438,7 +2438,7 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
     ) -> R {
-        let pointer_can_show = self.pointer_can_show();
+        let pointer_decides_visibility = self.pointer_decides_visibility();
         let first_hitbox = window.rendered_frame.records.current().hitboxes.len();
         let mut own_hidden_hitbox = None;
         let result = self.prepaint_contents(
@@ -2449,14 +2449,9 @@ impl Interactivity {
             window,
             cx,
             |style, scroll_offset, hitbox, window, cx| {
-                let hidden = style.visibility == Visibility::Hidden && !pointer_can_show;
+                let hidden = style.visibility == Visibility::Hidden && !pointer_decides_visibility;
                 own_hidden_hitbox = hitbox.as_ref().filter(|_| hidden).map(|hitbox| hitbox.id);
-                // Paint skips the contents of a hidden element, so the pointer must not find
-                // them either.
-                let mask = hidden.then(|| crate::ContentMask {
-                    bounds: Bounds::default(),
-                });
-                window.with_content_mask(mask, |window| f(style, scroll_offset, hitbox, window, cx))
+                f(style, scroll_offset, hitbox, window, cx)
             },
         );
         if let Some(id) = own_hidden_hitbox {
@@ -2467,19 +2462,6 @@ impl Interactivity {
             }
         }
         result
-    }
-
-    /// Whether a style that depends on the pointer, which paint resolves, can show the element.
-    fn pointer_can_show(&self) -> bool {
-        let sets_visibility = |style: &StyleRefinement| style.visibility.is_some();
-        self.hover_style.as_deref().is_some_and(sets_visibility)
-            || self
-                .group_hover_style
-                .as_ref()
-                .is_some_and(|group| sets_visibility(&group.style))
-            || self.drag_drop.as_ref().is_some_and(|drag| {
-                !drag.drag_over_styles.is_empty() || !drag.group_drag_over_styles.is_empty()
-            })
     }
 
     fn prepaint_contents<R>(

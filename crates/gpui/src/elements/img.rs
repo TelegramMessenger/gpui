@@ -575,7 +575,11 @@ impl Element for Img {
                                     Some(loading) if elapsed >= LOADING_DELAY => {
                                         *wake = None;
                                         let mut element = loading();
-                                        replacement_id = Some(element.request_layout(window, cx));
+                                        let text_style = style.text_style().cloned();
+                                        replacement_id =
+                                            Some(window.with_text_style(text_style, |window| {
+                                                element.request_layout(window, cx)
+                                            }));
                                         layout_state.replacement = Some(element);
                                     }
                                     Some(_) if wake.is_none() => {
@@ -593,7 +597,11 @@ impl Element for Img {
                             } else if let Some(loading) = self.style.loading.as_ref() {
                                 // Without an id there's no state to time the delay with.
                                 let mut element = loading();
-                                replacement_id = Some(element.request_layout(window, cx));
+                                let text_style = style.text_style().cloned();
+                                replacement_id =
+                                    Some(window.with_text_style(text_style, |window| {
+                                        element.request_layout(window, cx)
+                                    }));
                                 layout_state.replacement = Some(element);
                             }
                         }

@@ -737,7 +737,10 @@ impl HitboxId {
     /// `is_hovered` should be used. See the documentation of `Hitbox::is_hovered` for details about
     /// this distinction.
     pub fn should_handle_scroll(self, window: &Window) -> bool {
-        let hit_test = &window.mouse_hit_test;
+        let hit_test = window
+            .scroll_hit_test
+            .as_ref()
+            .unwrap_or(&window.mouse_hit_test);
         hit_test.contains(self, hit_test.ids.len())
     }
 }
@@ -2239,6 +2242,8 @@ pub struct Window {
     pub(crate) locked_scroll_axis: Option<crate::Axis>,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    /// What a scroll event hits while its gesture stays in the pane where it started.
+    scroll_hit_test: Option<HitTest>,
     /// Whether the pointer left the window after `mouse_position`, so that nothing is hovered.
     pub(crate) pointer_left: bool,
     /// Поколения кнопок, нажатие которых окно получило и ещё не получило отпускания.
@@ -3550,6 +3555,7 @@ impl Window {
             locked_scroll_axis: None,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            scroll_hit_test: None,
             pointer_left: false,
             pressed_buttons: FxHashMap::default(),
             button_press_sequence: 0,
@@ -6575,8 +6581,9 @@ impl Window {
         result
     }
 
-    /// Prepaints the contents of an element that won't be painted if `invisible` is set. What they
-    /// defer is dropped, because nothing else keeps it from being painted.
+    /// Prepaints the contents of an element that won't be painted if `invisible` is set. The
+    /// pointer doesn't find them, and what they defer is dropped, because nothing else keeps it
+    /// from being painted.
     pub(crate) fn with_invisible_contents<R>(
         &mut self,
         invisible: bool,
@@ -6585,7 +6592,8 @@ impl Window {
         self.invalidator.debug_assert_prepaint();
         let previous = self.in_invisible_element;
         self.in_invisible_element |= invisible;
-        let result = f(self);
+        let mask = invisible.then(ContentMask::default);
+        let result = self.with_content_mask(mask, f);
         self.in_invisible_element = previous;
         result
     }
@@ -9242,7 +9250,9 @@ impl Window {
             .map(|mouse_down| mouse_down.button);
 
         let root = self.rendered_frame.records.root();
-        let scrolls_beside_pointer = self.follow_scroll_gesture(event, cx);
+        let scroll_hit_test = self.follow_scroll_gesture(event, cx);
+        // A listener of the event that is dispatched right now can send this one.
+        let outer_scroll_hit_test = mem::replace(&mut self.scroll_hit_test, scroll_hit_test);
         self.locked_scroll_axis = None;
 
         let had_capture = self.captured_hitbox.is_some();
@@ -9302,9 +9312,7 @@ impl Window {
             self.captured_hitbox = None;
         }
 
-        if scrolls_beside_pointer {
-            self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
-        }
+        self.scroll_hit_test = outer_scroll_hit_test;
 
         // Runs after the listeners so that a drag they start takes effect in this event. Resolving
         // the cursor any earlier would briefly select whatever is under the pointer instead.
@@ -10639,24 +10647,32 @@ impl Window {
         }
     }
 
-    /// Whether something else is in front of the middle of the visible part of the node.
+    /// Whether something else is in front of the middle of the visible part of the node, or no
+    /// part of it is visible because it is in an invisible element.
     #[cfg(not(target_family = "wasm"))]
     fn is_a11y_node_covered(&self, node_id: accesskit::NodeId) -> bool {
-        let Some(a11y::NodeHitbox::Prepainted(hitbox_id) | a11y::NodeHitbox::Painted(hitbox_id)) =
-            self.a11y.node_hitboxes.get(&node_id)
-        else {
+        let Some(hitbox) = self.a11y.node_hitboxes.get(&node_id) else {
             return false;
         };
-        self.a11y
+        let visible_bounds = self
+            .a11y
             .node_bounds
             .get(&node_id)
             .zip(self.a11y.node_content_masks.get(&node_id))
             .map(|(bounds, content_mask)| bounds.intersect(&content_mask.bounds))
-            .filter(|bounds| !bounds.is_empty())
-            .is_some_and(|bounds| {
+            .filter(|bounds| !bounds.is_empty());
+        match (visible_bounds, hitbox) {
+            (
+                Some(bounds),
+                a11y::NodeHitbox::Prepainted(hitbox_id) | a11y::NodeHitbox::Painted(hitbox_id),
+            ) => {
                 let hit_test = self.rendered_frame.hit_test(bounds.center());
                 !hit_test.ids[..hit_test.hover_hitbox_count].contains(hitbox_id)
-            })
+            }
+            (None, a11y::NodeHitbox::Prepainted(_)) => true,
+            // Scrolled out of view.
+            (None, a11y::NodeHitbox::Painted(_)) => false,
+        }
     }
 
     /// Toggles the inspector mode on this window.
@@ -10802,23 +10818,15 @@ impl Window {
         }
     }
 
-    /// Lets a scroll event of a trackpad gesture hit what is under the place where the gesture
-    /// started. Returns whether the pointer is somewhere else by now.
-    fn follow_scroll_gesture(&mut self, event: &dyn Any, cx: &App) -> bool {
-        let Some(scroll) = event.downcast_ref::<crate::ScrollEvent>() else {
-            return false;
-        };
+    /// Returns what is under the place where a trackpad gesture started, for a scroll event of
+    /// that gesture that comes while the pointer is somewhere else.
+    fn follow_scroll_gesture(&mut self, event: &dyn Any, cx: &App) -> Option<HitTest> {
+        let scroll = event.downcast_ref::<crate::ScrollEvent>()?;
         let now = cx.background_executor().now();
         self.scroll_gesture =
             crate::gestures::ScrollGesture::follow(self.scroll_gesture, scroll, now);
-        let Some(start) = self.scroll_gesture.map(|gesture| gesture.position) else {
-            return false;
-        };
-        if start == scroll.position {
-            return false;
-        }
-        self.mouse_hit_test = self.rendered_frame.hit_test(start);
-        true
+        let start = self.scroll_gesture?.position;
+        (start != scroll.position).then(|| self.rendered_frame.hit_test(start))
     }
 
     #[cfg(any(feature = "inspector", debug_assertions))]

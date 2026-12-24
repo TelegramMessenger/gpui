@@ -76,6 +76,60 @@ fn a_trackpad_gesture_scrolls_the_pane_where_it_started(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn hover_styles_follow_the_pointer_during_a_trackpad_gesture(cx: &mut TestAppContext) {
+    use TouchPhase::{Moved, Started};
+
+    struct Panes(ScrollHandle);
+
+    impl Render for Panes {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let button = |name: &'static str| {
+                div()
+                    .id(name)
+                    .debug_selector(move || name.into())
+                    .size(px(20.))
+                    .hover(|style| style.h(px(30.)))
+            };
+            let pane = div()
+                .id("pane")
+                .size(px(100.))
+                .overflow_y_scroll()
+                .track_scroll(&self.0)
+                .child(div().h(px(1000.)));
+            div()
+                .flex()
+                .line_height(px(10.))
+                .child(pane.child(div().absolute().top_0().child(button("inside"))))
+                .child(button("outside"))
+        }
+    }
+
+    let handle = ScrollHandle::new();
+    let panes = Panes(handle.clone());
+    let window = cx.add_window(|_, _| panes);
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let start = point(px(10.), px(10.));
+    let pointer = point(px(110.), px(10.));
+    let mut scroll = |position, touch_phase| {
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1.))),
+            touch_phase,
+            ..Default::default()
+        });
+        cx.run_until_parked_with_frame();
+        ["inside", "outside"].map(|name| cx.debug_bounds(name).unwrap().size.height)
+    };
+    assert_eq!(scroll(start, Started), [px(30.), px(20.)]);
+    // The gesture goes on in the pane while the pointer rests on the other button.
+    for _ in 0..4 {
+        assert_eq!(scroll(pointer, Moved), [px(20.), px(30.)]);
+    }
+    assert_eq!(handle.offset().y, px(-5.));
+}
+
+#[gpui::test]
 fn scrolling_an_axis_locked_element_keeps_the_containers_around_it_on_the_axis(
     cx: &mut TestAppContext,
 ) {

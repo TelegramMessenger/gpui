@@ -1300,6 +1300,10 @@ impl TextMeasure {
                 resume_index: source_end,
             });
         }
+        // Unless text wraps under a clamp, truncation gives each hard line one row, cut or not.
+        // Kerning, which it doesn't count, can make a row a little too wide, but not wrap it.
+        let one_row_per_line = truncate_width.is_some()
+            && (text_style.line_clamp.is_none() || truncate_from == TruncateFrom::Middle);
         // Text that fails to shape is measured as empty.
         let lines = window
             .text_system()
@@ -1307,7 +1311,7 @@ impl TextMeasure {
                 text,
                 font_size,
                 &runs,
-                wrap_width,            // Wrap if we know the width.
+                wrap_width.filter(|_| !one_row_per_line), // Wrap if we know the width.
                 text_style.line_clamp, // Limit the number of lines if line_clamp is set.
             )
             .log_err()
@@ -1320,6 +1324,9 @@ impl TextMeasure {
             let line_size = line.size(line_height);
             size.height += line_size.height;
             size.width = size.width.max(line_size.width);
+        }
+        if let Some(wrap_width) = wrap_width {
+            size.width = size.width.min(wrap_width);
         }
         let first_baseline = first_baseline(&lines, line_height);
         if final_layout || element_state.borrow().is_none() {
@@ -2871,6 +2878,47 @@ mod tests {
                     .child(text)
             });
             assert_eq!(layout.text(), expected, "{source:?} in {width}px");
+        }
+        cx.quit();
+    }
+
+    #[crate::test]
+    fn truncated_text_stays_on_its_row_when_kerning_widens_it(cx: &mut TestAppContext) {
+        // At 20px a character measured alone is 12px wide, and each one that follows
+        // another in shaped text adds 12.5px.
+        let text_system = Arc::new(TestTextSystem {
+            kerning: px(-0.5),
+            ..Default::default()
+        });
+        let mut cx = cx.new_app_builder().with_text_system(text_system).build();
+        let window = &mut cx.add_empty_window();
+        let end = TextOverflow::Truncate("…".into());
+        let start = TextOverflow::TruncateStart("…".into());
+        let middle = TextOverflow::TruncateMiddle("…".into());
+        for (overflow, clamp, source, expected) in [
+            (end.clone(), None, "abcd", "abcd"),
+            (end.clone(), None, "abcdefgh", "abc…"),
+            (end.clone(), None, "a bcdefg", "a b…"),
+            (end, None, "abcd\nefghijkl", "abcd\nefg…"),
+            (start, None, "abcdefgh", "…fgh"),
+            (middle.clone(), None, "abcdefgh", "ab…h"),
+            (middle, Some(2), "abcdefgh", "ab…h"),
+        ] {
+            let text = StyledText::new(source);
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(48.), px(100.)), |_, _| {
+                let column = div().flex().flex_col().items_start().w_full();
+                let container = column.text_size(px(20.)).text_overflow(overflow);
+                match clamp {
+                    Some(rows) => container.line_clamp(rows),
+                    None => container,
+                }
+                .child(text)
+            });
+            assert_eq!(layout.text(), expected, "{source:?}");
+            let rows = expected.lines().count() as f32;
+            let expected_size = size(px(48.), layout.line_height() * rows);
+            assert_eq!(layout.bounds().size, expected_size, "{expected:?}");
         }
         cx.quit();
     }

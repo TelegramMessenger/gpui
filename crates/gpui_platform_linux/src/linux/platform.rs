@@ -1889,7 +1889,10 @@ fn latin_letter_of_symbol_key(state: &State, keycode: Keycode) -> Option<char> {
             .chain(52..=58)
             .any(|keycode| letter(Keycode::new(keycode), layout).is_some())
     };
-    if has_letters(state.key_get_layout(keycode)) {
+    let layout = state.key_get_layout(keycode);
+    // A key without symbols has no layout. libxkbcommon can read out of bounds if it is asked
+    // for the symbols of that one.
+    if layout == xkb::LAYOUT_INVALID || has_letters(layout) {
         return None;
     }
     match (0..keymap.num_layouts()).find(|layout| has_letters(*layout)) {
@@ -3020,6 +3023,8 @@ mod tests {
         }
         // The Latin layout decides where the symbols are.
         assert_eq!(shortcuts("us(dvorak),ru", 1), shortcuts("us(dvorak)", 0));
+        // The Amharic layout leaves the first key without symbols.
+        assert_eq!(shortcuts("et", 0)[0], "ctrl-`");
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]

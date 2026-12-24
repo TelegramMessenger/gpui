@@ -30,7 +30,7 @@ use crate::messages::{
     WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG, WM_GPUI_START_WINDOW_DRAG,
 };
 use crate::system_settings::WheelScrollAmount;
-use crate::util::{HiLoWord, logical_point};
+use crate::util::{HiLoWord, get_window_long, logical_point};
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
     is_window_presentable, start_file_drag,
@@ -248,6 +248,8 @@ impl WindowsWindowInner {
             self.set_display(WindowsDisplay::new(
                 WindowsDisplay::display_id_for_monitor(monitor),
             )?);
+            // A move to a monitor with the same scale sends no `WM_DPICHANGED`.
+            self.refit_fullscreen_window();
         }
         Some(())
     }
@@ -1384,7 +1386,9 @@ impl WindowsWindowInner {
             return drag_area;
         }
 
-        if !self.is_resizable || self.state.is_maximized() {
+        // A popup has no sizing frame, even if its options make it resizable.
+        let style = WINDOW_STYLE(get_window_long(self.hwnd, GWL_STYLE) as _);
+        if !style.contains(WS_THICKFRAME) || self.state.is_maximized() {
             return drag_area;
         }
 

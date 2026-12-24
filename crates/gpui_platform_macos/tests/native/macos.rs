@@ -2,14 +2,15 @@ use crate::input::ime::{Edit, field};
 use crate::test;
 use block2::RcBlock;
 use futures::{StreamExt, channel::mpsc};
-use gpui::{AppContext, WindowBounds, WindowOptions, WindowVisibility};
+use gpui::{Action, AppContext, WindowBounds, WindowOptions, WindowVisibility};
 use gpui::{AsyncApp, EmptyView, Window, WindowHandle};
 use gpui::{Menu, MenuItem, SystemMenuType};
-use objc2::{MainThreadMarker, class, msg_send, rc::Retained};
-use objc2_app_kit::{NSApplication, NSCursor, NSView};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::{MainThreadMarker, class, msg_send};
+use objc2_app_kit::{NSApplication, NSCursor, NSMenu, NSView};
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 pub(crate) fn native_view(window: &Window) -> objc2::rc::Retained<NSView> {
     let RawWindowHandle::AppKit(raw) = HasWindowHandle::window_handle(window).unwrap().as_raw()
@@ -126,15 +127,20 @@ async fn window_title_round_trip(cx: &mut AsyncApp) {
         .unwrap();
 }
 
+gpui::actions!(native_menu, [Print]);
+
 #[test]
 async fn disabled_menus_cannot_be_opened(cx: &mut AsyncApp) {
     let main = MainThreadMarker::new().expect("menus must be used on the main thread");
     cx.update(|cx| {
+        cx.on_action(|_: &Print, _| {});
         cx.set_menus([
             Menu::new("App"),
             Menu::new("File").items([
                 MenuItem::submenu(Menu::new("Recent").disabled(true)),
                 MenuItem::submenu(Menu::new("Export")),
+                MenuItem::action("Print", Print),
+                MenuItem::action("Print Selection", Print).disabled(true),
             ]),
             Menu::new("Tools").disabled(true),
         ])
@@ -151,9 +157,56 @@ async fn disabled_menus_cannot_be_opened(cx: &mut AsyncApp) {
     menu_bar.update();
     file.update();
 
-    let enabled = [(&file, 0), (&file, 1), (&menu_bar, 1), (&menu_bar, 2)]
-        .map(|(menu, index)| menu.itemAtIndex(index).expect("menu item").isEnabled());
-    assert_eq!(enabled, [false, true, true, false]);
+    let enabled = |menu: &NSMenu, count| {
+        (0..count)
+            .map(|index| menu.itemAtIndex(index).expect("menu item").isEnabled())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(enabled(&file, 4), [false, true, true, false]);
+    assert_eq!(enabled(&menu_bar, 3), [true, true, false]);
+}
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = native_menu, no_json)]
+struct OpenChat {
+    name: &'static str,
+    alive: Arc<()>,
+}
+
+#[test]
+async fn an_open_dock_menu_keeps_its_actions_when_it_is_rebuilt(cx: &mut AsyncApp) {
+    let main = MainThreadMarker::new().expect("menus must be used on the main thread");
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let alive = Arc::new(());
+    cx.update(|cx| {
+        let opened = opened.clone();
+        cx.on_action(move |chat: &OpenChat, _| opened.borrow_mut().push(chat.name));
+    });
+    let set_dock_menu = |name| {
+        let alive = alive.clone();
+        let item = MenuItem::action(name, OpenChat { name, alive });
+        cx.update(|cx| cx.set_dock_menu(vec![item]));
+    };
+    let dock_menu = || -> Retained<NSMenu> {
+        let app = NSApplication::sharedApplication(main);
+        let delegate = app.delegate().expect("the app has a delegate");
+        // SAFETY: The delegate implements this method, which returns a menu.
+        unsafe { msg_send![&*delegate, applicationDockMenu: &*app] }
+    };
+
+    autoreleasepool(|_| {
+        set_dock_menu("Alice");
+        // The Dock keeps the menu it shows and reports the items of that one.
+        let open = dock_menu();
+        for name in ["Bob", "Carol", "Dave"] {
+            set_dock_menu(name);
+        }
+        open.performActionForItemAtIndex(0);
+        dock_menu().performActionForItemAtIndex(0);
+    });
+    assert_eq!(*opened.borrow(), ["Alice", "Dave"]);
+    // Only the current menu still holds an action.
+    assert_eq!(Arc::strong_count(&alive), 2);
 }
 
 #[test]

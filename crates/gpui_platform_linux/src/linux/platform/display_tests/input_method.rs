@@ -7,8 +7,8 @@ use futures::{
     future::LocalBoxFuture,
 };
 use gpui::{
-    App, AsyncApp, Bounds, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
-    WindowHandle, WindowingModes, canvas, div, point, prelude::*, px,
+    App, AsyncApp, Bounds, Empty, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
+    WindowHandle, WindowKind, WindowOptions, WindowingModes, canvas, div, point, prelude::*, px,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -53,6 +53,33 @@ fn isolated_display_click_keeps_composed_text_once() {
             press_keys(window, &["Return"], cx).await;
             let text = field.wait_for(|text| text.composed.is_empty()).await;
             assert_eq!(text.committed, "11");
+        })
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_popup_click_keeps_composed_text() {
+    run_with(InputMethod::start_without_commit_on_reset(), |cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            let popup = WindowOptions {
+                kind: WindowKind::PopUp,
+                focus: false,
+                ..Default::default()
+            };
+            let popup = cx
+                .update(|cx| cx.open_window(popup, |_, cx| cx.new(|_| Empty)))
+                .await
+                .unwrap();
+            field.compose(window, cx).await;
+            let id = x11_window(popup, cx);
+            let click = Command::new("xdotool")
+                .args(["mousemove", "--window", &id, "20", "20", "click", "1"])
+                .status();
+            assert!(click.await.unwrap().success());
+            let text = field.wait_for(|text| text.composed.is_empty()).await;
+            assert_eq!(text.committed, "1");
         })
     });
 }
@@ -184,12 +211,15 @@ async fn wait_for_frame(window: WindowHandle<TextField>, cx: &mut AsyncApp) {
 }
 
 fn run(scenario: fn(&mut AsyncApp) -> LocalBoxFuture<'_, ()>) {
+    run_with(InputMethod::start(), scenario);
+}
+
+fn run_with(_input_method: InputMethod, scenario: fn(&mut AsyncApp) -> LocalBoxFuture<'_, ()>) {
     thread_local! {
         static SCENARIO: RefCell<Option<fn(&mut AsyncApp) -> LocalBoxFuture<'_, ()>>> =
             const { RefCell::new(None) };
     }
     SCENARIO.set(Some(scenario));
-    let _input_method = InputMethod::start();
     run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
         Box::pin(async move {
             let scenario = SCENARIO.take().unwrap();
@@ -369,8 +399,17 @@ struct InputMethod(Option<JoinHandle<()>>);
 
 impl InputMethod {
     fn start() -> Self {
+        Self::serve(true)
+    }
+
+    /// Like fcitx 5, it only ends the composition when the window resets it.
+    fn start_without_commit_on_reset() -> Self {
+        Self::serve(false)
+    }
+
+    fn serve(commit_on_reset: bool) -> Self {
         let (started, ready) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || serve(started).unwrap());
+        let thread = std::thread::spawn(move || serve(started, commit_on_reset).unwrap());
         ready.recv().unwrap();
         Self(Some(thread))
     }
@@ -427,7 +466,7 @@ fn commit(input_context_id: u16, text: String) -> Request {
     }
 }
 
-fn serve(started: std::sync::mpsc::Sender<()>) -> anyhow::Result<()> {
+fn serve(started: std::sync::mpsc::Sender<()>, commit_on_reset: bool) -> anyhow::Result<()> {
     let (connection, screen) = x11rb::connect(None)?;
     let atom = |name: &[u8]| {
         let cookie = connection.intern_atom(false, name)?;
@@ -488,6 +527,7 @@ fn serve(started: std::sync::mpsc::Sender<()>) -> anyhow::Result<()> {
             }
             _ => continue,
         };
+        let sends_text = commit_on_reset || !matches!(request, Request::ResetIc { .. });
         let replies = match request {
             Request::Connect { .. } => vec![Request::ConnectReply {
                 server_major_protocol_version: 1,
@@ -534,8 +574,11 @@ fn serve(started: std::sync::mpsc::Sender<()>) -> anyhow::Result<()> {
                 input_context_id, ..
             } if letters > 0 => {
                 let text = std::mem::take(&mut letters).to_string();
-                let end = draw_composition(input_context_id, 1, "");
-                vec![end, commit(input_context_id, text)]
+                let mut replies = vec![draw_composition(input_context_id, 1, "")];
+                if sends_text {
+                    replies.push(commit(input_context_id, text));
+                }
+                replies
             }
             _ => continue,
         };

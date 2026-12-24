@@ -1846,10 +1846,15 @@ impl X11Client {
                     if let Some(compose_state) = state.compose_state.as_mut() {
                         compose_state.reset();
                     }
+                    let xim_window = state.xim_handler.as_ref().map(|handler| handler.window);
                     if state.composing && state.ximc.is_some() {
                         drop(state);
                         self.reset_ime();
-                        window.handle_ime(ImeInput::UnmarkText);
+                        // A popup gets a click, but the text is in the window with the keyboard
+                        // focus.
+                        if let Some(window) = xim_window.and_then(|id| self.get_window(id)) {
+                            window.handle_ime(ImeInput::UnmarkText);
+                        }
                         state = self.0.borrow_mut();
                     } else if let Some(text) = state.pre_edit_text.take() {
                         drop(state);

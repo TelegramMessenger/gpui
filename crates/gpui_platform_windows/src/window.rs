@@ -4686,6 +4686,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_popup_without_a_title_bar_has_no_resize_edge() -> anyhow::Result<()> {
+        use gpui::{AppContext, Empty, WindowKind, WindowOptions};
+        use windows::Win32::{
+            Foundation::{LPARAM, RECT},
+            UI::WindowsAndMessaging::{
+                GetWindowRect, HTTOP, HTTOPLEFT, HTTOPRIGHT, SendMessageW, WM_NCHITTEST,
+            },
+        };
+
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let hits = inspect_window_on(
+            platform,
+            gpui::WindowBounds::Windowed,
+            None,
+            async |cx, _, _| -> anyhow::Result<_> {
+                let mut hits = Vec::new();
+                for kind in [WindowKind::Normal, WindowKind::PopUp] {
+                    let options = WindowOptions {
+                        show: false,
+                        titlebar: None,
+                        kind,
+                        ..Default::default()
+                    };
+                    let handle = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+                    let hwnd = handle.update(cx, |_, window, _| window_hwnd(window))?;
+                    let mut rect = RECT::default();
+                    // SAFETY: The test owns this live HWND, and `rect` is writable.
+                    unsafe { GetWindowRect(hwnd, &mut rect)? };
+                    let y = rect.top + 2;
+                    hits.push(
+                        [rect.left, (rect.left + rect.right) / 2, rect.right - 1].map(|x| {
+                            let point = LPARAM((x as u16 as u32 | (y as u32) << 16) as isize);
+                            // SAFETY: The test owns this live HWND.
+                            unsafe { SendMessageW(hwnd, WM_NCHITTEST, None, Some(point)).0 as u32 }
+                        }),
+                    );
+                }
+                Ok(hits)
+            },
+        )??;
+        assert_eq!(hits[0], [HTTOPLEFT, HTTOP, HTTOPRIGHT]);
+        assert!(
+            !hits[1]
+                .iter()
+                .any(|hit| [HTTOPLEFT, HTTOP, HTTOPRIGHT].contains(hit)),
+            "a popup got {:?}",
+            hits[1]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn captured_caption_release_respects_resize_border() -> anyhow::Result<()> {
         use gpui::{DispatchEventResult, PlatformInput, WindowControlArea};
         use std::rc::Rc;
@@ -6081,6 +6133,51 @@ pub(crate) mod tests {
             },
         )?;
         assert_eq!(reported, actual);
+        Ok(())
+    }
+
+    #[test]
+    fn a_fullscreen_window_covers_the_monitor_it_moved_to() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        };
+
+        let _desktop = private_desktop()?;
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let (monitor, moved) = inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let display = inner.state.display.get();
+                let monitor = display.physical_bounds();
+                // As if the window came from another monitor, which was smaller.
+                let mut other = display;
+                other.handle = Default::default();
+                inner.state.display.set(other);
+                let mut rect = super::RECT::default();
+                // SAFETY: The test owns this live HWND on its private desktop.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        monitor.origin.x.0,
+                        monitor.origin.y.0,
+                        monitor.size.width.0 / 2,
+                        monitor.size.height.0 / 2,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .unwrap();
+                }
+                cx.foreground_executor().spawn(async {}).await;
+                // SAFETY: As above, and `rect` is writable.
+                unsafe { GetWindowRect(hwnd, &mut rect).unwrap() };
+                (monitor, super::rect_bounds(rect))
+            },
+        )?;
+        assert_eq!(moved, monitor);
         Ok(())
     }
 

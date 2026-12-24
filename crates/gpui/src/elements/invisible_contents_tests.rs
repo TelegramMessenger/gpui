@@ -1,7 +1,9 @@
 use crate::{
-    self as gpui, AppContext as _, Context, Div, InteractiveElement as _, InteractiveText,
-    IntoElement, Modifiers, ParentElement as _, Render, StatefulInteractiveElement as _,
-    Styled as _, StyledText, TestAppContext, Window, div, point, px, util::FluentBuilder as _,
+    self as gpui, AnyElement, AppContext as _, Context, Div, InteractiveElement as _,
+    InteractiveText, IntoElement, ListAlignment, ListState, Modifiers, MouseButton,
+    ParentElement as _, Refineable as _, Render, StatefulInteractiveElement as _, StyleRefinement,
+    Styled as _, StyledText, TestAppContext, Window, canvas, container_query, div, image_cache,
+    list, point, px, retain_all, util::FluentBuilder as _,
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
 
@@ -46,6 +48,77 @@ fn invisible_elements_do_not_block_the_mouse(cx: &mut TestAppContext) {
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
         cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
         assert_eq!(clicks.get(), expected);
+    }
+}
+
+#[gpui::test]
+fn contents_of_invisible_containers_do_not_block_the_mouse(cx: &mut TestAppContext) {
+    fn button() -> AnyElement {
+        div().size(px(20.)).occlude().into_any_element()
+    }
+
+    struct View {
+        container: fn(StyleRefinement) -> AnyElement,
+        style: StyleRefinement,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            div()
+                .size_full()
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    clicks.set(clicks.get() + 1)
+                })
+                .child((self.container)(self.style.clone()))
+        }
+    }
+
+    fn styled<E: IntoElement + crate::Styled>(
+        mut element: E,
+        style: StyleRefinement,
+    ) -> AnyElement {
+        element.style().refine(&style);
+        element.into_any_element()
+    }
+
+    let containers: [(&str, fn(StyleRefinement) -> AnyElement); 5] = [
+        ("div", |style| styled(div().child(button()), style)),
+        ("canvas", |style| {
+            let canvas = canvas(
+                |bounds, window, cx| {
+                    let mut button = button();
+                    button.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                    button
+                },
+                |_, mut button, window, cx| button.paint(window, cx),
+            );
+            styled(canvas, style)
+        }),
+        ("container_query", |style| {
+            styled(container_query(|_, _, _| button()), style)
+        }),
+        ("image_cache", |style| {
+            styled(image_cache(retain_all("cache")).child(button()), style)
+        }),
+        ("list", |style| {
+            let rows = ListState::new(1, ListAlignment::Top, px(0.));
+            styled(list(rows, |_, _, _| button()), style)
+        }),
+    ];
+    for (name, container) in containers {
+        for (visible, expected) in [(true, 0), (false, 1)] {
+            let clicks = Rc::new(Cell::new(0));
+            let style = StyleRefinement::default().size(px(20.));
+            let (_, cx) = &mut cx.add_window_view(|_, _| View {
+                container,
+                style: if visible { style } else { style.invisible() },
+                clicks: clicks.clone(),
+            });
+            cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
+            assert_eq!(clicks.get(), expected, "{name}, visible: {visible}");
+        }
     }
 }
 
