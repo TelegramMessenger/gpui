@@ -3369,6 +3369,13 @@ fn normalize_control_click(event: &mut PlatformInput, left_mouse_down_control: &
                 event.click_count = 1;
             }
         }
+        // The moves in between belong to the button that was reported as pressed.
+        PlatformInput::MouseMove(event)
+            if event.pressed_button == Some(MouseButton::Left)
+                && *left_mouse_down_control == Some(true) =>
+        {
+            event.pressed_button = Some(MouseButton::Right);
+        }
         _ => {}
     }
 }
@@ -3453,6 +3460,10 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             lock.cursor_visible.store(true, Ordering::Relaxed);
         }
 
+        let held_button = match &event {
+            PlatformInput::MouseMove(event) => event.pressed_button,
+            _ => None,
+        };
         normalize_control_click(&mut event, &mut lock.left_mouse_down_control);
         if let PlatformInput::MouseDown(event) = &mut event
             && event.button == MouseButton::Left
@@ -3505,6 +3516,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                             weak_window_state,
                             lock.synthetic_drag_counter,
                             event.clone(),
+                            held_button,
                             executor.background_executor(),
                         ))
                         .detach();
@@ -4462,6 +4474,7 @@ async fn synthetic_drag(
     window_state: Weak<Mutex<MacWindowState>>,
     drag_id: usize,
     event: MouseMoveEvent,
+    held_button: Option<MouseButton>,
     executor: BackgroundExecutor,
 ) {
     loop {
@@ -4476,7 +4489,7 @@ async fn synthetic_drag(
         // Native menu tracking can consume mouse-up, leaving stale drag events replaying.
         // Check whether the original mouse button is still physically pressed before replaying.
         let pressed: NSUInteger = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
-        if !synthetic_drag_button_is_pressed(event.pressed_button, pressed) {
+        if !synthetic_drag_button_is_pressed(held_button, pressed) {
             lock.synthetic_drag_counter += 1;
             break;
         }
@@ -4837,6 +4850,22 @@ mod tests {
             });
             normalize_control_click(&mut right_up, &mut left_mouse_down_control);
             assert_eq!(left_mouse_down_control, Some(down_control));
+
+            for (pressed_button, expected) in [
+                (Some(MouseButton::Left), Some(expected_button)),
+                (Some(MouseButton::Right), Some(MouseButton::Right)),
+                (None, None),
+            ] {
+                let mut drag = PlatformInput::MouseMove(MouseMoveEvent {
+                    pressed_button,
+                    ..Default::default()
+                });
+                normalize_control_click(&mut drag, &mut left_mouse_down_control);
+                let PlatformInput::MouseMove(drag) = drag else {
+                    panic!("expected a mouse move");
+                };
+                assert_eq!(drag.pressed_button, expected);
+            }
 
             let mut left_up = PlatformInput::MouseUp(MouseUpEvent {
                 button: MouseButton::Left,
