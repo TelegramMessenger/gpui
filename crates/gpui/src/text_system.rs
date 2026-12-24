@@ -452,6 +452,10 @@ impl TextSystem {
         self.font_smoothing.swap(enabled, Ordering::Relaxed) != enabled
     }
 
+    pub(crate) fn font_smoothing(&self) -> bool {
+        self.font_smoothing.load(Ordering::Relaxed)
+    }
+
     /// Get sorted, unique font family names available to the platform text system.
     ///
     /// Includes fonts registered with [`Self::add_fonts`].
@@ -756,7 +760,7 @@ impl TextSystem {
 
     /// Returns the dilation level to use for a glyph painted in the given color.
     pub(crate) fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
-        if !self.font_smoothing.load(Ordering::Relaxed) {
+        if !self.font_smoothing() {
             return UNSMOOTHED_GLYPH;
         }
         self.platform_text_system.glyph_dilation_for_color(color)
@@ -1862,7 +1866,8 @@ pub(crate) mod font_resolution_tests {
         pub(crate) raster_bounds_calls: AtomicUsize,
         pub(crate) rasterize_calls: AtomicUsize,
         pub(crate) layout_line_calls: AtomicUsize,
-        returned_font_id: AtomicUsize,
+        pub(crate) recommends_subpixel: AtomicBool,
+        pub(crate) returned_font_id: AtomicUsize,
     }
 
     impl CountingTextSystem {
@@ -1873,6 +1878,7 @@ pub(crate) mod font_resolution_tests {
                 raster_bounds_calls: AtomicUsize::new(0),
                 rasterize_calls: AtomicUsize::new(0),
                 layout_line_calls: AtomicUsize::new(0),
+                recommends_subpixel: AtomicBool::new(false),
                 returned_font_id: AtomicUsize::new(initial_font_id),
             }
         }
@@ -1940,6 +1946,9 @@ pub(crate) mod font_resolution_tests {
             font_id: FontId,
             font_size: Pixels,
         ) -> TextRenderingMode {
+            if self.recommends_subpixel.load(Ordering::SeqCst) {
+                return TextRenderingMode::Subpixel;
+            }
             NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
         }
     }

@@ -1852,8 +1852,9 @@ struct WindowGlyphCache {
     added_tile_bytes: usize,
     /// How many bytes may be added before unused tiles are evicted again.
     max_added_tile_bytes: usize,
-    /// Counts calls of [`Self::clear`]. Tiles painted before the last one may be gone.
-    clears: u32,
+    /// Goes up when glyphs that were painted before can't be copied: their tiles may be gone, or
+    /// they would look different now.
+    generation: u32,
 }
 
 impl WindowGlyphCache {
@@ -1865,12 +1866,12 @@ impl WindowGlyphCache {
             font_margins: FxHashMap::default(),
             added_tile_bytes: 0,
             max_added_tile_bytes: image_atlas::MIN_SPRITE_EVICTION_BYTES,
-            clears: 0,
+            generation: 0,
         }
     }
 
     fn clear(&mut self) {
-        self.clears = self.clears.wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1);
         self.entries = FxHashMap::default();
         self.hot_entries = None;
         self.hot_generation = 1;
@@ -2185,6 +2186,8 @@ pub struct Window {
     corner_curve: CornerCurve,
     /// The application's text rendering mode at the start of the last frame.
     drawn_text_rendering_mode: TextRenderingMode,
+    /// Whether font smoothing was on at the start of the last frame.
+    drawn_font_smoothing: bool,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
     ///
@@ -3162,8 +3165,9 @@ impl Window {
                                     .record_frame_signal(request_frame_options.signal_at);
                                 if force_render {
                                     // Bypass cached view reuse so we don't replay stale
-                                    // atlas tile references after a GPU device recovery.
-                                    window.refresh();
+                                    // atlas tile references after a GPU device recovery. The
+                                    // desktop may also have another way to smooth text now.
+                                    window.refresh_glyphs();
                                 }
                                 let arena_clear_needed = window.draw(cx);
                                 draw_outcome = Some(window.present(should_present || force_render));
@@ -3511,6 +3515,7 @@ impl Window {
             can_use_subpixel_rendering,
             corner_curve: CornerCurve::default(),
             drawn_text_rendering_mode: cx.text_rendering_mode.get(),
+            drawn_font_smoothing: cx.text_system().font_smoothing(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
             content_clip_end: None,
@@ -3827,6 +3832,13 @@ impl Window {
         if self.invalidator.can_schedule_frame() {
             self.invalidate_for_refresh();
         }
+    }
+
+    /// Like [`Self::refresh`], but also paints text anew that didn't change, for when its glyphs
+    /// may look different now.
+    fn refresh_glyphs(&mut self) {
+        self.refresh();
+        self.glyph_cache.generation = self.glyph_cache.generation.wrapping_add(1);
     }
 
     pub(crate) fn invalidate_for_refresh(&mut self) {
@@ -5225,14 +5237,17 @@ impl Window {
         }
         let can_use_subpixel_rendering = can_use_subpixel_rendering(self.platform_window.as_ref());
         let text_rendering_mode = self.text_rendering_mode.get();
+        let font_smoothing = self.text_system.font_smoothing();
         if self.can_use_subpixel_rendering != can_use_subpixel_rendering
             || self.drawn_text_rendering_mode != text_rendering_mode
+            || self.drawn_font_smoothing != font_smoothing
         {
             // Cached views hold glyphs that were painted for the previous mode.
-            self.refresh();
+            self.refresh_glyphs();
         }
         self.can_use_subpixel_rendering = can_use_subpixel_rendering;
         self.drawn_text_rendering_mode = text_rendering_mode;
+        self.drawn_font_smoothing = font_smoothing;
         self.invalidate_entities();
         self.invalidate_hover_readers();
         cx.clear_accessed_entities();

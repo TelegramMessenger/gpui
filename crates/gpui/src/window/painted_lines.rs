@@ -13,8 +13,7 @@ use std::sync::{Arc, Weak};
 /// How far from its expected place a line is looked for among the lines of the last time.
 const MAX_LINE_DISTANCE: usize = 8;
 
-/// What the glyphs of a line depend on besides its layout, line breaks and colors. Changes of
-/// the scale factor and of the text rendering mode refresh the window, which copies nothing.
+/// What the glyphs of a line depend on besides its layout, line breaks and colors.
 #[derive(Clone, Copy, PartialEq)]
 struct LineInputs {
     origin: Point<Pixels>,
@@ -24,8 +23,8 @@ struct LineInputs {
     width: Pixels,
     clip: ClipBounds,
     opacity: f32,
-    /// Differs for lines that were painted before the atlas lost its glyphs.
-    glyph_cache_clears: u32,
+    /// Differs for lines from before the atlas lost glyphs or [`Window::refresh_glyphs`] ran.
+    glyph_generation: u32,
 }
 
 struct PaintedLine {
@@ -114,7 +113,8 @@ impl PaintedLines {
                 .eq(last_colors.iter().copied())
     }
 
-    /// Finds a line that looks the same, starting with the `expected` one.
+    /// Finds a line that looks the same, starting with the `expected` one. Returns `false` with a
+    /// line that is the same but has another clip.
     fn find(
         &self,
         expected: usize,
@@ -122,15 +122,19 @@ impl PaintedLines {
         boundaries: &[WrapBoundary],
         inputs: &LineInputs,
         runs: &[DecorationRun],
-    ) -> Option<usize> {
+    ) -> Option<(usize, bool)> {
         let start = expected.saturating_sub(MAX_LINE_DISTANCE);
         let end = self.lines.len().min(expected + MAX_LINE_DISTANCE);
         let layout = Arc::as_ptr(layout);
         let find_in = |start: usize, end: usize| {
             let lines = self.lines.get(start..end).unwrap_or_default();
             lines.iter().zip(start..).find_map(|(line, ix)| {
-                (line.layout.as_ptr() == layout && self.matches(ix, boundaries, inputs, runs))
-                    .then_some(ix)
+                if line.layout.as_ptr() != layout {
+                    return None;
+                }
+                let is_same = self.matches(ix, boundaries, inputs, runs);
+                // With another clip the view was probably resized, so no other line is the same.
+                (is_same || line.inputs.clip != inputs.clip).then_some((ix, is_same))
             })
         };
         find_in(expected, end).or_else(|| find_in(start, expected.min(end)))
@@ -149,12 +153,15 @@ impl FrameRecords {
         let (last, record) = self.last_and_current()?;
         let last_lines = last.painted_lines.as_ref()?;
         let lines = record.painted_lines.as_mut()?;
-        let ix = last_lines.find(lines.expected, layout, boundaries, inputs, runs)?;
+        let (ix, is_same) = last_lines.find(lines.expected, layout, boundaries, inputs, runs)?;
+        lines.expected = ix;
+        if !is_same {
+            return None;
+        }
         let layer = last_lines.lines[ix].layer as usize;
         record
             .paint_operations
             .repeat_glyph_layer(&last.paint_operations, layer)?;
-        lines.expected = ix;
         self.nest_layer();
         Some(())
     }
@@ -185,7 +192,7 @@ impl Window {
             width,
             clip: self.content_clip(),
             opacity: self.element_opacity,
-            glyph_cache_clears: self.glyph_cache.clears,
+            glyph_generation: self.glyph_cache.generation,
         };
         let records = &mut self.rendered_frame.records;
         let repeated = records.repeat_line(layout, line.boundaries, &inputs, runs);
@@ -205,13 +212,17 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use crate::{
-        App, AppContext as _, AtlasKey, AtlasTile, Bounds, ContentMask, Context, Entity, Hsla,
-        IntoElement, Pixels, Point, Render, StyleRefinement, Styled as _, TestAppContext,
-        TextAlign, TextRun, TileId, UnderlineStyle, VisualTestContext, Window, black, blue, canvas,
-        fill, font, point, px, red, size, text_system::font_resolution_tests::CountingTextSystem,
+        AnyView, App, AppContext as _, AtlasKey, AtlasTile, Bounds, ContentMask, Context, Entity,
+        Global, Hsla, IntoElement, ParentElement as _, Pixels, Point, Render, StyleRefinement,
+        Styled as _, TestAppContext, TextAlign, TextRenderingMode, TextRun, TileId, UnderlineStyle,
+        VisualTestContext, Window, WindowBackgroundAppearance, black, blue, canvas, div, fill,
+        font, point, px, red, size, text_system::font_resolution_tests::CountingTextSystem,
     };
     use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
-    use std::sync::Arc;
+    use std::{
+        collections::HashSet,
+        sync::{Arc, atomic::Ordering::SeqCst},
+    };
 
     #[derive(Clone)]
     struct Line {
@@ -337,7 +348,7 @@ mod tests {
     }
 
     struct Root {
-        page: Entity<Page>,
+        page: AnyView,
         /// Leaves out painting the page after its prepaint.
         is_page_hidden: bool,
     }
@@ -363,24 +374,47 @@ mod tests {
     }
 
     fn open_page(cx: &TestAppContext) -> (VisualTestContext, Entity<Page>) {
-        let mut cx = cx
-            .new_app_builder()
-            .with_text_system(Arc::new(CountingTextSystem::new(1)))
-            .build();
-        let page = cx.new(|_| Page::default());
+        open(Page::default(), Arc::new(CountingTextSystem::new(1)), cx)
+    }
+
+    /// Opens a window with `page` as a cached view.
+    fn open<V: Render>(
+        page: V,
+        text_system: Arc<CountingTextSystem>,
+        cx: &TestAppContext,
+    ) -> (VisualTestContext, Entity<V>) {
+        let mut cx = cx.new_app_builder().with_text_system(text_system).build();
+        let page = cx.new(|_| page);
         let window = cx.add_window(|_, _| Root {
-            page: page.clone(),
+            page: page.clone().into(),
             is_page_hidden: false,
         });
         (VisualTestContext::from_window(window.into(), &cx), page)
     }
 
+    /// Lets the next frame paint the page again, alone or with the whole window.
+    fn invalidate(page: &Entity<Page>, refreshes: bool, window: &mut Window, cx: &mut App) {
+        match refreshes {
+            true => window.refresh(),
+            false => page.update(cx, |_, cx| cx.notify()),
+        }
+    }
+
     /// Paints the page again and returns how many glyphs were copied, and how many there are.
     fn repaint(page: &Entity<Page>, cx: &mut VisualTestContext) -> (usize, usize) {
+        repaint_or_refresh(page, false, cx)
+    }
+
+    /// Like [`repaint`], but can also refresh the window.
+    fn repaint_or_refresh(
+        page: &Entity<Page>,
+        refreshes: bool,
+        cx: &mut VisualTestContext,
+    ) -> (usize, usize) {
         cx.update(|window, cx| {
+            invalidate(page, refreshes, window, cx);
             // Glyphs that aren't copied get this tile from the cache.
-            let new_tile = page.update(cx, |page, cx| {
-                cx.notify();
+            let new_tile = page.update(cx, |page, _| {
                 page.repaints += 1;
                 TileId(u32::MAX - page.repaints)
             });
@@ -418,11 +452,9 @@ mod tests {
         })
     }
 
-    fn refresh(cx: &mut VisualTestContext) {
-        cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
+    /// Keeps the lines painted until now from being copied.
+    fn forget_lines(cx: &mut VisualTestContext) {
+        cx.update(|window, _| window.glyph_cache.generation += 1);
     }
 
     #[gpui::test]
@@ -447,23 +479,24 @@ mod tests {
         let (mut cx, page) = open_page(cx);
         for (wraps, align) in [(false, TextAlign::Center), (true, TextAlign::Left)] {
             for (name, change) in changes {
-                let line = Line {
-                    wraps,
-                    align,
-                    ..Line::default()
-                };
-                page.update(&mut cx, |page, _| {
-                    page.lines = vec![line];
-                    page.in_one_layer = wraps;
-                });
-                refresh(&mut cx);
-                assert_eq!(repaint(&page, &mut cx).0, 0);
-                let (copied, count) = repaint(&page, &mut cx);
-                assert!(copied == count && count > 10);
-                page.update(&mut cx, |page, _| change(&mut page.lines[0]));
-                assert_eq!(repaint(&page, &mut cx).0, 0, "{name}, wraps: {wraps}");
-                refresh(&mut cx);
-                assert_eq!(repaint(&page, &mut cx).0, 0);
+                for refreshes in [false, true] {
+                    let line = Line {
+                        wraps,
+                        align,
+                        ..Line::default()
+                    };
+                    page.update(&mut cx, |page, _| {
+                        page.lines = vec![line];
+                        page.in_one_layer = wraps;
+                    });
+                    forget_lines(&mut cx);
+                    repaint_or_refresh(&page, !refreshes, &mut cx);
+                    let (copied, count) = repaint_or_refresh(&page, refreshes, &mut cx);
+                    assert!(copied == count && count > 10);
+                    page.update(&mut cx, |page, _| change(&mut page.lines[0]));
+                    let (copied, _) = repaint_or_refresh(&page, refreshes, &mut cx);
+                    assert_eq!(copied, 0, "{name}, wraps: {wraps}, refreshes: {refreshes}");
+                }
             }
         }
         cx.quit();
@@ -473,19 +506,164 @@ mod tests {
     fn lines_are_painted_anew_after_the_atlas_lost_glyphs(cx: &mut TestAppContext) {
         let (mut cx, page) = open_page(cx);
         page.update(&mut cx, |page, _| page.lines = vec![Line::default()]);
+        for refreshes in [false, true] {
+            repaint(&page, &mut cx);
+            assert!(repaint(&page, &mut cx).0 > 0);
+            cx.update(|window, cx| {
+                window
+                    .sprite_atlas
+                    .remove_where(&mut |key| matches!(key, AtlasKey::Glyph(_)));
+                invalidate(&page, refreshes, window, cx);
+                window.draw(cx).clear(cx);
+                let sprites = window.rendered_frame.scene.monochrome_sprites.clone();
+                window.refresh_glyphs();
+                window.draw(cx).clear(cx);
+                assert_eq!(sprites, window.rendered_frame.scene.monochrome_sprites);
+            });
+        }
+        cx.quit();
+    }
+
+    #[gpui::test]
+    fn copied_glyphs_are_still_in_the_atlas(cx: &mut TestAppContext) {
+        let mut rng = StdRng::seed_from_u64(0);
+        let (mut cx, page) = open_page(cx);
+        for step in 0..400 {
+            page.update(&mut cx, |page, _| change(page, &mut rng));
+            if rng.random_ratio(1, 10) {
+                toggle_page(&mut cx);
+            }
+            cx.update(|window, cx| {
+                match rng.random_range(0..6) {
+                    0 => window.sprite_atlas.remove_where(&mut |key| {
+                        matches!(key, AtlasKey::Glyph(_)) && rng.random_ratio(1, 20)
+                    }),
+                    // At its end, the frame evicts glyphs that it doesn't show.
+                    1 => {
+                        let cache = &mut window.glyph_cache;
+                        cache.added_tile_bytes = cache.max_added_tile_bytes + 1;
+                    }
+                    _ => {}
+                }
+                invalidate(&page, rng.random(), window, cx);
+                window.draw(cx).clear(cx);
+
+                let atlas = &window.sprite_atlas;
+                let mut keys = Vec::new();
+                atlas.remove_where(&mut |key| {
+                    keys.push(key.clone());
+                    false
+                });
+                let tiles: HashSet<_> = keys
+                    .into_iter()
+                    .filter_map(|key| atlas.get_or_insert_with(key, &mut || Ok(None)).unwrap())
+                    .map(|tile| tile.tile_id)
+                    .collect();
+                for sprite in &window.rendered_frame.scene.monochrome_sprites {
+                    assert!(tiles.contains(&sprite.tile.tile_id), "step {step}");
+                }
+            });
+        }
+        cx.quit();
+    }
+
+    #[gpui::test]
+    fn refreshed_text_has_the_color_of_a_new_theme(cx: &mut TestAppContext) {
+        struct Theme(Hsla);
+        impl Global for Theme {}
+
+        struct Message;
+        impl Render for Message {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let text_color = cx.try_global::<Theme>().map_or(black(), |theme| theme.0);
+                div()
+                    .child(div().text_color(red()).child("name"))
+                    .child(div().text_color(text_color).child("words"))
+            }
+        }
+
+        let (mut cx, _) = open(Message, Arc::new(CountingTextSystem::new(1)), cx);
+        for color in [black(), blue(), black()] {
+            cx.update(|_, cx| {
+                cx.set_global(Theme(color));
+                cx.refresh_windows();
+            });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let sprites = &window.rendered_frame.scene.monochrome_sprites;
+                let colors = sprites.iter().map(|sprite| sprite.color);
+                let reds = colors.clone().filter(|shown| *shown == red()).count();
+                let themed = colors.filter(|shown| *shown == color).count();
+                assert_eq!([reds, themed, sprites.len()], [4, 5, 9]);
+            });
+        }
+        cx.quit();
+    }
+
+    #[gpui::test]
+    fn lines_are_painted_anew_when_glyphs_look_different(cx: &mut TestAppContext) {
+        let text_system = Arc::new(CountingTextSystem::new(1));
+        let (mut cx, page) = open(Page::default(), text_system.clone(), cx);
+        page.update(&mut cx, |page, _| page.lines = vec![Line::default()]);
+        let are_lines_copied = |cx: &mut VisualTestContext| {
+            let (copied, count) = repaint_or_refresh(&page, true, cx);
+            copied == count && count > 10
+        };
+        let draw = |window: &mut Window, cx: &mut App| {
+            window.draw(cx).clear(cx);
+            let scene = &window.rendered_frame.scene;
+            (
+                scene.monochrome_sprites.clone(),
+                scene.subpixel_sprites.clone(),
+            )
+        };
         repaint(&page, &mut cx);
-        assert!(repaint(&page, &mut cx).0 > 0);
-        cx.update(|window, cx| {
-            window
-                .sprite_atlas
-                .remove_where(&mut |key| matches!(key, AtlasKey::Glyph(_)));
-            page.update(cx, |_, cx| cx.notify());
-            window.draw(cx).clear(cx);
-            let sprites = window.rendered_frame.scene.monochrome_sprites.clone();
-            window.refresh();
-            window.draw(cx).clear(cx);
-            assert_eq!(sprites, window.rendered_frame.scene.monochrome_sprites);
+        assert!(are_lines_copied(&mut cx));
+        let mut last = cx.update(|window, cx| {
+            window.refresh_glyphs();
+            draw(window, cx)
         });
+        let mut check = |change: &str, cx: &mut VisualTestContext| {
+            let [shown, painted] = cx.update(|window, cx| {
+                window.refresh();
+                let shown = draw(window, cx);
+                window.refresh_glyphs();
+                [shown, draw(window, cx)]
+            });
+            assert!(shown == painted, "{change}");
+            assert!(shown != last, "{change}");
+            last = shown;
+        };
+
+        cx.update(|_, cx| cx.set_font_smoothing(false));
+        check("font smoothing", &mut cx);
+        cx.platform_window()
+            .simulate_subpixel_rendering_support(true);
+        cx.update(|window, cx| draw(window, cx));
+        cx.update(|_, cx| cx.set_text_rendering_mode(TextRenderingMode::Subpixel));
+        check("rendering mode", &mut cx);
+        cx.platform_window()
+            .simulate_subpixel_rendering_support(false);
+        check("support for subpixel rendering", &mut cx);
+        cx.platform_window()
+            .simulate_subpixel_rendering_support(true);
+        cx.update(|_, cx| cx.set_text_rendering_mode(TextRenderingMode::PlatformDefault));
+        cx.update(|window, cx| draw(window, cx));
+        text_system.recommends_subpixel.store(true, SeqCst);
+        cx.platform_window().force_frame();
+        check("the system's rendering mode", &mut cx);
+        cx.update(|window, _| {
+            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+        });
+        check("a transparent background", &mut cx);
+        cx.simulate_scale_factor_change(1.);
+        check("the scale factor of another display", &mut cx);
+        assert!(are_lines_copied(&mut cx));
+        cx.text_system().add_fonts(Vec::new()).unwrap();
+        // The text keeps its font, but its letters could come from the new one now.
+        text_system.returned_font_id.store(1, SeqCst);
+        let (copied, _) = repaint_or_refresh(&page, true, &mut cx);
+        assert_eq!(copied, 0, "an added font");
         cx.quit();
     }
 
@@ -513,13 +691,14 @@ mod tests {
     #[gpui::test]
     fn copied_lines_look_like_painted_ones(cx: &mut TestAppContext) {
         let mut rng = StdRng::seed_from_u64(0);
-        let (mut cx, page) = open_page(cx);
+        let text_system = CountingTextSystem::new(1);
+        text_system.recommends_subpixel.store(true, SeqCst);
+        let (mut cx, page) = open(Page::default(), Arc::new(text_system), cx);
         let mut copied = 0;
         for step in 0..400 {
             if step % 50 == 0 {
                 cx.platform_window()
                     .simulate_subpixel_rendering_support(step % 100 == 0);
-                refresh(&mut cx);
             }
             page.update(&mut cx, |page, _| {
                 for _ in 0..rng.random_range(0..4) {
@@ -527,21 +706,25 @@ mod tests {
                 }
             });
             if rng.random_ratio(1, 10) {
-                let root = cx.update(|window, _| window.root::<Root>().flatten().unwrap());
-                root.update(&mut cx, |root, cx| {
-                    root.is_page_hidden = !root.is_page_hidden;
-                    cx.notify();
-                });
+                toggle_page(&mut cx);
             }
-            copied += repaint(&page, &mut cx).0;
+            copied += repaint_or_refresh(&page, rng.random(), &mut cx).0;
             let repeated = picture(&mut cx);
-            // Lines from before the glyphs were lost aren't copied.
-            cx.update(|window, _| window.glyph_cache.clears += 1);
+            forget_lines(&mut cx);
             repaint(&page, &mut cx);
             assert!(repeated == picture(&mut cx), "step {step}");
         }
         assert!(copied > 10_000, "{copied}");
         cx.quit();
+    }
+
+    /// Hides the page, or shows it again.
+    fn toggle_page(cx: &mut VisualTestContext) {
+        let root = cx.update(|window, _| window.root::<Root>().flatten().unwrap());
+        root.update(cx, |root, cx| {
+            root.is_page_hidden = !root.is_page_hidden;
+            cx.notify();
+        });
     }
 
     fn change(page: &mut Page, rng: &mut StdRng) {
