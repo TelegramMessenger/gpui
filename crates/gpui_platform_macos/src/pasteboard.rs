@@ -1,4 +1,3 @@
-use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -9,7 +8,7 @@ use objc2::{class, msg_send, rc::Retained};
 )]
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{NSPasteboard, NSPasteboardNameFind, NSPasteboardTypeString};
-use objc2_foundation::{NSArray, NSData, NSString};
+use objc2_foundation::{NSArray, NSData, NSString, NSUTF8StringEncoding};
 use objc2_uniform_type_identifiers::UTType;
 use smallvec::SmallVec;
 
@@ -79,12 +78,11 @@ impl Pasteboard {
             {
                 let mut paths = SmallVec::new();
                 for file in filenames {
-                    if let Some(file) = file.downcast_ref::<NSString>() {
-                        let path = file.UTF8String();
-                        if path.is_null() {
-                            continue;
-                        }
-                        let path = CStr::from_ptr(path).to_string_lossy().into_owned();
+                    if let Some(file) = file.downcast_ref::<NSString>()
+                        && let Some(data) = file.dataUsingEncoding(NSUTF8StringEncoding)
+                        && let Ok(path) = String::from_utf8(data.to_vec())
+                        && valid_filename(&path)
+                    {
                         paths.push(PathBuf::from(path));
                     }
                 }
@@ -172,7 +170,7 @@ impl Pasteboard {
                 ClipboardEntry::ExternalPaths(paths) => {
                     for path in paths.paths() {
                         // Never replace the clipboard with a partial list or a different filename.
-                        let Some(path) = path.to_str().filter(|path| !path.contains('\0')) else {
+                        let Some(path) = path.to_str().filter(|path| valid_filename(path)) else {
                             return;
                         };
                         filenames.push(NSString::from_str(path));
@@ -254,6 +252,10 @@ impl Pasteboard {
 
         self.inner.setData_forType(Some(&bytes), &kind);
     }
+}
+
+fn valid_filename(path: &str) -> bool {
+    !path.is_empty() && !path.contains('\0')
 }
 
 fn image_format_for_type(kind: &NSString) -> Option<ImageFormat> {
@@ -573,6 +575,57 @@ mod tests {
             panic!("expected files, got {item:?}");
         };
         assert_eq!(files.paths(), &paths);
+    }
+
+    #[test]
+    fn copied_files_skip_empty_names_and_keep_valid_paths_in_order() {
+        let board = TestPasteboard::unique();
+        board.0.write_files(&[
+            NSString::from_str("/one file.txt"),
+            NSString::from_str(""),
+            NSString::from_str("/資料/two.txt"),
+        ]);
+        let item = board.read().unwrap();
+        let [ClipboardEntry::ExternalPaths(files), ..] = item.entries.as_slice() else {
+            panic!("expected files, got {item:?}");
+        };
+        assert_eq!(
+            files.paths(),
+            &[
+                PathBuf::from("/one file.txt"),
+                PathBuf::from("/資料/two.txt")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_nul_in_a_copied_name_does_not_select_another_file() {
+        let board = TestPasteboard::unique();
+        board
+            .0
+            .write_files(&[NSString::from_str("/report.pdf\0.txt")]);
+        board
+            .0
+            .write_plaintext(&ClipboardString::new("other representation".into()));
+        assert_eq!(
+            board.read(),
+            Some(ClipboardItem::new_string("other representation".into()))
+        );
+    }
+
+    #[test]
+    fn an_empty_name_preserves_the_previous_clipboard() {
+        let board = TestPasteboard::unique();
+        let original = ClipboardItem::new_string("previous contents".into());
+        board.write(original.clone());
+        board.write(ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                [PathBuf::from("/valid"), PathBuf::new()]
+                    .into_iter()
+                    .collect(),
+            ))],
+        });
+        assert_eq!(board.read(), Some(original));
     }
 
     #[test]
