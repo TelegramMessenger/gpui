@@ -128,6 +128,29 @@ fn xdotool(args: &[&str]) {
     assert!(status.success());
 }
 
+// Programs that type text for the user change the keymap for each character, so it can change
+// again while it is read. A keyboard that doesn't exist can't be read either.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_keeps_the_keymap_when_a_new_one_cannot_be_read() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    xdotool(&["windowfocus", &window.id.to_string()]);
+    let state = display.client.0.0.clone();
+    let keyboard = std::mem::replace(&mut state.borrow_mut().xkb_device_id, 100);
+    display
+        .client
+        .handle_event(Event::XkbMapNotify(Default::default()));
+    state.borrow_mut().xkb_device_id = keyboard;
+
+    xdotool(&["key", "a"]);
+    display.wait_until("the key arrives", || {
+        window.input.borrow().iter().any(
+            |input| matches!(input, PlatformInput::KeyDown(event) if event.keystroke.key == "a"),
+        )
+    });
+}
+
 // Reading the compose table would delay the first window, so it waits for a key that can use it.
 #[test]
 #[ignore = "requires a private display and input devices"]

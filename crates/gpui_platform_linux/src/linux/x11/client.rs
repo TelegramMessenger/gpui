@@ -632,15 +632,7 @@ impl X11Connection {
 
         let xkb_context = new_xkb_context()?;
         let xkb_device_id = xkbc::x11::get_core_keyboard_device_id(&xcb_connection);
-        let xkb_state = {
-            let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                &xkb_context,
-                &xcb_connection,
-                xkb_device_id,
-                xkbc::KEYMAP_COMPILE_NO_FLAGS,
-            );
-            xkbc::x11::state_new_from_device(&xkb_keymap, &xcb_connection, xkb_device_id)
-        };
+        let xkb_state = read_xkb_state(&xkb_context, &xcb_connection, xkb_device_id)?;
         let compose_loader = ComposeLoader::new(&xkb_context);
         let keyboard_layout = LinuxKeyboardLayout::from_xkb(&xkb_state);
 
@@ -1790,20 +1782,14 @@ impl X11Client {
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
-                let xkb_state = {
-                    let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                        &state.xkb_context,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                        xkbc::KEYMAP_COMPILE_NO_FLAGS,
-                    );
-                    xkbc::x11::state_new_from_device(
-                        &xkb_keymap,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                    )
-                };
-                state.xkb = xkb_state;
+                // Another program can change the keymap again while it is read. Keep the last one
+                // then, the next change sends its own event.
+                state.xkb = read_xkb_state(
+                    &state.xkb_context,
+                    &state.xcb_connection,
+                    state.xkb_device_id,
+                )
+                .log_err()?;
                 drop(state);
                 self.handle_keyboard_layout_change();
             }
@@ -4327,6 +4313,31 @@ fn compose_key_press(
         xkbc::Status::Nothing => {}
     }
     ime_inputs
+}
+
+/// Reads the keymap and the pressed modifiers from the X server. xkbcommon returns null for a
+/// keymap that it cannot read, which its wrappers pass on.
+fn read_xkb_state(
+    context: &xkbc::Context,
+    connection: &XCBConnection,
+    device_id: i32,
+) -> anyhow::Result<xkbc::State> {
+    let keymap = xkbc::x11::keymap_new_from_device(
+        context,
+        connection,
+        device_id,
+        xkbc::KEYMAP_COMPILE_NO_FLAGS,
+    );
+    anyhow::ensure!(
+        !keymap.get_raw_ptr().is_null(),
+        "X11: Failed to read the keymap"
+    );
+    let state = xkbc::x11::state_new_from_device(&keymap, connection, device_id);
+    anyhow::ensure!(
+        !state.get_raw_ptr().is_null(),
+        "X11: Failed to read the keyboard state"
+    );
+    Ok(state)
 }
 
 #[inline]

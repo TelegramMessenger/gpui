@@ -45,6 +45,11 @@ const STAGING_SHRINK_FRAMES: u32 = 64;
 /// next submit, and no frame is submitted while a window is hidden, so the atlas submits
 /// past this much.
 const MAX_STAGED_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+/// A video releases the image of its last frame just before it adds the next one. An image
+/// that is released this soon leaves its texture to the images that are added until the next
+/// frame is drawn.
+const SPARE_TEXTURE_FRAMES: u64 = 8;
+const MAX_SPARE_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
 
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
@@ -134,6 +139,9 @@ struct WgpuAtlasTextures {
     max_texture_size: u32,
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
+    /// Dedicated textures of images that were released since the last frame.
+    spare_textures: Vec<WgpuAtlasTexture>,
+    frame: u64,
     image_strip: ImageUploadStrip,
     shelf_strips: ShelfUploadStaging,
     pending_upload_bytes: usize,
@@ -173,6 +181,8 @@ impl WgpuAtlas {
             max_texture_size,
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
+            spare_textures: Vec::new(),
+            frame: 0,
             image_strip: ImageUploadStrip::default(),
             shelf_strips: ShelfUploadStaging::default(),
             pending_upload_bytes: 0,
@@ -212,6 +222,8 @@ impl WgpuAtlas {
         textures.reset_queued_bytes();
         textures.shrink_staging_buffers();
         textures.changes = AtlasChanges::default();
+        textures.spare_textures.clear();
+        textures.frame += 1;
     }
 
     /// Takes the tiles that were written or cleared since the last frame.
@@ -371,6 +383,7 @@ impl WgpuAtlas {
             textures.dropped_textures |= textures.storage.has_live_textures();
             textures.changes = AtlasChanges::Everything;
             textures.storage = WgpuAtlasStorage::default();
+            textures.spare_textures.clear();
             textures.reset_queued_bytes();
             textures.reset_staging_retention();
             textures.live_packed_bytes = 0;
@@ -389,6 +402,7 @@ impl WgpuAtlas {
             textures.max_texture_size = textures.device.limits().max_texture_dimension_2d;
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
+            textures.spare_textures.clear();
             textures.reset_queued_bytes();
             textures.reset_staging_retention();
             textures.live_packed_bytes = 0;
@@ -588,6 +602,9 @@ impl AtlasBackend for WgpuAtlasTextures {
                         self.submit_uploads();
                     }
                 }
+                if self.can_spare(&texture) {
+                    self.spare_textures.push(texture);
+                }
             } else {
                 *texture_slot = Some(texture);
             }
@@ -602,6 +619,31 @@ impl AtlasBackend for WgpuAtlasTextures {
 }
 
 impl WgpuAtlasTextures {
+    fn can_spare(&self, texture: &WgpuAtlasTexture) -> bool {
+        let spare_bytes: usize = self
+            .spare_textures
+            .iter()
+            .map(|spare| spare.byte_size)
+            .sum();
+        texture.dedicated
+            && texture.is_image
+            && self.frame - texture.created_in <= SPARE_TEXTURE_FRAMES
+            && spare_bytes.saturating_add(texture.byte_size) <= MAX_SPARE_TEXTURE_BYTES
+    }
+
+    fn take_spare_texture(
+        &mut self,
+        size: Size<DevicePixels>,
+        format: wgpu::TextureFormat,
+    ) -> Option<wgpu::Texture> {
+        let index = self.spare_textures.iter().position(|spare| {
+            spare.format == format
+                && spare.texture.width() == size.width.0 as u32
+                && spare.texture.height() == size.height.0 as u32
+        })?;
+        Some(self.spare_textures.swap_remove(index).texture)
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
@@ -713,14 +755,6 @@ impl WgpuAtlasTextures {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
         };
-        // Without memory for it, a texture is invalid, and so is every frame that uses it. In a
-        // browser, that isn't known yet when this function returns.
-        #[cfg(not(target_family = "wasm"))]
-        let errors = [
-            wgpu::ErrorFilter::OutOfMemory,
-            wgpu::ErrorFilter::Validation,
-        ]
-        .map(|filter| self.device.push_error_scope(filter));
         let bytes_per_pixel = match format {
             wgpu::TextureFormat::R8Unorm => 1usize,
             _ => 4usize,
@@ -729,40 +763,13 @@ impl WgpuAtlasTextures {
             .saturating_mul(size.height.0 as usize)
             .saturating_mul(bytes_per_pixel);
 
-        let usage = if cfg!(test) {
-            wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC
-        } else {
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+        let spare = (dedicated && is_image)
+            .then(|| self.take_spare_texture(size, format))
+            .flatten();
+        let texture = match spare {
+            Some(texture) => texture,
+            None => self.create_texture(size, format)?,
         };
-
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("atlas"),
-            size: wgpu::Extent3d {
-                width: size.width.0 as u32,
-                height: size.height.0 as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let [out_of_memory, validation] = errors;
-            let error =
-                gpui::block_on(async { validation.pop().await.or(out_of_memory.pop().await) });
-            if let Some(error) = error {
-                log::error!("no texture of {size:?} for the atlas: {error}");
-                return None;
-            }
-        }
-
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let texture_list = &mut self.storage[kind];
@@ -776,6 +783,7 @@ impl WgpuAtlasTextures {
                 kind,
             },
             generation,
+            created_in: self.frame,
             dedicated,
             is_image,
             byte_size,
@@ -813,6 +821,55 @@ impl WgpuAtlasTextures {
             texture_list.textures.push(Some(atlas_texture));
             texture_list.textures.last_mut().and_then(|t| t.as_mut())
         }
+    }
+
+    fn create_texture(
+        &self,
+        size: Size<DevicePixels>,
+        format: wgpu::TextureFormat,
+    ) -> Option<wgpu::Texture> {
+        // Without memory for it, a texture is invalid, and so is every frame that uses it. In a
+        // browser, that isn't known yet when this function returns.
+        #[cfg(not(target_family = "wasm"))]
+        let errors = [
+            wgpu::ErrorFilter::OutOfMemory,
+            wgpu::ErrorFilter::Validation,
+        ]
+        .map(|filter| self.device.push_error_scope(filter));
+        let usage = if cfg!(test) {
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+        } else {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+        };
+
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("atlas"),
+            size: wgpu::Extent3d {
+                width: size.width.0 as u32,
+                height: size.height.0 as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let [out_of_memory, validation] = errors;
+            let error =
+                gpui::block_on(async { validation.pop().await.or(out_of_memory.pop().await) });
+            if let Some(error) = error {
+                log::error!("no texture of {size:?} for the atlas: {error}");
+                return None;
+            }
+        }
+        Some(texture)
     }
 
     fn upload_texture(
@@ -1534,6 +1591,8 @@ impl WgpuAtlasStorage {
 struct WgpuAtlasTexture {
     id: AtlasTextureId,
     generation: u64,
+    /// The frame that it was added for.
+    created_in: u64,
     dedicated: bool,
     is_image: bool,
     /// The size of every tile added so far, or `None` once two sizes were mixed.
@@ -2164,6 +2223,63 @@ mod tests {
         assert!(atlas.get_texture_info(small_tile.texture_id).is_some());
         assert!(atlas.take_dropped_textures());
         assert!(!atlas.take_dropped_textures());
+        Ok(())
+    }
+
+    #[test]
+    fn a_video_frame_takes_over_the_texture_of_the_last_one() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let key = |id| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            })
+        };
+        let insert = |id, width| {
+            let size = gpui::size(DevicePixels(width), DevicePixels(360));
+            let bytes = vec![id as u8; width as usize * 360 * 4];
+            let tile = atlas
+                .get_or_insert_with(key(id), &mut || Ok(Some((size, Cow::Borrowed(&bytes)))))?
+                .context("missing image")?;
+            let state = atlas.state.borrow();
+            let texture = state.backend.storage.get(tile.texture_id);
+            anyhow::Ok(texture.context("missing texture")?.texture.clone())
+        };
+        let spares = || atlas.state.borrow().backend.spare_textures.len();
+
+        let video = insert(0, 640)?;
+        for id in 1..=20 {
+            atlas.before_frame();
+            atlas.remove(&key(id - 1));
+            assert_eq!(insert(id, 640)?, video, "frame {id}");
+            assert_eq!(spares(), 0);
+        }
+
+        // An image of another size needs its own texture. The old one goes with the next frame.
+        atlas.before_frame();
+        atlas.remove(&key(20));
+        let other = insert(21, 800)?;
+        assert_ne!(other, video);
+        assert_eq!(spares(), 1);
+        atlas.before_frame();
+        assert_eq!(spares(), 0);
+
+        // Nothing is likely to follow an image that was shown for a while.
+        for _ in 0..SPARE_TEXTURE_FRAMES {
+            atlas.before_frame();
+        }
+        atlas.remove(&key(21));
+        assert_eq!(spares(), 0);
+
+        // A closed gallery does not wait for the next frame either.
+        for id in 100..130 {
+            insert(id, 1000)?;
+        }
+        for id in 100..130 {
+            atlas.remove(&key(id));
+        }
+        assert_eq!(spares(), MAX_SPARE_TEXTURE_BYTES / (1000 * 360 * 4));
         Ok(())
     }
 

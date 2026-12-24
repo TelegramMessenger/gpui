@@ -188,7 +188,10 @@ impl PipelineMask {
 /// Every window has its own renderer. Without this, each of them would parse and compile the
 /// same shaders again when it opens and when its surface or depth format changes.
 #[derive(Clone, Default)]
-pub(crate) struct SharedPipelines(Arc<Mutex<FxHashMap<PipelineKey, wgpu::RenderPipeline>>>);
+pub(crate) struct SharedPipelines {
+    scene: Arc<Mutex<FxHashMap<PipelineKey, wgpu::RenderPipeline>>>,
+    effects: Arc<Mutex<effect::EffectPipelines>>,
+}
 
 impl SharedPipelines {
     fn get_or_create(
@@ -196,7 +199,7 @@ impl SharedPipelines {
         key: PipelineKey,
         create: impl FnOnce() -> wgpu::RenderPipeline,
     ) -> wgpu::RenderPipeline {
-        self.0.lock().entry(key).or_insert_with(create).clone()
+        self.scene.lock().entry(key).or_insert_with(create).clone()
     }
 }
 
@@ -2245,7 +2248,11 @@ impl WgpuRendererCore {
 
         Self {
             custom: Default::default(),
-            effects: effect::Effects::new(&context.adapter, &device),
+            effects: effect::Effects::new(
+                &context.adapter,
+                &device,
+                Arc::clone(&context.pipelines().effects),
+            ),
             resources: WgpuResources {
                 device,
                 queue,
@@ -2553,18 +2560,9 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
-        let can_sample = effects_on
-            && frame_texture
-                .usage()
-                .contains(wgpu::TextureUsages::TEXTURE_BINDING)
-            && !self.target_format.has_srgb_suffix();
-        let needs_snapshot = effects_on
-            && effects.any(|placed| {
-                placed.effect.steps.iter().any(|step| {
-                    (!can_sample || step.target() == gpui::EffectTarget::Frame)
-                        && step.reads_frame()
-                })
-            });
+        let can_sample = effect::can_sample(frame_texture, self.target_format);
+        let needs_snapshot =
+            effects_on && effects.any(|placed| effect::reads_copy(&placed.effect, can_sample));
         self.effects.begin_frame(
             &self.resources.device,
             effects_on,
@@ -2585,6 +2583,9 @@ impl WgpuRendererCore {
                 scissor,
                 &mut queries,
             )?;
+        }
+        if damage.is_none() {
+            self.effects.release_unused();
         }
         if let Some(target) = copy_to {
             encoder.copy_texture_to_texture(

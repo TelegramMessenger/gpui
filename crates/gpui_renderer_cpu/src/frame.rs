@@ -38,6 +38,9 @@ const HUGE: i64 = 3_000_000;
 /// How many primitives a band skips at once if none of them is in its rows.
 const CHUNK: usize = 16;
 
+/// Behind fewer pixels of an image, it takes longer to leave out what they hide.
+const HIDDEN: i64 = 1 << 15;
+
 /// How to draw a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Plan {
@@ -47,14 +50,15 @@ pub(crate) struct Plan {
     pub(crate) rows: usize,
 }
 
+fn pixels(region: &DamageRegion) -> i64 {
+    i64::from(region.right - region.left) * i64::from(region.bottom - region.top)
+}
+
 impl Plan {
     pub(crate) fn new(regions: &[DamageRegion]) -> Self {
         static THREADS: LazyLock<usize> = LazyLock::new(|| {
             thread::available_parallelism().map_or(1, |threads| threads.get().min(4))
         });
-        let pixels = |region: &DamageRegion| {
-            i64::from(region.right - region.left) * i64::from(region.bottom - region.top)
-        };
         let pixels: i64 = regions.iter().map(pixels).sum();
         let threads = if pixels < LARGE { 1 } else { *THREADS };
         let rows = match threads {
@@ -246,32 +250,91 @@ pub(crate) struct Painter {
     paths: Paths,
 }
 
+/// What is left of `part` above, below and on both sides of `inside`.
+fn around(part: DamageRegion, inside: DamageRegion) -> [DamageRegion; 4] {
+    let DamageRegion { top, bottom, .. } = inside;
+    let [mut above, mut below, mut left, mut right] = [part; 4];
+    (above.bottom, below.top) = (top, bottom);
+    (left.top, left.right, left.bottom) = (top, inside.left, bottom);
+    (right.top, right.left, right.bottom) = (top, inside.right, bottom);
+    [above, below, left, right]
+}
+
 impl Painter {
     /// Draws the rows of `frame` that `canvas` has.
     fn draw(&mut self, frame: &Frame<'_>, canvas: &mut Canvas<'_>) {
         for &region in frame.regions {
             let part = canvas.cut(region);
-            if !part.is_empty() {
-                self.draw_part(frame, canvas, region, part);
+            if part.is_empty() {
+                continue;
+            }
+            let cover = frame.batches.last_opaque_cover(part);
+            match self.opaque_image(frame, part) {
+                Some((image, inside)) if cover < Some(image) => {
+                    for part in around(part, inside) {
+                        if !part.is_empty() {
+                            let cover = frame.batches.last_opaque_cover(part);
+                            self.draw_part(frame, &mut canvas.limited(part), region, part, cover);
+                        }
+                    }
+                    let canvas = &mut canvas.limited(inside);
+                    self.draw_part(frame, canvas, region, inside, Some(image));
+                }
+                _ => self.draw_part(frame, canvas, region, part, cover),
             }
         }
     }
 
-    /// Draws the rows of `region` that `canvas` has, which are `part`.
+    /// Finds an opaque image that hides everything behind it in most of `part`, such as the next
+    /// frame of a video, and where it does. The scene still has what is behind the image, because
+    /// only the atlas knows that it is opaque.
+    pub(crate) fn opaque_image(
+        &mut self,
+        frame: &Frame<'_>,
+        part: DamageRegion,
+    ) -> Option<((usize, usize), DamageRegion)> {
+        let mut most = HIDDEN.max(pixels(&part) / 2);
+        if pixels(&part) < most {
+            return None;
+        }
+        let mut largest = None;
+        for (index, batch) in frame.batches.0.iter().enumerate() {
+            let Primitives::PolychromeSprites(sprites) = batch.primitives else {
+                continue;
+            };
+            if batch.rows.start >= part.bottom || batch.rows.end <= part.top {
+                continue;
+            }
+            for (sprite_index, sprite) in sprites.iter().enumerate() {
+                let hidden = image::opaque_part(sprite, frame.tiles, &mut self.shapes, part);
+                if let Some(hidden) = hidden
+                    && !hidden.is_empty()
+                    && pixels(&hidden) >= most
+                {
+                    most = pixels(&hidden);
+                    largest = Some(((index, sprite_index), hidden));
+                }
+            }
+        }
+        largest
+    }
+
+    /// Draws a part of the rows of `region` that `canvas` has. `cover` hides everything behind it
+    /// in this part.
     fn draw_part(
         &mut self,
         frame: &Frame<'_>,
         canvas: &mut Canvas<'_>,
         region: DamageRegion,
         part: DamageRegion,
+        cover: Option<(usize, usize)>,
     ) {
-        let cover = frame.batches.last_opaque_cover(part);
         if cover.is_none() {
             for (_, row) in canvas.rows(part) {
                 row.fill(frame.background);
             }
         }
-        let (first_batch, mut first_quad) = cover.unwrap_or_default();
+        let (first_batch, mut first) = cover.unwrap_or_default();
         for batch in &frame.batches.0[first_batch..] {
             if batch.rows.start >= part.bottom || batch.rows.end <= part.top {
                 continue;
@@ -284,7 +347,7 @@ impl Painter {
                 }
                 // Quads and paths get the whole region, whose first row their patterns start at.
                 Primitives::Quads(quads) => {
-                    for quad in &quads[std::mem::take(&mut first_quad)..] {
+                    for quad in &quads[std::mem::take(&mut first)..] {
                         quad::draw(
                             quad,
                             &mut self.shapes,
@@ -319,7 +382,7 @@ impl Painter {
                     }
                 }
                 Primitives::PolychromeSprites(sprites) => {
-                    for sprite in sprites {
+                    for sprite in &sprites[std::mem::take(&mut first)..] {
                         image::draw(sprite, frame.tiles, &mut self.shapes, canvas, part);
                     }
                 }

@@ -9,7 +9,7 @@ use crate::{
     paint::Paint,
     renderer::covered,
     sample::{Position, Scaler, Texel, Tile},
-    shape::Shapes,
+    shape::{Shape, Shapes},
 };
 
 pub(crate) fn draw(
@@ -28,20 +28,53 @@ pub(crate) fn draw(
         return;
     };
     let mut paint = ImagePaint::new(sprite, tile, opacity, is_opaque, area);
-    if sprite.corner_radii == Corners::default() && !sprite.grayscale.as_bool() {
+    if has_sharp_edges(sprite) {
         for (y, row) in canvas.rows(area) {
             paint.fill(row, area.left, y);
         }
     } else {
-        let shape = shapes.get(
-            &sprite.bounds,
-            &sprite.corner_radii,
-            crate::corner::curve!(sprite),
-            StraightEdges::Soft,
-            None,
-        );
-        shape.fill(&mut paint, canvas, area);
+        shape(sprite, shapes).fill(&mut paint, canvas, area);
     }
+}
+
+/// Whether the image covers each of its pixels completely. The shaders only do that for images in
+/// color without round corners.
+fn has_sharp_edges(sprite: &PolychromeSprite) -> bool {
+    sprite.corner_radii == Corners::default() && !sprite.grayscale.as_bool()
+}
+
+fn shape(sprite: &PolychromeSprite, shapes: &mut Shapes) -> Shape {
+    shapes.get(
+        &sprite.bounds,
+        &sprite.corner_radii,
+        crate::corner::curve!(sprite),
+        StraightEdges::Soft,
+        None,
+    )
+}
+
+/// The part of `region` where nothing behind the image shows. It ends at the first and last row
+/// of round corners, and is empty if a soft edge is in it.
+pub(crate) fn opaque_part(
+    sprite: &PolychromeSprite,
+    tiles: Tiles<'_>,
+    shapes: &mut Shapes,
+    region: DamageRegion,
+) -> Option<DamageRegion> {
+    let (_, is_opaque) = tiles.polychrome(&sprite.tile)?;
+    if !is_opaque || sprite.opacity < 1.0 {
+        return None;
+    }
+    let area = covered(&sprite.bounds, &sprite.content_mask, region);
+    if area.is_empty() || has_sharp_edges(sprite) {
+        return Some(area);
+    }
+    let rows = shape(sprite, shapes).plain_rows(&area);
+    Some(DamageRegion {
+        top: rows.start,
+        bottom: rows.end,
+        ..area
+    })
 }
 
 struct ImagePaint<'a> {

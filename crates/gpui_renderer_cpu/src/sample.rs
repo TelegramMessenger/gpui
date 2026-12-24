@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::blend::{Channels, four_or_fewer, with_four};
+use crate::blend::Channels;
 
 /// What a texture is made of.
 pub(crate) trait Texel: Copy + Default {
@@ -122,14 +122,20 @@ impl Texel for u32 {
     }
 
     fn mix_columns(row: &mut [Self], texels: &[Self], columns: &Columns) {
-        let columns = columns.first.chunks(4).zip(columns.weights.chunks(4));
-        for (row, (first, weights)) in row.chunks_mut(4).zip(columns) {
-            let pairs = four_or_fewer(first).map(|first| pair(texels, first));
-            let weights = four_or_fewer(weights);
-            with_four(row, 0, |row| {
-                *row = pairs.map(|[first, _]| first);
-                mix_four(row, &pairs.map(|[_, second]| second), &weights);
-            });
+        /// How many texels are looked up before the first of them are mixed. A processor waits
+        /// when it reads in one piece what it has just written in several, but not with this many
+        /// between.
+        const BLOCK: usize = 64;
+        let [mut first, mut second] = [[0; BLOCK]; 2];
+        let columns = columns
+            .first
+            .chunks(BLOCK)
+            .zip(columns.weights.chunks(BLOCK));
+        for (row, (columns, weights)) in row.chunks_mut(BLOCK).zip(columns) {
+            for ((first, second), column) in first.iter_mut().zip(&mut second).zip(columns) {
+                [*first, *second] = pair(texels, *column);
+            }
+            mix_pairs(row, &first, &second, weights);
         }
     }
 
@@ -150,22 +156,32 @@ impl Texel for u32 {
     }
 }
 
-/// Mixes each of four texels with another one.
+/// Mixes each texel of a row with another one.
 ///
 /// Not inlined for the same reason as [`crate::blend::blend_weighted`].
 #[inline(never)]
-fn mix_four(texels: &mut [u32; 4], others: &[u32; 4], weights: &[Channels; 4]) {
-    let others = others.map(u32::to_le_bytes);
-    let mut bytes = texels.map(u32::to_le_bytes);
-    for ((byte, other), weight) in bytes
-        .as_flattened_mut()
-        .iter_mut()
-        .zip(others.as_flattened())
-        .zip(weights.as_flattened())
-    {
-        *byte = byte.mix(*other, *weight);
+fn mix_pairs(row: &mut [u32], first: &[u32], second: &[u32], weights: &[Channels]) {
+    let (blocks, rest) = row.as_chunks_mut::<4>();
+    let whole = blocks.len() * 4;
+    let pairs = first
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(second.as_chunks::<4>().0);
+    let pairs = pairs.zip(weights.as_chunks::<4>().0);
+    for (texels, ((first, second), weights)) in blocks.iter_mut().zip(pairs) {
+        let mut bytes = first.map(u32::to_le_bytes);
+        let second = second.map(u32::to_le_bytes);
+        let others = second.as_flattened().iter().zip(weights.as_flattened());
+        for (byte, (other, weight)) in bytes.as_flattened_mut().iter_mut().zip(others) {
+            *byte = byte.mix(*other, *weight);
+        }
+        *texels = bytes.map(u32::from_le_bytes);
     }
-    *texels = bytes.map(u32::from_le_bytes);
+    let pairs = first[whole..].iter().zip(&second[whole..]);
+    for (texel, ((first, second), weights)) in rest.iter_mut().zip(pairs.zip(&weights[whole..])) {
+        *texel = first.mix(*second, weights[0]);
+    }
 }
 
 /// Rows are stored with transparent texels at the end that make their length a multiple of this,
@@ -409,7 +425,7 @@ mod tests {
             height: 6,
             is_padded: false,
         };
-        for (width, height) in [(3, 2), (7, 6), (10, 9), (30, 40)] {
+        for (width, height) in [(3, 2), (7, 6), (10, 9), (30, 40), (131, 9)] {
             let along = |length: i32, texels| {
                 Position::along(0..length, 0.0, length as f32, texels).collect::<Vec<_>>()
             };

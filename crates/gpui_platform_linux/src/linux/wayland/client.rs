@@ -48,7 +48,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
 };
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
-    zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
+    zwp_pointer_gesture_hold_v1, zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
 };
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
     self, ZwpPrimarySelectionOfferV1,
@@ -491,6 +491,7 @@ pub(crate) struct WaylandClientState {
     // Registry global name of `wl_seat`, until the compositor removes it.
     wl_seat_global: Option<u32>,
     wl_pointer: Option<wl_pointer::WlPointer>,
+    hold_gesture: Option<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     pinch_target: Option<(ObjectId, Point<Pixels>)>,
@@ -1581,6 +1582,7 @@ impl WaylandConnection {
             wl_seat_global: Some(seat_global),
             wl_pointer: None,
             wl_keyboard: None,
+            hold_gesture: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
             pinch_target: None,
@@ -2675,6 +2677,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
                         cursor_shape_device.destroy();
                     }
+                    if let Some(hold_gesture) = state.hold_gesture.take() {
+                        hold_gesture.destroy();
+                    }
                     if let Some(pinch_gesture) = state.pinch_gesture.take() {
                         pinch_gesture.destroy();
                     }
@@ -2709,6 +2714,19 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     .cursor_shape_manager
                     .as_ref()
                     .map(|cursor_shape_manager| cursor_shape_manager.get_pointer(&pointer, qh, ()));
+
+                if let Some(hold_gesture) = state.hold_gesture.take() {
+                    hold_gesture.destroy();
+                }
+                state.hold_gesture = state
+                    .globals
+                    .gesture_manager
+                    .as_ref()
+                    .filter(|gesture_manager| {
+                        gesture_manager.version()
+                            >= zwp_pointer_gestures_v1::REQ_GET_HOLD_GESTURE_SINCE
+                    })
+                    .map(|gesture_manager| gesture_manager.get_hold_gesture(&pointer, qh, ()));
 
                 if let Some(pinch_gesture) = state.pinch_gesture.take() {
                     pinch_gesture.destroy();
@@ -3664,6 +3682,42 @@ impl Dispatch<zwp_pointer_gestures_v1::ZwpPointerGesturesV1, ()> for WaylandClie
         _: &QueueHandle<Self>,
     ) {
         // The gesture manager doesn't generate events
+    }
+}
+
+// The pointer axis events of a touchpad start when the fingers move. A list that still scrolls on
+// from the last swipe has to stop as soon as they touch it.
+impl Dispatch<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1,
+        event: <zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let touch_phase = match event {
+            zwp_pointer_gesture_hold_v1::Event::Begin { .. } => TouchPhase::Started,
+            zwp_pointer_gesture_hold_v1::Event::End { cancelled: 0, .. } => TouchPhase::Ended,
+            zwp_pointer_gesture_hold_v1::Event::End { .. } => TouchPhase::Cancelled,
+            _ => return,
+        };
+
+        let client = this.get_client();
+        let state = client.borrow();
+        if let Some((window, position)) =
+            state.mouse_focused_window.clone().zip(state.mouse_location)
+        {
+            let input = PlatformInput::Scroll(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(Point::default()),
+                modifiers: state.modifiers,
+                touch_phase,
+                source: ScrollSource::Pointer,
+            });
+            drop(state);
+            window.handle_input(input);
+        }
     }
 }
 

@@ -757,4 +757,77 @@ mod tests {
             Some((0, 2))
         );
     }
+
+    #[test]
+    fn what_a_new_frame_of_a_video_hides_is_not_drawn() -> Result<()> {
+        const SIDE: usize = 400;
+        let whole = DamageRegion {
+            left: 0,
+            top: 0,
+            right: SIDE as i32,
+            bottom: SIDE as i32,
+        };
+        // The part of the video between its corners, which are this high.
+        let without_corners = |height: i32| DamageRegion {
+            left: 40,
+            top: 30 + height,
+            right: 360,
+            bottom: 350 - height,
+        };
+        for (left, alpha, opacity, radius, is_grayscale, hidden) in [
+            (40.0, 255, 1.0, 0.0, false, Some(without_corners(0))),
+            (40.25, 255, 1.0, 0.0, false, Some(without_corners(0))),
+            (40.0, 255, 1.0, 12.0, false, Some(without_corners(13))),
+            (40.0, 255, 1.0, 0.0, true, Some(without_corners(1))),
+            // The left and the right edge are soft.
+            (40.25, 255, 1.0, 12.0, false, None),
+            (40.25, 255, 1.0, 0.0, true, None),
+            (40.0, 255, 0.5, 0.0, false, None),
+            (40.0, 254, 1.0, 0.0, false, None),
+        ] {
+            let mut renderer = CpuRenderer::default();
+            let mut shown = vec![0; SIDE * SIDE];
+            for frame in 0..3 {
+                let texel = [90, 60, frame as u8 * 50, alpha];
+                let tile = insert(&renderer, image_key(frame), &texel)?;
+                let mut video = image(tile, square(left, 30.0, 320.0));
+                if let Primitive::PolychromeSprite(video) = &mut video {
+                    video.grayscale = is_grayscale.into();
+                    video.opacity = opacity;
+                    video.corner_radii = gpui::Corners::all(radius.into());
+                }
+                let scene = scene([
+                    quad(square(0.0, 0.0, 400.0), gpui::white()),
+                    quad(square(20.0, 20.0, 340.0), gpui::red()),
+                    video,
+                    quad(square(100.0, 100.0, 20.0), gpui::blue().opacity(0.5)),
+                ]);
+                let changed = renderer.draw(&scene, Canvas::new(&mut shown, SIDE, SIDE), 1);
+                for part in changed {
+                    let found = renderer.atlas.with_tiles(|tiles| {
+                        let frame = Frame {
+                            batches: Batches::new(&scene),
+                            regions: &[],
+                            tiles,
+                            background: 0,
+                            is_bgr: false,
+                        };
+                        Painter::default().opaque_image(&frame, part)
+                    });
+                    let found = found.map(|(_, hidden)| hidden);
+                    assert_eq!(found, hidden, "alpha {alpha}, radius {radius}");
+                }
+                // These bands are too small to look for what the image hides.
+                let bands = Plan {
+                    threads: 1,
+                    rows: 16,
+                };
+                let mut expected = vec![0; SIDE * SIDE];
+                let canvas = Canvas::new(&mut expected, SIDE, SIDE);
+                renderer.draw_regions(&scene, canvas, &[whole], bands);
+                assert!(shown == expected, "alpha {alpha}, radius {radius}");
+            }
+        }
+        Ok(())
+    }
 }

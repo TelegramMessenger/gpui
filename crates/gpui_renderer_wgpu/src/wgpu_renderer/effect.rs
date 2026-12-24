@@ -2,30 +2,40 @@
 
 use super::*;
 use gpui::{
-    EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage, EffectShader,
-    EffectStep, EffectTarget, EffectTexture, PlacedEffect, effect_scissor,
+    BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
+    EffectShader, EffectStep, EffectTarget, EffectTexture, PlacedEffect, effect_scissor,
 };
 use std::rc::Weak;
 
 /// Temporary textures that the latest effects didn't use are dropped while all of them together take more than this.
 const POOL_BYTES: u64 = 128 << 20;
-/// How many frames a temporary texture survives without being used.
+/// How many frames that draw only a part of the window a temporary texture survives without being used.
 const IDLE_FRAMES: u64 = 2;
 
+/// Identifies a shader by the address of its source, which is never freed.
+type ShaderKey = usize;
 type DrawKey = (
-    *const u8,
+    ShaderKey,
     &'static str,
     &'static str,
     EffectBlend,
     wgpu::TextureFormat,
     Vec<wgpu::BindGroupLayoutEntry>,
 );
-type ComputeKey = (*const u8, &'static str, Vec<wgpu::BindGroupLayoutEntry>);
+type ComputeKey = (ShaderKey, &'static str, Vec<wgpu::BindGroupLayoutEntry>);
 
 #[derive(Clone)]
 enum Pipeline {
     Draw(wgpu::RenderPipeline, wgpu::BindGroupLayout),
     Compute(wgpu::ComputePipeline, wgpu::BindGroupLayout),
+}
+
+/// The shaders of effects that one device compiled, for all renderers that use it.
+#[derive(Default)]
+pub(super) struct EffectPipelines {
+    modules: FxHashMap<ShaderKey, Result<wgpu::ShaderModule, String>>,
+    draws: FxHashMap<DrawKey, Result<Pipeline, String>>,
+    computes: FxHashMap<ComputeKey, Result<Pipeline, String>>,
 }
 
 struct Upload {
@@ -45,9 +55,7 @@ pub(super) struct Effects {
     vertex_storage: bool,
     warned_unsupported: bool,
     warned_unreadable: bool,
-    modules: FxHashMap<*const u8, Result<wgpu::ShaderModule, String>>,
-    draws: FxHashMap<DrawKey, Result<Pipeline, String>>,
-    computes: FxHashMap<ComputeKey, Result<Pipeline, String>>,
+    pipelines: Arc<Mutex<EffectPipelines>>,
     sampler: Option<wgpu::Sampler>,
     views: FxHashMap<(wgpu::Texture, Option<u32>), wgpu::TextureView>,
     groups: FxHashMap<GroupKey, (wgpu::BindGroup, u64)>,
@@ -170,9 +178,24 @@ pub(super) fn clip_scissor(
     (left < right && top < bottom).then(|| [left, top, right - left, bottom - top])
 }
 
+/// Whether steps can sample a frame that is drawn in `view_format`, instead of a copy of it.
+pub(super) fn can_sample(frame: &wgpu::Texture, view_format: wgpu::TextureFormat) -> bool {
+    frame.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) && !view_format.has_srgb_suffix()
+}
+
+/// Whether `effect` reads a copy of the frame. A step can't sample the frame while it draws to it.
+pub(super) fn reads_copy(effect: &BackdropEffect, can_sample: bool) -> bool {
+    effect
+        .steps
+        .iter()
+        .any(|step| (!can_sample || step.target() == EffectTarget::Frame) && step.reads_frame())
+}
+
 /// The state of one effect while a group of effects runs.
 struct Run<'a> {
     placed: &'a PlacedEffect,
+    /// The snapshot that the steps read. Without it, they read the frame itself.
+    copied: Option<wgpu::TextureView>,
     pipelines: Vec<Pipeline>,
     textures: Vec<wgpu::Texture>,
     pool_indices: Vec<usize>,
@@ -186,11 +209,12 @@ impl Run<'_> {
         self.placed.effect.steps.get(self.next)
     }
 
-    fn sources<'a>(&'a self, frame_input: Option<&'a wgpu::TextureView>) -> Sources<'a> {
+    fn sources<'a>(&'a self, frame: &'a wgpu::TextureView) -> Sources<'a> {
         Sources {
             pipeline: &self.pipelines[self.next],
             textures: &self.textures,
-            frame_input,
+            frame_input: Some(self.copied.as_ref().unwrap_or(frame)),
+            samples_frame: self.copied.is_none(),
             image: None,
         }
     }
@@ -205,6 +229,8 @@ struct Sources<'a> {
     pipeline: &'a Pipeline,
     textures: &'a [wgpu::Texture],
     frame_input: Option<&'a wgpu::TextureView>,
+    /// Whether `frame_input` is the frame itself, whose view must not be kept.
+    samples_frame: bool,
     /// The image that the steps belong to.
     image: Option<&'a wgpu::Texture>,
 }
@@ -240,7 +266,11 @@ pub(super) fn groups<'a>(effects: &[&'a PlacedEffect]) -> Vec<Vec<&'a PlacedEffe
 }
 
 impl Effects {
-    pub(super) fn new(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
+    pub(super) fn new(
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        pipelines: Arc<Mutex<EffectPipelines>>,
+    ) -> Self {
         let flags = adapter.get_downlevel_capabilities().flags;
         let limits = device.limits();
         Self {
@@ -251,9 +281,7 @@ impl Effects {
             vertex_storage: flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE),
             warned_unsupported: false,
             warned_unreadable: false,
-            modules: Default::default(),
-            draws: Default::default(),
-            computes: Default::default(),
+            pipelines,
             sampler: None,
             views: Default::default(),
             groups: Default::default(),
@@ -346,6 +374,16 @@ impl Effects {
         self.run
     }
 
+    /// Drops the temporary textures that the current frame didn't use. Only a frame that draws
+    /// everything shows which ones are needed, but an idle window may not draw another one.
+    pub(super) fn release_unused(&mut self) {
+        let count = self.pool.len();
+        self.pool.retain(|pooled| pooled.last_used == self.frame);
+        if self.pool.len() != count {
+            self.clear_views();
+        }
+    }
+
     /// Drops the textures that are only needed while a frame is drawn.
     pub(super) fn release_temporaries(&mut self) {
         self.clear_views();
@@ -374,7 +412,7 @@ impl Effects {
         self.run += 1;
         let snapshot = self.snapshot.clone();
         let copied = snapshot.as_ref().map(|texture| self.view(texture, None));
-        let input = copied.as_ref().unwrap_or(frame.view);
+        let can_sample = can_sample(frame.texture, frame.view_format);
         let mut runs = Vec::new();
         for placed in group {
             let effect = &placed.effect;
@@ -391,13 +429,15 @@ impl Effects {
                 .and_then(|pipelines| {
                     let (textures, pool_indices) =
                         self.allocate(device, &effect.textures, &effect.steps)?;
+                    let copied = copied.clone().filter(|_| reads_copy(effect, can_sample));
                     Ok(Run {
                         placed,
+                        stale: copied.as_ref().map(|_| effect.bounds),
+                        copied,
                         pipelines,
                         textures,
                         pool_indices,
                         next: 0,
-                        stale: snapshot.as_ref().map(|_| effect.bounds),
                     })
                 });
             match prepared {
@@ -411,11 +451,9 @@ impl Effects {
                 copy_stale_areas(encoder, frame.texture, snapshot, &mut runs);
             }
             if let Err(error) = self
-                .run_computes(device, encoder, input, &mut runs)
-                .and_then(|()| self.run_offscreen_draws(device, encoder, input, &mut runs))
-                .and_then(|()| {
-                    self.run_frame_draws(device, encoder, frame, copied.as_ref(), &mut runs)
-                })
+                .run_computes(device, encoder, frame.view, &mut runs)
+                .and_then(|()| self.run_offscreen_draws(device, encoder, frame.view, &mut runs))
+                .and_then(|()| self.run_frame_draws(device, encoder, frame, &mut runs))
             {
                 result = Err(error);
                 break;
@@ -588,7 +626,9 @@ impl Effects {
                         !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept),
                         "a compute step can't write the frame or keep an image"
                     );
-                    self.compute_pipeline(device, shader, entry, entries)?
+                    self.pipelines
+                        .lock()
+                        .compute_pipeline(device, shader, entry, entries)?
                 }
                 EffectStep::Draw {
                     shader,
@@ -609,7 +649,7 @@ impl Effects {
                         anyhow::ensure!(area.is_some(), "a draw to the frame needs an area");
                         frame_format
                     };
-                    self.draw_pipeline(
+                    self.pipelines.lock().draw_pipeline(
                         device,
                         shader,
                         vertex,
@@ -699,6 +739,7 @@ impl Effects {
                         pipeline,
                         textures: &allocated,
                         frame_input: None,
+                        samples_frame: false,
                         image: Some(&texture),
                     };
                     match step {
@@ -818,7 +859,7 @@ impl Effects {
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        input: &wgpu::TextureView,
+        frame: &wgpu::TextureView,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         let is_ready = |run: &Run<'_>| {
@@ -836,7 +877,7 @@ impl Effects {
         for run in runs {
             while is_ready(run) {
                 let Some(step) = run.step() else { break };
-                let sources = run.sources(Some(input));
+                let sources = run.sources(frame);
                 self.encode_compute(device, &mut pass, step, &sources)?;
                 run.next += 1;
             }
@@ -867,7 +908,7 @@ impl Effects {
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        input: &wgpu::TextureView,
+        frame: &wgpu::TextureView,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         for run in runs {
@@ -876,7 +917,7 @@ impl Effects {
                 && step.target() != EffectTarget::Frame
                 && !run.waits_for_copy(step)
             {
-                let sources = run.sources(Some(input));
+                let sources = run.sources(frame);
                 self.draw_offscreen(device, encoder, step, &sources)?;
                 run.next += 1;
             }
@@ -933,7 +974,6 @@ impl Effects {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         frame: &Frame<'_>,
-        copied: Option<&wgpu::TextureView>,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         let is_ready = |run: &Run<'_>| {
@@ -963,9 +1003,9 @@ impl Effects {
                 )
                 .and_then(|drawn| clip_scissor(drawn, frame.scissor));
                 if let Some(scissor) = scissor {
-                    let sources = run.sources(copied);
+                    let sources = run.sources(frame.view);
                     self.encode_draw(device, &mut pass, step, scissor, &sources)?;
-                    if copied.is_some() {
+                    if run.copied.is_some() {
                         run.stale = Some(run.stale.map_or(area, |stale| stale.union(&area)));
                     }
                 }
@@ -1037,7 +1077,7 @@ impl Effects {
             layout,
             entries: &entries,
         });
-        if self.snapshot.is_some() || !step.reads_frame() {
+        if !(sources.samples_frame && step.reads_frame()) {
             self.groups.insert(key, (group.clone(), self.frame));
         }
         Ok(group)
@@ -1161,14 +1201,16 @@ impl Effects {
             }
         })
     }
+}
 
+impl EffectPipelines {
     fn module(
         &mut self,
         device: &wgpu::Device,
         shader: &EffectShader,
     ) -> Result<wgpu::ShaderModule> {
         self.modules
-            .entry(shader.source.as_ptr())
+            .entry(shader.source.as_ptr() as usize)
             .or_insert_with(|| {
                 let source = match shader.half_source {
                     Some(half) if device.features().contains(wgpu::Features::SHADER_F16) => half,
@@ -1193,7 +1235,7 @@ impl Effects {
         entry: &'static str,
         entries: Vec<wgpu::BindGroupLayoutEntry>,
     ) -> Result<Pipeline> {
-        let key = (shader.source.as_ptr(), entry, entries);
+        let key = (shader.source.as_ptr() as usize, entry, entries);
         if let Some(pipeline) = self.computes.get(&key) {
             return pipeline.clone().map_err(anyhow::Error::msg);
         }
@@ -1229,7 +1271,7 @@ impl Effects {
         entries: Vec<wgpu::BindGroupLayoutEntry>,
     ) -> Result<Pipeline> {
         let key = (
-            shader.source.as_ptr(),
+            shader.source.as_ptr() as usize,
             vertex,
             fragment,
             blend,
@@ -1488,8 +1530,7 @@ fn new_texture(
 mod tests {
     use super::*;
     use gpui::{
-        BackdropEffect, ContentMask, PlatformAtlas as _, PlatformHeadlessRenderer as _, Scene,
-        test_effects,
+        ContentMask, PlatformAtlas as _, PlatformHeadlessRenderer as _, Scene, test_effects,
     };
     use std::rc::Rc;
 
@@ -2093,6 +2134,88 @@ mod tests {
     }
 
     #[test]
+    fn windows_on_one_device_compile_an_effect_once() -> anyhow::Result<()> {
+        // Other tests use the same device, so they must not use this shader.
+        static FILL: EffectShader = EffectShader {
+            label: "fill",
+            half_source: None,
+            source: "
+                @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    return vec4f(f32(i & 1u) * 4. - 1., f32(i >> 1u) * 4. - 1., 0., 1.);
+                }
+                @fragment fn green() -> @location(0) vec4f {
+                    return vec4f(0., 1., 0., 1.);
+                }
+            ",
+        };
+        let mut scene = Scene::default();
+        let bounds = quad(0., 0., 64., 64., gpui::red()).bounds;
+        let fill = EffectStep::Draw {
+            shader: FILL,
+            vertex: "vertex",
+            fragment: "green",
+            bindings: Vec::new(),
+            target: EffectTarget::Frame,
+            blend: EffectBlend::Replace,
+            vertices: 0..3,
+            area: Some(bounds),
+        };
+        let effect = BackdropEffect {
+            bounds,
+            textures: Vec::new(),
+            steps: vec![fill],
+        };
+        paint(&mut scene, effect, 64.);
+        scene.finish();
+
+        let mut first = WgpuHeadlessRenderer::new()?;
+        let mut second =
+            WgpuHeadlessRenderer::with_context(first.context.clone(), first.core.target_format);
+        let compiled = |window: &WgpuHeadlessRenderer| {
+            let pipelines = window.core.effects.pipelines.lock();
+            let shader = FILL.source.as_ptr() as usize;
+            pipelines.draws.keys().filter(|key| key.0 == shader).count()
+        };
+        assert_eq!((compiled(&first), compiled(&second)), (0, 0));
+        let image = first.render_scene_to_image(&scene, size())?;
+        assert_eq!(pixel(&image, 32, 32), GREEN);
+        assert_eq!((compiled(&first), compiled(&second)), (1, 1));
+        let image = second.render_scene_to_image(&scene, size())?;
+        assert_eq!(pixel(&image, 32, 32), GREEN);
+        assert_eq!((compiled(&first), compiled(&second)), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn only_effects_that_draw_what_they_read_use_the_copy() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        // It inverts the colors three times, first from the frame to a texture.
+        paint(&mut scene, inversion_chain(2), 64.);
+        paint(
+            &mut scene,
+            test_effects::inversion([0., 0., 32., 64.], SIZE),
+            64.,
+        );
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, size())?;
+        assert_eq!(pixel(&image, 8, 32), RED);
+        assert_eq!(pixel(&image, 48, 32), CYAN);
+
+        let effects = &renderer.core.effects;
+        let copy = effects.snapshot.clone().context("missing copy")?;
+        let copy = &effects.views[&(copy, None)];
+        let reads_copy = |(_, resources): &&GroupKey| {
+            let is_copy =
+                |resource: &Resource| matches!(resource, Resource::Texture(view) if view == copy);
+            resources.iter().any(is_copy)
+        };
+        assert_eq!(effects.groups.keys().filter(reads_copy).count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn offscreen_reads_fall_back_to_copy_only_targets() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let scene = rotation_scene(SIZE);
@@ -2213,11 +2336,13 @@ mod tests {
         assert!(bytes_32 + bytes_48 + bytes_64 > budget);
         renderer.core.effects.pool_bytes_limit = budget;
 
-        renderer.render_scene(&rotation_scene([32, 32]), size())?;
-        renderer.render_scene(&rotation_scene([48, 48]), size())?;
+        // Frames that draw everything keep nothing else.
+        let everything = Some(Bounds::new(Default::default(), size()));
+        renderer.render_scene_damaged(&rotation_scene([32, 32]), size(), everything)?;
+        renderer.render_scene_damaged(&rotation_scene([48, 48]), size(), everything)?;
         assert_eq!(renderer.core.effects.pool.len(), 2);
 
-        renderer.render_scene(&rotation_scene([64, 64]), size())?;
+        renderer.render_scene_damaged(&rotation_scene([64, 64]), size(), everything)?;
         let sizes: Vec<[u32; 2]> = renderer
             .core
             .effects
@@ -2239,7 +2364,7 @@ mod tests {
         assert!(!sizes.contains(&[32, 32]));
 
         let len_before = renderer.core.effects.pool.len();
-        renderer.render_scene(&rotation_scene([64, 64]), size())?;
+        renderer.render_scene_damaged(&rotation_scene([64, 64]), size(), everything)?;
         assert_eq!(renderer.core.effects.pool.len(), len_before);
         Ok(())
     }
@@ -2261,7 +2386,8 @@ mod tests {
 
         renderer.render_scene(&scene, size())?;
         assert_eq!(renderer.core.effects.pool.len(), 2);
-        renderer.render_scene(&Scene::default(), size())?;
+        let everything = Some(Bounds::new(Default::default(), size()));
+        renderer.render_scene_damaged(&Scene::default(), size(), everything)?;
         assert_eq!(renderer.core.effects.pool.len(), 1);
         let retained = renderer.core.effects.pool[0].texture.clone();
 
@@ -2270,6 +2396,25 @@ mod tests {
         assert!(pool.iter().any(|pooled| pooled.texture == retained));
         assert_eq!(pixel(&image, 16, 32), BLUE);
         assert_eq!(pixel(&image, 48, 32), BLUE);
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_frame_keeps_only_the_textures_that_it_used() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let sizes = |renderer: &WgpuHeadlessRenderer| -> Vec<_> {
+            let pool = renderer.core.effects.pool.iter();
+            pool.map(|pooled| pooled.description.size).collect()
+        };
+        // An effect that grows has textures of another size in each frame.
+        for side in [32, 40, 48] {
+            let image = renderer.render_scene_to_image(&rotation_scene([side, side]), size())?;
+            assert_eq!(pixel(&image, 32, 32), BLUE);
+            assert_eq!(sizes(&renderer), [[side, side]]);
+        }
+        renderer.render_scene(&Scene::default(), size())?;
+        assert!(sizes(&renderer).is_empty());
+        assert!(renderer.core.effects.views.is_empty());
         Ok(())
     }
 

@@ -11,6 +11,18 @@ pub struct Canvas<'a> {
     height: usize,
     /// The number of the first row, which isn't zero in a part of a canvas.
     top: usize,
+    /// The columns and rows to draw.
+    limit: DamageRegion,
+}
+
+/// All columns of `height` rows from `top` on.
+fn limit(width: usize, top: usize, height: usize) -> DamageRegion {
+    DamageRegion {
+        left: 0,
+        top: top as i32,
+        right: width as i32,
+        bottom: (top + height) as i32,
+    }
 }
 
 impl<'a> Canvas<'a> {
@@ -28,6 +40,7 @@ impl<'a> Canvas<'a> {
             width,
             height,
             top: 0,
+            limit: limit(width, 0, height),
         }
     }
 
@@ -37,20 +50,34 @@ impl<'a> Canvas<'a> {
         pixels
             .chunks_mut(width.saturating_mul(rows).max(1))
             .enumerate()
-            .map(move |(index, pixels)| Self {
-                height: pixels.len() / width,
-                pixels,
-                width,
-                top: index * rows,
+            .map(move |(index, pixels)| {
+                let (top, height) = (index * rows, pixels.len() / width);
+                Self {
+                    pixels,
+                    width,
+                    height,
+                    top,
+                    limit: limit(width, top, height),
+                }
             })
     }
 
-    /// The part of `area` that is in the rows of this canvas.
+    /// The same canvas, of which only `part` is drawn.
+    pub(crate) fn limited(&mut self, part: DamageRegion) -> Canvas<'_> {
+        Canvas {
+            pixels: self.pixels,
+            limit: part,
+            ..*self
+        }
+    }
+
+    /// The part of `area` that is drawn into this canvas.
     pub(crate) fn cut(&self, area: DamageRegion) -> DamageRegion {
         DamageRegion {
-            top: area.top.max(self.top as i32),
-            bottom: area.bottom.min((self.top + self.height) as i32),
-            ..area
+            left: area.left.max(self.limit.left),
+            top: area.top.max(self.limit.top),
+            right: area.right.min(self.limit.right),
+            bottom: area.bottom.min(self.limit.bottom),
         }
     }
 

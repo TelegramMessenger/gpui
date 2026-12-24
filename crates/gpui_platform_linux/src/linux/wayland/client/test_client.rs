@@ -608,3 +608,92 @@ mod pinch_target_wire {
         assert_eq!(&*pinches_b.borrow(), &[]);
     }
 }
+
+mod hold_gesture_wire {
+    use super::{Rc, RefCell, RegistryEvent, TestClient, WEnum, wl_seat};
+    use gpui::{
+        DispatchEventResult, PlatformInput, PlatformWindow as _, ScrollDelta, TouchPhase, point, px,
+    };
+    use wayland_client::protocol::wl_pointer;
+    use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_hold_v1 as hold;
+
+    fn connect(gestures: &'static [RegistryEvent]) -> TestClient {
+        let client = TestClient::connect_with(gestures, &[]);
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Pointer),
+            },
+        );
+        client
+    }
+
+    #[test]
+    fn fingers_that_rest_on_the_touchpad_start_a_scroll() {
+        let client = connect(&[RegistryEvent::Global(6, "zwp_pointer_gestures_v1", 3)]);
+        let window = client.open_window();
+        let phases = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let phases = phases.clone();
+            move |input| {
+                if let PlatformInput::Scroll(event) = input {
+                    assert_eq!(event.position, point(px(20.0), px(35.0)));
+                    let ScrollDelta::Pixels(delta) = event.delta else {
+                        panic!("expected a precise scroll");
+                    };
+                    assert_eq!(delta, point(px(0.0), px(0.0)));
+                    phases.borrow_mut().push(event.touch_phase);
+                }
+                DispatchEventResult::default()
+            }
+        }));
+        let pointer = client.state().wl_pointer.clone().expect("a pointer");
+        let hold = client.state().hold_gesture.clone().expect("a hold gesture");
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 20.0,
+                surface_y: 35.0,
+            },
+        );
+
+        for cancelled in [0, 1] {
+            client.send(
+                &hold,
+                hold::Event::Begin {
+                    serial: 2,
+                    time: 2,
+                    surface: window.0.surface(),
+                    fingers: 2,
+                },
+            );
+            client.send(
+                &hold,
+                hold::Event::End {
+                    serial: 3,
+                    time: 3,
+                    cancelled,
+                },
+            );
+        }
+        assert_eq!(
+            *phases.borrow(),
+            [
+                TouchPhase::Started,
+                TouchPhase::Ended,
+                TouchPhase::Started,
+                TouchPhase::Cancelled,
+            ]
+        );
+    }
+
+    #[test]
+    fn older_compositors_get_no_request_for_a_hold_gesture() {
+        let client = connect(&[RegistryEvent::Global(6, "zwp_pointer_gestures_v1", 2)]);
+        assert!(client.state().pinch_gesture.is_some());
+        assert!(client.state().hold_gesture.is_none());
+    }
+}

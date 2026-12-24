@@ -1874,20 +1874,22 @@ fn ascii_symbol_from_layouts(state: &State, keycode: Keycode) -> Option<char> {
         .map(char::from)
 }
 
-/// Returns the Latin letter of a letter key that types a symbol in a layout without Latin letters,
-/// such as `w` for the `'` key of a Hebrew keyboard. Windows names these keys the same way.
+/// Returns the Latin letter or the digit of a key that types a symbol in a layout without Latin
+/// letters, such as `w` for the `'` key of a Hebrew keyboard or `2` for the `/` key of a Thai one.
+/// Windows names these keys the same way.
 #[cfg(any(feature = "wayland", feature = "x11"))]
-fn latin_letter_of_symbol_key(state: &State, keycode: Keycode) -> Option<char> {
+fn latin_name_of_symbol_key(state: &State, keycode: Keycode) -> Option<char> {
     let keymap = state.get_keymap();
-    let letter = |keycode, layout| match keymap.key_get_syms_by_level(keycode, layout, 0) {
-        [keysym] => keysym.key_char().filter(char::is_ascii_alphabetic),
+    let typed = |keycode, layout, level| match keymap.key_get_syms_by_level(keycode, layout, level)
+    {
+        [keysym] => keysym.key_char(),
         _ => None,
     };
     let has_letters = |layout| {
-        (24..=33)
-            .chain(38..=46)
-            .chain(52..=58)
-            .any(|keycode| letter(Keycode::new(keycode), layout).is_some())
+        (24..=33).chain(38..=46).chain(52..=58).any(|keycode| {
+            typed(Keycode::new(keycode), layout, 0)
+                .is_some_and(|character| character.is_ascii_alphabetic())
+        })
     };
     let layout = state.key_get_layout(keycode);
     // A key without symbols has no layout. libxkbcommon can read out of bounds if it is asked
@@ -1895,10 +1897,18 @@ fn latin_letter_of_symbol_key(state: &State, keycode: Keycode) -> Option<char> {
     if layout == xkb::LAYOUT_INVALID || has_letters(layout) {
         return None;
     }
-    match (0..keymap.num_layouts()).find(|layout| has_letters(*layout)) {
-        Some(layout) => letter(keycode, layout),
-        None => guess_ascii(keycode, false).filter(char::is_ascii_alphabetic),
-    }
+    let name = match (0..keymap.num_layouts()).find(|layout| has_letters(*layout)) {
+        Some(layout) => typed(keycode, layout, 0),
+        None => guess_ascii(keycode, false),
+    }?;
+    // Some keyboards type the digit with Shift, so that its shortcut needs Shift too.
+    let is_digit = || {
+        let layout = state.key_get_layout(keycode);
+        name.is_ascii_digit()
+            && state.key_get_level(keycode, layout) == 0
+            && !typed(keycode, layout, 1).is_some_and(|character| character.is_ascii_digit())
+    };
+    (name.is_ascii_alphabetic() || is_digit()).then_some(name)
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -2032,24 +2042,33 @@ pub(super) fn keystroke_from_xkb(
                 String::from(key_en)
             } else {
                 // A key without a US symbol is named after the character it types, such as `ü`.
-                // `ß` keeps its name, because it types another symbol with Shift.
                 let mut characters = key_utf8.chars();
-                match (characters.next(), characters.next()) {
-                    (Some(character), None)
-                        if !character.is_whitespace()
-                            && !character.is_control()
-                            && character.to_uppercase().count() == 1 =>
-                    {
-                        character.to_lowercase().collect()
-                    }
-                    _ => name,
-                }
+                characters
+                    .next()
+                    .filter(|_| characters.next().is_none())
+                    .and_then(key_name_of_character)
+                    .unwrap_or(name)
             }
         }
     };
     let key = match key.as_bytes() {
+        [letter]
+            if letter.is_ascii_alphabetic()
+                && key_sym.raw() > 0x7f
+                && is_letter_of_another_key(state, keycode, *letter) =>
+        {
+            let layout = state.key_get_layout(keycode);
+            let unmodified = match state.get_keymap().key_get_syms_by_level(keycode, layout, 0) {
+                [keysym] => *keysym,
+                _ => key_sym,
+            };
+            unmodified
+                .key_char()
+                .and_then(key_name_of_character)
+                .unwrap_or_else(|| xkb::keysym_get_name(unmodified).to_lowercase())
+        }
         [symbol] if modifiers.control && symbol.is_ascii_punctuation() => {
-            latin_letter_of_symbol_key(state, keycode).map_or(key, String::from)
+            latin_name_of_symbol_key(state, keycode).map_or(key, String::from)
         }
         _ => key,
     };
@@ -2078,6 +2097,33 @@ pub(super) fn keystroke_from_xkb(
         key,
         key_char,
     }
+}
+
+/// The name of a key that types `character`. `ß` is none, because its key types another symbol with
+/// Shift.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn key_name_of_character(character: char) -> Option<String> {
+    (!character.is_whitespace() && !character.is_control() && character.to_uppercase().count() == 1)
+        .then(|| character.to_lowercase().collect())
+}
+
+/// Whether the active layout types the Latin `letter` with another key than this one, such as `w`
+/// on a Bépo keyboard, where the US W key types `é`.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn is_letter_of_another_key(state: &State, keycode: Keycode, letter: u8) -> bool {
+    let keymap = state.get_keymap();
+    let layout = state.key_get_layout(keycode);
+    let types_letter = |keycode| {
+        (0..=1).any(|level| {
+            let keysyms = keymap.key_get_syms_by_level(keycode, layout, level);
+            matches!(keysyms, [keysym] if keysym.key_char().is_some_and(|character| {
+                character.eq_ignore_ascii_case(&char::from(letter))
+            }))
+        })
+    };
+    layout != xkb::LAYOUT_INVALID
+        && !types_letter(keycode)
+        && (24..=61).map(Keycode::new).any(types_letter)
 }
 
 /// Whether this is a digit that the keymap gives no other character for shift.
@@ -3029,6 +3075,42 @@ mod tests {
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]
+    fn accented_letters_are_not_shortcuts_of_the_latin_letter_in_their_place() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        for (layouts, variants, active, keys) in [
+            ("fr", "bepo", 0, &[("AD02", "é"), ("AD12", "w")][..]),
+            ("us,fr", ",bepo", 1, &[("AD02", "é"), ("AD12", "w")]),
+            ("de", "neo", 0, &[("AB03", "ä"), ("AD04", "c")]),
+            ("se", "dvorak", 0, &[("AD01", "å"), ("AB02", "q")]),
+            ("us", "dvorak-intl", 0, &[("AD01", "dead_acute")]),
+            // Without a Latin letter elsewhere, the US letter names the key.
+            ("ru", "", 0, &[("AD02", "w"), ("AB03", "c")]),
+            // The other key types `I` with Shift, so both of them are that letter.
+            ("tr", "", 0, &[("AD08", "i"), ("AC11", "i")]),
+        ] {
+            let keymap = xkb::Keymap::new_from_names(
+                &context,
+                "",
+                "pc105",
+                layouts,
+                variants,
+                None,
+                xkb::COMPILE_NO_FLAGS,
+            )
+            .expect("test keymap should compile");
+            let control = 1 << keymap.mod_get_index(xkb::MOD_NAME_CTRL);
+            let mut state = State::new(&keymap);
+            state.update_mask(control, 0, 0, 0, 0, active);
+            for (name, key) in keys {
+                let keycode = keymap.key_by_name(name).expect("key should exist");
+                let keystroke = keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode);
+                assert_eq!(keystroke.key, *key, "{layouts}({variants}) {name}");
+            }
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
     fn keypad_operator_keys_are_named_after_their_symbol() {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let cases: [(&str, &[(&str, &str)]); 2] = [
@@ -3081,6 +3163,9 @@ mod tests {
             ("ir", 0, "1"),
             ("in", 0, "1"),
             ("bd", 0, "1"),
+            ("th", 0, "1"),
+            ("us,th", 1, "1"),
+            ("us,kz", 1, "1"),
             ("cz", 0, "+"),
         ] {
             let keymap = xkb::Keymap::new_from_names(
