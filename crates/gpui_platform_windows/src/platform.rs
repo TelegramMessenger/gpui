@@ -1043,6 +1043,11 @@ impl Platform for WindowsPlatform {
         *self.app_identity.borrow_mut() = Some((identifier.to_string(), name.to_string()));
     }
 
+    #[cfg(feature = "d3d11")]
+    fn set_shader_cache_directory(&self, directory: PathBuf) {
+        gpui_renderer_d3d11::set_shader_cache_directory(directory);
+    }
+
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         let app_identity = self.app_identity.borrow().clone();
         self.system_notifications.borrow_mut().show(

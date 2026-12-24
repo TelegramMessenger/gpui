@@ -1,8 +1,10 @@
 mod effect;
 mod effect_shaders;
+mod shader_cache;
 
 use std::{
     ops::Range,
+    path::PathBuf,
     rc::Rc,
     slice,
     sync::{
@@ -93,6 +95,12 @@ fn scene_depth_format(depth_scale: f32) -> DXGI_FORMAT {
     } else {
         DXGI_FORMAT_D32_FLOAT
     }
+}
+
+/// Keeps compiled effect shaders in a directory between runs, for all renderers of the process. Shaders that are
+/// already compiled aren't added to it. The directory has to be in the user's local application data.
+pub fn set_shader_cache_directory(directory: PathBuf) {
+    effect_shaders::COMPILER.set_cache_directory(directory);
 }
 
 /// Where a renderer's frames go.

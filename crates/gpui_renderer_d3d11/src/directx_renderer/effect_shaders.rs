@@ -3,10 +3,12 @@
 //! Every window of the process shares the results. They don't belong to a device, so they outlive a lost one.
 
 use std::{
+    cell::LazyCell,
     collections::{HashMap, HashSet, VecDeque},
-    ffi::{CString, c_void},
+    ffi::{CStr, CString, c_void},
     panic::AssertUnwindSafe,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    path::PathBuf,
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
     time::Instant,
 };
 
@@ -19,11 +21,17 @@ use windows::{
         Graphics::Direct3D::ID3DBlob,
         System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
     },
-    core::{HRESULT, PCSTR, s, w},
+    core::{HRESULT, HSTRING, PCSTR, s},
 };
+
+use super::shader_cache::ShaderCache;
 
 /// The constant buffer that says at which vertex a draw starts, which `SV_VertexID` leaves out.
 pub(super) const CONSTANTS_SLOT: u32 = 13;
+
+/// Windows' own HLSL compiler, in the system's folder.
+pub(super) const COMPILER_LIBRARY: &str = "d3dcompiler_47.dll";
+pub(super) const COMPILE_FLAGS: u32 = 0;
 
 /// What a step runs. The address of the source stands for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,6 +57,9 @@ type Compiled = Arc<Result<Bytecode, String>>;
 pub(super) struct Compiler {
     state: Mutex<State>,
     finished: Condvar,
+    cache_directory: OnceLock<PathBuf>,
+    /// `None` if the directory can't be used.
+    cache: OnceLock<Option<ShaderCache>>,
 }
 
 struct State {
@@ -75,7 +86,29 @@ impl Compiler {
                 waiting: Vec::new(),
             }),
             finished: Condvar::new(),
+            cache_directory: OnceLock::new(),
+            cache: OnceLock::new(),
         }
+    }
+
+    /// Has the shaders that are compiled from now on kept in `directory`.
+    pub(super) fn set_cache_directory(&self, directory: PathBuf) {
+        let kept_in = self.cache_directory.get_or_init(|| directory.clone());
+        if *kept_in != directory {
+            log::warn!("compiled shaders are already kept in {kept_in:?}");
+        }
+    }
+
+    fn cache(&self) -> Option<&ShaderCache> {
+        let directory = self.cache_directory.get()?;
+        let open = || {
+            ShaderCache::open(directory)
+                .inspect_err(|error| {
+                    log::warn!("can't keep compiled shaders in {directory:?}: {error:#}");
+                })
+                .ok()
+        };
+        self.cache.get_or_init(open).as_ref()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -170,21 +203,28 @@ impl Compiler {
     }
 
     fn work(&self) {
-        let library = ShaderLibrary::load().map_err(|error| format!("{error:#}"));
+        let library = LazyCell::new(|| ShaderLibrary::load().map_err(|error| format!("{error:#}")));
+        let compile = |shader: &Translated| match &*library {
+            Ok(library) => library.compile(shader),
+            Err(error) => Err(anyhow::anyhow!("{error}")),
+        };
         let mut state = self.state();
         while let Some((program, shader)) = state.queue.pop_front() {
             drop(state);
             let started = Instant::now();
             let compiled = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                let library = library
-                    .as_ref()
-                    .map_err(|error| anyhow::anyhow!("{error}"))?;
-                compile(library, shader.source, program.entry_points)
+                translate(shader.source, program.entry_points)?
+                    .iter()
+                    .map(|shader| match self.cache() {
+                        Some(cache) => cache.bytecode(shader, || compile(shader)),
+                        None => compile(shader),
+                    })
+                    .collect::<Result<Bytecode>>()
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("the translation panicked")))
             .map_err(|error| format!("{}: {:?}: {error:#}", shader.label, program.entry_points));
             log::debug!(
-                "compiled the effect shader {} {:?} in {:?}",
+                "prepared the effect shader {} {:?} in {:?}",
                 shader.label,
                 program.entry_points,
                 started.elapsed()
@@ -232,9 +272,14 @@ struct ShaderLibrary {
 impl ShaderLibrary {
     fn load() -> Result<Self> {
         // SAFETY: the name is a valid string, and the search is limited to the system's folder.
-        let module =
-            unsafe { LoadLibraryExW(w!("d3dcompiler_47.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
-                .context("loading d3dcompiler_47.dll")?;
+        let module = unsafe {
+            LoadLibraryExW(
+                &HSTRING::from(COMPILER_LIBRARY),
+                None,
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }
+        .context("loading d3dcompiler_47.dll")?;
         // SAFETY: the module was just loaded and the name is a valid string.
         let Some(compile) = (unsafe { GetProcAddress(module, s!("D3DCompile")) }) else {
             // SAFETY: nothing from the module is in use.
@@ -250,21 +295,21 @@ impl ShaderLibrary {
         })
     }
 
-    fn compile(&self, hlsl: &str, entry_point: &str, target: PCSTR) -> Result<Vec<u8>> {
-        let entry_point = CString::new(entry_point)?;
+    fn compile(&self, shader: &Translated) -> Result<Vec<u8>> {
+        let entry_point = CString::new(shader.entry_point.as_str())?;
         let mut code = None;
         let mut errors = None;
         // SAFETY: the strings and output slots outlive the call, and null means no name, defines or includes.
         let result = unsafe {
             (self.compile)(
-                hlsl.as_ptr().cast(),
-                hlsl.len(),
+                shader.hlsl.as_ptr().cast(),
+                shader.hlsl.len(),
                 PCSTR::null(),
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 PCSTR(entry_point.as_ptr().cast()),
-                target,
-                0,
+                PCSTR(shader.target.as_ptr().cast()),
+                COMPILE_FLAGS,
                 0,
                 &mut code,
                 &mut errors,
@@ -296,21 +341,12 @@ fn blob_bytes(blob: &ID3DBlob) -> Vec<u8> {
     .to_vec()
 }
 
-fn compile(
-    library: &ShaderLibrary,
-    source: &str,
-    entry_points: EffectEntryPoints,
-) -> Result<Bytecode> {
-    translate(source, entry_points)?
-        .iter()
-        .map(|shader| library.compile(&shader.hlsl, &shader.entry_point, shader.target))
-        .collect()
-}
-
-struct Translated {
-    hlsl: String,
-    entry_point: String,
-    target: PCSTR,
+/// What Direct3D's compiler gets.
+#[derive(Hash)]
+pub(super) struct Translated {
+    pub(super) hlsl: String,
+    pub(super) entry_point: String,
+    pub(super) target: &'static CStr,
 }
 
 fn translate(source: &str, entry_points: EffectEntryPoints) -> Result<Vec<Translated>> {
@@ -344,15 +380,15 @@ fn translate(source: &str, entry_points: EffectEntryPoints) -> Result<Vec<Transl
             let next = hlsl::FragmentEntryPoint::new(&module, fragment)
                 .with_context(|| format!("no fragment entry point {fragment}"))?;
             Ok(vec![
-                write(naga::ShaderStage::Vertex, vertex, Some(&next), s!("vs_5_0"))?,
-                write(naga::ShaderStage::Fragment, fragment, None, s!("ps_5_0"))?,
+                write(naga::ShaderStage::Vertex, vertex, Some(&next), c"vs_5_0")?,
+                write(naga::ShaderStage::Fragment, fragment, None, c"ps_5_0")?,
             ])
         }
         EffectEntryPoints::Compute(entry) => Ok(vec![write(
             naga::ShaderStage::Compute,
             entry,
             None,
-            s!("cs_5_0"),
+            c"cs_5_0",
         )?]),
     }
 }
@@ -445,7 +481,7 @@ fn declare_for_shader_model_5(hlsl: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::shader_cache::tests::TestDirectory, *};
 
     const SOURCE: &str = "
         @group(0) @binding(0) var source: texture_2d<f32>;
@@ -483,6 +519,8 @@ mod tests {
     fn resources_get_the_registers_that_the_renderer_binds() -> Result<()> {
         let draw = translate(SOURCE, DRAW)?;
         let compute = translate(SOURCE, EffectEntryPoints::Compute("store"))?;
+        assert_eq!((draw.len(), compute.len()), (2, 1));
+        let library = ShaderLibrary::load()?;
         for shader in draw.iter().chain(&compute) {
             let declarations: Vec<&str> = shader
                 .hlsl
@@ -500,13 +538,8 @@ mod tests {
                     "RWTexture2D<float4> target_texture : register(u0);",
                 ]
             );
+            library.compile(shader)?;
         }
-        let library = ShaderLibrary::load()?;
-        assert_eq!(compile(&library, SOURCE, DRAW)?.len(), 2);
-        assert_eq!(
-            compile(&library, SOURCE, EffectEntryPoints::Compute("store"))?.len(),
-            1
-        );
         Ok(())
     }
 
@@ -606,5 +639,36 @@ mod tests {
         for (program, shader) in &programs {
             assert!(compiler.wait(*program, shader).is_ok());
         }
+    }
+
+    #[test]
+    fn a_kept_program_is_not_compiled_again() -> Result<()> {
+        let directory = TestDirectory::new("kept-program")?;
+        let shader = EffectShader {
+            label: "kept",
+            source: SOURCE,
+            half_source: None,
+        };
+        let compiled = || {
+            let compiler: &'static Compiler = Box::leak(Box::new(Compiler::new()));
+            compiler.set_cache_directory(directory.to_owned());
+            let compiled = compiler.wait(Program::new(&shader, DRAW), &shader);
+            compiled.as_ref().clone().unwrap()
+        };
+        let first = compiled();
+        assert_eq!(compiled(), first);
+
+        // Nothing but the cache can return this.
+        let cache = ShaderCache::open(&directory)?;
+        let kept: Bytecode = translate(SOURCE, DRAW)?
+            .iter()
+            .map(|shader| {
+                std::fs::remove_file(directory.join(cache.file_name(shader)))?;
+                cache.bytecode(shader, || Ok(shader.entry_point.clone().into_bytes()))
+            })
+            .collect::<Result<_>>()?;
+        assert_ne!(kept, first);
+        assert_eq!(compiled(), kept);
+        Ok(())
     }
 }

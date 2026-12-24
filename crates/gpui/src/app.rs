@@ -2374,6 +2374,16 @@ impl App {
         self.platform.set_app_identity(identifier, name);
     }
 
+    /// Keeps compiled effect shaders in this directory between runs, only used on Windows for now.
+    ///
+    /// Compiling them can take seconds, during which windows are drawn without
+    /// backdrop effects. Call this once, early in startup, before opening
+    /// windows. The directory is created if it is missing. It has to be in the
+    /// user's local application data and be used for nothing else.
+    pub fn set_shader_cache_directory(&self, directory: impl Into<PathBuf>) {
+        self.platform.set_shader_cache_directory(directory.into());
+    }
+
     /// Posts a notification to the operating system's notification center.
     ///
     /// Posting a notification whose [`SystemNotification::tag`] matches an
