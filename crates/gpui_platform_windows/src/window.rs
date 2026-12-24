@@ -1006,11 +1006,7 @@ impl WindowResources {
                     .filter(|window| window.can_activate() && !window.is_popup())
                     .map(|window| window.hwnd)
             }
-            WindowKind::Dialog => {
-                // SAFETY: GetActiveWindow only queries the calling UI thread.
-                let hwnd = unsafe { GetActiveWindow() };
-                (!hwnd.is_invalid()).then_some(hwnd)
-            }
+            WindowKind::Dialog => self.registry.dialog_owner().map(|window| window.hwnd),
         };
         let hide_title_bar = params
             .titlebar
@@ -4282,6 +4278,103 @@ pub(crate) mod tests {
                         DestroyWindow(open)?;
                         anyhow::ensure!(IsWindowEnabled(owner).as_bool());
                         anyhow::ensure!(target() == Some(owner));
+                    }
+                }
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn dialogs_outlive_the_pop_up_that_opened_them() -> anyhow::Result<()> {
+        use super::{
+            GW_OWNER, GetWindow, IsWindow, IsWindowEnabled, SW_SHOWNA, SetActiveWindow, ShowWindow,
+        };
+        use crate::dialog::show_dialog;
+        use gpui::{AppContext, Empty, Platform, WindowBounds, WindowKind, WindowOptions};
+        use std::rc::Rc;
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, main, _| {
+                // SAFETY: The window belongs to this thread on a private desktop.
+                let _ = unsafe { ShowWindow(main, SW_SHOWNA) };
+                for close_in_same_update in [false, true] {
+                    let popup = open_on_private_desktop(cx, WindowKind::PopUp).await?;
+                    // SAFETY: As above.
+                    let _ = unsafe { SetActiveWindow(popup) };
+                    let handle = platform.window_for_test(popup).unwrap().handle;
+                    anyhow::ensure!(platform.active_window() == Some(handle));
+
+                    let (native, dialog) = handle.update(cx, |_, window, cx| {
+                        let owner = platform.dialog_owner();
+                        let native = show_dialog(owner, cx.foreground_executor(), |_| Ok(()));
+                        let options = WindowOptions {
+                            show: false,
+                            kind: WindowKind::Dialog,
+                            ..Default::default()
+                        };
+                        let dialog = cx.open_window(options, |_, cx| cx.new(|_| Empty));
+                        if close_in_same_update {
+                            window.remove_window();
+                        }
+                        (native, dialog)
+                    })?;
+                    let dialog = dialog.await?;
+                    if !close_in_same_update {
+                        handle.update(cx, |_, window, _| window.remove_window())?;
+                    }
+                    // SAFETY: IsWindow accepts any handle.
+                    while unsafe { IsWindow(Some(popup)) }.as_bool() {
+                        cx.foreground_executor().spawn(async {}).await;
+                    }
+
+                    let hwnd = dialog
+                        .update(cx, |_, window, _| window_hwnd(window))
+                        .context("the dialog closed with the pop-up")?;
+                    // SAFETY: Both windows belong to this thread and are open.
+                    unsafe {
+                        anyhow::ensure!(GetWindow(hwnd, GW_OWNER)? == main);
+                        anyhow::ensure!(!IsWindowEnabled(main).as_bool());
+                    }
+                    native
+                        .await
+                        .context("the native dialog closed with the pop-up")??;
+
+                    // The dialog above is hidden, but it keeps the window behind the pop-up
+                    // disabled.
+                    let popup = open_on_private_desktop(cx, WindowKind::PopUp).await?;
+                    let front = open_on_private_desktop(cx, WindowKind::Normal).await?;
+                    let cloak = 1i32;
+                    // SAFETY: The windows belong to this thread and `cloak` outlives the call.
+                    unsafe {
+                        DwmSetWindowAttribute(
+                            front,
+                            DWMWA_CLOAK,
+                            (&raw const cloak).cast(),
+                            size_of_val(&cloak) as u32,
+                        )?;
+                        let _ = SetActiveWindow(popup);
+                    }
+                    let owner = platform.dialog_owner();
+                    let main_owner = platform.window_for_test(main).unwrap().dialog_owner.clone();
+                    anyhow::ensure!(owner.is_some_and(|owner| Rc::ptr_eq(&owner, &main_owner)));
+
+                    dialog.update(cx, |_, window, _| window.remove_window())?;
+                    for hwnd in [popup, front] {
+                        let handle = platform.window_for_test(hwnd).unwrap().handle;
+                        handle.update(cx, |_, window, _| window.remove_window())?;
+                    }
+                    for hwnd in [hwnd, popup, front] {
+                        // SAFETY: As above.
+                        while unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                            cx.foreground_executor().spawn(async {}).await;
+                        }
                     }
                 }
                 Ok(())

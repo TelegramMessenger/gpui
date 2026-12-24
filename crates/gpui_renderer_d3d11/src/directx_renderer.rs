@@ -731,6 +731,7 @@ impl D3D11Renderer {
                 .log_err();
         }
 
+        self.skip_draws = true;
         self.effects.release();
         self.resources.take();
         self.direct_composition.take();
@@ -773,7 +774,6 @@ impl D3D11Renderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
-        self.skip_draws = true;
         self.damage.reset();
         self.presented = None;
         Ok(())
@@ -1657,8 +1657,9 @@ impl D3D11Renderer {
     }
 
     /// Resumes drawing after the scene has been rebuilt with the recovered device.
+    /// Drawing stays paused if the recovery failed.
     pub fn mark_drawable(&mut self) {
-        self.skip_draws = false;
+        self.skip_draws = self.resources.is_none();
     }
 }
 
@@ -2754,6 +2755,31 @@ mod tests {
             height: DevicePixels(height),
         })?;
         Ok(renderer)
+    }
+
+    #[test]
+    fn a_failed_recovery_requests_another_one() -> Result<()> {
+        let session = crate::D3D11Session::new(true)?;
+        let mut renderer = test_renderer(4, 4)?;
+        let offscreen = renderer.target;
+        // A swap chain can't be created without a window.
+        renderer.target = RenderTargetKind::Window {
+            hwnd: HWND::default(),
+            disable_direct_composition: true,
+        };
+        session.recover_renderer(&mut renderer);
+        assert!(session.invalidate_devices.swap(false, Ordering::AcqRel));
+        let scene = Scene::default();
+        assert!(renderer.render(&scene, TEST_CLEAR_COLOR).is_err());
+        renderer.mark_drawable();
+        renderer.draw(&scene, WindowBackgroundAppearance::Opaque)?;
+
+        renderer.target = offscreen;
+        session.recover_renderer(&mut renderer);
+        assert!(!session.invalidate_devices.load(Ordering::Acquire));
+        renderer.render(&scene, TEST_CLEAR_COLOR)?;
+        assert_eq!((renderer.width, renderer.height), (4, 4));
+        Ok(())
     }
 
     fn scaled_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
