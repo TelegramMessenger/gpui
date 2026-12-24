@@ -226,7 +226,12 @@ mod initial_state {
     }
 
     #[test(window_manager)]
-    async fn hidden_window_opens_in_the_state_requested_before(cx: &mut AsyncApp) {
+    async fn hidden_window_opens_in_the_state_requested_before(cx: &mut AsyncApp) -> Completion {
+        if cx.update(|cx| cx.compositor_name() == "Wayland") {
+            return Completion::ignored_with(
+                "Only X11 window managers ignore the state of a hidden window",
+            );
+        }
         let window = open_hidden(window_options(), cx).await;
         let requested = window
             .update(cx, |_, window, _| {
@@ -244,6 +249,7 @@ mod initial_state {
             cx,
         )
         .await;
+        Completion::Completed
     }
 
     #[test(window_manager)]
