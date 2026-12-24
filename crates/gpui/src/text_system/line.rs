@@ -109,6 +109,17 @@ impl ShapedLine {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
+        if has_split_underlines(&self.decoration_runs) {
+            return self.layout.paint(
+                origin,
+                line_height,
+                align,
+                align_width,
+                &self.decoration_runs,
+                window,
+                cx,
+            );
+        }
         self.paint_with_underline_handler(
             origin,
             line_height,
@@ -402,11 +413,11 @@ impl LineLayout {
         window: &mut Window,
         _cx: &mut App,
     ) -> Result<()> {
-        paint_line(
+        paint_line_with_underlines(
             self.placement(origin, line_height, align, align_width),
             decoration_runs,
             window,
-            &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
+            None,
         )
     }
 
@@ -470,6 +481,26 @@ impl WrappedLine {
 
     /// Paint this line of text to the window.
     pub fn paint(
+        &self,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        bounds: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
+        if has_split_underlines(&self.decoration_runs) {
+            return paint_line_with_underlines(
+                self.placement(origin, line_height, align, bounds),
+                &self.decoration_runs,
+                window,
+                None,
+            );
+        }
+        self.paint_with_default_underline_handler(origin, line_height, align, bounds, window, cx)
+    }
+
+    fn paint_with_default_underline_handler(
         &self,
         origin: Point<Pixels>,
         line_height: Pixels,
@@ -540,18 +571,38 @@ impl DecorationCursor {
     }
 }
 
+fn has_split_underlines(runs: &[DecorationRun]) -> bool {
+    runs.len() > 1 && runs.iter().any(|run| run.underline.is_some())
+}
+
+type UnderlineHandler<'a> =
+    dyn FnMut(Range<usize>, Point<Pixels>, Pixels, &UnderlineStyle, &mut Window) + 'a;
+
 fn paint_line(
     line: PlacedLine<'_>,
     decoration_runs: &[DecorationRun],
     window: &mut Window,
-    paint_underline: &mut dyn FnMut(
-        Range<usize>,
-        Point<Pixels>,
-        Pixels,
-        &UnderlineStyle,
-        &mut Window,
-    ),
+    paint_underline: &mut UnderlineHandler<'_>,
 ) -> Result<()> {
+    paint_line_with_underlines(line, decoration_runs, window, Some(paint_underline))
+}
+
+fn paint_line_with_underlines(
+    line: PlacedLine<'_>,
+    decoration_runs: &[DecorationRun],
+    window: &mut Window,
+    mut underline_handler: Option<&mut UnderlineHandler<'_>>,
+) -> Result<()> {
+    let track_underline_ranges = underline_handler.is_some();
+    let mut paint_underline =
+        |range, origin, width, style: &UnderlineStyle, window: &mut Window| {
+            if let Some(handler) = &mut underline_handler {
+                handler(range, origin, width, style, window);
+            } else {
+                window.paint_underline(origin, width, style);
+            }
+        };
+
     window.invalidator.debug_assert_paint();
     window.paint_layer(|window| {
         let layout = line.layout;
@@ -604,6 +655,12 @@ fn paint_line(
                     if !active.contains(&glyph.index) {
                         let glyph_x = placed.glyph_x(glyph);
                         let mut finished_underline = None;
+                        if !track_underline_ranges
+                            && let Some((_, _, range)) = &mut current_underline
+                        {
+                            range.start = range.start.min(glyph.index);
+                            range.end = range.end.max(glyph.index);
+                        }
                         let mut finished_strikethrough = None;
                         let (range, style_run) = decorations.seek(decoration_runs, glyph.index);
                         active = range;

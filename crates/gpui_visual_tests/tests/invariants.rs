@@ -5,10 +5,14 @@
 //! On a mismatch, the two images and a difference image are written to the test's temporary
 //! directory, which the failure message names.
 
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 use anyhow::Result;
-use gpui::{point, px};
+use gpui::{
+    AppContext as _, Context, Font, FontFallbacks, IntoElement, Render, StrikethroughStyle,
+    Styled as _, TestAppContext, TextAlign, TextRun, UnderlineStyle, Window, black, canvas, font,
+    point, px, size,
+};
 use gpui_visual_tests::{
     Backdrop, RenderOptions, ScaleFactor, SceneRenderer, SceneSpec, Variant, ViewCaching,
     atlas_filler, catalog,
@@ -140,6 +144,143 @@ fn filling_the_atlas_does_not_change_later_frames() -> Result<()> {
         mismatches.extend(compare(name, "after_filling_atlas", before, after, 0));
     }
     report(mismatches)
+}
+
+struct DecoratedText {
+    runs: Vec<TextRun>,
+    wrapped: bool,
+}
+
+impl Render for DecoratedText {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let runs = self.runs.clone();
+        let wrapped = self.wrapped;
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                let origin = point(px(6.4), px(5.));
+                let line_height = px(32.);
+                if wrapped {
+                    let lines = window
+                        .text_system()
+                        .shape_text("AאבB".into(), px(24.), &runs, Some(px(90.)), None)
+                        .unwrap();
+                    assert_eq!(lines.len(), 1);
+                    lines[0]
+                        .paint(origin, line_height, TextAlign::Left, None, window, cx)
+                        .unwrap();
+                } else {
+                    let line = window
+                        .text_system()
+                        .shape_line("AאבB".into(), px(24.), &runs, None);
+                    line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                        .unwrap();
+                }
+            },
+        )
+        .size_full()
+    }
+}
+
+#[test]
+fn mixed_script_decorations_match_across_background_run_boundaries() -> Result<()> {
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_platform::current_text_system())
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
+    cx.text_system().add_fonts(vec![
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+        )),
+        Cow::Borrowed(include_bytes!("../fonts/noto/NotoSansHebrew-Regular.ttf")),
+    ])?;
+    let style = TextRun {
+        len: "AאבB".len(),
+        font: Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Hebrew".into()])),
+            ..font("IBM Plex Sans")
+        },
+        color: black(),
+        underline: Some(UnderlineStyle {
+            thickness: px(1.3),
+            wavy: true,
+            color: Some(gpui::rgb(0x0055ff).into()),
+        }),
+        strikethrough: Some(StrikethroughStyle {
+            thickness: px(1.3),
+            color: Some(gpui::red()),
+        }),
+        background_color: None,
+    };
+    let window = cx.open_headless_window(size(px(100.), px(42.)), |_, cx| {
+        cx.new(|_| DecoratedText {
+            runs: vec![style.clone()],
+            wrapped: false,
+        })
+    })?;
+    let split = [
+        TextRun {
+            len: "A".len(),
+            background_color: Some(gpui::red()),
+            ..style.clone()
+        },
+        TextRun {
+            len: "א".len(),
+            background_color: Some(gpui::rgb(0x0055ff).into()),
+            ..style.clone()
+        },
+        TextRun {
+            len: "בB".len(),
+            ..style.clone()
+        },
+    ];
+
+    for scale in [1., 1.25, 1.5, 2.] {
+        cx.platform()
+            .window(window.into())
+            .unwrap()
+            .simulate_scale_factor_change(scale);
+        let mut render = |runs: Vec<TextRun>, wrapped| {
+            window.update(&mut cx, |view, _, cx| {
+                view.runs = runs;
+                view.wrapped = wrapped;
+                cx.notify();
+            })?;
+            cx.update_window(window.into(), |_, window, cx| {
+                assert_eq!(window.scale_factor(), scale);
+                window.draw(cx).clear(cx);
+                window
+                    .painted_underlines()
+                    .into_iter()
+                    .map(|stroke| {
+                        (
+                            stroke.order,
+                            stroke.wave_thickness,
+                            stroke.bounds,
+                            stroke.content_mask,
+                            stroke.color,
+                            stroke.thickness,
+                            stroke.wavy,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        for wrapped in [false, true] {
+            let whole_strokes = render(vec![style.clone()], wrapped)?;
+            let split_strokes = render(split.to_vec(), wrapped)?;
+            assert_eq!(
+                whole_strokes.len(),
+                2,
+                "reference at {scale}x, wrapped={wrapped}"
+            );
+            assert_eq!(
+                split_strokes, whole_strokes,
+                "primitives at {scale}x, wrapped={wrapped}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn find<'a>(scenes: &'a [SceneSpec], name: &str) -> &'a SceneSpec {

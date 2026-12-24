@@ -633,10 +633,23 @@ impl WindowsWindowInner {
         if self.state.is_fullscreen() {
             return Ok(());
         }
-        let rect = self
+        let mut rect = self
             .state
             .border_offset
             .window_rect_for_frame(frame, thickness);
+        if self.is_resizable
+            && !self.state.is_maximized()
+            && let Some(minimum) = self.state.min_size
+        {
+            let minimum = minimum.to_device_pixels(self.state.scale_factor.get());
+            let border = &self.state.border_offset;
+            rect.right = rect
+                .right
+                .max(rect.left + (minimum.width.0 + border.width_offset.get()));
+            rect.bottom = rect
+                .bottom
+                .max(rect.top + (minimum.height.0 + border.height_offset.get()));
+        }
         let mut placement = self.state.placement()?;
         let style = WINDOW_EX_STYLE(get_window_long(self.hwnd, GWL_EXSTYLE) as _);
         let info = get_monitor_info(self.state.display.get().handle)?;
@@ -1761,6 +1774,7 @@ impl PlatformWindow for WindowsWindow {
 struct A11yState {
     adapter: RefCell<Option<A11yAdapter>>,
     pending_focus: Cell<Option<bool>>,
+    provider_returned: Cell<bool>,
 }
 
 impl A11yState {
@@ -6845,6 +6859,50 @@ pub(crate) mod tests {
         )
     }
 
+    #[test]
+    fn windowed_restore_placement_respects_the_initial_content_minimum() -> anyhow::Result<()> {
+        use gpui::{AppContext, Empty, TitlebarOptions, WindowBounds, WindowOptions};
+
+        let (bounds, viewport, minimum, control_bounds) = inspect_window(
+            WindowBounds::Windowed,
+            Some(TitlebarOptions::default()),
+            async |cx, _, initial| -> anyhow::Result<_> {
+                let minimum = size(px(500.), px(120.));
+                let control_bounds = cx.update(|window, _| window.bounds())?;
+                let window = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(initial)),
+                            window_min_size: Some(minimum),
+                            focus: false,
+                            show: false,
+                            ..Default::default()
+                        },
+                        |_, cx| cx.new(|_| Empty),
+                    )
+                    .await?;
+                Ok(window.update(cx, |_, window, _| {
+                    let scale = window.scale_factor();
+                    (
+                        window.bounds().to_device_pixels(scale),
+                        window.viewport_size().to_device_pixels(scale),
+                        minimum.to_device_pixels(scale),
+                        control_bounds.to_device_pixels(scale),
+                    )
+                })?)
+            },
+        )??;
+
+        assert_eq!(
+            viewport.width, minimum.width,
+            "restored window content width"
+        );
+        assert_eq!(bounds.origin, control_bounds.origin);
+        assert_eq!(bounds.size.height, control_bounds.size.height);
+        assert!(viewport.height >= minimum.height);
+        Ok(())
+    }
+
     fn inspect_window<T: 'static>(
         window_bounds: impl FnOnce(Bounds<gpui::Pixels>) -> gpui::WindowBounds + 'static,
         titlebar: Option<gpui::TitlebarOptions>,
@@ -6853,6 +6911,61 @@ pub(crate) mod tests {
     ) -> anyhow::Result<T> {
         let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
         inspect_window_on(platform, window_bounds, titlebar, inspect)
+    }
+
+    #[test]
+    fn a_destroying_window_does_not_return_a_uia_provider() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::UI::{
+            Accessibility::UiaRootObjectId,
+            WindowsAndMessaging::{DestroyWindow, SendMessageW, WM_GETOBJECT},
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let request_root = move || {
+                    // SAFETY: The HWND belongs to this UI thread and the message carries only values.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_GETOBJECT,
+                            Some(super::WPARAM(0)),
+                            Some(super::LPARAM(UiaRootObjectId as isize)),
+                        )
+                    }
+                    .0
+                };
+                anyhow::ensure!(
+                    request_root() != 0,
+                    "the live HWND did not return a provider"
+                );
+
+                let close_result = Rc::new(super::Cell::new(None));
+                let result = close_result.clone();
+                let close = inner.state.callbacks.close.take();
+                inner.state.callbacks.close.set(Some(Box::new(move || {
+                    result.set(Some(request_root()));
+                    if let Some(close) = close {
+                        close();
+                    }
+                })));
+
+                // SAFETY: The test owns the hidden HWND on this thread.
+                unsafe { DestroyWindow(hwnd)? };
+                anyhow::ensure!(
+                    close_result.get() == Some(0),
+                    "the HWND returned a provider during WM_DESTROY: {:?}",
+                    close_result.get()
+                );
+                Ok(())
+            },
+        )?
     }
 
     fn inspect_window_on<T: 'static>(
