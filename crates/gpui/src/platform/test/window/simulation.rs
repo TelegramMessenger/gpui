@@ -138,6 +138,26 @@ impl TestWindow {
         self.simulate_resize(size);
     }
 
+    /// Moves the pointer without an event, as when the window moves under it.
+    #[cfg(test)]
+    pub(crate) fn place_pointer(&self, position: Point<Pixels>) {
+        self.0.lock().mouse_position = position;
+    }
+
+    /// Maximizes the window without a new size, which backends report as a move.
+    #[cfg(test)]
+    pub(crate) fn maximize_in_place(&self) {
+        let callback = {
+            let mut state = self.0.lock();
+            state.is_maximized = true;
+            state.moved_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback();
+            self.0.lock().moved_callback = Some(callback);
+        }
+    }
+
     /// Changes the window decorations and notifies the application.
     pub fn simulate_decorations_change(&self, decorations: Decorations) {
         let mut lock = self.0.lock();

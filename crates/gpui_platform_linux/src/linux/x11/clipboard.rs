@@ -666,7 +666,7 @@ impl Inner {
         reader: &XContext,
         selection: ClipboardKind,
         target_format: Atom,
-        deadline: Instant,
+        mut deadline: Instant,
     ) -> Result<ClipboardData> {
         let selection = self.atom_of(selection);
         // A clipboard manager may have taken over from the owner that answered before.
@@ -765,6 +765,9 @@ impl Inner {
                     "An unexpected event arrived while reading the clipboard: {:?}",
                     event
                 ),
+            }
+            if using_incr {
+                deadline = Instant::now() + LONG_TIMEOUT_DUR;
             }
         }
         log::info!("Time-out hit while reading the clipboard.");
@@ -1805,6 +1808,12 @@ mod tests {
 
     impl MockX11 {
         fn new() -> Self {
+            Self::with_incr_delay(None)
+        }
+
+        /// With a delay, answers a conversion with an `INCR` transfer whose only segment, `text`,
+        /// comes that late.
+        fn with_incr_delay(incr_delay: Option<Duration>) -> Self {
             let listener = (50..=5000)
                 .find_map(|d| TcpListener::bind(("127.0.0.1", 6000 + d)).ok())
                 .unwrap();
@@ -1822,7 +1831,7 @@ mod tests {
                     let get_property_count = server_get_property_count.clone();
                     let incr_atom = server_incr_atom.clone();
                     std::thread::spawn(move || {
-                        Self::serve(&mut stream, get_property_count, incr_atom)
+                        Self::serve(&mut stream, get_property_count, incr_atom, incr_delay)
                     });
                 }
             });
@@ -1843,6 +1852,7 @@ mod tests {
             stream: &mut TcpStream,
             get_property_count: Arc<AtomicUsize>,
             incr_atom: Arc<AtomicU32>,
+            incr_delay: Option<Duration>,
         ) {
             use std::io::{Read, Write};
             use x11rb::protocol::xproto::*;
@@ -1868,6 +1878,15 @@ mod tests {
             };
             stream.write_all(&setup.serialize()).unwrap();
 
+            let mut requestor_and_property = [0; 8];
+            let property_notify = |sequence: u16, requestor_and_property: [u8; 8]| {
+                let mut event = [0; 32];
+                event[0] = PROPERTY_NOTIFY_EVENT;
+                event[2..4].copy_from_slice(&sequence.to_ne_bytes());
+                event[4..12].copy_from_slice(&requestor_and_property);
+                event
+            };
+
             for sequence in 1u16.. {
                 let mut header = [0; 4];
                 if stream.read_exact(&mut header).is_err() {
@@ -1890,8 +1909,30 @@ mod tests {
                             reply[4..8].copy_from_slice(&1u32.to_ne_bytes());
                             stream.write_all(&reply).unwrap();
                             stream.write_all(&65536u32.to_ne_bytes()).unwrap();
+                            if let Some(delay) = incr_delay {
+                                std::thread::sleep(delay);
+                                let event = property_notify(sequence, requestor_and_property);
+                                stream.write_all(&event).unwrap();
+                            }
                             continue;
                         }
+                        if count == 1 && incr_delay.is_some() {
+                            reply[1] = 8;
+                            reply[4..8].copy_from_slice(&1u32.to_ne_bytes());
+                            reply[8..12].copy_from_slice(&requestor_and_property[4..]);
+                            reply[16..20].copy_from_slice(&4u32.to_ne_bytes());
+                            stream.write_all(&reply).unwrap();
+                            stream.write_all(b"text").unwrap();
+                            let event = property_notify(sequence, requestor_and_property);
+                            stream.write_all(&event).unwrap();
+                            continue;
+                        }
+                    }
+                    CONVERT_SELECTION_REQUEST if incr_delay.is_some() => {
+                        requestor_and_property[..4].copy_from_slice(&body[..4]);
+                        requestor_and_property[4..].copy_from_slice(&body[12..16]);
+                        reply[0] = SELECTION_NOTIFY_EVENT;
+                        reply[8..24].copy_from_slice(&body[..16]);
                     }
                     QUERY_EXTENSION_REQUEST
                     | GET_SELECTION_OWNER_REQUEST
@@ -1938,6 +1979,33 @@ mod tests {
         assert!(using_incr);
         assert!(incr_data.capacity() >= 65536);
         assert_eq!(mock.get_property_count.load(Ordering::Relaxed), 1);
+        drop(clipboard);
+        drop(guard);
+        wait_for_clipboard_handovers();
+    }
+
+    #[test]
+    fn incr_read_outlasts_its_deadline_while_segments_arrive() {
+        let guard = CLIPBOARD_TEST.lock();
+        let mock = MockX11::new();
+        let clipboard = Clipboard::new(&mock.display).unwrap();
+        let owner = MockX11::with_incr_delay(Some(Duration::from_secs(1)));
+        owner
+            .incr_atom
+            .store(clipboard.inner.atoms.INCR, Ordering::Relaxed);
+        let reader = XContext::new(&owner.display).unwrap();
+
+        let data = clipboard
+            .inner
+            .read_single(
+                &reader,
+                ClipboardKind::Standard,
+                clipboard.inner.atoms.UTF8_STRING,
+                Instant::now() + Duration::from_millis(500),
+            )
+            .unwrap();
+
+        assert_eq!(data.bytes, b"text");
         drop(clipboard);
         drop(guard);
         wait_for_clipboard_handovers();

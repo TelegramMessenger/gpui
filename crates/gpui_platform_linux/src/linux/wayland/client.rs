@@ -813,6 +813,9 @@ pub(crate) enum DataSourceKind {
 pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     window: WaylandWindowStatePtr,
+    /// Whether the pointer has left the window since, as it does when the compositor takes it for
+    /// the drag.
+    pointer_left: bool,
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
@@ -1072,7 +1075,11 @@ impl WaylandClientStatePtr {
         source.set_actions(DndAction::Copy);
         data_device.start_drag(Some(&source), surface, None, serial.as_raw());
 
-        state.external_drag = Some(ExternalDrag { source, window });
+        state.external_drag = Some(ExternalDrag {
+            source,
+            window,
+            pointer_left: false,
+        });
         true
     }
 
@@ -3293,6 +3300,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { surface, .. } => {
+                if let Some(external_drag) = &mut state.external_drag {
+                    external_drag.pointer_left = true;
+                }
                 // The gesture can end after the pointer has left the surface it began on.
                 if let Some(position) = state.mouse_location
                     && let Some((target, last_position)) = &mut state.pinch_target
@@ -3371,9 +3381,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             }
             wl_pointer::Event::Button {
                 serial,
+                time,
                 button,
                 state: WEnum::Value(button_state),
-                ..
             } => {
                 // Record presses only. Requests referencing this serial (popup grabs,
                 // interactive moves) are declined when given a release serial.
@@ -3428,7 +3438,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 window.handle().window_id(),
                                 button,
                                 position,
-                                Instant::now(),
+                                time,
                             );
                             let input = PlatformInput::MouseDown(MouseDownEvent {
                                 button,
@@ -3451,8 +3461,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 modifiers: state.modifiers,
                                 click_count: state.click.release_count(button),
                             });
+                            // The button was up before the compositor got the request for this
+                            // drag. Mutter ignores the request then, without a `cancelled` event.
+                            let refused_drag = state
+                                .external_drag
+                                .take_if(|drag| button == MouseButton::Left && !drag.pointer_left);
                             drop(state);
                             window.handle_input(input);
+                            if let Some(ExternalDrag { source, window, .. }) = refused_drag {
+                                source.destroy();
+                                window.handle_input(PlatformInput::FileDrop(FileDropEvent::Ended));
+                            }
                         }
                     }
                     _ => {}
@@ -6286,6 +6305,52 @@ mod tests {
     }
 
     #[test]
+    fn clicks_count_by_when_they_were_made() {
+        use wl_pointer::ButtonState::{Pressed, Released};
+        const BTN_LEFT: u32 = 0x110;
+
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let counts = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let counts = counts.clone();
+            move |input| {
+                if let PlatformInput::MouseDown(event) = input {
+                    counts.borrow_mut().push(event.click_count);
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 30.0,
+                surface_y: 40.0,
+            },
+        );
+        // All of them waited for a slow frame and are handled at once.
+        for time in [1_000, 1_800, 2_100] {
+            for state in [Pressed, Released] {
+                client.send(
+                    &pointer,
+                    wl_pointer::Event::Button {
+                        serial: 2,
+                        time,
+                        button: BTN_LEFT,
+                        state: WEnum::Value(state),
+                    },
+                );
+            }
+        }
+
+        assert_eq!(*counts.borrow(), [1, 1, 2]);
+    }
+
+    #[test]
     fn only_the_window_under_the_pointer_has_the_mouse_position() {
         let client = TestClient::connect();
         let [window, other] = [client.open_window(), client.open_window()];
@@ -6987,6 +7052,94 @@ mod tests {
         client.send_with_data(&second, wl_data_source::Event::DndFinished, &second_kind);
         assert_eq!(ended.get(), 1);
         assert!(client.state().external_drag.is_none());
+    }
+
+    #[test]
+    fn a_drag_ends_when_the_button_was_released_before_it_began() {
+        use wl_pointer::ButtonState::{Pressed, Released};
+        const BTN_LEFT: u32 = 0x110;
+        const DATA_DEVICE_MANAGER: RegistryEvent =
+            RegistryEvent::Global(6, "wl_data_device_manager", 3);
+
+        let client = TestClient::connect_with(&[DATA_DEVICE_MANAGER], &[]);
+        let window = client.open_window();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let events = events.clone();
+            move |input| {
+                match input {
+                    PlatformInput::MouseUp(_) => events.borrow_mut().push("released"),
+                    PlatformInput::FileDrop(FileDropEvent::Ended) => {
+                        events.borrow_mut().push("ended")
+                    }
+                    _ => {}
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        let enter = || {
+            client.send(
+                &pointer,
+                wl_pointer::Event::Enter {
+                    serial: 1,
+                    surface: window.0.surface(),
+                    surface_x: 30.0,
+                    surface_y: 40.0,
+                },
+            )
+        };
+        let button = |state| {
+            client.send(
+                &pointer,
+                wl_pointer::Event::Button {
+                    serial: 2,
+                    time: 0,
+                    button: BTN_LEFT,
+                    state: WEnum::Value(state),
+                },
+            )
+        };
+        let start_drag = || {
+            let paths = FileDragPaths::new([(PathBuf::from("/tmp/file"), false)]);
+            let started = WaylandClientStatePtr(Rc::downgrade(&client.wayland.0))
+                .start_external_drag(&window.0.surface(), &ExternalDragPayload::Files(paths));
+            assert!(started);
+            client
+                .state()
+                .external_drag
+                .as_ref()
+                .expect("a drag")
+                .source
+                .clone()
+        };
+
+        enter();
+        button(Pressed);
+        let refused = start_drag();
+        button(Released);
+        assert_eq!(*events.borrow(), ["released", "ended"]);
+        assert!(client.state().external_drag.is_none());
+        assert!(!refused.is_alive());
+
+        // The compositor takes the pointer for this one. Its target is still busy with the drop
+        // when the next click comes.
+        events.borrow_mut().clear();
+        button(Pressed);
+        let accepted = start_drag();
+        client.send(
+            &pointer,
+            wl_pointer::Event::Leave {
+                serial: 3,
+                surface: window.0.surface(),
+            },
+        );
+        enter();
+        button(Pressed);
+        button(Released);
+        assert_eq!(*events.borrow(), ["released"]);
+        assert!(client.state().external_drag.is_some());
+        assert!(accepted.is_alive());
     }
 
     #[test]

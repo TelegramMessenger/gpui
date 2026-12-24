@@ -131,6 +131,28 @@ fn request_frame_callback_can_register_window_callbacks() {
 }
 
 #[test]
+fn a_closed_window_leaves_the_accessibility_tree_while_one_opened_from_it_is_open() {
+    let client = TestClient::connect();
+    let first = client.open_window();
+    first.a11y_init(gpui::A11yCallbacks {
+        activation: Box::new(|| None),
+        action: Box::new(|_| {}),
+        deactivation: Box::new(|| {}),
+    });
+    let second = client.open_window_of_kind(WindowKind::Normal, Some(&first));
+    let is_accessible = |window: &WaylandWindowStatePtr| {
+        let state = window.state.borrow();
+        state.accesskit_adapter.is_some()
+    };
+    assert!(is_accessible(&first.0));
+
+    drop(first);
+
+    let first = second.borrow().parent.clone().expect("the closed window");
+    assert!(!is_accessible(&first));
+}
+
+#[test]
 fn window_controls_appearance_callback_can_register_window_callbacks() {
     let client = TestClient::connect();
     let window = Rc::new(client.open_window());

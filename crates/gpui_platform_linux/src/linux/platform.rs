@@ -8,12 +8,7 @@ use std::{
     sync::Arc,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use std::{
-    ffi::OsString,
-    fs::File,
-    os::fd::AsFd,
-    time::{Duration, Instant},
-};
+use std::{ffi::OsString, fs::File, os::fd::AsFd, time::Duration};
 #[cfg(feature = "wayland")]
 use std::{io::Read as _, os::fd::AsRawFd};
 
@@ -861,8 +856,7 @@ impl Platform for LinuxPlatform {
         let appearance = self.window_appearance();
         let connection = self.connection.borrow();
         let window = connection.open_window(handle, options, appearance)?;
-        if connection.is_headless() {
-            // Headless windows open in the requested state.
+        if connection.opens_windows_in_requested_state() {
             return Ok(window);
         }
         drop(connection);
@@ -1413,22 +1407,25 @@ struct MousePress {
     window: WindowId,
     button: MouseButton,
     position: Point<Pixels>,
-    time: Instant,
+    time: u32,
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 impl ClickState {
+    /// `time` is when the display server saw the press, in milliseconds that wrap around. A slow
+    /// frame can delay the event itself.
     pub(super) fn press(
         &mut self,
         window: WindowId,
         button: MouseButton,
         position: Point<Pixels>,
-        time: Instant,
+        time: u32,
     ) -> usize {
         if self.last_press.as_ref().is_some_and(|last| {
+            let elapsed = Duration::from_millis(time.wrapping_sub(last.time).into());
             last.window == window
                 && last.button == button
-                && time.duration_since(last.time) < DOUBLE_CLICK_INTERVAL
+                && elapsed < DOUBLE_CLICK_INTERVAL
                 && is_within_click_distance(last.position, position)
         }) {
             self.current_count += 1;
@@ -1854,6 +1851,30 @@ fn ascii_symbol_from_layouts(state: &State, keycode: Keycode) -> Option<char> {
         .map(char::from)
 }
 
+/// Returns the Latin letter of a letter key that types a symbol in a layout without Latin letters,
+/// such as `w` for the `'` key of a Hebrew keyboard. Windows names these keys the same way.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn latin_letter_of_symbol_key(state: &State, keycode: Keycode) -> Option<char> {
+    let keymap = state.get_keymap();
+    let letter = |keycode, layout| match keymap.key_get_syms_by_level(keycode, layout, 0) {
+        [keysym] => keysym.key_char().filter(char::is_ascii_alphabetic),
+        _ => None,
+    };
+    let has_letters = |layout| {
+        (24..=33)
+            .chain(38..=46)
+            .chain(52..=58)
+            .any(|keycode| letter(Keycode::new(keycode), layout).is_some())
+    };
+    if has_letters(state.key_get_layout(keycode)) {
+        return None;
+    }
+    match (0..keymap.num_layouts()).find(|layout| has_letters(*layout)) {
+        Some(layout) => letter(keycode, layout),
+        None => guess_ascii(keycode, false).filter(char::is_ascii_alphabetic),
+    }
+}
+
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn keystroke_from_xkb(
     state: &State,
@@ -1999,6 +2020,12 @@ pub(super) fn keystroke_from_xkb(
                 }
             }
         }
+    };
+    let key = match key.as_bytes() {
+        [symbol] if modifiers.control && symbol.is_ascii_punctuation() => {
+            latin_letter_of_symbol_key(state, keycode).map_or(key, String::from)
+        }
+        _ => key,
     };
 
     if modifiers.shift {
@@ -2725,10 +2752,9 @@ mod tests {
         let a = WindowId::from(1);
         let b = WindowId::from(2);
         let position = Point::new(px(20.), px(40.));
-        let now = Instant::now();
 
         let counts =
-            [a, b, b, a, a, a].map(|window| clicks.press(window, MouseButton::Left, position, now));
+            [a, b, b, a, a, a].map(|window| clicks.press(window, MouseButton::Left, position, 0));
         assert_eq!(counts, [1, 1, 2, 1, 2, 3]);
     }
 
@@ -2739,13 +2765,16 @@ mod tests {
         let window = WindowId::from(1);
         let here = Point::new(px(20.), px(40.));
         let there = Point::new(px(60.), px(40.));
-        let now = Instant::now();
 
-        assert_eq!(clicks.press(window, MouseButton::Left, here, now), 1);
-        assert_eq!(clicks.press(window, MouseButton::Right, here, now), 1);
-        assert_eq!(clicks.press(window, MouseButton::Right, there, now), 1);
-        let later = now + DOUBLE_CLICK_INTERVAL;
-        assert_eq!(clicks.press(window, MouseButton::Right, there, later), 1);
+        // The timestamps wrap around between the presses.
+        let start = u32::MAX - 100;
+        assert_eq!(clicks.press(window, MouseButton::Left, here, start), 1);
+        assert_eq!(clicks.press(window, MouseButton::Right, here, start), 1);
+        assert_eq!(clicks.press(window, MouseButton::Right, there, start), 1);
+        let in_time = start.wrapping_add(399);
+        assert_eq!(clicks.press(window, MouseButton::Right, there, in_time), 2);
+        let late = in_time + 400;
+        assert_eq!(clicks.press(window, MouseButton::Right, there, late), 1);
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]

@@ -161,6 +161,15 @@ impl DisplayConnection {
         )
     }
 
+    /// Whether `open_window` already asks for a maximized or fullscreen window.
+    pub(crate) fn opens_windows_in_requested_state(&self) -> bool {
+        match self {
+            #[cfg(feature = "x11")]
+            Self::X11(_) => false,
+            _ => true,
+        }
+    }
+
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
         dispatch!(self, connection => connection.active_window(), headless => None)
     }

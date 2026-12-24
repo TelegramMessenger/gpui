@@ -162,6 +162,7 @@ impl Rasterizer {
                         &self.scratch_outline,
                         &mut self.zeno_scratch,
                         subpixel_offset,
+                        params.subpixel_rendering,
                     );
                     let bounds = placement_to_bounds(placement);
                     if !bounds.is_zero() {
@@ -195,6 +196,15 @@ impl Rasterizer {
             anyhow::bail!("glyph bounds are empty");
         }
 
+        // The bounds can come from a cache, and another glyph can be the last one measured.
+        if !matches!(
+            &self.pending_glyph,
+            PendingGlyph::Outline(key) | PendingGlyph::Image(key) if key == params
+        ) {
+            self.raster_bounds(params)?;
+        }
+
+        let bitmap_size = glyph_bounds.size;
         let subpixel_offset = subpixel_offset(params);
         let (content, source, mut data) = match &self.pending_glyph {
             PendingGlyph::Outline(key) if key == params => {
@@ -204,11 +214,14 @@ impl Rasterizer {
                 } else {
                     Format::Alpha
                 };
+                let left = glyph_bounds.origin.x.0;
+                let bottom = glyph_bounds.origin.y.0 + bitmap_size.height.0;
                 let mut data = Vec::new();
                 Mask::with_scratch(self.scratch_outline.path(), &mut self.zeno_scratch)
                     .format(format)
                     .origin(Origin::BottomLeft)
-                    .offset(subpixel_offset)
+                    .size(bitmap_size.width.0 as u32, bitmap_size.height.0 as u32)
+                    .offset(Vector::new(-left as f32, bottom as f32))
                     .render_offset(subpixel_offset)
                     .inspect(|fmt, w, h| {
                         data.resize(fmt.buffer_size(w, h), 0);
@@ -229,22 +242,9 @@ impl Rasterizer {
                     std::mem::take(&mut self.scratch_image.data),
                 )
             }
-            _ => {
-                self.pending_glyph = PendingGlyph::None;
-                let glyph_id: u16 = params.glyph_id.0.try_into()?;
-                self.scratch_image.clear();
-                if !self.render_glyph_image_into(params, glyph_id, subpixel_offset)? {
-                    anyhow::bail!("no glyph image for nonempty raster bounds");
-                }
-                (
-                    self.scratch_image.content,
-                    self.scratch_image.source,
-                    std::mem::take(&mut self.scratch_image.data),
-                )
-            }
+            _ => anyhow::bail!("no glyph image for nonempty raster bounds"),
         };
 
-        let bitmap_size = glyph_bounds.size;
         match content {
             swash::scale::image::Content::Color | swash::scale::image::Content::SubpixelMask => {
                 // Convert from RGBA to BGRA. Swash blends color layers into premultiplied pixels.
@@ -279,6 +279,7 @@ impl Rasterizer {
         }
     }
 
+    /// Draws an emoji into `scratch_image`. [`Self::rasterize_glyph`] draws the other glyphs.
     fn render_glyph_image_into(
         &mut self,
         params: &RenderGlyphParams,
@@ -289,30 +290,28 @@ impl Rasterizer {
         let font_ref = raster_font.font.as_swash();
         let pixel_size = f32::from(params.font_size);
 
-        if params.is_emoji {
-            // Emoji lie on whole pixels, so there is no subpixel offset.
-            let image = paint_graph::render(
-                raster_font.font.data(),
-                raster_font.font.as_peniko().index,
-                &raster_font.coords,
-                glyph_id,
-                pixel_size * params.scale_factor,
-            );
-            // A glyph that can't be drawn gets its plain outline below.
-            if let Some(Some(image)) = image.log_err() {
-                self.scratch_image = image;
-                return Ok(true);
-            }
-            // Swash would draw the same bitmap below, but takes much longer to scale it.
-            if self.color_bitmaps.render_into(
-                &mut self.scale_context,
-                font_ref,
-                glyph_id,
-                pixel_size * params.scale_factor,
-                &mut self.scratch_image,
-            ) {
-                return Ok(true);
-            }
+        // Emoji lie on whole pixels, so there is no subpixel offset.
+        let image = paint_graph::render(
+            raster_font.font.data(),
+            raster_font.font.as_peniko().index,
+            &raster_font.coords,
+            glyph_id,
+            pixel_size * params.scale_factor,
+        );
+        // A glyph that can't be drawn gets its plain outline below.
+        if let Some(Some(image)) = image.log_err() {
+            self.scratch_image = image;
+            return Ok(true);
+        }
+        // Swash would draw the same bitmap below, but takes much longer to scale it.
+        if self.color_bitmaps.render_into(
+            &mut self.scale_context,
+            font_ref,
+            glyph_id,
+            pixel_size * params.scale_factor,
+            &mut self.scratch_image,
+        ) {
+            return Ok(true);
         }
 
         let mut scaler = self
@@ -323,17 +322,11 @@ impl Rasterizer {
             .normalized_coords(&raster_font.coords)
             .build();
 
-        let sources: &[Source] = if params.is_emoji {
-            &[
-                Source::ColorOutline(0),
-                Source::ColorBitmap(StrikeWith::BestFit),
-                Source::Outline,
-            ]
-        } else {
-            &[Source::Bitmap(StrikeWith::ExactSize), Source::Outline]
-        };
-
-        let mut renderer = Render::new(sources);
+        let mut renderer = Render::new(&[
+            Source::ColorOutline(0),
+            Source::ColorBitmap(StrikeWith::BestFit),
+            Source::Outline,
+        ]);
         if params.subpixel_rendering {
             // There seems to be a bug in Swash where the B and R values are swapped.
             renderer
@@ -363,11 +356,24 @@ fn placement_to_bounds(placement: Placement) -> Bounds<DevicePixels> {
     }
 }
 
-/// Computes the exact `zeno::Mask` placement for `outline` with `Origin::BottomLeft`
-/// and `Fill::NonZero` without rasterizing pixels.
+/// How far `Format::subpixel_bgra` moves the outline to each side for the first and last color.
+const SUBPIXEL_COLOR_OFFSET: f32 = 0.3;
+
+/// Computes the `zeno::Mask` placement for `outline` with `Origin::BottomLeft`
+/// and `Fill::NonZero` without rasterizing pixels. Unlike that of `zeno::Mask`, it has room
+/// for the ink of all three colors with `subpixel_rendering`.
 #[inline]
-fn outline_placement(outline: &Outline, scratch: &mut Scratch, offset: Vector) -> Placement {
+fn outline_placement(
+    outline: &Outline,
+    scratch: &mut Scratch,
+    offset: Vector,
+    subpixel_rendering: bool,
+) -> Placement {
     let mut bounds = scratch.bounds(outline.path(), ZenoStyle::default(), None);
+    if subpixel_rendering && bounds.width() > 0. {
+        bounds.min.x -= SUBPIXEL_COLOR_OFFSET;
+        bounds.max.x += SUBPIXEL_COLOR_OFFSET;
+    }
     bounds.min = (bounds.min + offset).floor();
     bounds.max = (bounds.max + offset).ceil();
     let bounds_offset = Vector::new(-bounds.min.x, -bounds.min.y);
@@ -6378,6 +6384,39 @@ mod tests {
                                 });
 
                             let actual_bounds = system.glyph_raster_bounds(&params)?;
+                            if subpixel_rendering && !is_color_font && !expected_bounds.is_zero() {
+                                // Swash cuts off ink of the outer colors, but not of a gray mask.
+                                let (size, pixels) =
+                                    system.rasterize_glyph(&params, actual_bounds)?;
+                                for (color, shift) in [(0, -0.3), (1, 0.), (2, 0.3)] {
+                                    let mask = Render::new(sources)
+                                        .format(Format::Alpha)
+                                        .offset(offset + Vector::new(shift, 0.))
+                                        .render(&mut scaler, glyph_id.0 as u16)
+                                        .context("missing mask")?;
+                                    let mask_bounds = placement_to_bounds(mask.placement);
+                                    let mut mask = mask.data.into_iter();
+                                    for (ix, pixel) in pixels.chunks_exact(4).enumerate() {
+                                        let ix = ix as i32;
+                                        let position = actual_bounds.origin
+                                            + point(
+                                                DevicePixels(ix % size.width.0),
+                                                DevicePixels(ix / size.width.0),
+                                            );
+                                        let expected = if mask_bounds.contains(&position) {
+                                            mask.next().context("the mask is smaller")?
+                                        } else {
+                                            0
+                                        };
+                                        assert!(
+                                            pixel[color].abs_diff(expected) <= 1,
+                                            "{pixel:?} {expected} {params:?}"
+                                        );
+                                    }
+                                    assert_eq!(mask.next(), None, "{params:?}");
+                                }
+                                continue;
+                            }
                             assert_eq!(actual_bounds, expected_bounds, "{params:?}");
 
                             if !actual_bounds.is_zero() {
@@ -6428,6 +6467,38 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn subpixel_glyphs_keep_the_ink_of_every_color() -> Result<()> {
+        let (system, letter) = only_letter(IBM_PLEX, 14.)?;
+        for scale_factor in [1., 1.25, 1.5] {
+            for glyph_id in (0..200).step_by(7).map(GlyphId) {
+                for subpixel_x in 0..SUBPIXEL_VARIANTS_X {
+                    let params = RenderGlyphParams {
+                        glyph_id,
+                        subpixel_variant: point(subpixel_x, 0),
+                        scale_factor,
+                        subpixel_rendering: true,
+                        ..letter
+                    };
+                    if system.glyph_raster_bounds(&params)?.is_zero() {
+                        continue;
+                    }
+                    let (_, pixels) = draw_glyph(&system, &params)?;
+                    let ink = |color: usize| {
+                        let colors = pixels.iter().skip(color).step_by(4);
+                        colors.map(|&value| i32::from(value)).sum::<i32>()
+                    };
+                    let ink = [ink(0), ink(1), ink(2)];
+                    assert!(
+                        ink.iter().all(|color| (color - ink[1]).abs() * 20 < ink[1]),
+                        "{ink:?} {params:?}"
+                    );
                 }
             }
         }

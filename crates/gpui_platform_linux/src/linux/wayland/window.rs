@@ -1060,6 +1060,8 @@ impl Drop for WaylandWindow {
         }
 
         state.renderer.take();
+        // A window that was opened from this one keeps the state alive.
+        state.accesskit_adapter.take();
 
         // Destroy blur first, this has no dependencies.
         if let Some(blur) = &state.kde_blur {
@@ -1157,6 +1159,7 @@ impl WaylandWindow {
         };
         let frame_ping = globals.frame_ping.clone();
         let is_dialog = params.kind == WindowKind::Dialog;
+        let window_bounds = params.window_bounds;
         let this = Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(WaylandWindowState::new(
                 handle,
@@ -1180,6 +1183,14 @@ impl WaylandWindow {
         // The parent ignores input while a dialog is open, so only add one that opened.
         if is_dialog && let Some(parent) = &this.borrow().parent {
             parent.add_child(surface.id(), true);
+        }
+
+        // The compositor answers the first commit with the size for the state asked for by then.
+        // Asked later, the window would first appear in its windowed size.
+        match window_bounds {
+            WindowBounds::Maximized(_) => this.zoom(),
+            WindowBounds::Fullscreen(_) => this.toggle_fullscreen(),
+            WindowBounds::Windowed(_) => {}
         }
 
         // Kick things off

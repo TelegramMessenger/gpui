@@ -143,6 +143,10 @@ impl PlatformTextSystem for BackgroundTextSystem {
         self.loaded().glyph_for_char(font_id, ch)
     }
 
+    fn glyph_raster_size(&self, params: &RenderGlyphParams) -> Pixels {
+        self.loaded().glyph_raster_size(params)
+    }
+
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         self.loaded().glyph_raster_bounds(params)
     }
@@ -222,5 +226,28 @@ mod tests {
         assert!(!background.set_system_rendering_mode(gray));
         background.add_fonts(fonts()).unwrap();
         assert_eq!(background.all_font_names(), immediate.all_font_names());
+    }
+
+    #[test]
+    fn zoomed_text_shares_the_glyphs_of_whole_sizes() {
+        let text_system = BackgroundTextSystem::load_with(|| {
+            let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+            text_system.add_fonts(vec![Cow::Borrowed(PLEX)]).unwrap();
+            text_system
+        });
+        let font_id = text_system.font_id(&gpui::font("IBM Plex Sans")).unwrap();
+        for font_size in [13.6, 14., 14.4] {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id: text_system.glyph_for_char(font_id, 'a').unwrap(),
+                font_size: px(font_size),
+                subpixel_variant: Default::default(),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            assert_eq!(text_system.glyph_raster_size(&params), px(14.));
+        }
     }
 }

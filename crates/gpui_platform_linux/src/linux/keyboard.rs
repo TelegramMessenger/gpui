@@ -337,6 +337,33 @@ mod mapper_tests {
     }
 
     #[test]
+    fn letter_shortcuts_reach_keys_that_type_a_symbol() {
+        for (layouts, group, key_name, expected) in [
+            ("il", 0, "AD01", "ctrl-q"),
+            ("us,il", 1, "AD01", "ctrl-q"),
+            ("us,il", 1, "AD02", "ctrl-w"),
+            ("us,gr", 1, "AD01", "ctrl-q"),
+            ("us,th", 1, "AB01", "ctrl-shift-z"),
+            // The Latin layout decides where the letters are.
+            ("us(dvorak),ru", 1, "AB10", "ctrl-z"),
+            // Keys without a Latin letter, and layouts with their own letters, keep the symbol.
+            ("us,il", 1, "AC11", "ctrl-,"),
+            ("us,ru", 1, "AB10", "ctrl-."),
+            ("us(dvorak)", 0, "AD01", "ctrl-'"),
+            ("fr", 0, "AB07", "ctrl-,"),
+        ] {
+            let expected = parse(expected);
+            let keyboard = Keyboard::new(layouts, "", group);
+            let typed = keyboard.press(key_name, expected.modifiers, false);
+            assert_eq!(
+                (typed.key, typed.modifiers),
+                (expected.key, expected.modifiers),
+                "{layouts} {key_name}"
+            );
+        }
+    }
+
+    #[test]
     fn bindings_match_the_keys_they_name() {
         let us = Keyboard::new("us", "", 0);
         let intl = Keyboard::new("us", "intl", 0);

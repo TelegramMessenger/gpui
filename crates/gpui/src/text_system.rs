@@ -816,7 +816,12 @@ impl TextSystem {
             if let Some(font_id) = lookup_font(font) {
                 Some(font_id)
             } else {
-                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
+                let font_id = self.fallback_font_stack.iter().find_map(|fallback| {
+                    lookup_font(&Font {
+                        family: fallback.family.clone(),
+                        ..font.clone()
+                    })
+                });
                 if let Some(font_id) = font_id {
                     font_ids.with_upgraded(|font_ids| {
                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
@@ -1835,13 +1840,17 @@ pub(crate) mod font_resolution_tests {
             let mut font_ids = text_system.fonts.write();
             font_ids.insert(requested.clone(), missing.clone());
             for fallback in &text_system.fallback_font_stack {
-                font_ids.insert(fallback.clone(), missing.clone());
+                font_ids.insert(fallback.clone().bold().italic(), missing.clone());
             }
-            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(42)));
+            let arial = font("Arial").bold().italic();
+            font_ids.insert(arial, CachedFont::Direct(FontId(42)));
         }
 
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
-        assert_eq!(text_system.get_font_for_id(FontId(42)), Some(font("Arial")));
+        assert_eq!(
+            text_system.get_font_for_id(FontId(42)),
+            Some(font("Arial").bold().italic())
+        );
 
         text_system.fallback_font_stack.clear();
         assert_eq!(text_system.resolve_font(&requested), FontId(42));

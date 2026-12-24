@@ -125,7 +125,7 @@ impl TestClient {
     }
 
     /// Like `open_window`, for example for a popup, which needs a parent.
-    pub(super) fn open_window_of_kind(
+    pub(in crate::linux::wayland) fn open_window_of_kind(
         &self,
         kind: WindowKind,
         parent: Option<&WaylandWindow>,

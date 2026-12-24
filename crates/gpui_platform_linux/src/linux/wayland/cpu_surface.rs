@@ -8,7 +8,8 @@ use std::{
 
 use anyhow::Context as _;
 use gpui::{Bounds, DevicePixels, Scene, Size};
-use gpui_renderer_cpu::{Canvas, CpuRenderer};
+use gpui_renderer_cpu::{Canvas, CpuRenderer, MAX_DAMAGE_REGIONS};
+use smallvec::{SmallVec, smallvec};
 use wayland_client::{
     Proxy,
     protocol::{wl_buffer, wl_shm, wl_surface},
@@ -18,6 +19,9 @@ use super::client::Globals;
 use crate::linux::{CpuSurface, SharedMemory};
 
 const MAX_BUFFERS: usize = 3;
+
+/// Enough for the two frames that a buffer misses when all of them take turns.
+const MAX_STALE_PARTS: usize = 2 * MAX_DAMAGE_REGIONS;
 
 pub(super) struct WaylandCpuSurface {
     globals: Globals,
@@ -49,7 +53,26 @@ struct Buffer {
     proxy: wl_buffer::WlBuffer,
     memory: SharedMemory,
     availability: BufferAvailability,
-    pending: Bounds<DevicePixels>,
+    pending: StaleParts,
+}
+
+/// What changed in a window since a buffer was drawn.
+#[derive(Default)]
+struct StaleParts(SmallVec<[Bounds<DevicePixels>; MAX_STALE_PARTS]>);
+
+impl StaleParts {
+    fn add(&mut self, part: Bounds<DevicePixels>) {
+        if self.0.iter().any(|stale| part.is_contained_within(stale)) {
+            return;
+        }
+        self.0.retain(|stale| !stale.is_contained_within(&part));
+        if self.0.len() == MAX_STALE_PARTS {
+            let all = self.0.drain(..).fold(part, |all, stale| all.union(&stale));
+            self.0.push(all);
+        } else {
+            self.0.push(part);
+        }
+    }
 }
 
 impl Drop for Buffer {
@@ -94,10 +117,10 @@ impl WaylandCpuSurface {
             proxy,
             memory,
             availability,
-            pending: Bounds {
+            pending: StaleParts(smallvec![Bounds {
                 origin: Default::default(),
                 size: self.size,
-            },
+            }]),
         })
     }
 }
@@ -145,7 +168,6 @@ impl CpuSurface for WaylandCpuSurface {
         let changed = renderer.draw(scene, canvas, 1);
         if let Some(latest) = self.presented
             && latest != slot
-            && !pending.is_empty()
         {
             let (previous, next): (&Buffer, &mut Buffer) = if latest < slot {
                 let (before, after) = self.buffers.split_at_mut(slot);
@@ -158,7 +180,7 @@ impl CpuSurface for WaylandCpuSurface {
                 previous.memory.read_pixels(),
                 next.memory.pixels(),
                 width,
-                pending,
+                &pending,
                 &changed,
             );
         }
@@ -168,11 +190,7 @@ impl CpuSurface for WaylandCpuSurface {
                 if index == slot {
                     continue;
                 }
-                buffer.pending = if buffer.pending.is_empty() {
-                    bounds
-                } else {
-                    buffer.pending.union(&bounds)
-                };
+                buffer.pending.add(bounds);
             }
             if self.surface.version() >= 4 {
                 self.surface.damage_buffer(
@@ -200,18 +218,15 @@ impl CpuSurface for WaylandCpuSurface {
     }
 }
 
-/// Copies the portion of `pending` not overwritten by any region in `painted`.
+/// Copies the parts of `pending` not overwritten by any region in `painted`.
 fn copy_unpainted_rows(
     source: &[u32],
     destination: &mut [u32],
     width: usize,
-    pending: Bounds<DevicePixels>,
+    pending: &StaleParts,
     painted: &[gpui_renderer_cpu::DamageRegion],
 ) {
-    if pending.is_empty() {
-        return;
-    }
-    let mut remaining = vec![pending];
+    let mut remaining = pending.0.to_vec();
     let mut next = Vec::new();
     for region in painted {
         if remaining.is_empty() {
@@ -310,10 +325,10 @@ mod tests {
     #[test]
     fn unpainted_copy_skips_pixels_freshly_drawn_this_frame() {
         let source: Vec<u32> = (1..=16).collect();
-        let pending = Bounds {
+        let pending = StaleParts(smallvec![Bounds {
             origin: point(DevicePixels(0), DevicePixels(0)),
             size: size(DevicePixels(4), DevicePixels(4)),
-        };
+        }]);
 
         // Full overwrite copies nothing.
         let mut dest = vec![99; 16];
@@ -321,7 +336,7 @@ mod tests {
             &source,
             &mut dest,
             4,
-            pending,
+            &pending,
             &[DamageRegion {
                 left: 0,
                 top: 0,
@@ -337,7 +352,7 @@ mod tests {
             &source,
             &mut dest,
             4,
-            pending,
+            &pending,
             &[DamageRegion {
                 left: 1,
                 top: 1,
@@ -354,5 +369,50 @@ mod tests {
                 13, 14, 15, 16,
             ]
         );
+    }
+
+    #[test]
+    fn changes_far_apart_leave_the_pixels_between_them() {
+        let source: Vec<u32> = (1..=16).collect();
+        let corner = |left: i32, top: i32| Bounds {
+            origin: point(DevicePixels(left), DevicePixels(top)),
+            size: size(DevicePixels(1), DevicePixels(2)),
+        };
+        let mut pending = StaleParts::default();
+        for part in [corner(0, 0), corner(3, 2), corner(0, 0)] {
+            pending.add(part);
+        }
+
+        let mut dest = vec![99; 16];
+        copy_unpainted_rows(&source, &mut dest, 4, &pending, &[]);
+        assert_eq!(
+            dest,
+            vec![
+                1, 99, 99, 99, //
+                5, 99, 99, 99, //
+                99, 99, 99, 12, //
+                99, 99, 99, 16,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_buffer_out_of_use_catches_up_with_everything_that_changed() {
+        let source: Vec<u32> = (0..400).collect();
+        let mut pending = StaleParts::default();
+        let mut changed = Vec::new();
+        for index in (0..400).step_by(9) {
+            let part = Bounds {
+                origin: point(DevicePixels(index % 20), DevicePixels(index / 20)),
+                size: size(DevicePixels(1), DevicePixels(1)),
+            };
+            pending.add(part);
+            changed.push(index as usize);
+        }
+        assert!(pending.0.len() <= MAX_STALE_PARTS);
+
+        let mut dest = vec![0; 400];
+        copy_unpainted_rows(&source, &mut dest, 20, &pending, &[]);
+        assert!(changed.iter().all(|&index| dest[index] == source[index]));
     }
 }

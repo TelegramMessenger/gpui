@@ -687,6 +687,12 @@ impl HitboxId {
         !window.last_input_was_keyboard()
     }
 
+    /// Like [`Self::is_hovered`], for a caller that draws the same while the keyboard is in use.
+    pub(crate) fn is_hovered_unrecorded(self, window: &Window) -> bool {
+        window.captured_hitbox == Some(self)
+            || (self.hit_test(window) && window.last_input_modality != InputModality::Keyboard)
+    }
+
     /// Checks if the hitbox with this ID is currently hovered, regardless of the last
     /// input modality used.
     ///
@@ -2134,6 +2140,26 @@ impl WindowGlyphCache {
     }
 }
 
+/// How the window system shows a window. Platforms can report a change of it as a move.
+#[derive(Clone, Copy, PartialEq)]
+struct WindowMode {
+    display_id: Option<DisplayId>,
+    maximized: bool,
+    fullscreen: bool,
+    decorations: Decorations,
+}
+
+impl WindowMode {
+    fn of(window: &dyn PlatformWindow) -> Self {
+        Self {
+            display_id: window.display().map(|display| display.id()),
+            maximized: window.is_maximized(),
+            fullscreen: window.is_fullscreen(),
+            decorations: window.window_decorations(),
+        }
+    }
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -2167,6 +2193,9 @@ pub struct Window {
     /// Дальний край текущей маски до преобразования в origin и size.
     content_clip_end: Option<Point<Pixels>>,
     viewport_size: Size<Pixels>,
+    mode: WindowMode,
+    /// Whether a view read [`Self::bounds`] since the last full redraw.
+    shows_position: Cell<bool>,
     layout_engine: Option<TaffyLayoutEngine>,
     prepaint_layout_id: Option<LayoutId>,
     pub(crate) root: Option<AnyView>,
@@ -3240,7 +3269,7 @@ impl Window {
             let mut cx = cx.to_async();
             move || {
                 handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                    .update(&mut cx, |_, window, cx| window.moved(cx))
                     .with_context(|| format!("handling move for window {:?}", handle.window_id()))
                     .log_err();
             }
@@ -3464,6 +3493,8 @@ impl Window {
             invalidator,
             removed: false,
             native_close_requested,
+            mode: WindowMode::of(&*platform_window),
+            shows_position: Cell::new(false),
             platform_window,
             display_id,
             display_observers: SingleSubscriberSet::new(),
@@ -4142,6 +4173,33 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
+        self.update_bounds(cx);
+        self.refresh();
+        self.notify_bounds_observers(cx);
+    }
+
+    /// Called when the platform window got another position. The frame on screen stays valid
+    /// unless it shows the position, so this draws a new one only if something else changed too:
+    /// platforms also report a window that was maximized in place as moved.
+    fn moved(&mut self, cx: &mut App) {
+        let (scale_factor, viewport_size, mode) =
+            (self.scale_factor, self.viewport_size, self.mode);
+        self.update_bounds(cx);
+        let hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        if self.shows_position.get()
+            || self.scale_factor != scale_factor
+            || self.viewport_size != viewport_size
+            || self.mode != mode
+            || hit_test.ids != self.mouse_hit_test.ids
+            || hit_test.hover_hitbox_count != self.mouse_hit_test.hover_hitbox_count
+            || cx.has_active_drag()
+        {
+            self.refresh();
+        }
+        self.notify_bounds_observers(cx);
+    }
+
+    fn update_bounds(&mut self, cx: &mut App) {
         let scale_factor = self.platform_window.scale_factor();
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
@@ -4150,12 +4208,13 @@ impl Window {
             }
         }
         self.viewport_size = self.platform_window.content_size();
+        self.mode = WindowMode::of(&*self.platform_window);
         self.platform_window.a11y_update_window_bounds();
         cx.sync_window_update_display(self);
         self.mouse_position = self.platform_window.mouse_position();
+    }
 
-        self.refresh();
-
+    fn notify_bounds_observers(&mut self, cx: &mut App) {
         self.bounds_observers
             .clone()
             .retain(|callback| callback(self, cx));
@@ -4245,7 +4304,12 @@ impl Window {
     ///
     /// The size can exceed [`Self::viewport_size`] by the window's frame: a
     /// native titlebar on macOS and Windows, and the visible border on Windows.
+    ///
+    /// The window is drawn again when it moves only if this was called while drawing it.
     pub fn bounds(&self) -> Bounds<Pixels> {
+        if !self.rendered_entity_stack.is_empty() {
+            self.shows_position.set(true);
+        }
         self.platform_window.bounds()
     }
 
@@ -5212,6 +5276,9 @@ impl Window {
 
         self.locate_captured_element();
         let full_refresh = self.refreshing;
+        if full_refresh {
+            self.shows_position.set(false);
+        }
         self.drag_drawn = cx.has_active_drag() && (full_refresh || self.drag_drawn);
         let prev_root = self.rendered_frame.records.begin_frame();
         let active_deferred_draws_used = self.rendered_frame.active_deferred_draws.len();
@@ -6192,6 +6259,7 @@ impl Window {
         &mut self,
         listener: impl Fn(&mut Window, &mut App) + 'static,
     ) {
+        self.record_hover_follower();
         if !self.rendered_frame.records.is_at_root() {
             let listener = Rc::new(listener);
             self.rendered_frame.records.record_hover_listener(listener);
@@ -6292,6 +6360,7 @@ impl Window {
     /// during the paint phase of element drawing.
     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
+        self.record_hover_follower();
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
         self.rendered_frame
             .records
@@ -9163,10 +9232,10 @@ impl Window {
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
             // The preview is drawn outside the views, and drag-over styles notify theirs. A capture
             // listener that stopped the event may have kept it from them.
-            if self.drag_drawn && !captured {
-                self.mark_dirty();
-            } else {
+            if !self.drag_drawn || captured {
                 self.refresh();
+            } else if cx.draws_drag_preview() {
+                self.mark_dirty();
             }
         }
 

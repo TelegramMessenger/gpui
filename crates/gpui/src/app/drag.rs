@@ -92,6 +92,15 @@ impl App {
         self.drag.active.is_some()
     }
 
+    /// Whether GPUI draws something at the pointer for the active drag. The platform draws the
+    /// files that another application drags.
+    pub(crate) fn draws_drag_preview(&self) -> bool {
+        self.drag
+            .active
+            .as_ref()
+            .is_some_and(|drag| !matches!(drag.owner, DragOwner::ExternalTarget(_)))
+    }
+
     /// Gets the cursor style of the currently active drag operation.
     pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
         self.drag

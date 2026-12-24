@@ -417,7 +417,7 @@ impl<'a, T: 'static> Context<'a, T> {
         })
     }
 
-    /// Register a callback to be invoked when the window is resized.
+    /// Register a callback to be invoked when the window is resized or moved.
     pub fn observe_window_bounds(
         &self,
         window: &mut Window,

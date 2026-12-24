@@ -2899,7 +2899,7 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, &mut Window, &mut App),
     ) {
-        self.hovered = hitbox.map(|hitbox| hitbox.is_hovered(window));
+        self.hovered = hitbox.map(|hitbox| hitbox.id.is_hovered_unrecorded(window));
         self.with_interactivity_state_mut(global_id, window, |this, element_state, window| {
             let conditions = this.style_conditions(hitbox, element_state.as_deref(), window, cx);
             // Layout asks the last frame whether the element is inside the focused one, which

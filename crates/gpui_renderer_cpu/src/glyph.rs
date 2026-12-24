@@ -54,6 +54,9 @@ impl Glyphs {
         canvas: &mut Canvas<'_>,
         region: DamageRegion,
     ) {
+        if !reaches(&sprite.bounds, &sprite.transformation, region) {
+            return;
+        }
         let Some(tile) = tiles.monochrome(&sprite.tile) else {
             return;
         };
@@ -83,6 +86,9 @@ impl Glyphs {
         canvas: &mut Canvas<'_>,
         region: DamageRegion,
     ) {
+        if !reaches(&sprite.bounds, &sprite.transformation, region) {
+            return;
+        }
         let Some(tile) = tiles.subpixel(&sprite.tile) else {
             return;
         };
@@ -219,6 +225,21 @@ fn with_whole_blocks<T>(
     copy.resize(length, 0);
     blend(&mut copy);
     pixels.copy_from_slice(&copy[..pixels.len()]);
+}
+
+/// Whether a sprite can cover a pixel of `region`. Of a frame that changed in a few places, most
+/// can't, so this comes before anything that takes longer.
+fn reaches(
+    bounds: &Bounds<ScaledPixels>,
+    transformation: &TransformationMatrix,
+    region: DamageRegion,
+) -> bool {
+    let Bounds { origin, size } = transformed_bounds(transformation, *bounds);
+    let [left, top] = [origin.x.as_f32(), origin.y.as_f32()];
+    left <= region.right as f32
+        && top <= region.bottom as f32
+        && left + size.width.as_f32() >= region.left as f32
+        && top + size.height.as_f32() >= region.top as f32
 }
 
 /// Finds out which pixels a sprite covers, and makes a tile with their coverage.

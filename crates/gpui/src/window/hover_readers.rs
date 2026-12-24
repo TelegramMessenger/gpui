@@ -1,13 +1,19 @@
 use super::{InputModality, Window};
 use crate::{App, EntityId};
 use gpui_util::collections::FxHashSet;
-use std::{cell::RefCell, mem};
+use std::{
+    cell::{Cell, RefCell},
+    mem,
+};
 
 /// The views whose last drawing depends on whether the keyboard is in use, which hides hover:
 /// something in them is under the pointer, or they asked for the last input.
 #[derive(Default)]
 pub(super) struct HoverReaders {
     views: RefCell<FxHashSet<EntityId>>,
+    /// Whether the last frame can have an `on_hover` listener or a tooltip. The next frame ends
+    /// them after a key press, even in a view that it doesn't draw again.
+    followed: Cell<bool>,
     /// Whether the last input changed since these views were drawn.
     outdated: bool,
 }
@@ -20,12 +26,21 @@ impl Window {
         }
     }
 
-    /// Draws a frame after a key press hid hover, or a mouse move showed it again. Elements that
-    /// the move reaches for the first time notify their views themselves.
+    /// Remembers that something follows hover from one frame to the next without being drawn
+    /// differently.
+    pub(super) fn record_hover_follower(&self) {
+        self.hover_readers.followed.set(true);
+    }
+
+    /// Draws a frame after a key press hid hover, or a mouse move showed it again, unless nothing
+    /// on screen depends on it. Elements that the move reaches for the first time notify their
+    /// views themselves.
     pub(super) fn refresh_hover_readers(&mut self, previous: InputModality, cx: &App) {
         if previous == InputModality::Touch || cx.has_active_drag() {
             self.refresh();
-        } else {
+        } else if self.hover_readers.followed.get()
+            || !self.hover_readers.views.get_mut().is_empty()
+        {
             self.hover_readers.outdated = true;
             self.mark_dirty();
         }
@@ -41,6 +56,7 @@ impl Window {
             }
         }
         if self.refreshing {
+            self.hover_readers.followed.set(false);
             views.clear();
         } else {
             let shown = &self.rendered_frame.dispatch_tree;

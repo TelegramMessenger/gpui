@@ -21,7 +21,7 @@ use wayland_client::{
     Connection, Proxy as _,
     protocol::{
         wl_data_device_manager::{self, DndAction},
-        wl_data_source, wl_display, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_data_source, wl_display, wl_pointer, wl_registry, wl_seat, wl_shm, wl_surface,
     },
 };
 use wayland_protocols::{
@@ -30,7 +30,7 @@ use wayland_protocols::{
         linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1,
         viewporter::client::{wp_viewport, wp_viewporter},
     },
-    xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_wm_base},
+    xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 
 const DISPLAY: u32 = 1;
@@ -108,8 +108,18 @@ impl Session {
         kind: WindowKind,
         window_size: Size<Pixels>,
     ) -> Box<dyn PlatformWindow> {
+        let bounds = Bounds::new(Point::default(), window_size);
+        self.open_window_with_bounds(id, kind, WindowBounds::Windowed(bounds))
+    }
+
+    fn open_window_with_bounds(
+        &self,
+        id: u64,
+        kind: WindowKind,
+        window_bounds: WindowBounds,
+    ) -> Box<dyn PlatformWindow> {
         let params = WindowParams {
-            window_bounds: WindowBounds::Windowed(Bounds::new(Point::default(), window_size)),
+            window_bounds,
             titlebar: None,
             kind,
             is_movable: true,
@@ -369,6 +379,45 @@ fn the_gpu_of_the_compositor_is_asked_for_on_the_connection_of_the_app() {
     let dmabuf = session.bound("zwp_linux_dmabuf_v1");
     let get_feedback = zwp_linux_dmabuf_v1::REQ_GET_DEFAULT_FEEDBACK_OPCODE;
     assert_eq!(session.requests(dmabuf, get_feedback).len(), 1);
+}
+
+// The compositor answers the first commit with the size of the window.
+#[test]
+fn a_window_asks_to_be_maximized_or_fullscreen_before_its_first_commit() {
+    let bounds = Bounds::new(Point::default(), size(px(800.), px(600.)));
+    for (window_bounds, set_state) in [
+        (
+            WindowBounds::Maximized(bounds),
+            xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE,
+        ),
+        (
+            WindowBounds::Fullscreen(bounds),
+            xdg_toplevel::REQ_SET_FULLSCREEN_OPCODE,
+        ),
+    ] {
+        let session = Session::connect(&[]);
+        let _window = session.open_window_with_bounds(1, WindowKind::Normal, window_bounds);
+
+        let wm_base = session.bound("xdg_wm_base");
+        let get_xdg_surface = xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE;
+        let [xdg_surface, surface] = session.last_request(wm_base, get_xdg_surface)[..] else {
+            panic!("an xdg_surface and its wl_surface");
+        };
+        let get_toplevel = xdg_surface::REQ_GET_TOPLEVEL_OPCODE;
+        let toplevel = session.last_request(xdg_surface, get_toplevel)[0];
+        let requests = session.requests.lock().unwrap();
+        let first = |object, opcode| {
+            let is_wanted =
+                |request: &Request| (request.object, request.opcode) == (object, opcode);
+            requests.iter().position(is_wanted)
+        };
+        let commit = first(surface, wl_surface::REQ_COMMIT_OPCODE).expect("a commit");
+        let state = first(toplevel, set_state);
+        assert!(
+            state.is_some_and(|state| state < commit),
+            "{window_bounds:?}"
+        );
+    }
 }
 
 // A popup is drawn once before its first configure. That draw may resize it or give it a shadow.

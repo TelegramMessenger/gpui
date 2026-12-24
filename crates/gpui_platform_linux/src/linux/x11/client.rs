@@ -262,6 +262,8 @@ pub(crate) struct X11ClientState {
     pub(crate) atoms: XcbAtoms,
     pub(crate) windows: FxHashMap<xproto::Window, WindowRef>,
     pub(crate) mouse_focused_window: Option<xproto::Window>,
+    /// Set while another program has grabbed the pointer, which was over one of our windows.
+    pointer_grabbed: Option<xinput::LeaveEvent>,
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
@@ -269,6 +271,8 @@ pub(crate) struct X11ClientState {
     pub(crate) xim_handler: Option<XimHandler>,
     /// The selection that the input method named by `XMODIFIERS` owns while it runs.
     xim_selection: Option<xproto::Atom>,
+    /// The selection that the desktop's settings manager owns while it runs.
+    xsettings_selection: Option<xproto::Atom>,
     pub(super) modifiers: Modifiers,
     pub(super) capslock: Capslock,
     // TODO: Can the other updates to `modifiers` be removed so that this is unnecessary?
@@ -626,6 +630,8 @@ impl X11Connection {
         let compose_state = get_xkb_compose_state(&xkb_context);
         let keyboard_layout = LinuxKeyboardLayout::from_xkb(&xkb_state);
 
+        let xsettings_selection =
+            watch_xsettings(&xcb_connection, atoms._XSETTINGS_SETTINGS, x_root_index);
         let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
             .context("Failed to create resource database")?;
         let scale_factor = get_scale_factor(&xcb_connection, &resource_database, x_root_index);
@@ -679,12 +685,14 @@ impl X11Connection {
                 atoms,
                 windows: FxHashMap::default(),
                 mouse_focused_window: None,
+                pointer_grabbed: None,
                 keyboard_focused_window: None,
                 xkb: xkb_state,
                 keyboard_layout,
                 ximc: None,
                 xim_handler: None,
                 xim_selection,
+                xsettings_selection,
 
                 compose_state,
                 pre_edit_text: None,
@@ -1412,13 +1420,12 @@ impl X11Client {
     }
 
     fn handle_event(&self, event: Event) -> Option<()> {
-        if let Event::PropertyNotify(event) = &event
-            && event.atom == xproto::Atom::from(AtomEnum::RESOURCE_MANAGER)
-        {
-            self.reload_resource_database()
-                .context("X11: Failed to follow the desktop's settings")
-                .log_err();
-            return Some(());
+        if let Event::PropertyNotify(event) = &event {
+            let xsettings = self.0.borrow().atoms._XSETTINGS_SETTINGS;
+            if [AtomEnum::RESOURCE_MANAGER.into(), xsettings].contains(&event.atom) {
+                self.follow_desktop_settings();
+                return Some(());
+            }
         }
         if let Event::XfixesSelectionNotify(event) = &event {
             let mut state = self.0.borrow_mut();
@@ -1427,6 +1434,17 @@ impl X11Client {
                 // The input method started, restarted or ended.
                 self.disconnect_xim();
                 self.connect_xim();
+                return Some(());
+            }
+            if state.xsettings_selection == Some(event.selection) {
+                let connection = state.xcb_connection.clone();
+                let settings = state.atoms._XSETTINGS_SETTINGS;
+                drop(state);
+                // The desktop's settings manager started, or another one replaced it. It may set its
+                // settings later.
+                if watch_xsettings_of(&connection, event.owner, settings) {
+                    self.follow_desktop_settings();
+                }
                 return Some(());
             }
             // The event may be older than our last copy, which the app can still paste.
@@ -1611,6 +1629,8 @@ impl X11Client {
             }
             Event::RandrScreenChangeNotify(randr::ScreenChangeNotifyEvent { root, .. })
             | Event::ConfigureNotify(xproto::ConfigureNotifyEvent { window: root, .. }) => {
+                // Without a scale in the desktop's settings, it depends on the monitors.
+                self.follow_desktop_settings();
                 let mut state = self.0.borrow_mut();
                 state.query_monitor_refresh_rates(root).log_err();
                 let windows = state.windows.values().map(|window| window.window.clone());
@@ -1683,6 +1703,20 @@ impl X11Client {
                 window.set_active(false);
                 self.reset_ime();
                 window.handle_ime(ImeInput::DeleteText);
+                // The user went to another window through the program that grabbed the pointer, for
+                // example through its menu. If the pointer is still over this one, it enters again
+                // when the grab ends.
+                let mut state = self.0.borrow_mut();
+                let scale_factor = state.scale_factor;
+                if let Some(leave) = state
+                    .pointer_grabbed
+                    .take_if(|leave| leave.event == event.event)
+                {
+                    drop(state);
+                    let position =
+                        xinput_event_position(leave.event_x, leave.event_y, scale_factor);
+                    self.handle_pointer_leave(leave.event, position, &leave);
+                }
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
@@ -1821,9 +1855,7 @@ impl X11Client {
                     Some(ButtonOrScroll::Button(button)) => {
                         let window_id = window.state.borrow().handle.window_id();
                         let click_count =
-                            state
-                                .click
-                                .press(window_id, button, position, Instant::now());
+                            state.click.press(window_id, button, position, event.time);
 
                         drop(state);
                         window.handle_input(PlatformInput::MouseDown(gpui::MouseDownEvent {
@@ -1955,25 +1987,50 @@ impl X11Client {
                 let previous = state.mouse_focused_window;
                 let scale_factor = state.scale_factor;
                 drop(state);
-                if !is_inside || previous == Some(event.event) {
+                if !is_inside {
                     return None;
                 }
-                // The window that had the pointer doesn't hear when it leaves during a grab.
-                if let Some(previous) = previous.and_then(|window| self.get_window(window)) {
-                    let origin = previous.root_bounds().origin;
-                    let position = xinput_event_position(event.root_x, event.root_y, scale_factor)
-                        - origin.map(|value| px(value as f32 / scale_factor));
-                    self.handle_pointer_leave(previous.x_window, position, &event);
+                let left_by_grab = self.0.borrow_mut().pointer_grabbed.take();
+                if previous == Some(event.event) {
+                    // The pointer may have stayed where it was during the grab.
+                    if left_by_grab.is_some_and(|leave| {
+                        (leave.event_x, leave.event_y) == (event.event_x, event.event_y)
+                    }) {
+                        return None;
+                    }
+                } else {
+                    // The window that had the pointer doesn't hear when it leaves during a grab.
+                    if let Some(previous) = previous.and_then(|window| self.get_window(window)) {
+                        let origin = previous.root_bounds().origin;
+                        let position =
+                            xinput_event_position(event.root_x, event.root_y, scale_factor)
+                                - origin.map(|value| px(value as f32 / scale_factor));
+                        self.handle_pointer_leave(previous.x_window, position, &event);
+                    }
+                    window.set_hovered(true);
+                    self.0.borrow_mut().mouse_focused_window = Some(event.event);
                 }
-                window.set_hovered(true);
+                // No motion follows until the pointer moves again, for example after a window in
+                // front of this one has closed.
+                let modifiers = modifiers_from_xinput_info(event.mods);
                 let mut state = self.0.borrow_mut();
-                state.mouse_focused_window = Some(event.event);
+                state.modifiers = modifiers;
                 state.restore_cursor_after_hide();
+                drop(state);
+                window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: xinput_event_position(event.event_x, event.event_y, scale_factor),
+                    pressed_button: pressed_button_from_mask(event.buttons[0]),
+                    modifiers,
+                }));
             }
             Event::XinputLeave(event) if event.mode == xinput::NotifyMode::NORMAL => {
                 let scale_factor = self.0.borrow().scale_factor;
                 let position = xinput_event_position(event.event_x, event.event_y, scale_factor);
                 self.handle_pointer_leave(event.event, position, &event);
+            }
+            // The server doesn't tell us when the pointer leaves the window during the grab.
+            Event::XinputLeave(event) if event.mode == xinput::NotifyMode::GRAB => {
+                self.0.borrow_mut().pointer_grabbed = Some(event);
             }
             Event::XinputHierarchy(event) => {
                 let mut state = self.0.borrow_mut();
@@ -2065,6 +2122,7 @@ impl X11Client {
         // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
         reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
         state.mouse_focused_window = None;
+        state.pointer_grabbed = None;
         let pressed_button = pressed_button_from_mask(event.buttons[0]);
         let modifiers = modifiers_from_xinput_info(event.mods);
         state.modifiers = modifiers;
@@ -2331,6 +2389,12 @@ impl X11Client {
         )
         .log_err()?;
         Some(Rc::new(displays.into_iter().next()?))
+    }
+
+    fn follow_desktop_settings(&self) {
+        self.reload_resource_database()
+            .context("X11: Failed to follow the desktop's settings")
+            .log_err();
     }
 
     /// Follows the scale factor and the mouse cursors when the desktop's settings change them.
@@ -3320,6 +3384,53 @@ fn watch_input_method(xcb_connection: &XCBConnection, screen_index: usize) -> Op
         .and_then(|_| xfixes::select_selection_input(xcb_connection, root, selection, events));
     check_reply(|| "Failed to watch the X11 input method", watch).log_err();
     Some(selection)
+}
+
+/// Returns the selection that the desktop's settings manager owns while it runs, and asks for an
+/// event whenever another one owns it or the settings change.
+fn watch_xsettings(
+    xcb_connection: &XCBConnection,
+    settings: xproto::Atom,
+    screen_index: usize,
+) -> Option<xproto::Atom> {
+    let name = format!("_XSETTINGS_S{screen_index}");
+    let reply = get_reply(
+        || "Failed to intern the X11 settings manager's name",
+        xcb_connection.intern_atom(false, name.as_bytes()),
+    );
+    let selection = reply.log_err()?.atom;
+    let root = xcb_connection.setup().roots[screen_index].root;
+    let events = xfixes::SelectionEventMask::SET_SELECTION_OWNER;
+    let watch = xfixes::query_version(xcb_connection, 1, 0)
+        .and_then(|_| xfixes::select_selection_input(xcb_connection, root, selection, events));
+    check_reply(|| "Failed to watch the X11 settings manager", watch).log_err();
+    let reply = get_reply(
+        || "Failed to find the X11 settings manager",
+        xcb_connection.get_selection_owner(selection),
+    );
+    watch_xsettings_of(xcb_connection, reply.log_err()?.owner, settings);
+    Some(selection)
+}
+
+/// Asks for an event whenever the settings of this settings manager change. Returns whether it has
+/// any so far.
+fn watch_xsettings_of(
+    xcb_connection: &XCBConnection,
+    owner: xproto::Window,
+    settings: xproto::Atom,
+) -> bool {
+    if owner == x11rb::NONE {
+        return false;
+    }
+    let events = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+    let watch = xcb_connection.change_window_attributes(owner, &events);
+    check_reply(|| "Failed to watch the X11 settings", watch).log_err();
+    get_reply(
+        || "Failed to find the X11 settings",
+        xcb_connection.get_property(false, owner, settings, AtomEnum::ANY, 0, 0),
+    )
+    .log_err()
+    .is_some_and(|property| property.type_ != x11rb::NONE)
 }
 
 /// EWMH requires a compositing manager to own this selection while it runs.
@@ -5019,7 +5130,10 @@ mod tests {
         assert_eq!(server_state.serialize_layout(STATE_LAYOUT_EFFECTIVE), 0);
     }
 
-    fn xsettings_test_data(little_endian: bool, settings: &[(&[u8], u8, i32)]) -> Vec<u8> {
+    pub(super) fn xsettings_test_data(
+        little_endian: bool,
+        settings: &[(&[u8], u8, i32)],
+    ) -> Vec<u8> {
         let mut data = vec![if little_endian { 0 } else { 1 }, 0, 0, 0, 0, 0, 0, 0];
         let write_u16 = |data: &mut Vec<u8>, value: u16| {
             data.extend(if little_endian {

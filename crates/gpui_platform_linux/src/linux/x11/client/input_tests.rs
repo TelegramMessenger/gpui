@@ -12,9 +12,24 @@ struct Display {
 }
 
 struct TestWindow {
-    _window: Box<dyn PlatformWindow>,
+    window: Box<dyn PlatformWindow>,
     id: xproto::Window,
     is_hovered: Rc<Cell<bool>>,
+    /// The input that the window got, oldest first.
+    input: Rc<RefCell<Vec<PlatformInput>>>,
+}
+
+impl TestWindow {
+    /// The position of the last mouse move, in device pixels.
+    fn last_move(&self) -> Option<Point<f32>> {
+        self.input.borrow().iter().rev().find_map(|input| {
+            let PlatformInput::MouseMove(event) = input else {
+                return None;
+            };
+            let scale_factor = self.window.scale_factor();
+            Some(event.position.map(|value| f32::from(value) * scale_factor))
+        })
+    }
 }
 
 impl Display {
@@ -69,12 +84,21 @@ impl Display {
             let is_hovered = is_hovered.clone();
             move |value| is_hovered.set(value)
         }));
+        let input = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let input = input.clone();
+            move |event| {
+                input.borrow_mut().push(event);
+                gpui::DispatchEventResult::default()
+            }
+        }));
         window.map_window().unwrap();
         self.wait_until("the window is visible", || window.visibility().is_visible());
         TestWindow {
-            _window: window,
+            window,
             id,
             is_hovered,
+            input,
         }
     }
 
@@ -129,4 +153,238 @@ fn isolated_display_keeps_the_cursor_hidden_while_scrolling() {
         let state = display.client.is_cursor_visible();
         assert_eq!(state, is_visible, "axis {axis}");
     }
+}
+
+/// The ID of the pointer that all mice move.
+const CORE_POINTER: xinput::DeviceId = 2;
+
+/// Another program, with a window that covers `area` of the screen.
+struct OtherProgram {
+    connection: XCBConnection,
+    window: xproto::Window,
+}
+
+impl OtherProgram {
+    fn open_window(area: Bounds<i32>) -> Self {
+        let (connection, screen) = XCBConnection::connect(None).unwrap();
+        let window = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                connection.setup().roots[screen].root,
+                area.origin.x as i16,
+                area.origin.y as i16,
+                area.size.width as u16,
+                area.size.height as u16,
+                0,
+                xproto::WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &xproto::CreateWindowAux::new().override_redirect(1),
+            )
+            .unwrap();
+        connection.map_window(window).unwrap().check().unwrap();
+        Self { connection, window }
+    }
+
+    fn atom(&self, name: &str) -> xproto::Atom {
+        let cookie = self.connection.intern_atom(false, name.as_bytes()).unwrap();
+        cookie.reply().unwrap().atom
+    }
+
+    fn focus(&self, window: xproto::Window) {
+        let focus =
+            self.connection
+                .set_input_focus(xproto::InputFocus::NONE, window, x11rb::CURRENT_TIME);
+        focus.unwrap().check().unwrap();
+    }
+
+    /// Becomes the desktop's settings manager.
+    fn own_xsettings(&self) {
+        let selection = self.atom("_XSETTINGS_S0");
+        let owner =
+            self.connection
+                .set_selection_owner(self.window, selection, x11rb::CURRENT_TIME);
+        owner.unwrap().check().unwrap();
+    }
+
+    fn set_window_scaling_factor(&self, factor: i32) {
+        let settings = self.atom("_XSETTINGS_SETTINGS");
+        let data = tests::xsettings_test_data(true, &[(b"Gdk/WindowScalingFactor", 0, factor)]);
+        let change = self.connection.change_property8(
+            xproto::PropMode::REPLACE,
+            self.window,
+            settings,
+            settings,
+            &data,
+        );
+        change.unwrap().check().unwrap();
+    }
+
+    /// Grabs the pointer like GTK 3 does for a menu.
+    fn grab_pointer(&self) {
+        let grab = self.connection.xinput_xi_grab_device(
+            self.window,
+            x11rb::CURRENT_TIME,
+            x11rb::NONE,
+            CORE_POINTER,
+            xproto::GrabMode::ASYNC,
+            xproto::GrabMode::ASYNC,
+            xinput::GrabOwner::OWNER,
+            &[u32::from(xinput::XIEventMask::BUTTON_PRESS)],
+        );
+        let status = grab.unwrap().reply().unwrap().status;
+        assert_eq!(status, xproto::GrabStatus::SUCCESS);
+    }
+
+    fn ungrab_pointer(&self) {
+        let ungrab = self
+            .connection
+            .xinput_xi_ungrab_device(x11rb::CURRENT_TIME, CORE_POINTER);
+        ungrab.unwrap().check().unwrap();
+    }
+
+    fn move_pointer(&self, x: i16, y: i16) {
+        let root = self.connection.setup().roots[0].root;
+        let warp = self
+            .connection
+            .warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, x, y);
+        warp.unwrap().check().unwrap();
+    }
+}
+
+// Moving the pointer into a window also sends a motion event, but here only the windows move.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_reports_a_pointer_that_a_window_appears_under() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let other = OtherProgram::open_window(Bounds::new(point(0, 0), size(500, 500)));
+    other.move_pointer(70, 80);
+    display.wait_until("the other window is in front", || !window.is_hovered.get());
+    window.input.borrow_mut().clear();
+    other
+        .connection
+        .destroy_window(other.window)
+        .unwrap()
+        .check()
+        .unwrap();
+    display.wait_until("the pointer is back", || window.is_hovered.get());
+    assert_eq!(window.last_move(), Some(point(70., 80.)));
+}
+
+// The menu of a desktop panel can open from the keyboard, while the pointer is over another program.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_ends_the_hover_when_the_pointer_leaves_during_a_grab() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let menu = OtherProgram::open_window(Bounds::new(point(600, 400), size(50, 50)));
+    menu.move_pointer(50, 50);
+    menu.focus(window.id);
+    display.wait_until("the pointer enters", || window.is_hovered.get());
+    let client = display.client.0.clone();
+    let has_focus = || client.0.borrow().keyboard_focused_window == Some(window.id);
+    display.wait_until("the window has the focus", has_focus);
+
+    menu.grab_pointer();
+    menu.focus(menu.window);
+    display.wait_until("the menu has the focus", || !has_focus());
+    menu.ungrab_pointer();
+    display.wait_until("the pointer is still there", || window.is_hovered.get());
+
+    menu.focus(window.id);
+    display.wait_until("the window has the focus again", has_focus);
+    menu.grab_pointer();
+    menu.move_pointer(610, 410);
+    menu.ungrab_pointer();
+    menu.focus(menu.window);
+    display.wait_until("the hover ends", || !window.is_hovered.get());
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_reports_a_pointer_that_moved_during_a_grab() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let menu = OtherProgram::open_window(Bounds::new(point(600, 400), size(50, 50)));
+    menu.move_pointer(50, 50);
+    display.wait_until("the pointer enters", || window.is_hovered.get());
+
+    menu.grab_pointer();
+    menu.move_pointer(70, 50);
+    menu.ungrab_pointer();
+    let moved_to = |x, y| window.last_move() == Some(point(x, y));
+    display.wait_until("the pointer is at its new place", || moved_to(70., 50.));
+
+    // The mouse stays where it is, so a hover that a key press has hidden must not come back.
+    window.input.borrow_mut().clear();
+    menu.grab_pointer();
+    menu.ungrab_pointer();
+    menu.move_pointer(80, 50);
+    display.wait_until("the pointer moves again", || moved_to(80., 50.));
+    assert_eq!(window.input.borrow().len(), 1);
+}
+
+// Xfce changes only this setting for the window scaling.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_follows_the_window_scaling_factor() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let desktop = OtherProgram::open_window(Bounds::new(point(600, 400), size(50, 50)));
+    desktop.own_xsettings();
+    for factor in [2, 3] {
+        desktop.set_window_scaling_factor(factor);
+        display.wait_until("the scale has changed", || {
+            window.window.scale_factor() == factor as f32
+        });
+    }
+
+    let replacement = OtherProgram::open_window(Bounds::new(point(600, 400), size(50, 50)));
+    replacement.set_window_scaling_factor(2);
+    replacement.own_xsettings();
+    display.wait_until("the new settings are in use", || {
+        window.window.scale_factor() == 2.
+    });
+}
+
+// A window manager without a desktop sets no scale, so it comes from the size of the monitor.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_follows_the_scale_of_another_monitor() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let scale_factor = window.window.scale_factor();
+    assert_ne!(scale_factor, 2.);
+    let other = OtherProgram::open_window(Bounds::new(point(600, 400), size(50, 50)));
+    let screen = &other.connection.setup().roots[0];
+    let resources = other
+        .connection
+        .randr_get_screen_resources_current(screen.root)
+        .unwrap();
+    let name = other.atom("gpui-test-dense");
+    let (width, height) = (screen.width_in_pixels, screen.height_in_pixels);
+    let millimeters = |pixels: u16| (f32::from(pixels) * 25.4 / 192.).round() as u32;
+    let monitor = randr::MonitorInfo {
+        name,
+        primary: true,
+        width,
+        height,
+        width_in_millimeters: millimeters(width),
+        height_in_millimeters: millimeters(height),
+        outputs: resources.reply().unwrap().outputs,
+        ..Default::default()
+    };
+    let set = other.connection.randr_set_monitor(screen.root, monitor);
+    set.unwrap().check().unwrap();
+    display.wait_until("the scale is that of the new monitor", || {
+        window.window.scale_factor() == 2.
+    });
+
+    let delete = other.connection.randr_delete_monitor(screen.root, name);
+    delete.unwrap().check().unwrap();
+    display.wait_until("the scale is that of the old monitor", || {
+        window.window.scale_factor() == scale_factor
+    });
 }

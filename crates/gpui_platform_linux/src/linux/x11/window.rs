@@ -102,6 +102,7 @@ x11rb::atom_manager! {
         _XIM_PROTOCOL,
         _NET_CURRENT_DESKTOP,
         _NET_WORKAREA,
+        _XSETTINGS_SETTINGS,
     }
 }
 

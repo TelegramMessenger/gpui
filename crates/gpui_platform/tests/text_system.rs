@@ -3235,6 +3235,29 @@ fn all_font_names_lists_added_families() -> Result<()> {
 }
 
 #[test]
+fn missing_families_fall_back_to_the_requested_weight() -> Result<()> {
+    let text_system = TextSystem::new(gpui_platform::current_text_system());
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(LILEX_BOLD)])?;
+    let missing = font("GpuiTestMissingFamily");
+    for (requested, fallback) in [
+        (missing.clone(), font("Lilex")),
+        (missing.bold(), font("Lilex").bold()),
+    ] {
+        assert_eq!(
+            text_system.resolve_font(&requested),
+            text_system.resolve_font(&fallback),
+            "{:?}",
+            requested.weight
+        );
+    }
+    assert_ne!(
+        text_system.resolve_font(&font("Lilex")),
+        text_system.resolve_font(&font("Lilex").bold())
+    );
+    Ok(())
+}
+
+#[test]
 fn adding_fonts_resolves_families_that_failed_to_resolve_before() -> Result<()> {
     let platform_text_system = gpui_platform::current_text_system();
     let text_system = TextSystem::new(platform_text_system.clone());

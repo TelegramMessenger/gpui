@@ -96,8 +96,11 @@ pub struct Damage {
     /// The smallest rectangle that covers everything to redraw.
     pub bounds: DamageRegion,
     regions: [DamageRegion; MAX_DAMAGE_REGIONS],
-    /// Zero means to use `bounds` alone, including after running out of slots.
+    /// Zero means to use `bounds` alone.
     count: usize,
+    /// How often no slot was free. The more often, the more pixels a change may add to a region,
+    /// so that frames that change everywhere take few searches for the closest regions.
+    overflows: i64,
 }
 
 impl Damage {
@@ -105,24 +108,58 @@ impl Damage {
         if region.is_empty() {
             return;
         }
-        let collapsed = self.count == 0 && !self.bounds.is_empty();
         self.bounds = self.bounds.union(region);
-        if collapsed {
-            return;
-        }
-        for prior in &mut self.regions[..self.count] {
+        for index in 0..self.count {
+            let prior = self.regions[index];
             let joined = prior.union(region);
-            if joined.area() <= prior.area() + region.area() {
-                *prior = joined;
+            if joined.area() <= prior.area() + region.area() * (1 + self.overflows) {
+                self.regions[index] = joined;
+                // The next change is often next to this one.
+                self.regions.swap(0, index);
                 return;
             }
         }
         if let Some(next) = self.regions.get_mut(self.count) {
             *next = region;
             self.count += 1;
-        } else {
-            self.count = 0;
+            return;
         }
+        self.overflows += 1;
+        self.join_closest(region);
+        self.join_dense();
+    }
+
+    /// Joins the regions if there were too many of them and they fill at least half of `bounds`.
+    /// Drawing it whole then costs less than drawing them one after another.
+    fn join_dense(&mut self) {
+        let area = self.regions().iter().map(|r| r.area()).sum::<i64>();
+        if self.overflows > 0 && area >= self.bounds.area() / 2 {
+            self.regions[0] = self.bounds;
+            self.count = 1;
+        }
+    }
+
+    /// Adds a region when every slot is taken, by joining the two regions, the new one
+    /// included, whose joined rectangle covers the fewest pixels outside of them.
+    fn join_closest(&mut self, region: DamageRegion) {
+        let mut least = i64::MAX;
+        let mut closest = (0, MAX_DAMAGE_REGIONS);
+        for (index, first) in self.regions.iter().enumerate() {
+            for other in index + 1..=MAX_DAMAGE_REGIONS {
+                let second = *self.regions.get(other).unwrap_or(&region);
+                let extra = first.union(second).area() - first.area() - second.area();
+                if extra < least {
+                    least = extra;
+                    closest = (index, other);
+                }
+            }
+        }
+        let (index, other) = closest;
+        let second = match self.regions.get_mut(other) {
+            Some(slot) => std::mem::replace(slot, region),
+            None => region,
+        };
+        self.regions[index] = self.regions[index].union(second);
     }
 
     fn regions(&self) -> &[DamageRegion] {
@@ -250,6 +287,7 @@ impl FrameDamage {
                 }
                 AtlasChanges::Everything => changed.add(whole),
             }
+            changed.join_dense();
             self.recent.push_back(changed);
             while self.recent.len() > buffer_count {
                 self.recent.pop_front();
@@ -959,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn dense_and_fragmented_changes_use_one_bounding_rectangle() {
+    fn dense_and_scattered_changes_use_few_rectangles() {
         let mut damage = FrameDamage::default();
         advance(&mut damage, &[], TARGET, 1);
         let dense = redraw(&mut damage, &[quad(1.0, 0.0), quad(15.0, 0.0)], TARGET, 1);
@@ -969,9 +1007,49 @@ mod tests {
         let scattered = (0..16)
             .map(|i| quad((i % 4) as f32 * 30.0, (i / 4) as f32 * 30.0))
             .collect::<Vec<_>>();
-        let fragmented = redraw(&mut damage, &scattered, TARGET, 1);
-        assert_eq!(fragmented.bounds, region(0, 0, 100, 100));
-        assert!(fragmented.sparse_regions().is_none());
+        let scattered = redraw(&mut damage, &scattered, TARGET, 1);
+        assert_eq!(scattered.bounds, region(0, 0, 100, 100));
+        assert_eq!(
+            scattered.sparse_regions().map(<[_]>::len),
+            Some(MAX_DAMAGE_REGIONS)
+        );
+    }
+
+    #[test]
+    fn many_changes_in_one_place_leave_the_rest_of_the_frame() {
+        let target = FrameTarget {
+            width: 1000,
+            height: 1000,
+            ..TARGET
+        };
+        let status = quad(980.0, 980.0);
+        // The words of a menu, then a label in the opposite corner.
+        let words = |shift: f32| {
+            (0..40)
+                .map(|i| quad((i % 5) as f32 * 30.0 + shift, (i / 5) as f32 * 20.0))
+                .chain([status])
+                .collect::<Vec<_>>()
+        };
+        let mut damage = FrameDamage::default();
+        advance(&mut damage, &[], target, 1);
+        advance(&mut damage, &words(0.0)[..40], target, 1);
+        let changes = redraw(&mut damage, &words(7.0), target, 1);
+
+        assert_eq!(changes.bounds, region(0, 0, 991, 991));
+        let regions = changes.separate_regions();
+        for quad in words(0.0)[..40].iter().chain(&words(7.0)) {
+            let painted = DamageRegion::painted(&quad.bounds, &quad.content_mask)
+                .intersect(region(0, 0, 1000, 1000));
+            assert!(
+                regions
+                    .iter()
+                    .any(|region| region.intersect(painted) == painted),
+                "{painted:?} is in none of {regions:?}"
+            );
+        }
+        let area = regions.iter().map(|region| region.area()).sum::<i64>();
+        assert!(area <= 160 * 160 + 12 * 12, "{regions:?}");
+        assert!(changes.sparse_regions().is_some());
     }
 
     #[test]

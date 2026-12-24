@@ -1,6 +1,6 @@
 //! How much of a window is drawn again after an event, and how much work a frame repeats.
 
-use crate::*;
+use crate::{prelude::FluentBuilder as _, *};
 use futures::channel::oneshot;
 use std::{
     borrow::Cow,
@@ -291,6 +291,274 @@ fn a_key_press_or_mouse_move_redraws_only_the_views_that_show_hover(cx: &mut Tes
         matches!(hovered_rows[..], [y] if y > 0.),
         "{hovered_rows:?}"
     );
+}
+
+/// A root view that reacts to input like an application that draws its own hover, and counts its
+/// renders, which is one for each frame.
+struct Root {
+    renders: Rc<Cell<usize>>,
+    keys: Rc<Cell<usize>>,
+    focus: FocusHandle,
+    hover_style: bool,
+}
+
+impl Render for Root {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.renders.set(self.renders.get() + 1);
+        let keys = self.keys.clone();
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(move |_, _, _| keys.set(keys.get() + 1))
+            .on_mouse_move(|_, _, _| {})
+            .on_mouse_down(MouseButton::Left, |_, _, _| {})
+            .on_drop(|_: &ExternalPaths, _, _| {})
+            .child(canvas(|_, _, _| {}, |_, _, _, _| {}).size_full())
+            .when(self.hover_style, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(50.))
+                        .hover(|style| style.bg(red())),
+                )
+            })
+    }
+}
+
+struct TestRoot {
+    view: Entity<Root>,
+    renders: Rc<Cell<usize>>,
+    keys: Rc<Cell<usize>>,
+    cx: VisualTestContext,
+}
+
+impl TestRoot {
+    fn open(cx: &mut TestAppContext, hover_style: bool) -> Self {
+        let (renders, keys) = <(Rc<Cell<usize>>, Rc<Cell<usize>>)>::default();
+        let (view, mut cx) = cx.add_window_view(|window, cx| {
+            window.activate_window();
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            Root {
+                renders: renders.clone(),
+                keys: keys.clone(),
+                focus,
+                hover_style,
+            }
+        });
+        cx.simulate_mouse_move(at(10., 10.), None, Modifiers::none());
+        cx.simulate_mouse_move(at(11., 10.), None, Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        Self {
+            view,
+            renders,
+            keys,
+            cx,
+        }
+    }
+
+    /// How many frames were drawn because of `event`.
+    fn frames_after(&mut self, event: impl FnOnce(&mut VisualTestContext)) -> usize {
+        let before = self.renders.get();
+        event(&mut self.cx);
+        self.cx.run_until_parked();
+        self.cx.update(|window, cx| window.draw_if_dirty(cx));
+        self.renders.get() - before
+    }
+}
+
+#[gpui::test]
+fn switching_between_mouse_and_keyboard_draws_no_frame_without_hover_styles(
+    cx: &mut TestAppContext,
+) {
+    let mut root = TestRoot::open(cx, false);
+    for round in 1..4 {
+        let frames = root.frames_after(|cx| cx.simulate_keystrokes("a"));
+        assert_eq!(frames, 0, "after a key, round {round}");
+        assert_eq!(root.keys.get(), round);
+        assert!(root.cx.update(|window, _| window.last_input_was_keyboard()));
+
+        let position = at(11. + round as f32, 10.);
+        let frames =
+            root.frames_after(|cx| cx.simulate_mouse_move(position, None, Modifiers::none()));
+        assert_eq!(frames, 0, "after a move, round {round}");
+    }
+
+    // A style that depends on the last input still gets its frame, also when it appears later.
+    root.frames_after(|cx| cx.simulate_keystrokes("a"));
+    let view = root.view.clone();
+    root.frames_after(|cx| {
+        view.update(cx, |root, cx| {
+            root.hover_style = true;
+            cx.notify();
+        });
+    });
+    let quads = |root: &mut TestRoot| {
+        let scene = |window: &mut Window, _: &mut App| window.rendered_frame.scene.quads.len();
+        root.cx.update(scene)
+    };
+    assert_eq!(quads(&mut root), 0);
+    let moved = |cx: &mut VisualTestContext| {
+        cx.simulate_mouse_move(at(12., 10.), None, Modifiers::none());
+    };
+    assert!(root.frames_after(moved) > 0);
+    assert_eq!(quads(&mut root), 1);
+    assert!(root.frames_after(|cx| cx.simulate_keystrokes("a")) > 0);
+    assert_eq!(quads(&mut root), 0);
+}
+
+#[gpui::test]
+fn a_key_press_ends_hover_listeners_and_tooltips_without_hover_styles(cx: &mut TestAppContext) {
+    let hovered = Rc::new(Cell::new(false));
+    let mut page = TestPage::open(cx)
+        .pane({
+            let hovered = hovered.clone();
+            move |_, _| {
+                let hovered = hovered.clone();
+                let button = div().id("button").size_full();
+                button.on_hover(move |is_hovered, _, _| hovered.set(*is_hovered))
+            }
+        })
+        .pane(|_, _| {
+            let button = div().id("help").size_full();
+            button.tooltip(|_, cx| {
+                cx.new(|_| Pane {
+                    renders: 0,
+                    content: Rc::new(|_, _| {
+                        let tooltip = div().size(px(10.));
+                        tooltip
+                            .debug_selector(|| "tooltip".into())
+                            .into_any_element()
+                    }),
+                })
+                .into()
+            })
+        });
+    page.cx.update(|window, _| window.activate_window());
+    page.cx
+        .simulate_mouse_move(at(10., 10.), None, Modifiers::none());
+    assert!(hovered.get());
+    page.cx.simulate_keystrokes("a");
+    assert!(!hovered.get());
+
+    page.move_to(10., 60.);
+    page.cx.executor().advance_clock(Duration::from_secs(1));
+    page.settle();
+    assert!(page.cx.debug_bounds("tooltip").is_some());
+    page.cx.simulate_keystrokes("a");
+    page.cx.run_until_parked();
+    page.cx.update(|window, cx| window.draw_if_dirty(cx));
+    assert!(page.cx.debug_bounds("tooltip").is_none());
+}
+
+#[gpui::test]
+fn moving_the_window_on_the_screen_draws_no_frame(cx: &mut TestAppContext) {
+    let mut root = TestRoot::open(cx, true);
+    let origins = Rc::new(RefCell::new(Vec::new()));
+    let view = root.view.clone();
+    let _observer = root.cx.update(|window, cx| {
+        let origins = origins.clone();
+        view.update(cx, |_, cx| {
+            cx.observe_window_bounds(window, move |_, window, _| {
+                origins.borrow_mut().push(window.bounds().origin);
+            })
+        })
+    });
+    let bounds = root.cx.update(|window, _| window.bounds());
+    let move_by = |x: f32, root: &mut TestRoot| {
+        let to = Bounds::new(bounds.origin + at(x, 0.), bounds.size);
+        let frames = root.frames_after(|cx| cx.update(|window, _| window.set_bounds(to, None)));
+        assert_eq!(origins.take(), [to.origin]);
+        frames
+    };
+    for step in 1..4 {
+        assert_eq!(move_by(step as f32, &mut root), 0, "step {step}");
+    }
+
+    // The window moved away from under the pointer, which leaves the hovered element.
+    let platform_window = root.cx.platform_window();
+    platform_window.place_pointer(at(100., 10.));
+    assert_eq!(move_by(10., &mut root), 1);
+    assert_eq!(move_by(11., &mut root), 0);
+
+    // Platforms report a window that was maximized without a new size as moved.
+    for frames in [1, 0] {
+        let maximized = root.frames_after(|_| platform_window.maximize_in_place());
+        assert_eq!(maximized, frames);
+    }
+
+    let shown = Rc::new(Cell::new(Point::default()));
+    let mut page = TestPage::open(cx).pane({
+        let shown = shown.clone();
+        move |window, _| {
+            shown.set(window.bounds().origin);
+            div()
+        }
+    });
+    for x in [20., 30.] {
+        let to = Bounds::new(at(x, 0.), bounds.size);
+        page.renders_after(|cx| cx.update(|window, _| window.set_bounds(to, None)));
+        assert_eq!(shown.get(), to.origin);
+    }
+}
+
+#[gpui::test]
+fn moving_files_from_another_application_draws_only_drag_over_styles(cx: &mut TestAppContext) {
+    let pointer = Rc::new(Cell::new(Point::default()));
+    let mut root = TestRoot::open(cx, false);
+    let mut page = TestPage::open(cx)
+        .pane({
+            let pointer = pointer.clone();
+            move |_, _| {
+                let pointer = pointer.clone();
+                div()
+                    .size_full()
+                    .drag_over::<ExternalPaths>(move |style, _, window, _| {
+                        pointer.set(window.mouse_position());
+                        style.bg(red())
+                    })
+            }
+        })
+        .pane(|_, _| div());
+    let file_drop = |cx: &mut VisualTestContext, event| {
+        cx.update(|window, cx| {
+            window.dispatch_event(PlatformInput::FileDrop(event), cx);
+        });
+    };
+    let enter = |cx: &mut VisualTestContext, position| {
+        let paths = ExternalPaths(vec!["/tmp/a.png".into()].into());
+        file_drop(cx, FileDropEvent::Entered { position, paths });
+    };
+    let drag_to = |cx: &mut VisualTestContext, position| {
+        file_drop(cx, FileDropEvent::Pending { position });
+    };
+
+    assert!(root.frames_after(|cx| enter(cx, at(10., 10.))) > 0);
+    for x in 12..15 {
+        let position = at(x as f32, 10.);
+        assert_eq!(root.frames_after(|cx| drag_to(cx, position)), 0);
+    }
+    let exited = root.frames_after(|cx| file_drop(cx, FileDropEvent::Exited));
+    assert_eq!(exited, 1);
+
+    enter(&mut page.cx, at(10., 60.));
+    page.settle();
+    let mut quads_at = |y: f32| {
+        drag_to(&mut page.cx, at(10., y));
+        page.cx.run_until_parked();
+        page.cx.update(|window, cx| {
+            window.draw_if_dirty(cx);
+            window.rendered_frame.scene.quads.len()
+        })
+    };
+    assert_eq!(quads_at(70.), 0);
+    for y in [10., 20.] {
+        assert_eq!(quads_at(y), 1);
+        assert_eq!(pointer.get(), at(10., y));
+    }
+    assert_eq!(quads_at(70.), 0);
 }
 
 #[derive(Clone)]
