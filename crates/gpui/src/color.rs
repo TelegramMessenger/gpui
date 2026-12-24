@@ -11,15 +11,27 @@ use std::{
     hash::{Hash, Hasher},
 };
 
+const CHANNELS: [f32; 256] = {
+    let mut values = [0.0; 256];
+    let mut i = 0;
+    while i < values.len() {
+        values[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    values
+};
+
 /// Convert an RGB hex color code number to a color type
+#[inline]
 pub fn rgb(hex: u32) -> Rgba {
-    let [_, r, g, b] = hex.to_be_bytes().map(|b| (b as f32) / 255.0);
+    let [_, r, g, b] = hex.to_be_bytes().map(|b| CHANNELS[b as usize]);
     Rgba { r, g, b, a: 1.0 }
 }
 
 /// Convert an RGBA hex color code number to [`Rgba`]
+#[inline]
 pub fn rgba(hex: u32) -> Rgba {
-    let [r, g, b, a] = hex.to_be_bytes().map(|b| (b as f32) / 255.0);
+    let [r, g, b, a] = hex.to_be_bytes().map(|b| CHANNELS[b as usize]);
     Rgba { r, g, b, a }
 }
 

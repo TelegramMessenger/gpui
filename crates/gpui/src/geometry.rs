@@ -3043,10 +3043,45 @@ impl PartialEq for Pixels {
 
 impl Eq for Pixels {}
 
+#[inline]
+fn pixel_lt(a: f32, b: f32) -> bool {
+    if a.is_nan() || b.is_nan() {
+        a.total_cmp(&b).is_lt()
+    } else {
+        a < b
+    }
+}
+
+macro_rules! pixel_relations {
+    () => {
+        #[inline]
+        fn lt(&self, other: &Self) -> bool {
+            pixel_lt(self.0, other.0)
+        }
+
+        #[inline]
+        fn le(&self, other: &Self) -> bool {
+            !other.lt(self)
+        }
+
+        #[inline]
+        fn gt(&self, other: &Self) -> bool {
+            other.lt(self)
+        }
+
+        #[inline]
+        fn ge(&self, other: &Self) -> bool {
+            !self.lt(other)
+        }
+    };
+}
+
 impl PartialOrd for Pixels {
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
     }
+
+    pixel_relations!();
 }
 
 impl Ord for Pixels {
@@ -3293,6 +3328,8 @@ impl PartialOrd for ScaledPixels {
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
     }
+
+    pixel_relations!();
 }
 
 // `BoundsTree` encodes this ordering as integers in `encode_scaled_pixels`, so
@@ -4150,6 +4187,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixel_relations_match_ord() {
+        fn check<T: Ord>(a: T, b: T) {
+            let order = a.cmp(&b);
+            assert_eq!(a < b, order.is_lt());
+            assert_eq!(a <= b, order.is_le());
+            assert_eq!(a > b, order.is_gt());
+            assert_eq!(a >= b, order.is_ge());
+        }
+
+        let values = [
+            -f32::NAN,
+            f32::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            1.0,
+            f32::INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7fc0_0001),
+        ];
+        for a in values {
+            for b in values {
+                check(px(a), px(b));
+                check(ScaledPixels(a), ScaledPixels(b));
+            }
+        }
+    }
 
     #[test]
     fn angle_units_preserve_direction_and_revolutions() {
