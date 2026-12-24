@@ -182,11 +182,29 @@ impl ImageOwners {
     }
 }
 
+#[derive(Default)]
+struct ResidentTextureAccounting {
+    tiles: usize,
+    tile_bytes: usize,
+    texture_bytes: usize,
+    last_active_frame: u64,
+}
+
+impl ResidentTextureAccounting {
+    fn upper_bound(&self) -> usize {
+        self.tile_bytes.max(self.texture_bytes)
+    }
+}
+
 pub(super) struct WindowImageAtlasCache {
     frame_counter: u64,
     svg_requests: FxHashMap<ImageId, SvgRasterRequest>,
     max_inactive_bytes: usize,
     resident_tiles: FxHashMap<ImageTileKey, ResidentImageTile>,
+    resident_textures: FxHashMap<AtlasTextureId, ResidentTextureAccounting>,
+    total_resident_upper_bound: usize,
+    drop_requested_count: usize,
+    animation_over_budget_count: usize,
     tile_retention: BufferRetention,
     owners: ImageOwners,
 }
@@ -198,8 +216,74 @@ impl WindowImageAtlasCache {
             svg_requests: FxHashMap::default(),
             max_inactive_bytes,
             resident_tiles: FxHashMap::default(),
+            resident_textures: FxHashMap::default(),
+            total_resident_upper_bound: 0,
+            drop_requested_count: 0,
+            animation_over_budget_count: 0,
             tile_retention: BufferRetention::default(),
             owners: ImageOwners::default(),
+        }
+    }
+
+    fn account_tile_added(
+        &mut self,
+        texture_id: AtlasTextureId,
+        bytes: usize,
+        drop_requested: bool,
+        animation_over_budget: bool,
+        sprite_atlas: &dyn PlatformAtlas,
+    ) {
+        if drop_requested {
+            self.drop_requested_count += 1;
+        }
+        if animation_over_budget {
+            self.animation_over_budget_count += 1;
+        }
+        let entry = self.resident_textures.entry(texture_id).or_insert_with(|| {
+            ResidentTextureAccounting {
+                tiles: 0,
+                tile_bytes: 0,
+                texture_bytes: sprite_atlas.texture_bytes(texture_id),
+                last_active_frame: 0,
+            }
+        });
+        let old_bound = if entry.tiles == 0 {
+            0
+        } else {
+            entry.upper_bound()
+        };
+        entry.tiles += 1;
+        entry.tile_bytes = entry.tile_bytes.saturating_add(bytes);
+        let new_bound = entry.upper_bound();
+        self.total_resident_upper_bound = self
+            .total_resident_upper_bound
+            .saturating_sub(old_bound)
+            .saturating_add(new_bound);
+    }
+
+    fn account_tile_removed(&mut self, tile: &ResidentImageTile) {
+        if tile.drop_requested {
+            self.drop_requested_count = self.drop_requested_count.saturating_sub(1);
+        }
+        if tile.animation_over_budget {
+            self.animation_over_budget_count = self.animation_over_budget_count.saturating_sub(1);
+        }
+        if let Entry::Occupied(mut entry) = self.resident_textures.entry(tile.texture_id) {
+            let old_bound = entry.get().upper_bound();
+            let accounting = entry.get_mut();
+            accounting.tiles = accounting.tiles.saturating_sub(1);
+            accounting.tile_bytes = accounting.tile_bytes.saturating_sub(tile.bytes);
+            if accounting.tiles == 0 {
+                entry.remove();
+                self.total_resident_upper_bound =
+                    self.total_resident_upper_bound.saturating_sub(old_bound);
+            } else {
+                let new_bound = accounting.upper_bound();
+                self.total_resident_upper_bound = self
+                    .total_resident_upper_bound
+                    .saturating_sub(old_bound)
+                    .saturating_add(new_bound);
+            }
         }
     }
 
@@ -221,24 +305,38 @@ impl WindowImageAtlasCache {
             tile_bytes
         };
         let frame_count = data.frame_count();
-        let entry = self.resident_tiles.entry(key);
-        let drop_requested = match &entry {
-            Entry::Occupied(entry) => entry.get().drop_requested,
-            Entry::Vacant(_) => {
+        let animation_over_budget =
+            frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
+        let previous = self.resident_tiles.remove(&key);
+        let drop_requested = match &previous {
+            Some(old) => {
+                self.account_tile_removed(old);
+                old.drop_requested
+            }
+            None => {
                 self.owners.add_tile(data);
                 false
             }
         };
-        entry.insert_entry(ResidentImageTile {
-            params,
-            texture_id: tile.texture_id,
+        self.account_tile_added(
+            tile.texture_id,
             bytes,
-            last_used_frame: self.frame_counter,
             drop_requested,
-            pinned_for_reap: false,
-            animation_over_budget: frame_count > 1
-                && bytes.saturating_mul(frame_count) > self.max_inactive_bytes,
-        });
+            animation_over_budget,
+            sprite_atlas,
+        );
+        self.resident_tiles.insert(
+            key,
+            ResidentImageTile {
+                params,
+                texture_id: tile.texture_id,
+                bytes,
+                last_used_frame: self.frame_counter,
+                drop_requested,
+                pinned_for_reap: false,
+                animation_over_budget,
+            },
+        );
     }
 
     fn svg_tile(
@@ -300,8 +398,11 @@ impl WindowImageAtlasCache {
             };
             let key = ImageTileKey::Frame(params);
             if rendered_painted.contains(&key) || records.contains_painted_image(key) {
-                if let Some(tile) = self.resident_tiles.get_mut(&key) {
+                if let Some(tile) = self.resident_tiles.get_mut(&key)
+                    && !tile.drop_requested
+                {
                     tile.drop_requested = true;
+                    self.drop_requested_count += 1;
                 }
             } else {
                 self.remove_tile(key);
@@ -309,16 +410,21 @@ impl WindowImageAtlasCache {
             }
         }
         if data.svg.is_some() {
+            let mut newly_requested = 0usize;
             self.retain_tiles(sprite_atlas, |key, tile, _| {
                 if !matches!(key, ImageTileKey::Svg(key) if key.image_id == data.id) {
                     return true;
                 }
                 if rendered_painted.contains(key) || records.contains_painted_image(*key) {
-                    tile.drop_requested = true;
+                    if !tile.drop_requested {
+                        tile.drop_requested = true;
+                        newly_requested += 1;
+                    }
                     return true;
                 }
                 false
             });
+            self.drop_requested_count += newly_requested;
         }
     }
 
@@ -342,12 +448,26 @@ impl WindowImageAtlasCache {
         let current_frame = self.frame_counter;
 
         let mut active_tiles = 0;
+        let mut active_reduction = 0usize;
+        let mut last_texture: Option<AtlasTextureId> = None;
         for key in rendered_painted {
             if let Some(tile) = self.resident_tiles.get_mut(key)
                 && tile.last_used_frame != current_frame
             {
                 tile.last_used_frame = current_frame;
                 active_tiles += 1;
+                active_reduction = active_reduction.saturating_add(tile.bytes);
+                if last_texture != Some(tile.texture_id) {
+                    last_texture = Some(tile.texture_id);
+                    if let Some(accounting) = self.resident_textures.get_mut(&tile.texture_id)
+                        && accounting.last_active_frame != current_frame
+                    {
+                        accounting.last_active_frame = current_frame;
+                        active_reduction = active_reduction.saturating_add(
+                            accounting.upper_bound().saturating_sub(accounting.tile_bytes),
+                        );
+                    }
+                }
             }
         }
         let inactive_tiles = self.resident_tiles.len() - active_tiles;
@@ -355,7 +475,19 @@ impl WindowImageAtlasCache {
             return;
         }
 
-        let check_owners = inactive_tiles < active_tiles || self.owners.has_expired_owner();
+        let inactive_upper_bound = self
+            .total_resident_upper_bound
+            .saturating_sub(active_reduction);
+        let has_expired_owner = self.owners.has_expired_owner();
+        if self.drop_requested_count == 0
+            && self.animation_over_budget_count == 0
+            && !has_expired_owner
+            && inactive_upper_bound <= self.max_inactive_bytes
+        {
+            return;
+        }
+
+        let check_owners = has_expired_owner;
         let mut texture_groups = FxHashMap::<AtlasTextureId, InactiveTextureGroup>::default();
         self.retain_tiles(sprite_atlas, |key, tile, owners| {
             let active = tile.last_used_frame == current_frame;
@@ -451,6 +583,7 @@ impl WindowImageAtlasCache {
 
     fn remove_tile(&mut self, key: ImageTileKey) -> Option<ResidentImageTile> {
         let tile = self.resident_tiles.remove(&key)?;
+        self.account_tile_removed(&tile);
         self.owners.remove_tile(key);
         Some(tile)
     }
@@ -460,11 +593,38 @@ impl WindowImageAtlasCache {
         sprite_atlas: &dyn PlatformAtlas,
         mut keep: impl FnMut(&ImageTileKey, &mut ResidentImageTile, &ImageOwners) -> bool,
     ) {
+        let owners = &mut self.owners;
+        let resident_textures = &mut self.resident_textures;
+        let total_resident_upper_bound = &mut self.total_resident_upper_bound;
+        let drop_requested_count = &mut self.drop_requested_count;
+        let animation_over_budget_count = &mut self.animation_over_budget_count;
         self.resident_tiles.retain(|key, tile| {
-            if keep(key, tile, &self.owners) {
+            if keep(key, tile, owners) {
                 return true;
             }
-            self.owners.remove_tile(*key);
+            if tile.drop_requested {
+                *drop_requested_count = drop_requested_count.saturating_sub(1);
+            }
+            if tile.animation_over_budget {
+                *animation_over_budget_count = animation_over_budget_count.saturating_sub(1);
+            }
+            if let Entry::Occupied(mut entry) = resident_textures.entry(tile.texture_id) {
+                let old_bound = entry.get().upper_bound();
+                let accounting = entry.get_mut();
+                accounting.tiles = accounting.tiles.saturating_sub(1);
+                accounting.tile_bytes = accounting.tile_bytes.saturating_sub(tile.bytes);
+                if accounting.tiles == 0 {
+                    entry.remove();
+                    *total_resident_upper_bound =
+                        total_resident_upper_bound.saturating_sub(old_bound);
+                } else {
+                    let new_bound = accounting.upper_bound();
+                    *total_resident_upper_bound = total_resident_upper_bound
+                        .saturating_sub(old_bound)
+                        .saturating_add(new_bound);
+                }
+            }
+            owners.remove_tile(*key);
             sprite_atlas.remove(&AtlasKey::from(tile.params));
             false
         });
