@@ -4,8 +4,8 @@ use crate::linux::ImeInput;
 #[derive(Default)]
 pub(super) struct ComposedText {
     shown: String,
-    /// The text of a composition that has ended with its text left in the window. IBus and fcitx 4
-    /// still send that text when they are reset.
+    /// The text of a composition that has ended without the input method. IBus and fcitx 4 still
+    /// send that text when they are reset.
     kept: Option<String>,
 }
 
@@ -30,7 +30,8 @@ impl ComposedText {
         false
     }
 
-    /// Call this when a composition ends and its text stays in the window.
+    /// Call this when a composition ends without the input method, because its text stays in the
+    /// window or the app has replaced it.
     pub(super) fn keep(&mut self) {
         let text = std::mem::take(&mut self.shown);
         self.kept = Some(text).filter(|text| !text.is_empty());

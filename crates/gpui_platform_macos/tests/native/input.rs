@@ -9,6 +9,7 @@ use gpui::{
 mod capture;
 mod first_mouse;
 pub(crate) mod ime;
+mod modifiers;
 mod named_keys;
 
 #[derive(Debug, PartialEq)]

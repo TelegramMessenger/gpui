@@ -710,6 +710,8 @@ struct MacWindowState {
     previous_modifiers_changed_event: Option<PlatformInput>,
     key_down_for_do_command: Option<KeyDownEvent>,
     do_command_handled: Option<bool>,
+    // Whether an input method has marked text in the focused element and not finished it.
+    composing: bool,
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
@@ -736,6 +738,16 @@ struct MacWindowState {
 }
 
 impl MacWindowState {
+    /// The held modifiers as this window sees them. While another window has the keyboard, it gets
+    /// their changes too, so for this one they count as released.
+    fn modifiers(&self) -> Modifiers {
+        if self.native_window().isKeyWindow() {
+            current_modifiers()
+        } else {
+            Modifiers::none()
+        }
+    }
+
     fn move_traffic_light(&mut self) {
         if !self.native_titlebar_visible {
             self.update_native_titlebar_visibility();
@@ -1255,6 +1267,7 @@ impl MacWindow {
                     previous_modifiers_changed_event: None,
                     key_down_for_do_command: None,
                     do_command_handled: None,
+                    composing: false,
                     external_files_dragged: false,
                     first_mouse: false,
                     app_owns_titlebar_drag,
@@ -1942,7 +1955,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn modifiers(&self) -> Modifiers {
-        current_modifiers()
+        self.0.lock().modifiers()
     }
 
     fn capslock(&self) -> Capslock {
@@ -2905,7 +2918,7 @@ fn current_capslock() -> Capslock {
     }
 }
 
-unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
+pub(crate) unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
     unsafe {
         msg_send![window, isKindOfClass: WINDOW_CLASS]
             || msg_send![window, isKindOfClass: PANEL_CLASS]
@@ -3203,6 +3216,18 @@ fn held_key_text(event: &KeyDownEvent) -> Option<&str> {
     event.keystroke.key_char.as_deref()
 }
 
+fn discard_marked_text(this: &AnyObject) {
+    // SAFETY: AppKit calls the live GPUI view on the main thread. No lock is held during the
+    // message, which can call the view back.
+    unsafe {
+        get_window_state(this).lock().composing = false;
+        let input_context: *mut AnyObject = msg_send![this, inputContext];
+        if !input_context.is_null() {
+            let _: () = msg_send![input_context, discardMarkedText];
+        }
+    }
+}
+
 fn send_to_input_context(this: &AnyObject, native_event: *mut AnyObject) -> Bool {
     // SAFETY: AppKit calls the view on the main thread, with an event that outlives the call.
     unsafe {
@@ -3268,6 +3293,11 @@ extern "C" fn handle_key_event(
                 with_input_handler(this, |input_handler| input_handler.marked_text_range())
                     .flatten()
                     .is_some();
+            // The element with the composition lost the focus, or the app replaced its text. All
+            // elements share this view, so AppKit would continue the composition here.
+            if !is_composing && window_state.lock().composing {
+                discard_marked_text(this);
+            }
 
             if should_send_key_to_ime_first(&key_down_event.keystroke, is_composing, |shortcut| {
                 main_thread_marker().is_some_and(is_ime_input_source_active)
@@ -3480,9 +3510,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                         })
                         .unwrap_or(false)
                     {
-                        unsafe {
-                            let _: () = msg_send![input_context, discardMarkedText];
-                        }
+                        discard_marked_text(this);
                         with_input_handler(this, |input_handler| input_handler.unmark_text());
                     }
                 }
@@ -3773,15 +3801,38 @@ fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
         .detach();
 }
 
+/// Tells GPUI which modifiers are held, unless it knows already.
+fn report_modifiers(window_state: &Rc<Mutex<MacWindowState>>) {
+    let mut lock = window_state.lock();
+    let current = ModifiersChangedEvent {
+        modifiers: lock.modifiers(),
+        capslock: current_capslock(),
+    };
+    let unchanged = match &lock.previous_modifiers_changed_event {
+        Some(PlatformInput::ModifiersChanged(previous)) => {
+            previous.modifiers == current.modifiers && previous.capslock == current.capslock
+        }
+        // Nothing was held since the window opened.
+        _ => current.modifiers == Modifiers::none() && !current.capslock.on,
+    };
+    if unchanged {
+        return;
+    }
+    let Some(mut callback) = lock.event_callback.take() else {
+        return;
+    };
+    let event = PlatformInput::ModifiersChanged(current);
+    lock.previous_modifiers_changed_event = Some(event.clone());
+    drop(lock);
+    callback(event);
+    window_state.lock().event_callback = Some(callback);
+}
+
 extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *mut AnyObject) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.lock();
+    let lock = window_state.lock();
     let is_active = lock.native_window().isKeyWindow();
-
-    // Modifiers can change while another window has the keyboard, so the last
-    // reported value no longer tells whether the next one is a change.
-    lock.previous_modifiers_changed_event = None;
 
     // AppKit also unhides the cursor on activation changes, so mirror that here.
     lock.cursor_visible.store(true, Ordering::Relaxed);
@@ -3860,7 +3911,10 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
                 drop(lock);
                 callback(is_active);
                 window_state.lock().activate_callback = Some(callback);
-            };
+            } else {
+                drop(lock);
+            }
+            report_modifiers(&window_state);
         })
         .detach();
 }
@@ -4183,6 +4237,7 @@ extern "C" fn insert_text(
             return;
         };
         let replacement_range = replacement_range.to_range();
+        get_window_state(this).lock().composing = false;
         with_input_handler(this, |input_handler| {
             input_handler.replace_text_in_range(replacement_range, &text)
         });
@@ -4206,12 +4261,16 @@ extern "C" fn set_marked_text(
         let selected_range = selected_range.to_range();
         let replacement_range = replacement_range.to_range();
         let text = text.to_str();
-        with_input_handler(this, |input_handler| {
-            input_handler.replace_and_mark_text_in_range(replacement_range, text, selected_range)
+        let composing = with_input_handler(this, |input_handler| {
+            input_handler.replace_and_mark_text_in_range(replacement_range, text, selected_range);
+            input_handler.marked_text_range().is_some()
         });
+        get_window_state(this).lock().composing = composing.unwrap_or(false);
     }
 }
 extern "C" fn unmark_text(this: &AnyObject, _: Sel) {
+    // SAFETY: AppKit calls the live GPUI view.
+    unsafe { get_window_state(this) }.lock().composing = false;
     with_input_handler(this, |input_handler| input_handler.unmark_text());
 }
 

@@ -17,6 +17,20 @@ async fn menu_and_clear_keys_reach_the_focused_view(cx: &mut AsyncApp) {
 }
 
 #[test]
+async fn a_key_released_while_command_is_held_reaches_the_focused_view(cx: &mut AsyncApp) {
+    let (handle, mut events) = probe(cx).await;
+    let flags = Flags::Command | Flags::Function;
+    driver::release_key_through_app(handle, 123, "\u{f702}", flags, cx).await;
+    // Another key, so that a missing release fails the test and doesn't block it.
+    driver::press_f8(handle, cx).await;
+    assert_eq!(events.next().await, Some(Event::KeyUp("left".into())));
+    assert_eq!(
+        events.next().await,
+        Some(Event::KeyDown("f8".into(), false))
+    );
+}
+
+#[test]
 fn the_clear_key_types_nothing() {
     let keystroke = Keystroke::parse("clear").unwrap().with_simulated_ime();
     assert_eq!(keystroke.key_char, None);

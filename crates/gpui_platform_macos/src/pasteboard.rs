@@ -100,16 +100,18 @@ impl Pasteboard {
                     return Some(ClipboardItem { entries });
                 }
             }
-
-            // Next, check for a plain string.
-            if let Some(string_entry) = self.read_string_from_pasteboard() {
-                return Some(ClipboardItem {
-                    entries: vec![string_entry],
-                });
-            }
         }
 
-        self.read_image(image_preferences).map(ClipboardItem::from)
+        // Next, check for a plain string. An empty one gives way to an image.
+        let text = self.read_string_from_pasteboard();
+        if !matches!(&text, Some(ClipboardEntry::String(text)) if !text.text.is_empty())
+            && let Some(image) = self.read_image(image_preferences)
+        {
+            return Some(image.into());
+        }
+        text.map(|text| ClipboardItem {
+            entries: vec![text],
+        })
     }
 
     fn read_image(&self, preferences: &ClipboardImagePreferences) -> Option<Image> {
@@ -378,6 +380,23 @@ mod tests {
         let after = ClipboardItem::new_string("after".into());
         clipboard.write(after.clone());
         assert_eq!(clipboard.read(), Some(after));
+    }
+
+    #[test]
+    fn an_empty_text_gives_way_to_an_image() {
+        let clipboard = TestPasteboard::unique();
+        let image = Image::from_bytes(ImageFormat::PNG, vec![1]);
+        for (text, expected) in [
+            ("", ClipboardItem::from(image.clone())),
+            ("text", ClipboardItem::new_string("text".into())),
+        ] {
+            clipboard.write(ClipboardItem::new_string(text.into()));
+            clipboard.0.inner.setData_forType(
+                Some(&NSData::with_bytes(image.bytes())),
+                &pasteboard_type_for_image(&image.format),
+            );
+            assert_eq!(clipboard.read(), Some(expected), "{text:?}");
+        }
     }
 
     #[test]

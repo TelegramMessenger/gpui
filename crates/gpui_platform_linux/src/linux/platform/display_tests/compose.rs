@@ -253,5 +253,25 @@ pub(super) async fn check(cx: &mut AsyncApp) {
         popup
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
+
+        // The accent goes with the focus, also when a dialog of the window takes it.
+        press_keys(handle, &["dead_acute"], cx).await;
+        assert!(matches!(edits.next().await, Some(Edit::Mark { .. })));
+        let dialog = WindowOptions {
+            kind: WindowKind::Dialog,
+            ..Default::default()
+        };
+        let dialog = cx
+            .update(|cx| cx.open_window(dialog, |_, cx| cx.new(|_| Empty)))
+            .await
+            .unwrap();
+        press_keys(dialog, &["a"], cx).await;
+        assert_eq!(
+            edits.next().await,
+            Some(Edit::Commit(Some(0..1), "".into()))
+        );
+        dialog
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
     }
 }

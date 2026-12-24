@@ -10,9 +10,11 @@ use gpui::{
 use objc2::{
     msg_send,
     rc::{Retained, Weak, autoreleasepool},
-    runtime::AnyObject,
+    runtime::{AnyObject, Bool, ClassBuilder, Sel},
+    sel,
 };
-use objc2_foundation::{NSAttributedString, NSRange, NSString};
+use objc2_app_kit::NSEventModifierFlags;
+use objc2_foundation::{NSAttributedString, NSNotFound, NSRange, NSString};
 
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
@@ -230,4 +232,85 @@ async fn attributed_substring_is_autoreleased(cx: &mut AsyncApp) {
         Weak::from_retained(&substring)
     });
     assert!(substring.load().is_none(), "the substring leaked");
+}
+
+thread_local! {
+    static INPUT_CONTEXT_CALLS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Records the calls of the view and keeps them from AppKit, which would answer according to the
+/// keyboard layout of the machine.
+fn record_input_context_calls(view: &AnyObject) {
+    extern "C" fn handle_event(_: &AnyObject, _: Sel, _: *mut AnyObject) -> Bool {
+        INPUT_CONTEXT_CALLS.with_borrow_mut(|calls| calls.push("handle key"));
+        Bool::YES
+    }
+    extern "C" fn discard_marked_text(_: &AnyObject, _: Sel) {
+        INPUT_CONTEXT_CALLS.with_borrow_mut(|calls| calls.push("discard"));
+    }
+    // SAFETY: The functions have the signatures of the methods that they override, and the new
+    // class has the same layout as the object's own one.
+    unsafe {
+        let context: Retained<AnyObject> = msg_send![view, inputContext];
+        let mut class = ClassBuilder::new(c"RecordingInputContext", context.class()).unwrap();
+        class.add_method(
+            sel!(handleEvent:),
+            handle_event as extern "C" fn(_, _, _) -> _,
+        );
+        class.add_method(
+            sel!(discardMarkedText),
+            discard_marked_text as extern "C" fn(_, _),
+        );
+        AnyObject::set_class(&context, class.register());
+    }
+}
+
+#[test]
+async fn a_composition_ends_with_its_field_or_text(cx: &mut AsyncApp) {
+    let (handle, _edits) = field(cx).await;
+    let view = handle
+        .update(cx, |_, window, _| native_view(window))
+        .unwrap();
+    record_input_context_calls(&view);
+    let compose = || {
+        let accent = NSString::from_str("´");
+        let current = NSRange::new(NSNotFound as usize, 0);
+        // SAFETY: The view implements NSTextInputClient, and the text outlives the call.
+        unsafe {
+            let _: () = msg_send![&*view, setMarkedText: &*accent, selectedRange: NSRange::new(1, 0), replacementRange: current];
+        }
+    };
+    let none = NSEventModifierFlags::empty();
+
+    compose();
+    driver::press_key(handle, 14, "e", none, cx).await;
+    assert_eq!(INPUT_CONTEXT_CALLS.take(), ["handle key"]);
+
+    // For example, a shortcut sends the message and clears the field.
+    handle
+        .update(cx, |field, _, _| field.client.marked.take())
+        .unwrap();
+    driver::press_key(handle, 14, "e", none, cx).await;
+    assert_eq!(INPUT_CONTEXT_CALLS.take(), ["discard", "handle key"]);
+
+    compose();
+    let (edits, _next_edits) = mpsc::unbounded();
+    handle
+        .update(cx, |field, window, cx| {
+            field.client = Client {
+                edits,
+                marked: Rc::default(),
+            };
+            field.focus = cx.focus_handle();
+            field.focus.focus(window, cx);
+            cx.notify();
+        })
+        .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
+    driver::press_key(handle, 14, "e", none, cx).await;
+    assert_eq!(INPUT_CONTEXT_CALLS.take(), ["discard", "handle key"]);
+
+    driver::press_key(handle, 14, "e", none, cx).await;
+    assert_eq!(INPUT_CONTEXT_CALLS.take(), ["handle key"]);
 }

@@ -127,8 +127,95 @@ fn isolated_display_composed_text_stays_in_its_window() {
             assert_eq!([text.committed, text.composed], ["1", ""]);
             let text = other_field.wait_for(|text| !text.composed.is_empty()).await;
             assert_eq!([text.committed, text.composed], ["", "1"]);
+            // The text of the input method, which came before this answer, was a copy.
+            assert_eq!(field.text.borrow().committed, "1");
         })
     });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_composed_text_stays_after_the_focus_leaves() {
+    run_with(InputMethod::start_without_commit_on_reset(), |cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            let (other_window, _other_field) = open_field(cx).await;
+            field.compose(window, cx).await;
+            press_keys(other_window, &["a"], cx).await;
+            let text = field.wait_for(|text| text.composed.is_empty()).await;
+            assert_eq!(text.committed, "1");
+        })
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_composed_text_stays_when_a_dialog_takes_the_focus() {
+    run_with(InputMethod::start_without_commit_on_reset(), |cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            field.compose(window, cx).await;
+            let dialog = WindowOptions {
+                kind: WindowKind::Dialog,
+                ..Default::default()
+            };
+            let dialog = cx
+                .update(|cx| cx.open_window(dialog, |_, cx| cx.new(|_| Empty)))
+                .await
+                .unwrap();
+            press_keys(dialog, &["a"], cx).await;
+            let text = field.wait_for(|text| text.composed.is_empty()).await;
+            assert_eq!(text.committed, "1");
+        })
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_field_without_marked_text_gets_the_finished_text() {
+    run(|cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            field.compose(window, cx).await;
+            press_keys(window, &["Return"], cx).await;
+            field.wait_for(|text| !text.committed.is_empty()).await;
+            field.text.take();
+
+            window
+                .update(cx, |field, _, _| field.editor.shows_composition.set(false))
+                .unwrap();
+            press_keys(window, &["a", "b", "Return"], cx).await;
+            let text = field.wait_for(|text| !text.committed.is_empty()).await;
+            assert_eq!(text.committed, "2");
+        })
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_composition_ends_when_the_app_replaces_its_text() {
+    run(replace_composed_text);
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_composition_ends_when_the_app_replaces_its_text_without_a_commit() {
+    run_with(
+        InputMethod::start_without_commit_on_reset(),
+        replace_composed_text,
+    );
+}
+
+fn replace_composed_text(cx: &mut AsyncApp) -> LocalBoxFuture<'_, ()> {
+    Box::pin(async move {
+        let (window, mut field) = open_field(cx).await;
+        field.compose(window, cx).await;
+        // For example, a shortcut sends the message and clears the field.
+        field.text.take();
+        press_keys(window, &["a"], cx).await;
+        let text = field.wait_for(|text| !text.composed.is_empty()).await;
+        assert_eq!([text.committed, text.composed], ["", "1"]);
+    })
 }
 
 /// Counts the windows of an app, with the one that it makes for the input method.
@@ -243,6 +330,7 @@ struct Editor {
     text: Rc<RefCell<Text>>,
     changes: mpsc::UnboundedSender<()>,
     accepts_text_input: Rc<Cell<bool>>,
+    shows_composition: Rc<Cell<bool>>,
 }
 
 impl Editor {
@@ -253,6 +341,7 @@ impl Editor {
             text: text.clone(),
             changes: sender,
             accepts_text_input: Rc::new(Cell::new(true)),
+            shows_composition: Rc::new(Cell::new(true)),
         };
         (editor, Field { text, changes })
     }
@@ -316,7 +405,9 @@ impl InputHandler for Editor {
         _: &mut Window,
         _: &mut App,
     ) {
-        self.edit(|current| current.composed = text.into());
+        if self.shows_composition.get() {
+            self.edit(|current| current.composed = text.into());
+        }
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut App) {

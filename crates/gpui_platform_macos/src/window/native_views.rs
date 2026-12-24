@@ -10,13 +10,13 @@
 //! receives the keys that no view used, as AppKit passes them back up.
 
 use super::{
-    MacWindowState, convert_mouse_position, current_capslock, current_modifiers,
+    MacWindowState, convert_mouse_position, discard_marked_text, report_modifiers,
     window_state_if_set, with_input_handler,
 };
 use crate::events::platform_input_from_native;
 use gpui::{
-    Bounds, KeyDownEvent, ModifiersChangedEvent, NativeViewId, Pixels, PlatformInput, Point, Rgba,
-    ScaledPixels, Scene, WindowBackgroundAppearance,
+    Bounds, KeyDownEvent, NativeViewId, Pixels, PlatformInput, Point, Rgba, ScaledPixels, Scene,
+    WindowBackgroundAppearance,
 };
 use objc2::{
     class, msg_send,
@@ -1420,30 +1420,7 @@ extern "C" fn become_first_responder(this: &AnyObject, _: Sel) -> Bool {
         drop(lock);
         update_accessibility_focus(&window_state, true);
         executor
-            .spawn(async move {
-                let event = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: current_modifiers(),
-                    capslock: current_capslock(),
-                });
-                let mut lock = window_state.lock();
-                let unchanged = matches!(
-                    (&lock.previous_modifiers_changed_event, &event),
-                    (
-                        Some(PlatformInput::ModifiersChanged(previous)),
-                        PlatformInput::ModifiersChanged(current),
-                    ) if previous.modifiers == current.modifiers
-                        && previous.capslock == current.capslock
-                );
-                if unchanged {
-                    return;
-                }
-                lock.previous_modifiers_changed_event = Some(event.clone());
-                if let Some(mut callback) = lock.event_callback.take() {
-                    drop(lock);
-                    callback(event);
-                    window_state.lock().event_callback = Some(callback);
-                }
-            })
+            .spawn(async move { report_modifiers(&window_state) })
             .detach();
         accepted
     }
@@ -1463,8 +1440,7 @@ extern "C" fn resign_first_responder(this: &AnyObject, _: Sel) -> Bool {
             // Keyboard input is leaving GPUI, so an unfinished composition ends here,
             // as it would in a native text view.
             with_input_handler(this, |input_handler| input_handler.unmark_text());
-            let input_context: *mut AnyObject = msg_send![this, inputContext];
-            let _: () = msg_send![input_context, discardMarkedText];
+            discard_marked_text(this);
             update_accessibility_focus(&window_state, false);
         }
         accepted

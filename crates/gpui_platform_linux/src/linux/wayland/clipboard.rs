@@ -14,7 +14,7 @@ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection
 use crate::linux::platform::{
     PIPE_READ_TIMEOUT, clipboard_image, is_utf8_plain_text, read_fd_with_timeout,
 };
-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use gpui::{ClipboardEntry, ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 use gpui_util::ResultExt as _;
 
 /// Text mime types that we'll offer to other programs.
@@ -189,6 +189,26 @@ impl<T: ReceiveData> DataOffer<T> {
                     .filter(|bytes| !bytes.is_empty())?;
                 Some(Image::from_bytes(format, bytes).into())
             })
+    }
+
+    /// Reads the text, or an image if there is no text or an empty one. A source that can't
+    /// deliver a type it offers has no other way to say so than to send nothing.
+    fn read_text_or_image(
+        &self,
+        connection: &Connection,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
+        let text = self.read_text(connection);
+        let has_text = text
+            .iter()
+            .flat_map(ClipboardItem::entries)
+            .any(|entry| matches!(entry, ClipboardEntry::String(text) if !text.text().is_empty()));
+        if has_text {
+            return text;
+        }
+        // The caller keeps the result for the next paste, which has to ask a stalled source again.
+        self.read_image(connection, preferences)
+            .or_else(|| text.filter(|_| !self.stalled.get()))
     }
 }
 
@@ -472,8 +492,7 @@ impl Clipboard {
 
         let item = offer
             .read_copied_files(&self.connection)
-            .or_else(|| offer.read_text(&self.connection))
-            .or_else(|| offer.read_image(&self.connection, preferences))?;
+            .or_else(|| offer.read_text_or_image(&self.connection, preferences))?;
 
         self.cached_read = Some(item.clone());
         Some(item)
@@ -499,9 +518,7 @@ impl Clipboard {
             return Some(contents.clone());
         }
 
-        let item = offer
-            .read_text(&self.connection)
-            .or_else(|| offer.read_image(&self.connection, preferences))?;
+        let item = offer.read_text_or_image(&self.connection, preferences)?;
 
         self.cached_primary_read = Some(item.clone());
         Some(item)
@@ -555,36 +572,41 @@ mod stalled_source_tests {
     use super::*;
     use std::os::unix::net::UnixStream;
 
-    #[test]
-    fn a_stalled_source_ends_the_paste_but_not_the_next_one() {
-        #[derive(Default)]
-        struct Source {
-            thawed: Cell<bool>,
-            requests: std::cell::RefCell<Vec<(String, File)>>,
-        }
+    #[derive(Default)]
+    struct Source {
+        text: &'static [u8],
+        sends_text: bool,
+        thawed: Cell<bool>,
+        requests: std::cell::RefCell<Vec<(String, File)>>,
+    }
 
-        impl ReceiveData for Source {
-            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
-                let mut file = File::from(fd.try_clone_to_owned().unwrap());
-                file.write_all(b"text").unwrap();
-                if !self.thawed.get() {
-                    self.requests.borrow_mut().push((mime_type, file));
-                }
+    impl ReceiveData for Source {
+        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+            let mut file = File::from(fd.try_clone_to_owned().unwrap());
+            let is_text = mime_type == TEXT_MIME_TYPES[0];
+            file.write_all(if is_text { self.text } else { b"image" })
+                .unwrap();
+            if !self.thawed.get() && !(is_text && self.sends_text) {
+                self.requests.borrow_mut().push((mime_type, file));
             }
         }
+    }
 
+    #[test]
+    fn a_stalled_source_ends_the_paste_but_not_the_next_one() {
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
-        let mut offer = DataOffer::new(Source::default());
+        let mut offer = DataOffer::new(Source {
+            text: b"text",
+            ..Default::default()
+        });
         for mime_type in [TEXT_MIME_TYPES[0], "image/png", "image/jpeg", "image/webp"] {
             offer.add_mime_type(mime_type.into());
         }
         let preferences = ClipboardImagePreferences::new(&[]);
         let paste = |offer: &DataOffer<Source>| {
             offer.stalled.set(false);
-            offer
-                .read_text(&connection)
-                .or_else(|| offer.read_image(&connection, &preferences))
+            offer.read_text_or_image(&connection, &preferences)
         };
 
         assert_eq!(paste(&offer), None);
@@ -599,6 +621,28 @@ mod stalled_source_tests {
         assert_eq!(
             paste(&offer),
             Some(ClipboardItem::new_string("text".into()))
+        );
+    }
+
+    #[test]
+    fn an_empty_text_next_to_a_stalled_image_is_not_the_answer() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut offer = DataOffer::new(Source {
+            sends_text: true,
+            ..Default::default()
+        });
+        for mime_type in [TEXT_MIME_TYPES[0], "image/png"] {
+            offer.add_mime_type(mime_type.into());
+        }
+        let preferences = ClipboardImagePreferences::new(&[]);
+        assert_eq!(offer.read_text_or_image(&connection, &preferences), None);
+
+        offer.inner.thawed.set(true);
+        offer.stalled.set(false);
+        assert_eq!(
+            offer.read_text_or_image(&connection, &preferences),
+            Some(Image::from_bytes(ImageFormat::PNG, b"image".to_vec()).into())
         );
     }
 }

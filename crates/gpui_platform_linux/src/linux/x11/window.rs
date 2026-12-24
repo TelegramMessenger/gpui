@@ -1964,7 +1964,18 @@ impl X11WindowStatePtr {
         focus
     }
 
-    /// Call this when a composition ends because the focus has moved. Its field keeps the text.
+    /// Whether the focused element still shows a composition.
+    pub(crate) fn is_marked(&self) -> bool {
+        with_input_handler(
+            &self.state,
+            |state| &mut state.input_handler,
+            |input_handler| input_handler.marked_text_range().is_some(),
+        )
+        .unwrap_or(false)
+    }
+
+    /// Call this when a composition ends without the input method, which can still send its text.
+    /// That copy is ignored.
     pub(crate) fn keep_composed_text(&self) {
         self.state.borrow_mut().composed_text.keep();
     }
@@ -1978,7 +1989,9 @@ impl X11WindowStatePtr {
         if self.state.borrow_mut().composed_text.is_copy(&ime) {
             return;
         }
-        if self.is_blocked() {
+        // A dialog that takes the focus ends the composition, which adds no input.
+        let ends_composition = matches!(ime, ImeInput::UnmarkText | ImeInput::DeleteText);
+        if self.is_blocked() && !ends_composition {
             return;
         }
         with_input_handler(

@@ -1,7 +1,8 @@
 use crate::input::{Probe, Wheel};
 use crate::macos::native_view;
 use gpui::{AsyncApp, Pixels, Point, WindowHandle};
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{NSPoint, NSString};
 
 pub(super) async fn compose_acute_e<V: gpui::Render + 'static>(
@@ -51,6 +52,25 @@ pub(super) async fn press_key<V: gpui::Render + 'static>(
             view.keyUp(&event);
         }
     }
+}
+
+/// Sends the release of a key to the application, as AppKit does with an event from its queue.
+pub(super) async fn release_key_through_app<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    code: u16,
+    characters: &str,
+    modifiers: NSEventModifierFlags,
+    cx: &mut AsyncApp,
+) {
+    let view = handle
+        .update(cx, |_, window, _| native_view(window))
+        .unwrap();
+    let number = view.window().unwrap().windowNumber();
+    let key = NSString::from_str(characters);
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyUp, NSPoint::default(), modifiers, 0., number, None, &key, &key, false, code,
+    ).unwrap();
+    NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
 }
 
 pub(super) async fn drag<V: gpui::Render + 'static>(

@@ -1,7 +1,8 @@
 use crate::{
     AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacWindow, NSStringExt,
-    events::key_to_menu_equivalent, main_thread_marker, ns_string, pasteboard::Pasteboard,
-    renderer, set_active_window_cursor_style, system_notifications::NotificationCommand,
+    events::key_to_menu_equivalent, is_gpui_window, main_thread_marker, ns_string,
+    pasteboard::Pasteboard, renderer, set_active_window_cursor_style,
+    system_notifications::NotificationCommand,
 };
 use anyhow::{Context as _, anyhow};
 use block2::RcBlock;
@@ -35,10 +36,11 @@ use objc2::{
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark,
     NSAppearanceNameVibrantLight, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController,
-    NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
-    NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace, NSWorkspaceDidWakeNotification,
-    NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillSleepNotification,
+    NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController, NSEvent,
+    NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK,
+    NSOpenPanel, NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace,
+    NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
+    NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSBundle, NSError, NSProcessInfo, NSString, NSURL,
@@ -71,6 +73,10 @@ unsafe fn build_classes() {
             let mut decl = ClassBuilder::new(c"GPUIApplication", class!(NSApplication))
                 .expect("failed to register GPUIApplication");
             decl.add_ivar::<*mut c_void>(MAC_PLATFORM_IVAR);
+            decl.add_method(
+                sel!(sendEvent:),
+                send_event as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+            );
             decl.register()
         }
     };
@@ -1317,9 +1323,12 @@ fn mac_platform_ivar(object: &AnyObject) -> &Ivar {
 // Workaround a bug in macOS Sequoia that adds an extra file-extension
 // sometimes. e.g. `a.sql` becomes `a.sql.s` or `a.txtx` becomes `a.txtx.txt`
 //
+// It also does so to a name with several dots: `foo.html.haml` becomes `foo.html.haml.h`. It never
+// repeats an extension, so `photo.jpg.jpg` was typed.
+//
 // This is conditional on OS version because I'd like to get rid of it, so that
 // you can manually create a file called `a.sql.s`. That said it seems better
-// to break that use-case than breaking `a.sql`.
+// to break that use-case than breaking `a.sql`. The same goes for `strings.en.json.js`.
 fn has_added_extension(path: &Path) -> bool {
     let Some(filename) = path.file_name() else {
         return false;
@@ -1329,8 +1338,33 @@ fn has_added_extension(path: &Path) -> bool {
         .split(|&b| b == b'.')
         .collect::<Vec<_>>();
     // macOS adds extensions of known file types. A number isn't one, so `v1.0.0` was typed.
-    matches!(chunks.as_slice(), &[_, second, third]
-        if second.starts_with(third) && !third.iter().all(u8::is_ascii_digit))
+    matches!(chunks.as_slice(), &[_, .., second, third]
+        if second != third
+            && second.starts_with(third)
+            && !third.iter().all(u8::is_ascii_digit))
+}
+
+/// Hands the release of a key to its window while Command is held. `NSApplication` shows such a
+/// release to event monitors, and normally drops it then.
+extern "C-unwind" fn send_event(this: &AnyObject, _: Sel, event: *mut AnyObject) {
+    // SAFETY: AppKit sends a live event to the live application.
+    unsafe {
+        if let Some(event) = event.as_ref().and_then(|event| event.downcast_ref::<NSEvent>())
+            && event.r#type() == NSEventType::KeyUp
+            && event
+                .modifierFlags()
+                .contains(NSEventModifierFlags::Command)
+            && let Some(marker) = main_thread_marker()
+            // A window that Command-W closed no longer belongs to the event.
+            && let Some(window) = event
+                .window(marker)
+                .or_else(|| NSApplication::sharedApplication(marker).keyWindow())
+            && is_gpui_window(Retained::as_ptr(&window).cast_mut().cast())
+        {
+            window.sendEvent(event);
+        }
+        let _: () = msg_send![super(this, class!(NSApplication)), sendEvent: event];
+    }
 }
 
 extern "C-unwind" fn will_finish_launching(_this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -1739,6 +1773,11 @@ mod save_panel_tests {
             ("a.tar.gz", false),
             ("v1.0.0", false),
             ("notes 1.12.1", false),
+            ("photo.jpg.jpg", false),
+            ("foo.html.haml.h", true),
+            ("backup.v2.tar.gz", false),
+            ("1.2.10.1", false),
+            ("a.b.sql.", false),
         ] {
             let path = Path::new("/tmp").join(name);
             assert_eq!(has_added_extension(&path), expected, "{name}");

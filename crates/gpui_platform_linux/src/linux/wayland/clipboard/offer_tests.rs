@@ -40,6 +40,53 @@ fn invalid_utf8_falls_back_to_the_other_text_type() {
 }
 
 #[test]
+fn an_empty_text_gives_way_to_an_image() {
+    struct Source {
+        text: &'static [u8],
+        image: &'static [u8],
+        requests: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl ReceiveData for Source {
+        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+            let is_image = mime_type == "image/png";
+            File::from(fd.try_clone_to_owned().unwrap())
+                .write_all(if is_image { self.image } else { self.text })
+                .unwrap();
+            self.requests.borrow_mut().push(mime_type);
+        }
+    }
+
+    let (client, _server) = UnixStream::pair().unwrap();
+    let connection = Connection::from_socket(client).unwrap();
+    let preferences = ClipboardImagePreferences::new(&[]);
+    let text_type = "text/plain;charset=utf-8";
+    let image: ClipboardItem = Image::from_bytes(ImageFormat::PNG, b"png".to_vec()).into();
+    let text = |text: &str| ClipboardItem::new_string(text.into());
+    for (sent_text, sent_image, expected, requests) in [
+        (&b""[..], &b"png"[..], image, 2),
+        (b"text", b"png", text("text"), 1),
+        (b"", b"", text(""), 2),
+    ] {
+        let mut offer = DataOffer::new(Source {
+            text: sent_text,
+            image: sent_image,
+            requests: Default::default(),
+        });
+        offer.add_mime_type(text_type.into());
+        offer.add_mime_type("image/png".into());
+        assert_eq!(
+            offer.read_text_or_image(&connection, &preferences),
+            Some(expected)
+        );
+        assert_eq!(
+            *offer.inner.requests.borrow(),
+            [text_type, "image/png"][..requests]
+        );
+    }
+}
+
+#[test]
 fn only_the_drag_offer_can_authorize_a_file_transfer() {
     #[derive(PartialEq)]
     struct Source(u32);

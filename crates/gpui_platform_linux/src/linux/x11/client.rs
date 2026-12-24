@@ -1769,10 +1769,17 @@ impl X11Client {
                 state.keyboard_focused_window = None;
                 state.reset_compose();
                 state.restore_cursor_after_hide();
+                let composing = state.composing;
                 drop(state);
                 window.set_active(false);
                 self.reset_ime();
-                window.handle_ime(ImeInput::DeleteText);
+                // Not every input method sends the composed text when it is reset. An accent of our
+                // own compose state goes.
+                window.handle_ime(if composing {
+                    ImeInput::UnmarkText
+                } else {
+                    ImeInput::DeleteText
+                });
                 // The user went to another window through the program that grabbed the pointer, for
                 // example through its menu. If the pointer is still over this one, it enters again
                 // when the grab ends.
@@ -2284,9 +2291,10 @@ impl X11Client {
             let window = self.get_window(key.event)?;
             let focus = window.ime_focus();
             let last_focus = std::mem::replace(&mut self.0.borrow_mut().ime_focus, focus);
-            // A composition belongs to the field that it started in. The input method may show it
-            // in a window of its own without telling us.
-            if focus != last_focus {
+            let composing = self.0.borrow().composing;
+            // A composition belongs to the field that it started in, and ends when the app replaces
+            // its text. The input method may show it in a window of its own without telling us.
+            if focus != last_focus || (composing && !window.is_marked()) {
                 window.keep_composed_text();
                 self.reset_ime();
             }
@@ -2359,6 +2367,8 @@ impl X11Client {
         }
         drop(state);
         window.handle_ime(ImeInput::SetMarkedText(text, caret));
+        // An element can take the finished text only.
+        let is_marked = window.is_marked();
 
         if let Some(scaled_area) = window.get_ime_area() {
             let ic_attributes = ximc
@@ -2385,6 +2395,9 @@ impl X11Client {
             }
         }
         let mut state = self.0.borrow_mut();
+        if xim_handler.window == window.x_window {
+            state.composing &= is_marked;
+        }
         state.restore_xim(ximc, xim_handler);
         drop(state);
         Some(())
