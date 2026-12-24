@@ -2,7 +2,7 @@
 
 use gpui::{Bounds, ColorSpace, ScaledPixels};
 
-use crate::blend::{self, Channels, Color, FULL, Layer, Pattern, with_four};
+use crate::blend::{self, Channels, Color, FULL, Layer, Pattern};
 
 /// How the color of a gradient changes from pixel to pixel.
 #[derive(Clone, Copy)]
@@ -18,7 +18,29 @@ const RAMP: usize = 1024;
 /// The colors from one stop to the other in equal steps, without dithering.
 struct Ramp {
     colors: Box<[Channels; RAMP]>,
-    weights: Box<[Channels; RAMP]>,
+    weights: Option<Box<[u16; RAMP]>>,
+}
+
+impl Ramp {
+    fn new(colors: &[Color; 2], color_space: ColorSpace, is_opaque: bool) -> Self {
+        let mut ramp_colors = Box::new([Channels::default(); RAMP]);
+        let mut ramp_weights = (!is_opaque).then(|| Box::new([0u16; RAMP]));
+        // The channels of opaque pixels only have to be rounded to 8 bits.
+        let full = if is_opaque { 65280.0 } else { 65535.0 };
+        let inv_max = 1.0 / (RAMP - 1) as f32;
+        for index in 0..RAMP {
+            let [b, g, r, alpha] = eval_color(*colors, color_space, index as f32 * inv_max);
+            ramp_colors[index] =
+                [b, g, r, 1.0].map(|channel| blend::round(channel.clamp(0.0, 1.0) * full) as u16);
+            if let Some(weights) = &mut ramp_weights {
+                weights[index] = blend::weight(alpha);
+            }
+        }
+        Self {
+            colors: ramp_colors,
+            weights: ramp_weights,
+        }
+    }
 }
 
 pub(crate) struct Gradient {
@@ -26,6 +48,8 @@ pub(crate) struct Gradient {
     colors: [Color; 2],
     /// Where the stops are, as a fraction of the gradient line.
     stops: [f32; 2],
+    /// `1.0 / (stops[1] - stops[0])` when `stops[1] > stops[0]`, or `0.0` otherwise.
+    inv_span: f32,
     color_space: ColorSpace,
     center: [f32; 2],
     /// How much of the gradient line one pixel to the right and one down are.
@@ -55,6 +79,11 @@ impl Gradient {
                 ColorSpace::Oklab => srgb_to_oklab(color),
             }),
             stops: [start, end],
+            inv_span: if end > start {
+                1.0 / (end - start)
+            } else {
+                0.0
+            },
             color_space,
             center: [
                 bounds.origin.x.as_f32() + size[0] * 0.5,
@@ -85,7 +114,7 @@ impl Gradient {
             + (y as f32 + 0.5 - self.center[1]) * self.step[1];
         let [start, end] = self.stops;
         if end > start {
-            ((progress - start) / (end - start)).clamp(0.0, 1.0)
+            ((progress - start) * self.inv_span).clamp(0.0, 1.0)
         } else if progress >= start {
             1.0
         } else {
@@ -94,13 +123,9 @@ impl Gradient {
     }
 
     /// The color between the stops before dithering.
+    #[inline]
     fn color(&self, mix: f32) -> Color {
-        let [from, to] = self.colors;
-        let mixed = std::array::from_fn(|index| from[index] + (to[index] - from[index]) * mix);
-        match self.color_space {
-            ColorSpace::Srgb => mixed,
-            ColorSpace::Oklab => oklab_to_srgb(mixed),
-        }
+        eval_color(self.colors, self.color_space, mix)
     }
 
     /// Hides the steps between similar colors in a pattern of 4 × 4 pixels.
@@ -131,51 +156,55 @@ impl Gradient {
     }
 
     pub(crate) fn fill_diagonal(&mut self, row: &mut [u32], x: i32, y: i32) {
-        let ramp = self.ramp.take().unwrap_or_else(|| self.ramp());
-        let dither = Dither::new(self.is_opaque, x, y);
-        for (first, x) in (0..row.len()).step_by(4).zip((x..).step_by(4)) {
-            let steps: [usize; 4] = std::array::from_fn(|index| {
-                let mix = self.mix(x + index as i32, y);
-                blend::round(mix * (RAMP - 1) as f32) as usize % RAMP
-            });
-            let colors = steps.map(|step| ramp.colors[step]);
-            with_four(row, first, |pixels| {
-                if self.is_opaque {
-                    dither.replace(pixels, &colors);
-                } else {
-                    dither.blend(pixels, &colors, &steps.map(|step| ramp.weights[step]));
-                }
-            });
+        let colors = self.colors;
+        let color_space = self.color_space;
+        let is_opaque = self.is_opaque;
+        let ramp = self
+            .ramp
+            .get_or_insert_with(|| Ramp::new(&colors, color_space, is_opaque));
+        let dither = Dither::new(is_opaque, x, y);
+        let row_y = (y as f32 + 0.5 - self.center[1]) * self.step[1];
+        let [start, end] = self.stops;
+        if end > start {
+            let row_progress = 0.5 + (x as f32 + 0.5 - self.center[0]) * self.step[0] + row_y;
+            let scale = (RAMP - 1) as f32 * self.inv_span;
+            let t_start = (row_progress - start) * scale;
+            let t_step = self.step[0] * scale;
+            match &ramp.weights {
+                None => dither.replace_row(row, &ramp.colors, t_start, t_step),
+                Some(weights) => dither.blend_row(row, &ramp.colors, weights, t_start, t_step),
+            }
+        } else {
+            dither.step_row(
+                row,
+                &ramp.colors,
+                ramp.weights.as_deref(),
+                x,
+                self.center[0],
+                self.step[0],
+                row_y,
+                start,
+            );
         }
-        self.ramp = Some(ramp);
     }
+}
 
-    fn ramp(&self) -> Ramp {
-        let mut ramp = Ramp {
-            colors: Box::new([Channels::default(); RAMP]),
-            weights: Box::new([Channels::default(); RAMP]),
-        };
-        // The channels of opaque pixels only have to be rounded to 8 bits.
-        let full = if self.is_opaque { 65280.0 } else { 65535.0 };
-        for (index, (channels, weights)) in ramp
-            .colors
-            .iter_mut()
-            .zip(ramp.weights.iter_mut())
-            .enumerate()
-        {
-            let [b, g, r, alpha] = self.color(index as f32 / (RAMP - 1) as f32);
-            *channels =
-                [b, g, r, 1.0].map(|channel| blend::round(channel.clamp(0.0, 1.0) * full) as u16);
-            *weights = [blend::weight(alpha); 4];
-        }
-        ramp
+#[inline]
+fn eval_color([from, to]: [Color; 2], color_space: ColorSpace, mix: f32) -> Color {
+    let mixed = std::array::from_fn(|index| from[index] + (to[index] - from[index]) * mix);
+    match color_space {
+        ColorSpace::Srgb => mixed,
+        ColorSpace::Oklab => oklab_to_srgb(mixed),
     }
 }
 
 /// What dithering changes in four neighboring pixels.
 struct Dither {
     colors: Offsets,
-    weights: Offsets,
+    color_add: [u16; 4],
+    color_subtract: [u16; 4],
+    weight_add: [u16; 4],
+    weight_subtract: [u16; 4],
 }
 
 /// What to add to channels and to subtract from them. One of both is always zero, but no channel
@@ -215,37 +244,213 @@ impl Dither {
         } else {
             (65535.0, 0.0)
         };
+        let weight_scale = 1.5 * f32::from(FULL);
+        let color_offsets = dither.map(|dither| dither * full + round);
         Self {
-            colors: Offsets::new(dither.map(|dither| {
-                let offset = dither * full + round;
-                [offset, offset, offset, 0.0]
-            })),
-            weights: Offsets::new(dither.map(|dither| [dither * 1.5 * f32::from(FULL); 4])),
+            colors: Offsets::new(color_offsets.map(|offset| [offset, offset, offset, 0.0])),
+            color_add: color_offsets.map(|offset| offset.max(0.0) as u16),
+            color_subtract: color_offsets.map(|offset| (-offset).max(0.0) as u16),
+            weight_add: dither.map(|dither| (dither * weight_scale).max(0.0) as u16),
+            weight_subtract: dither.map(|dither| (-dither * weight_scale).max(0.0) as u16),
         }
     }
 
-    // Not inlined for the same reason as `blend::blend_weighted`.
+    // Kept out of line per row so LLVM vectorizes the 4-pixel stepping and SIMD blending without
+    // per-chunk call overhead.
 
     #[inline(never)]
-    fn replace(&self, pixels: &mut [u32; 4], colors: &[Channels; 4]) {
-        let colors = self.colors.apply(colors);
-        let mut bytes = [[0; 4]; 4];
-        for (byte, color) in bytes.as_flattened_mut().iter_mut().zip(colors) {
-            *byte = (color >> 8) as u8;
+    fn replace_row(
+        &self,
+        row: &mut [u32],
+        ramp_colors: &[Channels; RAMP],
+        t_start: f32,
+        t_step: f32,
+    ) {
+        const MAX_RAMP: f32 = (RAMP - 1) as f32;
+        let (blocks, rest) = row.as_chunks_mut::<4>();
+        let mut column = 0.0f32;
+        for pixels in blocks {
+            let t = t_start + column * t_step;
+            column += 4.0;
+            let colors = [
+                ramp_colors[blend::round(t.clamp(0.0, MAX_RAMP)) as usize & (RAMP - 1)],
+                ramp_colors[blend::round((t + t_step).clamp(0.0, MAX_RAMP)) as usize & (RAMP - 1)],
+                ramp_colors
+                    [blend::round((t + 2.0 * t_step).clamp(0.0, MAX_RAMP)) as usize & (RAMP - 1)],
+                ramp_colors
+                    [blend::round((t + 3.0 * t_step).clamp(0.0, MAX_RAMP)) as usize & (RAMP - 1)],
+            ];
+            let colors = self.colors.apply(&colors);
+            let mut bytes = [[0; 4]; 4];
+            for (byte, color) in bytes.as_flattened_mut().iter_mut().zip(colors) {
+                *byte = (color >> 8) as u8;
+            }
+            *pixels = bytes.map(u32::from_le_bytes);
         }
-        *pixels = bytes.map(u32::from_le_bytes);
+        let add = self.color_add;
+        let subtract = self.color_subtract;
+        for (index, pixel) in rest.iter_mut().enumerate() {
+            let t = t_start + (column + index as f32) * t_step;
+            let step = blend::round(t.clamp(0.0, MAX_RAMP)) as usize & (RAMP - 1);
+            let c = ramp_colors[step];
+            let a = add[index];
+            let s = subtract[index];
+            let b = (c[0].saturating_add(a).saturating_sub(s) >> 8) as u32;
+            let g = (c[1].saturating_add(a).saturating_sub(s) >> 8) as u32;
+            let r = (c[2].saturating_add(a).saturating_sub(s) >> 8) as u32;
+            *pixel = 0xff00_0000 | r << 16 | g << 8 | b;
+        }
     }
 
     #[inline(never)]
-    fn blend(&self, pixels: &mut [u32; 4], colors: &[Channels; 4], weights: &[Channels; 4]) {
-        let colors = self.colors.apply(colors);
-        let weights = self.weights.apply(weights);
+    fn blend_row(
+        &self,
+        row: &mut [u32],
+        ramp_colors: &[Channels; RAMP],
+        ramp_weights: &[u16; RAMP],
+        t_start: f32,
+        t_step: f32,
+    ) {
+        const CHUNK: usize = 32;
+        const MAX_RAMP: f32 = (RAMP - 1) as f32;
+        let mut column = 0.0f32;
+        let mut colors = [Channels::default(); CHUNK];
+        let mut weights = [0u16; CHUNK];
+        for chunk in row.chunks_mut(CHUNK) {
+            let len = chunk.len();
+            let (color_blocks, color_rest) = colors[..len].as_chunks_mut::<4>();
+            let (weight_blocks, weight_rest) = weights[..len].as_chunks_mut::<4>();
+            for (color_block, weight_block) in color_blocks.iter_mut().zip(weight_blocks) {
+                let t = t_start + column * t_step;
+                column += 4.0;
+                let steps = [
+                    blend::round(t.clamp(0.0, MAX_RAMP)) as usize & (RAMP - 1),
+                    blend::round((t + t_step).clamp(0.0, MAX_RAMP)) as usize & (RAMP - 1),
+                    blend::round((t + 2.0 * t_step).clamp(0.0, MAX_RAMP)) as usize & (RAMP - 1),
+                    blend::round((t + 3.0 * t_step).clamp(0.0, MAX_RAMP)) as usize & (RAMP - 1),
+                ];
+                *color_block = steps.map(|step| ramp_colors[step]);
+                *weight_block = steps.map(|step| ramp_weights[step]);
+            }
+            for (index, (color_slot, weight_slot)) in
+                color_rest.iter_mut().zip(weight_rest).enumerate()
+            {
+                let t = t_start + (column + index as f32) * t_step;
+                let step = blend::round(t.clamp(0.0, MAX_RAMP)) as usize & (RAMP - 1);
+                *color_slot = ramp_colors[step];
+                *weight_slot = ramp_weights[step];
+            }
+            column += color_rest.len() as f32;
+            dither_blend_chunk(
+                chunk,
+                &colors[..len],
+                &weights[..len],
+                &self.colors,
+                &self.weight_add,
+                &self.weight_subtract,
+            );
+        }
+    }
+
+    fn step_row(
+        &self,
+        row: &mut [u32],
+        ramp_colors: &[Channels; RAMP],
+        ramp_weights: Option<&[u16; RAMP]>,
+        x: i32,
+        center_x: f32,
+        step_x: f32,
+        row_y: f32,
+        start: f32,
+    ) {
+        for (column, pixel) in row.iter_mut().enumerate() {
+            let index = column % 4;
+            let progress = 0.5 + ((x + column as i32) as f32 + 0.5 - center_x) * step_x + row_y;
+            let step = if progress >= start { RAMP - 1 } else { 0 };
+            let color = ramp_colors[step];
+            let add = self.colors.add[index];
+            let subtract = self.colors.subtract[index];
+            match ramp_weights {
+                None => {
+                    let a = self.color_add[index];
+                    let s = self.color_subtract[index];
+                    let b = (color[0].saturating_add(a).saturating_sub(s) >> 8) as u32;
+                    let g = (color[1].saturating_add(a).saturating_sub(s) >> 8) as u32;
+                    let r = (color[2].saturating_add(a).saturating_sub(s) >> 8) as u32;
+                    *pixel = 0xff00_0000 | r << 16 | g << 8 | b;
+                }
+                Some(ramp_weights) => {
+                    let weight = ramp_weights[step]
+                        .saturating_add(self.weight_add[index])
+                        .saturating_sub(self.weight_subtract[index])
+                        .min(FULL);
+                    let mut bytes = pixel.to_le_bytes();
+                    for channel in 0..4 {
+                        let value = color[channel]
+                            .saturating_add(add[channel])
+                            .saturating_sub(subtract[channel]);
+                        bytes[channel] = blend::mix(value, weight, bytes[channel]);
+                    }
+                    *pixel = u32::from_le_bytes(bytes);
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn dither_blend_chunk(
+    pixels: &mut [u32],
+    colors: &[Channels],
+    weights: &[u16],
+    dither_colors: &Offsets,
+    weight_add: &[u16; 4],
+    weight_subtract: &[u16; 4],
+) {
+    let (pixel_blocks, pixel_rest) = pixels.as_chunks_mut::<4>();
+    let (color_blocks, color_rest) = colors.as_chunks::<4>();
+    let (weight_blocks, weight_rest) = weights.as_chunks::<4>();
+    for ((pixels, colors), weights) in pixel_blocks.iter_mut().zip(color_blocks).zip(weight_blocks)
+    {
+        let colors = dither_colors.apply(colors);
+        let weights: [Channels; 4] = std::array::from_fn(|index| {
+            let weight = weights[index]
+                .saturating_add(weight_add[index])
+                .saturating_sub(weight_subtract[index])
+                .min(FULL);
+            [weight; 4]
+        });
         let mut bytes = pixels.map(u32::to_le_bytes);
-        for ((byte, color), weight) in bytes.as_flattened_mut().iter_mut().zip(colors).zip(weights)
+        for ((byte, color), &weight) in bytes
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(colors)
+            .zip(weights.as_flattened())
         {
-            *byte = blend::mix(color, weight.min(FULL), *byte);
+            *byte = blend::mix(color, weight, *byte);
         }
         *pixels = bytes.map(u32::from_le_bytes);
+    }
+    for (index, ((pixel, color), &raw_weight)) in pixel_rest
+        .iter_mut()
+        .zip(color_rest)
+        .zip(weight_rest)
+        .enumerate()
+    {
+        let add = dither_colors.add[index];
+        let subtract = dither_colors.subtract[index];
+        let weight = raw_weight
+            .saturating_add(weight_add[index])
+            .saturating_sub(weight_subtract[index])
+            .min(FULL);
+        let mut bytes = pixel.to_le_bytes();
+        for channel in 0..4 {
+            let value = color[channel]
+                .saturating_add(add[channel])
+                .saturating_sub(subtract[channel]);
+            bytes[channel] = blend::mix(value, weight, bytes[channel]);
+        }
+        *pixel = u32::from_le_bytes(bytes);
     }
 }
 
@@ -301,4 +506,65 @@ fn oklab_to_srgb([b, a, lightness, alpha]: Color) -> Color {
         }
     });
     [b, g, r, alpha]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, size};
+
+    #[test]
+    fn diagonal_fill_matches_pixel_across_widths_and_stop_orders() {
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: size(ScaledPixels(64.0), ScaledPixels(48.0)),
+        };
+        let cases = [
+            (
+                35.0,
+                [([0.2, 0.5, 0.9, 1.0], 0.1), ([0.9, 0.3, 0.1, 1.0], 0.9)],
+                ColorSpace::Srgb,
+            ),
+            (
+                135.0,
+                [([0.1, 0.8, 0.4, 0.45], 0.0), ([0.7, 0.2, 0.9, 0.75], 1.0)],
+                ColorSpace::Oklab,
+            ),
+            (
+                45.0,
+                [([0.1, 0.2, 0.9, 1.0], 0.5), ([0.9, 0.8, 0.1, 1.0], 0.5)],
+                ColorSpace::Srgb,
+            ),
+            (
+                45.0,
+                [([0.1, 0.2, 0.9, 0.6], 0.6), ([0.9, 0.8, 0.1, 0.4], 0.2)],
+                ColorSpace::Srgb,
+            ),
+        ];
+        for (angle, stops, color_space) in cases {
+            let mut gradient = Gradient::new(angle, stops, color_space, &bounds);
+            for width in [0usize, 1, 2, 3, 4, 5, 31, 32, 33, 37] {
+                let mut row = vec![0xff40_6080u32; width];
+                gradient.fill_diagonal(&mut row, 3, 5);
+                for (column, &pixel) in row.iter().enumerate() {
+                    let expected = gradient.pixel(3 + column as i32, 5);
+                    let expected_pixel = if gradient.is_opaque {
+                        blend::opaque_pixel(expected)
+                    } else {
+                        let mut dst = [0xff40_6080u32];
+                        blend::Wash::new(expected).blend(&mut dst);
+                        dst[0]
+                    };
+                    for shift in [0, 8, 16, 24] {
+                        let actual_ch = ((pixel >> shift) & 0xff) as i32;
+                        let expected_ch = ((expected_pixel >> shift) & 0xff) as i32;
+                        assert!(
+                            (actual_ch - expected_ch).abs() <= 2,
+                            "mismatch at width={width} col={column} shift={shift}: actual={actual_ch} expected={expected_ch}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

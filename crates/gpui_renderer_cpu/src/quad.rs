@@ -23,13 +23,17 @@ pub(crate) fn draw(
         return;
     }
     let has_border = quad.border_widths != Edges::default();
-    if !has_border
-        && quad.corner_radii == Corners::default()
-        && let Some(color) = quad.background.as_solid()
-    {
-        let wash = Wash::new(blend::color(color));
-        for (_, row) in canvas.rows(area) {
-            wash.blend(row);
+    if !has_border && quad.corner_radii == Corners::default() {
+        if let Some(color) = quad.background.as_solid() {
+            let wash = Wash::new(blend::color(color));
+            for (_, row) in canvas.rows(area) {
+                wash.blend(row);
+            }
+        } else {
+            let mut paint = BackgroundPaint::new(&quad.background, &quad.bounds, area);
+            for (y, row) in canvas.rows(area) {
+                paint.fill(row, area.left, y);
+            }
         }
         return;
     }
