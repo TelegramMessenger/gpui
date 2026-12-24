@@ -290,6 +290,10 @@ async fn exercise_display(cx: &mut AsyncApp) {
     handle
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
+    #[cfg(feature = "x11")]
+    if compositor == "X11" {
+        contents::check(cx).await;
+    }
     compose::check(cx).await;
     check_shifted_digit_bindings(cx).await;
 }
@@ -939,6 +943,9 @@ fn check_input_method_text() {
 fn device_point(position: Point<Pixels>, scale: f32) -> Point<i32> {
     position.map(|v| (v.as_f32() * scale).round() as i32)
 }
+
+#[cfg(feature = "x11")]
+mod contents;
 
 struct Probe {
     focus: FocusHandle,

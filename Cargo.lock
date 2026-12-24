@@ -2370,6 +2370,7 @@ dependencies = [
  "gethostname",
  "gpui",
  "gpui_http_client",
+ "gpui_renderer_cpu",
  "gpui_renderer_wgpu",
  "gpui_util",
  "libc",
@@ -2506,6 +2507,17 @@ dependencies = [
  "gpui_derive_refineable",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "gpui_renderer_cpu"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "gpui_renderer_wgpu",
+ "log",
+ "smallvec",
 ]
 
 [[package]]

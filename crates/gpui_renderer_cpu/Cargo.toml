@@ -1,0 +1,37 @@
+[package]
+name = "gpui_renderer_cpu"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+description = "A renderer for GPUI that needs no GPU"
+repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "software", "rendering"]
+categories = ["rendering"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/gpui_renderer_cpu.rs"
+doctest = false
+
+[features]
+default = []
+test-support = ["gpui/test-support", "headless-renderer"]
+# A renderer that draws scenes into memory and returns them as images.
+headless-renderer = ["gpui/headless-renderer"]
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+log.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["headless-renderer"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpui_renderer_wgpu = { workspace = true, features = ["headless-renderer"] }

@@ -153,8 +153,8 @@ pub use assets::{
 };
 pub use atlas::{AtlasChanges, AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
 pub use color::{
-    Background, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard, green, hsla,
-    linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,
+    Background, BackgroundKind, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard,
+    green, hsla, linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,
     solid_background, swap_rgba_pa_to_bgra, transparent_black, transparent_white, white, yellow,
 };
 pub use easing::{
@@ -254,6 +254,7 @@ pub use path::{
     FillOptions, FillRule, LineCap, LineJoin, Path, PathBuilder, PathCurve, PathStyle, PathTile,
     StrokeOptions, Transform,
 };
+pub use platform::GlyphCorrection;
 #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 pub use platform::ActivationPolicy;
 #[cfg(any(test, feature = "headless-renderer"))]

@@ -34,7 +34,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
-    Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
+    Globals, ImeInput, Output, PendingActivation, Renderer, RendererContext, WaylandClientStatePtr, get_window,
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
@@ -48,7 +48,8 @@ use gpui::{
     popup::PopupOptions,
     px, size,
 };
-use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig, wgpu};
+use super::cpu_surface::WaylandCpuSurface;
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
@@ -128,7 +129,7 @@ pub(super) struct WaylandWindowState {
     globals: Globals,
     /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
     /// mustn't outlive the window, which a display mode switch relies on.
-    renderer: Option<WgpuRenderer>,
+    renderer: Option<Renderer<WaylandCpuSurface>>,
     bounds: Bounds<Pixels>,
     pending_client_resize: Option<Size<Pixels>>,
     scale: f32,
@@ -683,7 +684,7 @@ impl WaylandWindowState {
         fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
         client: WaylandClientStatePtr,
         globals: Globals,
-        gpu_context: gpui_renderer_wgpu::GpuContext,
+        renderer_context: RendererContext,
         compositor_gpu: Option<CompositorGpuHint>,
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
@@ -715,7 +716,9 @@ impl WaylandWindowState {
                 // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
                 preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
             };
-            WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
+            Renderer::new(&renderer_context, &raw_window, config, compositor_gpu, || {
+                Ok(WaylandCpuSurface::new(surface.clone(), globals.clone()))
+            })?
         };
 
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
@@ -1014,7 +1017,7 @@ impl WaylandWindow {
     pub(super) fn new(
         handle: AnyWindowHandle,
         globals: Globals,
-        gpu_context: gpui_renderer_wgpu::GpuContext,
+        renderer_context: RendererContext,
         compositor_gpu: Option<CompositorGpuHint>,
         client: WaylandClientStatePtr,
         params: WindowParams,
@@ -1054,7 +1057,7 @@ impl WaylandWindow {
                 fractional_scale,
                 client,
                 globals,
-                gpu_context,
+                renderer_context,
                 compositor_gpu,
                 params,
                 parent,
@@ -2256,13 +2259,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        let client = self.borrow().client.get_client();
-        let state = client.borrow();
-        state
-            .gpu_context
-            .borrow()
-            .as_ref()
-            .is_some_and(|ctx| ctx.supports_dual_source_blending())
+        self.borrow().renderer.as_ref().is_some_and(Renderer::supports_subpixel_text)
     }
 
     fn minimize(&self) {
@@ -2407,7 +2404,8 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        if renderer.draw(scene) {
+        let presented = renderer.draw(scene);
+        if presented {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {
@@ -2418,7 +2416,11 @@ impl PlatformWindow for WaylandWindow {
         if renderer.needs_redraw() {
             state.redraw_requested = true;
         }
-        gpui::DrawOutcome::Presented
+        if !presented && renderer.cpu_surface().is_some() {
+            gpui::DrawOutcome::Deferred
+        } else {
+            gpui::DrawOutcome::Presented
+        }
     }
 
     fn schedule_frame(&self) {
@@ -2431,7 +2433,6 @@ impl PlatformWindow for WaylandWindow {
             .as_ref()
             .expect("the renderer is only taken when the window is dropped")
             .sprite_atlas()
-            .clone()
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {

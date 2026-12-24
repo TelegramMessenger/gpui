@@ -11,7 +11,8 @@ for your OS and enable Wayland, X11, or both.
 ## Supported versions {#supported-versions}
 
 Use the [latest stable Rust](../installation.md#requirements) and a graphics
-driver that provides a compatible Vulkan or OpenGL adapter.
+driver that provides a compatible Vulkan or OpenGL adapter. On X11 and Wayland, GPUI also
+[runs without a GPU](#without-a-gpu).
 
 If you distribute a binary, test it on the oldest systems you plan to support.
 GPUI doesn't specify a minimum Linux distribution or FreeBSD release.
@@ -59,6 +60,23 @@ window. Neither is enabled by default.
 
 Enable both to support either backend. Each brings in the renderer and text
 system, so you don't need `font-kit` on Linux or FreeBSD.
+
+## Run without a GPU {#without-a-gpu}
+
+GPUI looks for a GPU when your app opens its first window. If none can
+present to that window, GPUI tries to draw on the processor. X11 can copy
+pixels to the server even without shared memory. Wayland uses shared buffers
+and waits for the compositor to release a buffer before reusing it.
+
+On the processor, `Window::gpu_specs` reports a software renderer. Custom
+shader passes and backdrop effects are unavailable.
+
+Set `GPUI_RENDERER` to choose the renderer for X11 or Wayland windows:
+
+- `cpu` draws on the processor. Try it if windows are blank or don't open
+  because of a graphics driver.
+- `wgpu` draws with Vulkan or OpenGL, even if only a software implementation
+  such as llvmpipe is installed.
 
 ## Platform notes {#platform-notes}
 

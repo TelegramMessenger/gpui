@@ -901,6 +901,35 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
+        Self::new_with_options(gpu_context, window, config, compositor_gpu, false)
+    }
+
+    /// Like [`new`](Self::new), but fails if this window creates the shared context and no GPU
+    /// can draw it.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn new_rejecting_software<W>(
+        gpu_context: GpuContext,
+        window: &W,
+        config: WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+    ) -> anyhow::Result<Self>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
+        Self::new_with_options(gpu_context, window, config, compositor_gpu, true)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn new_with_options<W>(
+        gpu_context: GpuContext,
+        window: &W,
+        config: WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+        reject_software: bool,
+    ) -> anyhow::Result<Self>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
         let window_handle = window
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
@@ -923,7 +952,7 @@ impl WgpuRenderer {
                     |instance| create_surface(instance, raw_window_handle),
                     &config,
                     compositor_gpu,
-                    false,
+                    reject_software,
                 )?;
                 (surface, Some(context))
             }
@@ -4201,6 +4230,11 @@ impl QueryPool {
 
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 impl WgpuHeadlessRenderer {
+    /// Name of the adapter used to render the comparison frames.
+    pub fn adapter_name(&self) -> String {
+        self.context.adapter.get_info().name
+    }
+
     pub fn new() -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
         Ok(Self::with_context(context, target_format))
