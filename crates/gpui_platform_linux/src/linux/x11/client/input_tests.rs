@@ -150,6 +150,31 @@ fn isolated_display_first_key_can_be_a_dead_key() {
     assert_eq!(compose.utf8().as_deref(), Some("é"));
 }
 
+// An app that keeps the keys that are down matches the release to the press by the name.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_releases_a_key_by_the_name_of_its_press() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let names = || {
+        let input = window.input.borrow();
+        let names = input.iter().filter_map(|input| match input {
+            PlatformInput::KeyDown(event) => Some(("down", event.keystroke.key.clone())),
+            PlatformInput::KeyUp(event) => Some(("up", event.keystroke.key.clone())),
+            _ => None,
+        });
+        names.collect::<Vec<_>>()
+    };
+
+    let id = window.id.to_string();
+    xdotool(&["windowfocus", &id, "keydown", "shift", "keydown", "1"]);
+    xdotool(&["keyup", "shift", "keyup", "1"]);
+    display.wait_until("the key is up", || {
+        names().iter().any(|(kind, _)| *kind == "up")
+    });
+    assert_eq!(names(), [("down", "!".to_owned()), ("up", "!".to_owned())]);
+}
+
 // `hide_cursor_until_mouse_moves` hides the cursor while the user types.
 #[test]
 #[ignore = "requires a private display and input devices"]

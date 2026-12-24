@@ -344,6 +344,57 @@ fn last_geometry(client: &TestClient, xdg_surface: u32) -> Option<Vec<u32>> {
 }
 
 #[test]
+fn a_configure_that_changes_nothing_draws_no_frame() {
+    let client = TestClient::connect();
+    let window = client.open_window();
+    let xdg_surface = window
+        .0
+        .xdg_surface()
+        .expect("an xdg_surface")
+        .id()
+        .protocol_id();
+    let surface = window.0.surface().id().protocol_id();
+    let commits = || {
+        client
+            .requests(surface, wl_surface::REQ_COMMIT_OPCODE)
+            .len()
+    };
+    // There is no renderer here, so this stands for the frame that it would present.
+    let present = || {
+        let mut state = window.0.state.borrow_mut();
+        state.presentation = PresentationState::Presented;
+        state.redraw_requested = false;
+    };
+    let redraws = || window.0.state.borrow().redraw_requested;
+    send_toplevel_configure(&window, 800, 600, &[], 1);
+    present();
+
+    let before = commits();
+    let activated = [xdg_toplevel::State::Activated];
+    send_toplevel_configure(&window, 800, 600, &activated, 2);
+    assert!(!redraws());
+    assert_eq!(last_ack(&client, xdg_surface), Some(2));
+    assert_eq!(commits(), before + 1);
+    send_toplevel_configure(&window, 0, 0, &[], 3);
+    assert!(!redraws());
+    assert_eq!(last_ack(&client, xdg_surface), Some(3));
+
+    // Another size, another mode, another tiled edge, and a resize that the user drags.
+    let changes: [(i32, &[xdg_toplevel::State]); 5] = [
+        (900, &[]),
+        (900, &[xdg_toplevel::State::Maximized]),
+        (900, &[]),
+        (900, &[xdg_toplevel::State::TiledLeft]),
+        (900, &[xdg_toplevel::State::Resizing]),
+    ];
+    for (serial, (width, states)) in (4..).zip(changes) {
+        present();
+        send_toplevel_configure(&window, width, 600, states, serial);
+        assert!(redraws(), "configure {serial}");
+    }
+}
+
+#[test]
 fn throttled_resize_configure_applies_and_acks_on_next_frame() {
     let client = TestClient::connect();
     let window = Rc::new(client.open_window());

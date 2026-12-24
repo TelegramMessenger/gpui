@@ -389,11 +389,21 @@ fn mouse_move_hovers_the_window_until_the_pointer_exits() {
     assert!(!visual.platform_window().is_hovered());
 }
 
+/// Draws differently while the pointer is over the window.
+struct HoverCount(Rc<Cell<usize>>);
+
+impl Render for HoverCount {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.0.set(self.0.get() + 1);
+        div().when(window.is_window_hovered(), |div| div.size_full())
+    }
+}
+
 #[test]
 fn hover_changes_redraw_the_window_only_on_transitions() {
     let mut cx = TestAppContext::single();
     let renders = Rc::new(Cell::new(0));
-    let (_, mut visual) = cx.add_window_view(|_, _| RenderCount(renders.clone()));
+    let (_, mut visual) = cx.add_window_view(|_, _| HoverCount(renders.clone()));
     visual.run_until_parked_with_frame();
     let before = renders.get();
 

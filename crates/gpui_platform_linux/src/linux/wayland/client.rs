@@ -500,6 +500,8 @@ pub(crate) struct WaylandClientState {
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
     pre_edit_text: Option<String>,
+    /// The name that each pressed key had, which its release has too.
+    pressed_keys: FxHashMap<Keycode, String>,
     ime_pending: PendingIme,
     ime_commits: u32,
     ime_session: u32,
@@ -1562,6 +1564,7 @@ impl WaylandConnection {
             primary_selection,
             text_input: None,
             pre_edit_text: None,
+            pressed_keys: Default::default(),
             ime_pending: PendingIme::default(),
             ime_commits: 0,
             ime_session: 0,
@@ -2945,6 +2948,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                 .log_err();
                         }
 
+                        state.pressed_keys.insert(keycode, keystroke.key.clone());
                         drop(state);
                         focused_window.handle_input(PlatformInput::KeyDown(KeyDownEvent {
                             keystroke,
@@ -2965,9 +2969,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         focused_window.handle_input(input);
                     }
                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
-                        let input = PlatformInput::KeyUp(KeyUpEvent {
-                            keystroke: keystroke_from_xkb(keymap_state, state.modifiers, keycode),
-                        });
+                        let mut keystroke =
+                            keystroke_from_xkb(keymap_state, state.modifiers, keycode);
+                        // Shift may be up already, or a dead key composed another character.
+                        if let Some(key) = state.pressed_keys.remove(&keycode) {
+                            keystroke.key = key;
+                        }
+                        let input = PlatformInput::KeyUp(KeyUpEvent { keystroke });
 
                         if state.repeat.current_keycode == Some(keycode) {
                             state.repeat.current_keycode = None;
@@ -5503,6 +5511,99 @@ mod tests {
         // An input method took the press and passes on the repeats, for example of Backspace
         // after it deleted the text being composed.
         assert_eq!(send_key(56, Repeated), [("b".to_owned(), true)]);
+    }
+
+    #[test]
+    fn a_release_has_the_key_name_of_its_press() {
+        const DIGIT: u32 = 10;
+        const SHIFT: u32 = 50;
+        const SHIFT_MASK: u32 = 1;
+        const KEYMAP: &str = r#"xkb_keymap {
+            xkb_keycodes "gpui" { <AE01> = 10; <LFSH> = 50; };
+            xkb_types "gpui" {
+                type "ONE_LEVEL" { modifiers = None; };
+                type "TWO_LEVEL" { modifiers = Shift; map[Shift] = Level2; };
+            };
+            xkb_compat "gpui" { };
+            xkb_symbols "gpui" {
+                key <AE01> { type = "TWO_LEVEL", [ 1, exclam ] };
+                key <LFSH> { [ Shift_L ] };
+                modifier_map Shift { <LFSH> };
+            };
+        };"#;
+
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let keys = keys.clone();
+            move |input| {
+                match input {
+                    PlatformInput::KeyDown(event) => keys.borrow_mut().push(event.keystroke.key),
+                    PlatformInput::KeyUp(event) => keys.borrow_mut().push(event.keystroke.key),
+                    _ => {}
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        let keyboard = client.enable_keyboard();
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd: keymap_file(KEYMAP.as_bytes()),
+                size: KEYMAP.len() as u32,
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::RepeatInfo { rate: 0, delay: 0 },
+        );
+        let send_modifiers = |mods_depressed| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Modifiers {
+                    serial: 2,
+                    mods_depressed,
+                    mods_latched: 0,
+                    mods_locked: 0,
+                    group: 0,
+                },
+            );
+        };
+        let send_key = |keycode: u32, state| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Key {
+                    serial: 2,
+                    time: 0,
+                    key: keycode - MIN_KEYCODE,
+                    state: WEnum::Value(state),
+                },
+            );
+        };
+
+        use wl_keyboard::KeyState::{Pressed, Released};
+        send_key(SHIFT, Pressed);
+        send_modifiers(SHIFT_MASK);
+        send_key(DIGIT, Pressed);
+        send_key(SHIFT, Released);
+        send_modifiers(0);
+        send_key(DIGIT, Released);
+        assert_eq!(keys.take(), ["!", "!"]);
+        // The next press starts over.
+        send_key(DIGIT, Pressed);
+        send_key(DIGIT, Released);
+        assert_eq!(keys.take(), ["1", "1"]);
     }
 
     #[test]

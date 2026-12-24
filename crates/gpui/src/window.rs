@@ -2197,6 +2197,8 @@ pub struct Window {
     mode: WindowMode,
     /// Whether a view read [`Self::bounds`] since the last full redraw.
     shows_position: Cell<bool>,
+    /// Whether a view asked, while it was drawn, if the pointer is over the window.
+    shows_hover_status: Cell<bool>,
     layout_engine: Option<TaffyLayoutEngine>,
     prepaint_layout_id: Option<LayoutId>,
     pub(crate) root: Option<AnyView>,
@@ -3386,9 +3388,10 @@ impl Window {
             let mut cx = cx.to_async();
             move |active| {
                 handle
-                    .update(&mut cx, |_, window, _| {
+                    .update(&mut cx, |_, window, cx| {
                         window.hovered.set(active);
-                        window.refresh();
+                        window.refresh_pointer_presence(cx);
+                        window.reset_cursor_style(cx);
                     })
                     .with_context(|| {
                         format!(
@@ -3496,6 +3499,7 @@ impl Window {
             native_close_requested,
             mode: WindowMode::of(&*platform_window),
             shows_position: Cell::new(false),
+            shows_hover_status: Cell::new(false),
             platform_window,
             display_id,
             display_observers: SingleSubscriberSet::new(),
@@ -4482,6 +4486,9 @@ impl Window {
     /// that currently owns the mouse cursor.
     /// On iOS, which doesn't track the pointer, this follows window activation.
     pub fn is_window_hovered(&self) -> bool {
+        if !self.rendered_entity_stack.is_empty() {
+            self.shows_hover_status.set(true);
+        }
         self.hovered.get()
     }
 
@@ -5278,6 +5285,7 @@ impl Window {
         let full_refresh = self.refreshing;
         if full_refresh {
             self.shows_position.set(false);
+            self.shows_hover_status.set(false);
         }
         self.drag_drawn = cx.has_active_drag() && (full_refresh || self.drag_drawn);
         let prev_root = self.rendered_frame.records.begin_frame();
@@ -9208,7 +9216,12 @@ impl Window {
             Some(FileDropEvent::Ended)
         );
         if !drag_ended && mem::take(&mut self.pointer_left) {
-            self.refresh();
+            // Elements under the pointer notice a move themselves, but no other event.
+            if event.is::<MouseMoveEvent>() {
+                self.refresh_pointer_presence(cx);
+            } else {
+                self.refresh();
+            }
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -9284,7 +9297,7 @@ impl Window {
         // Runs after the listeners, which check whether they were hovered.
         if event.is::<crate::MouseExitEvent>() {
             self.pointer_left = true;
-            self.refresh();
+            self.refresh_pointer_presence(cx);
         }
 
         // Auto-release pointer capture on mouse up

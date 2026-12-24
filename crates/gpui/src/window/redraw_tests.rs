@@ -454,6 +454,62 @@ fn a_key_press_ends_hover_listeners_and_tooltips_without_hover_styles(cx: &mut T
 }
 
 #[gpui::test]
+fn leaving_and_entering_the_window_draws_no_frame_without_hover_styles(cx: &mut TestAppContext) {
+    let mut root = TestRoot::open(cx, false);
+    let leave = |cx: &mut VisualTestContext| {
+        cx.simulate_event(MouseExitEvent {
+            position: at(-1., 10.),
+            pressed_button: None,
+            modifiers: Modifiers::none(),
+        });
+    };
+    let enter = |cx: &mut VisualTestContext| {
+        cx.simulate_mouse_move(at(12., 10.), None, Modifiers::none());
+    };
+    for round in 1..4 {
+        assert_eq!(root.frames_after(leave), 0, "left, round {round}");
+        assert!(!root.cx.update(|window, _| window.is_window_hovered()));
+        assert_eq!(root.frames_after(enter), 0, "entered, round {round}");
+    }
+
+    // A hover style still gets its frames.
+    let view = root.view.clone();
+    root.frames_after(|cx| {
+        view.update(cx, |root, cx| {
+            root.hover_style = true;
+            cx.notify();
+        });
+    });
+    let quads = |root: &mut TestRoot| {
+        let scene = |window: &mut Window, _: &mut App| window.rendered_frame.scene.quads.len();
+        root.cx.update(scene)
+    };
+    assert_eq!(quads(&mut root), 1);
+    assert_eq!(root.frames_after(leave), 1);
+    assert_eq!(quads(&mut root), 0);
+    assert_eq!(root.frames_after(enter), 1);
+    assert_eq!(quads(&mut root), 1);
+
+    // So does a view that draws differently while the pointer is over the window.
+    let shown = Rc::new(Cell::new(false));
+    let mut page = TestPage::open(cx).pane({
+        let shown = shown.clone();
+        move |window, _| {
+            shown.set(window.is_window_hovered());
+            div()
+        }
+    });
+    page.cx
+        .simulate_mouse_move(at(10., 10.), None, Modifiers::none());
+    page.settle();
+    assert!(shown.get());
+    page.renders_after(leave);
+    assert!(!shown.get());
+    page.renders_after(enter);
+    assert!(shown.get());
+}
+
+#[gpui::test]
 fn moving_the_window_on_the_screen_draws_no_frame(cx: &mut TestAppContext) {
     let mut root = TestRoot::open(cx, true);
     let origins = Rc::new(RefCell::new(Vec::new()));

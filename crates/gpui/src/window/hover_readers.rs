@@ -38,12 +38,22 @@ impl Window {
     pub(super) fn refresh_hover_readers(&mut self, previous: InputModality, cx: &App) {
         if previous == InputModality::Touch || cx.has_active_drag() {
             self.refresh();
-        } else if self.hover_readers.followed.get()
-            || !self.hover_readers.views.get_mut().is_empty()
-        {
+        } else if self.has_hover_readers() {
             self.hover_readers.outdated = true;
             self.mark_dirty();
         }
+    }
+
+    /// Draws a frame after the pointer left or entered the window, unless nothing on screen
+    /// depends on it.
+    pub(super) fn refresh_pointer_presence(&mut self, cx: &App) {
+        if cx.has_active_drag() || self.shows_hover_status.get() || self.has_hover_readers() {
+            self.refresh();
+        }
+    }
+
+    fn has_hover_readers(&mut self) -> bool {
+        self.hover_readers.followed.get() || !self.hover_readers.views.get_mut().is_empty()
     }
 
     /// Called at the start of a draw. Views that are drawn again record themselves again.

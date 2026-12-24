@@ -292,6 +292,8 @@ pub(crate) struct X11ClientState {
     monitor_refresh_rates: Vec<(Bounds<i32>, Duration)>,
     /// The last pressed key, until its release. Another press of it is an auto-repeat.
     held_key: Option<xproto::Keycode>,
+    /// The name that each pressed key had, which its release has too.
+    pressed_keys: FxHashMap<xproto::Keycode, String>,
     pub(crate) cursor_handle: cursor::Handle,
     pub(crate) cursor_styles: FxHashMap<xproto::Window, CursorStyle>,
     pub(crate) cursor_cache: FxHashMap<CursorStyle, Option<xproto::Cursor>>,
@@ -701,6 +703,7 @@ impl X11Connection {
                 pre_key_char_down: None,
                 monitor_refresh_rates: Vec::new(),
                 held_key: None,
+                pressed_keys: Default::default(),
                 composing: false,
                 ime_focus: None,
 
@@ -1799,6 +1802,11 @@ impl X11Client {
                     keystroke
                 };
                 let is_held = state.held_key.replace(event.detail) == Some(event.detail);
+                if !is_held {
+                    state
+                        .pressed_keys
+                        .insert(event.detail, keystroke.key.clone());
+                }
                 drop(state);
                 window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
                     keystroke,
@@ -1816,13 +1824,17 @@ impl X11Client {
 
                 let keystroke = {
                     let code = event.detail.into();
-                    let keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
+                    let mut keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
                     let keysym = key_event_state.key_get_one_sym(code);
 
                     if keysym.is_modifier_key() {
                         return Some(());
                     }
 
+                    // Shift may be up already, or a dead key composed another character.
+                    if let Some(key) = state.pressed_keys.remove(&event.detail) {
+                        keystroke.key = key;
+                    }
                     keystroke
                 };
                 state.held_key.take_if(|held| *held == event.detail);

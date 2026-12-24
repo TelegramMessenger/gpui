@@ -1511,12 +1511,14 @@ impl WaylandWindowStatePtr {
         configure: Option<InProgressConfigure>,
         from_frame: bool,
     ) {
+        let mut looks_different = true;
         if let Some(mut configure) = configure {
             let mut state = self.state.borrow_mut();
             let was_maximized = state.maximized;
             let was_fullscreen = state.fullscreen;
             let fullscreen_changed = state.fullscreen != configure.fullscreen;
             let mode_changed = fullscreen_changed || state.maximized != configure.maximized;
+            let tiling_changed = state.tiling != configure.tiling;
             state.fullscreen = configure.fullscreen;
             state.maximized = configure.maximized;
             state.tiling = configure.tiling;
@@ -1550,6 +1552,13 @@ impl WaylandWindowStatePtr {
                 }
             }
             let resized = configure.size.is_some_and(|size| size != state.bounds.size);
+            // Layer surfaces and popups draw after each configure.
+            looks_different = resized
+                || mode_changed
+                || tiling_changed
+                || visibility_changed
+                || configure.resizing
+                || !matches!(state.surface_state, WaylandSurfaceState::Xdg(_));
             drop(state);
             if visibility_changed {
                 self.report_visibility(configure.visibility);
@@ -1580,9 +1589,17 @@ impl WaylandWindowStatePtr {
             update_window(state);
         } else {
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
+            // A compositor also configures a window for what it doesn't draw, such as the focus.
+            let shown_already = !looks_different
+                && !state.redraw_requested
+                && !state.resize_throttle
+                && !state.presentation.requires_presentation();
             update_window(state);
             if initial_configure {
                 self.frame(None, FrameRequestSource::NativeCallback);
+            } else if shown_already {
+                // The acknowledgement takes effect with the next commit.
+                self.state.borrow().surface.commit();
             } else {
                 self.request_redraw();
             }
@@ -1600,6 +1617,7 @@ impl WaylandWindowStatePtr {
             {
                 let mut state = self.state.borrow_mut();
                 if let Some(window_controls) = state.in_progress_window_controls.take() {
+                    state.redraw_requested |= state.window_controls != window_controls;
                     state.window_controls = window_controls;
 
                     drop(state);
