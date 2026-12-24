@@ -52,8 +52,50 @@ use gpui::{
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig, wgpu};
 
+fn with_input_handler<S, T, R>(
+    state: &RefCell<S>,
+    callbacks: &RefCell<Callbacks>,
+    slot: impl Fn(&mut S) -> &mut Option<T>,
+    dispatch: impl FnOnce(&mut T) -> R,
+) -> Option<R> {
+    let mut handler = slot(&mut state.borrow_mut()).take()?;
+    let generation = callbacks.borrow().input_handler_generation;
+    let result = dispatch(&mut handler);
+    if callbacks.borrow().input_handler_generation == generation {
+        *slot(&mut state.borrow_mut()) = Some(handler);
+    }
+    Some(result)
+}
+
+#[test]
+fn wayland_input_handler_survives_an_ordinary_edit() {
+    let slot = RefCell::new(Some(1));
+    let callbacks = RefCell::new(Callbacks::default());
+    with_input_handler(&slot, &callbacks, |s| s, |value| *value += 1);
+    assert_eq!(slot.into_inner(), Some(2));
+}
+
+#[test]
+fn wayland_input_handler_respects_focus_changes_during_an_edit() {
+    for replacement in [Some(2), None] {
+        let slot = RefCell::new(Some(1));
+        let callbacks = RefCell::new(Callbacks::default());
+        with_input_handler(
+            &slot,
+            &callbacks,
+            |s| s,
+            |_| {
+                callbacks.borrow_mut().input_handler_generation += 1;
+                slot.replace(replacement);
+            },
+        );
+        assert_eq!(slot.into_inner(), replacement);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Callbacks {
+    input_handler_generation: u64,
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     input: Option<Box<dyn FnMut(gpui::PlatformInput) -> gpui::DispatchEventResult>>,
     active_status_change: Option<Box<dyn FnMut(bool)>>,
@@ -2040,12 +2082,12 @@ impl WaylandWindowStatePtr {
         if self.is_blocked() {
             return;
         }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            ime.dispatch(&mut input_handler);
-            self.state.borrow_mut().input_handler = Some(input_handler);
-        }
+        with_input_handler(
+            &self.state,
+            &self.callbacks,
+            |state| &mut state.input_handler,
+            |input_handler| ime.dispatch(input_handler),
+        );
     }
 
     /// Whether the focused field accepts composition. Password fields do not.
@@ -2203,12 +2245,12 @@ impl WaylandWindowStatePtr {
             && event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
             && let Some(key_char) = &event.keystroke.key_char
         {
-            let mut state = self.state.borrow_mut();
-            if let Some(mut input_handler) = state.input_handler.take() {
-                drop(state);
-                input_handler.replace_text_in_range(None, key_char);
-                self.state.borrow_mut().input_handler = Some(input_handler);
-            }
+            with_input_handler(
+                &self.state,
+                &self.callbacks,
+                |state| &mut state.input_handler,
+                |input_handler| input_handler.replace_text_in_range(None, key_char),
+            );
         }
     }
 
@@ -2531,7 +2573,14 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        self.0.callbacks.borrow_mut().input_handler_generation += 1;
         self.borrow_mut().input_handler = Some(input_handler);
+    }
+
+    fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
+        if matches!(change, gpui::TextInputStateChange::FocusLost) {
+            self.0.callbacks.borrow_mut().input_handler_generation += 1;
+        }
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
