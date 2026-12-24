@@ -127,12 +127,49 @@ impl Pasteboard {
         })
     }
 
+    fn read_links(&self, pasteboard_types: &NSArray<NSString>) -> Option<ClipboardEntry> {
+        let url_type = NSString::from_str("public.url");
+        if !pasteboard_types.containsObject(&url_type)
+            || pasteboard_types
+                .iter()
+                .any(|kind| image_format_for_type(&kind).is_some())
+        {
+            return None;
+        }
+
+        let links = self
+            .inner
+            .pasteboardItems()?
+            .iter()
+            .filter_map(|item| {
+                let value = item.stringForType(&url_type)?;
+                let link = value.to_string();
+                if link.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return None;
+                }
+                let url = objc2_foundation::NSURL::URLWithString(&value)?;
+                let scheme = url.scheme()?.to_string();
+                (matches!(
+                    scheme.to_ascii_lowercase().as_str(),
+                    "http" | "https" | "tg"
+                ) && !url.host()?.is_empty())
+                .then_some(link)
+            })
+            .collect::<Vec<_>>();
+        (!links.is_empty()).then(|| {
+            ClipboardEntry::String(ClipboardString {
+                text: links.join("\n"),
+                metadata: None,
+            })
+        })
+    }
+
     fn read_string_from_pasteboard(&self) -> Option<ClipboardEntry> {
         let pasteboard_types = self.inner.types()?;
         let string_type = NSString::from_str("public.utf8-plain-text");
 
         if !pasteboard_types.containsObject(&string_type) {
-            return None;
+            return self.read_links(&pasteboard_types);
         }
 
         let text_bytes = self.data_for_type(&string_type)?;
@@ -486,6 +523,76 @@ mod tests {
         };
         autoreleasepool(|_| pasteboard.write(item.clone()));
         assert_eq!(autoreleasepool(|_| pasteboard.read()), Some(item));
+    }
+
+    #[test]
+    fn copied_links_without_a_plain_text_representation_paste_in_order() {
+        use objc2::runtime::ProtocolObject;
+        use objc2_app_kit::{NSPasteboardItem, NSPasteboardWriting};
+
+        let board = TestPasteboard::unique();
+        let kind = NSString::from_str("public.url");
+        let links = ["https://t.me/one?a=%20&b=2#part", "tg://resolve?domain=two"];
+        let items = links.map(|link| {
+            let item = NSPasteboardItem::new();
+            assert!(item.setString_forType(&NSString::from_str(link), &kind));
+            ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item)
+        });
+        board.0.inner.clearContents();
+        assert!(
+            board
+                .0
+                .inner
+                .writeObjects(&NSArray::from_retained_slice(&items))
+        );
+        assert_eq!(
+            board.read().and_then(|item| item.text()),
+            Some(links.join("\n"))
+        );
+    }
+
+    #[test]
+    fn copied_links_keep_text_and_image_precedence() {
+        let board = TestPasteboard::unique();
+        let kind = NSString::from_str("public.url");
+        let link = NSString::from_str("https://t.me/example");
+        board.0.inner.clearContents();
+        assert!(board.0.inner.setString_forType(&link, &kind));
+        assert!(board.0.inner.setString_forType(
+            &NSString::from_str("caption"),
+            &NSString::from_str("public.utf8-plain-text")
+        ));
+        assert_eq!(
+            board.read().and_then(|item| item.text()).as_deref(),
+            Some("caption")
+        );
+
+        board.0.inner.clearContents();
+        assert!(board.0.inner.setString_forType(&link, &kind));
+        assert!(board.0.inner.setData_forType(
+            Some(&NSData::with_bytes(&[1, 2, 3])),
+            &NSString::from_str("public.png")
+        ));
+        assert!(matches!(
+            board.read().unwrap().entries.as_slice(),
+            [ClipboardEntry::Image(_)]
+        ));
+
+        for invalid in [
+            "not a URL",
+            "https://",
+            "file:///tmp/one",
+            "https://t.me/a\nanother",
+        ] {
+            board.0.inner.clearContents();
+            assert!(
+                board
+                    .0
+                    .inner
+                    .setString_forType(&NSString::from_str(invalid), &kind)
+            );
+            assert!(board.read().and_then(|item| item.text()).is_none());
+        }
     }
 
     #[test]
