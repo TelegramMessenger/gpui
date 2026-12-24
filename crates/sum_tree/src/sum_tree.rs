@@ -666,6 +666,137 @@ impl<T: Item> SumTree<T> {
         }
     }
 
+    /// Updates the first item matching `target` (using the same positioning semantics as
+    /// [`Self::find`]) in place when nodes are uniquely owned, cloning only along the
+    /// root-to-leaf path when shared, and skipping ancestor summary recomputation whenever
+    /// a node's summary is unchanged.
+    ///
+    /// Returns `Some(R)` with the closure's result if an item matched, or `None` if `target`
+    /// lies past the end of the tree (without cloning any shared nodes).
+    pub fn update_by<D, Target, R>(
+        &mut self,
+        target: &Target,
+        bias: Bias,
+        f: impl FnOnce(&mut T) -> R,
+        cx: <T::Summary as Summary>::Context<'_>,
+    ) -> Option<R>
+    where
+        D: for<'a> Dimension<'a, T::Summary>,
+        Target: for<'a> SeekTarget<'a, T::Summary, D>,
+        T::Summary: PartialEq,
+    {
+        if self.is_empty() {
+            return None;
+        }
+        let tree_end = D::zero(cx).with_added_summary(self.summary(), cx);
+        let comparison = target.cmp(&tree_end, cx);
+        if comparison == Ordering::Greater || (comparison == Ordering::Equal && bias == Bias::Right)
+        {
+            return None;
+        }
+
+        let mut pos = D::zero(cx);
+        self.update_by_recursive(target, bias, &mut pos, f, cx)
+            .map(|(result, _)| result)
+    }
+
+    fn update_by_recursive<D, Target, R>(
+        &mut self,
+        target: &Target,
+        bias: Bias,
+        pos: &mut D,
+        f: impl FnOnce(&mut T) -> R,
+        cx: <T::Summary as Summary>::Context<'_>,
+    ) -> Option<(R, Option<T::Summary>)>
+    where
+        D: for<'a> Dimension<'a, T::Summary>,
+        Target: for<'a> SeekTarget<'a, T::Summary, D>,
+        T::Summary: PartialEq,
+    {
+        // Locate the matching child or leaf slot on `&*self.0` before calling `Arc::make_mut`
+        // so a non-matching target never clones shared nodes.
+        let slot = match &*self.0 {
+            Node::Internal {
+                child_summaries, ..
+            } => {
+                let mut found = None;
+                for (slot, child_summary) in child_summaries.iter().enumerate() {
+                    let child_end = pos.clone().with_added_summary(child_summary, cx);
+                    let comparison = target.cmp(&child_end, cx);
+                    if comparison == Ordering::Less
+                        || (comparison == Ordering::Equal && bias == Bias::Left)
+                    {
+                        found = Some(slot);
+                        break;
+                    }
+                    *pos = child_end;
+                }
+                found?
+            }
+            Node::Leaf { item_summaries, .. } => {
+                let mut found = None;
+                for (slot, item_summary) in item_summaries.iter().enumerate() {
+                    let item_end = pos.clone().with_added_summary(item_summary, cx);
+                    let comparison = target.cmp(&item_end, cx);
+                    if comparison == Ordering::Less
+                        || (comparison == Ordering::Equal && bias == Bias::Left)
+                    {
+                        found = Some(slot);
+                        break;
+                    }
+                    *pos = item_end;
+                }
+                found?
+            }
+        };
+
+        match Arc::make_mut(&mut self.0) {
+            Node::Internal {
+                summary,
+                child_summaries,
+                child_trees,
+                ..
+            } => {
+                let (result, updated_child_summary) =
+                    child_trees[slot].update_by_recursive(target, bias, pos, f, cx)?;
+                let updated_summary = if let Some(new_child_summary) = updated_child_summary {
+                    child_summaries[slot] = new_child_summary;
+                    let new_summary = sum(child_summaries.iter(), cx);
+                    if new_summary != *summary {
+                        *summary = new_summary.clone();
+                        Some(new_summary)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Some((result, updated_summary))
+            }
+            Node::Leaf {
+                summary,
+                items,
+                item_summaries,
+            } => {
+                let result = f(&mut items[slot]);
+                let new_item_summary = items[slot].summary(cx);
+                let updated_summary = if new_item_summary != item_summaries[slot] {
+                    item_summaries[slot] = new_item_summary;
+                    let new_summary = sum(item_summaries.iter(), cx);
+                    if new_summary != *summary {
+                        *summary = new_summary.clone();
+                        Some(new_summary)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Some((result, updated_summary))
+            }
+        }
+    }
+
     pub fn update_first(
         &mut self,
         f: impl FnOnce(&mut T),
@@ -2400,5 +2531,80 @@ mod tests {
         fn add_summary(&mut self, summary: &IntegersSummary, _: ()) {
             self.0 += summary.sum;
         }
+    }
+
+    #[test]
+    fn test_update_by_in_place_and_shared_cow() {
+        let mut empty = SumTree::<u8>::new(());
+        let empty_clone = empty.clone();
+        assert_eq!(
+            empty.update_by::<Count, _, _>(&Count(0), Bias::Right, |v| *v = 9, ()),
+            None
+        );
+        assert!(Arc::ptr_eq(&empty.0, &empty_clone.0));
+
+        let mut expected: Vec<u8> = (0u8..200).collect();
+        let mut tree = SumTree::from_iter(expected.iter().copied(), ());
+
+        // Out-of-bounds target returns None without cloning a shared root.
+        let shared = tree.clone();
+        assert_eq!(
+            tree.update_by::<Count, _, _>(&Count(200), Bias::Right, |v| *v = 1, ()),
+            None
+        );
+        assert!(Arc::ptr_eq(&tree.0, &shared.0));
+        drop(shared);
+
+        // Uniquely owned updates mutate in place without reallocating the root.
+        let root_ptr = Arc::as_ptr(&tree.0);
+        for (index, new_value) in [
+            (0usize, 0u8), // unchanged summary
+            (100, 100),    // unchanged summary in middle
+            (199, 199),    // unchanged summary at end
+            (0, 250),      // changed summary at start
+            (73, 42),      // changed summary in middle
+            (199, 7),      // changed summary at end
+            (128, 128),    // unchanged again
+        ] {
+            let prev = tree.update_by::<Count, _, _>(
+                &Count(index),
+                Bias::Right,
+                |v| mem::replace(v, new_value),
+                (),
+            );
+            assert_eq!(prev, Some(expected[index]));
+            expected[index] = new_value;
+            assert_eq!(Arc::as_ptr(&tree.0), root_ptr);
+
+            let oracle = SumTree::from_iter(expected.iter().copied(), ());
+            assert_eq!(tree.summary(), oracle.summary());
+            assert_eq!(tree.items(()), expected);
+            assert_eq!(
+                tree.find::<Count, _>((), &Count(index), Bias::Right).2,
+                Some(&new_value)
+            );
+        }
+
+        // Bias::Left targets the item ending at Count(index) for index >= 1.
+        let prev =
+            tree.update_by::<Count, _, _>(&Count(50), Bias::Left, |v| mem::replace(v, 99), ());
+        assert_eq!(prev, Some(expected[49]));
+        expected[49] = 99;
+        assert_eq!(tree.items(()), expected);
+
+        // Shared CoW update clones only along the path and preserves the snapshot.
+        let snapshot = tree.clone();
+        let snapshot_items = expected.clone();
+        let snapshot_summary = snapshot.summary().clone();
+        let prev =
+            tree.update_by::<Count, _, _>(&Count(120), Bias::Right, |v| mem::replace(v, 5), ());
+        assert_eq!(prev, Some(expected[120]));
+        expected[120] = 5;
+        assert!(!Arc::ptr_eq(&tree.0, &snapshot.0));
+        assert_eq!(snapshot.items(()), snapshot_items);
+        assert_eq!(snapshot.summary(), &snapshot_summary);
+        let oracle = SumTree::from_iter(expected.iter().copied(), ());
+        assert_eq!(tree.summary(), oracle.summary());
+        assert_eq!(tree.items(()), expected);
     }
 }
