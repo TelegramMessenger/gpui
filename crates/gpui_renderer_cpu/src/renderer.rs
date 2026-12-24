@@ -3,7 +3,9 @@ use std::rc::Rc;
 #[cfg(not(gpui_frame_damage))]
 use crate::damage::FrameDamage;
 use crate::{DamageRegion, MAX_DAMAGE_REGIONS};
-use gpui::{Bounds, ContentMask, PrimitiveBatch, ScaledPixels, Scene};
+use gpui::{
+    BackgroundKind, Bounds, ContentMask, Corners, Edges, PrimitiveBatch, Quad, ScaledPixels, Scene,
+};
 #[cfg(gpui_frame_damage)]
 use gpui::{FrameDamage, FrameTarget, PaintedFrame};
 use smallvec::SmallVec;
@@ -124,11 +126,22 @@ impl CpuRenderer {
     }
 
     fn draw_region(&mut self, scene: &Scene, canvas: &mut Canvas<'_>, region: DamageRegion) {
-        for (_, row) in canvas.rows(region) {
-            row.fill(self.background);
+        if region.is_empty() {
+            return;
+        }
+        let start = self.last_opaque_cover(scene, region);
+        if start.is_none() {
+            for (_, row) in canvas.rows(region) {
+                row.fill(self.background);
+            }
         }
         let tiles = self.atlas.tiles();
-        for batch in scene.batches() {
+        for (batch_index, batch) in scene.batches().enumerate() {
+            if let Some((start_batch, _)) = start
+                && batch_index < start_batch
+            {
+                continue;
+            }
             match batch {
                 PrimitiveBatch::Shadows(range) => {
                     for shadow in &scene.shadows[range] {
@@ -136,7 +149,11 @@ impl CpuRenderer {
                     }
                 }
                 PrimitiveBatch::Quads(range) => {
-                    for quad in &scene.quads[range] {
+                    let first = match start {
+                        Some((start_batch, start_quad)) if batch_index == start_batch => start_quad,
+                        _ => range.start,
+                    };
+                    for quad in &scene.quads[first..range.end] {
                         quad::draw(quad, &mut self.shapes, canvas, region);
                     }
                 }
@@ -176,6 +193,51 @@ impl CpuRenderer {
             }
         }
     }
+
+    /// Finds the last opaque, unbordered, sharp-cornered quad that overwrites every pixel of
+    /// `region`, so `draw_region` can skip the background clear and all earlier occluded layers.
+    fn last_opaque_cover(&self, scene: &Scene, region: DamageRegion) -> Option<(usize, usize)> {
+        let mut cover = None;
+        for (batch_index, batch) in scene.batches().enumerate() {
+            match batch {
+                PrimitiveBatch::Quads(range) => {
+                    for quad_index in (range.start..range.end).rev() {
+                        if quad_covers_region_opaquely(&scene.quads[quad_index], region) {
+                            cover = Some((batch_index, quad_index));
+                            break;
+                        }
+                    }
+                }
+                #[cfg(gpui_custom_passes)]
+                PrimitiveBatch::Customs(_) if !self.skipped_custom_passes => break,
+                PrimitiveBatch::Shadows(_)
+                | PrimitiveBatch::Paths(_)
+                | PrimitiveBatch::Underlines(_)
+                | PrimitiveBatch::MonochromeSprites { .. }
+                | PrimitiveBatch::SubpixelSprites { .. }
+                | PrimitiveBatch::PolychromeSprites { .. }
+                | PrimitiveBatch::Surfaces(_)
+                | PrimitiveBatch::NativeViews(_) => {}
+                #[cfg(gpui_custom_passes)]
+                PrimitiveBatch::Customs(_) => {}
+            }
+        }
+        cover
+    }
+}
+
+fn quad_covers_region_opaquely(quad: &Quad, region: DamageRegion) -> bool {
+    if quad.border_widths != Edges::default() || quad.corner_radii != Corners::default() {
+        return false;
+    }
+    let is_opaque = match quad.background.kind() {
+        BackgroundKind::Solid(color) => color.a >= 1.0,
+        BackgroundKind::LinearGradient { stops, .. } => {
+            stops[0].color.a >= 1.0 && stops[1].color.a >= 1.0
+        }
+        BackgroundKind::PatternSlash { .. } | BackgroundKind::Checkerboard { .. } => false,
+    };
+    is_opaque && covered(&quad.bounds, &quad.content_mask, region) == region
 }
 
 /// The pixels of `region` whose centers are inside `bounds` and `mask`.
@@ -553,5 +615,40 @@ mod tests {
             let after = covered(&square(nearly, 0.0, 8.0), &mask, whole);
             assert_eq!(before.right.max(0), after.left, "at {position}");
         }
+    }
+
+    #[test]
+    fn opaque_occluders_skip_covered_layers_and_match_full_redraw() {
+        let full = square(0.0, 0.0, SIDE as f32);
+        let panel = square(16.0, 16.0, 96.0);
+        let inner = square(32.0, 32.0, 32.0);
+
+        let make = |inner_color| {
+            scene([
+                quad(full, gpui::red()),
+                quad(panel, gpui::blue()),
+                quad(inner, inner_color),
+            ])
+        };
+
+        let first = make(gpui::green());
+        let second = make(gpui::white());
+        let mut renderer = CpuRenderer::default();
+        let mut incremental = vec![0xdead_beef; SIDE * SIDE];
+        renderer.draw(&first, Canvas::new(&mut incremental, SIDE, SIDE), 1);
+        renderer.draw(&second, Canvas::new(&mut incremental, SIDE, SIDE), 1);
+
+        let mut fresh = vec![0; SIDE * SIDE];
+        let mut fresh_renderer = CpuRenderer::default();
+        fresh_renderer.draw(&second, Canvas::new(&mut fresh, SIDE, SIDE), 1);
+        assert_eq!(incremental, fresh);
+
+        let region = DamageRegion {
+            left: 32,
+            top: 32,
+            right: 64,
+            bottom: 64,
+        };
+        assert_eq!(renderer.last_opaque_cover(&second, region), Some((0, 2)));
     }
 }

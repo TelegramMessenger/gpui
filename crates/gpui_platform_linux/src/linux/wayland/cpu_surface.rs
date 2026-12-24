@@ -133,33 +133,35 @@ impl CpuSurface for WaylandCpuSurface {
             return Ok(false);
         };
 
-        if let Some(latest) = self.presented {
-            if latest != slot {
-                let (previous, next): (&Buffer, &mut Buffer) = if latest < slot {
-                    let (before, after) = self.buffers.split_at_mut(slot);
-                    (&before[latest], &mut after[0])
-                } else {
-                    let (before, after) = self.buffers.split_at_mut(latest);
-                    (&after[0], &mut before[slot])
-                };
-                copy_rows(
-                    previous.memory.read_pixels(),
-                    next.memory.pixels(),
-                    width,
-                    next.pending,
-                );
-            }
-        } else {
+        if self.presented.is_none() {
             renderer.forget();
         }
-        let buffer = &mut self.buffers[slot];
-        buffer.pending = Bounds::default();
+        let pending = std::mem::take(&mut self.buffers[slot].pending);
         let canvas = Canvas::new(
-            buffer.memory.pixels(),
+            self.buffers[slot].memory.pixels(),
             self.size.width.into(),
             self.size.height.into(),
         );
         let changed = renderer.draw(scene, canvas, 1);
+        if let Some(latest) = self.presented
+            && latest != slot
+            && !pending.is_empty()
+        {
+            let (previous, next): (&Buffer, &mut Buffer) = if latest < slot {
+                let (before, after) = self.buffers.split_at_mut(slot);
+                (&before[latest], &mut after[0])
+            } else {
+                let (before, after) = self.buffers.split_at_mut(latest);
+                (&after[0], &mut before[slot])
+            };
+            copy_unpainted_rows(
+                previous.memory.read_pixels(),
+                next.memory.pixels(),
+                width,
+                pending,
+                &changed,
+            );
+        }
         for region in changed.iter().copied() {
             let bounds = Bounds::from(region);
             for (index, buffer) in self.buffers.iter_mut().enumerate() {
@@ -198,6 +200,77 @@ impl CpuSurface for WaylandCpuSurface {
     }
 }
 
+/// Copies the portion of `pending` not overwritten by any region in `painted`.
+fn copy_unpainted_rows(
+    source: &[u32],
+    destination: &mut [u32],
+    width: usize,
+    pending: Bounds<DevicePixels>,
+    painted: &[gpui_renderer_cpu::DamageRegion],
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut remaining = vec![pending];
+    let mut next = Vec::new();
+    for region in painted {
+        if remaining.is_empty() {
+            return;
+        }
+        let cut = Bounds::from(*region);
+        if cut.is_empty() {
+            continue;
+        }
+        next.clear();
+        for rect in remaining.drain(..) {
+            subtract_bounds(rect, cut, &mut next);
+        }
+        std::mem::swap(&mut remaining, &mut next);
+    }
+    for rect in remaining {
+        copy_rows(source, destination, width, rect);
+    }
+}
+
+fn subtract_bounds(
+    rect: Bounds<DevicePixels>,
+    cut: Bounds<DevicePixels>,
+    out: &mut Vec<Bounds<DevicePixels>>,
+) {
+    let left = rect.left().max(cut.left());
+    let top = rect.top().max(cut.top());
+    let right = rect.right().min(cut.right());
+    let bottom = rect.bottom().min(cut.bottom());
+    if left >= right || top >= bottom {
+        out.push(rect);
+        return;
+    }
+    if rect.top() < top {
+        out.push(Bounds::from_corners(
+            gpui::point(rect.left(), rect.top()),
+            gpui::point(rect.right(), top),
+        ));
+    }
+    if bottom < rect.bottom() {
+        out.push(Bounds::from_corners(
+            gpui::point(rect.left(), bottom),
+            gpui::point(rect.right(), rect.bottom()),
+        ));
+    }
+    if rect.left() < left {
+        out.push(Bounds::from_corners(
+            gpui::point(rect.left(), top),
+            gpui::point(left, bottom),
+        ));
+    }
+    if right < rect.right() {
+        out.push(Bounds::from_corners(
+            gpui::point(right, top),
+            gpui::point(rect.right(), bottom),
+        ));
+    }
+}
+
 fn copy_rows(source: &[u32], destination: &mut [u32], width: usize, region: Bounds<DevicePixels>) {
     let columns = usize::from(region.left())..usize::from(region.right());
     for row in usize::from(region.top())..usize::from(region.bottom()) {
@@ -210,6 +283,7 @@ fn copy_rows(source: &[u32], destination: &mut [u32], width: usize, region: Boun
 mod tests {
     use super::*;
     use gpui::{point, size};
+    use gpui_renderer_cpu::DamageRegion;
 
     #[test]
     fn the_compositor_must_release_a_submitted_buffer_before_reuse() {
@@ -231,5 +305,54 @@ mod tests {
         };
         copy_rows(&source, &mut destination, 3, region);
         assert_eq!(destination, [0, 0, 0, 0, 5, 6, 0, 8, 9]);
+    }
+
+    #[test]
+    fn unpainted_copy_skips_pixels_freshly_drawn_this_frame() {
+        let source: Vec<u32> = (1..=16).collect();
+        let pending = Bounds {
+            origin: point(DevicePixels(0), DevicePixels(0)),
+            size: size(DevicePixels(4), DevicePixels(4)),
+        };
+
+        // Full overwrite copies nothing.
+        let mut dest = vec![99; 16];
+        copy_unpainted_rows(
+            &source,
+            &mut dest,
+            4,
+            pending,
+            &[DamageRegion {
+                left: 0,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            }],
+        );
+        assert_eq!(dest, vec![99; 16]);
+
+        // Interior hole preserves freshly painted pixels and copies the surrounding ring.
+        let mut dest = vec![99; 16];
+        copy_unpainted_rows(
+            &source,
+            &mut dest,
+            4,
+            pending,
+            &[DamageRegion {
+                left: 1,
+                top: 1,
+                right: 3,
+                bottom: 3,
+            }],
+        );
+        assert_eq!(
+            dest,
+            vec![
+                1, 2, 3, 4, //
+                5, 99, 99, 8, //
+                9, 99, 99, 12, //
+                13, 14, 15, 16,
+            ]
+        );
     }
 }
