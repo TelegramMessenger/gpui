@@ -65,10 +65,11 @@ pub(crate) fn widen(byte: u8) -> u16 {
     u16::from_le_bytes([byte, byte])
 }
 
-/// Adds up two weighted channels.
+/// Adds up two weighted channels. The light of a premultiplied picture can go above its alpha,
+/// so the sum stops at white.
 #[inline(always)]
 pub(crate) fn add(one: u16, other: u16) -> u8 {
-    ((one + other + ROUND) >> 8) as u8
+    (one.saturating_add(other).saturating_add(ROUND) >> 8) as u8
 }
 
 /// Blends a color over a byte.

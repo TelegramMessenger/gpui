@@ -287,7 +287,9 @@ fn blend_pixels(row: &mut [u32], pixels: &[u32], opacity: u16, is_premultiplied:
     let blend = |below: &mut [u32; 4], pixels: &[u32; 4]| {
         const ALPHA: u32 = 0xff00_0000;
         let [a, b, c, d] = *pixels;
-        if (a | b | c | d) & ALPHA == 0 {
+        // A premultiplied pixel without alpha can still hold light.
+        let visible = if is_premultiplied { !0 } else { ALPHA };
+        if (a | b | c | d) & visible == 0 {
             return;
         }
         if a & b & c & d >= ALPHA && opacity == FULL {
@@ -333,11 +335,7 @@ fn blend_straight(below: &mut [u32; 4], pixels: &[u32; 4], opacity: u16) {
 fn blend_premultiplied(below: &mut [u32; 4], pixels: &[u32; 4], opacity: u16) {
     let alphas = pixels.map(|pixel| (pixel >> 24) as u8);
     let alphas: [u8; 16] = std::array::from_fn(|channel| alphas[channel / 4]);
-    let mut colors = pixels.map(u32::to_le_bytes);
-    // As in the shaders, no color is brighter than its alpha.
-    for (color, alpha) in colors.as_flattened_mut().iter_mut().zip(alphas) {
-        *color = (*color).min(alpha);
-    }
+    let colors = pixels.map(u32::to_le_bytes);
     let mut bytes = below.map(u32::to_le_bytes);
     for ((byte, color), alpha) in bytes
         .as_flattened_mut()
@@ -368,7 +366,7 @@ fn blend_covered(
         let colors = if is_premultiplied {
             pixel
                 .to_le_bytes()
-                .map(|color| upper_half(widen(color.min(alpha)), *opacity))
+                .map(|color| upper_half(widen(color), *opacity))
         } else {
             let opaque = pixel | 0xff00_0000;
             opaque

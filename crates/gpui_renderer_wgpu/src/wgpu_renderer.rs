@@ -1703,7 +1703,10 @@ impl WgpuPipelines {
                     &layouts.instances,
                     Some(&layouts.texture),
                     wgpu::PrimitiveTopology::TriangleStrip,
-                    color_target,
+                    wgpu::ColorTargetState {
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        ..color_target
+                    },
                     false,
                     &shader_module,
                 ));
@@ -5285,6 +5288,62 @@ mod tests {
         }
 
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_premultiplied_sprite_adds_the_light_above_its_alpha() -> anyhow::Result<()> {
+        use gpui::{AtlasKey, ImageId, PlatformAtlas as _, RenderImageParams};
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let key = |image| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(image),
+                frame_index: 0,
+            })
+        };
+        let light = renderer
+            .core
+            .atlas
+            .get_or_insert_with(key(1), &mut || {
+                Ok(Some((device_size(1, 1), vec![51, 102, 153, 51].into())))
+            })?
+            .context("missing tile")?;
+        let plain = renderer
+            .core
+            .atlas
+            .get_or_insert_with(key(2), &mut || {
+                Ok(Some((device_size(1, 1), vec![10, 20, 30, 100].into())))
+            })?
+            .context("missing tile")?;
+        let mut scene = Scene::default();
+        for (x, tile, opacity) in [(0., light, 1.), (4., light, 0.5), (8., plain, 1.)] {
+            let bounds = scaled_bounds(x, 0., 4., 4.);
+            scene.insert_primitive(
+                PolychromeSprite {
+                    order: 0,
+                    corner_curve: Default::default(),
+                    pad: 0,
+                    tile,
+                    grayscale: false.into(),
+                    opacity,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    corner_radii: Corners::default(),
+                }
+                .with_premultiplied_alpha(),
+            );
+        }
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(12, 4))?;
+        let pixel = |x: usize| image.pixels()[2 * 12 + x];
+        let near = |actual: [u8; 4], expected: [u8; 4]| {
+            actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= 1)
+        };
+        assert!(near(pixel(1), [51, 102, 153, 255]), "{:?}", pixel(1));
+        assert!(near(pixel(5), [26, 51, 77, 255]), "{:?}", pixel(5));
+        assert!(near(pixel(9), [10, 20, 30, 255]), "{:?}", pixel(9));
         Ok(())
     }
 

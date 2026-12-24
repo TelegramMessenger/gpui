@@ -602,6 +602,22 @@ mod tests {
     }
 
     #[test]
+    fn a_premultiplied_picture_adds_the_light_above_its_alpha() -> Result<()> {
+        let mut renderer = CpuRenderer::default();
+        let bounds = square(0.0, 0.0, 4.0);
+        let glow = insert(&renderer, image_key(1), &[51, 102, 153, 51])?;
+        let Primitive::PolychromeSprite(sprite) = image(glow, bounds) else {
+            unreachable!("an image is a polychrome sprite");
+        };
+        let scene = scene([Primitive::from(sprite.with_premultiplied_alpha())]);
+        for (background, expected) in [(0xff00_0000, 0xff99_6633), (0xff80_8080, 0xffff_cc99)] {
+            let pixel = corner_over(background, &mut renderer, &scene);
+            assert_eq!(pixel, expected, "{pixel:#x} instead of {expected:#x}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn glyphs_follow_the_order_of_the_subpixels() -> Result<()> {
         let mut renderer = CpuRenderer::default();
         let params = RenderGlyphParams {

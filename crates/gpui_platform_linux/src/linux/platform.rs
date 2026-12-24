@@ -31,7 +31,8 @@ use url::Url;
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
 use crate::linux::{
-    Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
+    Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, fallback_backend,
+    select_backend,
     system_notifications::{AppIdentity, SystemNotificationState},
 };
 use gpui::{
@@ -419,7 +420,7 @@ impl LinuxPlatform {
             .borrow_mut()
             .take()
             .unwrap_or_default();
-        let (request, startup) = match self.initial_windowing.borrow_mut().take() {
+        let (request, startup, detected) = match self.initial_windowing.borrow_mut().take() {
             Some(request) => (
                 request,
                 StartupEnvironment {
@@ -428,9 +429,19 @@ impl LinuxPlatform {
                     #[cfg(feature = "wayland")]
                     wayland_socket: None,
                 },
+                false,
             ),
-            None => (WindowingRequest::Windowed(detect_environment()), startup),
+            None => (
+                WindowingRequest::Windowed(detect_environment()),
+                startup,
+                true,
+            ),
         };
+        // A socket that the parent opened is used up by one attempt, and was chosen on purpose.
+        #[cfg(feature = "wayland")]
+        let may_fall_back = detected && startup.wayland_socket.is_none();
+        #[cfg(not(feature = "wayland"))]
+        let may_fall_back = detected;
         let backend = match &request {
             WindowingRequest::Headless => None,
             WindowingRequest::Windowed(environment) => {
@@ -446,9 +457,19 @@ impl LinuxPlatform {
         };
         match backend {
             Some((backend, environment)) => {
-                let connection = self
-                    .connect(backend, environment, startup)
-                    .unwrap_or_else(|error| panic!("{error:#}"));
+                let connection = match self.connect(backend, environment, startup) {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        let fallback = fallback_backend(self.allowed_modes, environment, backend)
+                            .filter(|_| may_fall_back);
+                        let Some(fallback) = fallback else {
+                            panic!("{error:#}");
+                        };
+                        log::warn!("{error:#}, trying the other display server");
+                        self.connect(fallback, environment, StartupEnvironment::default())
+                            .unwrap_or_else(|second| panic!("{error:#}\n{second:#}"))
+                    }
+                };
                 self.replace_connection(connection);
             }
             None => assert!(
@@ -3875,6 +3896,37 @@ mod display_mode_tests {
                 }
             });
         assert!(completed.get(), "scenario did not complete");
+    }
+
+    #[cfg(all(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn a_wayland_display_without_a_compositor_leaves_the_x_server_to_the_app() {
+        const MISSING_X11_DISPLAY: &str = "gpui-nonexistent-x11-display:999999";
+        let connect = |modes, wayland: Option<&str>| {
+            let platform = LinuxPlatform::new(modes);
+            platform.startup_environment.borrow_mut().take();
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                platform.connect_initially_with(|| GraphicalEnvironment {
+                    wayland_display: wayland.map(Into::into),
+                    x11_display: Some(MISSING_X11_DISPLAY.into()),
+                    ..GraphicalEnvironment::default()
+                });
+            }))
+            .expect_err("neither display server exists");
+            panic.downcast_ref::<String>().cloned().unwrap_or_default()
+        };
+
+        let both = connect(WindowingModes::all(), Some(MISSING_WAYLAND_DISPLAY));
+        assert!(
+            both.contains("failed to connect to Wayland compositor"),
+            "{both}"
+        );
+        assert!(both.contains("failed to connect to X server"), "{both}");
+
+        let only_wayland = connect(WindowingModes::WAYLAND, Some(MISSING_WAYLAND_DISPLAY));
+        assert!(!only_wayland.contains("X server"), "{only_wayland}");
+        let only_x11 = connect(WindowingModes::all(), None);
+        assert!(!only_x11.contains("Wayland"), "{only_x11}");
     }
 
     #[cfg(feature = "wayland")]

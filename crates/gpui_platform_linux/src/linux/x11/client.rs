@@ -50,6 +50,7 @@ use super::{
     pressed_button_from_mask, rewrite_message, xcb_flush,
 };
 
+use crate::linux::SystemTextRenderingMode;
 use crate::linux::{
     ClickState, ComposeLoader, DEFAULT_CURSOR_ICON_NAME, apply_composed_text, capslock_from_xkb,
     cursor_style_to_icon_names, keystroke_from_xkb, keystroke_underlying_dead_key,
@@ -642,6 +643,12 @@ impl X11Connection {
         let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
             .context("Failed to create resource database")?;
         let scale_factor = get_scale_factor(&xcb_connection, &resource_database, x_root_index);
+        if xft_asks_for_grayscale(&resource_database) {
+            common
+                .borrow()
+                .text_system
+                .set_system_rendering_mode(SystemTextRenderingMode::Grayscale);
+        }
         let cursor_handle = cursor::Handle::new(&xcb_connection, x_root_index, &resource_database)
             .context("Failed to initialize cursor theme handler")?
             .reply()
@@ -2509,7 +2516,26 @@ impl X11Client {
         let cursors_changed = ["Xcursor.theme", "Xcursor.size"].iter().any(|name| {
             database.get_string(name, "") != state.resource_database.get_string(name, "")
         });
+        let grayscale = xft_asks_for_grayscale(&database);
+        let grayscale_changed = grayscale != xft_asks_for_grayscale(&state.resource_database);
         state.resource_database = database;
+        if grayscale_changed {
+            let mode = if grayscale {
+                SystemTextRenderingMode::Grayscale
+            } else {
+                SystemTextRenderingMode::Subpixel
+            };
+            if state
+                .common
+                .borrow()
+                .text_system
+                .set_system_rendering_mode(mode)
+            {
+                for window in state.windows.values() {
+                    window.window.request_redraw();
+                }
+            }
+        }
         let scale_factor = get_scale_factor(
             &state.xcb_connection,
             &state.resource_database,
@@ -4050,6 +4076,21 @@ fn get_scale_factor(
     1.0
 }
 
+/// Whether `Xft.antialias` and `Xft.rgba` ask for text without the colored fringes of subpixel
+/// antialiasing. GPUI has no unantialiased mode, so grayscale is the closest. The rasterizer only
+/// draws the subpixels of a horizontal panel, so vertical ones get grayscale too.
+fn xft_asks_for_grayscale(resource_database: &Database) -> bool {
+    let setting = |name: &str| {
+        resource_database
+            .get_string(name, "")
+            .map(|value| value.trim().to_ascii_lowercase())
+    };
+    let antialias_off = setting("Xft.antialias")
+        .is_some_and(|value| matches!(value.as_str(), "0" | "false" | "off" | "no"));
+    let order = setting("Xft.rgba");
+    antialias_off || order.is_some_and(|value| matches!(value.as_str(), "none" | "vrgb" | "vbgr"))
+}
+
 fn xft_dpi_scale_factor(resource_database: &Database) -> Option<f32> {
     let dpi = resource_database
         .get_value::<f32>("Xft.dpi", "Xft.dpi")
@@ -5545,6 +5586,31 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    #[test]
+    fn xft_settings_without_subpixels_ask_for_grayscale_text() {
+        let grayscale = |resources: &str| {
+            xft_asks_for_grayscale(&Database::new_from_data(resources.as_bytes()))
+        };
+        for resources in [
+            "Xft.rgba: none\n",
+            "Xft.rgba: VRGB\n",
+            "Xft.rgba: vbgr\n",
+            "Xft.antialias: 0\n",
+            "Xft.antialias: 1\nXft.rgba: none\n",
+        ] {
+            assert!(grayscale(resources), "{resources:?}");
+        }
+        for resources in [
+            "",
+            "Xft.rgba: rgb\n",
+            "Xft.rgba: bgr\n",
+            "Xft.antialias: 1\nXft.rgba: rgb\n",
+            "Xft.dpi: 96\n",
+        ] {
+            assert!(!grayscale(resources), "{resources:?}");
+        }
     }
 
     #[test]

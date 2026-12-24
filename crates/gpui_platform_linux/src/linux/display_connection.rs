@@ -38,6 +38,31 @@ pub(crate) fn select_backend(
     None
 }
 
+/// Returns the display server to try after connecting to `failed` did not work, in an environment
+/// that names both. A `WAYLAND_DISPLAY` that outlived its compositor, or that a container passes
+/// on without its socket, doesn't keep an app from using the X server beside it.
+#[cfg_attr(
+    not(all(feature = "wayland", feature = "x11")),
+    allow(unused_variables, reason = "a fallback needs both display servers")
+)]
+pub(crate) fn fallback_backend(
+    modes: WindowingModes,
+    environment: &GraphicalEnvironment,
+    failed: Backend,
+) -> Option<Backend> {
+    #[cfg(all(feature = "wayland", feature = "x11"))]
+    if matches!(failed, Backend::Wayland)
+        && modes.contains(WindowingModes::X11)
+        && environment
+            .x11_display
+            .as_ref()
+            .is_some_and(|display| !display.is_empty())
+    {
+        return Some(Backend::X11);
+    }
+    None
+}
+
 /// A display server that [`DisplayConnection`] can connect to.
 #[derive(Clone, Copy)]
 pub(crate) enum Backend {

@@ -1812,8 +1812,8 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     let tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     var color = textureSample(t_sprite, s_sprite, tile_position);
-    if ((input.styles.y >> 16u) != 0u && color.a > 0.0) {
-        color = vec4<f32>(color.rgb / color.a, color.a);
+    if ((input.styles.y >> 16u) == 0u) {
+        color = vec4<f32>(color.rgb * color.a, color.a);
     }
     var alpha = input.opacity;
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
@@ -1836,5 +1836,5 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
             alpha *= saturate(0.5 - distance);
         }
     }
-    return blend_color(color, alpha);
+    return color * alpha;
 }

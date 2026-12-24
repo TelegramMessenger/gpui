@@ -2660,6 +2660,65 @@ fn check_selection(cx: &AsyncApp) {
 #[cfg(feature = "x11")]
 #[test]
 #[ignore = "requires an isolated X11 display"]
+fn isolated_display_x11_text_follows_the_xft_resources() {
+    use gpui::{FontId, Platform as _, PlatformTextSystem, TextRenderingMode, px};
+
+    thread_local! {
+        static TEXT_SYSTEM: std::cell::RefCell<Option<std::sync::Arc<dyn PlatformTextSystem>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    assert_eq!(std::env::var("GPUI_TEST_COMPOSITOR").as_deref(), Ok("X11"));
+    assert_eq!(
+        std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap(),
+        std::env::var("DISPLAY").unwrap()
+    );
+    // What `xrdb -merge` does, which the machine of a test may not have.
+    fn set_resources(resources: &str) {
+        use x11rb::{
+            connection::Connection as _,
+            protocol::xproto::{AtomEnum, PropMode},
+            wrapper::ConnectionExt as _,
+        };
+
+        let (connection, screen) = x11rb::connect(None).unwrap();
+        let root = connection.setup().roots[screen].root;
+        connection
+            .change_property8(
+                PropMode::REPLACE,
+                root,
+                AtomEnum::RESOURCE_MANAGER,
+                AtomEnum::STRING,
+                resources.as_bytes(),
+            )
+            .unwrap();
+        connection.sync().unwrap();
+    }
+
+    set_resources("Xft.rgba:\tnone\n");
+    let platform = Rc::new(LinuxPlatform::new(WindowingModes::all()));
+    TEXT_SYSTEM.set(Some(platform.text_system()));
+    run_app(platform, |cx| {
+        Box::pin(async move {
+            assert_eq!(cx.update(|cx| cx.compositor_name()), "X11");
+            let text_system = TEXT_SYSTEM.take().unwrap();
+            let mode = || text_system.recommended_rendering_mode(FontId(0), px(14.));
+            assert_eq!(mode(), TextRenderingMode::Grayscale);
+            set_resources("Xft.rgba:\trgb\n");
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while mode() != TextRenderingMode::Subpixel && std::time::Instant::now() < deadline {
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+            }
+            assert_eq!(mode(), TextRenderingMode::Subpixel);
+        })
+    });
+}
+
+#[cfg(feature = "x11")]
+#[test]
+#[ignore = "requires an isolated X11 display"]
 fn isolated_display_x11_window_title() {
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
 

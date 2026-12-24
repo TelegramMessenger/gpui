@@ -145,6 +145,9 @@ pub(super) struct WaylandWindowState {
     renderer: Option<Renderer<WaylandCpuSurface>>,
     /// Whether the renderer draws text for subpixels in the order blue, green, red.
     is_bgr: bool,
+    /// Whether the panel has the horizontal subpixels that text is drawn for. An output that says
+    /// it has none, or has them in columns, shows colored fringes around subpixel text.
+    has_horizontal_subpixels: bool,
     /// Whether the user can drag the window by its own titlebar.
     is_movable: bool,
     bounds: Bounds<Pixels>,
@@ -820,6 +823,7 @@ impl WaylandWindowState {
             display: None,
             renderer: Some(renderer),
             is_bgr: false,
+            has_horizontal_subpixels: true,
             is_movable: options.is_movable,
             bounds,
             pending_client_resize: None,
@@ -863,13 +867,19 @@ impl WaylandWindowState {
     /// Follows the subpixels of the window's output. Returns whether their order changed.
     fn update_subpixel_layout(&mut self) -> bool {
         use wayland_client::protocol::wl_output::Subpixel;
-        let is_bgr = self
+        let subpixel = self
             .display
             .as_ref()
-            .and_then(|(_, output)| output.subpixel)
-            .is_some_and(|s| s == Subpixel::HorizontalBgr);
+            .and_then(|(_, output)| output.subpixel);
+        let is_bgr = subpixel == Some(Subpixel::HorizontalBgr);
+        let has_horizontal_subpixels = !matches!(
+            subpixel,
+            Some(Subpixel::None | Subpixel::VerticalRgb | Subpixel::VerticalBgr)
+        );
+        let had_horizontal_subpixels =
+            mem::replace(&mut self.has_horizontal_subpixels, has_horizontal_subpixels);
         if mem::replace(&mut self.is_bgr, is_bgr) == is_bgr {
-            return false;
+            return had_horizontal_subpixels != has_horizontal_subpixels;
         }
         if let Some(renderer) = &mut self.renderer {
             renderer.set_subpixel_layout(is_bgr);
@@ -1322,6 +1332,11 @@ impl WaylandWindowStatePtr {
             state.inset(),
             state.tiling,
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_horizontal_subpixels(&self) -> bool {
+        self.state.borrow().has_horizontal_subpixels
     }
 
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
@@ -2645,10 +2660,12 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        self.borrow()
-            .renderer
-            .as_ref()
-            .is_some_and(Renderer::supports_subpixel_text)
+        let state = self.borrow();
+        state.has_horizontal_subpixels
+            && state
+                .renderer
+                .as_ref()
+                .is_some_and(Renderer::supports_subpixel_text)
     }
 
     fn minimize(&self) {

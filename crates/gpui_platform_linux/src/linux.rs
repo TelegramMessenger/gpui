@@ -28,7 +28,7 @@ mod x11;
 mod xdg_desktop_portal;
 
 pub(crate) use dispatcher::*;
-pub(crate) use display_connection::{Backend, DisplayConnection, select_backend};
+pub(crate) use display_connection::{Backend, DisplayConnection, fallback_backend, select_backend};
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 #[cfg(any(feature = "x11", feature = "wayland"))]

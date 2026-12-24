@@ -4982,6 +4982,54 @@ mod tests {
         assert!(must_redraw());
     }
 
+    #[test]
+    fn text_is_not_drawn_for_subpixels_that_an_output_does_not_have() {
+        let client = TestClient::connect();
+        let output = client.state().wl_outputs.values().next().cloned();
+        let output = output.expect("an output");
+        let window = client.open_window();
+        let surface = window.0.surface();
+        let redraws = Rc::new(Cell::new(false));
+        window.on_request_frame(Box::new({
+            let redraws = redraws.clone();
+            move |options| redraws.set(options.force_render)
+        }));
+        let entered = output.clone();
+        client.send(&surface, wl_surface::Event::Enter { output: entered });
+        let describe = |subpixel| {
+            for event in [
+                wl_output::Event::Geometry {
+                    x: 0,
+                    y: 0,
+                    physical_width: 600,
+                    physical_height: 340,
+                    subpixel: WEnum::Value(subpixel),
+                    make: String::new(),
+                    model: String::new(),
+                    transform: WEnum::Value(wl_output::Transform::Normal),
+                },
+                wl_output::Event::Mode {
+                    flags: WEnum::Value(wl_output::Mode::Current),
+                    width: 1920,
+                    height: 1080,
+                    refresh: 60_000,
+                },
+                wl_output::Event::Done,
+            ] {
+                client.send(&output, event);
+            }
+            window.0.frame(None, FrameRequestSource::NativeCallback);
+            (window.0.has_horizontal_subpixels(), redraws.replace(false))
+        };
+        use wl_output::Subpixel;
+        assert_eq!(describe(Subpixel::HorizontalRgb), (true, false));
+        assert_eq!(describe(Subpixel::None), (false, true));
+        assert_eq!(describe(Subpixel::VerticalRgb), (false, true));
+        assert_eq!(describe(Subpixel::Unknown), (true, true));
+        assert_eq!(describe(Subpixel::HorizontalBgr), (true, true));
+        assert_eq!(describe(Subpixel::VerticalBgr), (false, true));
+    }
+
     // Mutter tells a minimized window that it left its output.
     #[test]
     fn a_window_on_no_output_keeps_its_scale() {
