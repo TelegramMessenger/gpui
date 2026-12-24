@@ -1,7 +1,8 @@
 //! The clipboard together with another program on a private X server.
 
 use super::*;
-use std::thread;
+use gpui::{ClipboardEntry, ExternalPaths};
+use std::{path::PathBuf, thread};
 
 fn display() -> String {
     let display = std::env::var("DISPLAY").unwrap();
@@ -46,4 +47,51 @@ fn isolated_display_copy_takes_the_selection_together_with_its_data() {
         copy.join().unwrap();
     });
     assert!(clipboard.is_owner(ClipboardKind::Primary));
+}
+
+#[test]
+#[ignore = "requires a private display"]
+fn isolated_display_offers_copied_files_to_other_programs() {
+    let [app, other] = [(); 2].map(|()| Clipboard::new(&display()).unwrap());
+    let paths = ["/tmp/one.txt", "/tmp/two words.txt"].map(PathBuf::from);
+    let files = ClipboardEntry::ExternalPaths(ExternalPaths(paths.into_iter().collect()));
+    let copy = |item: ClipboardItem, selection| {
+        app.set(&item, selection, WaitConfig::None).unwrap();
+    };
+    let reader = XContext::new(&display()).unwrap();
+    let read = |selection, target: &str| {
+        let target = reader.conn.intern_atom(false, target.as_bytes());
+        let target = target.unwrap().reply().unwrap().atom;
+        let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+        let data = other
+            .inner
+            .read_single(&reader, selection, target, deadline)
+            .ok()?;
+        Some(String::from_utf8(data.bytes).unwrap())
+    };
+
+    copy(files.clone().into(), ClipboardKind::Standard);
+    for (target, expected) in [
+        (
+            "text/uri-list",
+            "file:///tmp/one.txt\r\nfile:///tmp/two%20words.txt\r\n",
+        ),
+        (
+            "x-special/gnome-copied-files",
+            "copy\nfile:///tmp/one.txt\nfile:///tmp/two%20words.txt",
+        ),
+        ("UTF8_STRING", "/tmp/one.txt\n/tmp/two words.txt"),
+    ] {
+        let data = read(ClipboardKind::Standard, target);
+        assert_eq!(data.as_deref(), Some(expected), "{target}");
+    }
+    // Pasting in the same application gives the files, too.
+    for clipboard in [&app, &other] {
+        let item = clipboard.get_any(ClipboardKind::Standard, &Default::default());
+        assert_eq!(item.unwrap().entries().first(), Some(&files));
+    }
+
+    // A selection is only text.
+    copy(files.into(), ClipboardKind::Primary);
+    assert_eq!(read(ClipboardKind::Primary, "text/uri-list"), None);
 }

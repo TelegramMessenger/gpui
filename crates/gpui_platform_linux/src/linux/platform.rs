@@ -124,7 +124,7 @@ pub(crate) struct LinuxCommon {
     power_mode: PowerMode,
     #[cfg(any(feature = "wayland", feature = "x11"))]
     power_mode_listener: Option<Task<()>>,
-    /// Runs after each foreground runnable registered by [`LinuxCommon::register_sources`].
+    /// Runs after each foreground runnable and power event of [`LinuxCommon::register_sources`].
     ///
     /// X11 uses this to handle events that a runnable's requests read into xcb's queue, where
     /// they would not wake the event loop.
@@ -212,11 +212,7 @@ impl LinuxCommon {
                             gpui::profiler::update_running_task(spawned, location);
                             runnable.run();
                             gpui::profiler::save_task_timing();
-
-                            let after_runnable = common.borrow().after_runnable.clone();
-                            if let Some(after_runnable) = after_runnable {
-                                after_runnable();
-                            }
+                            LinuxCommon::run_after_runnable(&common);
                         });
                     }
                 }
@@ -228,11 +224,19 @@ impl LinuxCommon {
                 move |event, _, _| {
                     if let calloop::channel::Event::Msg(event) = event {
                         LinuxCommon::handle_system_power_event(&common, event);
+                        LinuxCommon::run_after_runnable(&common);
                     }
                 }
             })
             .map_err(|error| anyhow!("failed to register power listener: {error}"))?;
         Ok(())
+    }
+
+    fn run_after_runnable(common: &RefCell<Self>) {
+        let after_runnable = common.borrow().after_runnable.clone();
+        if let Some(after_runnable) = after_runnable {
+            after_runnable();
+        }
     }
 
     /// Runs the app's power callback, without `common` borrowed, since the callback
@@ -1631,7 +1635,7 @@ pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
 
 /// The mime types that other programs read copied files from, and the item's files in each.
 /// All files or none: a path that can't be resolved, such as an empty one, isn't just left out.
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "x11", feature = "wayland"))]
 pub(super) fn clipboard_files(item: &ClipboardItem) -> Option<[(&'static str, String); 2]> {
     let paths = item.entries().iter().flat_map(|entry| match entry {
         gpui::ClipboardEntry::ExternalPaths(paths) => paths.paths(),

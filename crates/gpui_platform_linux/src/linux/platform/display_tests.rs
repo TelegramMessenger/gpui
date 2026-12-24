@@ -1,10 +1,16 @@
 //! Only run by linux-window-tests.sh on a private Xvfb or Sway display.
+#[cfg(feature = "x11")]
+use super::{LinuxCommon, SystemPowerEvent};
 use super::{LinuxPlatform, display_mode_tests::run_app};
+#[cfg(feature = "x11")]
+use crate::linux::X11Connection;
 use async_process::Command;
 use futures::{
     FutureExt, StreamExt,
     channel::{mpsc, oneshot},
 };
+#[cfg(feature = "x11")]
+use gpui::PlatformWindow;
 use gpui::{
     App, AsyncApp, ClipboardItem, ClipboardKind, FocusHandle, Image, ImageFormat, KeyBinding,
     MouseButton, Pixels, Point, ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions,
@@ -51,22 +57,29 @@ fn isolated_display_input_and_clipboard() {
     #[cfg(feature = "x11")]
     if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11") {
         check_refresh_rate_after_mode_change();
+        check_refresh_loop_stops_while_idle();
     }
 }
 
-// The monitor's refresh rate changes in its settings, or a laptop is docked.
+/// A window whose event loop only runs when the test dispatches it.
 #[cfg(feature = "x11")]
-fn check_refresh_rate_after_mode_change() {
-    use crate::linux::{LinuxCommon, X11Connection};
-    use gpui::{Bounds, Empty, GraphicalEnvironment, WindowBounds, WindowKind, WindowParams, size};
-    use x11rb::{
-        connection::Connection as _,
-        protocol::randr::{ConnectionExt as _, ModeInfo, SetConfig},
-    };
+struct ManualX11Window {
+    window: Box<dyn PlatformWindow>,
+    id: u32,
+    client: X11Connection,
+    common: Rc<RefCell<LinuxCommon>>,
+    event_loop: calloop::EventLoop<'static, ()>,
+}
 
-    let mut event_loop = calloop::EventLoop::try_new().unwrap();
-    let (common, _main, _power) = LinuxCommon::new(event_loop.get_signal());
+#[cfg(feature = "x11")]
+fn open_manual_x11_window() -> ManualX11Window {
+    use gpui::{Bounds, Empty, GraphicalEnvironment, WindowBounds, WindowKind, WindowParams, size};
+
+    let event_loop = calloop::EventLoop::try_new().unwrap();
+    let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
     let common = Rc::new(RefCell::new(common));
+    LinuxCommon::register_sources(&common, &event_loop.handle(), main_receiver, power_receiver)
+        .unwrap();
     let client = X11Connection::attach(
         event_loop.handle(),
         common.clone(),
@@ -97,18 +110,44 @@ fn check_refresh_rate_after_mode_change() {
     let RawWindowHandle::Xcb(raw) = window.window_handle().unwrap().as_raw() else {
         panic!("expected an XCB window");
     };
+    ManualX11Window {
+        id: raw.window.get(),
+        window,
+        client,
+        common,
+        event_loop,
+    }
+}
+
+// The monitor's refresh rate changes in its settings, or a laptop is docked.
+#[cfg(feature = "x11")]
+fn check_refresh_rate_after_mode_change() {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::randr::{ConnectionExt as _, ModeInfo, SetConfig},
+    };
+
+    let ManualX11Window {
+        mut event_loop,
+        common,
+        client,
+        id,
+        window,
+    } = open_manual_x11_window();
     let mut wait_for = |wanted: &dyn Fn(Duration) -> bool| {
         for _ in 0..500 {
+            // An idle window has no refresh loop.
+            window.schedule_frame();
             event_loop
                 .dispatch(Some(Duration::from_millis(10)), &mut ())
                 .unwrap();
-            if let Some(interval) = client.refresh_interval(raw.window.get())
+            if let Some(interval) = client.refresh_interval(id)
                 && wanted(interval)
             {
                 break;
             }
         }
-        client.refresh_interval(raw.window.get()).unwrap()
+        client.refresh_interval(id).unwrap()
     };
     let before = wait_for(&|_| true);
 
@@ -223,6 +262,141 @@ fn check_activation_time(common: &crate::linux::LinuxCommon, window: &dyn gpui::
 
 #[cfg(feature = "x11")]
 mod window_manager;
+
+// The timer of the refresh loop must not wake an app whose window has nothing to draw.
+#[cfg(feature = "x11")]
+fn check_refresh_loop_stops_while_idle() {
+    use gpui::{Scene, WindowBackgroundAppearance};
+    use std::time::Instant;
+    use x11rb::{
+        protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, PropMode},
+        wrapper::ConnectionExt as _,
+    };
+
+    let ManualX11Window {
+        mut event_loop,
+        common,
+        client,
+        id,
+        window,
+    } = open_manual_x11_window();
+    let refreshes = Rc::new(Cell::new(0));
+    window.on_request_frame(Box::new({
+        let refreshes = refreshes.clone();
+        move |_| refreshes.set(refreshes.get() + 1)
+    }));
+    let closes = Rc::new(Cell::new(0));
+    window.on_should_close(Box::new({
+        let closes = closes.clone();
+        move || {
+            closes.set(closes.get() + 1);
+            false
+        }
+    }));
+    let mut dispatch_until = |done: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !done() && started.elapsed() < Duration::from_secs(30) {
+            event_loop
+                .dispatch(Some(Duration::from_millis(10)), &mut ())
+                .unwrap();
+        }
+        done()
+    };
+    let is_running = || client.refresh_interval(id).is_some();
+    assert!(dispatch_until(&is_running));
+    assert!(dispatch_until(&|| !is_running()));
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let connection = Rc::new(connection);
+    let atom = |name: &[u8]| {
+        let cookie = connection.intern_atom(false, name).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let delete_window = ClientMessageEvent::new(
+        32,
+        id,
+        atom(b"WM_PROTOCOLS"),
+        [atom(b"WM_DELETE_WINDOW"), 0, 0, 0, 0],
+    );
+    let ask_to_close = {
+        let connection = connection.clone();
+        move || {
+            connection
+                .send_event(false, id, EventMask::NO_EVENT, delete_window)
+                .unwrap();
+            connection.sync().unwrap();
+        }
+    };
+
+    // The GPU driver waits for the end of each frame, and must not take the window's events.
+    for round in 1..=50 {
+        window.draw(&Scene::default());
+        ask_to_close();
+        assert!(dispatch_until(&|| closes.get() == round), "frame {round}");
+    }
+
+    // The request of a callback reads an event into xcb's queue, where it doesn't wake the event
+    // loop, and no timer looks for it.
+    let xcb_connection = (*client).0.borrow().xcb_connection.clone();
+    common.borrow_mut().callbacks.system_wake = Some(Box::new({
+        let xcb_connection = xcb_connection.clone();
+        move || {
+            ask_to_close();
+            xcb_connection.sync().unwrap();
+        }
+    }));
+    common
+        .borrow()
+        .power_sender
+        .send(SystemPowerEvent::Wake)
+        .unwrap();
+    assert!(dispatch_until(&|| closes.get() == 51));
+
+    let edge_constraints = atom(b"_GTK_EDGE_CONSTRAINTS");
+    let wm_state = atom(b"_NET_WM_STATE");
+    let maximized_vertically = atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+    let set_property = move |property, type_: AtomEnum, value| {
+        connection
+            .change_property32(PropMode::REPLACE, id, property, type_, &[value])
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    let demands: [(&str, &dyn Fn()); 4] = [
+        ("a scheduled frame", &|| window.schedule_frame()),
+        ("a requested redraw", &|| {
+            client.get_window(id).unwrap().request_redraw()
+        }),
+        ("a new background", &|| {
+            window.set_background_appearance(WindowBackgroundAppearance::Transparent)
+        }),
+        ("new edge constraints", &|| {
+            set_property(edge_constraints, AtomEnum::CARDINAL, 1)
+        }),
+    ];
+    for (name, demand) in demands {
+        let before = refreshes.get();
+        demand();
+        assert!(dispatch_until(&|| refreshes.get() > before), "{name}");
+        assert!(dispatch_until(&|| !is_running()), "{name}");
+    }
+
+    // The window is tiled during the last refresh, so its loop reads the event right before it
+    // would stop.
+    refreshes.set(0);
+    window.on_request_frame(Box::new({
+        let refreshes = refreshes.clone();
+        move |_| {
+            refreshes.set(refreshes.get() + 1);
+            if refreshes.get() == 2 {
+                set_property(wm_state, AtomEnum::ATOM, maximized_vertically);
+                xcb_connection.sync().unwrap();
+            }
+        }
+    }));
+    window.schedule_frame();
+    assert!(dispatch_until(&|| refreshes.get() > 2));
+}
 
 async fn exercise_display(cx: &mut AsyncApp) {
     // Neither --ignored nor the window manager opt-in authorizes global input.
@@ -1134,6 +1308,69 @@ impl Render for Probe {
                 });
             }))
     }
+}
+
+/// The compositor doesn't draw what is behind an opaque window.
+#[cfg(feature = "x11")]
+#[test]
+#[ignore = "requires a private X11 display"]
+fn isolated_display_marks_opaque_windows() {
+    use gpui::WindowBackgroundAppearance::{Opaque, Transparent};
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+
+    run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
+        Box::pin(async move {
+            let handle = open_window(cx, point(px(40.), px(40.)), |_| gpui::EmptyView).await;
+            let window = x11_window(handle, cx).parse().unwrap();
+            let (connection, _) = x11rb::connect(None).unwrap();
+            let property = connection
+                .intern_atom(false, b"_NET_WM_OPAQUE_REGION")
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom;
+            let region = || {
+                let region = connection
+                    .get_property(false, window, property, AtomEnum::CARDINAL, 0, 8)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                region.value32().into_iter().flatten().collect::<Vec<_>>()
+            };
+            for (background, width) in [(Opaque, 360.), (Opaque, 480.), (Transparent, 480.)] {
+                let size = gpui::size(px(width), px(240.));
+                let expected = handle
+                    .update(cx, |_, window, _| {
+                        window.resize(size);
+                        window.set_background_appearance(background);
+                        window.refresh();
+                        let size = size.to_device_pixels(window.scale_factor());
+                        vec![0, 0, size.width.0 as u32, size.height.0 as u32]
+                    })
+                    .unwrap();
+                let expected = if background == Opaque {
+                    expected
+                } else {
+                    vec![]
+                };
+                for _ in 0..50 {
+                    let (send, drawn) = oneshot::channel();
+                    handle
+                        .update(cx, |_, window, _| {
+                            window.on_next_frame(move |_, _| {
+                                let _ = send.send(());
+                            });
+                        })
+                        .unwrap();
+                    drawn.await.unwrap();
+                    if region() == expected {
+                        break;
+                    }
+                }
+                assert_eq!(region(), expected);
+            }
+        })
+    });
 }
 
 fn drag_target(events: mpsc::UnboundedSender<Event>) -> impl IntoElement {

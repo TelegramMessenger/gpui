@@ -49,7 +49,7 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use crate::linux::platform::{clipboard_image, is_utf8_plain_text};
+use crate::linux::platform::{clipboard_files, clipboard_image, is_utf8_plain_text};
 use gpui::{ClipboardImagePreferences, ClipboardItem, ClipboardKind, Image, ImageFormat};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
@@ -506,6 +506,9 @@ impl Inner {
     ) -> Result<ReadData> {
         if self.is_owner(selection)? {
             let data = self.selection_of(selection).data.read();
+            if let Some(files) = data.as_deref().and_then(|data| self.own_copied_files(data)) {
+                return Ok(ReadData::Files(files));
+            }
             let ClipboardData { bytes, format } = data
                 .as_ref()
                 .and_then(|entries| entries.first())
@@ -1451,21 +1454,18 @@ impl Clipboard {
         wait: WaitConfig,
     ) -> Result<()> {
         let mut data = Vec::new();
+        let format = |mime_type: &str| -> Result<Atom> {
+            let conn = &self.inner.server.conn;
+            let atom = conn.intern_atom(false, mime_type.as_bytes());
+            let atom = atom.map_err(into_unknown)?.reply();
+            Ok(atom.map_err(into_unknown)?.atom)
+        };
         if let ClipboardKind::Standard = selection
             && let Some(image) = clipboard_image(item)
         {
-            let format = self
-                .inner
-                .server
-                .conn
-                .intern_atom(false, image.format.mime_type().as_bytes())
-                .map_err(into_unknown)?
-                .reply()
-                .map_err(into_unknown)?
-                .atom;
             data.push(Arc::new(ClipboardData {
                 bytes: image.bytes.clone(),
-                format,
+                format: format(image.format.mime_type())?,
             }));
         }
         let text = item.text();
@@ -1474,6 +1474,14 @@ impl Clipboard {
                 bytes: text.unwrap_or_default().into_bytes(),
                 format: self.inner.atoms.UTF8_STRING,
             }));
+        }
+        if let ClipboardKind::Standard = selection {
+            for (mime_type, files) in clipboard_files(item).into_iter().flatten() {
+                data.push(Arc::new(ClipboardData {
+                    bytes: files.into_bytes(),
+                    format: format(mime_type)?,
+                }));
+            }
         }
         self.inner.write(data, selection, wait)
     }

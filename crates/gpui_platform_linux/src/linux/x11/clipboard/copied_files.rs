@@ -18,9 +18,21 @@ impl Inner {
                 .ok()
                 .filter(|data| data.format == target)
         };
-        let paths = paths_from_uri_list(&read(self.atoms.URI_LIST)?.bytes)?;
+        self.files_and_text(|target| Some(read(target)?.bytes))
+    }
+
+    /// The files that this application copied, and the text that it offers for them.
+    pub(super) fn own_copied_files(&self, data: &[Arc<ClipboardData>]) -> Option<ClipboardItem> {
+        self.files_and_text(|target| {
+            let data = data.iter().find(|data| data.format == target)?;
+            Some(data.bytes.clone())
+        })
+    }
+
+    fn files_and_text(&self, read: impl Fn(Atom) -> Option<Vec<u8>>) -> Option<ClipboardItem> {
+        let paths = paths_from_uri_list(&read(self.atoms.URI_LIST)?)?;
         let text = read(self.atoms.UTF8_STRING)
-            .and_then(|data| String::from_utf8(data.bytes).ok())
+            .and_then(|text| String::from_utf8(text).ok())
             .map(ClipboardItem::new_string);
         Some(copied_files(paths, text))
     }

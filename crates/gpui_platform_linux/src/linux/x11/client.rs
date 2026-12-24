@@ -122,9 +122,8 @@ impl Deref for WindowRef {
 }
 
 enum RefreshState {
-    Hidden {
-        refresh_rate: Duration,
-    },
+    /// The window is hidden or has nothing to draw.
+    Stopped { refresh_rate: Duration },
     PeriodicRefresh {
         refresh_rate: Duration,
         event_loop_token: RegistrationToken,
@@ -752,6 +751,7 @@ impl X11Client {
         let token = handle
             .insert_source(XDPEventSource::new(&background_executor), {
                 let this = this.clone();
+                let xcb_connection = xcb_connection.clone();
                 move |event, _, _| {
                     let Some(client) = this.get_client() else {
                         return;
@@ -805,6 +805,8 @@ impl X11Client {
                             // the scale factor comes from.
                         }
                     }
+                    // Observers' requests can read events into xcb's queue.
+                    client.process_x11_events(&xcb_connection).log_err();
                 }
             })
             .map_err(|err| anyhow!("Failed to initialize XDP event source: {err:?}"))?;
@@ -1193,7 +1195,7 @@ impl X11Client {
         }
     }
 
-    /// The interval at which a visible window redraws.
+    /// The interval at which a window refreshes, unless its refresh loop has stopped.
     #[cfg(test)]
     pub(crate) fn refresh_interval(&self, win: xproto::Window) -> Option<Duration> {
         // Events that were read along with a reply don't wake the event loop.
@@ -2381,6 +2383,7 @@ impl X11Client {
             handle,
             X11ClientStatePtr(Rc::downgrade(&self.0)),
             state.common.borrow().foreground_executor.clone(),
+            state.loop_handle.clone(),
             state.renderer_context.clone(),
             compositor_gpu,
             params,
@@ -2711,8 +2714,10 @@ impl X11ClientState {
                             return TimeoutAction::ToInstant(request.deadline);
                         }
                         request.timer = None;
+                        let xcb_connection = state.xcb_connection.clone();
                         drop(state);
                         client.complete_xdnd_request(Err(XdndRequestFailure::TimedOut));
+                        client.process_x11_events(&xcb_connection).log_err();
                         TimeoutAction::Drop
                     })
                     .map_err(|err| err.error)?,
@@ -2813,7 +2818,7 @@ impl X11ClientState {
         self.xim_handler = Some(xim_handler);
     }
 
-    fn update_refresh_loop(&mut self, x_window: xproto::Window) {
+    pub(super) fn update_refresh_loop(&mut self, x_window: xproto::Window) {
         let Some(window_ref) = self.windows.get_mut(&x_window) else {
             return;
         };
@@ -2825,28 +2830,22 @@ impl X11ClientState {
                 Ok(Some(_))
             )
         {
-            window_ref.refresh_state = Some(RefreshState::Hidden {
+            window_ref.refresh_state = Some(RefreshState::Stopped {
                 refresh_rate: Duration::from_micros(1_000_000 / 60),
             });
         }
         let is_visible = window_ref.visibility().is_visible();
         match (is_visible, window_ref.refresh_state.take()) {
-            (false, refresh_state @ Some(RefreshState::Hidden { .. }))
+            (false, refresh_state @ Some(RefreshState::Stopped { .. }))
             | (false, refresh_state @ None)
             | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
                 window_ref.refresh_state = refresh_state;
             }
-            (
-                false,
-                Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                }),
-            ) => {
-                self.loop_handle.remove(event_loop_token);
-                window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
+            (false, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
+                window_ref.refresh_state = refresh_state;
+                self.stop_refresh_loop(x_window);
             }
-            (true, Some(RefreshState::Hidden { refresh_rate })) => {
+            (true, Some(RefreshState::Stopped { refresh_rate })) => {
                 let refresh_rate =
                     refresh_rate_for(window_ref.root_bounds(), &self.monitor_refresh_rates)
                         .unwrap_or(refresh_rate);
@@ -2943,6 +2942,30 @@ impl X11ClientState {
         }
     }
 
+    fn stop_refresh_loop(&mut self, x_window: xproto::Window) {
+        if let Some(window_ref) = self.windows.get_mut(&x_window)
+            && let Some(RefreshState::PeriodicRefresh {
+                refresh_rate,
+                event_loop_token,
+            }) = window_ref.refresh_state
+        {
+            self.loop_handle.remove(event_loop_token);
+            window_ref.refresh_state = Some(RefreshState::Stopped { refresh_rate });
+        }
+    }
+
+    /// Stops the refresh loop of a window until it has something to draw. Returns false when it
+    /// has.
+    fn stop_idle_refresh_loop(&mut self, x_window: xproto::Window) -> bool {
+        if let Some(window_ref) = self.windows.get(&x_window)
+            && window_ref.take_scheduled_frame()
+        {
+            return false;
+        }
+        self.stop_refresh_loop(x_window);
+        true
+    }
+
     #[must_use]
     fn start_refresh_loop(
         &self,
@@ -2978,6 +3001,10 @@ impl X11ClientState {
                         xcb_connection
                     };
                     client.process_x11_events(&xcb_connection).log_err();
+
+                    if client.0.borrow_mut().stop_idle_refresh_loop(x_window) {
+                        return calloop::timer::TimeoutAction::Drop;
+                    }
 
                     // Take into account that some frames have been skipped
                     let now = Instant::now();

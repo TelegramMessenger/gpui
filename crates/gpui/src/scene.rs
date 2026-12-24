@@ -3082,6 +3082,15 @@ impl HitboxId {
         Self(self.0.wrapping_add(1))
     }
 
+    /// Puts half of the hash of the element IDs around the hitbox above its number.
+    pub(crate) fn with_path(self, path: crate::element::PathHash) -> Self {
+        Self((u64::from(path.lower_half()) << 32) | (self.0 & u64::from(u32::MAX)))
+    }
+
+    pub(crate) fn has_path_of(self, other: Self) -> bool {
+        self.0 >> 32 == other.0 >> 32
+    }
+
     /// A placeholder for tests where the identity of the hitbox does not matter.
     #[cfg(any(test, feature = "test-support"))]
     pub const fn placeholder() -> Self {

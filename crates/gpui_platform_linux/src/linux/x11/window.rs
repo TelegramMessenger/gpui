@@ -1,4 +1,8 @@
 use anyhow::{Context as _, anyhow};
+use calloop::{
+    LoopHandle,
+    timer::{TimeoutAction, Timer},
+};
 use x11rb::connection::RequestConnection;
 
 use crate::linux::{ImeInput, Renderer, RendererContext, X11ClientStatePtr};
@@ -28,7 +32,14 @@ use x11rb::{
     xcb_ffi::XCBConnection,
 };
 
-use std::{cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    fmt::Display,
+    num::NonZeroU32,
+    ptr::NonNull,
+    rc::Rc,
+};
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, cpu_surface::X11CpuSurface};
 
@@ -73,6 +84,7 @@ x11rb::atom_manager! {
         _NET_WM_SYNC_REQUEST,
         _NET_WM_SYNC_REQUEST_COUNTER,
         _NET_WM_BYPASS_COMPOSITOR,
+        _NET_WM_OPAQUE_REGION,
         _NET_WM_MOVERESIZE,
         _NET_MOVERESIZE_WINDOW,
         _NET_WM_WINDOW_TYPE,
@@ -523,6 +535,7 @@ pub(crate) struct X11WindowState {
     composed_text: super::ime_text::ComposedText,
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
+    opaque_region: Option<[u32; 4]>,
     wm_state: WmState,
     /// Last visibility reported by the client's `WindowRef`.
     visibility: WindowVisibility,
@@ -573,10 +586,22 @@ impl X11WindowState {
     }
 }
 
+/// What a window and its refresh loop tell each other about the next frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextFrame {
+    Unscheduled,
+    Scheduled,
+    /// The window had nothing to draw, so the loop stopped.
+    LoopStopped,
+}
+
 #[derive(Clone)]
 pub(crate) struct X11WindowStatePtr {
     pub(super) state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
+    next_frame: Rc<Cell<NextFrame>>,
+    client: X11ClientStatePtr,
+    loop_handle: LoopHandle<'static, ()>,
     xcb: Rc<XCBConnection>,
     renderer_xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
@@ -707,6 +732,18 @@ fn set_wm_hints_urgency(xcb: &XCBConnection, x_window: xproto::Window, urgent: b
     )
     .log_err();
     xcb_flush(xcb);
+}
+
+/// The value of `_NET_WM_OPAQUE_REGION`, if nothing behind the window shows through it. An app that
+/// draws the decorations itself also draws shadows and round corners.
+fn opaque_region(
+    size: Size<DevicePixels>,
+    background: WindowBackgroundAppearance,
+    decorations: WindowDecorations,
+) -> Option<[u32; 4]> {
+    let is_opaque = background == WindowBackgroundAppearance::Opaque
+        && decorations == WindowDecorations::Server;
+    is_opaque.then_some([0, 0, size.width.0 as u32, size.height.0 as u32])
 }
 
 /// Convert X11 connection errors to `anyhow::Error` and panic for unrecoverable errors.
@@ -1185,6 +1222,7 @@ impl X11WindowState {
                 appearance,
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
+                opaque_region: None,
                 client_side_decorations_supported,
                 supports_net_moveresize_window,
                 is_movable: params.is_movable,
@@ -1346,6 +1384,7 @@ impl X11Window {
         handle: AnyWindowHandle,
         client: X11ClientStatePtr,
         executor: ForegroundExecutor,
+        loop_handle: LoopHandle<'static, ()>,
         renderer_context: RendererContext,
         compositor_gpu: Option<CompositorGpuHint>,
         params: WindowParams,
@@ -1365,7 +1404,7 @@ impl X11Window {
         let ptr = X11WindowStatePtr {
             state: Rc::new(RefCell::new(X11WindowState::new(
                 handle,
-                client,
+                client.clone(),
                 executor,
                 renderer_context,
                 compositor_gpu,
@@ -1384,6 +1423,9 @@ impl X11Window {
                 is_bgr,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
+            next_frame: Rc::new(Cell::new(NextFrame::Unscheduled)),
+            client,
+            loop_handle,
             xcb: xcb.clone(),
             renderer_xcb: renderer_xcb.clone(),
             x_window,
@@ -1509,8 +1551,12 @@ impl X11WindowStatePtr {
             }
             // The app draws other decorations at tiled edges, even if the size stays the same.
             let mut state = self.state.borrow_mut();
-            state.redraw_requested |= state.wm_state.maximized_vertical != was_vertical
-                || state.wm_state.maximized_horizontal != was_horizontal;
+            if state.wm_state.maximized_vertical != was_vertical
+                || state.wm_state.maximized_horizontal != was_horizontal
+            {
+                state.redraw_requested = true;
+                self.schedule_frame();
+            }
         } else if event.atom == state.atoms._GTK_EDGE_CONSTRAINTS {
             self.set_edge_constraints(state)?;
         }
@@ -1537,6 +1583,7 @@ impl X11WindowStatePtr {
             if state.edge_constraints != edges {
                 state.edge_constraints = edges;
                 state.redraw_requested = true;
+                self.schedule_frame();
             }
         } else {
             log::error!("Failed to parse GTK_EDGE_CONSTRAINTS");
@@ -1664,6 +1711,29 @@ impl X11WindowStatePtr {
         state.children.insert(child);
     }
 
+    /// Spares the compositor from drawing what an opaque window hides. Every window has an alpha
+    /// channel, so the compositor can't tell by itself.
+    fn update_opaque_region(&self, state: &mut X11WindowState) {
+        let size = state.bounds.size.to_device_pixels(state.scale_factor);
+        let region = opaque_region(size, state.background_appearance, state.decorations);
+        if state.opaque_region == region {
+            return;
+        }
+        let property = state.atoms._NET_WM_OPAQUE_REGION;
+        let request = match &region {
+            Some(region) => self.xcb.change_property32(
+                xproto::PropMode::REPLACE,
+                self.x_window,
+                property,
+                xproto::AtomEnum::CARDINAL,
+                region,
+            ),
+            None => self.xcb.delete_property(self.x_window, property),
+        };
+        check_reply(|| "X11 update of the opaque region failed.", request).log_err();
+        state.opaque_region = region;
+    }
+
     pub(crate) fn is_blocked(&self) -> bool {
         let state = self.state.borrow();
         !state.children.is_empty()
@@ -1748,8 +1818,39 @@ impl X11WindowStatePtr {
         state.blur_region = region;
     }
 
-    pub(super) fn request_redraw(&self) {
+    pub(crate) fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
+        self.schedule_frame();
+    }
+
+    /// Refreshes the window at the next tick of its refresh loop, or at once when the loop has
+    /// stopped.
+    fn schedule_frame(&self) {
+        if self.next_frame.replace(NextFrame::Scheduled) != NextFrame::LoopStopped {
+            return;
+        }
+        // The client can be borrowed here, so the event loop restarts the refresh loop.
+        let (client, x_window) = (self.client.clone(), self.x_window);
+        self.loop_handle
+            .insert_source(Timer::immediate(), move |_, (), _| {
+                if let Some(client) = client.get_client() {
+                    client.0.borrow_mut().update_refresh_loop(x_window);
+                }
+                TimeoutAction::Drop
+            })
+            .map_err(|err| err.error)
+            .log_err();
+    }
+
+    /// Whether a frame was scheduled since the last call. When not, the refresh loop has to stop.
+    pub(super) fn take_scheduled_frame(&self) -> bool {
+        let is_scheduled = self.next_frame.get() == NextFrame::Scheduled;
+        self.next_frame.set(if is_scheduled {
+            NextFrame::Unscheduled
+        } else {
+            NextFrame::LoopStopped
+        });
+        is_scheduled
     }
 
     /// Calls `update` if the window is drawn on the processor.
@@ -2472,6 +2573,7 @@ impl PlatformWindow for X11Window {
         self.0.update_blur_region(&mut state);
         state.update_transparency();
         state.redraw_requested = true;
+        self.0.schedule_frame();
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
@@ -2598,6 +2700,10 @@ impl PlatformWindow for X11Window {
         self.draw(scene)
     }
 
+    fn schedule_frame(&self) {
+        self.0.schedule_frame();
+    }
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         let scale_factor = self.scale_factor();
         let outdated_region = self
@@ -2611,6 +2717,7 @@ impl PlatformWindow for X11Window {
         }
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;
+        self.0.update_opaque_region(inner);
         let Some(renderer) = &mut inner.renderer else {
             return gpui::DrawOutcome::Presented;
         };
@@ -2632,6 +2739,7 @@ impl PlatformWindow for X11Window {
             }
 
             inner.redraw_requested = true;
+            self.0.schedule_frame();
             return gpui::DrawOutcome::Presented;
         }
 
@@ -2639,6 +2747,7 @@ impl PlatformWindow for X11Window {
 
         if renderer.needs_redraw() {
             inner.redraw_requested = true;
+            self.0.schedule_frame();
         }
         if presented {
             gpui::DrawOutcome::Presented
@@ -3260,6 +3369,18 @@ mod tests {
             [10, 0, 770, 560]
         );
         assert_eq!(blur_region(size(15, 15), [10; 4]), [10, 10, 0, 0]);
+    }
+
+    #[test]
+    fn only_a_window_without_see_through_parts_is_opaque() {
+        use WindowBackgroundAppearance::{Blurred, Opaque, Transparent};
+        use WindowDecorations::{Client, Server};
+
+        let size = size(px(400.), px(300.)).to_device_pixels(1.5);
+        assert_eq!(opaque_region(size, Opaque, Server), Some([0, 0, 600, 450]));
+        assert_eq!(opaque_region(size, Transparent, Server), None);
+        assert_eq!(opaque_region(size, Blurred, Server), None);
+        assert_eq!(opaque_region(size, Opaque, Client), None);
     }
 
     #[test]
