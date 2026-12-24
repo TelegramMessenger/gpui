@@ -3192,6 +3192,30 @@ fn linux_button_to_gpui(button: u32) -> Option<MouseButton> {
     })
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+enum PointerPressImeAction {
+    ResetTextInput,
+    CommitPreedit(String),
+}
+
+fn pointer_press_ime_action(
+    composing: bool,
+    has_text_input: bool,
+    compose_state: Option<&mut xkb::compose::State>,
+    pre_edit_text: &mut Option<String>,
+) -> Option<PointerPressImeAction> {
+    if let Some(compose) = compose_state {
+        compose.reset();
+    }
+    if composing && has_text_input {
+        Some(PointerPressImeAction::ResetTextInput)
+    } else {
+        pre_edit_text
+            .take()
+            .map(PointerPressImeAction::CommitPreedit)
+    }
+}
+
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -3350,17 +3374,25 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 match button_state {
                     wl_pointer::ButtonState::Pressed => {
                         if let Some(window) = state.keyboard_focused_window.clone() {
-                            if state.composing && state.text_input.is_some() {
+                            let composing = state.composing;
+                            let has_text_input = state.text_input.is_some();
+                            let mut pre_edit_text = state.pre_edit_text.take();
+                            let action = pointer_press_ime_action(
+                                composing,
+                                has_text_input,
+                                state.compose_state.as_mut(),
+                                &mut pre_edit_text,
+                            );
+                            state.pre_edit_text = pre_edit_text;
+                            if matches!(action, Some(PointerPressImeAction::ResetTextInput)) {
                                 drop(state);
                                 // text_input_v3 don't have something like a reset function
                                 this.disable_ime();
                                 this.enable_ime();
                                 window.handle_ime(ImeInput::UnmarkText);
                                 state = client.borrow_mut();
-                            } else if let (Some(text), Some(compose)) =
-                                (state.pre_edit_text.take(), state.compose_state.as_mut())
+                            } else if let Some(PointerPressImeAction::CommitPreedit(text)) = action
                             {
-                                compose.reset();
                                 drop(state);
                                 window.handle_ime(ImeInput::CommitOnPointerPress(text));
                                 state = client.borrow_mut();
@@ -4146,6 +4178,54 @@ mod tests {
         assert_eq!(utf8_byte_range_to_utf16_range("abc", 0, 4), None);
         assert_eq!(utf8_byte_range_to_utf16_range("abc", 4, 4), None);
         assert_eq!(utf8_byte_range_to_utf16_range("", 0, 1), None);
+    }
+
+    #[test]
+    fn pointer_press_ime_action_resets_compose_and_preserves_preedit() {
+        let context = new_xkb_context().expect("test xkb context");
+        let table = xkb::compose::Table::new_from_buffer(
+            &context,
+            r#"<Multi_key> <a> <e> : "æ" ae
+<dead_acute> <e> : "é" eacute
+"#,
+            "C",
+            xkb::compose::FORMAT_TEXT_V1,
+            xkb::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("test compose table");
+
+        let mut compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+        compose.feed(xkb::Keysym::Multi_key);
+        assert_eq!(compose.status(), xkb::compose::Status::Composing);
+        let mut preedit = None;
+        assert_eq!(
+            pointer_press_ime_action(false, false, Some(&mut compose), &mut preedit),
+            None
+        );
+        assert_eq!(compose.status(), xkb::compose::Status::Nothing);
+        compose.feed(xkb::Keysym::a);
+        compose.feed(xkb::Keysym::e);
+        assert_eq!(compose.status(), xkb::compose::Status::Nothing);
+        assert_eq!(compose.utf8(), None);
+
+        let mut compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+        compose.feed(xkb::Keysym::dead_acute);
+        let mut preedit = Some("´".to_owned());
+        assert_eq!(
+            pointer_press_ime_action(false, false, Some(&mut compose), &mut preedit),
+            Some(PointerPressImeAction::CommitPreedit("´".to_owned()))
+        );
+        assert_eq!(preedit, None);
+        assert_eq!(compose.status(), xkb::compose::Status::Nothing);
+
+        let mut compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+        compose.feed(xkb::Keysym::Multi_key);
+        let mut preedit = None;
+        assert_eq!(
+            pointer_press_ime_action(true, true, Some(&mut compose), &mut preedit),
+            Some(PointerPressImeAction::ResetTextInput)
+        );
+        assert_eq!(compose.status(), xkb::compose::Status::Nothing);
     }
 
     #[test]
