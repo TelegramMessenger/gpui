@@ -1165,8 +1165,11 @@ float4 to_device_position_transformed(float2 unit_vertex, Bounds_ScaledPixels bo
 
 float2 to_tile_position(float2 unit_vertex, AtlasTile tile,
                         constant Size_DevicePixels *atlas_size) {
-  float2 tile_origin = float2(tile.bounds.origin.x, tile.bounds.origin.y);
-  float2 tile_size = float2(tile.bounds.size.width, tile.bounds.size.height);
+  float4 insets = float4((uint4(tile.padding) >> uint4(0u, 8u, 16u, 24u)) & 0xffu) / 128.0;
+  float2 tile_origin =
+      float2(tile.bounds.origin.x, tile.bounds.origin.y) + insets.xy;
+  float2 tile_size = float2(tile.bounds.size.width, tile.bounds.size.height) -
+                     insets.xy - insets.zw;
   return (tile_origin + unit_vertex * tile_size) /
          float2((float)atlas_size->width, (float)atlas_size->height);
 }

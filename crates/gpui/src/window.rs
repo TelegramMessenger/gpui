@@ -7546,20 +7546,32 @@ impl Window {
 
             // A fractional crop can need samples from both sides of a texel boundary.
             // Beyond the first or last texel center the sampler clamps to the edge color.
-            let needs_mask = |offset: f32, extent: f32, texels: i32| {
+            let is_between_texels = |offset: f32, extent: f32, texels: i32| {
                 let texels = texels as f32;
                 let start = offset * texels;
                 let end = start + extent * texels;
                 start < texels - 0.5 && end > 0.5 && (start.fract() != 0. || end.fract() != 0.)
             };
-            if data.svg.is_none()
-                && corner_radii == Corners::default()
-                && (needs_mask(x_offset_ratio, width_ratio, tile_width)
-                    || needs_mask(y_offset_ratio, height_ratio, tile_height))
-            {
+            let crops_between_texels = data.svg.is_none()
+                && (is_between_texels(x_offset_ratio, width_ratio, tile_width)
+                    || is_between_texels(y_offset_ratio, height_ratio, tile_height));
+            if crops_between_texels && corner_radii == Corners::default() {
                 sprite_bounds = image_bounds_snapped;
                 content_mask.bounds = content_mask.bounds.intersect(&visible_bounds_snapped);
                 tile
+            } else if crops_between_texels {
+                // The corners are rounded where the sprite ends, so it has to end with the crop.
+                let fraction = |position: Point<ScaledPixels>| {
+                    let offset = position - image_bounds_snapped.origin;
+                    point(
+                        offset.x / image_bounds_snapped.size.width,
+                        offset.y / image_bounds_snapped.size.height,
+                    )
+                };
+                tile.part(
+                    fraction(visible_bounds_snapped.origin),
+                    fraction(visible_bounds_snapped.bottom_right()),
+                )
             } else {
                 let sub_origin_x =
                     tile_origin_x + (x_offset_ratio * tile_width as f32).round() as i32;

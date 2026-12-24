@@ -76,8 +76,15 @@ impl<'a> ImagePaint<'a> {
         is_opaque: bool,
         area: DamageRegion,
     ) -> Self {
-        let origin = sprite.bounds.origin.map(|position| position.as_f32());
-        let size = sprite.bounds.size.map(|length| length.as_f32());
+        let [left, top, right, bottom] =
+            (sprite.tile.padding.to_le_bytes()).map(|inset| f32::from(inset) / 128.0);
+        let mut origin = sprite.bounds.origin.map(|position| position.as_f32());
+        let mut size = sprite.bounds.size.map(|length| length.as_f32());
+        // Where the whole tile would be drawn.
+        size.width *= tile.width as f32 / (tile.width as f32 - left - right);
+        size.height *= tile.height as f32 / (tile.height as f32 - top - bottom);
+        origin.x -= left * size.width / tile.width as f32;
+        origin.y -= top * size.height / tile.height as f32;
         let is_aligned = origin.x.fract() == 0.0
             && origin.y.fract() == 0.0
             && size.width == tile.width as f32

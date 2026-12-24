@@ -1,4 +1,4 @@
-use crate::{Bounds, DevicePixels};
+use crate::{Bounds, DevicePixels, Point, point};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
@@ -8,10 +8,38 @@ pub struct AtlasTile {
     pub texture_id: AtlasTextureId,
     /// The unique ID of this tile within its texture.
     pub tile_id: TileId,
-    /// Padding around the tile content in pixels.
+    /// How far the drawn part is inside `bounds` on the left, top, right and bottom.
+    /// Each is a byte, from the lowest up, in 1/128 of a texel.
     pub padding: u32,
     /// The bounds of this tile within the texture.
     pub bounds: Bounds<DevicePixels>,
+}
+
+impl AtlasTile {
+    /// The part of a whole tile between two points, which are fractions of its size.
+    pub(crate) fn part(self, start: Point<f32>, end: Point<f32>) -> Self {
+        const STEPS: i32 = 128;
+        let along = |start: f32, end: f32, texels: DevicePixels| {
+            let length = texels.0 * STEPS;
+            let start = ((start * length as f32).round() as i32).clamp(0, length - 1);
+            let end = ((end * length as f32).round() as i32).clamp(start + 1, length);
+            // Filtering reads half a texel past the part.
+            let first = (start - STEPS / 2).max(0) / STEPS;
+            let last = ((end + STEPS / 2 + STEPS - 1) / STEPS).min(texels.0);
+            let insets = [start - first * STEPS, last * STEPS - end].map(|inset| inset as u8);
+            (DevicePixels(first), DevicePixels(last), insets)
+        };
+        let (left, right, [left_inset, right_inset]) =
+            along(start.x, end.x, self.bounds.size.width);
+        let (top, bottom, [top_inset, bottom_inset]) =
+            along(start.y, end.y, self.bounds.size.height);
+        let origin = self.bounds.origin;
+        Self {
+            padding: u32::from_le_bytes([left_inset, top_inset, right_inset, bottom_inset]),
+            bounds: Bounds::from_corners(origin + point(left, top), origin + point(right, bottom)),
+            ..self
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -219,6 +247,28 @@ mod tests {
                 size(DevicePixels(8), DevicePixels(8)),
             ),
         }
+    }
+
+    #[test]
+    fn a_part_covers_the_texels_it_filters() {
+        let whole = tile(0, 16, 8);
+        assert_eq!(whole.part(point(0., 0.), point(1., 1.)), whole);
+
+        let part = whole.part(point(0.3, 0.5), point(0.7, 1.));
+        assert_eq!(
+            part.bounds.origin,
+            point(DevicePixels(17), DevicePixels(11))
+        );
+        assert_eq!(part.bounds.size, size(DevicePixels(6), DevicePixels(5)));
+        assert_eq!(part.padding.to_le_bytes(), [179, 128, 179, 0]);
+
+        let sliver = whole.part(point(1., 0.), point(1., 1.));
+        assert_eq!(
+            sliver.bounds.origin,
+            point(DevicePixels(23), DevicePixels(8))
+        );
+        assert_eq!(sliver.bounds.size, size(DevicePixels(1), DevicePixels(8)));
+        assert_eq!(sliver.padding.to_le_bytes(), [127, 0, 0, 0]);
     }
 
     #[test]

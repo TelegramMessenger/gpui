@@ -434,6 +434,7 @@ fn image(random: &mut Random, scale: f32, tiles: &[AtlasTile]) -> Primitive {
         tile.bounds.origin.y += DevicePixels(2);
         tile.bounds.size.width -= DevicePixels(3);
         tile.bounds.size.height -= DevicePixels(3);
+        tile.padding = u32::from_le_bytes([77, 128, 0, 190]);
     }
     let sprite = PolychromeSprite {
         order: 0,

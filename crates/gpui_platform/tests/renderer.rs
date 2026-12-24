@@ -1046,6 +1046,72 @@ fn image_cover_keeps_both_colors_when_cropping_between_texels() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn rounded_corners_leave_the_rest_of_a_cropped_image_in_place() -> Result<()> {
+    use gpui::{
+        App, Context, ImageFrame, IntoElement, Pixels, Render, RenderImage, Styled as _,
+        TestAppContext, Window, canvas,
+    };
+    use std::{sync::Arc, time::Duration};
+
+    const RADIUS: f32 = 16.;
+
+    struct Cropped {
+        image: Arc<RenderImage>,
+        radius: f32,
+    }
+
+    impl Render for Cropped {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let Self { image, radius } = self;
+            let (image, radii) = (image.clone(), Corners::all(px(*radius)));
+            let paint = move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                let whole = Bounds::new(point(px(-70.), px(-30.)), size(px(410.), px(270.)));
+                window
+                    .paint_image(bounds, whole, radii, image, 0, false)
+                    .expect("the image has a frame");
+            };
+            canvas(|_, _, _| (), paint).size_full()
+        }
+    }
+
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_platform::current_text_system())
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
+    for (columns, rows) in [(2, 1), (5, 3), (40, 27), (320, 241)] {
+        let texels = (0..rows).flat_map(|y| {
+            (0..columns).flat_map(move |x| {
+                let [column, row] = [(x, columns), (y, rows)]
+                    .map(|(position, length)| (255 * position / length) as u8);
+                bgra([column, row, if x * 2 < columns { 255 } else { 0 }, 255])
+            })
+        });
+        let frame =
+            ImageFrame::from_bgra(columns, rows, texels.collect::<Vec<_>>(), Duration::ZERO)?;
+        let image = Arc::new(RenderImage::from_frames([frame]));
+        let [square, rounded] = [0., RADIUS].map(|radius| {
+            let image = image.clone();
+            let window = cx.open_window(size(px(300.), px(200.)), |_, _| Cropped { image, radius });
+            cx.capture_screenshot(window.into())
+        });
+        let (square, rounded) = (square?, rounded?);
+
+        let [width, height] =
+            [square.size().width, square.size().height].map(|side| side.0 as usize);
+        let corner = RADIUS as usize * width / 300;
+        for y in 0..height {
+            for x in 0..width {
+                if (corner..width - corner).contains(&x) || (corner..height - corner).contains(&y) {
+                    assert_pixel(&rounded, x, y, rgba_pixel(&square, x, y));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn alpha_mode_leaves_the_corner_curve_alone() -> Result<()> {
     let mut renderer = headless_renderer()?;

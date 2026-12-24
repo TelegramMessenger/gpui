@@ -203,7 +203,10 @@ fn to_device_position_transformed(unit_vertex: vec2<f32>, bounds: Bounds, transf
 
 fn to_tile_position(unit_vertex: vec2<f32>, tile: AtlasTile) -> vec2<f32> {
   let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
-  return (vec2<f32>(tile.bounds.origin) + unit_vertex * vec2<f32>(tile.bounds.size)) / atlas_size;
+  let insets = vec4<f32>((vec4<u32>(tile.padding) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(0xffu)) / 128.0;
+  let origin = vec2<f32>(tile.bounds.origin) + insets.xy;
+  let size = vec2<f32>(tile.bounds.size) - insets.xy - insets.zw;
+  return (origin + unit_vertex * size) / atlas_size;
 }
 
 fn distance_from_clip_rect_impl(position: vec2<f32>, clip_bounds: Bounds) -> vec4<f32> {

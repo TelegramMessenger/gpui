@@ -1901,6 +1901,16 @@ pub(super) fn keystroke_from_xkb(
         Keysym::End => "end".to_owned(),
         Keysym::Insert => "insert".to_owned(),
 
+        _ if modifiers.shift
+            && state.get_keymap().key_get_syms_by_level(
+                keycode,
+                state.key_get_layout(keycode),
+                0,
+            ) == [Keysym::space] =>
+        {
+            "space".to_owned()
+        }
+
         _ => {
             let name = xkb::keysym_get_name(key_sym).to_lowercase();
             if key_sym.is_keypad_key() {

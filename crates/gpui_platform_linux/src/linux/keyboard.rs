@@ -322,6 +322,21 @@ mod mapper_tests {
     }
 
     #[test]
+    fn shift_space_is_named_space_when_it_types_another_character() {
+        for (layouts, variants, group, text) in [
+            ("fr", "bepo", 0, "\u{a0}"),
+            ("ir", "", 0, "\u{200c}"),
+            ("us,ir", "", 1, "\u{200c}"),
+        ] {
+            let keyboard = Keyboard::new(layouts, variants, group);
+            let keystroke = keyboard.press("SPCE", Modifiers::shift(), false);
+            assert_eq!(keystroke.key, "space", "{layouts}");
+            assert_eq!(keystroke.modifiers, Modifiers::shift(), "{layouts}");
+            assert_eq!(keystroke.key_char.as_deref(), Some(text), "{layouts}");
+        }
+    }
+
+    #[test]
     fn bindings_match_the_keys_they_name() {
         let us = Keyboard::new("us", "", 0);
         let intl = Keyboard::new("us", "intl", 0);

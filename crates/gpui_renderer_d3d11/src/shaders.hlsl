@@ -264,7 +264,10 @@ float4 over(float4 below, float4 above) {
 float2 to_tile_position(float2 unit_vertex, AtlasTile tile) {
     float2 atlas_size;
     t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
-    return (float2(tile.bounds.origin) + unit_vertex * float2(tile.bounds.size)) / atlas_size;
+    float4 insets = float4((tile.padding.xxxx >> uint4(0u, 8u, 16u, 24u)) & 0xffu) / 128.0;
+    float2 origin = float2(tile.bounds.origin) + insets.xy;
+    float2 size = float2(tile.bounds.size) - insets.xy - insets.zw;
+    return (origin + unit_vertex * size) / atlas_size;
 }
 
 // Selects corner radius based on quadrant.

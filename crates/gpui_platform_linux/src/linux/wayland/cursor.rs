@@ -176,7 +176,10 @@ impl Cursor {
         let scale = (1..=scale)
             .rev()
             .find(|&scale| {
-                width.is_multiple_of(scale as u32) && height.is_multiple_of(scale as u32)
+                let scale = scale as u32;
+                width.is_multiple_of(scale)
+                    && height.is_multiple_of(scale)
+                    && 3 * width.max(height) > self.size.saturating_mul(2 * scale)
             })
             .unwrap_or(1);
 
@@ -252,7 +255,15 @@ mod tests {
 
     #[test]
     fn buffer_scale_divides_the_cursor_image() {
-        for (side, output_scale, buffer_scale) in [(48, 2, 2), (64, 3, 2), (33, 2, 1)] {
+        for (side, output_scale, buffer_scale) in [
+            (48, 2, 2),
+            (64, 3, 2),
+            (33, 2, 1),
+            (24, 2, 1),
+            (24, 3, 1),
+            (48, 3, 2),
+            (40, 2, 2),
+        ] {
             let (client, mut server) = UnixStream::pair().unwrap();
             let connection = Connection::from_socket(client).unwrap();
             let queue = connection.new_event_queue::<State>();

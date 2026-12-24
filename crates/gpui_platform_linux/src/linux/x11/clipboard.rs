@@ -521,15 +521,12 @@ impl Inner {
         }
         let reader = XContext::new(&self.display)?;
 
-        let targets = match self.read_single(
-            &reader,
-            selection,
-            self.atoms.TARGETS,
-            Instant::now() + LONG_TIMEOUT_DUR,
-        ) {
+        let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+        let targets = match self.read_single(&reader, selection, self.atoms.TARGETS, deadline) {
             Ok(ClipboardData { bytes, format }) if format == self.atoms.ATOM => {
                 Some(Self::parse_formats(&bytes))
             }
+            Err(_) if Instant::now() >= deadline => return Err(Error::ContentNotAvailable),
             Ok(_) | Err(_) => None,
         };
 
@@ -1752,10 +1749,14 @@ mod tests {
             let server_incr_atom = incr_atom.clone();
             std::thread::spawn(move || {
                 let deadline = Instant::now() + LONG_TIMEOUT_DUR;
-                if wait_for_readable(listener.as_raw_fd(), deadline).unwrap() {
+                while wait_for_readable(listener.as_raw_fd(), deadline).unwrap() {
                     let (mut stream, _) = listener.accept().unwrap();
-                    sender.send(stream.try_clone().unwrap()).unwrap();
-                    Self::serve(&mut stream, server_get_property_count, server_incr_atom);
+                    let _ = sender.send(stream.try_clone().unwrap());
+                    let get_property_count = server_get_property_count.clone();
+                    let incr_atom = server_incr_atom.clone();
+                    std::thread::spawn(move || {
+                        Self::serve(&mut stream, get_property_count, incr_atom)
+                    });
                 }
             });
             Self {
@@ -1870,6 +1871,24 @@ mod tests {
         assert!(using_incr);
         assert!(incr_data.capacity() >= 65536);
         assert_eq!(mock.get_property_count.load(Ordering::Relaxed), 1);
+        drop(clipboard);
+        drop(guard);
+        wait_for_clipboard_handovers();
+    }
+
+    #[test]
+    fn a_frozen_owner_is_waited_for_once() {
+        let guard = CLIPBOARD_TEST.lock();
+        let mock = MockX11::new();
+        let clipboard = Clipboard::new(&mock.display).unwrap();
+        let start = Instant::now();
+
+        let preferences = ClipboardImagePreferences::new(&[]);
+        let item = clipboard.get_any(ClipboardKind::Primary, &preferences);
+
+        assert!(item.is_err());
+        let waited = start.elapsed();
+        assert!(waited < LONG_TIMEOUT_DUR * 3 / 2, "waited {waited:?}");
         drop(clipboard);
         drop(guard);
         wait_for_clipboard_handovers();
