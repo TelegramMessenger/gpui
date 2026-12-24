@@ -4384,7 +4384,6 @@ extern "C" fn perform_drag_operation(
 }
 
 fn external_paths_from_event(dragging_info: *mut AnyObject) -> Option<ExternalPaths> {
-    let mut paths = SmallVec::new();
     let pasteboard: *mut AnyObject = unsafe { msg_send![dragging_info, draggingPasteboard] };
     if pasteboard.is_null() {
         return None;
@@ -4393,13 +4392,23 @@ fn external_paths_from_event(dragging_info: *mut AnyObject) -> Option<ExternalPa
         deprecated,
         reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
     )]
-    let filenames: *mut NSArray<NSString> =
+    let filenames: *mut AnyObject =
         unsafe { msg_send![pasteboard, propertyListForType: NSFilenamesPboardType] };
     let filenames = unsafe { filenames.as_ref() }?;
-    for file in filenames {
-        paths.push(PathBuf::from(file.to_string()))
+    dropped_paths(filenames)
+}
+
+fn dropped_paths(filenames: &AnyObject) -> Option<ExternalPaths> {
+    let mut paths = SmallVec::new();
+    for file in filenames.downcast_ref::<NSArray>()? {
+        if let Some(name) = file.downcast_ref::<NSString>() {
+            let path = name.to_string();
+            if !path.is_empty() && !path.contains('\0') {
+                paths.push(PathBuf::from(path));
+            }
+        }
     }
-    Some(ExternalPaths(paths))
+    (!paths.is_empty()).then_some(ExternalPaths(paths))
 }
 
 extern "C" fn conclude_drag_operation(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -4498,6 +4507,14 @@ fn replayed_drag(event: &MouseMoveEvent, modifiers: Modifiers) -> MouseMoveEvent
     }
 }
 
+fn accepts_file_drop_event(event: &FileDropEvent, active: bool) -> bool {
+    active
+        || !matches!(
+            event,
+            FileDropEvent::Pending { .. } | FileDropEvent::Submit { .. }
+        )
+}
+
 /// Sends the specified FileDropEvent using `PlatformInput::FileDrop` to the window
 /// state and updates the window state according to the event passed.
 fn send_file_drop_event(
@@ -4507,10 +4524,13 @@ fn send_file_drop_event(
     let external_files_dragged = match file_drop_event {
         FileDropEvent::Entered { .. } => Some(true),
         FileDropEvent::Exited | FileDropEvent::Ended => Some(false),
-        _ => None,
+        FileDropEvent::Pending { .. } | FileDropEvent::Submit { .. } => None,
     };
 
     let mut lock = window_state.lock();
+    if !accepts_file_drop_event(&file_drop_event, lock.external_files_dragged) {
+        return false;
+    }
     if let Some(mut callback) = lock.event_callback.take() {
         drop(lock);
         callback(PlatformInput::FileDrop(file_drop_event));
@@ -4764,6 +4784,57 @@ fn ns_rect_from_bounds(bounds: Bounds<Pixels>, screen_frame: NSRect) -> NSRect {
             bounds.size.height.as_f32() as f64,
         ),
     )
+}
+
+#[cfg(test)]
+mod dropped_path_tests {
+    use super::*;
+
+    #[test]
+    fn a_rejected_drag_cannot_move_or_release_the_mouse() {
+        let position = Point::default();
+        for event in [
+            FileDropEvent::Pending { position },
+            FileDropEvent::Submit { position },
+        ] {
+            assert!(!accepts_file_drop_event(&event, false));
+            assert!(accepts_file_drop_event(&event, true));
+        }
+        assert!(accepts_file_drop_event(&FileDropEvent::Ended, false));
+    }
+
+    #[test]
+    fn a_drag_requires_an_array_of_strings() {
+        let name = NSString::from_str("/tmp/document");
+        assert!(dropped_paths(&name).is_none());
+        let data = objc2_foundation::NSData::with_bytes(b"other");
+        let mixed = NSArray::<AnyObject>::from_slice(&[&data, &name]);
+        assert_eq!(
+            dropped_paths(&mixed).unwrap().paths(),
+            &[PathBuf::from("/tmp/document")]
+        );
+    }
+
+    #[test]
+    fn dropped_paths_preserve_only_usable_filenames_in_order() {
+        let names = NSArray::from_retained_slice(&[
+            NSString::from_str("/tmp/one two"),
+            NSString::from_str(""),
+            NSString::from_str("/tmp/one\0.txt"),
+            NSString::from_str("/tmp/三"),
+        ]);
+        let paths = dropped_paths(&names).unwrap();
+        assert_eq!(
+            paths.paths(),
+            &[PathBuf::from("/tmp/one two"), PathBuf::from("/tmp/三")]
+        );
+    }
+
+    #[test]
+    fn an_empty_file_list_does_not_start_a_drag() {
+        let names = NSArray::<NSString>::from_slice(&[]);
+        assert!(dropped_paths(&names).is_none());
+    }
 }
 
 #[cfg(test)]
