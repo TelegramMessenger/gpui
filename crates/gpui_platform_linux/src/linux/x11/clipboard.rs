@@ -24,7 +24,7 @@ use std::{
     os::fd::{AsRawFd, RawFd},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::JoinHandle,
     thread_local,
@@ -123,6 +123,8 @@ enum ManagerHandoverState {
 struct XContext {
     conn: RustConnection,
     win_id: u32,
+    /// The owner of the selection that was asked last.
+    owner: AtomicU32,
 }
 
 struct Inner {
@@ -183,7 +185,28 @@ impl XContext {
         .map_err(into_unknown)?;
         conn.flush().map_err(into_unknown)?;
 
-        Ok(Self { conn, win_id })
+        Ok(Self {
+            conn,
+            win_id,
+            owner: AtomicU32::new(NONE),
+        })
+    }
+
+    /// Asks for a `DestroyNotify` when the owner of the selection goes away.
+    fn watch_owner(&self, selection: Atom) -> Result<()> {
+        let owner = self.conn.get_selection_owner(selection);
+        let owner = owner.map_err(into_unknown)?.reply();
+        let owner = owner.map_err(into_unknown)?.owner;
+        if owner != NONE {
+            let events = x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::STRUCTURE_NOTIFY);
+            self.conn
+                .change_window_attributes(owner, &events)
+                .map_err(into_unknown)?
+                .ignore_error();
+        }
+        self.owner.store(owner, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -646,6 +669,8 @@ impl Inner {
         deadline: Instant,
     ) -> Result<ClipboardData> {
         let selection = self.atom_of(selection);
+        // A clipboard manager may have taken over from the owner that answered before.
+        reader.watch_owner(selection)?;
         // Запоздалый TARGETS не должен перезаписать данные следующего запроса в том же окне.
         let property = if target_format == self.atoms.TARGETS {
             self.atoms.TARGETS
@@ -728,6 +753,13 @@ impl Inner {
                             format: incr_type,
                         });
                     }
+                }
+                // The program that was asked quit, so no answer will come. The request for the
+                // next format goes to whoever owns the selection by then.
+                Event::DestroyNotify(event)
+                    if event.window == reader.owner.load(Ordering::Relaxed) =>
+                {
+                    return Err(Error::ContentNotAvailable);
                 }
                 _ => log::trace!(
                     "An unexpected event arrived while reading the clipboard: {:?}",

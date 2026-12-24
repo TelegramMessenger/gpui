@@ -2420,12 +2420,14 @@ fn x11_initial_window_position_hints() {
             let origin = point(px(310.), px(240.));
             let bounds = Bounds::new(origin, size(px(360.), px(240.)));
             let min_size = size(px(140.), px(110.));
-            let mut maximum_sizes = [None; 2];
+            let mut maximum_sizes = Vec::new();
 
-            for (index, window_bounds) in [None, Some(WindowBounds::Windowed(bounds))]
-                .into_iter()
-                .enumerate()
-            {
+            for window_bounds in [
+                None,
+                Some(WindowBounds::Windowed(bounds)),
+                Some(WindowBounds::Maximized(bounds)),
+                Some(WindowBounds::Fullscreen(bounds)),
+            ] {
                 let window = cx
                     .open_window(
                         WindowOptions {
@@ -2464,9 +2466,9 @@ fn x11_initial_window_position_hints() {
                 let min_size = min_size.to_device_pixels(scale);
                 assert_eq!(hints.min_size, Some((min_size.width.0, min_size.height.0)));
                 assert!(hints.max_size.is_some());
-                maximum_sizes[index] = hints.max_size;
+                maximum_sizes.push(hints.max_size);
             }
-            assert_eq!(maximum_sizes[0], maximum_sizes[1]);
+            assert_eq!(maximum_sizes, [maximum_sizes[0]; 4]);
         })
     });
 }

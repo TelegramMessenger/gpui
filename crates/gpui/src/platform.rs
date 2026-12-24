@@ -3347,7 +3347,7 @@ pub enum TextInputAction {
 pub struct WindowOptions {
     /// Specifies the state and bounds of the window in screen coordinates.
     /// - `None`: Inherit the bounds.
-    /// - `Some(WindowBounds)`: Open a window with corresponding state and its restore size.
+    /// - `Some(WindowBounds)`: Open a window with corresponding state and its restore position and size.
     pub window_bounds: Option<WindowBounds>,
 
     /// The titlebar configuration of the window
@@ -3510,10 +3510,10 @@ pub enum WindowBounds {
     /// Indicates that the window should open in a windowed state with the given bounds.
     Windowed(Bounds<Pixels>),
     /// Indicates that the window should open in a maximized state.
-    /// The bounds provided here represent the restore size of the window.
+    /// The bounds provided here represent the restore position and size of the window.
     Maximized(Bounds<Pixels>),
     /// Indicates that the window should open in fullscreen mode.
-    /// The bounds provided here represent the restore size of the window.
+    /// The bounds provided here represent the restore position and size of the window.
     Fullscreen(Bounds<Pixels>),
 }
 

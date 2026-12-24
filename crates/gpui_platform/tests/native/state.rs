@@ -125,23 +125,24 @@ async fn zoom_twice_restores_the_windowed_frame(cx: &mut AsyncApp) -> Completion
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod initial_state {
     use super::{AsyncApp, Bounds, Completion, EmptyView, Pixels, WindowBounds, test};
-    use crate::desktop::window_options;
+    use crate::{desktop::window_options, transition::change_bounds};
     use futures::channel::oneshot;
-    use gpui::{AppContext as _, Window, WindowOptions};
+    use gpui::{AppContext as _, Window, WindowHandle, WindowOptions, point, px};
 
     async fn open_larger_than_requested(
         state: fn(Bounds<Pixels>) -> WindowBounds,
         applied: fn(&Window) -> bool,
         cx: &mut AsyncApp,
-    ) {
+    ) -> (WindowHandle<EmptyView>, Bounds<Pixels>) {
         let options = window_options();
-        let requested = options.window_bounds.unwrap().get_bounds();
+        let mut requested = options.window_bounds.unwrap().get_bounds();
+        requested.origin = point(px(40.), px(60.));
         let options = WindowOptions {
             window_bounds: Some(state(requested)),
             ..options
         };
         let (send, grown) = oneshot::channel();
-        cx.open_window(options, move |window, cx| {
+        let opened = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 let mut send = Some(send);
                 cx.observe_window_bounds(window, move |_, window, _| {
@@ -157,12 +158,52 @@ mod initial_state {
                 .detach();
                 EmptyView
             })
-        })
-        .await
-        .unwrap();
+        });
+        let handle = opened.await.unwrap();
         grown
             .await
             .expect("window closed before reaching its initial state");
+        (handle, requested)
+    }
+
+    // An app opens a window in the state and at the place that it saved, and the user ends the
+    // state.
+    #[test(window_manager)]
+    async fn window_goes_back_to_its_saved_place(cx: &mut AsyncApp) -> Completion {
+        if cx.update(|cx| cx.compositor_name() == "Wayland") {
+            return Completion::ignored_with("Wayland windows have no place of their own");
+        }
+        let states: [(
+            fn(Bounds<Pixels>) -> WindowBounds,
+            fn(&Window) -> bool,
+            fn(&Window),
+        ); 2] = [
+            (
+                WindowBounds::Maximized,
+                Window::is_maximized,
+                Window::zoom_window,
+            ),
+            (
+                WindowBounds::Fullscreen,
+                Window::is_fullscreen,
+                Window::toggle_fullscreen,
+            ),
+        ];
+        for (state, applied, leave) in states {
+            let (handle, saved) = open_larger_than_requested(state, applied, cx).await;
+            let place = change_bounds(
+                handle,
+                |window| leave(window),
+                move |window| {
+                    (!applied(window) && window.bounds().size == saved.size)
+                        .then(|| window.window_bounds())
+                },
+                cx,
+            )
+            .await;
+            assert_eq!(place, WindowBounds::Windowed(saved));
+        }
+        Completion::Completed
     }
 
     #[test(window_manager)]

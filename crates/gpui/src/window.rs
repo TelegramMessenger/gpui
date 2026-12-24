@@ -2723,8 +2723,7 @@ impl Window {
             .map(|display| display.id())
             .or(target_display_id);
         #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "x11"))]
-        let explicit_window_position = matches!(window_bounds, Some(WindowBounds::Windowed(_)))
-            && kind != crate::WindowKind::PopUp;
+        let explicit_window_position = window_bounds.is_some() && kind != crate::WindowKind::PopUp;
         let window_bounds = window_bounds.unwrap_or_else(|| {
             let active_window_bounds = active_window
                 .filter(|window| window.display_id() == display_id)
