@@ -316,9 +316,7 @@ fn process_key(vkey: VIRTUAL_KEY, scan_code: u16) -> (Option<String>, bool) {
     }
 
     let c = &buffer_c[..result_c.unsigned_abs() as usize];
-    let key_char = String::from_utf16(c)
-        .ok()
-        .filter(|s| !s.is_empty() && !s.chars().next().unwrap().is_control());
+    let key_char = decode_key_char(c);
 
     if result_c < 0 {
         return (key_char, true);
@@ -411,8 +409,13 @@ fn get_key_from_vkey(vkey: VIRTUAL_KEY) -> Option<String> {
     get_layout_key(vkey).map(|key| latin_key(key, vkey, false))
 }
 
-fn get_layout_key(vkey: VIRTUAL_KEY) -> Option<String> {
-    let key_data = unsafe { MapVirtualKeyW(vkey.0 as u32, MAPVK_VK_TO_CHAR) };
+fn decode_key_char(buffer: &[u16]) -> Option<String> {
+    String::from_utf16(buffer)
+        .ok()
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+}
+
+fn decode_layout_key(key_data: u32) -> Option<String> {
     if key_data == 0 {
         return None;
     }
@@ -420,7 +423,12 @@ fn get_layout_key(vkey: VIRTUAL_KEY) -> Option<String> {
     // The high word contains dead key flag, the low word contains the character
     let key = char::from_u32(key_data & 0xFFFF)?;
 
-    Some(key.to_ascii_lowercase().to_string())
+    Some(key.to_lowercase().to_string())
+}
+
+fn get_layout_key(vkey: VIRTUAL_KEY) -> Option<String> {
+    let key_data = unsafe { MapVirtualKeyW(vkey.0 as u32, MAPVK_VK_TO_CHAR) };
+    decode_layout_key(key_data)
 }
 
 #[inline]
@@ -505,11 +513,7 @@ fn generate_key_char(
     let len = unsafe { ToUnicode(vkey.0 as u32, scan_code, Some(&state), &mut buffer, 0x5) };
 
     match len {
-        len if len > 0 => String::from_utf16(&buffer[..len as usize])
-            .ok()
-            .filter(|candidate| {
-                !candidate.is_empty() && !candidate.chars().next().unwrap().is_control()
-            }),
+        len if len > 0 => decode_key_char(&buffer[..len as usize]),
         len if len < 0 => String::from_utf16(&buffer[..(-len as usize)]).ok(),
         _ => None,
     }
@@ -871,5 +875,40 @@ mod tests {
         let mapped = mapper.map_key_equivalent(keystroke.clone(), true);
         assert_eq!(*mapped.inner(), keystroke);
         assert_eq!(*mapped.modifiers(), Modifiers::control_shift());
+    }
+
+    #[test]
+    fn decode_layout_key_lowercases_non_ascii_letters() {
+        use super::decode_layout_key;
+
+        assert_eq!(decode_layout_key('A' as u32).as_deref(), Some("a"));
+        // German VK_OEM_3 ('Ö') must decode to lowercase so it differs from Shift+ö ('Ö').
+        assert_eq!(decode_layout_key('Ö' as u32).as_deref(), Some("ö"));
+        // Russian VK_OEM_COMMA ('Б') must decode to lowercase so WindowsKeyboardMapper::new()
+        // registers vkey_to_shifted for shifted '<' instead of treating unshifted == shifted.
+        assert_eq!(decode_layout_key('Б' as u32).as_deref(), Some("б"));
+        // High-word dead-key flag must still decode cleanly.
+        assert_eq!(
+            decode_layout_key(0x8000_0000 | ('^' as u32)).as_deref(),
+            Some("^")
+        );
+        assert_eq!(decode_layout_key(0), None);
+    }
+
+    #[test]
+    fn decode_key_char_rejects_dead_key_plus_control_char() {
+        use super::decode_key_char;
+
+        assert_eq!(decode_key_char(&['a' as u16]).as_deref(), Some("a"));
+        assert_eq!(
+            decode_key_char(&['^' as u16, 'b' as u16]).as_deref(),
+            Some("^b")
+        );
+
+        assert_eq!(decode_key_char(&['\r' as u16]), None);
+        assert_eq!(decode_key_char(&['^' as u16, '\x08' as u16]), None);
+        assert_eq!(decode_key_char(&['^' as u16, '\n' as u16]), None);
+        assert_eq!(decode_key_char(&['^' as u16, '\x1b' as u16]), None);
+        assert_eq!(decode_key_char(&[]), None);
     }
 }

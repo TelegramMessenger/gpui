@@ -310,7 +310,12 @@ impl Element for Anchored {
         // Snap the horizontal edges of the anchored element to the horizontal edges of the window if
         // its horizontal bounds overflow, aligning to the left if it is wider than the limits.
         if desired.right() > limits.right() {
-            desired.origin.x -= desired.right() - limits.right() + edges.right;
+            let snapped = limits.right() - desired.size.width - edges.right;
+            desired.origin.x = if desired.size.width <= limits.size.width {
+                snapped.max(limits.left())
+            } else {
+                snapped
+            };
         }
         if desired.left() < limits.left() {
             desired.origin.x = limits.origin.x + edges.left;
@@ -319,7 +324,12 @@ impl Element for Anchored {
         // Snap the vertical edges of the anchored element to the vertical edges of the window if
         // its vertical bounds overflow, aligning to the top if it is taller than the limits.
         if desired.bottom() > limits.bottom() {
-            desired.origin.y -= desired.bottom() - limits.bottom() + edges.bottom;
+            let snapped = limits.bottom() - desired.size.height - edges.bottom;
+            desired.origin.y = if desired.size.height <= limits.size.height {
+                snapped.max(limits.top())
+            } else {
+                snapped
+            };
         }
         if desired.top() < limits.top() {
             desired.origin.y = limits.origin.y + edges.top;
@@ -1101,5 +1111,45 @@ mod tests {
                 Bounds::new(expected, size(px(200.), px(300.)))
             );
         }
+    }
+
+    #[crate::test]
+    fn snap_to_window_with_margin_does_not_jump_on_float_underflow(cx: &mut crate::TestAppContext) {
+        use crate::{anchored, canvas};
+        use std::{cell::Cell, rc::Rc};
+
+        let observed = Rc::new(Cell::new(None));
+        let _window = cx.open_window(size(px(200.), px(200.)), |_, _| {
+            struct TightFitView {
+                observed: Rc<Cell<Option<Bounds<Pixels>>>>,
+            }
+            impl Render for TightFitView {
+                fn render(
+                    &mut self,
+                    _window: &mut Window,
+                    _cx: &mut Context<Self>,
+                ) -> impl IntoElement {
+                    let observed = self.observed.clone();
+                    anchored()
+                        .position(point(px(50.3), px(50.3)))
+                        .snap_to_window_with_margin(Edges::all(px(20.)))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| observed.set(Some(bounds)),
+                                |_, _, _, _| {},
+                            )
+                            .w(px(190.1))
+                            .h(px(190.1)),
+                        )
+                }
+            }
+            TightFitView {
+                observed: observed.clone(),
+            }
+        });
+        cx.run_until_parked();
+
+        let bounds = observed.get().expect("anchored child should prepaint");
+        assert_eq!(bounds.origin, point(px(0.), px(0.)));
     }
 }

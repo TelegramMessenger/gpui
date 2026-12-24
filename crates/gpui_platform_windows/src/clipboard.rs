@@ -437,15 +437,34 @@ fn read_files() -> Option<ClipboardEntry> {
 
 /// Whether a DIB with a complete header is long enough for the rows it announces.
 fn dib_holds_every_row(dib: &[u8]) -> Option<bool> {
+    let header = u32::from_le_bytes(dib.get(0..4)?.try_into().ok()?);
+    if header == 12 {
+        let width = u64::from(u16::from_le_bytes(dib.get(4..6)?.try_into().ok()?));
+        let height = u64::from(u16::from_le_bytes(dib.get(6..8)?.try_into().ok()?));
+        let bits = u64::from(u16::from_le_bytes(dib.get(10..12)?.try_into().ok()?));
+        if !matches!(bits, 1 | 4 | 8 | 24) {
+            return Some(false);
+        }
+        // BITMAPCOREHEADER stores 3-byte RGBTRIPLE palette entries.
+        let palette_bytes = if bits <= 8 { (1u64 << bits) * 3 } else { 0 };
+        let stride = (width * bits).div_ceil(32) * 4;
+        let rows = stride.checked_mul(height)?;
+        let start = u64::from(header) + palette_bytes;
+        return Some(start.checked_add(rows)? <= dib.len() as u64);
+    }
+    if header < 40 || dib.len() < 40 {
+        return Some(false);
+    }
+
     let dword = |at: usize| Some(u32::from_le_bytes(dib[at..at + 4].try_into().ok()?));
-    let (header, bits) = (dword(0)?, u64::from(dword(12)? >> 16));
+    let bits = u64::from(dword(12)? >> 16);
     let (compression, used) = (dword(16)?, dword(32)?);
-    // BITMAPCOREHEADER has other fields, and other compressions have no fixed size.
-    if header < 40 || !matches!(compression, 0 | 3) {
+    // Other compressions have no fixed size.
+    if !matches!(compression, 0 | 3) {
         return Some(true);
     }
     let colors = match bits {
-        ..=8 if used == 0 => 1 << bits,
+        1..=8 if used == 0 => 1 << bits,
         _ => u64::from(used),
     };
     let masks = if compression == 3 && header == 40 {
@@ -462,43 +481,53 @@ fn dib_holds_every_row(dib: &[u8]) -> Option<bool> {
 
 /// DIB is BMP without the 14-byte BITMAPFILEHEADER. Prepend one.
 fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
-    if dib.len() < 40 || !dib_holds_every_row(dib)? {
+    if !dib_holds_every_row(dib)? {
         return None;
     }
 
     let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?);
-    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
-    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
-
-    let colors_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
-    let colors = if bit_count <= 8 && colors_used == 0 {
-        1u32 << bit_count
-    } else {
-        colors_used
-    };
     let file_size = u32::try_from(dib.len()).ok()?.checked_add(14)?;
-    let mut pixel_offset = header_size
-        .checked_add(14)?
-        .checked_add(colors.checked_mul(4)?)?;
-    if compression == 3 {
-        // BI_BITFIELDS stores three masks after a 40-byte header. Some producers
-        // repeat the embedded masks after larger headers too.
-        let masks = dib.get(40..52)?;
-        if header_size == 40 {
-            pixel_offset = pixel_offset.checked_add(12)?;
-        } else if dib.get(header_size as usize..)?.starts_with(masks) {
-            // The first pixels can match the masks. Only skip a second copy if
-            // there is still room for every DWORD-aligned row, including top-down DIBs.
-            let width = u32::from_le_bytes(dib[4..8].try_into().ok()?);
-            let height = i32::from_le_bytes(dib[8..12].try_into().ok()?).unsigned_abs();
-            let stride = (u64::from(width) * u64::from(bit_count)).div_ceil(32) * 4;
-            let pixels = stride.checked_mul(u64::from(height))?;
-            let after_masks = pixel_offset.checked_add(12)?;
-            if u64::from(after_masks).checked_add(pixels)? <= u64::from(file_size) {
-                pixel_offset = after_masks;
+    let pixel_offset = if header_size == 12 {
+        let bit_count = u16::from_le_bytes(dib[10..12].try_into().ok()?);
+        let palette_bytes = if bit_count <= 8 {
+            (1u32 << bit_count) * 3
+        } else {
+            0
+        };
+        header_size.checked_add(14)?.checked_add(palette_bytes)?
+    } else {
+        let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+        let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+        let colors_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
+        let colors = if matches!(bit_count, 1..=8) && colors_used == 0 {
+            1u32 << bit_count
+        } else {
+            colors_used
+        };
+        let mut offset = header_size
+            .checked_add(14)?
+            .checked_add(colors.checked_mul(4)?)?;
+        if compression == 3 {
+            // BI_BITFIELDS stores three masks after a 40-byte header. Some producers
+            // repeat the embedded masks after larger headers too.
+            let masks = dib.get(40..52)?;
+            if header_size == 40 {
+                offset = offset.checked_add(12)?;
+            } else if dib.get(header_size as usize..)?.starts_with(masks) {
+                // The first pixels can match the masks. Only skip a second copy if
+                // there is still room for every DWORD-aligned row, including top-down DIBs.
+                let width = u32::from_le_bytes(dib[4..8].try_into().ok()?);
+                let height = i32::from_le_bytes(dib[8..12].try_into().ok()?).unsigned_abs();
+                let stride = (u64::from(width) * u64::from(bit_count)).div_ceil(32) * 4;
+                let pixels = stride.checked_mul(u64::from(height))?;
+                let after_masks = offset.checked_add(12)?;
+                if u64::from(after_masks).checked_add(pixels)? <= u64::from(file_size) {
+                    offset = after_masks;
+                }
             }
         }
-    }
+        offset
+    };
     if pixel_offset > file_size {
         return None;
     }
@@ -1103,5 +1132,69 @@ mod tests {
         }
         assert_eq!(image_format(CF_DIB.0 as u32), Some(ImageFormat::BMP));
         assert_eq!(image_format(*CLIPBOARD_METADATA_FORMAT), None);
+    }
+
+    #[test]
+    fn convert_dib_to_bmp_handles_bitmapcoreheader() {
+        let make_core_header = |width: u16, height: u16, bit_count: u16| {
+            let mut dib = Vec::new();
+            dib.extend_from_slice(&12u32.to_le_bytes()); // bcSize = BITMAPCOREHEADER
+            dib.extend_from_slice(&width.to_le_bytes());
+            dib.extend_from_slice(&height.to_le_bytes());
+            dib.extend_from_slice(&1u16.to_le_bytes()); // bcPlanes
+            dib.extend_from_slice(&bit_count.to_le_bytes());
+            dib
+        };
+
+        // 2x2 24-bit BITMAPCOREHEADER (12 + 2 * 8 = 28 bytes < 40).
+        let mut small_24bpp = make_core_header(2, 2, 24);
+        small_24bpp.extend_from_slice(&[0x40u8; 16]);
+        let bmp = convert_dib_to_bmp(&small_24bpp).expect("2x2 BITMAPCOREHEADER should convert");
+        assert_eq!(u32::from_le_bytes(bmp[10..14].try_into().unwrap()), 14 + 12);
+
+        // 4x4 24-bit BITMAPCOREHEADER (12 + 4 * 12 = 60 bytes >= 40) with non-zero pixels
+        // that previously got misread as BITMAPINFOHEADER bit_count/compression/colors_used.
+        let mut larger_24bpp = make_core_header(4, 4, 24);
+        larger_24bpp.extend_from_slice(&[0x20u8; 48]);
+        let bmp = convert_dib_to_bmp(&larger_24bpp).expect("4x4 BITMAPCOREHEADER should convert");
+        assert_eq!(u32::from_le_bytes(bmp[10..14].try_into().unwrap()), 14 + 12);
+
+        // 1x1 8-bit BITMAPCOREHEADER uses 256 * 3-byte RGBTRIPLE palette entries (not 4-byte RGBQUAD).
+        let mut paletted_8bpp = make_core_header(1, 1, 8);
+        paletted_8bpp.extend_from_slice(&[0x11u8; 256 * 3]); // RGBTRIPLE palette
+        paletted_8bpp.extend_from_slice(&[0u8; 4]); // 1 DWORD-aligned row
+        let bmp =
+            convert_dib_to_bmp(&paletted_8bpp).expect("8-bit BITMAPCOREHEADER should convert");
+        assert_eq!(
+            u32::from_le_bytes(bmp[10..14].try_into().unwrap()),
+            14 + 12 + 256 * 3
+        );
+
+        // Truncated BITMAPCOREHEADER must be rejected.
+        let truncated = &larger_24bpp[..40];
+        assert!(convert_dib_to_bmp(truncated).is_none());
+    }
+
+    #[test]
+    fn convert_dib_to_bmp_zero_bit_count_has_no_implicit_palette() {
+        for (compression, payload) in [
+            (4u32, &[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F'][..]), // BI_JPEG
+            (5u32, &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..]), // BI_PNG
+        ] {
+            let mut dib = vec![0u8; 40];
+            dib[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+            dib[4..8].copy_from_slice(&1i32.to_le_bytes()); // biWidth
+            dib[8..12].copy_from_slice(&1i32.to_le_bytes()); // biHeight
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+            dib[14..16].copy_from_slice(&0u16.to_le_bytes()); // biBitCount = 0 (spec-required)
+            dib[16..20].copy_from_slice(&compression.to_le_bytes());
+            dib[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes()); // biSizeImage
+            dib.extend_from_slice(payload);
+
+            let bmp = convert_dib_to_bmp(&dib).expect("BI_JPEG/BI_PNG DIB should convert");
+            let pixel_offset = u32::from_le_bytes(bmp[10..14].try_into().unwrap());
+            assert_eq!(pixel_offset, 14 + 40);
+            assert_eq!(&bmp[pixel_offset as usize..], payload);
+        }
     }
 }
