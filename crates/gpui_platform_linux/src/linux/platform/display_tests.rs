@@ -39,8 +39,13 @@ fn isolated_display_input_and_clipboard() {
     run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
         Box::pin(async move {
             let timeout = cx.background_executor().timer(Duration::from_secs(30));
+            let exercise = async {
+                #[cfg(feature = "x11")]
+                check_rapid_key_taps(cx).await;
+                exercise_display(cx).await;
+            };
             futures::select! {
-                _ = exercise_display(cx).fuse() => {},
+                _ = exercise.fuse() => {},
                 _ = timeout.fuse() => panic!("timed out waiting for display events"),
             }
         })
@@ -1103,6 +1108,96 @@ struct Probe {
     focus: FocusHandle,
     events: mpsc::UnboundedSender<Event>,
     copy: Option<ClipboardItem>,
+}
+
+#[cfg(feature = "x11")]
+async fn check_rapid_key_taps(cx: &mut AsyncApp) {
+    use x11rb::protocol::{
+        xkb::{self, ConnectionExt as _},
+        xproto::{
+            ConnectionExt as _, EventMask, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, KeyPressEvent,
+        },
+    };
+
+    if cx.update(|cx| cx.compositor_name()) != "X11" {
+        return;
+    }
+    assert_eq!(std::env::var("GPUI_TEST_COMPOSITOR").as_deref(), Ok("X11"));
+    assert_eq!(
+        std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap(),
+        std::env::var("DISPLAY").unwrap()
+    );
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    assert!(
+        connection
+            .xkb_use_extension(1, 0)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .supported
+    );
+    let flag = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
+    let reply = connection
+        .xkb_per_client_flags(
+            xkb::ID::USE_CORE_KBD.into(),
+            flag,
+            flag,
+            xkb::BoolCtrl::default(),
+            xkb::BoolCtrl::default(),
+            xkb::BoolCtrl::default(),
+        )
+        .unwrap()
+        .reply()
+        .unwrap();
+    if !reply.supported.contains(flag) || !reply.value.contains(flag) {
+        eprintln!("X11 server did not enable detectable auto-repeat; skipping the rapid-tap test");
+        return;
+    }
+
+    let (events, mut received) = mpsc::unbounded();
+    let handle = open_window(cx, point(px(40.), px(40.)), move |focus| Probe {
+        focus,
+        events,
+        copy: None,
+    })
+    .await;
+    press_keys(handle, &["F8"], cx).await;
+    assert_eq!(received.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(received.next().await, Some(Event::Up("f8".into())));
+
+    let window = x11_window(handle, cx).parse().unwrap();
+    // Queue two taps 1 ms apart before returning to GPUI's event loop.
+    for (response_type, time) in [
+        (KEY_PRESS_EVENT, 100),
+        (KEY_RELEASE_EVENT, 101),
+        (KEY_PRESS_EVENT, 102),
+        (KEY_RELEASE_EVENT, 103),
+    ] {
+        let key = KeyPressEvent {
+            response_type,
+            detail: 56, // B in the private Xvfb keymap.
+            event: window,
+            time,
+            ..Default::default()
+        };
+        connection
+            .send_event(false, window, EventMask::NO_EVENT, key)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+    for event in [
+        Event::Down("b".into(), false),
+        Event::Up("b".into()),
+        Event::Down("b".into(), false),
+        Event::Up("b".into()),
+    ] {
+        assert_eq!(received.next().await, Some(event));
+    }
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 impl Render for Probe {
