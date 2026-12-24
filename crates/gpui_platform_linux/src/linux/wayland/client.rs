@@ -1915,7 +1915,11 @@ impl WaylandConnection {
         // immediately dismisses the popup, so use the most recent press serial, or no
         // grab before any press.
         let press = state.serial_tracker.latest_press_serial();
-        let Some(serial) = press.filter(|_| options.grab) else {
+        // A popup that took no grab can't be the parent of one that does, which is a protocol
+        // error as well.
+        let can_grab =
+            options.grab && (parent.popup_parent().is_none() || parent.is_grabbing_popup());
+        let Some(serial) = press.filter(|_| can_grab) else {
             return Ok((parent, None));
         };
         let popup_grab = (serial.as_raw(), state.wl_seat.clone());
@@ -5682,6 +5686,32 @@ mod tests {
                 .len()
         });
         assert!(grabs.eq([0, 1, 1, 1, 0, 0, 1]));
+    }
+
+    #[test]
+    fn a_popup_with_a_grab_is_not_grabbed_under_one_without() {
+        let client = TestClient::connect();
+        let window = client.open_window();
+        client
+            .wayland
+            .0
+            .borrow_mut()
+            .serial_tracker
+            .update(SerialKind::MousePress, 1);
+
+        let tooltip = client.open_popup(&window, false).expect("a popup");
+        let menu = client.open_popup(&tooltip, true).expect("a popup");
+        let xdg_surface = menu.0.xdg_surface().expect("an xdg_surface").id();
+        let get_popup = client
+            .last_request(xdg_surface.protocol_id(), xdg_surface::REQ_GET_POPUP_OPCODE)
+            .expect("an xdg_popup");
+        // The compositor ends the connection for a grab on a popup whose parent took none.
+        assert_eq!(
+            client
+                .requests(get_popup[0], xdg_popup::REQ_GRAB_OPCODE)
+                .len(),
+            0
+        );
     }
 
     #[test]

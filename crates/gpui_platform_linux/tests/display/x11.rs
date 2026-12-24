@@ -5,7 +5,10 @@ use gpui::{
 };
 use parking_lot::Mutex;
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, CURRENT_TIME, NONE,
     connection::Connection as _,
@@ -76,6 +79,15 @@ impl Client {
 
     /// Offers `entries` on the clipboard until another program takes it.
     fn copy(entries: &'static [(&'static str, &'static [u8])]) {
+        Self::copy_with(entries, false);
+    }
+
+    /// Like `copy`, but the program names its targets and then never answers a request.
+    fn copy_and_go_silent(entries: &'static [(&'static str, &'static [u8])]) {
+        Self::copy_with(entries, true);
+    }
+
+    fn copy_with(entries: &'static [(&'static str, &'static [u8])], is_silent: bool) {
         let client = Self::connect();
         let window = client.0.generate_id().unwrap();
         let root = client.0.setup().roots[0].root;
@@ -102,10 +114,10 @@ impl Client {
             .unwrap()
             .check()
             .unwrap();
-        std::thread::spawn(move || client.serve_clipboard(entries));
+        std::thread::spawn(move || client.serve_clipboard(entries, is_silent));
     }
 
-    fn serve_clipboard(&self, entries: &[(&str, &[u8])]) {
+    fn serve_clipboard(&self, entries: &[(&str, &[u8])], is_silent: bool) {
         let targets_atom = self.atom("TARGETS");
         let atoms = entries.iter().map(|(target, _)| self.atom(target));
         let atoms = atoms.collect::<Vec<_>>();
@@ -117,6 +129,9 @@ impl Client {
             };
             let (requestor, property, target) =
                 (request.requestor, request.property, request.target);
+            if is_silent && target != targets_atom {
+                continue;
+            }
             let mode = PropMode::REPLACE;
             let entry = atoms.iter().position(|atom| *atom == target);
             if target == targets_atom {
@@ -376,5 +391,22 @@ fn copied_text_is_offered_to_programs_that_only_know_string_and_text() {
             assert_eq!(reply.type_, client.atom("UTF8_STRING"));
             assert_eq!(reply.value, text.as_bytes());
         }
+    });
+}
+
+#[test]
+#[ignore = "requires an X11 display"]
+fn a_program_that_goes_silent_after_naming_its_files_is_waited_for_once() {
+    const FILES: &[u8] = b"file:///tmp/a.txt\r\n";
+
+    let _display = DISPLAY.lock();
+    run_app(GraphicalEnvironment::detect(), async |cx| {
+        Client::copy_and_go_silent(&[("text/uri-list", FILES), ("UTF8_STRING", b"text")]);
+        let started = Instant::now();
+        let item = cx.update(|cx| cx.read_clipboard(gpui::ClipboardKind::Standard));
+        let waited = started.elapsed();
+        assert!(item.is_none());
+        // Every request waits 4 seconds. The files, and then the text, were asked for in turn.
+        assert!(waited < Duration::from_secs(6), "waited {waited:?}");
     });
 }

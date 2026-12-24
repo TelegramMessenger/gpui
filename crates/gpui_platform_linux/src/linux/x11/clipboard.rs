@@ -571,7 +571,7 @@ impl Inner {
         };
 
         if let Some(targets) = &targets
-            && let Some(files) = self.read_copied_files(&reader, selection, targets)
+            && let Some(files) = self.read_copied_files(&reader, selection, targets)?
         {
             return Ok(ReadData::Files(files));
         }

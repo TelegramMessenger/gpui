@@ -7,12 +7,12 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::{ImeInput, Renderer, RendererContext, X11ClientStatePtr};
 use gpui::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
-    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
-    ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, FileDropEvent,
+    ForegroundExecutor, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    ResizeEdge, ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig};
 
@@ -239,9 +239,15 @@ pub(crate) fn clamp_initial_x11_size(size: Size<DevicePixels>) -> (Size<DevicePi
     }
 }
 
+/// The width or height that a request can give a window. The server takes 16 bits of it, so a
+/// larger one would end up as a small one, or as zero.
+fn x11_extent(device_pixels: i32) -> u32 {
+    device_pixels.clamp(1, i32::from(u16::MAX)) as u32
+}
+
 pub(crate) fn clamp_x11_resize(size: Size<Pixels>, scale_factor: f32) -> (u32, u32) {
     let device = size.to_device_pixels(scale_factor);
-    (device.width.0.max(1) as u32, device.height.0.max(1) as u32)
+    (x11_extent(device.width.0), x11_extent(device.height.0))
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1981,10 +1987,18 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn handle_input(&self, input: PlatformInput) {
-        // The pointer can still leave a blocked window, which has to end its hover.
-        if self.is_blocked() && !matches!(input, PlatformInput::MouseExited(_)) {
-            return;
-        }
+        let input = match input {
+            input if !self.is_blocked() => input,
+            // The pointer and a file drag can still leave a blocked window, which has to end its
+            // hover and the drag.
+            PlatformInput::MouseExited(_)
+            | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => input,
+            // A dialog opened during the drag. The window takes no files, but the drag is over.
+            PlatformInput::FileDrop(FileDropEvent::Submit { .. }) => {
+                PlatformInput::FileDrop(FileDropEvent::Exited)
+            }
+            _ => return,
+        };
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
@@ -2409,8 +2423,8 @@ impl PlatformWindow for X11Window {
             (
                 bounds.origin.x.0,
                 bounds.origin.y.0,
-                bounds.size.width.0.max(1) as u32,
-                bounds.size.height.0.max(1) as u32,
+                x11_extent(bounds.size.width.0),
+                x11_extent(bounds.size.height.0),
                 state.supports_net_moveresize_window && state.is_mapped,
                 state.x_root_window,
                 state.atoms._NET_MOVERESIZE_WINDOW,
@@ -3314,6 +3328,54 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn a_file_drag_ends_in_a_window_that_a_dialog_blocks() {
+        let (window, state) = x11_window();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let events = events.clone();
+            move |input| {
+                if let PlatformInput::FileDrop(event) = input {
+                    events.borrow_mut().push(event);
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        let send = |event| state.handle_input(PlatformInput::FileDrop(event));
+        let position = Point::default();
+        state.add_child(state.x_window + 1);
+
+        send(gpui::FileDropEvent::Pending { position });
+        assert!(events.borrow().is_empty());
+        for event in [
+            gpui::FileDropEvent::Submit { position },
+            gpui::FileDropEvent::Exited,
+            gpui::FileDropEvent::Ended,
+        ] {
+            send(event);
+        }
+        assert!(
+            matches!(
+                events.borrow().as_slice(),
+                [
+                    gpui::FileDropEvent::Exited,
+                    gpui::FileDropEvent::Exited,
+                    gpui::FileDropEvent::Ended
+                ]
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_resize_stays_within_what_the_server_takes() {
+        let sizes = [(70_000., 10.), (65_536., 0.), (65_535., 1.)];
+        let resized =
+            sizes.map(|(width, height)| clamp_x11_resize(size(px(width), px(height)), 1.));
+        assert_eq!(resized, [(65_535, 10), (65_535, 1), (65_535, 1)]);
     }
 
     #[test]

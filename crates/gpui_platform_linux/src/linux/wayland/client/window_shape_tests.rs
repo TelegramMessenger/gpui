@@ -36,6 +36,8 @@ struct Client {
     socket: UnixStream,
     globals: Vec<(&'static str, u32)>,
     requests: Arc<Mutex<Vec<Request>>>,
+    /// Whether the windows that are opened later can be moved by the user.
+    is_movable: bool,
     _receivers: Box<dyn Any>,
     _only_client: MutexGuard<'static, ()>,
 }
@@ -78,6 +80,7 @@ impl Client {
             socket,
             globals,
             requests,
+            is_movable: true,
             _receivers: Box::new((main, power)),
             _only_client: only_client,
         }
@@ -94,7 +97,7 @@ impl Client {
             window_bounds: WindowBounds::Windowed(bounds),
             titlebar: None,
             kind,
-            is_movable: true,
+            is_movable: self.is_movable,
             app_owns_titlebar_drag: false,
             is_resizable: true,
             is_minimizable: true,
@@ -477,4 +480,52 @@ fn a_new_buffer_scale_waits_for_the_buffer_drawn_at_it() {
 
     window.draw(&Scene::default());
     assert_eq!(client.requests(surface, set_buffer_scale), [[2]]);
+}
+
+#[test]
+fn zooming_a_fullscreen_window_leaves_it_unmaximized() {
+    use wayland_protocols::xdg::shell::client::xdg_toplevel;
+
+    let mut client = Client::connect(&[]);
+    let Some(window) = client.open_window(1, WindowKind::Normal, SIZE) else {
+        return;
+    };
+    let surface = client.last_xdg_surface();
+    let toplevel = client.last_request(surface, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+    const FULLSCREEN: u32 = 2;
+    client.emit(
+        toplevel,
+        xdg_toplevel::EVT_CONFIGURE_OPCODE,
+        &[0, 0, 4, FULLSCREEN],
+    );
+    client.emit(surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[1]);
+    assert!(window.is_fullscreen());
+
+    // The compositor would keep this request until the window leaves fullscreen.
+    window.zoom();
+    assert!(
+        client
+            .requests(toplevel, xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE)
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_window_that_cannot_be_moved_does_not_start_a_move() {
+    use wayland_protocols::xdg::shell::client::xdg_toplevel;
+
+    for is_movable in [true, false] {
+        let mut client = Client::connect(&[]);
+        client.is_movable = is_movable;
+        let Some(window) = client.open_window(1, WindowKind::Normal, SIZE) else {
+            return;
+        };
+        let surface = client.last_xdg_surface();
+        let toplevel = client.last_request(surface, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+        client.click(client.last_surface(), 7);
+
+        window.start_window_move();
+        let moves = client.requests(toplevel, xdg_toplevel::REQ_MOVE_OPCODE);
+        assert_eq!(moves.len(), usize::from(is_movable), "{is_movable}");
+    }
 }

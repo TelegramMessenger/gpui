@@ -28,6 +28,8 @@ pub(crate) enum ImeInput {
 impl ImeInput {
     pub(crate) fn dispatch(self, handler: &mut gpui::PlatformInputHandler) {
         match self {
+            // An input method may end an update without text. It must not replace the selection.
+            Self::InsertText(text) if text.is_empty() => Self::DeleteText.dispatch(handler),
             Self::InsertText(text) => handler.replace_text_in_range(None, &text),
             Self::CommitOnPointerPress(text) => handler.commit_text_on_pointer_press(&text),
             Self::SetMarkedText(text, selection) => {
@@ -43,6 +45,12 @@ impl ImeInput {
                     handler.replace_text_in_range(Some(marked), "");
                 }
             }
+            #[cfg(feature = "wayland")]
+            Self::ReplaceSurrounding {
+                before: 0,
+                after: 0,
+                text,
+            } => Self::InsertText(text).dispatch(handler),
             #[cfg(feature = "wayland")]
             Self::ReplaceSurrounding {
                 before,
@@ -731,6 +739,42 @@ pub(super) mod tests {
             _: &mut App,
         ) -> Option<usize> {
             None
+        }
+    }
+
+    #[gpui::test]
+    fn an_empty_commit_ends_the_composition_but_keeps_the_selection(cx: &mut TestAppContext) {
+        let field = TextField::default();
+        let mut handler = cx
+            .add_window(|_, _| Empty)
+            .update(cx, |_, window, cx| {
+                PlatformInputHandler::new(window.to_async(cx), Box::new(field.clone()))
+            })
+            .unwrap();
+        let commits = [
+            || ImeInput::InsertText(String::new()),
+            #[cfg(feature = "wayland")]
+            || ImeInput::ReplaceSurrounding {
+                before: 0,
+                after: 0,
+                text: String::new(),
+            },
+        ];
+        for commit in commits {
+            *field.0.borrow_mut() = State {
+                text: "ABCDE".into(),
+                selected: 1..3,
+                marked: None,
+            };
+            commit().dispatch(&mut handler);
+            assert_eq!(field.0.borrow().text, "ABCDE");
+            assert_eq!(field.0.borrow().selected, 1..3);
+
+            field.0.borrow_mut().selected = 5..5;
+            ImeInput::SetMarkedText("kana".into(), None).dispatch(&mut handler);
+            commit().dispatch(&mut handler);
+            assert_eq!(field.0.borrow().text, "ABCDE");
+            assert_eq!(field.0.borrow().marked, None);
         }
     }
 

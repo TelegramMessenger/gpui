@@ -8,17 +8,25 @@ impl Inner {
         reader: &XContext,
         selection: ClipboardKind,
         targets: &[Atom],
-    ) -> Option<ClipboardItem> {
+    ) -> Result<Option<ClipboardItem>> {
+        let is_silent = std::cell::Cell::new(false);
         let read = |target| {
             let is_offered =
                 self.atom_of(selection) == self.atoms.CLIPBOARD && targets.contains(&target);
+            if !is_offered || is_silent.get() {
+                return None;
+            }
             let deadline = Instant::now() + LONG_TIMEOUT_DUR;
-            is_offered
-                .then(|| self.read_single(reader, selection, target, deadline))?
-                .ok()
-                .filter(|data| data.format == target)
+            let data = self.read_single(reader, selection, target, deadline);
+            // An owner that did not answer in time is not asked again.
+            is_silent.set(data.is_err() && Instant::now() >= deadline);
+            data.ok().filter(|data| data.format == target)
         };
-        self.files_and_text(|target| Some(read(target)?.bytes))
+        let files = self.files_and_text(|target| Some(read(target)?.bytes));
+        if files.is_none() && is_silent.get() {
+            return Err(Error::ContentNotAvailable);
+        }
+        Ok(files)
     }
 
     /// The files that this application copied, and the text that it offers for them.

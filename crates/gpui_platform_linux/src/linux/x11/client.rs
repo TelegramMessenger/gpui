@@ -2131,9 +2131,7 @@ impl X11Client {
             }
             Event::XinputDeviceChanged(event) => {
                 let mut state = self.0.borrow_mut();
-                if let Some(pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
-                    device_changed(event.reason, pointer);
-                }
+                device_changed(&event, &mut state.pointer_device_states);
             }
             Event::XinputGesturePinchBegin(event) => {
                 let window = self.get_window(event.event)?;
@@ -3730,41 +3728,51 @@ fn current_pointer_device_states(
             .iter()
             .filter(|info| is_pointer_device(info.type_))
             .filter_map(|info| {
-                let scroll_data = info
-                    .classes
-                    .iter()
-                    .filter_map(|class| class.data.as_scroll())
-                    .copied()
-                    .rev()
-                    .collect::<Vec<_>>();
                 let old_state = scroll_values_to_preserve.get(&info.deviceid);
-                let old_horizontal = old_state.map(|state| &state.horizontal);
-                let old_vertical = old_state.map(|state| &state.vertical);
-                let horizontal = scroll_data
-                    .iter()
-                    .find(|data| data.scroll_type == xinput::ScrollType::HORIZONTAL)
-                    .map(|data| scroll_data_to_axis_state(data, old_horizontal));
-                let vertical = scroll_data
-                    .iter()
-                    .find(|data| data.scroll_type == xinput::ScrollType::VERTICAL)
-                    .map(|data| scroll_data_to_axis_state(data, old_vertical));
-                if horizontal.is_none() && vertical.is_none() {
-                    None
-                } else {
-                    Some((
-                        info.deviceid,
-                        PointerDeviceState {
-                            horizontal: horizontal.unwrap_or_else(Default::default),
-                            vertical: vertical.unwrap_or_else(Default::default),
-                        },
-                    ))
-                }
+                let state = pointer_device_state(&info.classes, old_state)?;
+                Some((info.deviceid, state))
             }),
     );
     if pointer_device_states.is_empty() {
         log::error!("Found no xinput mouse pointers.");
     }
     Some(pointer_device_states)
+}
+
+/// The scrolling of a pointer device, or `None` if it has no scroll classes. The scroll values of
+/// `old_state` are kept for the axes that still exist.
+fn pointer_device_state(
+    classes: &[xinput::DeviceClass],
+    old_state: Option<&PointerDeviceState>,
+) -> Option<PointerDeviceState> {
+    let scroll_data = classes
+        .iter()
+        .filter_map(|class| class.data.as_scroll())
+        .copied()
+        .rev()
+        .collect::<Vec<_>>();
+    let axis = |scroll_type, old: Option<&ScrollAxisState>| {
+        scroll_data
+            .iter()
+            .find(|data| data.scroll_type == scroll_type)
+            .map(|data| scroll_data_to_axis_state(data, old))
+    };
+    let horizontal = axis(
+        xinput::ScrollType::HORIZONTAL,
+        old_state.map(|state| &state.horizontal),
+    );
+    let vertical = axis(
+        xinput::ScrollType::VERTICAL,
+        old_state.map(|state| &state.vertical),
+    );
+    if horizontal.is_none() && vertical.is_none() {
+        None
+    } else {
+        Some(PointerDeviceState {
+            horizontal: horizontal.unwrap_or_default(),
+            vertical: vertical.unwrap_or_default(),
+        })
+    }
 }
 
 /// Returns true if the device is a pointer device. Does not include pointer device groups.
@@ -3811,9 +3819,21 @@ fn reset_pointer_device_scroll_positions(pointer: &mut PointerDeviceState) {
     pointer.vertical.scroll_value = None;
 }
 
-fn device_changed(reason: xinput::ChangeReason, pointer: &mut PointerDeviceState) {
-    if reason == xinput::ChangeReason::DEVICE_CHANGE {
-        reset_pointer_device_scroll_positions(pointer);
+/// A device that changes itself can scroll differently afterwards: its scroll classes say how.
+fn device_changed(
+    event: &xinput::DeviceChangedEvent,
+    pointer_device_states: &mut BTreeMap<xinput::DeviceId, PointerDeviceState>,
+) {
+    if event.reason != xinput::ChangeReason::DEVICE_CHANGE {
+        return;
+    }
+    match pointer_device_state(&event.classes, None) {
+        Some(pointer) => {
+            pointer_device_states.insert(event.sourceid, pointer);
+        }
+        None => {
+            pointer_device_states.remove(&event.sourceid);
+        }
     }
 }
 
@@ -5042,18 +5062,75 @@ mod tests {
         }
     }
 
+    fn device_changed_event(
+        reason: xinput::ChangeReason,
+        scroll_classes: &[(u16, xinput::ScrollType, i32)],
+    ) -> xinput::DeviceChangedEvent {
+        let class = |&(number, scroll_type, increment)| xinput::DeviceClass {
+            len: 0,
+            sourceid: 2,
+            data: xinput::DeviceClassData::Scroll(xinput::DeviceClassDataScroll {
+                number,
+                scroll_type,
+                flags: xinput::ScrollFlags::default(),
+                increment: xinput::Fp3232 {
+                    integral: increment,
+                    frac: 0,
+                },
+            }),
+        };
+        xinput::DeviceChangedEvent {
+            response_type: 0,
+            extension: 0,
+            sequence: 0,
+            length: 0,
+            event_type: 0,
+            deviceid: 2,
+            time: 0,
+            sourceid: 2,
+            reason,
+            classes: scroll_classes.iter().map(class).collect(),
+        }
+    }
+
     #[test]
     fn switching_between_pointing_devices_keeps_their_scroll_values() {
+        let classes = [
+            (2, xinput::ScrollType::HORIZONTAL, 1),
+            (3, xinput::ScrollType::VERTICAL, 1),
+        ];
         for (reason, scrolls) in [
             (xinput::ChangeReason::SLAVE_SWITCH, true),
             (xinput::ChangeReason::DEVICE_CHANGE, false),
         ] {
-            let mut pointer = scrolling_pointer();
-            get_scroll_delta_and_update_state(&mut pointer, &valuator_motion(3, 7));
-            device_changed(reason, &mut pointer);
-            let delta = get_scroll_delta_and_update_state(&mut pointer, &valuator_motion(3, 8));
+            let mut devices = BTreeMap::from([(2, scrolling_pointer())]);
+            let pointer = devices.get_mut(&2).unwrap();
+            get_scroll_delta_and_update_state(pointer, &valuator_motion(3, 7));
+            device_changed(&device_changed_event(reason, &classes), &mut devices);
+            let pointer = devices.get_mut(&2).unwrap();
+            let delta = get_scroll_delta_and_update_state(pointer, &valuator_motion(3, 8));
             assert_eq!(delta.is_some(), scrolls);
         }
+    }
+
+    #[test]
+    fn a_device_that_changes_its_scroll_classes_scrolls_by_the_new_ones() {
+        let mut devices = BTreeMap::from([(2, scrolling_pointer())]);
+        let changed = device_changed_event(
+            xinput::ChangeReason::DEVICE_CHANGE,
+            &[(5, xinput::ScrollType::VERTICAL, 2)],
+        );
+        device_changed(&changed, &mut devices);
+
+        let pointer = devices.get_mut(&2).unwrap();
+        assert_eq!(pointer.vertical.valuator_number, Some(5));
+        get_scroll_delta_and_update_state(pointer, &valuator_motion(5, 10));
+        let delta = get_scroll_delta_and_update_state(pointer, &valuator_motion(5, 8));
+        assert_eq!(delta.map(|delta| delta.y), Some(SCROLL_LINES));
+
+        let unscrollable = device_changed_event(xinput::ChangeReason::DEVICE_CHANGE, &[]);
+        device_changed(&unscrollable, &mut devices);
+        assert!(devices.is_empty());
     }
 
     #[test]

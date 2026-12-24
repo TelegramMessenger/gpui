@@ -145,6 +145,8 @@ pub(super) struct WaylandWindowState {
     renderer: Option<Renderer<WaylandCpuSurface>>,
     /// Whether the renderer draws text for subpixels in the order blue, green, red.
     is_bgr: bool,
+    /// Whether the user can drag the window by its own titlebar.
+    is_movable: bool,
     bounds: Bounds<Pixels>,
     pending_client_resize: Option<Size<Pixels>>,
     /// Sizes that the app gave the window and the compositor hasn't answered, oldest first.
@@ -814,6 +816,7 @@ impl WaylandWindowState {
             display: None,
             renderer: Some(renderer),
             is_bgr: false,
+            is_movable: options.is_movable,
             bounds,
             pending_client_resize: None,
             unanswered_resizes: Vec::new(),
@@ -2645,6 +2648,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn zoom(&self) {
         let state = self.borrow();
+        // The compositor keeps the request until the window leaves fullscreen.
+        if state.fullscreen {
+            return;
+        }
         if let Some(toplevel) = state.surface_state.toplevel() {
             if !state.maximized {
                 toplevel.set_maximized();
@@ -2840,6 +2847,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_window_move(&self) {
         let state = self.borrow();
+        if !state.is_movable {
+            return;
+        }
         let serial = state.client.get_serial(SerialKind::MousePress);
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel._move(&state.client.seat(), serial.as_raw());
