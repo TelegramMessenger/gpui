@@ -465,6 +465,12 @@ impl WmState {
         }
     }
 
+    /// Whether the size of the window is its own. GNOME maximizes a window that snaps to a side of
+    /// the screen in one direction, and Fluxbox maximizes in one direction after the other.
+    fn is_normal(&self) -> bool {
+        !self.fullscreen && !self.maximized_vertical && !self.maximized_horizontal
+    }
+
     fn is_maximized(&self) -> bool {
         // Iconifying a maximized window adds _NET_WM_STATE_HIDDEN without
         // clearing either maximization atom.
@@ -518,8 +524,10 @@ pub(crate) struct X11WindowState {
     /// The answer to the window manager's last resize, which is due after the next frame.
     sync_counter_after_frame: Option<sync::Int64>,
     bounds: Bounds<Pixels>,
-    /// The last bounds the window had while neither maximized nor fullscreen.
+    /// The last bounds the window had while not maximized in any direction and not fullscreen.
     restore_bounds: Bounds<Pixels>,
+    /// Whether the window got `bounds` while not maximized in any direction and not fullscreen.
+    has_normal_bounds: bool,
     scale_factor: f32,
     /// Taken when the window is dropped. Its GPU objects use the X connection, so they mustn't
     /// outlive the window, which a display mode switch relies on.
@@ -1210,6 +1218,7 @@ impl X11WindowState {
                 colormap: owned_colormap,
                 bounds: bounds.to_pixels(scale_factor),
                 restore_bounds: bounds.to_pixels(scale_factor),
+                has_normal_bounds: true,
                 scale_factor,
                 renderer: Some(renderer),
                 atoms: *atoms,
@@ -2122,9 +2131,13 @@ impl X11WindowStatePtr {
 
             if did_move || is_resize {
                 let wm_state = Self::read_wm_state(wm_state, &state.atoms)?;
-                if !wm_state.fullscreen && !wm_state.is_maximized() {
+                let is_normal = wm_state.is_normal();
+                // Openbox first moves a window that leaves fullscreen, and gives it another size
+                // or maximizes it again after that.
+                if is_normal && (is_resize || state.has_normal_bounds) {
                     state.restore_bounds = state.bounds;
                 }
+                state.has_normal_bounds = is_normal;
             }
 
             let gpu_size = render_extent(geometry)?;

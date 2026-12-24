@@ -6,10 +6,10 @@ use futures::{
     channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
 };
 use gpui::{
-    App, AppContext as _, Application, AsyncApp, Bounds, Context, Decorations,
+    App, AppContext as _, Application, AsyncApp, Bounds, Context, Decorations, DevicePixels,
     InteractiveElement as _, IntoElement, MouseButton, Render, Styled as _, Tiling, Window,
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
-    WindowOptions, div, px, size,
+    WindowOptions, div, point, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -21,8 +21,8 @@ use x11rb::{
     protocol::{
         Event,
         xproto::{
-            AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, EventMask,
-            PropMode, Window as XWindow, WindowClass,
+            AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _,
+            CreateWindowAux, EventMask, PropMode, Window as XWindow, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -75,6 +75,11 @@ fn x_window(window: &Window) -> XWindow {
         handle => panic!("not an X11 window: {handle:?}"),
     }
 }
+
+const MAXIMIZED: [&str; 2] = [
+    "_NET_WM_STATE_MAXIMIZED_VERT",
+    "_NET_WM_STATE_MAXIMIZED_HORZ",
+];
 
 struct WindowManager(RustConnection);
 
@@ -153,6 +158,36 @@ impl WindowManager {
             .unwrap()
             .check()
             .unwrap();
+    }
+
+    /// Gives a window other states and bounds, and waits until it has them.
+    async fn change(
+        &self,
+        window: WindowHandle<Probe>,
+        states: &[&str],
+        bounds: Bounds<i32>,
+        cx: &mut AsyncApp,
+    ) {
+        let id = window.update(cx, |_, window, _| x_window(window)).unwrap();
+        self.set_atoms(id, "_NET_WM_STATE", states);
+        let place = ConfigureWindowAux::new()
+            .x(bounds.origin.x)
+            .y(bounds.origin.y)
+            .width(bounds.size.width as u32)
+            .height(bounds.size.height as u32);
+        self.0
+            .configure_window(id, &place)
+            .unwrap()
+            .check()
+            .unwrap();
+        wait_until(cx, |cx| {
+            let bounds = bounds.map(DevicePixels);
+            let is_done = window.update(cx, |_, window, _| {
+                window.bounds() == bounds.to_pixels(window.scale_factor())
+            });
+            is_done.unwrap()
+        })
+        .await;
     }
 
     fn values(&self, window: XWindow, property: &str) -> Option<Vec<u32>> {
@@ -343,6 +378,43 @@ fn isolated_display_leaves_the_shadow_out_of_restore_bounds() {
             let tiling = Tiling::default();
             wait_for(Seen::Frame(Decorations::Client { tiling }), seen).await;
         }
+    });
+}
+
+// Openbox maximizes a window again when it leaves fullscreen. In between, the window isn't in either
+// state and still has the size of the screen.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_restore_bounds_outlast_fullscreen_of_a_maximized_window() {
+    let _display = DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+    run(WindowManager::connect(), async |manager, window, _, cx| {
+        let normal = window.update(cx, |_, window, _| window.bounds()).unwrap();
+        for (states, y, height) in [
+            (&["_NET_WM_STATE_FULLSCREEN"][..], 0, 768),
+            (&[], 20, 768),
+            (&MAXIMIZED, 20, 748),
+        ] {
+            let bounds = Bounds::new(point(0, y), size(1024, height));
+            manager.change(window, states, bounds, cx).await;
+        }
+        let bounds = window.update(cx, |_, window, _| window.window_bounds());
+        assert_eq!(bounds.unwrap(), WindowBounds::Maximized(normal));
+    });
+}
+
+// GNOME reports a window that snaps to a side of the screen as maximized in one direction.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_restore_bounds_outlast_a_snap_to_a_side() {
+    let _display = DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+    run(WindowManager::connect(), async |manager, window, _, cx| {
+        let normal = window.update(cx, |_, window, _| window.bounds()).unwrap();
+        let half = Bounds::new(point(0, 0), size(512, 768));
+        manager.change(window, &MAXIMIZED[..1], half, cx).await;
+        let whole = Bounds::new(point(0, 0), size(1024, 768));
+        manager.change(window, &MAXIMIZED, whole, cx).await;
+        let bounds = window.update(cx, |_, window, _| window.window_bounds());
+        assert_eq!(bounds.unwrap(), WindowBounds::Maximized(normal));
     });
 }
 

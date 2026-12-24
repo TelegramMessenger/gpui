@@ -45,6 +45,12 @@ impl CpuRenderer {
         self.forget();
     }
 
+    /// Sets whether the window lets what is behind it through where a scene draws nothing.
+    pub fn update_transparency(&mut self, transparent: bool) {
+        self.background = if transparent { 0 } else { 0xff00_0000 };
+        self.forget();
+    }
+
     /// Makes the next frames draw everything, because the contents of the caller's memory are
     /// unknown.
     pub fn forget(&mut self) {
@@ -205,7 +211,7 @@ mod tests {
     use gpui::{
         AtlasKey, AtlasTile, Background, ColorSpace, DevicePixels, FontId, GlyphId, Hsla, ImageId,
         Pixels, PlatformAtlas as _, Point, PolychromeSprite, Primitive, Quad, RenderGlyphParams,
-        RenderImageParams, SubpixelSprite, TransformationMatrix, linear_color_stop,
+        RenderImageParams, Shadow, SubpixelSprite, TransformationMatrix, linear_color_stop,
         linear_gradient, point, size,
     };
 
@@ -692,6 +698,42 @@ mod tests {
         assert_eq!(pixels[SIDE * SIDE - 1], 0xffff_ffff);
         let inside = pixels.iter().filter(|pixel| **pixel != 0).count();
         assert!(inside.abs_diff(SIDE * SIDE / 2) < 3 * SIDE, "{inside}");
+    }
+
+    /// The shadow of a circle that an app zooms in on is as large as the circle.
+    #[test]
+    fn a_huge_blurred_shadow_does_not_hold_up_the_frame() {
+        let (send, frame) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // The edge of the circle runs through the window from corner to corner.
+            let (radius, middle) = (30_000.0, SIDE as f32 / 2.0);
+            let origin = middle - radius * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+            let bounds = square(origin, origin, 2.0 * radius);
+            let window = square(0.0, 0.0, SIDE as f32);
+            let shadow = scene([Primitive::from(Shadow {
+                order: 0,
+                blur_radius: 8.0.into(),
+                bounds: window,
+                corner_radii: Default::default(),
+                content_mask: ContentMask { bounds: window },
+                color: gpui::white(),
+                shape_bounds: bounds,
+                shape_corner_radii: gpui::Corners::all(radius.into()),
+                inset: false.into(),
+                #[cfg(gpui_corner_curve)]
+                corner_curve: Default::default(),
+                pad: 0,
+            })]);
+            let mut pixels = vec![0; SIDE * SIDE];
+            CpuRenderer::default().draw(&shadow, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+            send.send(pixels)
+        });
+        let time = std::time::Duration::from_secs(30);
+        let pixels = frame.recv_timeout(time).expect("the frame takes too long");
+        assert_eq!(pixels[0], 0);
+        assert_eq!(pixels[SIDE * SIDE - 1], 0xffff_ffff);
+        let strength = pixels[(SIDE + 1) * SIDE / 2] >> 24;
+        assert!(strength.abs_diff(128) < 16, "{strength} on the edge");
     }
 
     #[test]

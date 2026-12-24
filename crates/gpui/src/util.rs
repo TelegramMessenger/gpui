@@ -172,9 +172,13 @@ pub(crate) fn round_half_toward_zero_f64(value: f64) -> f64 {
     }
 }
 
+/// Rounds to the nearest device pixel with 0.5 ties toward zero. Content that scrolls by whole
+/// device pixels adds a float error to an edge at a tie, so a tie is recognized within
+/// [`DEVICE_PIXEL_TOLERANCE`].
 #[inline]
 pub(crate) fn round_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
-    round_half_toward_zero(logical * scale_factor)
+    let device = logical * scale_factor;
+    round_half_toward_zero((device.abs() - DEVICE_PIXEL_TOLERANCE).copysign(device))
 }
 
 #[inline]

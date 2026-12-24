@@ -731,7 +731,7 @@ impl Outline {
 
     fn cubic_to(&mut self, to: Point<f32>, ctrl1: Point<f32>, ctrl2: Point<f32>) {
         /// Maximum error, in logical pixels.
-        const TOLERANCE: f32 = 0.25;
+        const TOLERANCE: f32 = 0.05;
         if !self.accepts(&[to, ctrl1, ctrl2]) {
             return;
         }
@@ -981,6 +981,36 @@ mod tests {
                     assert!(extent > radius_x * 0.99, "extent {extent}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn cubic_curves_stay_on_their_circle() {
+        // Vector graphics draw a circle as four cubic curves.
+        const HANDLE: f32 = 0.552_284_8;
+        for radius in [4.0f32, 10.0, 24.0, 100.0, 1000.0] {
+            let at = |x: f32, y: f32| point(px(x * radius), px(y * radius));
+            let mut builder = PathBuilder::fill();
+            builder.move_to(at(1., 0.));
+            for (x, y) in [(1.0f32, 0.0f32), (0., 1.), (-1., 0.), (0., -1.)] {
+                let (to_x, to_y) = (-y, x);
+                builder.cubic_bezier_to(
+                    at(to_x, to_y),
+                    at(x + to_x * HANDLE, y + to_y * HANDLE),
+                    at(to_x + x * HANDLE, to_y + y * HANDLE),
+                );
+            }
+
+            let farthest = outline_points(builder)
+                .into_iter()
+                .map(|p| (p.x.hypot(p.y) - radius).abs())
+                .fold(0.0, f32::max);
+            // The cubic curves are up to 0.03% of the radius off the circle themselves.
+            let limit = 0.05 + 0.0003 * radius;
+            assert!(
+                farthest < limit,
+                "radius {radius}: {farthest} off the circle"
+            );
         }
     }
 

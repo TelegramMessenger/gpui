@@ -2113,17 +2113,15 @@ fn key_name_of_character(character: char) -> Option<String> {
 fn is_letter_of_another_key(state: &State, keycode: Keycode, letter: u8) -> bool {
     let keymap = state.get_keymap();
     let layout = state.key_get_layout(keycode);
-    let types_letter = |keycode| {
-        (0..=1).any(|level| {
-            let keysyms = keymap.key_get_syms_by_level(keycode, layout, level);
-            matches!(keysyms, [keysym] if keysym.key_char().is_some_and(|character| {
-                character.eq_ignore_ascii_case(&char::from(letter))
-            }))
-        })
+    let types_letter = |keycode, level| {
+        let keysyms = keymap.key_get_syms_by_level(keycode, layout, level);
+        matches!(keysyms, [keysym] if keysym.key_char().is_some_and(|character| {
+            character.eq_ignore_ascii_case(&char::from(letter))
+        }))
     };
     layout != xkb::LAYOUT_INVALID
-        && !types_letter(keycode)
-        && (24..=61).map(Keycode::new).any(types_letter)
+        && !(0..=1).any(|level| types_letter(keycode, level))
+        && (24..=61).any(|other| types_letter(Keycode::new(other), 0))
 }
 
 /// Whether this is a digit that the keymap gives no other character for shift.
@@ -3087,6 +3085,9 @@ mod tests {
             ("ru", "", 0, &[("AD02", "w"), ("AB03", "c")]),
             // The other key types `I` with Shift, so both of them are that letter.
             ("tr", "", 0, &[("AD08", "i"), ("AC11", "i")]),
+            // Another key types `x` only with Shift, so the shortcut would have no key.
+            ("iq", "ku_ara", 0, &[("AB02", "x")]),
+            ("la", "stea", 0, &[("AB02", "x")]),
         ] {
             let keymap = xkb::Keymap::new_from_names(
                 &context,

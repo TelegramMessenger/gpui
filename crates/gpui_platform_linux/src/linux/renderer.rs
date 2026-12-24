@@ -144,7 +144,9 @@ impl<S: CpuSurface> CpuWindow<S> {
         if (size, transparent) != (self.size, self.transparent) {
             self.size = size;
             self.transparent = transparent;
-            self.renderer.forget();
+            // X11 compositors blend windows that have an alpha channel, so the pixels that an
+            // opaque window doesn't draw have to be opaque too.
+            self.renderer.update_transparency(transparent);
             self.surface.configure(size, transparent);
         }
     }
@@ -425,6 +427,52 @@ mod tests {
             assert!(failed.is_err());
             assert_eq!(context.decided.get(), None);
         }
+    }
+
+    /// Memory that nobody shows.
+    #[derive(Default)]
+    struct TestSurface {
+        width: usize,
+        pixels: Vec<u32>,
+    }
+
+    impl CpuSurface for TestSurface {
+        fn configure(&mut self, size: Size<DevicePixels>, _transparent: bool) {
+            self.width = size.width.into();
+            self.pixels = vec![0; self.width * usize::from(size.height)];
+        }
+
+        fn draw(&mut self, renderer: &mut CpuRenderer, scene: &Scene) -> anyhow::Result<bool> {
+            let height = self.pixels.len() / self.width;
+            let canvas = gpui_renderer_cpu::Canvas::new(&mut self.pixels, self.width, height);
+            renderer.draw(scene, canvas, 1);
+            Ok(true)
+        }
+
+        fn is_intact(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn an_opaque_window_hides_what_is_behind_it_without_a_gpu() {
+        let mut window = Renderer::Cpu(CpuWindow {
+            renderer: CpuRenderer::default(),
+            surface: TestSurface::default(),
+            size: Size::default(),
+            transparent: false,
+        });
+        let mut empty = Scene::default();
+        empty.finish();
+        let mut pixels = |transparent, side| {
+            window.update_drawable_size(gpui::size(DevicePixels(side), DevicePixels(side)));
+            window.update_transparency(transparent);
+            assert!(window.draw(&empty));
+            window.cpu_surface().unwrap().pixels.clone()
+        };
+        assert_eq!(pixels(false, 2), [0xff00_0000; 4]);
+        assert_eq!(pixels(true, 2), [0; 4]);
+        assert_eq!(pixels(false, 3), [0xff00_0000; 9]);
     }
 
     #[test]

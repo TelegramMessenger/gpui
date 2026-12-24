@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     Bounds, ContentMask, DecorationRun, Hsla, LineLayout, Pixels, PlacedLine, Point, Result,
-    ScaledPixels, TextAlign, WrapBoundary, util::round_half_toward_zero,
+    ScaledPixels, TextAlign, WrapBoundary, util::round_to_device_pixel,
 };
 use std::sync::{Arc, Weak};
 
@@ -179,7 +179,7 @@ impl PaintedLine {
         let distance = |row: usize| {
             let [last, now] = [self.inputs.origin.y, inputs.origin.y].map(|y| {
                 let baseline = y + inputs.line_height * row + baseline_offset;
-                round_half_toward_zero(baseline.0 * scale_factor)
+                round_to_device_pixel(baseline.0, scale_factor)
             });
             ScaledPixels(now - last)
         };
@@ -615,6 +615,37 @@ mod tests {
         assert_eq!(scroll(0.25, 0.), (5, 5));
         assert_eq!(scroll(0.25, 30.), (5, 6));
         assert_eq!(scroll(0., -40.), (4, 5));
+        cx.quit();
+    }
+
+    #[gpui::test]
+    fn copied_lines_at_half_a_device_pixel_are_where_they_would_be_painted(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut cx, page) = open_page(cx);
+        cx.simulate_scale_factor_change(1.5);
+        for step in 0..20 {
+            let top = px(20. + step as f32 * 0.5);
+            let scroll = |scrolled: i32, cx: &mut VisualTestContext| {
+                let line = Line {
+                    origin: point(px(10.), top - px(scrolled as f32 / 1.5)),
+                    ..Line::default()
+                };
+                page.update(cx, |page, _| page.lines = vec![line]);
+                let (copied, count) = repaint(&page, cx);
+                (copied == count, picture(cx))
+            };
+            for scrolled in 1..=20 {
+                scroll(0, &mut cx);
+                let (is_copied, copied) = scroll(scrolled, &mut cx);
+                assert!(is_copied, "top={top:?}, scrolled={scrolled}");
+                forget_lines(&mut cx);
+                assert!(
+                    copied == scroll(scrolled, &mut cx).1,
+                    "top={top:?}, scrolled={scrolled}"
+                );
+            }
+        }
         cx.quit();
     }
 

@@ -71,6 +71,7 @@ impl WaylandWindow {
             visibility: WindowVisibility::Visible,
             tiling: Tiling::default(),
             window_bounds: bounds,
+            was_untiled: false,
             client,
             handle: WindowHandle::<Empty>::new(WindowId::from(id)).into(),
             active: false,
@@ -430,6 +431,32 @@ fn a_configure_that_changes_nothing_draws_no_frame() {
         send_toplevel_configure(&window, width, 600, states, serial);
         assert!(redraws(), "configure {serial}");
     }
+}
+
+#[test]
+fn a_tiled_window_keeps_the_size_to_restore() {
+    use xdg_toplevel::State::{
+        Fullscreen, Maximized, TiledBottom, TiledLeft, TiledRight, TiledTop,
+    };
+
+    let client = TestClient::connect();
+    let restored = |window: &WaylandWindow| window.window_bounds().get_bounds().size;
+    let window = client.open_window();
+    send_toplevel_configure(&window, 800, 600, &[], 1);
+    let half = [TiledTop, TiledLeft, TiledBottom];
+    for (serial, state) in [(2, Maximized), (4, Fullscreen)] {
+        send_toplevel_configure(&window, 960, 1080, &half, serial);
+        assert_eq!(restored(&window), size(px(960.), px(1080.)));
+        send_toplevel_configure(&window, 1920, 1080, &[state], serial + 1);
+        assert_eq!(restored(&window), size(px(800.), px(600.)), "{state:?}");
+    }
+
+    // A tiling compositor never gives the window a size of its own.
+    let window = client.open_window();
+    let tiled = [TiledTop, TiledLeft, TiledRight, TiledBottom];
+    send_toplevel_configure(&window, 960, 1080, &tiled, 1);
+    send_toplevel_configure(&window, 1920, 1080, &[Fullscreen], 2);
+    assert_eq!(restored(&window), size(px(960.), px(1080.)));
 }
 
 #[test]

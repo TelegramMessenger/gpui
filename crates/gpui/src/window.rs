@@ -2007,7 +2007,7 @@ impl WindowGlyphCache {
                 last_origin_y
             } else {
                 last_raw_y = origin.y.0;
-                last_origin_y = ScaledPixels(round_half_toward_zero(origin.y.0 * scale_factor));
+                last_origin_y = ScaledPixels(round_to_device_pixel(origin.y.0, scale_factor));
                 last_origin_y
             };
             let origin = Point::new(origin_x, origin_y);
@@ -7068,13 +7068,23 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
+        // Shadows are measured from the snapped edges, so they are as wide on opposite sides of
+        // the element's background. An element that snaps to nothing still casts its shadow.
+        let mut element_bounds = self.snap_bounds(bounds);
+        if element_bounds.is_empty() {
+            element_bounds = self.cover_bounds(bounds);
+        }
+        let snapped_bounds = element_bounds.map(|value| px(value.0 / scale_factor));
+        let corner_radii = self
+            .snap_corner_radii(corner_radii, bounds.size, element_bounds.size)
+            .map(|radius| px(radius.0 / scale_factor));
         for shadow in shadows {
             let color = shadow.color.opacity(opacity);
             if shadow.inset || color.is_transparent() {
                 continue;
             }
             let shape_bounds =
-                self.cover_bounds((bounds + shadow.offset).dilate(shadow.spread_radius));
+                self.cover_bounds((snapped_bounds + shadow.offset).dilate(shadow.spread_radius));
             if shape_bounds.is_empty() {
                 continue;
             }
@@ -7638,8 +7648,7 @@ impl Window {
         }
 
         let scale_factor = self.scale_factor;
-        let glyph_origin = origin.scale(scale_factor);
-        let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
+        let integer_origin = origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor)));
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
@@ -12998,6 +13007,50 @@ mod tests {
     }
 
     #[gpui::test]
+    fn boxes_and_glyphs_scroll_by_whole_device_pixels(cx: &mut TestAppContext) {
+        use crate::{FontId, GlyphId, text_system::font_resolution_tests::CountingTextSystem};
+        use std::sync::Arc;
+
+        let mut cx = cx
+            .new_app_builder()
+            .with_text_system(Arc::new(CountingTextSystem::new(1)))
+            .build();
+        test_paint_at_scales(&mut cx, |window| {
+            let scale = window.scale_factor();
+            for step in 0..100 {
+                let top = px(20. + step as f32 * 0.5);
+                let mut paint = |scrolled: f32| {
+                    let origin = point(px(8.), top - px(scrolled / scale));
+                    let bounds = Bounds::new(origin, size(px(20.), px(21.)));
+                    window.clear_painted_scene();
+                    window.paint_quad(crate::fill(bounds, crate::black()));
+                    window
+                        .paint_glyph(origin, FontId(1), GlyphId(42), px(14.), crate::black())
+                        .unwrap();
+                    window
+                        .paint_emoji(origin, FontId(1), GlyphId(43), px(14.))
+                        .unwrap();
+                    let scene = window.flatten_painted_scene();
+                    let quad = scene.quads[0].bounds;
+                    let glyph = scene.monochrome_sprites[0].bounds;
+                    let emoji = scene.polychrome_sprites[0].bounds;
+                    [quad.top(), quad.bottom(), glyph.top(), emoji.top()]
+                        .map(|edge| edge.0 + scrolled)
+                };
+                let still = paint(0.);
+                for scrolled in (1..=20).map(|pixels| pixels as f32) {
+                    assert_eq!(
+                        paint(scrolled),
+                        still,
+                        "scale={scale}, top={top:?}, scrolled={scrolled}"
+                    );
+                }
+            }
+        });
+        cx.quit();
+    }
+
+    #[gpui::test]
     fn corner_curve_applies_inside_its_scope(cx: &mut TestAppContext) {
         use crate::CornerCurve;
 
@@ -17687,6 +17740,48 @@ mod tests {
                 [ScaledPixels(scale.floor()); 4],
                 "scale={scale}"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn test_drop_shadow_is_as_wide_on_opposite_sides_of_its_background(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            for origin in [point(px(10.6), px(20.6)), point(px(-10.3), px(20.4))] {
+                let bounds = Bounds::new(origin, size(px(17.1), px(17.1)));
+                let corner_radii = Corners::all(px(8.55));
+                let shadow =
+                    crate::BoxShadow::new(px(0.), px(0.), crate::red()).spread_radius(px(1.));
+                window.clear_painted_scene();
+                window.paint_drop_shadows(bounds, corner_radii, &[shadow]);
+                window.paint_quad(crate::fill(bounds, crate::blue()).corner_radii(corner_radii));
+
+                let scene = window.flatten_painted_scene();
+                let background = scene.quads.last().unwrap();
+                let shadow = &scene.shadows[0];
+                let ring_widths = [
+                    background.bounds.left() - shadow.shape_bounds.left(),
+                    background.bounds.top() - shadow.shape_bounds.top(),
+                    shadow.shape_bounds.right() - background.bounds.right(),
+                    shadow.shape_bounds.bottom() - background.bounds.bottom(),
+                ];
+                assert_eq!(
+                    ring_widths,
+                    [ScaledPixels(scale.ceil()); 4],
+                    "scale={scale}, bounds={bounds:?}"
+                );
+                assert!(
+                    shadow.shape_corner_radii.top_left <= shadow.shape_bounds.size.width / 2.,
+                    "scale={scale}, bounds={bounds:?}"
+                );
+            }
+
+            // A line that rounds to nothing still casts its shadow.
+            let line = Bounds::new(point(px(10.1), px(20.)), size(px(0.1), px(17.)));
+            let shadow = crate::BoxShadow::new(px(0.), px(0.), crate::red()).blur_radius(px(4.));
+            window.clear_painted_scene();
+            window.paint_drop_shadows(line, Corners::default(), &[shadow]);
+            assert_eq!(window.flatten_painted_scene().shadows.len(), 1);
         });
     }
 

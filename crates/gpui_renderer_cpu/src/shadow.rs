@@ -174,6 +174,10 @@ struct BlurredCorner {
     bent: Vec<u16>,
 }
 
+/// A bend with more columns than this keeps no strengths. They would take megabytes for each
+/// corner, or gigabytes if an app zooms in, and most of such a bend is outside the window.
+const MAX_KEPT_COLUMNS: i32 = 1024;
+
 /// Everything that the strengths around a corner depend on.
 #[derive(Clone, Copy)]
 struct BlurredCornerShape {
@@ -314,6 +318,15 @@ impl BlurredCorner {
         let reach = 2.5 / shape.inverse_scale;
         let inner = (reach.min(0.5 * shape.min_edge) - shape.radius).max(0.0) as i32 + 2;
         let outer = (shape.radius + reach) as i32 + 1;
+        if outer > MAX_KEPT_COLUMNS {
+            return Self {
+                shape,
+                inner,
+                outer,
+                straight: Vec::new(),
+                bent: Vec::new(),
+            };
+        }
         let bent = if shape.exponent == 2.0 {
             let squares = |offset: f32| {
                 (0..outer).map(move |pixel| {
@@ -359,22 +372,29 @@ impl BlurredCorner {
         }
         let [offset_x, offset_y] = self.shape.offset;
         let distance = offset_y + row as f32;
-        // The columns where the strength changes.
-        let (start, changing) = if row >= 0 {
-            let columns = self.outer as usize;
-            (0, &self.bent[row as usize * columns..][..columns])
+        // The first column where the strength changes. It does until `outer`.
+        let start = if row >= 0 {
+            0
         } else {
-            let start = (floor(distance - offset_x) + 1).max(-self.inner);
-            (start, &self.straight[(start + self.inner) as usize..])
+            (floor(distance - offset_x) + 1).max(-self.inner)
         };
         let alike = ((start - column).max(0) as usize).min(strengths.len());
         let (same, rest) = strengths.split_at_mut(alike);
         same.fill(self.shape.strength(distance));
-        let skipped = (column - start).max(0) as usize;
-        let changing = changing.get(skipped..).unwrap_or_default();
-        let (inside, outside) = rest.split_at_mut(changing.len().min(rest.len()));
-        inside.copy_from_slice(&changing[..inside.len()]);
+        let first = column.max(start);
+        let changing = (self.outer - first).max(0) as usize;
+        let (inside, outside) = rest.split_at_mut(changing.min(rest.len()));
         outside.fill(0);
+        if self.straight.is_empty() {
+            self.shape.compute_row(row, first, inside);
+        } else if !inside.is_empty() {
+            let kept = if row >= 0 {
+                &self.bent[(row * self.outer + first) as usize..]
+            } else {
+                &self.straight[(first + self.inner) as usize..]
+            };
+            inside.copy_from_slice(&kept[..inside.len()]);
+        }
         alike
     }
 }
@@ -402,6 +422,33 @@ impl BlurredCornerShape {
         .map(f32::to_bits)
     }
 
+    /// Writes the strengths of a row from `column` on, like the ones that a corner keeps.
+    fn compute_row(&self, row: i32, column: i32, strengths: &mut [u16]) {
+        let [offset_x, offset_y] = self.offset;
+        let columns = (column..).map(|column| offset_x + column as f32);
+        let strengths = strengths.iter_mut().zip(columns);
+        if row < 0 {
+            for (strength, across) in strengths {
+                *strength = self.strength(across);
+            }
+            return;
+        }
+        let down = offset_y + row as f32;
+        if self.exponent == 2.0 {
+            let down = down * down;
+            for (strength, across) in strengths {
+                *strength = self.strength((across * across + down).sqrt());
+            }
+        } else {
+            let down = down.powf(self.exponent);
+            let inv_exponent = 1.0 / self.exponent;
+            for (strength, across) in strengths {
+                let sum = across.powf(self.exponent) + down;
+                *strength = self.strength(sum.powf(inv_exponent));
+            }
+        }
+    }
+
     /// The strength at a distance from the lines where the corner begins to bend.
     fn strength(&self, distance: f32) -> u16 {
         // No pixel is further inside than the middle of the box.
@@ -419,4 +466,43 @@ fn erf(x: f32) -> f32 {
     let square = x * x;
     let y = x + (0.24295 + (0.03395 + 0.0104 * square) * square) * (x * square);
     y / (1.0 + y * y).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computed_strengths_match_the_kept_ones() {
+        for exponent in [2.0, 2.7] {
+            let corner = BlurredCorner::new(BlurredCornerShape {
+                radius: 40.0,
+                exponent,
+                peak: 0.5,
+                inverse_scale: 0.1,
+                min_edge: 90.0,
+                offset: [0.25, 0.75],
+            });
+            let computing = BlurredCorner {
+                straight: Vec::new(),
+                bent: Vec::new(),
+                ..corner
+            };
+            let outer = corner.outer;
+            assert_eq!(corner.bent.len(), (outer * outer) as usize);
+            for row in -50..outer + 2 {
+                for column in [-60, -3, 0, 7, outer - 1, outer + 5] {
+                    let write = |corner: &BlurredCorner| {
+                        let mut strengths = [1; 160];
+                        let alike = corner.write_row(row, column, &mut strengths);
+                        (alike, strengths)
+                    };
+                    assert!(
+                        write(&computing) == write(&corner),
+                        "row {row} from column {column} differs with exponent {exponent}"
+                    );
+                }
+            }
+        }
+    }
 }
