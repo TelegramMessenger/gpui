@@ -111,6 +111,18 @@ struct InProgressConfigure {
     tiling: Tiling,
 }
 
+fn clamp_wayland_min_size(size: Size<Pixels>) -> (i32, i32) {
+    let clamp = |value: Pixels| {
+        let value = f32::from(value);
+        if value.is_finite() && value > 0.0 {
+            value as i32
+        } else {
+            0
+        }
+    };
+    (clamp(size.width), clamp(size.height))
+}
+
 pub(super) struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
     parent: Option<WaylandWindowStatePtr>,
@@ -325,7 +337,8 @@ impl WaylandSurfaceState {
         };
 
         if let Some(size) = params.window_min_size {
-            toplevel.set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            let (width, height) = clamp_wayland_min_size(size);
+            toplevel.set_min_size(width, height);
         }
 
         // Attempt to set up window decorations based on the requested configuration
@@ -3064,6 +3077,16 @@ mod test_window;
 #[cfg(test)]
 mod toplevel_size_tests {
     use super::*;
+
+    #[test]
+    fn clamps_min_size_non_negative() {
+        assert_eq!(clamp_wayland_min_size(size(px(-10.0), px(-1.0))), (0, 0));
+        assert_eq!(
+            clamp_wayland_min_size(size(px(f32::NAN), px(f32::NEG_INFINITY))),
+            (0, 0)
+        );
+        assert_eq!(clamp_wayland_min_size(size(px(320.0), px(240.0))), (320, 240));
+    }
 
     #[test]
     fn first_unmaximize_configure_prefers_compositor_geometry() {

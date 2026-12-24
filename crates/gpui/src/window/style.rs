@@ -42,6 +42,17 @@ impl Style {
             window.paint_quad(crate::outline(bounds, crate::red(), BorderStyle::default()));
         }
 
+        if self.background.is_none() && self.box_shadow.is_empty() && self.border_color.is_none() {
+            #[cfg(debug_assertions)]
+            let keep_debug_below = self.debug_below;
+            #[cfg(not(debug_assertions))]
+            let keep_debug_below = false;
+            if !keep_debug_below {
+                continuation(window, cx);
+                return;
+            }
+        }
+
         let rem_size = window.rem_size();
         let corner_radii = self
             .corner_radii

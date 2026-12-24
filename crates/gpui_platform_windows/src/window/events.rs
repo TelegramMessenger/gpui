@@ -1248,9 +1248,14 @@ impl WindowsWindowInner {
         self.resources
             .executor
             .spawn(async move {
+                if this.destroyed.get() {
+                    return;
+                }
                 if let Some(mut callback) = this.state.callbacks.display_changed.take() {
                     callback();
-                    this.state.callbacks.display_changed.set(Some(callback));
+                    if !this.destroyed.get() {
+                        this.state.callbacks.display_changed.set(Some(callback));
+                    }
                 }
             })
             .detach();
@@ -1657,6 +1662,9 @@ impl WindowsWindowInner {
         self.resources
             .executor
             .spawn(async move {
+                if this.destroyed.get() {
+                    return;
+                }
                 let visibility = this.visibility();
                 if this.state.last_visibility.get() == Some(visibility) {
                     return;
@@ -1664,7 +1672,9 @@ impl WindowsWindowInner {
                 this.state.last_visibility.set(Some(visibility));
                 if let Some(mut callback) = this.state.callbacks.visibility_change.take() {
                     callback(visibility);
-                    this.state.callbacks.visibility_change.set(Some(callback));
+                    if !this.destroyed.get() {
+                        this.state.callbacks.visibility_change.set(Some(callback));
+                    }
                 }
             })
             .detach();

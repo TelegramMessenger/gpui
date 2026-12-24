@@ -72,6 +72,8 @@ mod text_system;
 mod transformation;
 mod util;
 mod view;
+#[cfg(test)]
+mod quad_insert_tests;
 mod window;
 
 #[cfg(feature = "profiler")]

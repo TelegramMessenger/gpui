@@ -6933,11 +6933,20 @@ impl Window {
             return;
         }
 
-        let is_rectangle =
-            quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
-        if has_background && is_rectangle {
-            self.rendered_frame.insert_primitive(quad);
-            return;
+        if has_background && !has_border {
+            let is_solid_opaque = quad.background.tag == crate::color::BackgroundTag::Solid
+                && quad.background.solid.a >= 1.0;
+            if quad.corner_radii == Corners::default()
+                || !is_solid_opaque
+                || quad.bounds.size.width.0 < 65.5
+                || quad.bounds.size.height.0 < 65.5
+            {
+                self.rendered_frame.insert_primitive(Quad {
+                    border_widths: Edges::default(),
+                    ..quad
+                });
+                return;
+            }
         }
 
         let plain_border = quad.corner_radii == Corners::default()
@@ -7884,8 +7893,10 @@ impl Window {
             .unwrap()
             .layout_bounds(layout_id, scale_factor)
             .map(Into::into);
-        let snapped_offset = self.pixel_snap_point(self.element_offset());
-        bounds.origin += snapped_offset;
+        if !self.element_offset_stack.is_empty() {
+            let snapped_offset = self.pixel_snap_point(self.element_offset());
+            bounds.origin += snapped_offset;
+        }
         bounds
     }
 

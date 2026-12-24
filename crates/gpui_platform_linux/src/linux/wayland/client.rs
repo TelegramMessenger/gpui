@@ -174,8 +174,8 @@ fn set_ime_cursor_rectangle(
     text_input.set_ime_cursor_rectangle(
         cursor_rectangle.x,
         cursor_rectangle.y,
-        cursor_rectangle.width,
-        cursor_rectangle.height,
+        cursor_rectangle.width.max(0),
+        cursor_rectangle.height.max(0),
     );
 }
 
@@ -6628,6 +6628,21 @@ mod tests {
 
         assert_eq!(text_input.commit_count.get(), 1);
         assert_eq!(text_input.cursor_rectangles.borrow().len(), 1);
+    }
+
+    #[test]
+    fn clamps_negative_ime_cursor_rectangle_dimensions() {
+        let text_input = FakeImeCursorRectangleSink::default();
+        let mut last_ime_cursor_rectangle = None;
+        let bounds = Bounds::new(point(px(12.0), px(24.0)), size(px(-5.0), px(-10.0)));
+
+        update_ime_cursor_rectangle(&text_input, &mut last_ime_cursor_rectangle, bounds);
+
+        assert_eq!(
+            text_input.cursor_rectangles.borrow().as_slice(),
+            &[(12, 24, 0, 0)]
+        );
+        assert_eq!(text_input.commit_count.get(), 1);
     }
 
     #[test]
