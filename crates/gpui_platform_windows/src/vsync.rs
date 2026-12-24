@@ -102,15 +102,13 @@ fn get_dwm_interval() -> Result<Duration> {
 fn refresh_interval(timing: &DWM_TIMING_INFO, frequency: u64) -> Duration {
     // DWM has reported a qpcRefreshPeriod of 60 ticks. In that case use the
     // refresh rate in frames per second, inverted to seconds per frame.
-    let qpc_interval = retrieve_duration(timing.qpcRefreshPeriod, frequency);
-    let rate_interval = retrieve_duration(
-        timing.rateRefresh.uiDenominator.into(),
-        timing.rateRefresh.uiNumerator.into(),
-    );
-
-    qpc_interval
-        .filter(|qpc| rate_interval.is_none_or(|rate| *qpc >= rate / 2))
-        .or(rate_interval)
+    retrieve_duration(timing.qpcRefreshPeriod, frequency)
+        .or_else(|| {
+            retrieve_duration(
+                timing.rateRefresh.uiDenominator.into(),
+                timing.rateRefresh.uiNumerator.into(),
+            )
+        })
         .unwrap_or(DEFAULT_VSYNC_INTERVAL)
 }
 
@@ -179,24 +177,6 @@ mod tests {
                 Duration::from_nanos(16_683_333)
             );
         }
-    }
-
-    #[test]
-    fn qpc_period_improbably_short_for_refresh_rate_uses_rate_refresh() {
-        let expected = retrieve_duration(1, 60).unwrap();
-        assert_eq!(
-            refresh_interval(&timing(20_000, 60, 1), 10_000_000),
-            expected
-        );
-    }
-
-    #[test]
-    fn qpc_period_at_refresh_rate_boundary_keeps_qpc_priority() {
-        let qpc = retrieve_duration(83_334, 10_000_000).unwrap();
-        assert_eq!(refresh_interval(&timing(83_334, 60, 1), 10_000_000), qpc);
-
-        let qpc = retrieve_duration(240_000, 14_400_000).unwrap();
-        assert_eq!(refresh_interval(&timing(240_000, 0, 0), 14_400_000), qpc);
     }
 
     #[test]
