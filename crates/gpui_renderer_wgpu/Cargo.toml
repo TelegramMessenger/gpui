@@ -22,7 +22,7 @@ doctest = false
 default = []
 bench-support = ["gpui/bench-support", "headless-renderer"]
 font-kit = ["dep:font-kit"]
-fontconfig = ["dep:font-kit", "font-kit?/source"]
+fontconfig = ["dep:font-kit", "dep:yeslogic-fontconfig-sys"]
 test-support = ["gpui/test-support", "headless-renderer"]
 # A renderer that draws scenes into an offscreen texture and reads them back.
 headless-renderer = ["gpui/headless-renderer"]
@@ -57,6 +57,9 @@ wgpu = { workspace = true, features = ["std", "metal", "gles", "vulkan", "wgsl",
 
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
 wgpu = { workspace = true, default-features = true }
+
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+yeslogic-fontconfig-sys = { workspace = true, optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys.workspace = true

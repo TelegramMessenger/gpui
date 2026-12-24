@@ -167,6 +167,7 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gd
 windows-core = "0.62"
 windows-registry = "0.6.0"
 xkbcommon = { version = "0.9", default-features = false }
+yeslogic-fontconfig-sys = "6.0"
 
 [workspace.lints.cargo]
 unused_dependencies = "allow"

@@ -45,7 +45,7 @@ fn respects_the_configured_sans_serif_family() {
         return;
     }
 
-    for scenario in ["prefer-lilex", "no-fonts"] {
+    for scenario in ["prefer-lilex", "prefer-hyphen", "no-fonts"] {
         let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fontconfig")
             .join(format!("{scenario}.conf"));
@@ -60,7 +60,9 @@ fn respects_the_configured_sans_serif_family() {
                 "--nocapture",
             ])
             .env(CHILD, scenario)
-            .env("FONTCONFIG_FILE", config)
+            .env("FONTCONFIG_FILE", &config)
+            // Makes Fontconfig print every configuration file that it loads.
+            .env("FC_DEBUG", "1024")
             .env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"))
             .output()
             .unwrap();
@@ -70,5 +72,8 @@ fn respects_the_configured_sans_serif_family() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        let loaded = format!("Loading config file from {}\n", config.display());
+        let output = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.matches(&loaded).count(), 1, "{scenario}: {output}");
     }
 }

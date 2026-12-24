@@ -1,4 +1,6 @@
 mod choose_fallback;
+#[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
+mod fontconfig;
 
 use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
@@ -493,11 +495,7 @@ impl SystemFontFamily {
             Self::Named(name) => name,
             #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
             Self::Fontconfig(name) => name.get_or_init(|| {
-                font_kit::source::SystemSource::new()
-                    .select_family_by_name("sans-serif")
-                    .ok()
-                    .and_then(|handles| handles.fonts().first()?.load().ok())
-                    .map(|face| face.family_name())
+                fontconfig::sans_serif_family()
                     .filter(|name| {
                         _system_db
                             .faces()
