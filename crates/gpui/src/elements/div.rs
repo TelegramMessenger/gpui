@@ -258,6 +258,7 @@ impl Element for Div {
                     return hitbox;
                 }
 
+                let scroll_offset = window.pixel_snap_point(scroll_offset);
                 window.with_image_cache(image_cache, |window| {
                     window.with_element_offset(scroll_offset, |window| {
                         if let Some(order_fn) = &self.prepaint_order_fn {

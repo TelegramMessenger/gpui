@@ -2546,6 +2546,7 @@ impl PlatformInputHandler {
     pub fn replace_text_in_range(&mut self, replacement_range: Option<Range<usize>>, text: &str) {
         self.cx
             .update(|window, cx| {
+                window.cancel_modifier_tap();
                 hide_cursor_for_text_input(text, cx);
                 self.handler
                     .replace_text_in_range(replacement_range, text, window, cx);
@@ -2569,6 +2570,7 @@ impl PlatformInputHandler {
     ) {
         self.cx
             .update(|window, cx| {
+                window.cancel_modifier_tap();
                 hide_cursor_for_text_input(new_text, cx);
                 self.handler.replace_and_mark_text_in_range(
                     range_utf16,

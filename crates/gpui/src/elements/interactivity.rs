@@ -857,11 +857,12 @@ pub trait InteractiveElement: Sized {
     /// For an element using [`Self::track_focus`], use [`FocusHandle::tab_stop`].
     fn tab_stop(mut self, tab_stop: bool) -> Self {
         self.interactivity().tab_stop = tab_stop;
+        self.interactivity().skips_tab = !tab_stop;
         self
     }
 
     /// Sets the tab index and makes this stateful element a tab stop unless it
-    /// tracks a focus handle.
+    /// tracks a focus handle or [`Self::tab_stop`] turned that off.
     ///
     /// With [`Self::track_focus`], use [`FocusHandle::tab_index`] to set the
     /// index and [`FocusHandle::tab_stop`] to enable tab navigation. This method
@@ -869,7 +870,7 @@ pub trait InteractiveElement: Sized {
     fn tab_index(mut self, index: isize) -> Self {
         self.interactivity().focusable = true;
         self.interactivity().tab_index = Some(index);
-        self.interactivity().tab_stop = true;
+        self.interactivity().tab_stop = !self.interactivity().skips_tab;
         self
     }
 
@@ -1973,6 +1974,7 @@ pub struct Interactivity {
     pub(crate) tab_index: Option<isize>,
     pub(crate) tab_group: bool,
     pub(crate) tab_stop: bool,
+    pub(crate) skips_tab: bool,
 
     pub(crate) a11y_action_listeners:
         Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
@@ -2262,7 +2264,7 @@ impl Interactivity {
             return;
         };
         let offset = window.element_offset();
-        let ancestor_offset = offset - anchor.handle.offset();
+        let ancestor_offset = offset - window.pixel_snap_point(anchor.handle.offset());
         *anchor.last_origin.borrow_mut() =
             origin - window.pixel_snap_point(offset) + window.pixel_snap_point(ancestor_offset);
     }
@@ -6088,6 +6090,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tab_index_keeps_an_earlier_tab_stop_false(cx: &mut TestAppContext) {
+        struct SkippedFirst {
+            focused: Rc<Cell<Option<&'static str>>>,
+        }
+
+        impl Render for SkippedFirst {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let item = |id: &'static str| {
+                    let focused = self.focused.clone();
+                    div()
+                        .id(id)
+                        .size(px(10.))
+                        .on_key_down(move |_, _, _| focused.set(Some(id)))
+                };
+                div()
+                    .child(item("skipped").tab_stop(false).tab_index(1))
+                    .child(item("reached").tab_index(2))
+            }
+        }
+
+        let focused = Rc::new(Cell::new(None));
+        let (_, ref mut cx) = cx.add_window_view({
+            let focused = focused.clone();
+            |_, _| SkippedFirst { focused }
+        });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("x");
+        assert_eq!(focused.take(), Some("reached"));
+    }
+
+    #[gpui::test]
     fn test_scrolls_to_an_item_requested_before_the_first_frame(cx: &mut TestAppContext) {
         // The handle has never been drawn, so it knows neither its element's
         // bounds nor that the element scrolls.
@@ -6101,6 +6134,45 @@ mod tests {
 
         // Five 40px items in a 100px strip: the last one ends at 200px.
         assert_eq!(handle.offset().x, px(-100.));
+    }
+
+    #[gpui::test]
+    fn nested_scroll_content_keeps_its_place_while_the_outer_container_scrolls(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = &mut cx.add_empty_window();
+        for scale_factor in [1., 1.25, 1.5, 2.] {
+            cx.update(|window, _| window.set_scale_factor(scale_factor));
+            let outer = ScrollHandle::new();
+            let inner = ScrollHandle::new();
+            inner.set_offset(point(px(0.), px(-20.3)));
+            let mut places = Vec::new();
+            for step in 0..20 {
+                outer.set_offset(point(px(0.), px(step as f32 * -0.3)));
+                cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                    let inner = div()
+                        .id("inner")
+                        .h(px(60.))
+                        .overflow_y_scroll()
+                        .track_scroll(&inner)
+                        .debug_selector(|| "inner".into())
+                        .child(div().h(px(200.)).debug_selector(|| "content".into()));
+                    let outer = div()
+                        .id("outer")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&outer)
+                        .child(inner)
+                        .child(div().h(px(200.)));
+                    ScrollView::wrap(outer, cx)
+                });
+                let content = cx.debug_bounds("content").unwrap().top();
+                let place = (content - cx.debug_bounds("inner").unwrap().top()) * scale_factor;
+                places.push(f32::from(place).round());
+            }
+            places.dedup();
+            assert_eq!(places.len(), 1, "at scale {scale_factor}: {places:?}");
+        }
     }
 
     #[gpui::test]

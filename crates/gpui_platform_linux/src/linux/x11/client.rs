@@ -173,6 +173,7 @@ struct PointerDeviceState {
 
 #[derive(Debug, Default)]
 struct ScrollAxisState {
+    scrolls_by_button: bool,
     /// Valuator number for looking up this axis's scroll value.
     valuator_number: Option<u16>,
     /// Conversion factor from scroll units to lines.
@@ -1326,12 +1327,18 @@ impl X11Client {
                         }));
                     }
                     Some(ButtonOrScroll::Scroll(direction)) => {
+                        let scrolls_by_button = state
+                            .pointer_device_states
+                            .get(&event.sourceid)
+                            .is_some_and(|pointer| scrolls_by_button(pointer, &direction));
                         drop(state);
                         // Emulated scroll button presses are sent simultaneously with smooth scrolling XinputMotion events.
-                        // Since handling those events does the scrolling, they are skipped here.
-                        if !event
-                            .flags
-                            .contains(xinput::PointerEventFlags::POINTER_EMULATED)
+                        // Since handling those events does the scrolling, they are skipped here,
+                        // unless the motion had no earlier value to take a delta from.
+                        if scrolls_by_button
+                            || !event
+                                .flags
+                                .contains(xinput::PointerEventFlags::POINTER_EMULATED)
                         {
                             let scroll_delta = match direction {
                                 ScrollDirection::Up => Point::new(0.0, SCROLL_LINES),
@@ -1486,7 +1493,7 @@ impl X11Client {
             Event::XinputDeviceChanged(event) => {
                 let mut state = self.0.borrow_mut();
                 if let Some(pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
-                    reset_pointer_device_scroll_positions(pointer);
+                    device_changed(event.reason, pointer);
                 }
             }
             Event::XinputGesturePinchBegin(event) => {
@@ -2554,6 +2561,7 @@ fn scroll_data_to_axis_state(
     old_axis_state_with_valid_scroll_value: Option<&ScrollAxisState>,
 ) -> ScrollAxisState {
     ScrollAxisState {
+        scrolls_by_button: false,
         valuator_number: Some(data.number),
         multiplier: SCROLL_LINES / fp3232_to_f32(data.increment),
         scroll_value: old_axis_state_with_valid_scroll_value.and_then(|state| state.scroll_value),
@@ -2573,11 +2581,26 @@ fn reset_pointer_device_scroll_positions(pointer: &mut PointerDeviceState) {
     pointer.vertical.scroll_value = None;
 }
 
+fn device_changed(reason: xinput::ChangeReason, pointer: &mut PointerDeviceState) {
+    if reason == xinput::ChangeReason::DEVICE_CHANGE {
+        reset_pointer_device_scroll_positions(pointer);
+    }
+}
+
+fn scrolls_by_button(pointer: &PointerDeviceState, direction: &ScrollDirection) -> bool {
+    match direction {
+        ScrollDirection::Up | ScrollDirection::Down => pointer.vertical.scrolls_by_button,
+        ScrollDirection::Left | ScrollDirection::Right => pointer.horizontal.scrolls_by_button,
+    }
+}
+
 /// Returns the scroll delta for a smooth scrolling motion event, or `None` if no scroll data is present.
 fn get_scroll_delta_and_update_state(
     pointer: &mut PointerDeviceState,
     event: &xinput::MotionEvent,
 ) -> Option<Point<f32>> {
+    pointer.horizontal.scrolls_by_button = false;
+    pointer.vertical.scrolls_by_button = false;
     let delta_x = get_axis_scroll_delta_and_update_state(event, &mut pointer.horizontal);
     let delta_y = get_axis_scroll_delta_and_update_state(event, &mut pointer.vertical);
     if delta_x.is_some() || delta_y.is_some() {
@@ -2598,6 +2621,7 @@ fn get_axis_scroll_delta_and_update_state(
             .scroll_value
             .map(|old_scroll| (old_scroll - new_scroll) * axis.multiplier);
         axis.scroll_value = Some(new_scroll);
+        axis.scrolls_by_button = delta_scroll.is_none();
         delta_scroll
     } else {
         log::error!("Encountered invalid XInput valuator_mask, scrolling may not work properly.");
@@ -3083,6 +3107,70 @@ mod tests {
             shifted_with_button_state.key_get_utf8(keycode),
             shifted_state.key_get_utf8(keycode)
         );
+    }
+
+    fn scrolling_pointer() -> PointerDeviceState {
+        let axis = |number| {
+            let scroll_class = xinput::DeviceClassDataScroll {
+                number,
+                scroll_type: xinput::ScrollType::VERTICAL,
+                flags: xinput::ScrollFlags::default(),
+                increment: xinput::Fp3232 {
+                    integral: 1,
+                    frac: 0,
+                },
+            };
+            scroll_data_to_axis_state(&scroll_class, None)
+        };
+        PointerDeviceState {
+            horizontal: axis(2),
+            vertical: axis(3),
+        }
+    }
+
+    fn valuator_motion(axis: u16, value: i32) -> xinput::MotionEvent {
+        xinput::MotionEvent {
+            valuator_mask: vec![1 << axis],
+            axisvalues: vec![xinput::Fp3232 {
+                integral: value,
+                frac: 0,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scroll_without_a_base_value_is_left_to_the_emulated_button() {
+        let mut pointer = scrolling_pointer();
+        for (axis, value, scrolls, by_button) in [
+            (3, 7, false, [true, false]),
+            (3, 8, true, [false, false]),
+            (2, 1, false, [false, true]),
+            (0, 1, false, [false, false]),
+        ] {
+            let motion = valuator_motion(axis, value);
+            let delta = get_scroll_delta_and_update_state(&mut pointer, &motion);
+            assert_eq!(delta.is_some(), scrolls);
+            assert_eq!(
+                [ScrollDirection::Down, ScrollDirection::Right]
+                    .map(|direction| scrolls_by_button(&pointer, &direction)),
+                by_button
+            );
+        }
+    }
+
+    #[test]
+    fn switching_between_pointing_devices_keeps_their_scroll_values() {
+        for (reason, scrolls) in [
+            (xinput::ChangeReason::SLAVE_SWITCH, true),
+            (xinput::ChangeReason::DEVICE_CHANGE, false),
+        ] {
+            let mut pointer = scrolling_pointer();
+            get_scroll_delta_and_update_state(&mut pointer, &valuator_motion(3, 7));
+            device_changed(reason, &mut pointer);
+            let delta = get_scroll_delta_and_update_state(&mut pointer, &valuator_motion(3, 8));
+            assert_eq!(delta.is_some(), scrolls);
+        }
     }
 
     #[test]

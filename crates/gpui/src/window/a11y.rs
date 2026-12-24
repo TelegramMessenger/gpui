@@ -352,7 +352,7 @@ impl A11y {
     /// Report `node_id` as the currently-focused node, if it is present in the
     /// tree.
     ///
-    /// Must only be called once per frame.
+    /// Must only be called for the nodes of one focus handle in a frame.
     pub(crate) fn set_focus(&mut self, node_id: NodeId) {
         // A focused node must have been registered as focusable this frame.
         if !self.focus_ids.contains_key(&node_id) {
@@ -369,6 +369,11 @@ impl A11y {
             // The focused element is properly exposed; reset the dedup so a
             // later focus on a node-less element logs again.
             self.last_focus_without_node = None;
+            if let Some(previous) = self.nodes.focus
+                && self.focus_ids.get(&previous) == self.focus_ids.get(&node_id)
+            {
+                self.nodes.focus = None;
+            }
             self.nodes.set_focus(node_id);
         } else {
             // The element registered a focus handle and an id, but never got a

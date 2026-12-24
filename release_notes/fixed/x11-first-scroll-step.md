@@ -1,0 +1,1 @@
+gpui_platform_linux: The first step of a mouse wheel on X11 now scrolls after the pointer enters a window or a window loses focus. The first scroll after a switch between two pointing devices, such as a touchpad and a mouse, is no longer lost.

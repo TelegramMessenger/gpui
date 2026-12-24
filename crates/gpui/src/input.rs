@@ -418,6 +418,66 @@ mod tests {
     }
 
     #[gpui::test]
+    fn text_from_an_input_method_ends_a_modifier_tap(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| ConfigurationTestView {
+            focus_handle: cx.focus_handle(),
+            configuration: TextInputConfiguration::default(),
+            accepts_text_input: true,
+        });
+        let view = window.root(cx).unwrap();
+        let mut test_window = cx.platform().expect_window(window.into());
+        let window = AnyWindowHandle::from(window);
+        cx.update_window(window, |_, window, cx| {
+            let focus_handle = view.read(cx).focus_handle.clone();
+            window.focus(&focus_handle, cx);
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let keys = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let keys = keys.clone();
+            cx.observe_keystrokes(move |event, _, _| {
+                keys.borrow_mut().push(event.keystroke.key.clone());
+            })
+        });
+        let mut hold_shift = |text: Option<(&str, bool)>| {
+            for shift in [true, false] {
+                cx.update_window(window, |_, window, cx| {
+                    let event = crate::ModifiersChangedEvent {
+                        modifiers: crate::Modifiers {
+                            shift,
+                            ..Default::default()
+                        },
+                        capslock: window.capslock(),
+                    };
+                    window.dispatch_event(crate::PlatformInput::ModifiersChanged(event), cx);
+                })
+                .unwrap();
+                if shift && let Some((text, composing)) = text {
+                    let mut handler =
+                        crate::PlatformWindow::take_input_handler(&mut test_window).unwrap();
+                    if composing {
+                        handler.replace_and_mark_text_in_range(None, text, None);
+                    } else {
+                        handler.replace_text_in_range(None, text);
+                    }
+                    crate::PlatformWindow::set_input_handler(&mut test_window, handler);
+                }
+            }
+        };
+
+        hold_shift(Some(("A", false)));
+        hold_shift(Some(("A", true)));
+        assert_eq!(*keys.borrow(), Vec::<String>::new());
+
+        hold_shift(None);
+        assert_eq!(*keys.borrow(), ["shift"]);
+    }
+
+    #[gpui::test]
     fn text_notifications_require_a_focused_input_and_track_field_changes(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, cx| ConfigurationTestView {
             focus_handle: cx.focus_handle(),

@@ -2323,15 +2323,9 @@ impl PlatformWindow for MacWindow {
     }
 
     fn tab_bar_visible(&self) -> bool {
-        unsafe {
-            let tab_group: *mut AnyObject = msg_send![self.0.lock().native_window, tabGroup];
-            if tab_group.is_null() {
-                false
-            } else {
-                let tab_bar_visible: Bool = msg_send![tab_group, isTabBarVisible];
-                tab_bar_visible == Bool::YES
-            }
-        }
+        let tabbed_windows: *mut AnyObject =
+            unsafe { msg_send![self.0.lock().native_window, tabbedWindows] };
+        !tabbed_windows.is_null()
     }
 
     fn on_move_tab_to_new_window(&self, callback: Box<dyn FnMut()>) {
@@ -4362,9 +4356,19 @@ async fn synthetic_drag(
         }
         if let Some(mut callback) = lock.event_callback.take() {
             drop(lock);
-            callback(PlatformInput::MouseMove(event.clone()));
+            callback(PlatformInput::MouseMove(replayed_drag(
+                &event,
+                current_modifiers(),
+            )));
             window_state.lock().event_callback = Some(callback);
         }
+    }
+}
+
+fn replayed_drag(event: &MouseMoveEvent, modifiers: Modifiers) -> MouseMoveEvent {
+    MouseMoveEvent {
+        modifiers,
+        ..event.clone()
     }
 }
 
@@ -4687,6 +4691,20 @@ mod tests {
             let frame = ns_rect_from_bounds(requested, screen_frame);
             assert_eq!(frame, expected_frame);
             assert_eq!(bounds_from_ns_rect(frame, screen_frame), requested);
+        }
+    }
+
+    #[test]
+    fn replayed_drag_has_the_modifiers_held_now() {
+        let drag = MouseMoveEvent {
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::shift(),
+            ..Default::default()
+        };
+        for held in [Modifiers::none(), Modifiers::alt(), Modifiers::control()] {
+            let replayed = replayed_drag(&drag, held);
+            assert_eq!(replayed.modifiers, held);
+            assert_eq!(replayed.pressed_button, drag.pressed_button);
         }
     }
 
