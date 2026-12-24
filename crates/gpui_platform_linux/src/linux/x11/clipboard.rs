@@ -615,6 +615,27 @@ impl Inner {
         &self,
         reader: &XContext,
         selection: ClipboardKind,
+        target: Atom,
+        deadline: Instant,
+    ) -> Result<ClipboardData> {
+        let data = self.convert_selection(reader, selection, target, deadline)?;
+        // The reply can have a different type from the requested target.
+        // Reject bad UTF-8 while the caller can still try STRING.
+        let utf8 = [
+            self.atoms.UTF8_STRING,
+            self.atoms.UTF8_MIME_0,
+            self.atoms.UTF8_MIME_1,
+        ];
+        if utf8.contains(&data.format) && std::str::from_utf8(&data.bytes).is_err() {
+            return Err(Error::ContentNotAvailable);
+        }
+        Ok(data)
+    }
+
+    fn convert_selection(
+        &self,
+        reader: &XContext,
+        selection: ClipboardKind,
         target_format: Atom,
         deadline: Instant,
     ) -> Result<ClipboardData> {
@@ -2143,6 +2164,44 @@ mod tests {
         };
         assert_eq!(image.format, ImageFormat::GIF);
         assert_eq!(image.bytes, [42]);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated X11 display"]
+    fn invalid_utf8_is_unavailable_but_the_same_string_bytes_are_valid() {
+        let display = std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap();
+        assert_eq!(std::env::var("DISPLAY").unwrap(), display);
+        let owner = Clipboard::new(&display).unwrap();
+        let reader = Inner::new(&display).unwrap();
+        let requestor = XContext::new(&display).unwrap();
+        let selection = ClipboardKind::Standard;
+        let utf8 = reader.atoms.UTF8_STRING;
+        let latin1 = reader.atoms.STRING;
+        let data = [utf8, latin1]
+            .into_iter()
+            .map(|format| {
+                ClipboardData {
+                    bytes: b"caf\xe9".to_vec(),
+                    format,
+                }
+                .into()
+            })
+            .collect();
+        owner
+            .inner
+            .write(data, selection, WaitConfig::None)
+            .unwrap();
+        assert!(owner.is_owner(selection));
+        let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+        assert!(matches!(
+            reader.read_single(&requestor, selection, utf8, deadline),
+            Err(Error::ContentNotAvailable)
+        ));
+        let fallback = reader
+            .read_single(&requestor, selection, latin1, deadline)
+            .unwrap();
+        assert_eq!(fallback.format, latin1);
+        assert_eq!(fallback.bytes, b"caf\xe9");
     }
 
     #[test]

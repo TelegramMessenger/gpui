@@ -205,6 +205,57 @@ fn check_decoded_size(decoder: &impl image::ImageDecoder, max_decoded_bytes: u64
 
 fn decode_static_image(
     mut decoder: impl image::ImageDecoder,
+    max_image_bytes: u64,
+) -> Result<RenderImage> {
+    let compact = match decoder.color_type() {
+        image::ColorType::Rgb16 => compact_rgb16::<6>,
+        image::ColorType::Rgba16 => compact_rgb16::<8>,
+        _ => return decode_standard_image(decoder, max_image_bytes),
+    };
+    check_decoded_size(&decoder, max_image_bytes)?;
+    if !matches!(
+        decoder.orientation(),
+        Ok(image::metadata::Orientation::NoTransforms)
+    ) {
+        return decode_standard_image(decoder, max_image_bytes);
+    }
+
+    let (width, height) = decoder.dimensions();
+    let len = usize::try_from(decoder.total_bytes())?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len)?;
+    pixels.resize(len, 0);
+    decoder.read_image(&mut pixels).context("decoding image")?;
+    compact(&mut pixels);
+    let frame = ImageFrame::from_bgra(width, height, pixels, Duration::ZERO)?;
+    Ok(RenderImage::from_frames([frame]))
+}
+
+fn compact_rgb16<const STRIDE: usize>(bytes: &mut Vec<u8>) {
+    // Match image's u16 -> u8 rounding on native-endian decoder output.
+    let channel = |pair| ((u32::from(u16::from_ne_bytes(pair)) + 128) / 257) as u8;
+    let count = bytes.len() / STRIDE;
+    // Read each whole pixel before writing BGRA over the already consumed prefix.
+    for index in 0..count {
+        let p = bytes.as_chunks::<STRIDE>().0[index];
+        let alpha = if STRIDE == 8 {
+            channel([p[6], p[7]])
+        } else {
+            255
+        };
+        bytes.as_chunks_mut::<4>().0[index] = [
+            channel([p[4], p[5]]),
+            channel([p[2], p[3]]),
+            channel([p[0], p[1]]),
+            alpha,
+        ];
+    }
+    bytes.truncate(count * 4);
+    bytes.shrink_to_fit();
+}
+
+fn decode_standard_image(
+    mut decoder: impl image::ImageDecoder,
     max_decoded_bytes: u64,
 ) -> Result<RenderImage> {
     check_decoded_size(&decoder, max_decoded_bytes)?;
@@ -663,6 +714,47 @@ mod tests {
                 .unwrap();
             assert_eq!(image.is_some(), available);
         }
+    }
+
+    #[test]
+    fn wide_png_pixels_match_image_and_respect_the_source_limit() -> Result<()> {
+        // Cross the rounding boundaries in both directions, including alpha.
+        let values = [0, 128, 129, 32767, 32768, 65406, 65407, 65535];
+        let sample = |x: u32, y: u32| values[((x + 3 * y) as usize) % values.len()];
+        let rgb = DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(5, 3, |x, y| {
+            image::Rgb([sample(x, y), sample(x + 1, y), sample(x + 2, y)])
+        }));
+        let rgba = DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(5, 3, |x, y| {
+            image::Rgba([
+                sample(x, y),
+                sample(x + 1, y),
+                sample(x + 2, y),
+                sample(x + 3, y),
+            ])
+        }));
+
+        for source in [rgb, rgba] {
+            let mut png = Cursor::new(Vec::new());
+            source.write_to(&mut png, image::ImageFormat::Png)?;
+            let mut limits = ImageDecodeLimits {
+                max_image_bytes: source.as_bytes().len() as u64,
+                ..ImageDecodeLimits::default()
+            };
+            let decoded = DefaultImageDecoder
+                .decode(png.get_ref(), Some(&ImageFormat::PNG), limits)?
+                .unwrap();
+            assert_eq!(
+                decoded.as_bytes(0).unwrap(),
+                source.into_rgba8().into_raw_bgra()
+            );
+            limits.max_image_bytes -= 1;
+            assert!(
+                DefaultImageDecoder
+                    .decode(png.get_ref(), Some(&ImageFormat::PNG), limits)
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]

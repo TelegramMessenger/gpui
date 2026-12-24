@@ -3710,13 +3710,27 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
         _: &wl_data_device::WlDataDevice,
-        event: wl_data_device::Event,
+        mut event: wl_data_device::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
+
+        // A MIME announcement can also belong to the clipboard. Only drag enter
+        // identifies the offer to accept and supplies its serial.
+        if let wl_data_device::Event::Enter { serial, id, .. } = &mut event
+            && let Some(offer) = id
+        {
+            if DataOffer::offers_files(&state.data_offers, offer) {
+                offer.accept(*serial, Some(FILE_LIST_MIME_TYPE.to_owned()));
+            } else {
+                state.data_offers.retain(|tracked| tracked.inner != *offer);
+                offer.destroy();
+                *id = None;
+            }
+        }
 
         match event {
             // Clipboard
@@ -3886,22 +3900,13 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
-        if let wl_data_offer::Event::Offer { mime_type } = event {
-            // Drag and drop
-            if mime_type == FILE_LIST_MIME_TYPE {
-                let serial = state.serial_tracker.get(SerialKind::DataDevice);
-                let mime_type = mime_type.clone();
-                data_offer.accept(serial.as_raw(), Some(mime_type));
-            }
-
-            // Clipboard
-            if let Some(offer) = state
+        if let wl_data_offer::Event::Offer { mime_type } = event
+            && let Some(offer) = state
                 .data_offers
                 .iter_mut()
                 .find(|wrapper| wrapper.inner.id() == data_offer.id())
-            {
-                offer.add_mime_type(mime_type);
-            }
+        {
+            offer.add_mime_type(mime_type);
         }
     }
 }

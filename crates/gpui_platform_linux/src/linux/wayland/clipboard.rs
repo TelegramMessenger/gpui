@@ -93,6 +93,15 @@ impl<T: ReceiveData> DataOffer<T> {
         self.mime_types.push(mime_type)
     }
 
+    pub(super) fn offers_files(offers: &[Self], drag: &T) -> bool
+    where
+        T: PartialEq,
+    {
+        offers
+            .iter()
+            .any(|offer| offer.inner == *drag && offer.has_mime_type(FILE_LIST_MIME_TYPE))
+    }
+
     fn has_mime_type(&self, mime_type: &str) -> bool {
         self.mime_types.iter().any(|t| t == mime_type)
     }
@@ -140,9 +149,13 @@ impl<T: ReceiveData> DataOffer<T> {
         let bytes = self.read_bytes(connection, mime_type)?;
         let text_content = match String::from_utf8(bytes) {
             Ok(content) => content,
-            Err(e) => {
-                log::error!("Failed to convert clipboard content to UTF-8: {}", e);
-                return None;
+            Err(_) => {
+                // Retry a bad encoding, never a stalled transfer. The source may
+                // advertise the same type repeatedly, so probe each at most once.
+                let fallback = ["text/plain;charset=utf-8", "UTF8_STRING"]
+                    .into_iter()
+                    .find(|other| *other != mime_type && self.has_mime_type(other))?;
+                String::from_utf8(self.read_bytes(connection, fallback)?).ok()?
             }
         };
 
@@ -549,6 +562,9 @@ mod stalled_source_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod offer_tests;
 
 #[cfg(test)]
 mod tests {
