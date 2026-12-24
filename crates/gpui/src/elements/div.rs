@@ -35,7 +35,7 @@ type StackSafe<T> = T;
 pub fn div() -> Div {
     Div {
         interactivity: Interactivity::boxed(),
-        children: SmallVec::default(),
+        children: ElementBox::new_with(SmallVec::new),
         prepaint_listener: None,
         image_cache: None,
         prepaint_order_fn: None,
@@ -50,7 +50,7 @@ pub struct Div {
     // Kept out of line because builder methods move the `Div` by value on every call,
     // and `Interactivity` is over a kilobyte.
     interactivity: ElementBox<Interactivity>,
-    children: SmallVec<[StackSafe<AnyElement>; 2]>,
+    children: ElementBox<SmallVec<[StackSafe<AnyElement>; 8]>>,
     prepaint_listener: Option<ElementBox<PrepaintListener>>,
     image_cache: Option<ElementBox<dyn ImageCacheProvider>>,
     prepaint_order_fn: Option<ElementBox<PrepaintOrder>>,

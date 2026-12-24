@@ -1,0 +1,1 @@
+gpui: Stored `Div` child lists in the frame element arena with 8 inline slots and skipped structurally empty border strips in `Window::insert_quad`, reducing per-frame heap allocations and primitive insertion work.

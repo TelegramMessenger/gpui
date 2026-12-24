@@ -814,6 +814,19 @@ impl<T: ?Sized> std::ops::DerefMut for ElementBox<T> {
     }
 }
 
+impl<'a, T: ?Sized> IntoIterator for &'a mut ElementBox<T>
+where
+    &'a mut T: IntoIterator,
+{
+    type Item = <&'a mut T as IntoIterator>::Item;
+    type IntoIter = <&'a mut T as IntoIterator>::IntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        (&mut **self).into_iter()
+    }
+}
+
 /// A dynamically typed element that can be used to store any element type.
 pub struct AnyElement(ElementBox<dyn ElementObject>);
 

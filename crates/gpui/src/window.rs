@@ -7068,12 +7068,14 @@ impl Window {
         ];
 
         for strip in strips {
-            self.rendered_frame.insert_primitive(Quad {
-                content_mask: ContentMask {
-                    bounds: quad.content_mask.bounds.intersect(&strip),
-                },
-                ..strip_quad
-            });
+            if !strip.is_empty() {
+                self.rendered_frame.insert_primitive(Quad {
+                    content_mask: ContentMask {
+                        bounds: quad.content_mask.bounds.intersect(&strip),
+                    },
+                    ..strip_quad
+                });
+            }
         }
     }
 
