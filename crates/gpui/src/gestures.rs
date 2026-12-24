@@ -801,6 +801,9 @@ impl TouchGestureRecognizer {
                     if let Some(axis) = self.pan_axis(delta) {
                         lock_delta_to_axis(&mut delta, axis);
                         self.last_tap = None;
+                        // As in the first step of a pan that a movement starts.
+                        delta.x = beyond_slop(delta.x, self.tuning.touch_slop);
+                        delta.y = beyond_slop(delta.y, self.tuning.touch_slop);
                         recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
                             touch.start_position,
                             delta,
@@ -1499,6 +1502,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pan_moves_as_far_when_the_release_is_its_first_report() {
+        let travelled = |phases: &[TouchPhase]| {
+            let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+            let mut now = Instant::now();
+            recognizer
+                .handle_event_at(&touch_event(TouchId(1), TouchPhase::Started, 20., 80.), now);
+            let mut travelled = Point::default();
+            for phase in phases {
+                now += Duration::from_millis(200);
+                for gesture in
+                    recognizer.handle_event_at(&touch_event(TouchId(1), *phase, 20., 50.), now)
+                {
+                    let RecognizedTouchGesture::Scroll(scroll) = gesture else {
+                        panic!("expected a scroll, got {gesture:?}");
+                    };
+                    travelled += scroll.delta.pixel_delta(px(16.), size(px(0.), px(0.)));
+                }
+            }
+            travelled
+        };
+        let moved = travelled(&[TouchPhase::Moved, TouchPhase::Ended]);
+        assert_eq!(moved, point(px(0.), px(-22.)));
+        assert_eq!(travelled(&[TouchPhase::Ended]), moved);
+    }
+
+    #[test]
     fn touch_release_beyond_slop_starts_and_ends_scroll_without_momentum() {
         let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
         let now = Instant::now();
@@ -1533,7 +1562,7 @@ mod tests {
         assert_eq!(started.position, origin);
         assert_eq!(
             started.delta.pixel_delta(px(16.), size(px(0.), px(0.))),
-            point(px(-7.), px(0.))
+            Point::default()
         );
         assert_eq!(ended.touch_phase, TouchPhase::Ended);
         assert_eq!(ended.position, origin);

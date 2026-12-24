@@ -2,7 +2,10 @@ use crate::input::ime::{Edit, field};
 use crate::test;
 use block2::RcBlock;
 use futures::{StreamExt, channel::mpsc};
-use gpui::{Action, AppContext, WindowBounds, WindowOptions, WindowVisibility};
+use gpui::{
+    Action, AppContext, Bounds, WindowBounds, WindowKind, WindowOptions, WindowVisibility, point,
+    px, size,
+};
 use gpui::{AsyncApp, EmptyView, Window, WindowHandle};
 use gpui::{Menu, MenuItem, SystemMenuType};
 use objc2::rc::{Retained, autoreleasepool};
@@ -333,6 +336,58 @@ async fn open_window(show: bool, cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
     cx.open_window(options, |_, cx| cx.new(|_| EmptyView))
         .await
         .unwrap()
+}
+
+#[test]
+async fn a_window_opens_with_at_least_its_minimum_size(cx: &mut AsyncApp) {
+    let min_size = size(px(400.), px(300.));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(100.), px(100.)),
+            size(px(200.), px(500.)),
+        ))),
+        window_min_size: Some(min_size),
+        ..crate::desktop::window_options()
+    };
+    let handle = cx
+        .open_window(options, |_, cx| cx.new(|_| EmptyView))
+        .await
+        .unwrap();
+    let content = handle
+        .update(cx, |_, window, _| window.viewport_size())
+        .unwrap();
+    assert_eq!(content.width, min_size.width);
+    assert!(content.height > min_size.height, "{content:?}");
+}
+
+#[test]
+async fn the_window_stack_includes_floating_windows(cx: &mut AsyncApp) {
+    let mut handles = Vec::new();
+    for kind in [WindowKind::Normal, WindowKind::Floating, WindowKind::PopUp] {
+        let options = WindowOptions {
+            kind,
+            ..crate::desktop::window_options()
+        };
+        let handle = cx
+            .open_window(options, |_, cx| cx.new(|_| EmptyView))
+            .await
+            .unwrap();
+        handle
+            .update(cx, |_, window, _| {
+                let native = native_view(window).window().unwrap();
+                // AppKit takes floating windows off the screen while the app is inactive.
+                native.setHidesOnDeactivate(false);
+                native.orderFront(None);
+            })
+            .unwrap();
+        handles.push(handle);
+    }
+    let [normal, floating, _popup] = handles[..] else {
+        unreachable!();
+    };
+    let mut stack = cx.update(|cx| cx.window_stack().unwrap());
+    stack.retain(|window| handles.iter().any(|handle| *window == (*handle).into()));
+    assert_eq!(stack, [floating.into(), normal.into()]);
 }
 
 #[test(window_manager)]

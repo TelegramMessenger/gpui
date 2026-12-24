@@ -600,9 +600,6 @@ impl Platform for MacPlatform {
     }
 
     fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
-        use std::os::unix::process::CommandExt as _;
-
-        let app_pid = std::process::id().to_string();
         let app_path = binary_path
             .or_else(|| {
                 self.app_path()
@@ -614,39 +611,11 @@ impl Platform for MacPlatform {
             })
             .unwrap_or_else(|| std::env::current_exe().unwrap());
 
-        // Wait until this process has exited and then re-open this path.
-        let script = r#"
-            while kill -0 $0 2> /dev/null; do
-                sleep 0.1
-            done
-            app_path="$1"
-            shift
-            # LaunchServices can still list the exited process, and `open` would then only
-            # activate it. `-n` starts a bundle regardless.
-            new_instance=
-            if [[ $app_path == *.app ]]; then
-                new_instance=-n
-            fi
-            if (($# > 0)); then
-                open $new_instance "$app_path" --args "$@"
-            else
-                open $new_instance "$app_path"
-            fi
-        "#;
-
         #[allow(
             clippy::disallowed_methods,
             reason = "We are restarting ourselves, using std command thus is fine"
         )]
-        let restart_process = new_std_command("/bin/bash")
-            .arg("-c")
-            .arg(script)
-            .arg(app_pid)
-            .arg(app_path)
-            .args(arguments)
-            .process_group(0)
-            .spawn();
-
+        let restart_process = restart_command(std::process::id(), &app_path, &arguments).spawn();
         match restart_process {
             Ok(_) => self.quit(),
             Err(e) => log::error!("failed to spawn restart script: {:?}", e),
@@ -740,7 +709,7 @@ impl Platform for MacPlatform {
         if self.0.lock().headless_windows.is_some() {
             return None;
         }
-        Some(MacWindow::ordered_windows())
+        Some(MacWindow::ordered_windows(self.1))
     }
 
     fn open_window(
@@ -1295,6 +1264,46 @@ impl Platform for MacPlatform {
     }
 }
 
+/// A command that waits until the process `app_pid` has exited and then opens `app_path` again.
+fn restart_command(
+    app_pid: u32,
+    app_path: &Path,
+    arguments: &[std::ffi::OsString],
+) -> std::process::Command {
+    use std::os::unix::process::CommandExt as _;
+
+    let script = r#"
+        while kill -0 $0 2> /dev/null; do
+            # The process stays as a zombie until its parent waits for it.
+            [[ $(ps -o stat= -p $0) == Z* ]] && break
+            sleep 0.1
+        done
+        app_path="$1"
+        shift
+        # LaunchServices can still list the exited process, and `open` would then only
+        # activate it. `-n` starts a bundle regardless.
+        new_instance=
+        if [[ $app_path == *.app ]]; then
+            new_instance=-n
+        fi
+        if (($# > 0)); then
+            open $new_instance "$app_path" --args "$@"
+        else
+            open $new_instance "$app_path"
+        fi
+    "#;
+
+    let mut command = new_std_command("/bin/bash");
+    command
+        .arg("-c")
+        .arg(script)
+        .arg(app_pid.to_string())
+        .arg(app_path)
+        .args(arguments)
+        .process_group(0);
+    command
+}
+
 unsafe fn get_mac_platform(object: &AnyObject) -> &MacPlatform {
     unsafe {
         let platform_ptr = *mac_platform_ivar(object).load::<*mut c_void>(object);
@@ -1782,5 +1791,70 @@ mod save_panel_tests {
             let path = Path::new("/tmp").join(name);
             assert_eq!(has_added_extension(&path), expected, "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::restart_command;
+    use anyhow::Result;
+    use gpui_util::new_std_command;
+    use std::{
+        env, fs,
+        os::unix::fs::PermissionsExt as _,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    /// A process that has quit stays in the process table until its parent waits for it.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`async_process` would reap the child, which this test must not do"
+    )]
+    fn the_app_restarts_before_its_parent_waits_for_it() -> Result<()> {
+        let directory = env::temp_dir().join(format!("gpui-restart-{}", std::process::id()));
+        fs::create_dir_all(&directory)?;
+        let open = directory.join("open");
+        fs::write(
+            &open,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.arguments\"\n",
+        )?;
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755))?;
+
+        let mut app = new_std_command("/usr/bin/true").spawn()?;
+        let pid = app.id().to_string();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = new_std_command("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()?;
+            if status.stdout.starts_with(b"Z") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the app did not quit");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let app_path = directory.join("Some App.app");
+        let mut restart = restart_command(app.id(), &app_path, &["two words".into()])
+            .env("PATH", format!("{}:/usr/bin:/bin", directory.display()))
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while restart.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                restart.kill()?;
+                restart.wait()?;
+                panic!("still waiting for the app");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        app.wait()?;
+
+        let arguments = fs::read_to_string(directory.join("open.arguments"))?;
+        let expected = format!("-n\n{}\n--args\ntwo words\n", app_path.display());
+        assert_eq!(arguments, expected);
+        fs::remove_dir_all(directory)?;
+        Ok(())
     }
 }

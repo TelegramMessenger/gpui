@@ -408,33 +408,42 @@ fn composed_text_stays_in_its_window(cx: &mut TestAppContext) {
 /// Names the file in which the launcher of the test's process notes what it got.
 const OPENED: &str = "GPUI_TEST_OPENED_FILE";
 
-// `xdg-open` is found in the environment, so the process of this test has its own.
 #[test]
 fn a_program_that_opens_a_file_can_take_the_focus() {
+    opened_program_can_take_the_focus("xdg-open", "a_program_that_opens_a_file_can_take_the_focus");
+}
+
+#[test]
+fn a_program_that_opens_a_file_without_xdg_open_can_take_the_focus() {
+    opened_program_can_take_the_focus(
+        "gio",
+        "a_program_that_opens_a_file_without_xdg_open_can_take_the_focus",
+    );
+}
+
+/// Opens files where `launcher` is the only program. Launchers are found in the environment, so
+/// the process of each test has its own.
+fn opened_program_can_take_the_focus(launcher: &str, test: &str) {
     if let Some(opened) = std::env::var_os(OPENED) {
         open_files(Path::new(&opened));
         return;
     }
-    let directory = std::env::temp_dir().join(format!("gpui-focus-{}", std::process::id()));
+    let directory =
+        std::env::temp_dir().join(format!("gpui-focus-{launcher}-{}", std::process::id()));
     fs::create_dir_all(&directory).unwrap();
-    let launcher = directory.join("xdg-open");
     let script = format!(
-        "#!/bin/sh\nprintf '%s %s' \"$XDG_ACTIVATION_TOKEN\" \"$1\" >\"${OPENED}.part\"\n\
-         mv \"${OPENED}.part\" \"${OPENED}\"\n"
+        "#!/bin/sh\nfor file; do :; done\n\
+         printf '%s %s' \"$XDG_ACTIVATION_TOKEN\" \"$file\" >\"${OPENED}.part\"\n\
+         /bin/mv \"${OPENED}.part\" \"${OPENED}\"\n"
     );
+    let launcher = directory.join(launcher);
     fs::write(&launcher, script).unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
-    let search_path = std::env::var_os("PATH").unwrap_or_default();
-    let search_path = std::iter::once(directory.clone()).chain(std::env::split_paths(&search_path));
-    let search_path = std::env::join_paths(search_path).unwrap();
-    is_own_process(
-        "a_program_that_opens_a_file_can_take_the_focus",
-        |command| {
-            command
-                .env(OPENED, directory.join("opened"))
-                .env("PATH", search_path);
-        },
-    );
+    is_own_process(test, |command| {
+        command
+            .env(OPENED, directory.join("opened"))
+            .env("PATH", &directory);
+    });
     fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -460,7 +469,7 @@ fn open_files(opened: &Path) {
                 .dispatch(Duration::from_millis(10), &mut ())
                 .unwrap();
         }
-        panic!("timed out waiting for xdg-open");
+        panic!("timed out waiting for the launcher");
     };
 
     // Without a press, there is no token to ask for.

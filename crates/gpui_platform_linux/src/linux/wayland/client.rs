@@ -3900,10 +3900,20 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
 
         // A MIME announcement can also belong to the clipboard. Only drag enter
         // identifies the offer to accept and supplies its serial.
-        if let wl_data_device::Event::Enter { serial, id, .. } = &mut event
+        if let wl_data_device::Event::Enter {
+            serial,
+            surface,
+            id,
+            ..
+        } = &mut event
             && let Some(offer) = id
         {
-            if DataOffer::offers_files(&state.data_offers, offer) {
+            // A dialog also keeps files away from the window behind it.
+            let is_blocked = state
+                .windows
+                .get(&surface.id())
+                .is_some_and(|window| window.is_blocked());
+            if !is_blocked && DataOffer::offers_files(&state.data_offers, offer) {
                 offer.accept(*serial, Some(FILE_LIST_MIME_TYPE.to_owned()));
             } else {
                 state.data_offers.retain(|tracked| tracked.inner != *offer);

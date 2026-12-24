@@ -47,6 +47,7 @@ impl WaylandWindow {
             surface,
             title: String::new(),
             app_id: None,
+            is_movable: params.is_movable,
             appearance: WindowAppearance::Light,
             kde_blur: None,
             background_effects: None,
@@ -338,6 +339,40 @@ fn a_window_opens_no_larger_than_the_space_for_it() {
     bounds(&window, 1000, 500);
     send_toplevel_configure(&window, 700, 550, &[], 5);
     assert_eq!(window.bounds().size, size(px(700.), px(550.)));
+}
+
+#[test]
+fn a_window_opens_no_smaller_than_its_minimum() {
+    let client = TestClient::connect();
+    let open = |min_size| {
+        let window = client.open_window();
+        window.set_client_inset(px(10.));
+        match &mut window.0.state.borrow_mut().surface_state {
+            WaylandSurfaceState::Xdg(xdg) => xdg.min_size = min_size,
+            _ => unreachable!("a normal window has a toplevel"),
+        }
+        window
+    };
+
+    // Compositors leave the first size to the window, also when it is below the minimum.
+    let window = open(size(px(1000.), px(300.)));
+    send_toplevel_configure(&window, 0, 0, &[], 1);
+    assert_eq!(window.bounds().size, size(px(1020.), px(600.)));
+    assert_eq!(
+        window.window_bounds().get_bounds().size,
+        size(px(1020.), px(600.))
+    );
+
+    // The minimum also counts where the space is smaller.
+    let window = open(size(px(300.), px(700.)));
+    window
+        .0
+        .handle_toplevel_event(xdg_toplevel::Event::ConfigureBounds {
+            width: 600,
+            height: 500,
+        });
+    send_toplevel_configure(&window, 0, 0, &[], 2);
+    assert_eq!(window.bounds().size, size(px(620.), px(720.)));
 }
 
 fn send_toplevel_configure(

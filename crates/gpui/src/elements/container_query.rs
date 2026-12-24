@@ -6,8 +6,8 @@ use refineable::Refineable as _;
 
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, Display, Edges, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Size, Style, StyleRefinement, Styled,
-    Visibility, Window, relative,
+    Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, Pixels, Size, Style,
+    StyleRefinement, Styled, Visibility, Window, relative,
 };
 
 /// Construct a container query element with the given render callback.
@@ -56,7 +56,8 @@ pub struct ContainerQuery {
 
 impl Element for ContainerQuery {
     type RequestLayoutState = Style;
-    type PrepaintState = Option<AnyElement>;
+    /// The child, and the hitbox if the style has a mouse cursor.
+    type PrepaintState = Option<(AnyElement, Option<Hitbox>)>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -87,7 +88,7 @@ impl Element for ContainerQuery {
         style: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<AnyElement> {
+    ) -> Self::PrepaintState {
         if style.display == Display::None {
             return None;
         }
@@ -141,6 +142,9 @@ impl Element for ContainerQuery {
         let clip = window.overflow_clip(bounds, style);
         let invisible = style.visibility == Visibility::Hidden;
         window.with_invisible_contents(invisible, |window| {
+            let hitbox = style
+                .mouse_cursor
+                .map(|_| window.insert_hitbox(bounds, HitboxBehavior::Normal));
             window.with_element_opacity(style.opacity, |window| {
                 window.with_text_style(style.text_style().cloned(), |window| {
                     window.with_content_clip(clip, |window| {
@@ -151,7 +155,7 @@ impl Element for ContainerQuery {
                             cx,
                         );
                         child.prepaint_at(content_bounds.origin, window, cx);
-                        Some(child)
+                        Some((child, hitbox))
                     })
                 })
             })
@@ -168,12 +172,13 @@ impl Element for ContainerQuery {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some(child) = prepaint else {
+        let Some((child, hitbox)) = prepaint else {
             return;
         };
         match style.visibility {
             Visibility::Visible => window.with_element_opacity(style.opacity, |window| {
                 style.paint(bounds, window, cx, |window, cx| {
+                    window.set_element_cursor(style.mouse_cursor, hitbox.as_ref(), cx);
                     let clip = window.overflow_clip(bounds, style);
                     window.with_text_style(style.text_style().cloned(), |window| {
                         window.with_content_clip(clip, |window| child.paint(window, cx))

@@ -2470,7 +2470,7 @@ impl App {
 
     // Resolve paths before handing them to another process. A desktop launcher can
     // interpret a relative filename like `-report.pdf` as an option or `note:1` as a URI.
-    fn path_for_system(path: &Path) -> Option<Cow<'_, Path>> {
+    pub(crate) fn path_for_system(path: &Path) -> Option<Cow<'_, Path>> {
         if path.is_absolute() {
             Some(Cow::Borrowed(path))
         } else {

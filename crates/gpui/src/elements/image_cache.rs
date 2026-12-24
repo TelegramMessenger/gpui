@@ -1,7 +1,7 @@
 use crate::{
-    AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, ImageCacheProvider,
-    InspectorElementId, LayoutId, ParentElement, Pixels, Style, StyleRefinement, Styled,
-    Visibility, Window,
+    AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
+    ImageCacheProvider, InspectorElementId, LayoutId, ParentElement, Pixels, Style,
+    StyleRefinement, Styled, Visibility, Window,
 };
 use refineable::Refineable;
 use smallvec::SmallVec;
@@ -37,7 +37,8 @@ impl Styled for ImageCacheElement {
 
 impl Element for ImageCacheElement {
     type RequestLayoutState = SmallVec<[LayoutId; 4]>;
-    type PrepaintState = ();
+    /// The hitbox if the style has a mouse cursor.
+    type PrepaintState = Option<Hitbox>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -82,13 +83,16 @@ impl Element for ImageCacheElement {
         let mut style = Style::default();
         style.refine(&self.style);
         if style.display == Display::None {
-            return;
+            return None;
         }
 
         let image_cache = self.image_cache_provider.provide(window, cx);
         let clip = window.overflow_clip(bounds, &style);
         let invisible = style.visibility == Visibility::Hidden;
         window.with_invisible_contents(invisible, |window| {
+            let hitbox = style
+                .mouse_cursor
+                .map(|_| window.insert_hitbox(bounds, HitboxBehavior::Normal));
             window.with_image_cache(Some(image_cache), |window| {
                 window.with_element_opacity(style.opacity, |window| {
                     window.with_text_style(style.text_style().cloned(), |window| {
@@ -99,7 +103,8 @@ impl Element for ImageCacheElement {
                         })
                     })
                 })
-            })
+            });
+            hitbox
         })
     }
 
@@ -109,7 +114,7 @@ impl Element for ImageCacheElement {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
+        hitbox: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -123,6 +128,7 @@ impl Element for ImageCacheElement {
         window.with_image_cache(Some(image_cache), |window| {
             window.with_element_opacity(style.opacity, |window| {
                 style.paint(bounds, window, cx, |window, cx| {
+                    window.set_element_cursor(style.mouse_cursor, hitbox.as_ref(), cx);
                     let clip = window.overflow_clip(bounds, &style);
                     window.with_text_style(style.text_style().cloned(), |window| {
                         window.with_content_clip(clip, |window| {

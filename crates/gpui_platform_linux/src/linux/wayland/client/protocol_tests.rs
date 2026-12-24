@@ -22,7 +22,8 @@ use wayland_client::{
     protocol::{
         wl_data_device,
         wl_data_device_manager::{self, DndAction},
-        wl_data_source, wl_display, wl_pointer, wl_registry, wl_seat, wl_shm, wl_surface,
+        wl_data_offer, wl_data_source, wl_display, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_surface,
     },
 };
 use wayland_protocols::{
@@ -128,21 +129,10 @@ impl Session {
         kind: WindowKind,
         window_bounds: WindowBounds,
     ) -> Box<dyn PlatformWindow> {
-        let params = WindowParams {
-            window_bounds,
-            titlebar: None,
-            kind,
-            is_movable: true,
-            app_owns_titlebar_drag: false,
-            is_resizable: true,
-            is_minimizable: true,
-            focus: true,
-            show: true,
-            icon: None,
-            display_id: None,
-            app_id: None,
-            window_min_size: None,
-        };
+        self.open_window_with_params(id, window_params(kind, window_bounds))
+    }
+
+    fn open_window_with_params(&self, id: u64, params: WindowParams) -> Box<dyn PlatformWindow> {
         let handle = WindowHandle::<Empty>::new(id.into());
         self.client.open_window(handle.into(), params).unwrap()
     }
@@ -212,6 +202,24 @@ impl Session {
         let mut contents = String::new();
         reader.read_to_string(&mut contents).unwrap();
         contents
+    }
+}
+
+fn window_params(kind: WindowKind, window_bounds: WindowBounds) -> WindowParams {
+    WindowParams {
+        window_bounds,
+        titlebar: None,
+        kind,
+        is_movable: true,
+        app_owns_titlebar_drag: false,
+        is_resizable: true,
+        is_minimizable: true,
+        focus: true,
+        show: true,
+        icon: None,
+        display_id: None,
+        app_id: None,
+        window_min_size: None,
     }
 }
 
@@ -341,6 +349,47 @@ fn dragged_files_are_offered_for_copying_only() {
     let source = session.last_request(manager, new_source)[0];
     let actions = session.requests(source, wl_data_source::REQ_SET_ACTIONS_OPCODE);
     assert_eq!(actions, [[DndAction::Copy.bits()]]);
+}
+
+#[test]
+fn a_window_behind_a_dialog_takes_no_files() {
+    let mut session = Session::connect(&[("wl_data_device_manager", 3)]);
+    let _window = session.open_window(1, WindowKind::Normal);
+    let wm_base = session.bound("xdg_wm_base");
+    let surface = session.last_request(wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[1];
+    let _dialog = session.open_window(2, WindowKind::Normal);
+    let manager = session.bound("wl_data_device_manager");
+    let get_device = wl_data_device_manager::REQ_GET_DATA_DEVICE_OPCODE;
+    let device = session.last_request(manager, get_device)[0];
+
+    // Drags files over the window. Returns how often the client accepted and refused them.
+    let drag = |session: &mut Session, offer: u32| {
+        session.emit(device, wl_data_device::EVT_DATA_OFFER_OPCODE, &[offer]);
+        let mime_type = string_arguments("text/uri-list");
+        session.emit(offer, wl_data_offer::EVT_OFFER_OPCODE, &mime_type);
+        let enter = [offer, surface, 0, 0, offer];
+        session.emit(device, wl_data_device::EVT_ENTER_OPCODE, &enter);
+        let count = |opcode| session.requests(offer, opcode).len();
+        (
+            count(wl_data_offer::REQ_ACCEPT_OPCODE),
+            count(wl_data_offer::REQ_DESTROY_OPCODE),
+        )
+    };
+    // The first number that a compositor can give to an object.
+    let offer = 0xff00_0000;
+    assert_eq!(drag(&mut session, offer), (1, 0));
+    session.emit(device, wl_data_device::EVT_LEAVE_OPCODE, &[]);
+
+    {
+        let state = session.client.0.borrow();
+        let window = |of_window: bool| {
+            let mut windows = state.windows.iter();
+            let found = windows.find(|(id, _)| (id.protocol_id() == surface) == of_window);
+            found.unwrap()
+        };
+        window(true).1.add_child(window(false).0.clone(), true);
+    }
+    assert_eq!(drag(&mut session, offer + 1), (0, 1));
 }
 
 #[test]
@@ -631,4 +680,52 @@ fn a_popup_without_a_size_has_a_valid_viewport() {
 
     let set_destination = wp_viewport::REQ_SET_DESTINATION_OPCODE;
     assert_eq!(session.last_request(viewport, set_destination), [1, 1]);
+}
+
+#[test]
+fn a_fullscreen_window_is_not_zoomed() {
+    let mut session = Session::connect(&[]);
+    let window = session.open_window(1, WindowKind::Normal);
+    let wm_base = session.bound("xdg_wm_base");
+    let get_xdg_surface = xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE;
+    let xdg_surface = session.last_request(wm_base, get_xdg_surface)[0];
+    let get_toplevel = xdg_surface::REQ_GET_TOPLEVEL_OPCODE;
+    let toplevel = session.last_request(xdg_surface, get_toplevel)[0];
+
+    let zooms = [(None, 1), (Some(xdg_toplevel::State::Fullscreen), 1)];
+    for (serial, (state, expected)) in (1..).zip(zooms) {
+        // The size, and then the length in bytes of the states and the states themselves.
+        let mut configure = vec![800, 600, 0];
+        if let Some(state) = state {
+            configure[2] = 4;
+            configure.push(state.into());
+        }
+        session.emit(toplevel, xdg_toplevel::EVT_CONFIGURE_OPCODE, &configure);
+        session.emit(xdg_surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[serial]);
+        window.zoom();
+        let set_maximized = xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE;
+        let requests = session.requests(toplevel, set_maximized);
+        assert_eq!(requests.len(), expected, "{state:?}");
+    }
+}
+
+#[test]
+fn the_user_only_moves_a_movable_window() {
+    for is_movable in [true, false] {
+        let mut session = Session::connect(&[]);
+        let bounds = Bounds::new(Point::default(), size(px(800.), px(600.)));
+        let mut params = window_params(WindowKind::Normal, WindowBounds::Windowed(bounds));
+        params.is_movable = is_movable;
+        let window = session.open_window_with_params(1, params);
+        session.click();
+        window.start_window_move();
+
+        let wm_base = session.bound("xdg_wm_base");
+        let get_xdg_surface = xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE;
+        let xdg_surface = session.last_request(wm_base, get_xdg_surface)[0];
+        let get_toplevel = xdg_surface::REQ_GET_TOPLEVEL_OPCODE;
+        let toplevel = session.last_request(xdg_surface, get_toplevel)[0];
+        let moves = session.requests(toplevel, xdg_toplevel::REQ_MOVE_OPCODE);
+        assert_eq!(moves.len(), usize::from(is_movable), "{is_movable}");
+    }
 }

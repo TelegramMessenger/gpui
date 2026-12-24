@@ -132,6 +132,7 @@ pub(super) struct WaylandWindowState {
     pub(super) surface: wl_surface::WlSurface,
     title: String,
     app_id: Option<String>,
+    is_movable: bool,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
@@ -805,6 +806,7 @@ impl WaylandWindowState {
             surface,
             title: title.to_string(),
             app_id: options.app_id,
+            is_movable: options.is_movable,
             kde_blur: None,
             background_effects: None,
             viewport,
@@ -1004,7 +1006,8 @@ impl WaylandWindowState {
         }
     }
 
-    /// The geometry of a new window that is larger than the space that the compositor has for it.
+    /// The geometry of a new window that is smaller than its minimum or larger than the space that
+    /// the compositor has for it.
     fn limited_opening_geometry(&self) -> Option<Size<Pixels>> {
         let WaylandSurfaceState::Xdg(xdg) = &self.surface_state else {
             return None;
@@ -1013,9 +1016,11 @@ impl WaylandWindowState {
         if fixed_sizes.contains_key(&self.surface.id()) {
             return None;
         }
-        let limit = xdg.configure_bounds?.max(&xdg.min_size);
         let geometry = inset_by_tiling(self.bounds, self.inset(), self.tiling).size;
-        let limited = geometry.min(&limit);
+        let limited = xdg
+            .configure_bounds
+            .map_or(geometry, |bounds| geometry.min(&bounds))
+            .max(&xdg.min_size);
         (limited != geometry).then_some(limited)
     }
 
@@ -2645,6 +2650,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn zoom(&self) {
         let state = self.borrow();
+        // The compositor would show it only after the window leaves fullscreen.
+        if state.fullscreen {
+            return;
+        }
         if let Some(toplevel) = state.surface_state.toplevel() {
             if !state.maximized {
                 toplevel.set_maximized();
@@ -2840,6 +2849,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_window_move(&self) {
         let state = self.borrow();
+        if !state.is_movable {
+            return;
+        }
         let serial = state.client.get_serial(SerialKind::MousePress);
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel._move(&state.client.seat(), serial.as_raw());

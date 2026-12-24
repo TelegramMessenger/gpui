@@ -82,6 +82,36 @@ pub(super) async fn check(cx: &mut AsyncApp) {
         assert_eq!(dropped.try_recv().is_ok(), has_files, "{offer}");
     }
 
+    // A dialog keeps files away from the window behind it.
+    let status = Command::new("xdotool")
+        .args(["windowfocus", "--sync", &id])
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    let drag = async move { drag_over(target) };
+    let source = cx.background_executor().spawn(drag).await;
+    assert!(cx.update(|cx| cx.has_active_drag()));
+    let options = gpui::WindowOptions {
+        kind: gpui::WindowKind::Dialog,
+        ..Default::default()
+    };
+    let dialog = cx
+        .open_window(options, |_, cx| cx.new(|_| gpui::Empty))
+        .await
+        .unwrap();
+    // The files that were over it when the dialog opened leave it.
+    let (connection, source) = source;
+    send(&connection, target, "XdndLeave", [source, 0, 0, 0, 0]);
+    let drag = async move { drag_offer(target, "text/uri-list", b"file:///tmp/file") };
+    let accepted = cx.background_executor().spawn(drag).await;
+    assert_eq!(accepted, [0, 0, 0, 0]);
+    assert!(!cx.update(|cx| cx.has_active_drag()));
+    assert!(dropped.try_recv().is_err());
+    dialog
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+
     // The URI list is longer than 4096 bytes.
     let paths: Vec<PathBuf> = (0..200)
         .map(|index| format!("/tmp/dropped/ё-file-{index:03}").into())
@@ -244,6 +274,37 @@ pub(super) fn drag_offer(target: u32, offer: &str, data: &[u8]) -> Vec<u32> {
             Event::ClientMessage(message) if message.type_ == finished => {
                 accepted.push(message.data.as_data32()[1]);
                 return accepted;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Drags a file over the window, and returns when the window accepts it.
+fn drag_over(target: u32) -> (RustConnection, u32) {
+    let (connection, source) = connect_source();
+    let uri_list = atom(&connection, "text/uri-list");
+    let copy = atom(&connection, "XdndActionCopy");
+    let status = atom(&connection, "XdndStatus");
+    let position = position_inside(&connection, target);
+    let enter = [source, 5 << 24, uri_list, 0, 0];
+    send(&connection, target, "XdndEnter", enter);
+    let position = [source, 0, position, 0, copy];
+    send(&connection, target, "XdndPosition", position);
+    let mut has_data = false;
+    loop {
+        match connection.wait_for_event().unwrap() {
+            Event::SelectionRequest(request) => {
+                write(&connection, request, b"file:///tmp/file");
+                notify(&connection, request);
+                has_data = true;
+            }
+            Event::ClientMessage(message) if message.type_ == status => {
+                // The first answer can come before the window has read the files.
+                if has_data {
+                    return (connection, source);
+                }
+                send(&connection, target, "XdndPosition", position);
             }
             _ => {}
         }

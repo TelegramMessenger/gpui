@@ -1015,17 +1015,20 @@ impl Platform for LinuxPlatform {
         self.foreground_executor()
             .background_executor()
             .spawn(async move {
+                let activation_token = match activation_token {
+                    Some(mut token) => token.next().await,
+                    None => None,
+                };
                 #[cfg(any(feature = "wayland", feature = "x11"))]
                 if !has_program("xdg-open") {
                     let environment = environment.unwrap_or_else(GraphicalEnvironment::detect);
-                    run_open_commands(path.as_os_str(), None, &environment).await;
+                    let token = activation_token.as_deref();
+                    run_open_commands(path.as_os_str(), token, &environment).await;
                     return;
                 }
                 let mut command = new_std_command("xdg-open");
                 command.arg(path);
-                if let Some(mut token) = activation_token
-                    && let Some(token) = token.next().await
-                {
+                if let Some(token) = activation_token {
                     command.env("XDG_ACTIVATION_TOKEN", token);
                 }
                 if let Some(environment) = environment {

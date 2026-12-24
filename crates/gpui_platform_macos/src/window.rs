@@ -47,8 +47,8 @@ use objc2_app_kit::{
     NSRequestUserAttentionType, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
-    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSWindowButton, NSWindowCollectionBehavior, NSWindowListOptions, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -61,7 +61,7 @@ use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
     borrow::Cow,
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::{CStr, CString, c_void},
     mem,
     ops::Range,
@@ -1158,11 +1158,19 @@ impl MacWindow {
             // `bounds` is the frame, as `bounds()` reports it, so leave room for
             // the title bar inside it. `setFrameTopLeftPoint:` positions the frame
             // below; only the content size matters here.
-            let content_rect: NSRect = msg_send![
+            let mut content_rect: NSRect = msg_send![
                 class!(NSWindow),
                 contentRectForFrameRect: window_rect,
                 styleMask: style_mask
             ];
+            // AppKit applies the minimum only when the user resizes the window.
+            if let Some(min_size) = window_min_size
+                && style_mask.contains(NSWindowStyleMask::Resizable)
+            {
+                let size = &mut content_rect.size;
+                size.width = size.width.max(min_size.width.to_f64());
+                size.height = size.height.max(min_size.height.to_f64());
+            }
             let native_window: *mut AnyObject = msg_send![
                 native_window,
                 initWithContentRect: content_rect,
@@ -1495,23 +1503,42 @@ impl MacWindow {
         }
     }
 
-    pub(crate) fn ordered_windows() -> Vec<AnyWindowHandle> {
-        unsafe {
-            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let windows: *mut AnyObject = msg_send![app, orderedWindows];
-            let count: NSUInteger = msg_send![windows, count];
-
-            let mut window_handles = Vec::new();
-            for i in 0..count {
-                let window: *mut AnyObject = msg_send![windows, objectAtIndex:i];
-                if msg_send![window, isKindOfClass: WINDOW_CLASS] {
-                    let handle = get_window_state(&*window).lock().handle;
-                    window_handles.push(handle);
+    pub(crate) fn ordered_windows(marker: MainThreadMarker) -> Vec<AnyWindowHandle> {
+        let app = NSApplication::sharedApplication(marker);
+        let handles = RefCell::new(Vec::new());
+        let add = |window: NonNull<NSWindow>| {
+            // SAFETY: AppKit passes live windows on the main thread. Only GPUI's window and
+            // panel classes have the window state ivar.
+            unsafe {
+                if !is_gpui_window(window.as_ptr().cast())
+                    // Popups stay in front of the active window without being active.
+                    || window
+                        .as_ref()
+                        .styleMask()
+                        .contains(NSWindowStyleMask::NonactivatingPanel)
+                {
+                    return;
+                }
+                if let Some(state) = window_state_if_set(window.as_ref()) {
+                    let handle = state.lock().handle;
+                    let mut handles = handles.borrow_mut();
+                    if !handles.contains(&handle) {
+                        handles.push(handle);
+                    }
                 }
             }
-
-            window_handles
+        };
+        let block = RcBlock::new(|window: NonNull<NSWindow>, _: NonNull<Bool>| add(window));
+        app.enumerateWindowsWithOptions_usingBlock(NSWindowListOptions::OrderedFrontToBack, &block);
+        // This list has no panels, such as floating windows and dialogs, but it also has
+        // windows that are not on the active space.
+        // SAFETY: `orderedWindows` returns an array of windows, and this is the main thread.
+        let ordered: Retained<NSArray<NSWindow>> = unsafe { msg_send![&app, orderedWindows] };
+        for window in ordered {
+            add(NonNull::from(&*window));
         }
+        drop(block);
+        handles.into_inner()
     }
 
     pub(crate) fn get_user_tabbing_preference() -> Option<UserTabbingPreference> {

@@ -4642,6 +4642,7 @@ impl Window {
     }
 
     /// Shows the platform's preview of a local file. Does nothing on platforms without one.
+    /// Relative paths are resolved against the current working directory.
     /// Previewing the same file again closes the preview, and so do single-keystroke
     /// bindings for `toggle_action` while the preview has focus.
     /// On macOS, calls made during a key repeat are ignored, so holding the shortcut
@@ -4659,7 +4660,9 @@ impl Window {
                 _ => None,
             })
             .collect();
-        self.platform_window.preview_file(path, dismiss_keystrokes);
+        if let Some(path) = App::path_for_system(path) {
+            self.platform_window.preview_file(&path, dismiss_keystrokes);
+        }
     }
 
     /// Determine the display on which the window is visible.
@@ -6416,6 +6419,20 @@ impl Window {
                 hitbox_id: Some(hitbox.id),
                 style,
             });
+    }
+
+    /// Shows the cursor of an element's style over the element, unless something is dragged.
+    pub(crate) fn set_element_cursor(
+        &mut self,
+        cursor: Option<CursorStyle>,
+        hitbox: Option<&Hitbox>,
+        cx: &App,
+    ) {
+        if let Some((cursor, hitbox)) = cursor.zip(hitbox)
+            && !cx.has_active_drag()
+        {
+            self.set_cursor_style(cursor, hitbox);
+        }
     }
 
     /// Updates the cursor style for the entire window at the platform level. A cursor

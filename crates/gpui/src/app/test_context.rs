@@ -1365,6 +1365,17 @@ mod tests {
     }
 
     #[gpui::test]
+    fn preview_file_resolves_relative_filenames(cx: &mut TestAppContext) {
+        let path = PathBuf::from("notes").join("report.pdf");
+        let mut cx = cx.add_empty_window();
+        cx.update(|window, _| window.preview_file(&path, &crate::NoAction));
+        assert_eq!(
+            cx.previewed_file().map(|(path, _)| path),
+            Some(std::env::current_dir().unwrap().join(path))
+        );
+    }
+
+    #[gpui::test]
     async fn test_open_with_system_and_register_url_scheme(cx: &mut TestAppContext) {
         let path = std::env::current_dir().unwrap().join("gpui-test-platform");
         cx.update(|cx| cx.open_with_system(&path));

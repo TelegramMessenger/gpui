@@ -1449,6 +1449,7 @@ impl X11Client {
             drop_received,
             drag_type: _,
         } = state.xdnd_state.take()?;
+        let success = success && !state.is_blocked(target);
         let entered = matches!(data, XdndData::Received);
         if let XdndData::Requested(request) = data {
             state.close_xdnd_request(target, request, true);
@@ -2823,6 +2824,12 @@ impl X11ClientState {
         self.xdnd_state = Some(drag);
     }
 
+    /// Whether a dialog keeps `window` from getting input.
+    fn is_blocked(&self, window: xproto::Window) -> bool {
+        let window = self.windows.get(&window);
+        window.is_some_and(|window| window.window.is_blocked())
+    }
+
     /// Tells the source whether it can drop. The offered type decides until the data is read.
     fn answer_xdnd_position(&self) {
         let Some(drag) = &self.xdnd_state else {
@@ -2836,6 +2843,7 @@ impl X11ClientState {
             XdndData::Received => true,
             XdndData::Failed => false,
         };
+        let accepted = accepted && !self.is_blocked(drag.target);
         xdnd_send_status(
             &self.xcb_connection,
             &self.atoms,

@@ -156,9 +156,15 @@ impl Pasteboard {
                 }
             });
 
+        // The metadata can describe places in the text, so the app gets its own text unchanged.
         let mut text = text;
-        if metadata.is_none() && text.starts_with('\u{feff}') {
-            text.remove(0);
+        if metadata.is_none() {
+            if text.starts_with('\u{feff}') {
+                text.remove(0);
+            }
+            if text.contains("\r\n") {
+                text = text.replace("\r\n", "\n");
+            }
         }
         Some(ClipboardEntry::String(ClipboardString { text, metadata }))
     }
@@ -179,7 +185,11 @@ impl Pasteboard {
                         let Some(path) = path.to_str().filter(|path| valid_filename(path)) else {
                             return;
                         };
-                        filenames.push(NSString::from_str(path));
+                        // Other applications have another current directory.
+                        let Ok(path) = std::path::absolute(path) else {
+                            return;
+                        };
+                        filenames.push(NSString::from_str(&path.to_string_lossy()));
                     }
                 }
                 ClipboardEntry::String(string) => {
@@ -480,6 +490,38 @@ mod tests {
         let item = ClipboardItem::new_string_with_json_metadata("\u{feff}two".into(), vec![3, 4]);
         board.write(item.clone());
         assert_eq!(board.read(), Some(item));
+    }
+
+    #[test]
+    fn relative_paths_are_copied_as_absolute_ones() {
+        let clipboard = TestPasteboard::unique();
+        let paths = |path: PathBuf| {
+            ClipboardItem::from(ClipboardEntry::ExternalPaths(ExternalPaths(
+                [path].into_iter().collect(),
+            )))
+        };
+        clipboard.write(paths("notes/two words.txt".into()));
+        let directory = std::env::current_dir().unwrap();
+        let expected = paths(directory.join("notes/two words.txt"));
+        assert_eq!(clipboard.read(), Some(expected));
+    }
+
+    #[test]
+    fn pasted_text_has_no_windows_line_endings() {
+        let clipboard = TestPasteboard::unique();
+        for (copied, pasted) in [
+            ("first\r\nsecond\r\n", "first\nsecond\n"),
+            ("привет\r\n\r\nмир", "привет\n\nмир"),
+            ("one\ntwo\rthree", "one\ntwo\rthree"),
+        ] {
+            clipboard.write(ClipboardItem::new_string(copied.into()));
+            let expected = ClipboardItem::new_string(pasted.into());
+            assert_eq!(clipboard.read(), Some(expected), "{copied:?}");
+        }
+
+        let own = ClipboardItem::new_string_with_json_metadata("a\r\nb".into(), vec![3]);
+        clipboard.write(own.clone());
+        assert_eq!(clipboard.read(), Some(own));
     }
 
     #[test]
