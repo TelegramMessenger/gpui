@@ -267,6 +267,8 @@ pub(crate) struct X11ClientState {
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
+    /// The selection that the input method named by `XMODIFIERS` owns while it runs.
+    xim_selection: Option<xproto::Atom>,
     pub(super) modifiers: Modifiers,
     pub(super) capslock: Capslock,
     // TODO: Can the other updates to `modifiers` be removed so that this is unnecessary?
@@ -310,6 +312,13 @@ impl X11ClientStatePtr {
         self.0.upgrade().map(X11Client)
     }
 
+    pub(super) fn take_activation_token(&self) -> Option<String> {
+        let client = self.get_client()?;
+        let state = client.0.borrow();
+        let common = state.common.borrow();
+        common.system_notifications.take_activation_token()
+    }
+
     pub(super) fn drop_window(&self, x_window: u32) {
         let Some(client) = self.get_client() else {
             return;
@@ -336,6 +345,15 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+        let X11ClientState {
+            ximc, xim_handler, ..
+        } = &mut *state;
+        if let (Some(ximc), Some(xim_handler)) = (ximc, xim_handler)
+            && let Some(input_context_id) = xim_handler.remove_window(x_window)
+        {
+            ximc.destroy_ic(xim_handler.im_id, input_context_id)
+                .log_err();
+        }
 
         let cancel_drag = state
             .xdnd_state
@@ -355,7 +373,7 @@ impl X11ClientStatePtr {
             return;
         };
         let mut state = client.0.borrow_mut();
-        if state.composing || state.ximc.is_none() {
+        if state.composing || !state.has_input_context() {
             return;
         }
 
@@ -386,9 +404,11 @@ impl X11ClientStatePtr {
                 );
             })
             .build();
-        let _ = ximc
-            .set_ic_values(xim_handler.im_id, xim_handler.ic_id, ic_attributes)
-            .log_err();
+        if let Some(input_context_id) = xim_handler.input_context(xim_handler.window) {
+            let _ = ximc
+                .set_ic_values(xim_handler.im_id, input_context_id, ic_attributes)
+                .log_err();
+        }
         state.ximc = Some(ximc);
         state.xim_handler = Some(xim_handler);
     }
@@ -520,15 +540,23 @@ impl X11Connection {
                 }
             })
             .collect();
-        // The desktop's settings, such as the scale, are in a property of the first root window.
-        check_reply(
-            || "Failed to select property events of the root window",
-            xcb_connection.change_window_attributes(
-                root,
-                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-            ),
-        )
-        .log_err();
+        for screen in &xcb_connection.setup().roots {
+            // The root window is told when only the list of monitors changes, for example by
+            // `xrandr --setmonitor`.
+            let mut events = EventMask::STRUCTURE_NOTIFY;
+            if screen.root == root {
+                // The desktop's settings, such as the scale, are in a property of the first one.
+                events |= EventMask::PROPERTY_CHANGE;
+            }
+            check_reply(
+                || "Failed to select the events of the root window",
+                xcb_connection.change_window_attributes(
+                    screen.root,
+                    &ChangeWindowAttributesAux::new().event_mask(events),
+                ),
+            )
+            .log_err();
+        }
         let client_side_decorations_supported = compositor_present && gtk_frame_extents_supported;
         log::info!(
             "x11: compositor present: {}, gtk_frame_extents_supported: {}",
@@ -612,12 +640,7 @@ impl X11Connection {
 
         let xcb_connection = Rc::new(xcb_connection);
 
-        let ximc = X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, None).ok();
-        let xim_handler = if ximc.is_some() {
-            Some(XimHandler::new())
-        } else {
-            None
-        };
+        let xim_selection = watch_input_method(&xcb_connection, x_root_index);
 
         let background_executor = common.borrow().foreground_executor.background_executor();
         let connection = X11Connection(X11Client(Rc::new_cyclic(|this| {
@@ -654,8 +677,9 @@ impl X11Connection {
                 keyboard_focused_window: None,
                 xkb: xkb_state,
                 keyboard_layout,
-                ximc,
-                xim_handler,
+                ximc: None,
+                xim_handler: None,
+                xim_selection,
 
                 compose_state,
                 pre_edit_text: None,
@@ -683,6 +707,7 @@ impl X11Connection {
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
         connection.register_sources(&handle, background_executor)?;
+        connection.connect_xim();
         let xcb_connection = connection.0.0.borrow().xcb_connection.clone();
         xcb_flush(&xcb_connection);
         Ok(connection)
@@ -961,14 +986,8 @@ impl X11Client {
                         }
                     }
                     Err(err) => {
-                        // this might happen when xim server crashes on one of the events
-                        // we do lose 1-2 keys when crash happens since there is no reliable way to get that info
-                        // luckily, x11 sends us window not found error when xim server crashes upon further key press
-                        // hence we fall back to handle_event
                         log::error!("XIMClientError: {}", err);
-                        let mut state = self.0.borrow_mut();
-                        state.take_xim();
-                        drop(state);
+                        self.disconnect_xim();
                         self.handle_event(event);
                     }
                 }
@@ -988,13 +1007,98 @@ impl X11Client {
         Ok(())
     }
 
+    /// Connects to the input method if it runs. `enable_ime` follows once it is ready.
+    fn connect_xim(&self) {
+        let mut state = self.0.borrow_mut();
+        let Some(selection) = state.xim_selection else {
+            return;
+        };
+        let reply = get_reply(
+            || "Failed to look for the X11 input method",
+            state.xcb_connection.get_selection_owner(selection),
+        );
+        let owner = reply.log_err().map_or(x11rb::NONE, |reply| reply.owner);
+        if owner == x11rb::NONE {
+            return;
+        }
+        // `X11rbClient` makes a window for itself, doesn't tell which one, and leaves it behind.
+        let Some(other_windows) = state.top_level_windows() else {
+            return;
+        };
+        let xcb_connection = state.xcb_connection.clone();
+        let ximc = X11rbClient::init(xcb_connection.clone(), state.x_root_index, None);
+        let mut client_window = state.top_level_windows().unwrap_or_default();
+        client_window.retain(|window| !other_windows.contains(window));
+        let client_window = client_window.pop();
+        let Some(ximc) = ximc.log_err() else {
+            if let Some(client_window) = client_window {
+                xcb_connection.destroy_window(client_window).log_err();
+            }
+            return;
+        };
+        let mut xim_handler = XimHandler::new();
+        xim_handler.client_window = client_window;
+        xim_handler.window = state.keyboard_focused_window.unwrap_or_default();
+        state.restore_xim(ximc, xim_handler);
+
+        // fcitx 5 before 5.1.13 can overlook a request that arrives while it starts, until the
+        // next event wakes it up.
+        let wake_up = ClientMessageEvent::new(32, owner, selection, [0; 5]);
+        let this = state.this.clone();
+        let executor = state.common.borrow().foreground_executor.clone();
+        let background_executor = executor.background_executor();
+        executor
+            .spawn(async move {
+                for attempt in 0..6 {
+                    let delay = Duration::from_millis(100 << attempt);
+                    background_executor.timer(delay).await;
+                    let Some(client) = this.get_client() else {
+                        return;
+                    };
+                    let state = client.0.borrow();
+                    if !state.has_xim() || state.has_input_context() {
+                        return;
+                    }
+                    let connection = &state.xcb_connection;
+                    connection
+                        .send_event(false, owner, EventMask::NO_EVENT, wake_up)
+                        .log_err();
+                    xcb_flush(connection);
+                }
+            })
+            .detach();
+    }
+
+    /// Sends the next keys to the window, and keeps the text of an unfinished composition there.
+    fn disconnect_xim(&self) {
+        let mut state = self.0.borrow_mut();
+        state.ximc = None;
+        let Some(xim_handler) = state.xim_handler.take() else {
+            return;
+        };
+        if let Some(client_window) = xim_handler.client_window {
+            state.xcb_connection.destroy_window(client_window).log_err();
+        }
+        let was_composing = std::mem::take(&mut state.composing);
+        drop(state);
+        if was_composing && let Some(window) = self.get_window(xim_handler.window) {
+            window.handle_ime(ImeInput::UnmarkText);
+            window.forget_composed_text();
+        }
+    }
+
     pub(crate) fn enable_ime(&self) {
         let mut state = self.0.borrow_mut();
         if !state.has_xim() {
+            drop(state);
+            self.connect_xim();
+            return;
+        }
+        if !state.has_input_context() {
             return;
         }
 
-        let Some((mut ximc, xim_handler)) = state.take_xim() else {
+        let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
             return;
         };
         let mut ic_attributes = ximc
@@ -1026,8 +1130,15 @@ impl X11Client {
                     });
             }
         }
-        ximc.create_ic(xim_handler.im_id, ic_attributes.build())
-            .ok();
+        let im_id = xim_handler.im_id;
+        if let Some(input_context_id) = xim_handler.input_context(xim_handler.window) {
+            ximc.set_ic_values(im_id, input_context_id, ic_attributes.build())
+                .and_then(|()| ximc.set_focus(im_id, input_context_id))
+                .log_err();
+            xim_handler.focused_ic = Some(input_context_id);
+        } else if xim_handler.request_input_context() {
+            ximc.create_ic(im_id, ic_attributes.build()).log_err();
+        }
         let mut state = self.0.borrow_mut();
         state.restore_xim(ximc, xim_handler);
     }
@@ -1040,10 +1151,11 @@ impl X11Client {
             ximc, xim_handler, ..
         } = &mut *state;
         if let (Some(ximc), Some(xim_handler)) = (ximc, xim_handler)
-            && xim_handler.focused_ic.replace(xim_handler.ic_id) != Some(xim_handler.ic_id)
+            && let Some(input_context_id) = xim_handler.input_context(window)
+            && xim_handler.focused_ic.replace(input_context_id) != Some(input_context_id)
         {
             // IBus ignores the place of the caret in a context without the focus.
-            ximc.set_focus(xim_handler.im_id, xim_handler.ic_id)
+            ximc.set_focus(xim_handler.im_id, input_context_id)
                 .log_err();
         }
         drop(state);
@@ -1061,9 +1173,18 @@ impl X11Client {
         if let Some(xim_handler) = state.xim_handler.as_mut() {
             xim_handler.clear_preedit();
         }
-        if let Some(mut ximc) = state.ximc.take() {
-            if let Some(xim_handler) = state.xim_handler.as_ref() {
-                ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
+        if state.has_input_context()
+            && let Some(mut ximc) = state.ximc.take()
+        {
+            let has_focus = state.keyboard_focused_window.is_some();
+            if let Some(xim_handler) = state.xim_handler.as_mut() {
+                if let Some(input_context_id) = xim_handler.input_context(xim_handler.window) {
+                    ximc.reset_ic(xim_handler.im_id, input_context_id).ok();
+                    if !has_focus {
+                        ximc.unset_focus(xim_handler.im_id, input_context_id).ok();
+                        xim_handler.focused_ic = None;
+                    }
+                }
             } else {
                 log::error!("bug: xim handler not set in reset_ime");
             }
@@ -1089,6 +1210,12 @@ impl X11Client {
             .windows
             .get(&win)
             .map(|window_reference| window_reference.window.clone())
+    }
+
+    fn is_root_window(&self, window: xproto::Window) -> bool {
+        let state = self.0.borrow();
+        let mut screens = state.xcb_connection.setup().roots.iter();
+        screens.any(|screen| screen.root == window)
     }
 
     fn read_xdnd_data(
@@ -1263,6 +1390,13 @@ impl X11Client {
         }
         if let Event::XfixesSelectionNotify(event) = &event {
             let mut state = self.0.borrow_mut();
+            if state.xim_selection == Some(event.selection) {
+                drop(state);
+                // The input method started, restarted or ended.
+                self.disconnect_xim();
+                self.connect_xim();
+                return Some(());
+            }
             // The event may be older than our last copy, which the app can still paste.
             if !state.clipboard.owns_selection(event.selection) {
                 state.clipboard_item = None;
@@ -1422,7 +1556,7 @@ impl X11Client {
             // next, no event takes this back and it would stay active.
             Event::FocusIn(event) | Event::FocusOut(event)
                 if event.detail == xproto::NotifyDetail::POINTER => {}
-            Event::ConfigureNotify(event) => {
+            Event::ConfigureNotify(event) if !self.is_root_window(event.window) => {
                 let bounds = Bounds {
                     origin: Point {
                         x: event.x.into(),
@@ -1443,16 +1577,21 @@ impl X11Client {
                     .borrow_mut()
                     .follow_monitor_refresh_rate(event.window);
             }
-            Event::RandrScreenChangeNotify(event) => {
+            Event::RandrScreenChangeNotify(randr::ScreenChangeNotifyEvent { root, .. })
+            | Event::ConfigureNotify(xproto::ConfigureNotifyEvent { window: root, .. }) => {
                 let mut state = self.0.borrow_mut();
-                state.query_monitor_refresh_rates(event.root).log_err();
-                let windows = state.windows.keys().copied().collect::<Vec<_>>();
-                for window in windows {
-                    state.follow_monitor_refresh_rate(window);
+                state.query_monitor_refresh_rates(root).log_err();
+                let windows = state.windows.values().map(|window| window.window.clone());
+                let windows = windows.collect::<Vec<_>>();
+                for window in &windows {
+                    state.follow_monitor_refresh_rate(window.x_window);
                 }
                 let common = state.common.clone();
                 // GPUI reads the displays while it handles this.
                 drop(state);
+                for window in windows {
+                    window.update_display();
+                }
                 let callback = common.borrow_mut().callbacks.displays_changed.take();
                 if let Some(mut callback) = callback {
                     callback();
@@ -1493,9 +1632,6 @@ impl X11Client {
                 // A release that happened while unfocused never arrives.
                 state.held_key = None;
                 if let Some(handler) = state.xim_handler.as_mut() {
-                    if handler.window != event.event {
-                        handler.clear_preedit();
-                    }
                     handler.window = event.event;
                 }
                 drop(state);
@@ -1920,6 +2056,11 @@ impl X11Client {
             XimCallbackEvent::XimPreeditEvent(window, text, caret) => {
                 self.xim_handle_preedit(window, text, caret);
             }
+            XimCallbackEvent::XimReadyEvent => {
+                if self.0.borrow().keyboard_focused_window.is_some() {
+                    self.enable_ime();
+                }
+            }
         };
     }
 
@@ -1943,6 +2084,20 @@ impl X11Client {
         }
     }
 
+    /// Returns the window's input context, or asks the input method to make it.
+    fn prepare_input_context(&self, window: xproto::Window) -> Option<u16> {
+        let mut state = self.0.borrow_mut();
+        let xim_handler = state.xim_handler.as_mut()?;
+        // Without a window manager, a window can get keys without a focus event.
+        xim_handler.window = window;
+        let input_context_id = xim_handler.input_context(window);
+        drop(state);
+        if input_context_id.is_none() {
+            self.enable_ime();
+        }
+        input_context_id
+    }
+
     fn xim_handle_event(&self, event: Event) -> Option<()> {
         if let Event::KeyPress(key) | Event::KeyRelease(key) = &event {
             let window = self.get_window(key.event)?;
@@ -1959,24 +2114,23 @@ impl X11Client {
             }
         }
         match event {
-            Event::KeyPress(event) | Event::KeyRelease(event) => {
+            Event::KeyPress(key) | Event::KeyRelease(key) => {
+                let Some(input_context_id) = self.prepare_input_context(key.event) else {
+                    return self.handle_event(event);
+                };
                 let mut state = self.0.borrow_mut();
                 state.pre_key_char_down = Some(keystroke_from_xkb(
                     &state.xkb,
                     state.modifiers,
-                    event.detail.into(),
+                    key.detail.into(),
                 ));
-                let (mut ximc, mut xim_handler) = state.take_xim()?;
+                let (mut ximc, xim_handler) = state.take_xim()?;
                 drop(state);
-                if xim_handler.window != event.event {
-                    xim_handler.clear_preedit();
-                }
-                xim_handler.window = event.event;
                 ximc.forward_event(
                     xim_handler.im_id,
-                    xim_handler.ic_id,
+                    input_context_id,
                     xim::ForwardEventFlag::empty(),
-                    &event,
+                    &key,
                 )
                 .context("X11: Failed to forward XIM event")
                 .log_err();
@@ -1997,7 +2151,10 @@ impl X11Client {
             return None;
         };
         let mut state = self.0.borrow_mut();
-        state.composing = false;
+        let xim_handler = state.xim_handler.as_ref();
+        if xim_handler.is_some_and(|xim_handler| xim_handler.window == window.x_window) {
+            state.composing = false;
+        }
         drop(state);
         window.handle_ime(ImeInput::InsertText(text));
         Some(())
@@ -2016,7 +2173,9 @@ impl X11Client {
 
         let mut state = self.0.borrow_mut();
         let (mut ximc, xim_handler) = state.take_xim()?;
-        state.composing = !text.is_empty();
+        if xim_handler.window == window.x_window {
+            state.composing = !text.is_empty();
+        }
         drop(state);
         window.handle_ime(ImeInput::SetMarkedText(text, caret));
 
@@ -2027,8 +2186,8 @@ impl X11Client {
                     xim::AttributeName::InputStyle,
                     xim::InputStyle::PREEDIT_CALLBACKS,
                 )
-                .push(xim::AttributeName::ClientWindow, xim_handler.window)
-                .push(xim::AttributeName::FocusWindow, xim_handler.window)
+                .push(xim::AttributeName::ClientWindow, window.x_window)
+                .push(xim::AttributeName::FocusWindow, window.x_window)
                 .nested_list(xim::AttributeName::PreeditAttributes, |b| {
                     b.push(
                         xim::AttributeName::SpotLocation,
@@ -2039,8 +2198,10 @@ impl X11Client {
                     );
                 })
                 .build();
-            ximc.set_ic_values(xim_handler.im_id, xim_handler.ic_id, ic_attributes)
-                .ok();
+            if let Some(input_context_id) = xim_handler.input_context(window.x_window) {
+                ximc.set_ic_values(xim_handler.im_id, input_context_id, ic_attributes)
+                    .ok();
+            }
         }
         let mut state = self.0.borrow_mut();
         state.restore_xim(ximc, xim_handler);
@@ -2117,29 +2278,24 @@ impl X11Client {
             .iter()
             .enumerate()
             .filter_map(|(root_id, _)| {
-                Some(Rc::new(
-                    X11Display::new(
-                        &state.xcb_connection,
-                        &state.atoms,
-                        state.scale_factor,
-                        root_id,
-                    )
-                    .ok()?,
-                ) as Rc<dyn PlatformDisplay>)
+                let (xcb, atoms) = (&state.xcb_connection, &state.atoms);
+                X11Display::on_screen(xcb, atoms, state.scale_factor, root_id).ok()
             })
+            .flatten()
+            .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
             .collect()
     }
 
     pub(crate) fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         let state = self.0.borrow();
-        X11Display::new(
+        let displays = X11Display::on_screen(
             &state.xcb_connection,
             &state.atoms,
             state.scale_factor,
             state.x_root_index,
         )
-        .log_err()
-        .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
+        .log_err()?;
+        Some(Rc::new(displays.into_iter().next()?))
     }
 
     /// Follows the scale factor and the mouse cursors when the desktop's settings change them.
@@ -2641,6 +2797,28 @@ impl X11ClientState {
         self.ximc.is_some() && self.xim_handler.is_some()
     }
 
+    /// Returns the windows on the root window that this connection has made.
+    fn top_level_windows(&self) -> Option<Vec<xproto::Window>> {
+        let setup = self.xcb_connection.setup();
+        let reply = get_reply(
+            || "Failed to list the X11 windows",
+            self.xcb_connection
+                .query_tree(setup.roots[self.x_root_index].root),
+        );
+        let mut windows = reply.log_err()?.children;
+        windows.retain(|window| window & !setup.resource_id_mask == setup.resource_id_base);
+        Some(windows)
+    }
+
+    /// Whether the input method is ready. It answers earlier requests with an error.
+    fn has_input_context(&self) -> bool {
+        self.ximc.is_some()
+            && self
+                .xim_handler
+                .as_ref()
+                .is_some_and(|xim_handler| xim_handler.connected)
+    }
+
     fn take_xim(&mut self) -> Option<(X11rbClient<Rc<XCBConnection>>, XimHandler)> {
         let ximc = self
             .ximc
@@ -2999,20 +3177,26 @@ pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
 /// The refresh interval of the monitor that shows most of the window, or of the first monitor
 /// when the window is on none.
 fn refresh_rate_for(window: Bounds<i32>, monitors: &[(Bounds<i32>, Duration)]) -> Option<Duration> {
-    let visible_area = |monitor: &Bounds<i32>| {
-        let overlap = monitor.intersect(&window).size;
+    monitor_showing(window, monitors, |monitor| monitor.0).map(|(_, refresh_rate)| *refresh_rate)
+}
+
+/// The monitor that shows most of the window, or the first one when the window is on none.
+pub(crate) fn monitor_showing<T>(
+    window: Bounds<i32>,
+    monitors: impl IntoIterator<Item = T>,
+    bounds: impl Fn(&T) -> Bounds<i32>,
+) -> Option<T> {
+    let visible_area = |monitor: &T| {
+        let overlap = bounds(monitor).intersect(&window).size;
         i64::from(overlap.width.max(0)) * i64::from(overlap.height.max(0))
     };
-    monitors
-        .iter()
-        .reduce(|best, monitor| {
-            if visible_area(&monitor.0) > visible_area(&best.0) {
-                monitor
-            } else {
-                best
-            }
-        })
-        .map(|(_, refresh_rate)| *refresh_rate)
+    monitors.into_iter().reduce(|best, monitor| {
+        if visible_area(&monitor) > visible_area(&best) {
+            monitor
+        } else {
+            best
+        }
+    })
 }
 
 /// Applies a visibility change to the refresh loop and reports the
@@ -3072,6 +3256,27 @@ fn detect_compositor_gpu(
     let metadata = std::fs::metadata(&path).ok()?;
 
     crate::linux::compositor_gpu_hint_from_dev_t(metadata.rdev())
+}
+
+/// Returns the selection that the input method named by `XMODIFIERS` owns while it runs, and asks
+/// for an event whenever the owner changes.
+fn watch_input_method(xcb_connection: &XCBConnection, screen_index: usize) -> Option<xproto::Atom> {
+    let modifiers = std::env::var("XMODIFIERS").ok()?;
+    let name = format!("@server={}", modifiers.strip_prefix("@im=")?);
+    let reply = get_reply(
+        || "Failed to intern the X11 input method's name",
+        xcb_connection.intern_atom(false, name.as_bytes()),
+    );
+    let selection = reply.log_err()?.atom;
+    let root = xcb_connection.setup().roots[screen_index].root;
+    let events = xfixes::SelectionEventMask::SET_SELECTION_OWNER
+        | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
+        | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE;
+    // Without XFixes, the next focus connects to an input method that started later.
+    let watch = xfixes::query_version(xcb_connection, 1, 0)
+        .and_then(|_| xfixes::select_selection_input(xcb_connection, root, selection, events));
+    check_reply(|| "Failed to watch the X11 input method", watch).log_err();
+    Some(selection)
 }
 
 /// EWMH requires a compositing manager to own this selection while it runs.
@@ -4144,7 +4349,7 @@ mod tests {
             &GraphicalEnvironment::detect(),
         )?;
         let client: &X11Client = &connection;
-        let open = |id: u64, screen| -> anyhow::Result<_> {
+        let open = |id: u64, screen: u64| -> anyhow::Result<_> {
             let handle = WindowHandle::<Empty>::new(id.into()).into();
             let window = client.open_window(
                 handle,
@@ -4162,7 +4367,7 @@ mod tests {
                     focus: false,
                     show: false,
                     icon: None,
-                    display_id: Some(DisplayId::new(screen)),
+                    display_id: Some(DisplayId::new(screen << 32)),
                     app_id: None,
                     window_min_size: None,
                 },

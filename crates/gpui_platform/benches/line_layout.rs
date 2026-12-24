@@ -6,13 +6,13 @@ use gpui::{
 };
 use std::{fmt, hint::black_box, rc::Rc, sync::Arc};
 
-#[gpui::bench(inputs = ["short", "paragraph", "long", "cyrillic"], input_name = "growing", group = "LineLayout")]
+#[gpui::bench(inputs = ["short", "paragraph", "long", "cyrillic", "wrapped"], input_name = "growing", group = "LineLayout")]
 fn growing(case: &&str, cx: &mut BenchAppContext) {
     let system = cx.read(|app| app.text_system().clone());
     let (word, initial) = match *case {
         "short" => ("hello ", 1),
         "paragraph" => ("hello ", 128),
-        "long" => ("hello ", 1024),
+        "long" | "wrapped" => ("hello ", 1024),
         "cyrillic" => ("привет ", 128),
         _ => unreachable!(),
     };
@@ -30,7 +30,15 @@ fn growing(case: &&str, cx: &mut BenchAppContext) {
     let grow = || {
         let window = WindowTextSystem::new(system.clone());
         for (text, runs) in &versions {
-            black_box(window.layout_line(text, px(14.), runs, None));
+            if *case == "wrapped" {
+                black_box(
+                    window
+                        .shape_text(text.clone(), px(14.), runs, Some(px(600.)), None)
+                        .unwrap(),
+                );
+            } else {
+                black_box(window.layout_line(text, px(14.), runs, None));
+            }
         }
     };
     grow();

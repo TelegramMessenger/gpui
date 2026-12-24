@@ -14,9 +14,10 @@
 //! Each benchmark measures one kind of frame that dominates real use: a full
 //! refresh, a cursor blink, typing with a completion menu open, scrolling an editor,
 //! moving the selection in the file tree, streaming a chat reply, hovering,
-//! drag-resizing the window, zooming the font size, pressing a key and moving the
-//! pointer in turn, moving the pointer along a message with a link, and drawing
-//! new one-line previews of long messages.
+//! drag-resizing the window, zooming the font size in steps of 1 px and of a tenth,
+//! pressing a key and moving the pointer in turn, moving the pointer along a message
+//! with a link, drawing new one-line previews of long messages, and typing at the end
+//! of a long paragraph.
 //! Set `GPUI_BENCH_SCENE_STATS=1` to print the scene's primitive counts.
 //!
 //! Text needs the platform's real text system: `--features bench-support` enables
@@ -1709,6 +1710,18 @@ impl Render for Previews {
     }
 }
 
+/// A paragraph of 350 words, and how many characters were typed at its end.
+struct Paragraph(usize);
+impl Render for Paragraph {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let text = "Words of a long message that is typed at its end. ".repeat(46);
+        div()
+            .w(px(600.))
+            .font_family(UI_FONT)
+            .child(text[..2_000 + self.0 % 256].to_string())
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Scenario {
     FullRefresh,
@@ -1720,9 +1733,11 @@ enum Scenario {
     Hover,
     WindowResize,
     FontZoom,
+    SmoothZoom,
     KeyHover,
     LinkHover,
     Previews,
+    ParagraphTyping,
 }
 
 impl fmt::Display for Scenario {
@@ -1737,9 +1752,11 @@ impl fmt::Display for Scenario {
             Scenario::Hover => "hover",
             Scenario::WindowResize => "window-resize",
             Scenario::FontZoom => "font-zoom",
+            Scenario::SmoothZoom => "smooth-zoom",
             Scenario::KeyHover => "key-hover",
             Scenario::LinkHover => "link-hover",
             Scenario::Previews => "previews",
+            Scenario::ParagraphTyping => "paragraph-typing",
         })
     }
 }
@@ -1755,9 +1772,11 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::Hover,
         Scenario::WindowResize,
         Scenario::FontZoom,
+        Scenario::SmoothZoom,
         Scenario::KeyHover,
         Scenario::LinkHover,
         Scenario::Previews,
+        Scenario::ParagraphTyping,
     ]
 }
 
@@ -1946,6 +1965,15 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
                 cx.notify();
             })
         }
+        Scenario::ParagraphTyping => {
+            let root = window.update(|window, cx| window.replace_root(cx, |_, _| Paragraph(0)));
+            cx.run_until_idle();
+            cx.bench_renderer(root, |view, _, cx| {
+                step += 1;
+                view.0 += 1;
+                cx.notify();
+            })
+        }
         Scenario::WindowResize => window.bench_window(|window| {
             step += 1;
             window.simulate_resize(resize_viewport(step));
@@ -1953,6 +1981,11 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
         Scenario::FontZoom => cx.bench_renderer(workspace.clone(), |workspace, window, cx| {
             step += 1;
             workspace.set_font_size(zoom_font_size(step), window, cx);
+        }),
+        Scenario::SmoothZoom => cx.bench_renderer(workspace.clone(), |workspace, window, cx| {
+            step += 1;
+            // No size comes twice, so the exact one is never cached.
+            workspace.set_font_size(11. + step as f32 * 0.0997 % 9., window, cx);
         }),
     }
 
@@ -1964,7 +1997,7 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             Scenario::EditorScroll => editor.read(cx).scrolls,
             Scenario::ProjectPanelNavigation => project_panel.read(cx).navigations,
             Scenario::AgentStreaming => agent_panel.read(cx).streamed_words,
-            Scenario::FontZoom => workspace.read(cx).zooms,
+            Scenario::FontZoom | Scenario::SmoothZoom => workspace.read(cx).zooms,
             Scenario::WindowResize => {
                 assert_eq!(window.viewport_size(), resize_viewport(step));
                 step
@@ -1974,7 +2007,8 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             | Scenario::Hover
             | Scenario::KeyHover
             | Scenario::LinkHover
-            | Scenario::Previews => step,
+            | Scenario::Previews
+            | Scenario::ParagraphTyping => step,
         };
         assert_eq!(completed, step, "{scenario} skipped or repeated work");
     });

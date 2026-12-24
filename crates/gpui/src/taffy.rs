@@ -4,8 +4,8 @@ use crate::{
     element::PathHash,
     size,
     util::{
-        round_half_toward_zero, round_stroke_to_device_pixel, round_to_device_pixel,
-        scale_to_device_pixels,
+        DEVICE_PIXEL_TOLERANCE, round_half_toward_zero, round_stroke_to_device_pixel,
+        round_to_device_pixel, scale_to_device_pixels,
     },
 };
 use gpui_util::collections::FxHashMap;
@@ -863,15 +863,11 @@ impl TaffyLayoutEngine {
         let free_width = available_width - layout.size.width - layout.margin.right;
         let mut outer_origin = Point::<f32>::from(layout.location);
         outer_origin.x += free_width.max(0.) * share;
-        let outer_far = outer_origin + Point::from(Size::from(layout.size));
-        let snapped_bounds = Bounds::from_corners(
-            outer_origin.map(round_half_toward_zero),
-            outer_far.map(round_half_toward_zero),
-        );
+        let bounds = Self::snap_absolute_bounds(outer_origin, layout.size.into(), scale_factor);
         self.absolute_layouts.insert(
             id,
             AbsoluteLayout {
-                bounds: (snapped_bounds / scale_factor).map(Pixels),
+                bounds,
                 outer_origin,
             },
         );
@@ -957,7 +953,7 @@ impl TaffyLayoutEngine {
         if style.display != taffy::Display::None {
             size = size + Size::from(layout.margin.sum_axes());
         }
-        size.map(|length: f32| Pixels(round_half_toward_zero(length.max(0.)) / scale_factor))
+        size.map(|length: f32| Pixels(round_edge(length.max(0.)) / scale_factor))
     }
 
     pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
@@ -1001,9 +997,7 @@ impl TaffyLayoutEngine {
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
         let far = origin + Point::from(Size::from(layout.size));
         let padding = layout.padding;
-        let span = |start, end| {
-            Pixels((round_half_toward_zero(end) - round_half_toward_zero(start)) / scale_factor)
-        };
+        let span = |start, end| Pixels((round_edge(end) - round_edge(start)) / scale_factor);
         Edges {
             top: span(origin.y, origin.y + padding.top),
             right: span(far.x - padding.right, far.x),
@@ -1023,8 +1017,8 @@ impl TaffyLayoutEngine {
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
         let far = origin + Point::from(Size::from(layout.size));
         let span = |edge: f32, margin: f32| {
-            let end = round_half_toward_zero(edge + margin.max(0.));
-            Pixels((end - round_half_toward_zero(edge)) / scale_factor)
+            let end = round_edge(edge + margin.max(0.));
+            Pixels((end - round_edge(edge)) / scale_factor)
         };
         Size {
             width: span(far.x, layout.margin.right),
@@ -1121,10 +1115,7 @@ impl TaffyLayoutEngine {
         scale_factor: f32,
     ) -> Bounds<Pixels> {
         let far = origin + Point::from(size);
-        let bounds = Bounds::from_corners(
-            origin.map(round_half_toward_zero),
-            far.map(round_half_toward_zero),
-        );
+        let bounds = Bounds::from_corners(origin.map(round_edge), far.map(round_edge));
         (bounds / scale_factor).map(Pixels)
     }
 }
@@ -1334,6 +1325,13 @@ fn logical_measurement_limit(device: f32, scale_factor: f32) -> Pixels {
     } else {
         logical
     })
+}
+
+/// Rounds an edge of a box to a device pixel. The boxes that meet at an edge add it up from
+/// different lengths, so a float error can put an edge at half a pixel past the tie for only one
+/// of them.
+fn round_edge(edge: f32) -> f32 {
+    round_half_toward_zero((edge.abs() - DEVICE_PIXEL_TOLERANCE).copysign(edge))
 }
 
 fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) -> Size<f32> {
@@ -2968,6 +2966,67 @@ mod tests {
                 let snapped = snap_measured_size_to_device_pixels(measured, scale);
                 assert_eq!(snapped.width, device, "scale {scale}");
                 assert_eq!(snapped.height, device + 1., "scale {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn float_errors_do_not_move_an_edge_past_the_tie() {
+        for (tie, pixel) in [(1.5_f32, 1.), (1000.5, 1000.)] {
+            assert_eq!(round_edge(tie.next_up()), pixel);
+            assert_eq!(round_edge(-tie.next_up()), -pixel);
+        }
+        assert_eq!(round_edge(1.51), 2.);
+        assert_eq!(round_edge(-1.51), -2.);
+        assert_eq!(round_edge(0.).to_bits(), 0_f32.to_bits());
+    }
+
+    #[crate::test]
+    fn boxes_that_meet_at_an_edge_snap_it_to_the_same_pixel(cx: &mut TestAppContext) {
+        const WIDTHS: Range<u16> = 150..350;
+
+        // Each pair of rows shares the edge in the middle.
+        let window = cx.open_window(size(px(800.), px(600.)), |_, _| FrameView {
+            frame: Rc::default(),
+            frames: Rc::new(vec![frame(|_| {
+                let row = |width: u16, count: usize| {
+                    let columns = (0..count).map(move |index| {
+                        div()
+                            .flex_1()
+                            .debug_selector(move || format!("{width}-{count}-{index}"))
+                    });
+                    div().flex().w(px(width.into())).children(columns)
+                };
+                div()
+                    .pl(px(29.))
+                    .children(WIDTHS.flat_map(|width| [row(width, 2), row(width, 6)]))
+                    .into_any_element()
+            })]),
+        });
+
+        for scale_factor in [1., 1.25, 1.5] {
+            cx.simulate_window_scale_factor_change(window.into(), scale_factor);
+            cx.run_until_parked();
+            let bounds = window
+                .update(cx, |_, window, _| {
+                    window.rendered_frame.debug_bounds.clone()
+                })
+                .unwrap();
+            for width in WIDTHS {
+                let edges = |(count, index): (usize, usize)| {
+                    let bounds = bounds[format!("{width}-{count}-{index}").as_str()];
+                    [bounds.left(), bounds.right()].map(|edge| (edge.0 * scale_factor).round())
+                };
+                let neighbors = (1..6)
+                    .map(|index| [(6, index - 1), (6, index)])
+                    .chain([[(2, 0), (6, 3)], [(6, 2), (2, 1)]]);
+                for [left, right] in neighbors {
+                    assert_eq!(
+                        edges(left)[1],
+                        edges(right)[0],
+                        "{left:?} and {right:?} in {width}px at {scale_factor}"
+                    );
+                }
             }
         }
     }

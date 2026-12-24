@@ -285,6 +285,7 @@ impl WaylandSurfaceState {
             };
             positioner.destroy();
 
+            let has_grab = popup_grab.is_some();
             if let Some((serial, seat)) = popup_grab {
                 xdg_popup.grab(&seat, serial);
             }
@@ -296,6 +297,7 @@ impl WaylandSurfaceState {
             return Ok(WaylandSurfaceState::Popup(WaylandPopupSurfaceState {
                 xdg_surface,
                 xdg_popup,
+                has_grab,
                 options: options.clone(),
                 requested_size: Cell::new(size),
                 next_reposition_token: Cell::new(0),
@@ -436,6 +438,8 @@ impl WaylandLayerSurfaceState {
 pub(super) struct WaylandPopupSurfaceState {
     xdg_surface: xdg_surface::XdgSurface,
     xdg_popup: xdg_popup::XdgPopup,
+    // `options` can ask for a grab, but before the first press there is none to get.
+    has_grab: bool,
     // Kept so the popup can be re-anchored via `xdg_popup.reposition` when resized.
     options: PopupOptions,
     // The size of the last positioner, which leaves out the popup's shadow.
@@ -1230,9 +1234,33 @@ impl WaylandWindowStatePtr {
         for child in state.children.keys() {
             let child = get_window(&mut client.borrow_mut(), child);
             if let Some(child) = child.filter(|child| child.popup_parent().is_some()) {
-                child.destroy_child_popups();
-                child.state.borrow_mut().surface_state.destroy();
+                child.destroy_popup();
             }
+        }
+    }
+
+    fn destroy_popup(&self) {
+        self.destroy_child_popups();
+        self.state.borrow_mut().surface_state.destroy();
+    }
+
+    /// Takes this popup and those anchored to it off the screen at once, and closes their
+    /// windows.
+    pub(crate) fn dismiss_popup(&self) {
+        self.destroy_popup();
+        self.close();
+    }
+
+    /// Whether this is a popup that is off the screen already, while its window is still closing.
+    pub(crate) fn is_dismissed(&self) -> bool {
+        self.xdg_surface()
+            .is_some_and(|xdg_surface| !xdg_surface.is_alive())
+    }
+
+    pub(crate) fn is_grabbing_popup(&self) -> bool {
+        match &self.state.borrow().surface_state {
+            WaylandSurfaceState::Popup(popup) => popup.has_grab,
+            WaylandSurfaceState::Xdg(_) | WaylandSurfaceState::LayerShell(_) => false,
         }
     }
 
@@ -2312,6 +2340,10 @@ impl PlatformWindow for WaylandWindow {
         self.0.show();
         let state = self.borrow();
         if let Some(activation) = &state.globals.activation {
+            if let Some(token) = state.client.take_activation_token() {
+                activation.activate(token, &state.surface);
+                return;
+            }
             let token = activation.get_activation_token(
                 &state.globals.qh,
                 PendingActivation::Window(state.surface.id()),

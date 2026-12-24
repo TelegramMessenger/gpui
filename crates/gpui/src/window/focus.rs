@@ -163,6 +163,11 @@ impl Window {
         self.focus_generation
     }
 
+    /// Whether `key` last went down after the focus moved to where it is now.
+    pub(crate) fn key_was_pressed_in_focus(&self, key: &str) -> bool {
+        self.key_press_generations.get(key) == Some(&self.focus_generation)
+    }
+
     pub(crate) fn new_focus_lost_listener(
         &self,
         listener: AnyObserver,

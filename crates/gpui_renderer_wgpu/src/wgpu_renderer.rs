@@ -26,6 +26,9 @@ const MAX_IDLE_SCRATCH_BYTES: usize = 64 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
+mod window_surface;
+use window_surface::WindowSurface;
+
 /// Shader variant for backends with storage buffer support.
 const STORAGE_BUFFER_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
@@ -774,7 +777,7 @@ struct WgpuRendererCore {
 enum RendererState {
     /// Frames can be drawn.
     Ready {
-        surface: wgpu::Surface<'static>,
+        surface: WindowSurface,
         core: WgpuRendererCore,
     },
     /// The native surface is gone (Android `TerminateWindow`, browser context loss) but
@@ -963,7 +966,10 @@ impl WgpuRenderer {
         };
 
         let mut ctx_ref = gpu_context.borrow_mut();
-        let surface_configured = new_context.is_some();
+        // Adapter selection configures the surface with this same configuration when it creates
+        // the context. The first frame does so for a window that appears with it.
+        let configure_surface =
+            new_context.is_none() && !window_surface::appears_with_first_frame(raw_window_handle);
         let context = match new_context {
             Some(new_context) => ctx_ref.insert(new_context),
             None => {
@@ -980,7 +986,7 @@ impl WgpuRenderer {
             context,
             surface,
             config,
-            surface_configured,
+            configure_surface,
             compositor_gpu,
             atlas,
         )
@@ -1006,7 +1012,7 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
     ) -> anyhow::Result<Self> {
         let atlas = Rc::new(WgpuAtlas::from_context(context));
-        Self::new_internal(None, context, surface, config, false, None, atlas)
+        Self::new_internal(None, context, surface, config, true, None, atlas)
     }
 
     /// Returns the desired swapchain latency for `device_type`.
@@ -1124,15 +1130,13 @@ impl WgpuRenderer {
         context: &WgpuContext,
         surface: wgpu::Surface<'static>,
         config: WgpuSurfaceConfig,
-        surface_configured: bool,
+        configure_surface: bool,
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Rc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
-        // Adapter selection configures the surface with this same configuration when it
-        // creates the context, so only configure it here when that did not happen.
-        if !surface_configured {
+        if configure_surface {
             surface.configure(&context.device, &surface_config);
         }
 
@@ -1144,7 +1148,10 @@ impl WgpuRenderer {
         Ok(Self {
             context: gpu_context,
             compositor_gpu,
-            state: RendererState::Ready { surface, core },
+            state: RendererState::Ready {
+                surface: surface.into(),
+                core,
+            },
             surface_config,
             atlas,
             transparent_alpha_mode,
@@ -1963,6 +1970,7 @@ impl WgpuRenderer {
         let RendererState::Ready { surface, core } = &mut self.state else {
             return false;
         };
+        surface.prepare_frame(&core.resources.device, &self.surface_config);
 
         if let Some(error) = self.last_surface_error.take().or_else(|| {
             self.device_errors
@@ -3885,7 +3893,10 @@ impl WgpuRenderer {
             core.rebuild_pipelines(SurfaceFormats::of(&self.surface_config).view, alpha_mode);
         }
         surface.configure(&core.resources.device, &self.surface_config);
-        self.state = RendererState::Ready { surface, core };
+        self.state = RendererState::Ready {
+            surface: surface.into(),
+            core,
+        };
 
         Ok(())
     }
@@ -3982,7 +3993,7 @@ impl WgpuRenderer {
             context,
             surface,
             config,
-            needs_new_context,
+            !needs_new_context,
             self.compositor_gpu,
             self.atlas.clone(),
         )?;

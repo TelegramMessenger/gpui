@@ -917,6 +917,73 @@ fn wrapping_measures_joined_letters_as_shaped() -> Result<()> {
     Ok(())
 }
 
+/// Letters join or stay apart at the edge of a highlight, depending on its font and the platform.
+#[test]
+fn truncation_measures_letters_at_the_edge_of_a_highlight_as_shaped() -> Result<()> {
+    use gpui::{FontWeight, TruncateFrom, rgb};
+
+    let platform = text_system_with_ibm_plex()?;
+    platform.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC)])?;
+    let text_system = Arc::new(TextSystem::new(platform));
+    let window_text_system = WindowTextSystem::new(text_system.clone());
+    let text: SharedString = "وصلت رسالة جديدة من صديقك في مجموعة العائلة".into();
+    let plain = TextRun {
+        font: Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Arabic".into()])),
+            ..font("IBM Plex Sans")
+        },
+        ..Default::default()
+    };
+    let colored = TextRun {
+        color: rgb(0xff0000).into(),
+        ..plain.clone()
+    };
+    let mut bold = plain.clone();
+    bold.font.weight = FontWeight::BOLD;
+
+    let size = px(16.);
+    let mut wrapper = text_system.line_wrapper(plain.font.clone(), size);
+    let mut too_wide = Vec::new();
+    for letters in ["ديدة", "ديقك", "جموع"] {
+        let start = text.find(letters).context("the text has the letters")?;
+        for (name, highlight) in [("colored", &colored), ("bold", &bold)] {
+            let runs = [
+                (start, &plain),
+                (letters.len(), highlight),
+                (text.len() - start - letters.len(), &plain),
+            ]
+            .map(|(len, run)| TextRun { len, ..run.clone() });
+            for width in [px(120.), px(130.), px(180.)] {
+                for from in [TruncateFrom::Start, TruncateFrom::End, TruncateFrom::Middle] {
+                    let (line, runs) = wrapper.truncate_line(text.clone(), width, "…", &runs, from);
+                    let line = window_text_system.shape_line(line, size, &runs, None);
+                    if line.width() > width {
+                        too_wide.push(format!(
+                            "{name} {letters:?}, {from:?}: {:?} is {} wide in {width}",
+                            line.text,
+                            line.width()
+                        ));
+                    }
+                }
+
+                let start = TruncateFrom::Start;
+                let (rows, runs) =
+                    wrapper.truncate_wrapped_line(text.clone(), width, 2, "…", &runs, start);
+                let rows = window_text_system.shape_text(rows, size, &runs, Some(width), None)?;
+                if rows[0].row_count() > 2 {
+                    too_wide.push(format!(
+                        "{name} {letters:?}: {:?} takes {} rows of {width}",
+                        rows[0].text,
+                        rows[0].row_count()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(too_wide.is_empty(), "{}", too_wide.join("\n"));
+    Ok(())
+}
+
 #[test]
 fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
@@ -1454,6 +1521,28 @@ fn walk_layout(
         index = next;
     }
     seen
+}
+
+/// Digits between Hebrew letters read from left to right, also the first one.
+#[test]
+fn numbers_between_hebrew_words_read_from_left_to_right() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
+    let text = "אבג 15 דה";
+    let layout = layout_with_script_fallbacks(&*text_system, text, &["Noto Sans Hebrew"])?;
+    for (index, c) in text.char_indices() {
+        let expected = if c.is_ascii_digit() {
+            gpui::WritingDirection::LeftToRight
+        } else {
+            gpui::WritingDirection::RightToLeft
+        };
+        assert_eq!(
+            layout.run_direction_for_index(index),
+            Some(expected),
+            "{c:?}"
+        );
+    }
+    Ok(())
 }
 
 /// Run direction and visual caret movement come from shaped clusters, including

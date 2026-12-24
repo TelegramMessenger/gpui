@@ -13,6 +13,7 @@ use super::Hitbox;
 use super::{
     AnyMouseListener, CompactSlotMap, CursorStyleRequest, HitboxId, ImageTileKey,
     PlatformInputHandler, RecordedHitbox, TooltipRequest,
+    painted_lines::PaintedLines,
     tab_stop::{TabStopMap, TabStopOperation},
 };
 use crate::{
@@ -326,6 +327,8 @@ pub(crate) struct FrameRecord {
     pub(crate) layout_scopes: Vec<PathHash>,
     pub(crate) prepaint_children: Vec<Child>,
     pub(crate) paint_children: Vec<Child>,
+    /// The lines of text of a view that is painted again. A refresh of the window has none.
+    pub(super) painted_lines: Option<Box<PaintedLines>>,
     last_used_frame: u64,
     painted: bool,
     /// True if this record or a descendant holds an [`OuterGroupBinding`].
@@ -1158,6 +1161,7 @@ impl FrameRecords {
         record.has_outer_groups = false;
         record.mouse_listeners.clear();
         record.paint_operations.clear();
+        record.painted_lines = None;
         freed
             .cleared_paint_dispatch_nodes
             .extend(record.dispatch_nodes.iter().copied());
@@ -1182,6 +1186,7 @@ impl FrameRecords {
         record.layout_scopes.clear();
         record.prepaint_children.clear();
         record.paint_children.clear();
+        record.painted_lines = None;
         record.painted = false;
         record.has_outer_groups = false;
         if is_root {
@@ -1432,13 +1437,33 @@ impl FrameRecords {
         Self::sparse_entry(&mut self.debug_bounds, self.current).push((selector, bounds));
     }
 
-    pub(crate) fn push_layer(&mut self) {
-        let current = self.current;
+    /// Lets `id` copy lines of text from `last`, which the same view recorded before.
+    pub(super) fn repeat_lines_of(&mut self, last: FrameRecordId, id: FrameRecordId) {
+        let last_lines = self
+            .records
+            .get(last)
+            .and_then(|last| last.painted_lines.as_deref());
+        let lines = PaintedLines::new(last, last_lines);
+        self.records[id].painted_lines = Some(Box::new(lines));
+    }
+
+    pub(super) fn last_and_current(&mut self) -> Option<(&FrameRecord, &mut FrameRecord)> {
+        let last = self.current().painted_lines.as_ref()?.last;
+        self.records.get_pair(last, self.current)
+    }
+
+    /// Notes that the open layer has another one inside.
+    pub(super) fn nest_layer(&mut self) {
         if let Some((record_id, outer)) = self.open_layers.last_mut()
-            && *record_id == current
+            && *record_id == self.current
         {
             outer.invalidate();
         }
+    }
+
+    pub(crate) fn push_layer(&mut self) {
+        self.nest_layer();
+        let current = self.current;
         let layer = self.records[current].paint_operations.push_layer();
         self.open_layers.push((current, layer));
     }

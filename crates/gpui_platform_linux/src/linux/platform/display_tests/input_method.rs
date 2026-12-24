@@ -57,6 +57,65 @@ fn isolated_display_click_keeps_composed_text_once() {
     });
 }
 
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_input_method_can_start_again() {
+    run(|cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            field.compose(window, cx).await;
+            let id = x11_window(window, cx);
+            let windows = windows_of_the_app(&id);
+
+            // The text of the composition stays, and the next key arrives.
+            InputMethod::end();
+            let text = field.wait_for(|text| text.composed.is_empty()).await;
+            assert_eq!(text.committed, "1");
+            press_keys(window, &["b"], cx).await;
+            let text = field.wait_for(|text| text.committed.len() > 1).await;
+            assert_eq!(text.committed, "1b");
+
+            let _input_method = InputMethod::start();
+            field.compose(window, cx).await;
+            assert_eq!(windows_of_the_app(&id), windows);
+        })
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_composed_text_stays_in_its_window() {
+    run(|cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            let (other_window, mut other_field) = open_field(cx).await;
+            other_field.compose(other_window, cx).await;
+            field.compose(window, cx).await;
+            other_field.wait_for(|text| text.composed.is_empty()).await;
+            other_field.text.take();
+
+            // The input method sends the text when the other window already has the focus.
+            press_keys(other_window, &["a"], cx).await;
+            let text = field.wait_for(|text| !text.committed.is_empty()).await;
+            assert_eq!([text.committed, text.composed], ["1", ""]);
+            let text = other_field.wait_for(|text| !text.composed.is_empty()).await;
+            assert_eq!([text.committed, text.composed], ["", "1"]);
+        })
+    });
+}
+
+/// Counts the windows of an app, with the one that it makes for the input method.
+fn windows_of_the_app(window: &str) -> usize {
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let setup = connection.setup();
+    let tree = connection.query_tree(setup.roots[screen].root).unwrap();
+    let app = window.parse::<u32>().unwrap() & !setup.resource_id_mask;
+    let windows = tree.reply().unwrap().children.into_iter();
+    windows
+        .filter(|window| window & !setup.resource_id_mask == app)
+        .count()
+}
+
 // On Wayland, too, the input method is off while the focused element takes no text.
 #[test]
 #[ignore = "requires a private display and input devices"]
@@ -315,10 +374,9 @@ impl InputMethod {
         ready.recv().unwrap();
         Self(Some(thread))
     }
-}
 
-impl Drop for InputMethod {
-    fn drop(&mut self) {
+    /// An input method ends when it loses its selection.
+    fn end() {
         let (connection, _) = x11rb::connect(None).unwrap();
         let name = connection.intern_atom(false, SELECTION).unwrap();
         let name = name.reply().unwrap().atom;
@@ -326,6 +384,12 @@ impl Drop for InputMethod {
             .set_selection_owner(x11rb::NONE, name, x11rb::CURRENT_TIME)
             .unwrap();
         connection.sync().unwrap();
+    }
+}
+
+impl Drop for InputMethod {
+    fn drop(&mut self) {
+        Self::end();
         if let Some(thread) = self.0.take() {
             let _ = thread.join();
         }
@@ -335,10 +399,10 @@ impl Drop for InputMethod {
 const SELECTION: &[u8] = b"@server=gpui-test";
 const RETURN_KEY: u8 = 36;
 
-fn draw_composition(old_length: i32, text: &str) -> Request {
+fn draw_composition(input_context_id: u16, old_length: i32, text: &str) -> Request {
     Request::PreeditDraw {
         input_method_id: 1,
-        input_context_id: 1,
+        input_context_id,
         caret: text.len() as i32,
         chg_first: 0,
         chg_length: old_length,
@@ -352,10 +416,10 @@ fn draw_composition(old_length: i32, text: &str) -> Request {
     }
 }
 
-fn commit(text: String) -> Request {
+fn commit(input_context_id: u16, text: String) -> Request {
     Request::Commit {
         input_method_id: 1,
-        input_context_id: 1,
+        input_context_id,
         data: CommitData::Chars {
             commited: text.into(),
             syncronous: false,
@@ -387,6 +451,7 @@ fn serve(started: std::sync::mpsc::Sender<()>) -> anyhow::Result<()> {
     started.send(())?;
 
     let mut client = x11rb::NONE;
+    let mut input_contexts = 0;
     let mut letters = 0;
     let mut answers = 0;
     loop {
@@ -442,23 +507,35 @@ fn serve(started: std::sync::mpsc::Sender<()>) -> anyhow::Result<()> {
                 input_method_id: 1,
                 im_attributes: vec![],
             }],
-            Request::CreateIc { .. } => vec![Request::CreateIcReply {
-                input_method_id: 1,
-                input_context_id: 1,
-            }],
-            Request::ForwardEvent { xev, .. }
-                if xev.response_type == KEY_PRESS_EVENT && xev.detail != RETURN_KEY =>
-            {
+            Request::CreateIc { .. } => {
+                input_contexts += 1;
+                vec![Request::CreateIcReply {
+                    input_method_id: 1,
+                    input_context_id: input_contexts,
+                }]
+            }
+            Request::ForwardEvent {
+                input_context_id,
+                xev,
+                ..
+            } if xev.response_type == KEY_PRESS_EVENT && xev.detail != RETURN_KEY => {
                 letters += 1;
                 vec![draw_composition(
+                    input_context_id,
                     i32::from(letters > 1),
                     &letters.to_string(),
                 )]
             }
             Request::ForwardEvent { xev, .. } if xev.response_type != KEY_PRESS_EVENT => continue,
-            Request::ForwardEvent { .. } | Request::ResetIc { .. } if letters > 0 => {
+            Request::ForwardEvent {
+                input_context_id, ..
+            }
+            | Request::ResetIc {
+                input_context_id, ..
+            } if letters > 0 => {
                 let text = std::mem::take(&mut letters).to_string();
-                vec![draw_composition(1, ""), commit(text)]
+                let end = draw_composition(input_context_id, 1, "");
+                vec![end, commit(input_context_id, text)]
             }
             _ => continue,
         };

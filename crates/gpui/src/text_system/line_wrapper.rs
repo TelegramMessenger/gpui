@@ -65,30 +65,56 @@ impl Default for CharWidthCache {
     }
 }
 
-/// Measures graphemes of styled text whose runs don't use the wrapper's own font.
-#[derive(Default)]
+/// Measures parts of styled text whose runs don't all use the wrapper's own font.
 struct RunFonts {
+    text_system: Arc<TextSystem>,
+    /// The wrapper's own font.
+    font_id: FontId,
+    font_size: Pixels,
     /// One wrapper for each font other than the wrapper's own.
     wrappers: SmallVec<[LineWrapperHandle; 1]>,
     /// Конец каждого участка формирования глифов и индекс его обёртки.
     /// `None` означает основной шрифт.
     runs: SmallVec<[(usize, Option<usize>); 1]>,
+    /// Widths of text in several runs, by its range and length.
+    split_widths: FxHashMap<(Range<usize>, usize), Pixels>,
 }
 
 impl RunFonts {
-    fn grapheme_width(&mut self, ix: usize, grapheme: &str) -> Option<Pixels> {
-        let run_ix = self.runs.partition_point(|&(end, _)| end <= ix);
-        let wrapper_ix = self.runs.get(run_ix)?.1?;
-        Some(self.wrappers[wrapper_ix].width_for_grapheme(grapheme))
-    }
+    /// The width of `text`, a grapheme or joined letters in the style of `range`, or `None` if it
+    /// is all in the wrapper's own font.
+    fn width(&mut self, range: Range<usize>, text: &str) -> Option<Pixels> {
+        let first = self.runs.partition_point(|&(end, _)| end <= range.start);
+        let &(first_end, wrapper_ix) = self.runs.get(first)?;
+        if range.end <= first_end {
+            return Some(self.wrappers[wrapper_ix?].width_for_grapheme(text));
+        }
+        let key = (range.clone(), text.len());
+        if let Some(width) = self.split_widths.get(&key) {
+            return Some(*width);
+        }
 
-    /// The bytes of the run at `ix`, up to `len`.
-    fn run_at(&self, ix: usize, len: usize) -> Range<usize> {
-        let run_ix = self.runs.partition_point(|&(end, _)| end <= ix);
-        let start = run_ix
-            .checked_sub(1)
-            .map_or(0, |previous| self.runs[previous].0);
-        start..self.runs.get(run_ix).map_or(len, |&(end, _)| end.min(len))
+        // Whether letters join across runs depends on their fonts and on the platform, so shape
+        // them in the same runs as the displayed text.
+        let runs = self.runs[first..].iter().copied();
+        let mut font_runs = SmallVec::<[FontRun; 4]>::new();
+        let mut unshaped = text.len();
+        for (end, wrapper_ix) in runs.chain([(range.end, None)]) {
+            let len = unshaped - range.end.saturating_sub(end);
+            font_runs.push(FontRun {
+                len,
+                font_id: wrapper_ix.map_or(self.font_id, |ix| self.wrappers[ix].font_id),
+            });
+            unshaped -= len;
+            if unshaped == 0 {
+                break;
+            }
+        }
+        let width = self
+            .text_system
+            .single_char_width(text, self.font_size, &font_runs);
+        self.split_widths.insert(key, width);
+        Some(width)
     }
 }
 
@@ -119,26 +145,23 @@ fn is_joining(c: char) -> bool {
     )
 }
 
-/// The letters of `text` that are joined with `letter` on the `kept` side, with and without it.
-/// Letters in another `run` have a font of their own and aren't joined.
-fn joined_letters(text: &str, letter: Range<usize>, run: Range<usize>, kept: Kept) -> (&str, &str) {
+/// The letters of `text` that can join with `letter` on the `kept` side, with and without it.
+fn joined_letters(text: &str, letter: Range<usize>, kept: Kept) -> (Range<usize>, Range<usize>) {
     // Letters only depend on the ones close by. Don't shape a long word again for each of them.
     const MAX_CONTEXT: usize = 32;
 
     match kept {
         Kept::Before => {
             let close_by = text.floor_char_boundary(letter.start.saturating_sub(MAX_CONTEXT));
-            let from = run.start.max(close_by).min(letter.start);
-            let before = &text[from..letter.start];
-            let word = from + before.trim_end_matches(is_joining).len();
-            (&text[word..letter.end], &text[word..letter.start])
+            let before = &text[close_by..letter.start];
+            let word = close_by + before.trim_end_matches(is_joining).len();
+            (word..letter.end, word..letter.start)
         }
         Kept::After => {
             let close_by = text.ceil_char_boundary(letter.end + MAX_CONTEXT);
-            let to = run.end.min(close_by).max(letter.end);
-            let after = &text[letter.end..to];
-            let word = to - after.trim_start_matches(is_joining).len();
-            (&text[letter.start..word], &text[letter.end..word])
+            let after = &text[letter.end..close_by];
+            let word = close_by - after.trim_start_matches(is_joining).len();
+            (letter.start..word, letter.end..word)
         }
     }
 }
@@ -230,13 +253,13 @@ impl LineWrapper {
         self.wrap_line_with_widths(fragments, wrap_width, indent_adjustment, |_, _| None)
     }
 
-    /// `run_width` can replace the width of the grapheme at a byte index.
+    /// `run_width` can replace the width of the text at a byte range.
     fn wrap_line_with_widths<'a>(
         &'a mut self,
         fragments: &'a [LineFragment],
         wrap_width: Pixels,
         indent_adjustment: IndentAdjustment,
-        mut run_width: impl FnMut(usize, &str) -> Option<Pixels> + 'a,
+        mut run_width: impl FnMut(Range<usize>, &str) -> Option<Pixels> + 'a,
     ) -> impl Iterator<Item = Boundary> + 'a {
         let mut width = px(0.);
         let mut first_non_whitespace_ix = None;
@@ -381,18 +404,14 @@ impl LineWrapper {
                                 }
                                 Some(_) | None => index,
                             };
-                            let grapheme = &text[ix..measured_end];
-                            let mut measure = |letters: &str| {
-                                run_width(ix, letters)
+                            let grapheme = ix..measured_end;
+                            let mut measure = |range: Range<usize>| {
+                                let letters = &text[range.clone()];
+                                run_width(range, letters)
                                     .unwrap_or_else(|| width_for_grapheme(letters))
                             };
-                            if !is_ascii && grapheme.starts_with(is_joining) {
-                                let (with, without) = joined_letters(
-                                    text,
-                                    ix..measured_end,
-                                    0..text.len(),
-                                    Kept::Before,
-                                );
+                            if !is_ascii && is_joining(c) {
+                                let (with, without) = joined_letters(text, grapheme, Kept::Before);
                                 measure(with) - measure(without)
                             } else {
                                 measure(grapheme)
@@ -431,7 +450,7 @@ impl LineWrapper {
             0,
             truncate_width,
             truncation_affix,
-            &mut RunFonts::default(),
+            &mut self.run_fonts(&[]),
             truncate_from,
         )
     }
@@ -825,12 +844,6 @@ impl LineWrapper {
             .sum()
     }
 
-    fn grapheme_width_at(&mut self, ix: usize, grapheme: &str, fonts: &mut RunFonts) -> Pixels {
-        fonts
-            .grapheme_width(ix, grapheme)
-            .unwrap_or_else(|| self.width_for_grapheme(grapheme))
-    }
-
     /// The width that the grapheme at `ix` adds to the `kept` text next to it, where `line` starts
     /// at byte `line_start` of the text that `fonts` describes.
     ///
@@ -844,18 +857,29 @@ impl LineWrapper {
         kept: Kept,
         fonts: &mut RunFonts,
     ) -> Pixels {
-        let start = line_start + ix;
+        let mut measure = |range: Range<usize>| {
+            let letters = &line[range.clone()];
+            fonts
+                .width(line_start + range.start..line_start + range.end, letters)
+                .unwrap_or_else(|| self.width_for_grapheme(letters))
+        };
+        let letter = ix..ix + grapheme.len();
         if !grapheme.starts_with(is_joining) {
-            return self.grapheme_width_at(start, grapheme, fonts);
+            return measure(letter);
         }
-        let run = fonts.run_at(start, line_start + line.len());
-        let run = run.start.saturating_sub(line_start)..run.end - line_start;
-        let (with, without) = joined_letters(line, ix..ix + grapheme.len(), run, kept);
-        self.grapheme_width_at(start, with, fonts) - self.grapheme_width_at(start, without, fonts)
+        let (with, without) = joined_letters(line, letter, kept);
+        measure(with) - measure(without)
     }
 
     fn run_fonts(&self, runs: &[TextRun]) -> RunFonts {
-        let mut fonts = RunFonts::default();
+        let mut fonts = RunFonts {
+            text_system: self.text_system.clone(),
+            font_id: self.font_id,
+            font_size: self.font_size,
+            wrappers: SmallVec::new(),
+            runs: SmallVec::new(),
+            split_widths: FxHashMap::default(),
+        };
         let mut end = 0;
         let mut previous = None;
         for run in runs.iter().filter(|run| run.len > 0) {
@@ -1032,13 +1056,13 @@ impl LineWrapper {
                     &[LineFragment::text(line)],
                     wrap_width,
                     IndentAdjustment::NoIndent,
-                    |ix, grapheme| {
+                    |range, letters| {
                         // The affix takes the style of the last character it replaces.
-                        let source_ix = match (line_start + ix).checked_sub(affix.len()) {
-                            Some(kept_ix) => cut + kept_ix,
-                            None => cut.saturating_sub(1),
+                        let source_ix = |ix| {
+                            let kept_ix = usize::checked_sub(line_start + ix, affix.len());
+                            kept_ix.map_or(cut.saturating_sub(1), |kept_ix| cut + kept_ix)
                         };
-                        fonts.grapheme_width(source_ix, grapheme)
+                        fonts.width(source_ix(range.start)..source_ix(range.end), letters)
                     },
                 )
                 .take(max_lines)
@@ -1393,7 +1417,8 @@ mod tests {
         fn recommended_rendering_mode(&self, _: FontId, _: Pixels) -> TextRenderingMode {
             TextRenderingMode::Grayscale
         }
-        fn layout_line(&self, text: &str, font_size: Pixels, _: &[FontRun]) -> LineLayout {
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), text.len());
             // The signs that combine the next letter with the one before them in Gurmukhi, Tamil,
             // Kannada, Sinhala and Burmese.
             let is_stacker = |c| {
@@ -1440,6 +1465,48 @@ mod tests {
             assert_eq!(end.0, kept);
             let all = wrapper.truncate_line(text.into(), px(110.), "…", &runs, TruncateFrom::End);
             assert_eq!(all.0, text);
+        }
+    }
+
+    #[test]
+    fn truncation_measures_stacked_letters_across_highlights() {
+        let system = Arc::new(TextSystem::new(Arc::new(StackingTextSystem)));
+        let mut wrapper = system.line_wrapper(font("Lilex"), px(10.));
+        let text = "ਪੜ੍ਹਨ ਪੜ੍ਹਨ ਪੜ੍ਹਨ";
+        let run = |len, color| TextRun {
+            len,
+            color,
+            ..Default::default()
+        };
+        // The second ellipsis combines with the letter after it.
+        for (affix, width) in ["…", "ਕ੍"].into_iter().cartesian_product(3..=11) {
+            let width = px(10.) * width;
+            let mut truncate = |runs: &[TextRun]| {
+                let mut shown = [TruncateFrom::Start, TruncateFrom::End, TruncateFrom::Middle]
+                    .map(|from| {
+                        wrapper
+                            .truncate_line(text.into(), width, affix, runs, from)
+                            .0
+                    })
+                    .to_vec();
+                let start = TruncateFrom::Start;
+                shown.push(
+                    wrapper
+                        .truncate_wrapped_line(text.into(), width, 2, affix, runs, start)
+                        .0,
+                );
+                shown
+            };
+            let expected = truncate(&[run(text.len(), crate::black())]);
+            for (edge, _) in text.char_indices().skip(1) {
+                let runs = [
+                    run(edge, crate::red()),
+                    run(text.len() - edge, crate::black()),
+                ];
+                assert_eq!(truncate(&runs), expected, "{edge} in {width}");
+                // The rest of the text has no style.
+                assert_eq!(truncate(&runs[..1]), expected, "{edge} in {width}");
+            }
         }
     }
 
@@ -1563,7 +1630,7 @@ mod tests {
     #[test]
     fn truncation_reserves_the_wrapper_affix_for_unstyled_text() {
         let (mut wrapper, system) = fixed_width_system();
-        let mut fonts = RunFonts::default();
+        let mut fonts = wrapper.run_fonts(&[]);
         let end = TruncateFrom::End;
         assert_eq!(
             wrapper.truncation_range_in_fonts("defghij", 4, px(24.), "...", &mut fonts, end),

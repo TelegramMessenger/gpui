@@ -1,25 +1,37 @@
-//! System notifications over the XDG notifications D-Bus interface, via
-//! `notify-rust`.
+//! System notifications over the XDG notifications D-Bus interface.
+//!
+//! A single task owns the connection to the session bus, and handles the app's requests and the
+//! server's signals in order. All notifications share it: GNOME Shell lets only the connection
+//! that posted a notification replace or close it, and removes it when that connection ends.
 
 use gpui_util::collections::FxHashMap;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
+use futures::future::{Either, select};
 use gpui::{
     BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
     SystemNotificationResponse, Task,
 };
-use notify_rust::Hint;
+use oo7::zbus::{self, Connection, MatchRule, Message, MessageStream, Variant, fdo, message};
 use parking_lot::Mutex;
+
+/// The bus name of the notification server, and the name of its interface.
+const SERVER: &str = "org.freedesktop.Notifications";
+const SERVER_PATH: &str = "/org/freedesktop/Notifications";
 
 /// The XDG action key invoked when the user activates the notification body
 /// rather than a specific action button.
 const DEFAULT_ACTION: &str = "default";
 
 type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
+/// What the user chose, and the server's token that lets the app take the focus for it.
+type Response = (SystemNotificationResponse, Option<String>);
 
 /// The values given to `App::set_app_identity`.
 pub(crate) struct AppIdentity {
@@ -57,7 +69,7 @@ impl PostedNotifications {
         self.posts
     }
 
-    /// Whether the app hasn't posted the tag again. The later post can be closed already.
+    /// Whether the app hasn't posted the tag again, or dismissed it.
     fn is_latest(&self, tag: &SharedString, post: u64) -> bool {
         self.by_tag
             .get(tag)
@@ -110,12 +122,60 @@ impl PostedNotifications {
 
 pub(crate) struct SystemNotificationState {
     posted: Arc<Mutex<PostedNotifications>>,
-    /// Held while a post goes to the server, so that the next one knows its id.
-    posting: Arc<Mutex<()>>,
-    response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
-    response_receiver: Option<mpsc::UnboundedReceiver<SystemNotificationResponse>>,
+    /// Goes to the task that talks to the notification server. It is closed until the first post,
+    /// so apps that never post a notification don't connect to the session bus.
+    requests: mpsc::UnboundedSender<Request>,
+    response_sender: mpsc::UnboundedSender<Response>,
+    response_receiver: Option<mpsc::UnboundedReceiver<Response>>,
     callback: ResponseCallback,
+    /// The token of the last response, and when the app got it.
+    activation_token: Rc<Cell<Option<(String, Instant)>>>,
     _response_task: Option<Task<()>>,
+}
+
+enum Request {
+    Show(Post, NotifyArguments),
+    Close(u32, oneshot::Sender<()>),
+}
+
+struct Post {
+    tag: SharedString,
+    number: u64,
+    /// The caller's action ids by the ones that the server gets.
+    action_ids: FxHashMap<String, SharedString>,
+    /// The server sends it right before the user's action.
+    activation_token: Option<String>,
+}
+
+struct NotifyArguments {
+    app_name: String,
+    desktop_entry: Option<String>,
+    summary: String,
+    body: String,
+    /// The id of each action, followed by its label.
+    actions: Vec<String>,
+}
+
+impl NotifyArguments {
+    fn message(&self, replaced: u32, capabilities: &[String]) -> zbus::Result<Message> {
+        let icon = "";
+        let desktop_entry = self.desktop_entry.as_deref();
+        let hints = FxHashMap::from_iter(
+            desktop_entry.map(|identifier| ("desktop-entry", Variant::from(identifier))),
+        );
+        // Leaves it to the server.
+        let timeout = -1i32;
+        method("Notify").build(&(
+            &self.app_name,
+            replaced,
+            icon,
+            &self.summary,
+            plain_body(&self.body, capabilities),
+            &self.actions,
+            hints,
+            timeout,
+        ))
+    }
 }
 
 impl SystemNotificationState {
@@ -123,16 +183,17 @@ impl SystemNotificationState {
         let (response_sender, response_receiver) = mpsc::unbounded();
         Self {
             posted: Arc::default(),
-            posting: Arc::default(),
+            requests: mpsc::unbounded().0,
             response_sender,
             response_receiver: Some(response_receiver),
             callback: Rc::new(RefCell::new(None)),
+            activation_token: Rc::default(),
             _response_task: None,
         }
     }
 
     pub(crate) fn show(
-        &self,
+        &mut self,
         executor: &BackgroundExecutor,
         app_identity: Option<&AppIdentity>,
         notification: SystemNotification,
@@ -141,72 +202,38 @@ impl SystemNotificationState {
         let mut action_ids = FxHashMap::default();
         for (index, action) in notification.actions.iter().enumerate() {
             let transport_id = format!("gpui-action-{index}");
-            built.action(&transport_id, &dbus_string(&action.label));
+            built.actions.push(transport_id.clone());
+            built.actions.push(dbus_string(&action.label));
             action_ids.insert(transport_id, action.id.clone());
         }
 
-        let sender = self.response_sender.clone();
-        let tag = notification.tag;
-        let posting = self.posting.clone();
-        let posted = self.posted.clone();
-        let post = posted.lock().begin(&tag);
-        // `show` connects to the session bus and `wait_for_action` blocks
-        // until the notification closes, so both run off the UI thread.
+        if self.requests.is_closed() {
+            self.connect(executor);
+        }
+        let post = Post {
+            number: self.posted.lock().begin(&notification.tag),
+            tag: notification.tag,
+            action_ids,
+            activation_token: None,
+        };
+        self.requests
+            .unbounded_send(Request::Show(post, built))
+            .ok();
+    }
+
+    /// Starts the task that talks to the notification server. It ends with its connection, and
+    /// what it posted is out of reach for the next one.
+    fn connect(&mut self, executor: &BackgroundExecutor) {
+        let (requests, pending_requests) = mpsc::unbounded();
+        self.requests = requests;
+        self.posted = Arc::default();
+        let connection = ServerConnection::open(self.posted.clone(), self.response_sender.clone());
         executor
-            .dedicated()
-            .name("system-notification")
-            .spawn(move |_| async move {
-                // Without an answer, `show` fails for the same reason and logs it.
-                let capabilities = notify_rust::get_capabilities().unwrap_or_default();
-                built.body = plain_body(&built.body, &capabilities);
-                let posting = posting.lock();
-                {
-                    let posted = posted.lock();
-                    if !posted.is_latest(&tag, post) {
-                        return;
-                    }
-                    if let Some(id) = posted.shown_id(&tag) {
-                        built.id(id);
-                    }
+            .spawn(async move {
+                match connection.await {
+                    Ok(connection) => connection.run(pending_requests).await,
+                    Err(error) => log::warn!("failed to show system notifications: {error}"),
                 }
-                let handle = match built.show() {
-                    Ok(handle) => handle,
-                    Err(error) => {
-                        posted.lock().finish(&tag, post);
-                        log::warn!("failed to show system notification: {error}");
-                        return;
-                    }
-                };
-                let is_wanted = posted.lock().record(&tag, post, handle.id());
-                drop(posting);
-                if !is_wanted {
-                    handle.close();
-                    return;
-                }
-                handle.wait_for_action(|action| {
-                    // A replaced notification keeps its waiter, which hears the same id.
-                    if !posted.lock().finish(&tag, post) {
-                        return;
-                    }
-                    let action_id = match action {
-                        // Sent by `notify-rust` when the notification closes
-                        // without being activated.
-                        "__closed" => return,
-                        transport_id => {
-                            let Some(action_id) = response_action_id(transport_id, &action_ids)
-                            else {
-                                log::warn!(
-                                    "system notification returned unknown action {transport_id:?}"
-                                );
-                                return;
-                            };
-                            action_id
-                        }
-                    };
-                    sender
-                        .unbounded_send(SystemNotificationResponse { tag, action_id })
-                        .ok();
-                });
             })
             .detach();
     }
@@ -216,14 +243,9 @@ impl SystemNotificationState {
             return Task::ready(());
         };
         let (closed_sender, closed) = oneshot::channel();
-        executor
-            .spawn(async move {
-                if let Err(error) = close_notification(id).await {
-                    log::warn!("failed to dismiss system notification: {error:#}");
-                }
-                closed_sender.send(()).ok();
-            })
-            .detach();
+        self.requests
+            .unbounded_send(Request::Close(id, closed_sender))
+            .ok();
         executor.spawn(async move {
             closed.await.ok();
         })
@@ -236,12 +258,14 @@ impl SystemNotificationState {
     ) {
         *self.callback.borrow_mut() = Some(callback);
 
-        // Responses arrive from per-notification threads; this task hands
+        // Responses arrive from the task that talks to the server; this one hands
         // them to the registered callback on the main thread.
         if let Some(mut receiver) = self.response_receiver.take() {
             let callback = self.callback.clone();
+            let activation_token = self.activation_token.clone();
             self._response_task = Some(executor.spawn(async move {
-                while let Some(response) = receiver.next().await {
+                while let Some((response, token)) = receiver.next().await {
+                    activation_token.set(token.map(|token| (token, Instant::now())));
                     // Take the callback out for the call: it may re-enter the
                     // platform or replace itself.
                     let taken = callback.borrow_mut().take();
@@ -253,44 +277,227 @@ impl SystemNotificationState {
             }));
         }
     }
+
+    /// Returns the token that lets a window take the focus, if the user has just clicked a
+    /// notification. The app has a few seconds, in case it loads something before it shows the
+    /// window.
+    #[cfg_attr(not(any(feature = "wayland", feature = "x11")), allow(dead_code))]
+    pub(crate) fn take_activation_token(&self) -> Option<String> {
+        let (token, clicked_at) = self.activation_token.take()?;
+        (clicked_at.elapsed() < Duration::from_secs(5)).then_some(token)
+    }
+
+    /// Acts as if the user had clicked a notification.
+    #[cfg(test)]
+    pub(crate) fn set_activation_token(&self, token: &str) {
+        self.activation_token
+            .set(Some((token.into(), Instant::now())));
+    }
 }
 
-#[cfg(any(feature = "wayland", feature = "x11"))]
-async fn close_notification(id: u32) -> anyhow::Result<()> {
-    ashpd::zbus::Connection::session()
-        .await?
-        .call_method(
-            Some("org.freedesktop.Notifications"),
-            "/org/freedesktop/Notifications",
-            Some("org.freedesktop.Notifications"),
-            "CloseNotification",
-            &id,
-        )
-        .await?;
-    Ok(())
+struct ServerConnection {
+    posted: Arc<Mutex<PostedNotifications>>,
+    response_sender: mpsc::UnboundedSender<Response>,
+    connection: Connection,
+    /// Everything that arrives on the connection.
+    messages: MessageStream,
+    /// The posts on screen by the server's id.
+    shown: FxHashMap<u32, Post>,
 }
 
-#[cfg(not(any(feature = "wayland", feature = "x11")))]
-async fn close_notification(_id: u32) -> anyhow::Result<()> {
-    anyhow::bail!("dismissing notifications requires a Linux windowing backend")
+impl ServerConnection {
+    async fn open(
+        posted: Arc<Mutex<PostedNotifications>>,
+        response_sender: mpsc::UnboundedSender<Response>,
+    ) -> zbus::Result<Self> {
+        let connection = Connection::session().await?;
+        let messages = MessageStream::from(&connection);
+        let signals = MatchRule::builder()
+            .msg_type(message::Type::Signal)
+            .interface(SERVER)
+            .build()?;
+        fdo::DBusProxy::new(&connection)
+            .await?
+            .add_match_rule(signals)
+            .await?;
+        Ok(Self {
+            posted,
+            response_sender,
+            connection,
+            messages,
+            shown: FxHashMap::default(),
+        })
+    }
+
+    async fn run(mut self, mut requests: mpsc::UnboundedReceiver<Request>) {
+        loop {
+            match select(requests.next(), self.messages.next()).await {
+                Either::Left((Some(Request::Show(post, arguments)), _)) => {
+                    self.show(post, arguments).await;
+                }
+                Either::Left((Some(Request::Close(id, closed)), _)) => {
+                    if let Err(error) = self.close(id).await {
+                        log::warn!("failed to dismiss system notification: {error}");
+                    }
+                    closed.send(()).ok();
+                }
+                Either::Right((Some(Ok(message)), _)) => self.receive(&message),
+                Either::Left((None, _)) | Either::Right(_) => return,
+            }
+        }
+    }
+
+    async fn show(&mut self, post: Post, arguments: NotifyArguments) {
+        let id = match self.notify(&post, &arguments).await {
+            Ok(Some(id)) => id,
+            Ok(None) => return,
+            Err(error) => {
+                self.posted.lock().finish(&post.tag, post.number);
+                log::warn!("failed to show system notification: {error}");
+                return;
+            }
+        };
+        if self.posted.lock().record(&post.tag, post.number, id) {
+            self.shown.insert(id, post);
+        } else {
+            self.close(id).await.ok();
+        }
+    }
+
+    /// Returns the server's id, or `None` if the app doesn't want the post anymore.
+    async fn notify(
+        &mut self,
+        post: &Post,
+        arguments: &NotifyArguments,
+    ) -> zbus::Result<Option<u32>> {
+        // Without an answer, `Notify` fails for the same reason.
+        let capabilities: Vec<String> = self
+            .call(method("GetCapabilities").build(&())?)
+            .await
+            .and_then(|reply| reply.body().deserialize())
+            .unwrap_or_default();
+        let replaced = {
+            let posted = self.posted.lock();
+            if !posted.is_latest(&post.tag, post.number) {
+                return Ok(None);
+            }
+            posted.shown_id(&post.tag).unwrap_or(0)
+        };
+        let reply = self
+            .call(arguments.message(replaced, &capabilities)?)
+            .await?;
+        Ok(Some(reply.body().deserialize()?))
+    }
+
+    async fn close(&mut self, id: u32) -> zbus::Result<()> {
+        self.call(method("CloseNotification").build(&id)?).await?;
+        Ok(())
+    }
+
+    /// Returns the reply to `call`, after handling the signals that the server sent before it.
+    async fn call(&mut self, call: Message) -> zbus::Result<Message> {
+        self.connection.send(&call).await?;
+        let serial = Some(call.primary_header().serial_num());
+        while let Some(message) = self.messages.next().await {
+            let message = message?;
+            if message.header().reply_serial() != serial {
+                self.receive(&message);
+            } else if message.message_type() == message::Type::Error {
+                return Err(message.into());
+            } else {
+                return Ok(message);
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::NotConnected).into())
+    }
+
+    fn receive(&mut self, message: &Message) {
+        let Some((id, answer)) = parse_answer(message) else {
+            return;
+        };
+        if let Answer::ActivationToken(token) = answer {
+            if let Some(post) = self.shown.get_mut(&id) {
+                post.activation_token = Some(token);
+            }
+            return;
+        }
+        let Some(post) = self.shown.remove(&id) else {
+            return;
+        };
+        // The app can have dismissed the notification in the meantime.
+        if !self.posted.lock().finish(&post.tag, post.number) {
+            return;
+        }
+        let Answer::Action(transport_id) = answer else {
+            return;
+        };
+        let Some(action_id) = response_action_id(&transport_id, &post.action_ids) else {
+            log::warn!("system notification returned unknown action {transport_id:?}");
+            return;
+        };
+        let response = SystemNotificationResponse {
+            tag: post.tag,
+            action_id,
+        };
+        self.response_sender
+            .unbounded_send((response, post.activation_token))
+            .ok();
+    }
+}
+
+fn method(name: &'static str) -> message::Builder<'static> {
+    Message::method_call(SERVER_PATH, name)
+        .destination(SERVER)
+        .interface(SERVER)
+}
+
+enum Answer {
+    ActivationToken(String),
+    Action(String),
+    Closed,
+}
+
+/// Returns the id of the notification, and what the server says about it.
+fn parse_answer(signal: &Message) -> Option<(u32, Answer)> {
+    let body = signal.body();
+    match signal.header().member()?.as_str() {
+        "ActivationToken" => {
+            let (id, token) = body.deserialize().ok()?;
+            Some((id, Answer::ActivationToken(token)))
+        }
+        "ActionInvoked" => {
+            let (id, transport_id) = body.deserialize().ok()?;
+            Some((id, Answer::Action(transport_id)))
+        }
+        "NotificationClosed" => {
+            let (id, _reason) = body.deserialize::<(u32, u32)>().ok()?;
+            Some((id, Answer::Closed))
+        }
+        _ => None,
+    }
 }
 
 /// Builds everything but the caller's action buttons.
 fn build_notification(
     app_identity: Option<&AppIdentity>,
     notification: &SystemNotification,
-) -> notify_rust::Notification {
-    let mut built = notify_rust::Notification::new();
-    if let Some(AppIdentity { identifier, name }) = app_identity {
-        built
-            .appname(name)
-            .hint(Hint::DesktopEntry(identifier.clone()));
+) -> NotifyArguments {
+    let (app_name, desktop_entry) = match app_identity {
+        Some(AppIdentity { identifier, name }) => (name.clone(), Some(identifier.clone())),
+        None => (executable_name().unwrap_or_default(), None),
+    };
+    NotifyArguments {
+        app_name,
+        desktop_entry,
+        summary: dbus_string(&notification.title),
+        body: dbus_string(&notification.body),
+        actions: vec![DEFAULT_ACTION.to_owned(), DEFAULT_ACTION.to_owned()],
     }
-    built
-        .summary(&dbus_string(&notification.title))
-        .body(&dbus_string(&notification.body))
-        .action(DEFAULT_ACTION, DEFAULT_ACTION);
-    built
+}
+
+fn executable_name() -> Option<String> {
+    let path = std::env::current_exe().ok()?;
+    Some(path.file_name()?.to_string_lossy().into_owned())
 }
 
 /// D-Bus strings can't hold NUL bytes.
@@ -324,6 +531,10 @@ fn response_action_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linux::LinuxPlatform;
+    use futures::FutureExt as _;
+    use gpui::{Platform as _, SystemNotificationAction, WindowingModes, WindowingRequest};
+    use std::pin::pin;
 
     #[test]
     fn body_is_escaped_only_for_servers_that_read_markup() {
@@ -352,7 +563,7 @@ mod tests {
         assert_eq!(posted.shown_id(&tag), Some(7));
         posted.record(&tag, second, 7);
 
-        // The first post still waits on the same id, and hears the click on the second.
+        // A click on this id is a click on the second post.
         assert!(!posted.finish(&tag, first));
         assert!(posted.finish(&tag, second));
         assert_eq!(posted.shown_id(&tag), None);
@@ -369,7 +580,6 @@ mod tests {
         let second = posted.begin(&tag);
         let unrelated = posted.begin(&other);
 
-        // The thread of the second post gets to the server first.
         assert!(posted.is_latest(&tag, second));
         posted.record(&tag, second, 7);
         assert!(!posted.is_latest(&tag, first));
@@ -409,15 +619,32 @@ mod tests {
             name: "Chat".to_string(),
         };
 
-        let built = build_notification(Some(&identity), &notification);
-        assert_eq!(built.appname, "Chat");
-        assert_eq!(
-            Vec::from_iter(built.hints),
-            [Hint::DesktopEntry("com.example.Chat".to_string())]
-        );
+        let sent = |app_identity| {
+            let built = build_notification(app_identity, &notification);
+            let message = built.message(7, &[]).expect("valid arguments");
+            let (app_name, replaced, _icon, title, body, actions, hints, _timeout): (
+                String,
+                u32,
+                String,
+                String,
+                String,
+                Vec<String>,
+                FxHashMap<String, zbus::OwnedVariant>,
+                i32,
+            ) = message.body().deserialize().expect("what a server expects");
+            assert_eq!((replaced, &*title, &*body), (7, "Alice", "Hello"));
+            assert_eq!(actions, ["default", "default"]);
+            (app_name, hints)
+        };
 
-        let built = build_notification(None, &notification);
-        assert!(built.hints.is_empty());
+        let (app_name, hints) = sent(Some(&identity));
+        assert_eq!(app_name, "Chat");
+        assert_eq!(hints.len(), 1);
+        assert_eq!(*hints["desktop-entry"], Variant::from("com.example.Chat"));
+
+        let (app_name, hints) = sent(None);
+        assert!(app_name.starts_with("gpui_platform_linux"), "{app_name}");
+        assert!(hints.is_empty());
     }
 
     #[test]
@@ -522,30 +749,29 @@ mod tests {
         assert!(posted.by_tag.is_empty());
     }
 
-    #[cfg(any(feature = "wayland", feature = "x11"))]
     const PRIVATE_BUS_ENV: &str = "GPUI_TEST_NOTIFICATION_BUS";
 
-    /// `notify-rust` finds the bus in the environment, so this runs in a child process with a
-    /// private one.
-    #[cfg(any(feature = "wayland", feature = "x11"))]
-    #[test]
-    fn dismissing_a_notification_closes_it_on_the_server() {
+    /// The session bus is found in the environment, so this runs the test in a child process with
+    /// a private one.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "real D-Bus I/O requires a wall-clock timeout, not a GPUI scheduler timer"
+    )]
+    fn run_on_private_bus(test_name: &str, scenario: impl Future<Output = ()>) {
         if std::env::var_os(PRIVATE_BUS_ENV).is_some() {
-            check_dismissal();
+            let timeout = async_io::Timer::after(std::time::Duration::from_secs(15));
+            if let Either::Right(_) = async_io::block_on(select(pin!(scenario), timeout)) {
+                panic!("timed out waiting for the notification server");
+            }
             return;
         }
         let module = module_path!()
             .split_once("::")
             .map_or(module_path!(), |(_, module)| module);
-        let test_name = format!("{module}::dismissing_a_notification_closes_it_on_the_server");
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the test thread has nothing else to do while the child runs"
-        )]
         let output = gpui_util::new_std_command("dbus-run-session")
             .arg("--")
             .arg(std::env::current_exe().expect("current test executable"))
-            .args(["--exact", &test_name, "--nocapture"])
+            .args(["--exact", &format!("{module}::{test_name}"), "--nocapture"])
             .env(PRIVATE_BUS_ENV, "1")
             .output()
             .expect("run the test on a private bus");
@@ -557,87 +783,126 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "wayland", feature = "x11"))]
     #[derive(Debug, PartialEq)]
     enum ServerCall {
         Notify { title: String, replaces: u32 },
         Close(u32),
     }
 
-    #[cfg(any(feature = "wayland", feature = "x11"))]
-    struct Server {
-        calls: mpsc::UnboundedSender<ServerCall>,
-        last_id: u32,
+    fn notify(title: &str, replaces: u32) -> Option<ServerCall> {
+        Some(ServerCall::Notify {
+            title: title.into(),
+            replaces,
+        })
     }
 
-    #[cfg(any(feature = "wayland", feature = "x11"))]
-    #[ashpd::zbus::interface(name = "org.freedesktop.Notifications", crate = "ashpd::zbus")]
+    /// Like GNOME Shell, this lets only the connection that posted a notification replace it or
+    /// close it. In both cases, the user clicks the notification at the last moment.
+    struct Server {
+        calls: mpsc::UnboundedSender<ServerCall>,
+        /// Who posted the notifications, from the first id on.
+        senders: Vec<String>,
+    }
+
+    impl Server {
+        async fn start() -> (Connection, mpsc::UnboundedReceiver<ServerCall>) {
+            let (calls, received) = mpsc::unbounded();
+            let server = Server {
+                calls,
+                senders: Vec::new(),
+            };
+            let connection = zbus::connection::Builder::session()
+                .serve_at(SERVER_PATH, server)
+                .name(SERVER)
+                .build()
+                .await
+                .expect("serve notifications");
+            (connection, received)
+        }
+
+        fn check_sender(&self, id: u32, header: &message::Header<'_>) -> fdo::Result<()> {
+            let owner = self.senders.get(id as usize - 1).map(String::as_str);
+            if owner == header.sender().map(|sender| sender.as_str()) {
+                Ok(())
+            } else {
+                Err(fdo::Error::InvalidArgs("Invalid notification ID".into()))
+            }
+        }
+    }
+
+    #[zbus::interface(name = "org.freedesktop.Notifications", crate = "oo7::zbus")]
     impl Server {
         fn get_capabilities(&self) -> Vec<String> {
             Vec::new()
         }
 
         #[expect(clippy::too_many_arguments, reason = "the protocol defines them")]
-        fn notify(
+        async fn notify(
             &mut self,
+            #[zbus(header)] header: message::Header<'_>,
+            #[zbus(connection)] connection: &Connection,
             _app_name: String,
             replaces: u32,
             _app_icon: String,
             title: String,
             _body: String,
             _actions: Vec<String>,
-            _hints: FxHashMap<String, ashpd::zbus::OwnedVariant>,
+            _hints: FxHashMap<String, zbus::OwnedVariant>,
             _expire_timeout: i32,
-        ) -> u32 {
-            let call = ServerCall::Notify { title, replaces };
-            self.calls.unbounded_send(call).ok();
-            if replaces != 0 {
-                return replaces;
-            }
-            self.last_id += 1;
-            self.last_id
+        ) -> fdo::Result<u32> {
+            let id = if replaces == 0 {
+                let sender = header.sender().expect("the bus adds the sender");
+                self.senders.push(sender.to_string());
+                self.senders.len() as u32
+            } else {
+                self.check_sender(replaces, &header)?;
+                emit(connection, "ActionInvoked", (replaces, "gpui-action-0")).await;
+                replaces
+            };
+            self.calls
+                .unbounded_send(ServerCall::Notify { title, replaces })
+                .ok();
+            Ok(id)
         }
 
-        fn close_notification(&self, id: u32) {
+        async fn close_notification(
+            &self,
+            #[zbus(header)] header: message::Header<'_>,
+            #[zbus(connection)] connection: &Connection,
+            id: u32,
+        ) -> fdo::Result<()> {
+            self.check_sender(id, &header)?;
+            emit(connection, "ActionInvoked", (id, "gpui-action-0")).await;
             self.calls.unbounded_send(ServerCall::Close(id)).ok();
+            Ok(())
         }
     }
 
-    #[cfg(any(feature = "wayland", feature = "x11"))]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "real D-Bus I/O requires a wall-clock timeout, not a GPUI scheduler timer"
-    )]
-    fn check_dismissal() {
-        use crate::linux::LinuxPlatform;
-        use futures::future::{Either, select};
-        use gpui::{Platform as _, WindowingModes};
-        use std::pin::pin;
+    async fn emit(server: &Connection, signal: &str, arguments: (u32, &str)) {
+        server
+            .emit_signal(None::<&str>, SERVER_PATH, SERVER, signal, &arguments)
+            .await
+            .expect("send the signal");
+    }
 
-        let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
-        let (calls, mut received) = mpsc::unbounded();
-        let scenario = pin!(async {
-            let server = Server { calls, last_id: 0 };
-            let _connection = ashpd::zbus::connection::Builder::session()
-                .serve_at("/org/freedesktop/Notifications", server)
-                .name("org.freedesktop.Notifications")
-                .build()
-                .await
-                .expect("serve notifications");
-            let show = |title: &'static str| {
-                platform.show_system_notification(SystemNotification {
-                    tag: "chat".into(),
-                    title: title.into(),
-                    body: "Hello".into(),
-                    actions: Vec::new(),
-                });
-            };
-            let notify = |title: &str, replaces| {
-                Some(ServerCall::Notify {
-                    title: title.into(),
-                    replaces,
-                })
-            };
+    fn notification(tag: &'static str, title: &'static str) -> SystemNotification {
+        SystemNotification {
+            tag: tag.into(),
+            title: title.into(),
+            body: "Hello".into(),
+            actions: vec![SystemNotificationAction {
+                id: title.into(),
+                label: "Reply".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn dismissing_a_notification_closes_it_on_the_server() {
+        let scenario = async {
+            let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+            let (_server, mut received) = Server::start().await;
+            let show = |title| platform.show_system_notification(notification("chat", title));
 
             // The server may not have answered the post yet.
             show("Alice");
@@ -652,10 +917,154 @@ mod tests {
             assert_eq!(received.next().await, notify("Carol", 2));
             platform.dismiss_system_notification("chat").await;
             assert_eq!(received.next().await, Some(ServerCall::Close(2)));
-        });
-        let timeout = async_io::Timer::after(std::time::Duration::from_secs(15));
-        if let Either::Right(_) = async_io::block_on(select(scenario, timeout)) {
-            panic!("timed out waiting for the notification server");
-        }
+        };
+        run_on_private_bus(
+            "dismissing_a_notification_closes_it_on_the_server",
+            scenario,
+        );
+    }
+
+    #[test]
+    fn a_response_belongs_to_the_notification_that_was_on_screen() {
+        let scenario = async {
+            let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+            let executor = platform.foreground_executor().background_executor();
+            let mut notifications = SystemNotificationState::new();
+            let mut responses = notifications.response_receiver.take().expect("a receiver");
+            let (server, mut received) = Server::start().await;
+            let response = |action_id: &'static str, token: Option<&str>| {
+                let response = SystemNotificationResponse {
+                    tag: "chat".into(),
+                    action_id: Some(action_id.into()),
+                };
+                Some((response, token.map(String::from)))
+            };
+
+            notifications.show(&executor, None, notification("chat", "Alice"));
+            assert_eq!(received.next().await, notify("Alice", 0));
+            notifications.show(&executor, None, notification("chat", "Bob"));
+            assert_eq!(received.next().await, notify("Bob", 1));
+            assert_eq!(responses.next().await, response("Alice", None));
+
+            // Posts go out one after the other, so the answer to the second one is there.
+            notifications.show(&executor, None, notification("call", "Carol"));
+            assert_eq!(received.next().await, notify("Carol", 0));
+            emit(&server, "ActivationToken", (1, "for Bob")).await;
+            emit(&server, "ActivationToken", (2, "for Carol")).await;
+            emit(&server, "ActionInvoked", (1, "gpui-action-0")).await;
+            assert_eq!(responses.next().await, response("Bob", Some("for Bob")));
+
+            // Nothing is left to replace.
+            notifications.show(&executor, None, notification("chat", "Dave"));
+            assert_eq!(received.next().await, notify("Dave", 0));
+
+            // The click on the dismissed notification doesn't count.
+            notifications.dismiss(&executor, "call").await;
+            assert_eq!(
+                received.next().now_or_never(),
+                Some(Some(ServerCall::Close(2)))
+            );
+            emit(&server, "ActionInvoked", (3, "gpui-action-0")).await;
+            assert_eq!(responses.next().await, response("Dave", None));
+        };
+        run_on_private_bus(
+            "a_response_belongs_to_the_notification_that_was_on_screen",
+            scenario,
+        );
+    }
+
+    #[test]
+    fn the_token_of_a_response_is_there_while_the_app_handles_it() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        platform.set_initial_windowing(WindowingRequest::Headless);
+        let notifications = Rc::new(RefCell::new(SystemNotificationState::new()));
+        let respond = |action_id: &'static str, token: Option<&str>| {
+            let response = SystemNotificationResponse {
+                tag: "chat".into(),
+                action_id: Some(action_id.into()),
+            };
+            let sender = notifications.borrow().response_sender.clone();
+            sender
+                .unbounded_send((response, token.map(String::from)))
+                .expect("send the response");
+        };
+        respond("show", Some("one"));
+        respond("mark as read", Some("two"));
+        respond("show", None);
+
+        let tokens = Rc::new(RefCell::new(Vec::new()));
+        platform.run(Box::new({
+            let platform = platform.clone();
+            let tokens = tokens.clone();
+            move || {
+                let callback = {
+                    let platform = platform.clone();
+                    let notifications = notifications.clone();
+                    move |response: SystemNotificationResponse| {
+                        if response.action_id.as_deref() == Some("show") {
+                            let token = notifications.borrow().take_activation_token();
+                            tokens.borrow_mut().push(token);
+                        }
+                        if tokens.borrow().len() == 2 {
+                            platform.quit();
+                        }
+                    }
+                };
+                notifications
+                    .borrow_mut()
+                    .on_response(&platform.foreground_executor(), Box::new(callback));
+            }
+        }));
+        assert_eq!(*tokens.borrow(), [Some("one".to_owned()), None]);
+    }
+
+    #[test]
+    fn a_token_lasts_for_one_window_and_a_few_seconds() {
+        let notifications = SystemNotificationState::new();
+        notifications.set_activation_token("new");
+        assert_eq!(notifications.take_activation_token(), Some("new".into()));
+        assert_eq!(notifications.take_activation_token(), None);
+
+        let clicked_at = Instant::now() - Duration::from_secs(60);
+        let token = Some(("old".into(), clicked_at));
+        notifications.activation_token.set(token);
+        assert_eq!(notifications.take_activation_token(), None);
+    }
+
+    #[test]
+    fn a_post_connects_again_after_the_connection_was_lost() {
+        let scenario = async {
+            let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+            let executor = platform.foreground_executor().background_executor();
+            let mut notifications = SystemNotificationState::new();
+            let (_server, mut received) = Server::start().await;
+
+            let mut connection = ServerConnection::open(
+                notifications.posted.clone(),
+                notifications.response_sender.clone(),
+            )
+            .await
+            .expect("connect to the bus");
+            assert!(connection.close(1).await.is_err(), "nothing was posted");
+            let bus = connection.connection.clone();
+            let (requests, pending_requests) = mpsc::unbounded();
+            notifications.requests = requests;
+            let ended = executor.spawn(connection.run(pending_requests));
+
+            notifications.show(&executor, None, notification("chat", "Alice"));
+            assert_eq!(received.next().await, notify("Alice", 0));
+            notifications.show(&executor, None, notification("call", "Bob"));
+            assert_eq!(received.next().await, notify("Bob", 0));
+            bus.close().await.expect("close the connection");
+            ended.await;
+
+            // The server wouldn't let the new connection replace what the lost one posted.
+            notifications.show(&executor, None, notification("chat", "Carol"));
+            assert_eq!(received.next().await, notify("Carol", 0));
+        };
+        run_on_private_bus(
+            "a_post_connects_again_after_the_connection_was_lost",
+            scenario,
+        );
     }
 }

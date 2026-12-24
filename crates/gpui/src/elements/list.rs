@@ -2300,6 +2300,8 @@ impl Element for List {
             })
         });
 
+        window.end_scrolled_content(bounds);
+
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
         ListPrepaintState {
@@ -2344,12 +2346,12 @@ impl Element for List {
             .content_clip
             .map_or(bounds, |clip| clip.content_mask().bounds);
         let visible = clip.top() - bounds.top()..clip.bottom() - bounds.top();
-        let hitbox_id = prepaint.hitbox.id;
+        let hitbox = prepaint.hitbox.clone();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if window.locked_scroll_axis == Some(crate::Axis::Horizontal) {
                 return;
             }
-            if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+            if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                 let delta = event.delta.pixel_delta(px(20.)).y;
                 let Some((scroll_event, changed)) =
                     list_state
@@ -2373,6 +2375,7 @@ impl Element for List {
                 }
 
                 if changed {
+                    window.scrolled_bounds = Some(hitbox.bounds);
                     cx.notify(current_view);
                 }
             }

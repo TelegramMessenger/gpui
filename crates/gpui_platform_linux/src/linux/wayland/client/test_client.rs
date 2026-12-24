@@ -8,13 +8,16 @@ use std::{
 };
 
 use calloop::EventLoop;
-use gpui::{GraphicalEnvironment, WindowKind};
+use gpui::{Bounds, GraphicalEnvironment, WindowKind, point, popup::PopupOptions, px, size};
 use wayland_client::{
     Connection, Dispatch, Proxy, WEnum,
     protocol::{wl_keyboard, wl_seat},
 };
 
-use super::{WaylandClientState, WaylandClientStatePtr, WaylandConnection, WaylandWindow};
+use super::{
+    WaylandClientState, WaylandClientStatePtr, WaylandConnection, WaylandWindow,
+    WaylandWindowStatePtr,
+};
 use crate::linux::LinuxCommon;
 
 /// A client of a compositor that announces its globals and then stays silent.
@@ -127,12 +130,41 @@ impl TestClient {
         kind: WindowKind,
         parent: Option<&WaylandWindow>,
     ) -> WaylandWindow {
-        let parent = parent.map(|parent| parent.0.clone());
+        self.add_window(kind, parent.map(|parent| parent.0.clone()), None)
+    }
+
+    /// Like `open_window`, for a popup that can ask for a grab.
+    pub(super) fn open_popup(
+        &self,
+        parent: &WaylandWindow,
+        grab: bool,
+    ) -> anyhow::Result<WaylandWindow> {
+        let options = PopupOptions {
+            parent: parent.0.handle(),
+            anchor_rect: Bounds::new(point(px(200.), px(140.)), size(px(1.), px(1.))),
+            anchor: Default::default(),
+            gravity: Default::default(),
+            constraint_adjustment: Default::default(),
+            offset: Default::default(),
+            grab,
+        };
+        let (parent, popup_grab) = self.wayland.popup_parent_and_grab(&options)?;
+        let kind = WindowKind::AnchoredPopup(options);
+        Ok(self.add_window(kind, Some(parent), popup_grab))
+    }
+
+    fn add_window(
+        &self,
+        kind: WindowKind,
+        parent: Option<WaylandWindowStatePtr>,
+        popup_grab: Option<(u32, wl_seat::WlSeat)>,
+    ) -> WaylandWindow {
         let pointer = WaylandClientStatePtr(Rc::downgrade(&self.wayland.0));
         let mut state = self.wayland.0.borrow_mut();
         let id = state.windows.len() as u64 + 1;
+        let globals = state.globals.clone();
         let window =
-            WaylandWindow::without_renderer(id, state.globals.clone(), pointer, kind, parent);
+            WaylandWindow::without_renderer(id, globals, pointer, kind, parent, popup_grab);
         let surface_id = window.0.surface().id();
         state.windows.insert(surface_id, window.0.clone());
         window

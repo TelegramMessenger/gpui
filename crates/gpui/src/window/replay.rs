@@ -161,6 +161,13 @@ impl Window {
                     })
                 });
 
+                // A refresh is for changes that can't be seen here, so it paints all text anew.
+                if let Some(last) = slot.as_ref()
+                    && !window.refreshing
+                {
+                    let records = &mut window.rendered_frame.records;
+                    records.repeat_lines_of(last.record, record);
+                }
                 *slot = Some(ViewRecording {
                     record,
                     cache_key: Some(cache_key),

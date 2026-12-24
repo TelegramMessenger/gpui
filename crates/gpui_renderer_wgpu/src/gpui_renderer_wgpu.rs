@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 
+mod color_bitmap;
 mod cosmic_text_system;
+mod hinted_sizes;
 mod paint_graph;
 #[cfg(test)]
 mod surface_size_tests;
