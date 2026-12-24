@@ -503,6 +503,9 @@ impl Element for UniformList {
                 if self.item_count > 0 {
                     let mut scroll_offset = shared_scroll_offset.borrow_mut();
                     let content_width = content_size.width + padding.left + padding.right;
+                    let shared_scroll_to_item = shared_scroll_to_item.filter(|_| {
+                        matches!(style.overflow.y, Overflow::Hidden | Overflow::Scroll)
+                    });
                     let is_scrolled_horizontally =
                         can_scroll_horizontally && scroll_offset.x != PrecisePixels::ZERO;
                     if is_scrolled_horizontally && content_width <= padded_bounds.size.width {
@@ -881,6 +884,41 @@ mod test {
             .y_flipped(self.flipped)
             .py(self.padding)
             .size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn vertical_overflow_controls_programmatic_scrolling(cx: &mut TestAppContext) {
+        use crate::Overflow;
+
+        struct Entries(UniformListScrollHandle, Overflow);
+
+        impl Render for Entries {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut list = uniform_list("entries", 100, |range, _, _| {
+                    range.map(|_| crate::div().h(px(20.))).collect()
+                })
+                .track_scroll(&self.0)
+                .size_full();
+                list.style().overflow.y = Some(self.1);
+                list
+            }
+        }
+
+        let cx = &mut cx.add_empty_window();
+        for (overflow, top) in [
+            (Overflow::Clip, 0),
+            (Overflow::Visible, 0),
+            (Overflow::Hidden, 7),
+            (Overflow::Scroll, 7),
+        ] {
+            let handle = UniformListScrollHandle::new();
+            handle.scroll_to_item_strict(7, ScrollStrategy::Top);
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(60.)), |_, cx| {
+                cx.new(|_| Entries(handle.clone(), overflow))
+                    .into_any_element()
+            });
+            assert_eq!(handle.logical_scroll_top_index(), top);
         }
     }
 

@@ -1574,7 +1574,10 @@ impl WaylandWindowStatePtr {
                     let callback = self.callbacks.borrow_mut().appearance_changed.take();
                     if let Some(mut fun) = callback {
                         fun();
-                        self.callbacks.borrow_mut().appearance_changed = Some(fun);
+                        self.callbacks
+                            .borrow_mut()
+                            .appearance_changed
+                            .get_or_insert(fun);
                     }
                 }
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide) => {
@@ -1583,7 +1586,10 @@ impl WaylandWindowStatePtr {
                     let callback = self.callbacks.borrow_mut().appearance_changed.take();
                     if let Some(mut fun) = callback {
                         fun();
-                        self.callbacks.borrow_mut().appearance_changed = Some(fun);
+                        self.callbacks
+                            .borrow_mut()
+                            .appearance_changed
+                            .get_or_insert(fun);
                     }
                 }
                 WEnum::Value(_) => {
@@ -1890,11 +1896,7 @@ impl WaylandWindowStatePtr {
             (state.bounds.size, state.scale)
         };
 
-        let callback = self.callbacks.borrow_mut().resize.take();
-        if let Some(mut fun) = callback {
-            fun(size, scale);
-            self.callbacks.borrow_mut().resize = Some(fun);
-        }
+        Self::dispatch_resize(&self.callbacks, size, scale);
 
         let state = self.state.borrow_mut();
         if let Some(viewport) = &state.viewport {
@@ -1903,16 +1905,20 @@ impl WaylandWindowStatePtr {
         update_window(state);
     }
 
+    fn dispatch_resize(callbacks: &RefCell<Callbacks>, size: Size<Pixels>, scale: f32) {
+        let callback = callbacks.borrow_mut().resize.take();
+        if let Some(mut fun) = callback {
+            fun(size, scale);
+            callbacks.borrow_mut().resize.get_or_insert(fun);
+        }
+    }
+
     fn notify_resize(&self) {
         let (size, scale) = {
             let state = self.state.borrow();
             (state.bounds.size, state.scale)
         };
-        let callback = self.callbacks.borrow_mut().resize.take();
-        if let Some(mut fun) = callback {
-            fun(size, scale);
-            self.callbacks.borrow_mut().resize = Some(fun);
-        }
+        Self::dispatch_resize(&self.callbacks, size, scale);
     }
 
     pub(crate) fn resize(&self, size: Size<Pixels>) {
@@ -1956,7 +1962,7 @@ impl WaylandWindowStatePtr {
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
-            self.callbacks.borrow_mut().input = Some(fun);
+            self.callbacks.borrow_mut().input.get_or_insert(fun);
             if !result.propagate {
                 return;
             }
@@ -1982,7 +1988,10 @@ impl WaylandWindowStatePtr {
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
-            self.callbacks.borrow_mut().active_status_change = Some(fun);
+            self.callbacks
+                .borrow_mut()
+                .active_status_change
+                .get_or_insert(fun);
         }
         if let Some(adapter) = self.state.borrow_mut().accesskit_adapter.as_mut() {
             adapter.update_window_focus_state(focus);
@@ -2002,7 +2011,10 @@ impl WaylandWindowStatePtr {
         let callback = self.callbacks.borrow_mut().display_changed.take();
         if let Some(mut callback) = callback {
             callback();
-            self.callbacks.borrow_mut().display_changed = Some(callback);
+            self.callbacks
+                .borrow_mut()
+                .display_changed
+                .get_or_insert(callback);
         }
     }
 
@@ -2027,7 +2039,10 @@ impl WaylandWindowStatePtr {
         let callback = self.callbacks.borrow_mut().visibility_change.take();
         if let Some(mut callback) = callback {
             callback(visibility);
-            self.callbacks.borrow_mut().visibility_change = Some(callback);
+            self.callbacks
+                .borrow_mut()
+                .visibility_change
+                .get_or_insert(callback);
         }
     }
 
@@ -2037,7 +2052,10 @@ impl WaylandWindowStatePtr {
         let callback = self.callbacks.borrow_mut().appearance_changed.take();
         if let Some(mut fun) = callback {
             fun();
-            self.callbacks.borrow_mut().appearance_changed = Some(fun);
+            self.callbacks
+                .borrow_mut()
+                .appearance_changed
+                .get_or_insert(fun);
         }
     }
 
@@ -2045,7 +2063,10 @@ impl WaylandWindowStatePtr {
         let callback = self.callbacks.borrow_mut().button_layout_changed.take();
         if let Some(mut fun) = callback {
             fun();
-            self.callbacks.borrow_mut().button_layout_changed = Some(fun);
+            self.callbacks
+                .borrow_mut()
+                .button_layout_changed
+                .get_or_insert(fun);
         }
     }
 
@@ -3197,6 +3218,26 @@ mod toplevel_scale_tests {
         assert_eq!(toplevel_scale(150), 1.25);
         assert_eq!(toplevel_scale(240), 2.0);
     }
+}
+
+#[test]
+fn resize_callback_keeps_its_replacement() {
+    let callbacks = Rc::new(RefCell::new(Callbacks::default()));
+    let last_size = Rc::new(Cell::new(None));
+    callbacks.borrow_mut().resize = Some(Box::new({
+        let callbacks = Rc::downgrade(&callbacks);
+        let last_size = last_size.clone();
+        move |_, _| {
+            let last_size = last_size.clone();
+            callbacks.upgrade().unwrap().borrow_mut().resize =
+                Some(Box::new(move |size, _| last_size.set(Some(size))));
+        }
+    }));
+
+    WaylandWindowStatePtr::dispatch_resize(&callbacks, size(px(100.), px(80.)), 1.0);
+    let next = size(px(200.), px(80.));
+    WaylandWindowStatePtr::dispatch_resize(&callbacks, next, 1.0);
+    assert_eq!(last_size.get(), Some(next));
 }
 
 #[cfg(test)]

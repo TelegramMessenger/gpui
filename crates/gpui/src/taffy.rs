@@ -1183,6 +1183,13 @@ impl LayoutCache {
                         self.scopes.remove(scope_hash);
                     }
                 }
+                // Detach whole evicted subtrees before removing individual links to
+                // retained parents, avoiding repeated searches through sibling lists.
+                for &id in free_nodes.iter() {
+                    if taffy.child_count(id) > 0 {
+                        taffy.set_children(id, &[]).expect(EXPECT_MESSAGE);
+                    }
+                }
             }
             None => {
                 self.scopes.retain(|_, scope| {
@@ -1209,12 +1216,16 @@ impl LayoutCache {
 
         // Every node an element requested this frame had its children set to nodes also
         // requested this frame, so an unrequested node's parent is unrequested too (or it
-        // has none). Clearing their children therefore detaches all of them without
-        // touching the live tree. Measure functions can hold on to anything, so they're
+        // has none). During partial eviction, however, an untouched scope can retain
+        // a parent. Measure functions can hold on to anything, so they're
         // dropped now rather than when the node is reused or removed.
         for &id in &self.free_nodes {
             contexts.remove(node_key(id));
-            if taffy.child_count(id) > 0 {
+            if dropped.is_some() {
+                if let Some(parent) = taffy.parent(id) {
+                    taffy.remove_child(parent, id).expect(EXPECT_MESSAGE);
+                }
+            } else if taffy.child_count(id) > 0 {
                 taffy.set_children(id, &[]).expect(EXPECT_MESSAGE);
             }
         }
@@ -1876,6 +1887,35 @@ mod tests {
         fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             (self.frames[self.frame.get()])(window)
         }
+    }
+
+    #[test]
+    fn clear_dropping_detaches_evicted_child_from_retained_parent() {
+        let mut engine = TaffyLayoutEngine::new();
+        let leaf = engine.taffy.new_leaf(Default::default()).unwrap();
+        let child = engine
+            .taffy
+            .new_with_children(Default::default(), &[leaf])
+            .unwrap();
+        let parent = engine
+            .taffy
+            .new_with_children(Default::default(), &[child])
+            .unwrap();
+        let key = PathHash::EMPTY.mix_depth(1);
+        let scopes = &mut engine.cache.scopes;
+        scopes.entry(key).or_default().nodes.extend([leaf, child]);
+        scopes
+            .entry(PathHash::EMPTY)
+            .or_default()
+            .nodes
+            .push(parent);
+
+        engine.clear_dropping(&[key]);
+        assert_eq!(engine.taffy.child_count(parent), 0);
+        assert_eq!(engine.taffy.child_count(child), 0);
+        assert_eq!(engine.taffy.parent(child), None);
+        assert_eq!(engine.taffy.parent(leaf), None);
+        assert_eq!(engine.cache.free_nodes, [leaf, child]);
     }
 
     /// Draws each frame in a window that keeps its layout nodes and in one that rebuilds
