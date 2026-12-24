@@ -785,6 +785,10 @@ impl ClipBounds {
         Self { min, max }
     }
 
+    fn has_same_sides(&self, other: &Self) -> bool {
+        self.min.x == other.min.x && self.max.x == other.max.x
+    }
+
     pub(crate) fn contains(self, point: Point<Pixels>) -> bool {
         self.min.x <= point.x
             && point.x < self.max.x
@@ -1801,6 +1805,11 @@ fn is_visible(bounds: &Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels>) -> boo
         && bounds.bottom().0 > mask.top().0
 }
 
+#[inline(always)]
+fn is_above_or_below(bounds: &Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels>) -> bool {
+    bounds.bottom().0 <= mask.top().0 || bounds.top().0 >= mask.bottom().0
+}
+
 #[derive(Clone, Copy)]
 struct CachedGlyph {
     raster_bounds: Bounds<DevicePixels>,
@@ -1858,6 +1867,8 @@ struct WindowGlyphCache {
     /// Goes up when glyphs that were painted before can't be copied: their tiles may be gone, or
     /// they would look different now.
     generation: u32,
+    /// Whether the line that is being painted can have glyphs above or below the clip.
+    hides_glyphs: bool,
 }
 
 impl WindowGlyphCache {
@@ -1870,6 +1881,7 @@ impl WindowGlyphCache {
             added_tile_bytes: 0,
             max_added_tile_bytes: image_atlas::MIN_SPRITE_EVICTION_BYTES,
             generation: 0,
+            hides_glyphs: false,
         }
     }
 
@@ -2010,6 +2022,8 @@ impl WindowGlyphCache {
                         let bounds = Bounds::new(origin + hot.raster_origin, tile_size);
                         if is_visible(&bounds, &mask) {
                             paint(bounds, tile);
+                        } else {
+                            self.hides_glyphs |= is_above_or_below(&bounds, &mask);
                         }
                     }
                     continue;
@@ -2030,6 +2044,8 @@ impl WindowGlyphCache {
                     let bounds = Bounds::new(origin + raster_origin, tile_size);
                     if is_visible(&bounds, &mask) {
                         paint(bounds, tile);
+                    } else {
+                        self.hides_glyphs |= is_above_or_below(&bounds, &mask);
                     }
                     continue;
                 } else if glyph.raster_bounds.is_zero() {
@@ -2107,7 +2123,9 @@ impl WindowGlyphCache {
         let mut size = raster_bounds.size.map(ScaledPixels::from);
         size.width += ScaledPixels(f32::from(params.subpixel_variant.x != 0));
         size.height += ScaledPixels(f32::from(params.subpixel_variant.y != 0));
-        if !is_visible(&Bounds::new(origin, size), &mask) {
+        let bounds = Bounds::new(origin, size);
+        if !is_visible(&bounds, &mask) {
+            self.hides_glyphs |= is_above_or_below(&bounds, &mask);
             return Ok(None);
         }
         let tile = sprite_atlas
@@ -4975,12 +4993,11 @@ impl Window {
     /// Floors the near edge and ceils the far edge, producing a strict superset of the raw region.
     #[inline]
     fn cover_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
-        self.cover_clip(bounds.into())
+        Self::cover_clip(bounds.into(), self.scale_factor())
     }
 
     #[inline]
-    fn cover_clip(&self, clip: ClipBounds) -> Bounds<ScaledPixels> {
-        let scale_factor = self.scale_factor();
+    fn cover_clip(clip: ClipBounds, scale_factor: f32) -> Bounds<ScaledPixels> {
         let left = floor_to_device_pixel(clip.min.x.0, scale_factor);
         let top = floor_to_device_pixel(clip.min.y.0, scale_factor);
         // Rounding outward would turn an empty region into a 1px strip at
@@ -5004,7 +5021,7 @@ impl Window {
     #[inline]
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
         ContentMask {
-            bounds: self.cover_clip(self.content_clip()),
+            bounds: Self::cover_clip(self.content_clip(), self.scale_factor()),
         }
     }
 

@@ -2035,33 +2035,62 @@ impl<C> PaintOperations<C> {
         )
     }
 
-    /// Appends the layer with a run of glyphs that starts at `start` in `from`.
-    pub(crate) fn repeat_glyph_layer(&mut self, from: &Self, start: usize) -> Option<()> {
+    /// The visible bounds of the flat layer that starts at `start`.
+    pub(crate) fn layer_bounds(&self, start: usize) -> Option<Bounds<ScaledPixels>> {
+        match self.operations.get(start)? {
+            PaintOperation::FlatLayer(header) => Some(header.bounds),
+            _ => None,
+        }
+    }
+
+    /// Appends the layer with a run of glyphs that starts at `start` in `from`. With `moved`, the
+    /// glyphs are that much lower and get another content mask.
+    pub(crate) fn repeat_glyph_layer(
+        &mut self,
+        from: &Self,
+        start: usize,
+        moved: Option<(ScaledPixels, ContentMask<ScaledPixels>)>,
+    ) -> Option<()> {
         match from.operations.get(start..)? {
             [
                 PaintOperation::FlatLayer(header),
                 PaintOperation::MonochromeSprites(run),
                 ..,
             ] => {
-                self.operations.push(PaintOperation::FlatLayer(*header));
                 let sprites = &from.monochrome_sprites[run.as_range()];
-                self.monochrome_sprites.extend_from_slice(sprites);
-                MonochromeSprite::end_run(self, sprites.len());
+                self.push_glyph_layer(*header, sprites, moved);
             }
             [
                 PaintOperation::FlatLayer(header),
                 PaintOperation::SubpixelSprites(run),
                 ..,
             ] => {
-                self.operations.push(PaintOperation::FlatLayer(*header));
                 let sprites = &from.subpixel_sprites[run.as_range()];
-                self.subpixel_sprites.extend_from_slice(sprites);
-                SubpixelSprite::end_run(self, sprites.len());
+                self.push_glyph_layer(*header, sprites, moved);
             }
             _ => return None,
         }
-        self.operations.push(PaintOperation::EndLayer);
         Some(())
+    }
+
+    fn push_glyph_layer<S: GlyphSprite>(
+        &mut self,
+        mut header: FlatLayerHeader,
+        sprites: &[S],
+        moved: Option<(ScaledPixels, ContentMask<ScaledPixels>)>,
+    ) {
+        let stored = S::storage(self);
+        let start = stored.len();
+        stored.extend_from_slice(sprites);
+        if let Some((down, content_mask)) = moved {
+            header.bounds.origin.y += down;
+            for sprite in &mut stored[start..] {
+                sprite.move_down(down, content_mask);
+            }
+        }
+        self.operations.push(PaintOperation::FlatLayer(header));
+        S::end_run(self, sprites.len());
+        self.operations.push(PaintOperation::EndLayer);
     }
 
     #[cfg(test)]
@@ -2087,10 +2116,12 @@ impl SpriteRun {
 }
 
 /// A sprite that [`PaintOperations`] keeps in runs.
-pub(crate) trait GlyphSprite: Into<Primitive> {
+pub(crate) trait GlyphSprite: Into<Primitive> + Copy {
     const KIND: PrimitiveKind;
 
     fn clipped_bounds(&self) -> Bounds<ScaledPixels>;
+
+    fn move_down(&mut self, down: ScaledPixels, content_mask: ContentMask<ScaledPixels>);
 
     fn storage<C>(operations: &mut PaintOperations<C>) -> &mut Vec<Self>;
 
@@ -2107,6 +2138,12 @@ macro_rules! impl_glyph_sprite {
             fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
                 debug_assert!(self.transformation.is_unit());
                 clip_bounds(&self.bounds, &self.content_mask.bounds)
+            }
+
+            #[inline(always)]
+            fn move_down(&mut self, down: ScaledPixels, content_mask: ContentMask<ScaledPixels>) {
+                self.bounds.origin.y += down;
+                self.content_mask = content_mask;
             }
 
             #[inline(always)]

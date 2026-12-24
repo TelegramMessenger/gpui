@@ -631,6 +631,7 @@ fn paint_line_with_underlines(
                     window,
                 )
             {
+                window.note_hidden_glyphs();
                 continue;
             }
             let row_x_offset = placed.origin.x - placed.row.start_x();
@@ -786,6 +787,8 @@ fn paint_line_with_underlines(
                         (origin, glyph.id)
                     });
                     if is_emoji {
+                        // If all emoji are hidden, the line looks like one without any.
+                        window.note_hidden_glyphs();
                         for (origin, glyph_id) in glyphs {
                             window.paint_emoji_with_state(
                                 &glyph_state,

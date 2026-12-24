@@ -1860,6 +1860,9 @@ pub(crate) mod font_resolution_tests {
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
     }
 
+    /// The glyph for `^`, with all of its ink above the ink of the other glyphs.
+    const HIGH_GLYPH: GlyphId = GlyphId(9);
+
     pub(crate) struct CountingTextSystem {
         pub(crate) font_id_calls: AtomicUsize,
         pub(crate) font_metrics_calls: AtomicUsize,
@@ -1916,14 +1919,15 @@ pub(crate) mod font_resolution_tests {
         }
         fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
             self.raster_bounds_calls.fetch_add(1, Ordering::SeqCst);
-            if params.glyph_id == GlyphId(0) {
-                Ok(Bounds::default())
-            } else {
-                Ok(Bounds {
-                    origin: point(DevicePixels(1), DevicePixels(2)),
-                    size: size(DevicePixels(8), DevicePixels(10)),
-                })
-            }
+            let y = match params.glyph_id {
+                GlyphId(0) => return Ok(Bounds::default()),
+                HIGH_GLYPH => -30,
+                _ => 2,
+            };
+            Ok(Bounds {
+                origin: point(DevicePixels(1), DevicePixels(y)),
+                size: size(DevicePixels(8), DevicePixels(10)),
+            })
         }
         fn rasterize_glyph(
             &self,
@@ -1939,7 +1943,19 @@ pub(crate) mod font_resolution_tests {
         }
         fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
             self.layout_line_calls.fetch_add(1, Ordering::SeqCst);
-            NoopTextSystem::new().layout_line(text, font_size, runs)
+            let mut layout = NoopTextSystem::new().layout_line(text, font_size, runs);
+            for run in &mut layout.runs {
+                let glyphs = run.glyphs.iter().cloned().map(|mut glyph| {
+                    match text.as_bytes()[glyph.index] {
+                        b'^' => glyph.id = HIGH_GLYPH,
+                        b'~' => glyph.position.y = px(-2.3),
+                        _ => {}
+                    }
+                    glyph
+                });
+                run.glyphs = glyphs.collect();
+            }
+            layout
         }
         fn recommended_rendering_mode(
             &self,

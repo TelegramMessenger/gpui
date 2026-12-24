@@ -12,8 +12,8 @@
 //! vector paths are rare, and overlays are a popover with a shadow.
 //!
 //! Each benchmark measures one kind of frame that dominates real use: a full
-//! refresh, a cursor blink, typing with a completion menu open, scrolling an editor,
-//! moving the selection in the file tree, streaming a chat reply, hovering,
+//! refresh, a cursor blink, typing with a completion menu open, scrolling an editor
+//! and a chat, moving the selection in the file tree, streaming a chat reply, hovering,
 //! drag-resizing the window, zooming the font size in steps of 1 px and of a tenth,
 //! pressing a key and moving the pointer in turn, moving the pointer along a message
 //! with a link, drawing new one-line previews of long messages, and typing at the end
@@ -1728,6 +1728,7 @@ enum Scenario {
     CursorBlink,
     Typing,
     EditorScroll,
+    ChatScroll,
     ProjectPanelNavigation,
     AgentStreaming,
     Hover,
@@ -1747,6 +1748,7 @@ impl fmt::Display for Scenario {
             Scenario::CursorBlink => "cursor-blink",
             Scenario::Typing => "typing",
             Scenario::EditorScroll => "editor-scroll",
+            Scenario::ChatScroll => "chat-scroll",
             Scenario::ProjectPanelNavigation => "project-panel-navigation",
             Scenario::AgentStreaming => "agent-streaming",
             Scenario::Hover => "hover",
@@ -1767,6 +1769,7 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::CursorBlink,
         Scenario::Typing,
         Scenario::EditorScroll,
+        Scenario::ChatScroll,
         Scenario::ProjectPanelNavigation,
         Scenario::AgentStreaming,
         Scenario::Hover,
@@ -1778,6 +1781,12 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::Previews,
         Scenario::ParagraphTyping,
     ]
+}
+
+/// The chat is flung up and gets slower, then it is flung down.
+fn fling_distance(step: usize) -> gpui::Pixels {
+    let distance = 30. * 0.95_f32.powi((step % 64) as i32);
+    px(if step % 128 < 64 { -distance } else { distance })
 }
 
 fn resize_viewport(step: usize) -> gpui::Size<gpui::Pixels> {
@@ -1897,6 +1906,11 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             editor.scroll_down(window);
             cx.notify();
         }),
+        Scenario::ChatScroll => cx.bench_renderer(agent_panel.clone(), |agent_panel, _, cx| {
+            step += 1;
+            agent_panel.list_state.scroll_by(fling_distance(step));
+            cx.notify();
+        }),
         Scenario::ProjectPanelNavigation => {
             cx.bench_renderer(project_panel.clone(), |project_panel, _, cx| {
                 step += 1;
@@ -2004,6 +2018,7 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             }
             Scenario::FullRefresh
             | Scenario::CursorBlink
+            | Scenario::ChatScroll
             | Scenario::Hover
             | Scenario::KeyHover
             | Scenario::LinkHover

@@ -1,12 +1,14 @@
 //! Remembers the lines of text that a cached view painted. When the view is painted again, the
-//! glyphs of lines that look the same are copied from what it painted the last time.
+//! glyphs of lines that look the same are copied from what it painted the last time, also if they
+//! moved up or down.
 
 use super::{
     ClipBounds, Window,
     frame_records::{FrameRecordId, FrameRecords},
 };
 use crate::{
-    DecorationRun, Hsla, LineLayout, Pixels, PlacedLine, Point, Result, TextAlign, WrapBoundary,
+    Bounds, ContentMask, DecorationRun, Hsla, LineLayout, Pixels, PlacedLine, Point, Result,
+    ScaledPixels, TextAlign, WrapBoundary, util::round_half_toward_zero,
 };
 use std::sync::{Arc, Weak};
 
@@ -14,7 +16,7 @@ use std::sync::{Arc, Weak};
 const MAX_LINE_DISTANCE: usize = 8;
 
 /// What the glyphs of a line depend on besides its layout, line breaks and colors.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct LineInputs {
     origin: Point<Pixels>,
     line_height: Pixels,
@@ -27,6 +29,20 @@ struct LineInputs {
     glyph_generation: u32,
 }
 
+impl LineInputs {
+    /// Whether a line looks the same with both as long as nothing is cut off above or below. It can
+    /// be at another height.
+    fn look_alike(&self, other: &Self) -> bool {
+        self.origin.x == other.origin.x
+            && self.line_height == other.line_height
+            && self.align == other.align
+            && self.width == other.width
+            && self.clip.has_same_sides(&other.clip)
+            && self.opacity == other.opacity
+            && self.glyph_generation == other.glyph_generation
+    }
+}
+
 struct PaintedLine {
     /// The weak reference keeps the address of the layout from being used for another one.
     layout: Weak<LineLayout>,
@@ -37,6 +53,8 @@ struct PaintedLine {
     first_boundary: u32,
     /// The paint operation that starts the layer of the line.
     layer: u32,
+    /// Whether glyphs can be missing in the layer, because they were above or below the clip.
+    hides_glyphs: bool,
 }
 
 /// The lines of text of a view that is painted again, in order.
@@ -71,6 +89,7 @@ impl PaintedLines {
         inputs: LineInputs,
         runs: &[DecorationRun],
         layer: usize,
+        hides_glyphs: bool,
     ) {
         self.lines.push(PaintedLine {
             layout: Arc::downgrade(layout),
@@ -78,6 +97,7 @@ impl PaintedLines {
             first_color: self.colors.len() as u32,
             first_boundary: self.boundaries.len() as u32,
             layer: layer as u32,
+            hides_glyphs,
         });
         self.colors
             .extend(runs.iter().map(|run| (run.len, run.color)));
@@ -105,7 +125,7 @@ impl PaintedLines {
         runs: &[DecorationRun],
     ) -> bool {
         let (last_colors, last_boundaries) = self.colors_and_boundaries(ix);
-        self.lines[ix].inputs == *inputs
+        self.lines[ix].inputs.look_alike(inputs)
             && last_boundaries == boundaries
             && runs
                 .iter()
@@ -113,8 +133,8 @@ impl PaintedLines {
                 .eq(last_colors.iter().copied())
     }
 
-    /// Finds a line that looks the same, starting with the `expected` one. Returns `false` with a
-    /// line that is the same but has another clip.
+    /// Finds a line that looks the same, maybe at another height, starting with the `expected` one.
+    /// Returns `false` with a line that is the same but is clipped at another place on its sides.
     fn find(
         &self,
         expected: usize,
@@ -133,23 +153,64 @@ impl PaintedLines {
                     return None;
                 }
                 let is_same = self.matches(ix, boundaries, inputs, runs);
-                // With another clip the view was probably resized, so no other line is the same.
-                (is_same || line.inputs.clip != inputs.clip).then_some((ix, is_same))
+                // Then the view was probably resized, and no other line is the same.
+                let is_resized = !line.inputs.clip.has_same_sides(&inputs.clip);
+                (is_same || is_resized).then_some((ix, is_same))
             })
         };
         find_in(expected, end).or_else(|| find_in(start, expected.min(end)))
     }
 }
 
+impl PaintedLine {
+    /// How much lower the glyphs are with other `inputs`, and their new content mask. `None` if
+    /// they don't all move by the same number of device pixels, or if some are cut off above or
+    /// below, before or after.
+    fn moved_to(
+        &self,
+        inputs: &LineInputs,
+        layout: &LineLayout,
+        rows: usize,
+        last_bounds: Bounds<ScaledPixels>,
+        scale_factor: f32,
+    ) -> Option<(ScaledPixels, ContentMask<ScaledPixels>)> {
+        // Painting rounds the baseline of every row by itself.
+        let baseline_offset = layout.baseline_offset(inputs.line_height);
+        let distance = |row: usize| {
+            let [last, now] = [self.inputs.origin.y, inputs.origin.y].map(|y| {
+                let baseline = y + inputs.line_height * row + baseline_offset;
+                round_half_toward_zero(baseline.0 * scale_factor)
+            });
+            ScaledPixels(now - last)
+        };
+        let down = distance(0);
+        let mut glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+        let moves_as_one = (1..rows).all(|row| distance(row) == down)
+            && glyphs.all(|glyph| glyph.position.y == Pixels::ZERO);
+
+        let last_clip = Window::cover_clip(self.inputs.clip, scale_factor);
+        let clip = Window::cover_clip(inputs.clip, scale_factor);
+        let (top, bottom) = (last_bounds.top(), last_bounds.bottom());
+        let is_whole = !self.hides_glyphs
+            && last_clip.top() < top
+            && bottom < last_clip.bottom()
+            && clip.top() <= top + down
+            && bottom + down <= clip.bottom();
+        (moves_as_one && is_whole).then_some((down, ContentMask { bounds: clip }))
+    }
+}
+
 impl FrameRecords {
-    /// Copies the glyphs of a line if the current view painted the same line the last time.
+    /// Copies the glyphs of a line if the current view painted the same line the last time, maybe
+    /// at another height. Returns whether glyphs are hidden above or below the clip.
     fn repeat_line(
         &mut self,
         layout: &Arc<LineLayout>,
         boundaries: &[WrapBoundary],
         inputs: &LineInputs,
         runs: &[DecorationRun],
-    ) -> Option<()> {
+        scale_factor: f32,
+    ) -> Option<bool> {
         let (last, record) = self.last_and_current()?;
         let last_lines = last.painted_lines.as_ref()?;
         let lines = record.painted_lines.as_mut()?;
@@ -158,12 +219,20 @@ impl FrameRecords {
         if !is_same {
             return None;
         }
-        let layer = last_lines.lines[ix].layer as usize;
+        let line = &last_lines.lines[ix];
+        let (operations, layer) = (&last.paint_operations, line.layer as usize);
+        let moved = if line.inputs.origin.y == inputs.origin.y && line.inputs.clip == inputs.clip {
+            None
+        } else {
+            let bounds = operations.layer_bounds(layer)?;
+            Some(line.moved_to(inputs, layout, boundaries.len() + 1, bounds, scale_factor)?)
+        };
         record
             .paint_operations
-            .repeat_glyph_layer(&last.paint_operations, layer)?;
+            .repeat_glyph_layer(operations, layer, moved)?;
+        let hides_glyphs = line.hides_glyphs;
         self.nest_layer();
-        Some(())
+        Some(hides_glyphs)
     }
 }
 
@@ -195,17 +264,28 @@ impl Window {
             glyph_generation: self.glyph_cache.generation,
         };
         let records = &mut self.rendered_frame.records;
-        let repeated = records.repeat_line(layout, line.boundaries, &inputs, runs);
-        if repeated.is_none() {
-            paint(self)?;
-        }
+        let repeated =
+            records.repeat_line(layout, line.boundaries, &inputs, runs, self.scale_factor);
+        let hides_glyphs = match repeated {
+            Some(hides_glyphs) => hides_glyphs,
+            None => {
+                self.glyph_cache.hides_glyphs = false;
+                paint(self)?;
+                self.glyph_cache.hides_glyphs
+            }
+        };
         let record = self.rendered_frame.records.current();
         if record.paint_operations.ends_with_glyph_layer(layer)
             && let Some(lines) = &mut record.painted_lines
         {
-            lines.push(layout, line.boundaries, inputs, runs, layer);
+            lines.push(layout, line.boundaries, inputs, runs, layer, hides_glyphs);
         }
         Ok(())
+    }
+
+    /// Notes that the line that is being painted can have glyphs above or below the clip.
+    pub(crate) fn note_hidden_glyphs(&mut self) {
+        self.glyph_cache.hides_glyphs = true;
     }
 }
 
@@ -268,11 +348,15 @@ mod tests {
                 "more words than fit in one row",
                 "",
                 "smile \u{1f600}",
+                "^word^",
+                "~word~",
+                "words in a row \u{1f600}",
             ];
             let mut pixels = |max| px(rng.random_range(0..max * 4) as f32 / 4.);
             let quad = Bounds::new(point(pixels(100), pixels(100)), size(px(30.), px(10.)));
             Self {
                 origin: point(pixels(50), pixels(100)),
+                line_height: px(20.) + pixels(2),
                 width: px(100.) + pixels(100),
                 text: texts[rng.random_range(0..texts.len())],
                 split: rng.random_range(0..12),
@@ -466,15 +550,13 @@ mod tests {
             ("length of a color", |line| line.split = 5),
             ("underline", |line| line.underlined = true),
             ("x", |line| line.origin.x += px(1.)),
-            ("y", |line| line.origin.y += px(1.)),
             ("line height", |line| line.line_height += px(2.)),
             ("alignment", |line| line.align = TextAlign::Right),
             ("width", |line| line.width -= px(50.)),
             ("opacity", |line| line.opacity = 0.5),
             ("clip on the left", |line| line.clip.origin.x += px(1.)),
-            ("clip at the top", |line| line.clip.origin.y += px(1.)),
             ("clip on the right", |line| line.clip.size.width -= px(1.)),
-            ("clip at the bottom", |line| line.clip.size.height -= px(1.)),
+            ("clip through it", |line| line.clip.size.height = px(30.)),
         ];
         let (mut cx, page) = open_page(cx);
         for (wraps, align) in [(false, TextAlign::Center), (true, TextAlign::Left)] {
@@ -498,6 +580,81 @@ mod tests {
                     assert_eq!(copied, 0, "{name}, wraps: {wraps}, refreshes: {refreshes}");
                 }
             }
+        }
+        cx.quit();
+    }
+
+    #[gpui::test]
+    fn scrolled_lines_are_copied_if_they_are_whole(cx: &mut TestAppContext) {
+        let (mut cx, page) = open_page(cx);
+        // The letters of a row are 17 to 22 px below its top, so the clip cuts the first line and
+        // the sixth one, and hides the last one.
+        let line = |ix: usize| Line {
+            text: "words",
+            origin: point(px(ix as f32), px(ix as f32 * 20.)),
+            clip: Bounds::new(point(px(0.), px(20.)), size(px(250.), px(100.))),
+            ..Line::default()
+        };
+        page.update(&mut cx, |page, _| page.lines = (0..7).map(line).collect());
+        repaint(&page, &mut cx);
+        let mut scroll = |distance: f32, clip: f32| {
+            page.update(&mut cx, |page, _| {
+                for line in &mut page.lines {
+                    line.origin.y += px(distance);
+                    line.clip.size.height += px(clip);
+                }
+            });
+            let (copied, count) = repaint(&page, &mut cx);
+            (copied / 5, count / 5)
+        };
+        assert_eq!(scroll(0., 0.), (6, 6));
+        assert_eq!(scroll(1., 0.), (4, 6));
+        // The first line is above the clip now. The sixth one is whole, but it was cut before.
+        assert_eq!(scroll(-10., 0.), (4, 5));
+        // Half a device pixel is rounded away.
+        assert_eq!(scroll(0.25, 0.), (5, 5));
+        assert_eq!(scroll(0.25, 30.), (5, 6));
+        assert_eq!(scroll(0., -40.), (4, 5));
+        cx.quit();
+    }
+
+    #[gpui::test]
+    fn lines_that_hid_glyphs_are_painted_anew(cx: &mut TestAppContext) {
+        let (mut cx, page) = open_page(cx);
+        let line = |text, y: f32, color| Line {
+            text,
+            colors: [color; 2],
+            origin: point(px(10.), px(y)),
+            line_height: px(80.),
+            width: px(60.),
+            wraps: true,
+            clip: Bounds::new(point(px(0.), px(20.)), size(px(250.), px(180.))),
+            ..Line::default()
+        };
+        // The letters are 47 to 52 px below the top of a row, and the `^` is 31 to 36 px below it.
+        let lines = [
+            // The `^` is above the clip. In the second one, the line before shows it.
+            ("^word", -20., None),
+            ("^word", -20., Some(line("^word", 60., blue()))),
+            // The first row is above the clip.
+            ("word word", -90., None),
+            // The emoji in the second row is below the clip.
+            ("word \u{1f600}", 100., None),
+        ];
+        // At first, the hidden glyphs have no tiles.
+        for (text, y, line_before) in lines.iter().chain(&lines) {
+            // The second time, the line is copied without them.
+            for y in [*y, *y, 30.] {
+                page.update(&mut cx, |page, _| {
+                    page.lines = line_before.iter().cloned().collect();
+                    page.lines.push(line(text, y, black()));
+                });
+                repaint(&page, &mut cx);
+            }
+            let scrolled = picture(&mut cx);
+            forget_lines(&mut cx);
+            repaint(&page, &mut cx);
+            assert!(scrolled == picture(&mut cx), "{text}");
         }
         cx.quit();
     }
@@ -699,6 +856,7 @@ mod tests {
             if step % 50 == 0 {
                 cx.platform_window()
                     .simulate_subpixel_rendering_support(step % 100 == 0);
+                cx.simulate_scale_factor_change([1., 2., 1.25, 1.5][step / 50 % 4]);
             }
             page.update(&mut cx, |page, _| {
                 for _ in 0..rng.random_range(0..4) {
@@ -730,14 +888,17 @@ mod tests {
     fn change(page: &mut Page, rng: &mut StdRng) {
         let lines = &mut page.lines;
         let ix = rng.random_range(0..lines.len().max(1));
-        match rng.random_range(0..10) {
+        let mut pixels = |min, max| px(rng.random_range(min..max) as f32 / 4.);
+        let (step, top, height) = (pixels(-20, 20), pixels(0, 160), pixels(0, 480));
+        match rng.random_range(0..12) {
             0..=3 if lines.len() < 30 => lines.insert(ix, Line::random(rng)),
             _ if lines.is_empty() => {}
             0..=4 => drop(lines.remove(ix)),
             5 => lines[ix].colors[1] = blue(),
             6 => lines[ix].opacity = [0., 0.5, 1.][rng.random_range(0..3)],
-            7 => lines[ix].clip.size.height = px(rng.random_range(0..120) as f32),
-            8 => lines[ix].origin.y += px(rng.random_range(-20..20) as f32 / 4.),
+            7 => lines[ix].clip.size.height = height,
+            8 => lines[ix].clip.origin.y = top,
+            9 | 10 => lines.iter_mut().for_each(|line| line.origin.y += step),
             _ => page.in_one_layer = !page.in_one_layer,
         }
     }
