@@ -175,6 +175,7 @@ struct WindowsWindowState {
     /// invalidates the window.
     frame_requested: Arc<AtomicBool>,
     input_handler: Cell<Option<PlatformInputHandler>>,
+    input_handler_generation: Cell<u64>,
     ime_enabled: Cell<bool>,
     ime_composing: Cell<bool>,
     ime_cancelling: Cell<bool>,
@@ -243,6 +244,16 @@ pub(crate) struct WindowsWindowInner {
 }
 
 impl WindowsWindowState {
+    fn invalidate_input_handler_restore(&self) {
+        self.input_handler_generation
+            .set(self.input_handler_generation.get() + 1);
+    }
+
+    fn install_input_handler(&self, handler: PlatformInputHandler) {
+        self.invalidate_input_handler_restore();
+        self.input_handler.set(Some(handler));
+    }
+
     fn new(
         hwnd: HWND,
         graphics: &WindowGraphics,
@@ -286,6 +297,7 @@ impl WindowsWindowState {
             pressed_key_names: RefCell::default(),
             frame_requested: Arc::new(AtomicBool::new(false)),
             input_handler: Cell::new(input_handler),
+            input_handler_generation: Cell::new(0),
             ime_enabled: Cell::new(true),
             ime_composing: Cell::new(false),
             ime_cancelling: Cell::new(false),
@@ -1439,7 +1451,13 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.state.input_handler.set(Some(input_handler));
+        self.state.install_input_handler(input_handler);
+    }
+
+    fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
+        if matches!(change, gpui::TextInputStateChange::FocusLost) {
+            self.state.invalidate_input_handler_restore();
+        }
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {

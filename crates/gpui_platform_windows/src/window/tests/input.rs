@@ -1317,6 +1317,49 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn character_after_focus_change_during_input() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let received = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let mut received = Vec::new();
+            for blur in [false, true] {
+                let (first, mut old) = mpsc::unbounded();
+                let (second, mut new) = mpsc::unbounded();
+                let field = |send| PlatformInputHandler::new(cx.clone(), Box::new(Commit(send)));
+                inner.state.install_input_handler(field(first));
+                inner.with_input_handler(|handler| {
+                    handler.replace_text_in_range(None, "a");
+                    if blur {
+                        inner.state.invalidate_input_handler_restore();
+                    } else {
+                        inner.state.install_input_handler(field(second));
+                    }
+                });
+                inner.handle_msg(hwnd, WM_CHAR, WPARAM('b' as usize), LPARAM(1));
+                received.push((
+                    old.try_recv().ok(),
+                    old.try_recv().ok(),
+                    new.try_recv().ok(),
+                ));
+            }
+            received
+        },
+    )?;
+    assert_eq!(
+        received,
+        [
+            (Some("a".to_owned()), None, Some("b".to_owned())),
+            (Some("a".to_owned()), None, None),
+        ]
+    );
+    Ok(())
+}
+
 struct Commit(mpsc::UnboundedSender<String>);
 
 impl InputHandler for Commit {

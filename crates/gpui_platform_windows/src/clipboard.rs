@@ -420,8 +420,11 @@ fn prepare_string(item: &ClipboardString, formats: &mut Vec<(u32, Owned<HGLOBAL>
 
 fn read_string() -> Option<ClipboardEntry> {
     // Normalize to LF so that apps the same line endings on every platform.
-    let text = get_clipboard_string(CF_UNICODETEXT.0 as u32)?.replace("\r\n", "\n");
+    let mut text = get_clipboard_string(CF_UNICODETEXT.0 as u32)?.replace("\r\n", "\n");
     let metadata = read_clipboard_metadata(&text);
+    if metadata.is_none() && text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
     Some(ClipboardEntry::String(ClipboardString { text, metadata }))
 }
 
@@ -898,6 +901,20 @@ mod tests {
                 Some(native)
             );
             assert_eq!(read_from_clipboard(None), Some(item(expected)));
+        }
+        for (received, expected) in [
+            ("\u{feff}https://t.me/telegram", "https://t.me/telegram"),
+            ("\u{feff}\u{feff}ёж", "\u{feff}ёж"),
+            ("a\u{feff}b", "a\u{feff}b"),
+        ] {
+            write_to_clipboard(ClipboardItem::new_string(received.into()));
+            assert_eq!(
+                read_from_clipboard(None),
+                Some(ClipboardItem::new_string(expected.into()))
+            );
+            let tagged = ClipboardItem::new_string_with_json_metadata(received.into(), vec![3]);
+            write_to_clipboard(tagged.clone());
+            assert_eq!(read_from_clipboard(None), Some(tagged));
         }
         let text = "héllo\n世界 🦀";
         for item in [
