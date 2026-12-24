@@ -1477,39 +1477,58 @@ fn validate_xkb_context(context: xkb::Context) -> anyhow::Result<xkb::Context> {
     Ok(context)
 }
 
+/// What loads the compose sequences of the user's locale.
+///
+/// The table is a text file of thousands of lines, so it is only read for the first key press that
+/// can be part of a sequence, and not before the first window.
 #[cfg(any(feature = "wayland", feature = "x11"))]
-pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::State> {
-    compose_state_from_env(cx, |name| env::var_os(name))
+pub(super) struct ComposeLoader {
+    context: xkb::Context,
+    locales: Vec<OsString>,
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
-fn compose_state_from_env(
-    cx: &xkb::Context,
-    var: impl Fn(&str) -> Option<OsString>,
-) -> Option<xkb::compose::State> {
-    let mut locales = Vec::default();
-    // POSIX precedence for the character type locale. An empty variable counts as unset.
-    if let Some(locale) = ["LC_ALL", "LC_CTYPE", "LANG"]
-        .into_iter()
-        .filter_map(var)
-        .find(|locale| !locale.is_empty())
-    {
-        locales.push(locale);
+impl ComposeLoader {
+    pub(super) fn new(context: &xkb::Context) -> Self {
+        Self::from_env(context, |name| env::var_os(name))
     }
-    locales.push(OsString::from("C"));
-    let mut state: Option<xkb::compose::State> = None;
-    for locale in locales {
-        if let Ok(table) =
-            xkb::compose::Table::new_from_locale(cx, &locale, xkb::compose::COMPILE_NO_FLAGS)
-        {
-            state = Some(xkb::compose::State::new(
-                &table,
-                xkb::compose::STATE_NO_FLAGS,
-            ));
-            break;
+
+    fn from_env(context: &xkb::Context, var: impl Fn(&str) -> Option<OsString>) -> Self {
+        // POSIX precedence for the character type locale. An empty variable counts as unset.
+        let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+            .into_iter()
+            .filter_map(var)
+            .find(|locale| !locale.is_empty());
+        Self {
+            context: context.clone(),
+            locales: locale.into_iter().chain([OsString::from("C")]).collect(),
         }
     }
-    state
+
+    fn load(self) -> Option<xkb::compose::State> {
+        self.locales.iter().find_map(|locale| {
+            let table = xkb::compose::Table::new_from_locale(
+                &self.context,
+                locale,
+                xkb::compose::COMPILE_NO_FLAGS,
+            )
+            .ok()?;
+            Some(xkb::compose::State::new(
+                &table,
+                xkb::compose::STATE_NO_FLAGS,
+            ))
+        })
+    }
+}
+
+/// Takes the compose state for a key press, and loads it if this is the first one.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn take_compose_state(
+    state: &mut Option<xkb::compose::State>,
+    loader: &mut Option<ComposeLoader>,
+) -> Option<xkb::compose::State> {
+    let loader = loader.take();
+    state.take().or_else(|| loader?.load())
 }
 
 #[cfg(any(feature = "x11", feature = "wayland"))]
@@ -2652,8 +2671,9 @@ mod tests {
     #[test]
     fn dead_keys_show_the_mark_they_compose() {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let mut compose =
-            compose_state_from_env(&context, |_| None).expect("a compose table should load");
+        let mut compose = ComposeLoader::from_env(&context, |_| None)
+            .load()
+            .expect("a compose table should load");
         for (dead_key, composed, mark) in [
             // a with U+0309 COMBINING HOOK ABOVE
             (Keysym::dead_hook, "\u{1ea3}", "\u{309}"),
@@ -2706,11 +2726,12 @@ mod tests {
             (&[], "ć"),
         ];
         for (vars, expected) in cases {
-            let mut state = compose_state_from_env(&context, |name| {
+            let mut state = ComposeLoader::from_env(&context, |name| {
                 vars.iter()
                     .find(|(var, _)| *var == name)
                     .map(|(_, value)| OsString::from(value))
             })
+            .load()
             .expect("a compose table should load");
             state.feed(Keysym::dead_acute);
             state.feed(Keysym::c);

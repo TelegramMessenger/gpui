@@ -540,7 +540,11 @@ impl ExcludedFace {
 enum SystemFontFamily {
     Named(String),
     #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
-    Fontconfig(std::sync::OnceLock<String>),
+    Fontconfig {
+        /// What Fontconfig prefers, which its own thread asks for.
+        preferred: Arc<std::sync::OnceLock<Option<String>>>,
+        name: std::sync::OnceLock<String>,
+    },
 }
 
 impl From<&str> for SystemFontFamily {
@@ -550,12 +554,34 @@ impl From<&str> for SystemFontFamily {
 }
 
 impl SystemFontFamily {
+    /// Fontconfig reads its configuration for this answer, which takes a few milliseconds. The
+    /// first window needs it for the default UI font, so it is asked for right away on a thread.
+    #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
+    fn ask_fontconfig() -> Self {
+        let preferred = Arc::new(std::sync::OnceLock::new());
+        std::thread::Builder::new()
+            .name("Default font".to_owned())
+            .spawn({
+                let preferred = preferred.clone();
+                move || {
+                    preferred.get_or_init(fontconfig::sans_serif_family);
+                }
+            })
+            .log_err();
+        Self::Fontconfig {
+            preferred,
+            name: Default::default(),
+        }
+    }
+
     fn name(&self, _system_db: &cosmic_text::fontdb::Database) -> &str {
         match self {
             Self::Named(name) => name,
             #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
-            Self::Fontconfig(name) => name.get_or_init(|| {
-                fontconfig::sans_serif_family()
+            Self::Fontconfig { preferred, name } => name.get_or_init(|| {
+                preferred
+                    .get_or_init(fontconfig::sans_serif_family)
+                    .clone()
                     .filter(|name| {
                         _system_db
                             .faces()
@@ -816,15 +842,13 @@ impl CosmicTextSystem {
     }
 
     pub fn new(system_font_fallback: &str) -> Self {
-        let (locale, system_db) = FontSystem::new().into_locale_and_db();
         #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
         if system_font_fallback == "sans-serif" {
-            return Self::from_locale_and_system_db(
-                locale,
-                system_db,
-                SystemFontFamily::Fontconfig(Default::default()),
-            );
+            let family = SystemFontFamily::ask_fontconfig();
+            let (locale, system_db) = FontSystem::new().into_locale_and_db();
+            return Self::from_locale_and_system_db(locale, system_db, family);
         }
+        let (locale, system_db) = FontSystem::new().into_locale_and_db();
         Self::from_locale_and_system_db(locale, system_db, system_font_fallback)
     }
 
@@ -5758,13 +5782,46 @@ mod tests {
         let resolved = || {
             matches!(
                 &system.0.read().system_font_fallback,
-                SystemFontFamily::Fontconfig(name) if name.get().is_some()
+                SystemFontFamily::Fontconfig { name, .. } if name.get().is_some()
             )
         };
         assert!(!resolved());
         system.font_id(&Font::default())?;
         assert!(resolved());
         Ok(())
+    }
+
+    #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
+    #[test]
+    fn fontconfig_is_asked_for_the_ui_family_before_it_is_needed() {
+        let system = CosmicTextSystem::new("sans-serif");
+        let start = std::time::Instant::now();
+        loop {
+            match &system.0.read().system_font_fallback {
+                SystemFontFamily::Fontconfig { preferred, name } => {
+                    assert!(name.get().is_none());
+                    if let Some(preferred) = preferred.get() {
+                        assert_eq!(*preferred, fontconfig::sans_serif_family());
+                        return;
+                    }
+                }
+                SystemFontFamily::Named(name) => panic!("{name} doesn't come from Fontconfig"),
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(30));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
+    #[test]
+    fn the_answer_fontconfig_gave_early_is_the_ui_family() {
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf").to_vec());
+        let family = SystemFontFamily::Fontconfig {
+            preferred: Arc::new(std::sync::OnceLock::from(Some("Lilex".to_owned()))),
+            name: Default::default(),
+        };
+        assert_eq!(family.name(&db), "Lilex");
     }
 
     #[test]

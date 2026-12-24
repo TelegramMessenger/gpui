@@ -104,6 +104,28 @@ fn xdotool(args: &[&str]) {
     assert!(status.success());
 }
 
+// Reading the compose table would delay the first window, so it waits for a key that can use it.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_first_key_can_be_a_dead_key() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let state = display.client.0.0.clone();
+    assert!(state.borrow().compose_state.is_none());
+
+    xdotool(&["windowfocus", &window.id.to_string(), "key", "dead_acute"]);
+    display.wait_until("the accent is pending", || {
+        state.borrow().pre_edit_text.as_deref() == Some("´")
+    });
+    xdotool(&["key", "e"]);
+    display.wait_until("the accent is used", || {
+        state.borrow().pre_edit_text.is_none()
+    });
+    let state = state.borrow();
+    let compose = state.compose_state.as_ref().expect("compose state");
+    assert_eq!(compose.utf8().as_deref(), Some("é"));
+}
+
 // `hide_cursor_until_mouse_moves` hides the cursor while the user types.
 #[test]
 #[ignore = "requires a private display and input devices"]

@@ -94,11 +94,11 @@ use super::{
 use super::cpu_surface::BufferAvailability;
 use crate::linux::RendererContext;
 use crate::linux::{
-    ClickState, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
-    apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
+    ClickState, ComposeLoader, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
+    SCROLL_LINES, apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names,
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, paths_from_uri_list, pinch_delta, read_fd_with_timeout,
-    reveal_path_internal,
+    reveal_path_internal, take_compose_state,
     wayland::{
         clipboard::{
             Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer, remove_offer,
@@ -521,6 +521,7 @@ pub(crate) struct WaylandClientState {
     keyboard_layout: LinuxKeyboardLayout,
     keymap_state: Option<xkb::State>,
     compose_state: Option<xkb::compose::State>,
+    compose_loader: Option<ComposeLoader>,
     drag: DragState,
     external_drag: Option<ExternalDrag>,
     click: ClickState,
@@ -1570,6 +1571,7 @@ impl WaylandConnection {
             keyboard_layout: LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME),
             keymap_state: None,
             compose_state: None,
+            compose_loader: None,
             drag: DragState {
                 phase: DragPhase::Idle,
                 position: Point::default(),
@@ -2735,7 +2737,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.keymap_state = Some(keymap_state);
                 // Compose sequences come from the locale, so one can go on with a new keymap.
                 if state.compose_state.is_none() {
-                    state.compose_state = get_xkb_compose_state(&xkb_context);
+                    state.compose_loader = Some(ComposeLoader::new(&xkb_context));
                 }
                 drop(state);
 
@@ -2837,8 +2839,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         let mut compose_status = xkb::Status::Nothing;
                         // Keys with other modifiers insert no text, so they don't compose it
                         // either.
-                        if state.modifiers.is_subset_of(&Modifiers::shift())
-                            && let Some(mut compose) = state.compose_state.take()
+                        let state_mut = &mut *state;
+                        if state_mut.modifiers.is_subset_of(&Modifiers::shift())
+                            && let Some(mut compose) = take_compose_state(
+                                &mut state_mut.compose_state,
+                                &mut state_mut.compose_loader,
+                            )
                         {
                             compose.feed(keysym);
                             compose_status = compose.status();
@@ -6038,6 +6044,66 @@ mod tests {
         send_keymap();
         assert_eq!(keyboard_state(), shifted_russian);
         assert_eq!(client.state().modifiers, Modifiers::control_shift());
+    }
+
+    #[test]
+    fn the_compose_table_is_loaded_for_the_first_key_that_can_use_it() {
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let keyboard = client.enable_keyboard();
+        let context = xkb::Context::new(xkb::CONTEXT_NO_ENVIRONMENT_NAMES);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "pc105",
+            "us",
+            "intl",
+            None,
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .expect("keymap");
+        let keycode = |name: &str| keymap.key_by_name(name).expect("key").raw() - MIN_KEYCODE;
+        let keymap_text = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd: keymap_file(keymap_text.as_bytes()),
+                size: keymap_text.len() as u32,
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        let press = |key| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Key {
+                    serial: 2,
+                    time: 0,
+                    key,
+                    state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                },
+            );
+        };
+
+        assert!(client.state().compose_state.is_none());
+        press(keycode("LFSH"));
+        assert!(client.state().compose_state.is_none());
+
+        // The very first key is a dead one, and the next completes its sequence.
+        press(keycode("AC11"));
+        assert_eq!(client.state().pre_edit_text.as_deref(), Some("´"));
+        press(keycode("AD03"));
+        let state = client.state();
+        assert_eq!(state.pre_edit_text, None);
+        let compose = state.compose_state.as_ref().expect("compose state");
+        assert_eq!(compose.utf8().as_deref(), Some("é"));
     }
 
     #[test]

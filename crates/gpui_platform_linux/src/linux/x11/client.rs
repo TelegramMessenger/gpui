@@ -51,12 +51,12 @@ use super::{
 };
 
 use crate::linux::{
-    ClickState, DEFAULT_CURSOR_ICON_NAME, apply_composed_text, capslock_from_xkb,
-    cursor_style_to_icon_names, get_xkb_compose_state, keystroke_from_xkb,
-    keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
-    open_uri_internal, paths_from_uri_list,
+    ClickState, ComposeLoader, DEFAULT_CURSOR_ICON_NAME, apply_composed_text, capslock_from_xkb,
+    cursor_style_to_icon_names, keystroke_from_xkb, keystroke_underlying_dead_key,
+    log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    paths_from_uri_list,
     platform::{SCROLL_LINES, pinch_delta},
-    reveal_path_internal,
+    reveal_path_internal, take_compose_state,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use crate::linux::{
@@ -277,6 +277,7 @@ pub(crate) struct X11ClientState {
     last_capslock_changed_event: Capslock,
 
     pub(crate) compose_state: Option<xkbc::compose::State>,
+    compose_loader: Option<ComposeLoader>,
     pub(crate) pre_edit_text: Option<String>,
     pub(crate) composing: bool,
     /// The field that had the focus at the last key.
@@ -623,7 +624,7 @@ impl X11Connection {
             );
             xkbc::x11::state_new_from_device(&xkb_keymap, &xcb_connection, xkb_device_id)
         };
-        let compose_state = get_xkb_compose_state(&xkb_context);
+        let compose_loader = ComposeLoader::new(&xkb_context);
         let keyboard_layout = LinuxKeyboardLayout::from_xkb(&xkb_state);
 
         let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
@@ -686,7 +687,8 @@ impl X11Connection {
                 xim_handler: None,
                 xim_selection,
 
-                compose_state,
+                compose_state: None,
+                compose_loader: Some(compose_loader),
                 pre_edit_text: None,
                 pre_key_char_down: None,
                 monitor_refresh_rates: Vec::new(),
@@ -1740,8 +1742,12 @@ impl X11Client {
                     }
 
                     // Keys with other modifiers insert no text, so they don't compose it either.
+                    let state_mut = &mut *state;
                     if modifiers.is_subset_of(&Modifiers::shift())
-                        && let Some(mut compose_state) = state.compose_state.take()
+                        && let Some(mut compose_state) = take_compose_state(
+                            &mut state_mut.compose_state,
+                            &mut state_mut.compose_loader,
+                        )
                     {
                         let ime_inputs = compose_key_press(
                             &mut compose_state,
