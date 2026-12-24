@@ -170,6 +170,7 @@ struct WindowsWindowState {
 
     callbacks: Callbacks,
     frame_signal: Arc<PlatformFrameSignal>,
+    pressed_key_names: RefCell<events::PressedKeyNames>,
     /// Set when GPUI wants a frame. The vsync worker clears it when it
     /// invalidates the window.
     frame_requested: Arc<AtomicBool>,
@@ -281,6 +282,7 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
+            pressed_key_names: RefCell::default(),
             frame_requested: Arc::new(AtomicBool::new(false)),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),

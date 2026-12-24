@@ -582,6 +582,110 @@ fn title_bar_reports_the_back_and_forward_buttons() -> anyhow::Result<()> {
 }
 
 #[test]
+fn a_windows_key_release_has_the_name_of_its_press() -> anyhow::Result<()> {
+    use gpui::Modifiers;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardState, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetKeyboardState, VIRTUAL_KEY, VK_0,
+        VK_9, VK_SHIFT,
+    };
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let result = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |_, hwnd, _| {
+            let mods = Modifiers::none();
+            let shift = Modifiers {
+                shift: true,
+                ..mods
+            };
+            let (key, down, base, shifted) = (VK_0.0..=VK_9.0).find_map(|value| {
+                let key = VIRTUAL_KEY(value);
+                // SAFETY: Mapping only reads the calling thread's keyboard layout.
+                let scan = unsafe { MapVirtualKeyW(value.into(), MAPVK_VK_TO_VSC) };
+                let down = LPARAM(1 | ((scan as isize & 0xff) << 16));
+                let base = crate::keyboard::parse_normal_key(key, down, mods)?.0.key;
+                let shifted = crate::keyboard::parse_normal_key(key, down, shift)?.0.key;
+                (base != shifted).then_some((WPARAM(value.into()), down, base, shifted))
+            })?;
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let events = Rc::new(RefCell::new(Vec::new()));
+            inner.state.callbacks.input.set(Some(Box::new({
+                let events = events.clone();
+                move |event| {
+                    match event {
+                        PlatformInput::KeyDown(event) => events.borrow_mut().push((
+                            true,
+                            event.is_held,
+                            event.keystroke.key,
+                            event.keystroke.modifiers,
+                        )),
+                        PlatformInput::KeyUp(event) => events.borrow_mut().push((
+                            false,
+                            false,
+                            event.keystroke.key,
+                            event.keystroke.modifiers,
+                        )),
+                        _ => {}
+                    }
+                    DispatchEventResult {
+                        propagate: false,
+                        default_prevented: false,
+                    }
+                }
+            })));
+
+            struct RestoreKeyboard([u8; 256]);
+            impl Drop for RestoreKeyboard {
+                fn drop(&mut self) {
+                    // SAFETY: The saved array has 256 entries and belongs to this thread.
+                    let _ = unsafe { SetKeyboardState(&self.0) };
+                }
+            }
+
+            let mut saved = [0; 256];
+            // SAFETY: The buffer has 256 entries.
+            unsafe { GetKeyboardState(&mut saved) }.ok()?;
+            let _restore = RestoreKeyboard(saved);
+            let mut shifted_state = [0; 256];
+            shifted_state[VK_SHIFT.0 as usize] = 0x80;
+            let up = LPARAM(down.0 | (3 << 30));
+            // SAFETY: These arrays change only the calling thread's keyboard state.
+            unsafe { SetKeyboardState(&shifted_state) }.ok()?;
+            inner.handle_keydown_msg(key, down);
+            unsafe { SetKeyboardState(&[0; 256]) }.ok()?;
+            inner.handle_keydown_msg(key, LPARAM(down.0 | (1 << 30)));
+            inner.handle_msg(hwnd, WM_KEYUP, key, up);
+            inner.handle_keydown_msg(key, down);
+            inner.handle_msg(hwnd, WM_KEYUP, key, up);
+            unsafe { SetKeyboardState(&shifted_state) }.ok()?;
+            inner.handle_keydown_msg(key, down);
+            unsafe { SetKeyboardState(&[0; 256]) }.ok()?;
+            inner.handle_msg(hwnd, WM_SYSKEYUP, key, up);
+            Some((base, shifted, events.take()))
+        },
+    )?;
+    let (base, shifted, events) = result.ok_or_else(|| {
+        anyhow::anyhow!("could not exercise a shifted digit on the test keyboard")
+    })?;
+    let mods = Modifiers::none();
+    assert_eq!(
+        events,
+        [
+            (true, false, shifted.clone(), mods),
+            (true, true, base.clone(), mods),
+            (false, false, shifted.clone(), mods),
+            (true, false, base.clone(), mods),
+            (false, false, base, mods),
+            (true, false, shifted.clone(), mods),
+            (false, false, shifted, mods),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> anyhow::Result<()> {
     let (captured, released, events, scale) =
         with_custom_title_bar(|window, hwnd, _, platform| {

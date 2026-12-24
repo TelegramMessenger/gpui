@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui_util::ResultExt;
+use gpui_util::{ResultExt, collections::FxHashMap};
 use windows::{
     Win32::{
         Foundation::*,
@@ -541,7 +541,7 @@ impl WindowsWindowInner {
         let virtual_key = VIRTUAL_KEY(wparam.loword());
         let suppress_system_menu = matches!(virtual_key, VK_MENU | VK_LMENU | VK_RMENU | VK_F10);
 
-        let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
+        let Some(input) = handle_key_event(wparam, lparam, &self.state, false, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
         }) else {
             return suppress_system_menu.then_some(0);
@@ -572,6 +572,7 @@ impl WindowsWindowInner {
             wparam,
             lparam,
             &self.state,
+            true,
             |keystroke, prefer_character_input| {
                 PlatformInput::KeyDown(KeyDownEvent {
                     keystroke,
@@ -595,7 +596,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_keyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
+        let Some(input) = handle_key_event(wparam, lparam, &self.state, false, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
         }) else {
             return Some(1);
@@ -1121,6 +1122,9 @@ impl WindowsWindowInner {
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        if !activated {
+            self.state.pressed_key_names.borrow_mut().clear();
+        }
 
         let this = self.clone();
 
@@ -2166,10 +2170,184 @@ impl Drop for ImeContext {
     }
 }
 
+#[derive(Default)]
+pub(super) struct PressedKeyNames {
+    names: FxHashMap<u32, String>,
+}
+
+impl PressedKeyNames {
+    fn physical_key(vkey: VIRTUAL_KEY, lparam: LPARAM) -> u32 {
+        // The layout can change a virtual key; the scan code and extended bit stay the same.
+        let scan = lparam.hiword() & 0x01ff;
+        if scan & 0xff != 0 {
+            u32::from(scan)
+        } else {
+            // Some synthetic messages have no scan code.
+            0x1_0000 | u32::from(vkey.0)
+        }
+    }
+
+    fn resolve(
+        &mut self,
+        vkey: VIRTUAL_KEY,
+        lparam: LPARAM,
+        pressed: bool,
+        modifiers: Modifiers,
+        parsed: Option<(Keystroke, bool)>,
+    ) -> Option<(Keystroke, bool)> {
+        let physical_key = Self::physical_key(vkey, lparam);
+        if pressed {
+            if lparam.0 & (1 << 30) == 0 {
+                if let Some((keystroke, _)) = &parsed {
+                    self.names.insert(physical_key, keystroke.key.clone());
+                } else {
+                    self.names.remove(&physical_key);
+                }
+            }
+            return parsed;
+        }
+
+        let original = self.names.remove(&physical_key);
+        match (parsed, original) {
+            (Some((mut keystroke, prefer_character_input)), Some(key)) => {
+                keystroke.key = key;
+                Some((keystroke, prefer_character_input))
+            }
+            (None, Some(key)) => Some((
+                Keystroke {
+                    modifiers,
+                    key,
+                    key_char: None,
+                },
+                false,
+            )),
+            (parsed, None) => parsed,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.names.clear();
+    }
+}
+
+#[cfg(test)]
+mod pressed_key_names_tests {
+    use super::{LPARAM, PressedKeyNames};
+    use gpui::{Keystroke, Modifiers};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_1, VK_2, VK_END, VK_NUMPAD1, VK_RETURN};
+
+    #[test]
+    fn release_keeps_the_first_press_name_and_uses_current_modifiers() {
+        let mut keys = PressedKeyNames::default();
+        let press = LPARAM(1 | (0x02 << 16));
+        let repeat = LPARAM(press.0 | (1 << 30));
+        let release = LPARAM(press.0 | (3 << 30));
+        let stroke = |key| Some((Keystroke::parse(key).unwrap(), false));
+        let mods = Modifiers::none();
+
+        assert!(keys.resolve(VK_1, press, true, mods, stroke("!")).is_some());
+        let repeated = keys
+            .resolve(VK_1, repeat, true, mods, stroke("1"))
+            .unwrap()
+            .0;
+        assert_eq!(repeated.key, "1");
+
+        assert!(
+            keys.resolve(VK_2, LPARAM(1 | (0x03 << 16)), true, mods, stroke("2"))
+                .is_some()
+        );
+        let released = keys
+            .resolve(VK_1, release, false, Modifiers::control(), stroke("ctrl-1"))
+            .unwrap()
+            .0;
+        assert_eq!(released.key, "!");
+        assert_eq!(released.modifiers, Modifiers::control());
+        assert_eq!(
+            keys.resolve(
+                VK_2,
+                LPARAM(1 | (0x03 << 16) | (3 << 30)),
+                false,
+                mods,
+                None,
+            )
+            .unwrap()
+            .0
+            .key,
+            "2"
+        );
+        assert_eq!(
+            keys.resolve(VK_1, release, false, mods, stroke("1"))
+                .unwrap()
+                .0
+                .key,
+            "1"
+        );
+    }
+
+    #[test]
+    fn key_names_distinguish_extended_keys_and_survive_a_virtual_key_change() {
+        let mut keys = PressedKeyNames::default();
+        let mods = Modifiers::none();
+        let stroke = |key| Some((Keystroke::parse(key).unwrap(), false));
+        let keypad = LPARAM(1 | (0x4f << 16));
+        let extended = LPARAM(keypad.0 | (1 << 24));
+        assert!(
+            keys.resolve(VK_NUMPAD1, keypad, true, mods, stroke("1"))
+                .is_some()
+        );
+        assert!(
+            keys.resolve(VK_END, extended, true, mods, stroke("end"))
+                .is_some()
+        );
+        assert_eq!(
+            keys.resolve(
+                VK_END,
+                LPARAM(keypad.0 | (3 << 30)),
+                false,
+                mods,
+                stroke("end"),
+            )
+            .unwrap()
+            .0
+            .key,
+            "1"
+        );
+        assert_eq!(
+            keys.resolve(VK_END, LPARAM(extended.0 | (3 << 30)), false, mods, None)
+                .unwrap()
+                .0
+                .key,
+            "end"
+        );
+
+        assert!(
+            keys.resolve(VK_1, LPARAM(1), true, mods, stroke("!"))
+                .is_some()
+        );
+        assert!(
+            keys.resolve(VK_RETURN, LPARAM(1), true, mods, stroke("enter"))
+                .is_some()
+        );
+        assert_eq!(
+            keys.resolve(VK_1, LPARAM(3 << 30), false, mods, stroke("1"))
+                .unwrap()
+                .0
+                .key,
+            "!"
+        );
+        keys.clear();
+        assert!(
+            keys.resolve(VK_RETURN, LPARAM(3 << 30), false, mods, None)
+                .is_none()
+        );
+    }
+}
+
 fn handle_key_event<F>(
     wparam: WPARAM,
     lparam: LPARAM,
     state: &WindowsWindowState,
+    pressed: bool,
     f: F,
 ) -> Option<PlatformInput>
 where
@@ -2210,8 +2388,12 @@ where
             }))
         }
         vkey => {
-            let keystroke = parse_normal_key(vkey, lparam, modifiers)?;
-            Some(f(keystroke.0, keystroke.1))
+            let parsed = parse_normal_key(vkey, lparam, modifiers);
+            let (keystroke, prefer_character_input) = state
+                .pressed_key_names
+                .borrow_mut()
+                .resolve(vkey, lparam, pressed, modifiers, parsed)?;
+            Some(f(keystroke, prefer_character_input))
         }
     }
 }
