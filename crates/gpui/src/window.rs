@@ -6245,6 +6245,11 @@ impl Window {
         }
     }
 
+    pub(crate) fn layout_parent_origin(&mut self, layout_id: LayoutId) -> Option<Point<Pixels>> {
+        let parent = self.layout_engine.as_ref()?.parent(layout_id)?;
+        Some(self.layout_bounds(parent).origin)
+    }
+
     /// Updates the global element offset relative to the current offset. This is used to implement
     /// scrolling. This method should only be called during the prepaint phase of element drawing.
     pub fn with_element_offset<R>(

@@ -927,7 +927,18 @@ impl X11Client {
                 events.push(keymap_change_event);
             }
 
-            if events.is_empty() && windows_to_refresh.is_empty() {
+            let should_stop = events.is_empty() && windows_to_refresh.is_empty();
+            let events = events.into_iter().inspect(|event| {
+                if let Event::XinputLeave(event) = event
+                    && event.mode == xinput::NotifyMode::NORMAL
+                {
+                    let mut state = self.0.borrow_mut();
+                    if state.cursor_hidden_window == Some(event.event) {
+                        state.restore_cursor_after_hide();
+                    }
+                }
+            });
+            if should_stop {
                 break;
             }
 

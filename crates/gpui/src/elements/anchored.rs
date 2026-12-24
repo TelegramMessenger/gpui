@@ -9,6 +9,7 @@ use crate::{
 
 /// The state that the anchored element element uses to track its children.
 pub struct AnchoredState {
+    layout_id: LayoutId,
     child_layout_ids: SmallVec<[LayoutId; 4]>,
 }
 
@@ -141,7 +142,13 @@ impl Element for Anchored {
 
         let layout_id = window.request_layout(anchored_style, child_layout_ids.iter().copied(), cx);
 
-        (layout_id, AnchoredState { child_layout_ids })
+        (
+            layout_id,
+            AnchoredState {
+                layout_id,
+                child_layout_ids,
+            },
+        )
     }
 
     fn prepaint(
@@ -164,10 +171,21 @@ impl Element for Anchored {
             .reduce(|acc, bounds| acc.union(&bounds))
             .unwrap();
 
+        let parent_offset = match (self.position_mode, self.placement) {
+            (AnchoredPositionMode::Local, Placement::At(_) | Placement::Attached { .. }) => window
+                .layout_parent_origin(request_layout.layout_id)
+                .map(|origin| origin - bounds.origin),
+            (AnchoredPositionMode::Window, _)
+            | (AnchoredPositionMode::Local, Placement::InPlace) => None,
+        };
+        let parent_relative_position =
+            |position| parent_offset.map_or(position, |offset| position + offset);
         let anchor_position = match self.placement {
             Placement::InPlace => None,
-            Placement::At(position) => Some(position),
-            Placement::Attached { target, corner } => Some(target.corner(corner)),
+            Placement::At(position) => Some(parent_relative_position(position)),
+            Placement::Attached { target, corner } => {
+                Some(parent_relative_position(target.corner(corner)))
+            }
         };
         let (origin, mut desired) = self.position_mode.get_position_and_bounds(
             anchor_position,
@@ -199,6 +217,10 @@ impl Element for Anchored {
                 }
             };
             let mut anchor = self.anchor;
+            let target = Bounds {
+                origin: parent_relative_position(target.origin),
+                size: target.size,
+            };
             let mut offset = self.offset.unwrap_or_default();
             for axis in [Axis::Horizontal, Axis::Vertical] {
                 let corner_side = side_along(corner, axis);
@@ -430,6 +452,98 @@ mod tests {
                         ),
                     ),
             )
+        }
+    }
+
+    #[gpui::test]
+    fn local_anchor_follows_its_parent_through_nested_scrolling_and_resize(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{VisualTestContext, relative};
+
+        struct NestedScrollView;
+
+        impl Render for NestedScrollView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let menu = super::anchored()
+                    .position_mode(AnchoredPositionMode::Local)
+                    .position(point(px(20.), px(20.)))
+                    .snap_to_window()
+                    .child(div().debug_selector(|| "MENU".into()).w(px(80.)).h(px(40.)));
+                let parent = div()
+                    .absolute()
+                    .left(px(30.))
+                    .top(px(90.))
+                    .w(relative(0.75))
+                    .h(px(100.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .debug_selector(|| "PARENT".into())
+                    .child(deferred(menu));
+                let inner = div()
+                    .id("inner")
+                    .absolute()
+                    .left(px(40.))
+                    .right(px(0.))
+                    .top(px(140.))
+                    .h(px(240.))
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(
+                        div()
+                            .relative()
+                            .w(relative(1.5))
+                            .h_full()
+                            .flex_none()
+                            .child(parent),
+                    );
+                div()
+                    .id("outer")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(div().relative().w_full().h(px(760.)).child(inner))
+            }
+        }
+
+        let window = cx.open_window(size(px(520.), px(400.)), |_, _| NestedScrollView);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let positions = |cx: &mut VisualTestContext| {
+            cx.run_until_parked_with_frame();
+            (
+                cx.debug_bounds("PARENT").unwrap().origin,
+                cx.debug_bounds("MENU").unwrap().origin,
+            )
+        };
+        let mut observed = vec![positions(&mut cx)];
+        for (cursor, delta) in [
+            (point(px(10.), px(100.)), point(px(0.), px(-40.))),
+            (point(px(60.), px(120.)), point(px(-30.), px(0.))),
+        ] {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: cursor,
+                delta: gpui::ScrollDelta::Pixels(delta),
+                touch_phase: gpui::TouchPhase::Started,
+                ..Default::default()
+            });
+            observed.push(positions(&mut cx));
+        }
+        let resized = size(px(440.), px(400.));
+        cx.simulate_resize(resized);
+        observed.push(positions(&mut cx));
+        assert_eq!(cx.update(|window, _| window.viewport_size()), resized);
+
+        let parents = observed
+            .iter()
+            .map(|(parent, _)| *parent)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parents,
+            [(70., 230.), (70., 190.), (40., 190.), (40., 190.)].map(|(x, y)| point(px(x), px(y))),
+        );
+        for (frame, (parent, menu)) in observed.into_iter().enumerate() {
+            assert_eq!(menu - parent, point(px(20.), px(20.)), "frame {frame}");
         }
     }
 

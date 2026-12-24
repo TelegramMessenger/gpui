@@ -1,5 +1,9 @@
 //! Observe the edits delivered to a focused text client, not the keyboard
 //! events used to produce them. Ranges in this interface count UTF-16 units.
+#[cfg(feature = "x11")]
+#[path = "cursor_leave.rs"]
+mod cursor_leave;
+
 use super::{open_window, press_keys};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
