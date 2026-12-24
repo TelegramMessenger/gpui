@@ -1012,17 +1012,42 @@ impl TextMeasure {
             }
         };
 
+        let hides_lines = |text: &SharedString| {
+            text_style
+                .line_clamp
+                .is_some_and(|rows| rows > 0 && text.split('\n').nth(rows).is_some())
+        };
+        // Blank lines at the end that the clamp hides need no middle ellipsis.
+        let without_blank_end;
+        let (text, runs) = if truncate_from == TruncateFrom::Middle && hides_lines(text) {
+            let end = text.trim_end().len();
+            without_blank_end = (
+                SharedString::new(&text[..end]),
+                crate::text_system::truncate_runs(runs, end..text.len(), "", TruncateFrom::End),
+            );
+            (&without_blank_end.0, &without_blank_end.1[..])
+        } else {
+            (text, runs)
+        };
+
         // Hard breaks past the clamp hide text whatever the width is, so text measured without
         // one needs room for the affix too. Use the rows as they are if they fit once shaped.
+        let joins_lines = truncate_from == TruncateFrom::Middle && hides_lines(text);
         let rows_before_hidden_breaks = match (text_style.white_space, &text_style.text_overflow) {
             (
                 WhiteSpace::Normal,
                 Some(TextOverflow::Truncate(_) | TextOverflow::TruncateStart(_)),
-            ) => text_style
-                .line_clamp
-                .filter(|&rows| rows > 0 && text.split('\n').nth(rows).is_some()),
-            (WhiteSpace::Normal, Some(TextOverflow::TruncateMiddle(_)) | None)
-            | (WhiteSpace::Nowrap, _) => None,
+            )
+            | (_, Some(TextOverflow::TruncateMiddle(_))) => {
+                text_style.line_clamp.filter(|_| hides_lines(text))
+            }
+            (WhiteSpace::Normal, None) | (WhiteSpace::Nowrap, _) => None,
+        };
+        // A middle ellipsis leaves one row for all lines.
+        let (row_width, max_rows) = if joins_lines {
+            (width, Some(1))
+        } else {
+            (wrap_width, text_style.line_clamp)
         };
         let whole_rows = rows_before_hidden_breaks
             .map(|max_lines| {
@@ -1038,20 +1063,14 @@ impl TextMeasure {
                     )
             })
             .filter(|(visible, runs, _)| {
-                wrap_width.is_none_or(|wrap_width| {
+                row_width.is_none_or(|row_width| {
                     window
                         .text_system()
-                        .shape_text(
-                            visible.clone(),
-                            font_size,
-                            runs,
-                            Some(wrap_width),
-                            text_style.line_clamp,
-                        )
+                        .shape_text(visible.clone(), font_size, runs, Some(row_width), max_rows)
                         .log_err()
                         .is_some_and(|lines| {
                             lines.len() == visible.split('\n').count()
-                                && lines.iter().all(|line| line.content_width() <= wrap_width)
+                                && lines.iter().all(|line| line.content_width() <= row_width)
                         })
                 })
             });
@@ -1211,12 +1230,12 @@ impl TextMeasure {
             // character width cache around, so only do it when truncating.
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
             if let Some(max_lines) = text_style.line_clamp
-                && let Some(wrap_width) = wrap_width
+                && let Some(row_width) = row_width
                 && !cuts_each_hard_line
             {
                 line_wrapper.truncate_wrapped_line_with_cuts(
                     text.clone(),
-                    wrap_width,
+                    row_width,
                     max_lines,
                     truncation_affix,
                     runs,
@@ -2543,6 +2562,46 @@ mod tests {
                         .child(text)
                 });
                 assert_eq!(layout.text(), expected, "clamp {max_lines}");
+            }
+        }
+    }
+
+    #[crate::test]
+    fn middle_ellipsis_stands_for_the_lines_that_the_clamp_hides(cx: &mut TestAppContext) {
+        let window = &mut cx.add_empty_window();
+        // At 20px a character is 12px wide.
+        for (text, max_lines, width, expected) in [
+            ("abcd\nefgh", 1, 160., "abcd…efgh"),
+            ("abcd\nx\r\nefgh", 2, 160., "abcd…efgh"),
+            ("title\nbody\nthe end", 1, 120., "title… end"),
+            ("abcdefghijkl\nxy", 1, 80., "abc…y"),
+            ("a\nbcdefghijkl", 1, 80., "a…ijkl"),
+            // Blank lines at the end hide nothing.
+            ("abcd\n\n", 1, 160., "abcd"),
+            ("abcdefghijkl\n", 1, 80., "abc…l"),
+            ("ab\ncd\n \n", 2, 160., "ab\ncd"),
+            ("ab\ncd\n \n", 1, 160., "ab…cd"),
+        ] {
+            for white_space in [WhiteSpace::Normal, WhiteSpace::Nowrap] {
+                let text = StyledText::new(text);
+                let layout = text.layout().clone();
+                window.draw(point(px(0.), px(0.)), size(px(width), px(100.)), |_, _| {
+                    let mut label = div().min_w_0().text_size(px(20.)).text_ellipsis_middle();
+                    label.text_style().white_space = Some(white_space);
+                    div()
+                        .w_full()
+                        .flex()
+                        .child(label.line_clamp(max_lines).child(text))
+                });
+                assert_eq!(
+                    layout.text(),
+                    expected,
+                    "{max_lines} lines, {white_space:?}"
+                );
+                // The label is as wide as what it shows, not as its first line.
+                let columns = expected.split('\n').map(|line| line.chars().count()).max();
+                let shown = px(12.) * columns.unwrap();
+                assert!(layout.bounds().size.width >= shown, "{expected:?}");
             }
         }
     }

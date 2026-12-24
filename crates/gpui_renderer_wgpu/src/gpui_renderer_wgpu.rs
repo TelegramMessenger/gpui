@@ -2,6 +2,7 @@
 
 mod color_bitmap;
 mod cosmic_text_system;
+mod hinted_outlines;
 mod hinted_sizes;
 mod paint_graph;
 #[cfg(test)]

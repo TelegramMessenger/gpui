@@ -514,42 +514,69 @@ impl LineWrapper {
                     return Some(0..line.len());
                 }
 
-                let front_budget = content_budget * (2.0 / 3.0);
-                let back_budget = content_budget - front_budget;
-
-                let mut front_width = px(0.);
-                let mut front_end_ix = 0usize;
-                for (ix, grapheme) in line.grapheme_indices(true) {
-                    let grapheme_width =
-                        self.added_width(line, line_start, ix, grapheme, Kept::Before, fonts);
-                    if front_width + grapheme_width > front_budget {
-                        break;
-                    }
-                    front_width += grapheme_width;
-                    front_end_ix = ix + grapheme.len();
-                }
-
-                let mut back_width = px(0.);
-                let mut back_start_ix = line.len();
-                for (ix, grapheme) in line.grapheme_indices(true).rev() {
-                    let grapheme_width =
-                        self.added_width(line, line_start, ix, grapheme, Kept::After, fonts);
-                    if back_width + grapheme_width > back_budget {
-                        break;
-                    }
-                    back_width += grapheme_width;
-                    back_start_ix = ix;
-                }
-
-                if front_end_ix >= back_start_ix {
-                    return Some(0..line.len());
-                }
-
-                return Some(front_end_ix..back_start_ix);
+                let removed = self.middle_cut(
+                    line,
+                    line_start,
+                    line.len(),
+                    0,
+                    total_width,
+                    content_budget,
+                    fonts,
+                );
+                return Some(if removed.start < removed.end {
+                    removed
+                } else {
+                    0..line.len()
+                });
             }
         }
 
         None
+    }
+
+    /// The byte range of `line` that a middle ellipsis replaces. What stays is at most
+    /// `kept_width` wide and comes from before `first_end` and from `last_start` on, where the
+    /// text is `last_width` wide.
+    fn middle_cut(
+        &mut self,
+        line: &str,
+        line_start: usize,
+        first_end: usize,
+        last_start: usize,
+        last_width: Pixels,
+        kept_width: Pixels,
+        fonts: &mut RunFonts,
+    ) -> Range<usize> {
+        // A side that needs less than its share leaves the rest to the other one.
+        let front_budget = (kept_width * (2.0 / 3.0)).max(kept_width - last_width);
+        let mut front_width = px(0.);
+        let mut front_end = 0;
+        for (ix, grapheme) in line[..first_end].grapheme_indices(true) {
+            let width = self.added_width(line, line_start, ix, grapheme, Kept::Before, fonts);
+            if front_width + width > front_budget {
+                break;
+            }
+            front_width += width;
+            front_end = ix + grapheme.len();
+        }
+
+        let back_budget = if front_end == first_end {
+            kept_width - front_width
+        } else {
+            kept_width - front_budget
+        };
+        let mut back_width = px(0.);
+        let mut back_start = line.len();
+        for (ix, grapheme) in line[last_start..].grapheme_indices(true).rev() {
+            let ix = last_start + ix;
+            let width = self.added_width(line, line_start, ix, grapheme, Kept::After, fonts);
+            if back_width + width > back_budget {
+                break;
+            }
+            back_width += width;
+            back_start = ix;
+        }
+        front_end..back_start
     }
 
     /// Truncate a line of text to the given width with this wrapper's font and font size.
@@ -703,6 +730,9 @@ impl LineWrapper {
                 );
             }
             TruncateFrom::End => {}
+            TruncateFrom::Middle if text.split('\n').nth(max_lines).is_some() => {
+                return self.join_lines_in_the_middle(text, wrap_width, truncation_affix, runs);
+            }
             TruncateFrom::Middle => {
                 return self.truncate_line_with_cuts(
                     text,
@@ -824,6 +854,46 @@ impl LineWrapper {
         } else {
             (text, Cow::Borrowed(runs), SmallVec::new())
         }
+    }
+
+    /// Shortens text with several lines to one row, which starts like the first line and ends
+    /// like the last one.
+    fn join_lines_in_the_middle<'a>(
+        &mut self,
+        text: SharedString,
+        truncate_width: Pixels,
+        truncation_affix: &str,
+        runs: &'a [TextRun],
+    ) -> TruncatedText<'a> {
+        let (Some(first_break), Some(last_break)) = (text.find('\n'), text.rfind('\n')) else {
+            return (text, Cow::Borrowed(runs), SmallVec::new());
+        };
+        let first_end = text[..first_break].trim_end().len();
+        let last_start = text.len() - text[last_break..].trim_start().len();
+        let mut fonts = self.run_fonts(runs);
+        let last_width = text[last_start..]
+            .grapheme_indices(true)
+            .map(|(ix, grapheme)| {
+                self.added_width(&text, 0, last_start + ix, grapheme, Kept::After, &mut fonts)
+            })
+            .sum();
+        let kept_width =
+            truncate_width - self.affix_width(truncation_affix, &mut fonts, text.len());
+        let removed = self.middle_cut(
+            &text, 0, first_end, last_start, last_width, kept_width, &mut fonts,
+        );
+        let runs = truncate_runs(
+            runs,
+            removed.clone(),
+            truncation_affix,
+            TruncateFrom::Middle,
+        );
+        let row = format!(
+            "{}{truncation_affix}{}",
+            &text[..removed.start],
+            &text[removed.end..],
+        );
+        (row.into(), Cow::Owned(runs), SmallVec::from_buf([removed]))
     }
 
     /// The byte offsets in `text` at which a line break is allowed.

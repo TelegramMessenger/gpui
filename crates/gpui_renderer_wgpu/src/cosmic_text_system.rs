@@ -50,7 +50,11 @@ use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{color_bitmap::ColorBitmaps, paint_graph};
+use crate::{
+    color_bitmap::ColorBitmaps,
+    hinted_outlines::{HintedOutlines, OutlineKey},
+    paint_graph,
+};
 
 /// How much text is shaped before words unused since the last trim leave the shaped word cache.
 const SHAPED_TEXT_BEFORE_TRIM: usize = 32 * 1024;
@@ -65,7 +69,7 @@ struct RasterFont {
 
 enum PendingGlyph {
     None,
-    /// `scratch_outline` holds the scaled, hinted outline for `params`.
+    /// `outlines` holds the scaled, hinted outline for `params`.
     Outline(RenderGlyphParams),
     /// `scratch_image` holds the rendered bitmap or color image for `params`.
     Image(RenderGlyphParams),
@@ -75,6 +79,7 @@ struct Rasterizer {
     scale_context: ScaleContext,
     zeno_scratch: Scratch,
     scratch_outline: Outline,
+    outlines: HintedOutlines,
     scratch_image: swash::scale::image::Image,
     color_bitmaps: ColorBitmaps,
     pending_glyph: PendingGlyph,
@@ -89,6 +94,7 @@ impl Rasterizer {
             scale_context: ScaleContext::new(),
             zeno_scratch: Scratch::new(),
             scratch_outline: Outline::new(),
+            outlines: HintedOutlines::default(),
             scratch_image: swash::scale::image::Image::new(),
             color_bitmaps: ColorBitmaps::new(),
             pending_glyph: PendingGlyph::None,
@@ -129,47 +135,52 @@ impl Rasterizer {
         let subpixel_offset = subpixel_offset(params);
 
         if !params.is_emoji {
-            let raster_font = &self.fonts[params.font_id.0];
-            let pixel_size = f32::from(params.font_size) * params.scale_factor;
-            let mut scaler = self
-                .scale_context
-                .builder(raster_font.font.as_swash())
-                .size(pixel_size)
-                .hint(true)
-                .normalized_coords(&raster_font.coords)
-                .build();
+            self.pending_glyph = PendingGlyph::None;
+            let key = outline_key(params);
+            if self.outlines.get(key).is_none() {
+                let raster_font = &self.fonts[params.font_id.0];
+                let mut scaler = self
+                    .scale_context
+                    .builder(raster_font.font.as_swash())
+                    .size(f32::from(params.font_size) * params.scale_factor)
+                    .hint(true)
+                    .normalized_coords(&raster_font.coords)
+                    .build();
 
-            if scaler.has_bitmaps() {
-                self.pending_glyph = PendingGlyph::None;
-                self.scratch_image.clear();
-                if scaler.scale_bitmap_into(
-                    glyph_id,
-                    StrikeWith::ExactSize,
-                    &mut self.scratch_image,
-                ) {
-                    let bounds = placement_to_bounds(self.scratch_image.placement);
-                    if !bounds.is_zero() {
-                        self.pending_glyph = PendingGlyph::Image(params.clone());
+                if scaler.has_bitmaps() {
+                    self.scratch_image.clear();
+                    if scaler.scale_bitmap_into(
+                        glyph_id,
+                        StrikeWith::ExactSize,
+                        &mut self.scratch_image,
+                    ) {
+                        let bounds = placement_to_bounds(self.scratch_image.placement);
+                        if !bounds.is_zero() {
+                            self.pending_glyph = PendingGlyph::Image(params.clone());
+                        }
+                        return Ok(bounds);
                     }
-                    return Ok(bounds);
+                }
+
+                if scaler.has_outlines()
+                    && scaler.scale_outline_into(glyph_id, &mut self.scratch_outline)
+                {
+                    self.outlines.insert(key, self.scratch_outline.clone());
                 }
             }
 
-            if scaler.has_outlines() {
-                self.pending_glyph = PendingGlyph::None;
-                if scaler.scale_outline_into(glyph_id, &mut self.scratch_outline) {
-                    let placement = outline_placement(
-                        &self.scratch_outline,
-                        &mut self.zeno_scratch,
-                        subpixel_offset,
-                        params.subpixel_rendering,
-                    );
-                    let bounds = placement_to_bounds(placement);
-                    if !bounds.is_zero() {
-                        self.pending_glyph = PendingGlyph::Outline(params.clone());
-                    }
-                    return Ok(bounds);
+            if let Some(outline) = self.outlines.get(key) {
+                let placement = outline_placement(
+                    outline,
+                    &mut self.zeno_scratch,
+                    subpixel_offset,
+                    params.subpixel_rendering,
+                );
+                let bounds = placement_to_bounds(placement);
+                if !bounds.is_zero() {
+                    self.pending_glyph = PendingGlyph::Outline(params.clone());
                 }
+                return Ok(bounds);
             }
             return Ok(Bounds::default());
         }
@@ -216,8 +227,10 @@ impl Rasterizer {
                 };
                 let left = glyph_bounds.origin.x.0;
                 let bottom = glyph_bounds.origin.y.0 + bitmap_size.height.0;
+                let outline = self.outlines.get(outline_key(params));
+                let outline = outline.context("the outline isn't kept")?;
                 let mut data = Vec::new();
-                Mask::with_scratch(self.scratch_outline.path(), &mut self.zeno_scratch)
+                Mask::with_scratch(outline.path(), &mut self.zeno_scratch)
                     .format(format)
                     .origin(Origin::BottomLeft)
                     .size(bitmap_size.width.0 as u32, bitmap_size.height.0 as u32)
@@ -338,6 +351,11 @@ impl Rasterizer {
 
         Ok(renderer.render_into(&mut scaler, glyph_id, &mut self.scratch_image))
     }
+}
+
+fn outline_key(params: &RenderGlyphParams) -> OutlineKey {
+    let pixel_size = f32::from(params.font_size) * params.scale_factor;
+    OutlineKey::new(params.font_id, params.glyph_id, pixel_size)
 }
 
 #[inline]
@@ -6352,6 +6370,64 @@ mod tests {
         let loaded = loaded_family_names(&text_system);
         assert!(loaded.iter().any(|name| name == "GpuiTestFback"));
         assert!(!loaded.iter().any(|name| name == "GpuiTestFallTwoB"));
+        Ok(())
+    }
+
+    #[test]
+    fn variants_of_a_glyph_share_one_hinted_outline() -> Result<()> {
+        let system = text_system()?;
+        let font_id = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let letter = |ch, font_size| -> Result<Vec<RenderGlyphParams>> {
+            let glyph_id = system.glyph_for_char(font_id, ch).context("no glyph")?;
+            let variants = [false, true].into_iter().flat_map(|subpixel_rendering| {
+                (0..SUBPIXEL_VARIANTS_X).map(move |x| (subpixel_rendering, x))
+            });
+            let params = variants.map(|(subpixel_rendering, x)| RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: gpui::px(font_size),
+                subpixel_variant: point(x, 0),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering,
+                dilation: 0,
+            });
+            Ok(params.collect())
+        };
+        let draw = |system: &CosmicTextSystem, params: &RenderGlyphParams| {
+            let bounds = system.glyph_raster_bounds(params)?;
+            anyhow::Ok((bounds, system.rasterize_glyph(params, bounds)?))
+        };
+        let outline_count = || {
+            let rasterizer = system.1.lock();
+            let count = rasterizer.outlines.len();
+            count
+        };
+
+        let variants = letter('g', 16.)?;
+        let first = variants
+            .iter()
+            .map(|params| draw(&system, params))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(outline_count(), 1);
+        for (params, drawn) in variants.iter().zip(&first) {
+            let fresh_system = text_system()?;
+            fresh_system.font_id(&gpui::font("IBM Plex Sans"))?;
+            assert!(draw(&fresh_system, params)? == *drawn, "{params:?}");
+        }
+
+        // Many other sizes push the outline out.
+        for step in 0..1200 {
+            draw(&system, &letter('x', 17. + step as f32 / 16.)?[0])?;
+        }
+        assert!(outline_count() < 1200);
+        for (params, (bounds, bitmap)) in variants.iter().zip(&first) {
+            draw(&system, &letter('x', 17.)?[0])?;
+            assert!(
+                system.rasterize_glyph(params, *bounds)? == *bitmap,
+                "{params:?}"
+            );
+        }
         Ok(())
     }
 

@@ -119,8 +119,12 @@ struct ScrollAnchor {
 enum PendingScroll {
     Absolute(Pixels),
     FromEnd(Pixels),
+    /// The distance from the start of the item. It may run past the item into later ones.
+    PastStart(Pixels),
     Proportional(f32),
-    Reveal { space_above: Pixels },
+    Reveal {
+        space_above: Pixels,
+    },
 }
 
 enum ScrollAnchorMode {
@@ -498,9 +502,11 @@ impl ListState {
             anchor.pending = match mode {
                 ScrollAnchorMode::Absolute => match anchor.pending {
                     // These already wait for the item's next height.
-                    Some(PendingScroll::FromEnd(_) | PendingScroll::Reveal { .. }) => {
-                        anchor.pending
-                    }
+                    Some(
+                        PendingScroll::FromEnd(_)
+                        | PendingScroll::PastStart(_)
+                        | PendingScroll::Reveal { .. },
+                    ) => anchor.pending,
                     Some(PendingScroll::Absolute(_) | PendingScroll::Proportional(_)) | None => {
                         Some(PendingScroll::Absolute(anchor.position.offset_in_item))
                     }
@@ -690,12 +696,13 @@ impl ListState {
         let mut cursor = state.items.cursor::<ListItemSummary>(());
         cursor.seek(&Count(current_offset.item_ix), Bias::Right);
 
-        let start_pixel_offset = if let Some(PendingScroll::FromEnd(pending)) =
-            state.scroll_anchor.and_then(|anchor| anchor.pending)
-        {
+        let pending = state.scroll_anchor.and_then(|anchor| anchor.pending);
+        let start_pixel_offset = if let Some(PendingScroll::FromEnd(pending)) = pending {
             // Another scroll can come before the item this one stopped at is measured.
             cursor.next();
             cursor.start().height - pending
+        } else if let Some(PendingScroll::PastStart(distance)) = pending {
+            cursor.start().height + distance
         } else {
             cursor.start().height + current_offset.offset_in_item
         };
@@ -1200,14 +1207,16 @@ impl StateInner {
         let current = self.viewport_scroll_top();
         let mut cursor = self.items.cursor::<ListItemSummary>(());
         cursor.seek(&Count(current.item_ix), Bias::Right);
-        let mut from_end = false;
-        let current_scroll_top = if let Some(PendingScroll::FromEnd(distance)) =
-            self.scroll_anchor.and_then(|anchor| anchor.pending)
-        {
+        let mut was_pending = false;
+        let pending = self.scroll_anchor.and_then(|anchor| anchor.pending);
+        let current_scroll_top = if let Some(PendingScroll::FromEnd(distance)) = pending {
             // Another gesture can arrive before the preceding row is measured.
-            from_end = true;
+            was_pending = true;
             cursor.next();
             cursor.start().height - distance
+        } else if let Some(PendingScroll::PastStart(distance)) = pending {
+            was_pending = true;
+            cursor.start().height + distance
         } else if current.item_ix == self.items.summary().count
             && current.offset_in_item == px(0.)
             && !self.items.summary().has_unknown_height
@@ -1255,7 +1264,7 @@ impl StateInner {
             }
 
             if boundary.is_none() {
-                if !from_end
+                if !was_pending
                     || !cursor
                         .item_summary()
                         .is_some_and(|summary| summary.has_unknown_height)
@@ -1265,8 +1274,13 @@ impl StateInner {
                 if cursor.item().is_some() {
                     at_end = false;
                     visible_end = cursor.start().count + 1;
-                    if target >= cursor.start().height {
-                        boundary = Some((cursor.start().count, None));
+                    let distance = target - cursor.start().height;
+                    if distance >= px(0.) {
+                        // Layout measures the rows from here on and scrolls the rest of the way.
+                        boundary = Some((
+                            cursor.start().count,
+                            (distance > px(0.)).then_some(PendingScroll::PastStart(distance)),
+                        ));
                     } else {
                         new_scroll_top = target.max(px(0.));
                         effective_current = current_scroll_top;
@@ -1482,7 +1496,12 @@ impl StateInner {
             .and_then(|anchor| anchor.pending)
             .filter(|_| position.item_ix < self.items.summary().count)
             .and_then(|pending| match (pending, self.is_provisional()) {
-                (PendingScroll::Reveal { .. } | PendingScroll::FromEnd(_), _) => None,
+                (
+                    PendingScroll::Reveal { .. }
+                    | PendingScroll::FromEnd(_)
+                    | PendingScroll::PastStart(_),
+                    _,
+                ) => None,
                 (PendingScroll::Absolute(_), _) | (PendingScroll::Proportional(_), true) => {
                     Some(PendingScroll::Absolute(position.offset_in_item))
                 }
@@ -1706,6 +1725,10 @@ impl StateInner {
                         PendingScroll::Absolute(offset) => offset.min(element_size.height),
                         PendingScroll::FromEnd(offset) => {
                             (element_size.height - offset).max(px(0.))
+                        }
+                        PendingScroll::PastStart(offset) => {
+                            anchor.past_unmeasured = true;
+                            offset
                         }
                         PendingScroll::Proportional(fraction) => element_size.height * fraction,
                         PendingScroll::Reveal { space_above } => {
@@ -7976,6 +7999,53 @@ mod test {
 
         simulate_wheel(-10., cx);
         assert_eq!(state.logical_scroll_top(), list_offset(95, 0.));
+    }
+
+    #[gpui::test]
+    fn test_wheel_scroll_past_the_measured_items(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+
+        for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
+            // The first layout measures ten of these rows, and there is no overdraw.
+            let state = ListState::new(100, alignment, px(0.));
+            let draw = |cx: &mut VisualTestContext| {
+                draw_list(&state, 200., |_| div().h(px(20.)).into_any(), cx);
+            };
+            state.scroll_to(list_offset(0, 0.));
+            draw(cx);
+            simulate_wheel(-330., cx);
+            draw(cx);
+            assert_eq!(
+                state.logical_scroll_top(),
+                list_offset(16, 10.),
+                "{alignment:?}"
+            );
+
+            // Several events can come before the next layout, some of them back up.
+            for delta in [-300., -100., 45.] {
+                simulate_wheel(delta, cx);
+            }
+            draw(cx);
+            assert_eq!(
+                state.logical_scroll_top(),
+                list_offset(34, 5.),
+                "{alignment:?}"
+            );
+
+            // The end of the list still stops the scroll.
+            simulate_wheel(-5000., cx);
+            draw(cx);
+            assert_eq!(
+                state.logical_scroll_top().item_ix,
+                if alignment == crate::ListAlignment::Top {
+                    90
+                } else {
+                    100
+                },
+                "{alignment:?}"
+            );
+            assert!(state.is_scrolled_to_end().unwrap());
+        }
     }
 
     #[gpui::test]
