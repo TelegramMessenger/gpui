@@ -3,16 +3,14 @@ use std::rc::Rc;
 #[cfg(not(gpui_frame_damage))]
 use crate::damage::FrameDamage;
 use crate::{DamageRegion, MAX_DAMAGE_REGIONS};
-use gpui::{
-    BackgroundKind, Bounds, ContentMask, Corners, Edges, PrimitiveBatch, Quad, ScaledPixels, Scene,
-};
+use gpui::{Bounds, ContentMask, ScaledPixels, Scene};
 #[cfg(gpui_frame_damage)]
 use gpui::{FrameDamage, FrameTarget, PaintedFrame};
 use smallvec::SmallVec;
 
 use crate::{
-    Canvas, CpuAtlas, glyph::Glyphs, image, path::Paths, quad, shadow::Shadows, shape::Shapes,
-    underline,
+    Canvas, CpuAtlas,
+    frame::{Batches, Frame, Painter, Plan},
 };
 
 /// Draws scenes on the processor.
@@ -26,10 +24,9 @@ pub struct CpuRenderer {
     damage: FrameDamage,
     #[cfg(gpui_frame_damage)]
     shown: Option<PaintedFrame>,
-    glyphs: Glyphs,
-    shapes: Shapes,
-    shadows: Shadows,
-    paths: Paths,
+    is_bgr: bool,
+    /// The first one draws on the thread of the caller, the others help it with large frames.
+    painters: Vec<Painter>,
     /// The pixels under the scene.
     pub(crate) background: u32,
     #[cfg(gpui_custom_passes)]
@@ -44,7 +41,7 @@ impl CpuRenderer {
 
     /// Sets the order of the display's subpixels.
     pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
-        self.glyphs.is_bgr = is_bgr;
+        self.is_bgr = is_bgr;
         self.forget();
     }
 
@@ -82,10 +79,12 @@ impl CpuRenderer {
     ///
     /// `age` is how many frames ago `canvas` was last drawn: 1 for a single canvas, 2 for two
     /// that take turns. It has to stay the same until [`forget`](Self::forget).
+    ///
+    /// Up to four threads draw a large frame. They are done when this returns.
     pub fn draw(
         &mut self,
         scene: &Scene,
-        mut canvas: Canvas<'_>,
+        canvas: Canvas<'_>,
         age: usize,
     ) -> SmallVec<[DamageRegion; MAX_DAMAGE_REGIONS]> {
         let size = canvas.size();
@@ -112,9 +111,7 @@ impl CpuRenderer {
                 .advance(scene, &self.atlas.take_changes(), target, age);
             damage.separate_regions()
         };
-        for &region in &regions {
-            self.draw_region(scene, &mut canvas, region);
-        }
+        self.draw_regions(scene, canvas, &regions, Plan::new(&regions));
         #[cfg(gpui_frame_damage)]
         {
             let mut shown = self.shown.take().unwrap_or_default();
@@ -125,119 +122,34 @@ impl CpuRenderer {
         regions
     }
 
-    fn draw_region(&mut self, scene: &Scene, canvas: &mut Canvas<'_>, region: DamageRegion) {
-        if region.is_empty() {
+    pub(crate) fn draw_regions(
+        &mut self,
+        scene: &Scene,
+        canvas: Canvas<'_>,
+        regions: &[DamageRegion],
+        plan: Plan,
+    ) {
+        if regions.is_empty() {
             return;
         }
-        let start = self.last_opaque_cover(scene, region);
-        if start.is_none() {
-            for (_, row) in canvas.rows(region) {
-                row.fill(self.background);
-            }
+        #[cfg(gpui_custom_passes)]
+        if !scene.customs.is_empty() && !std::mem::replace(&mut self.skipped_custom_passes, true) {
+            log::warn!("custom passes need a GPU, so they are not drawn");
         }
-        let tiles = self.atlas.tiles();
-        for (batch_index, batch) in scene.batches().enumerate() {
-            if let Some((start_batch, _)) = start
-                && batch_index < start_batch
-            {
-                continue;
-            }
-            match batch {
-                PrimitiveBatch::Shadows(range) => {
-                    for shadow in &scene.shadows[range] {
-                        self.shadows.draw(shadow, &mut self.shapes, canvas, region);
-                    }
-                }
-                PrimitiveBatch::Quads(range) => {
-                    let first = match start {
-                        Some((start_batch, start_quad)) if batch_index == start_batch => start_quad,
-                        _ => range.start,
-                    };
-                    for quad in &scene.quads[first..range.end] {
-                        quad::draw(quad, &mut self.shapes, canvas, region);
-                    }
-                }
-                PrimitiveBatch::Paths(range) => {
-                    for path in &scene.paths[range] {
-                        self.paths.draw(path, canvas, region);
-                    }
-                }
-                PrimitiveBatch::Underlines(range) => {
-                    for underline in &scene.underlines[range] {
-                        underline::draw(underline, canvas, region);
-                    }
-                }
-                PrimitiveBatch::MonochromeSprites { range, .. } => {
-                    for sprite in &scene.monochrome_sprites[range] {
-                        self.glyphs.draw_monochrome(sprite, &tiles, canvas, region);
-                    }
-                }
-                PrimitiveBatch::SubpixelSprites { range, .. } => {
-                    for sprite in &scene.subpixel_sprites[range] {
-                        self.glyphs.draw_subpixel(sprite, &tiles, canvas, region);
-                    }
-                }
-                PrimitiveBatch::PolychromeSprites { range, .. } => {
-                    for sprite in &scene.polychrome_sprites[range] {
-                        image::draw(sprite, &tiles, &mut self.shapes, canvas, region);
-                    }
-                }
-                #[cfg(gpui_custom_passes)]
-                PrimitiveBatch::Customs(_) => {
-                    if !std::mem::replace(&mut self.skipped_custom_passes, true) {
-                        log::warn!("custom passes need a GPU, so they are not drawn");
-                    }
-                }
-                // Only macOS has surfaces and composes native views.
-                PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => {}
-            }
+        if self.painters.len() < plan.threads {
+            self.painters.resize_with(plan.threads, Painter::default);
         }
+        self.atlas.with_tiles(|tiles| {
+            let frame = Frame {
+                batches: Batches::new(scene),
+                regions,
+                tiles,
+                background: self.background,
+                is_bgr: self.is_bgr,
+            };
+            frame.draw(&mut self.painters[..plan.threads], canvas, plan.rows);
+        });
     }
-
-    /// Finds the last opaque, unbordered, sharp-cornered quad that overwrites every pixel of
-    /// `region`, so `draw_region` can skip the background clear and all earlier occluded layers.
-    fn last_opaque_cover(&self, scene: &Scene, region: DamageRegion) -> Option<(usize, usize)> {
-        let mut cover = None;
-        for (batch_index, batch) in scene.batches().enumerate() {
-            match batch {
-                PrimitiveBatch::Quads(range) => {
-                    for quad_index in (range.start..range.end).rev() {
-                        if quad_covers_region_opaquely(&scene.quads[quad_index], region) {
-                            cover = Some((batch_index, quad_index));
-                            break;
-                        }
-                    }
-                }
-                #[cfg(gpui_custom_passes)]
-                PrimitiveBatch::Customs(_) if !self.skipped_custom_passes => break,
-                PrimitiveBatch::Shadows(_)
-                | PrimitiveBatch::Paths(_)
-                | PrimitiveBatch::Underlines(_)
-                | PrimitiveBatch::MonochromeSprites { .. }
-                | PrimitiveBatch::SubpixelSprites { .. }
-                | PrimitiveBatch::PolychromeSprites { .. }
-                | PrimitiveBatch::Surfaces(_)
-                | PrimitiveBatch::NativeViews(_) => {}
-                #[cfg(gpui_custom_passes)]
-                PrimitiveBatch::Customs(_) => {}
-            }
-        }
-        cover
-    }
-}
-
-fn quad_covers_region_opaquely(quad: &Quad, region: DamageRegion) -> bool {
-    if quad.border_widths != Edges::default() || quad.corner_radii != Corners::default() {
-        return false;
-    }
-    let is_opaque = match quad.background.kind() {
-        BackgroundKind::Solid(color) => color.a >= 1.0,
-        BackgroundKind::LinearGradient { stops, .. } => {
-            stops[0].color.a >= 1.0 && stops[1].color.a >= 1.0
-        }
-        BackgroundKind::PatternSlash { .. } | BackgroundKind::Checkerboard { .. } => false,
-    };
-    is_opaque && covered(&quad.bounds, &quad.content_mask, region) == region
 }
 
 /// The pixels of `region` whose centers are inside `bounds` and `mask`.
@@ -276,7 +188,7 @@ pub(crate) fn covered(
 }
 
 /// The first pixel whose center isn't before `position`.
-fn first_center(position: f32) -> i32 {
+pub(crate) fn first_center(position: f32) -> i32 {
     // Between 2^15 and 2^16, the last bit of an `f32` is 1/256, so an addition rounds without a
     // call into the math library. No canvas is larger than the range that is left.
     const OFFSET: f32 = 33792.0;
@@ -397,8 +309,12 @@ mod tests {
                 };
                 let shown = &mut shown[frame % buffers];
                 renderer.draw(&scene, Canvas::new(shown, SIDE, SIDE), buffers);
-                let mut canvas = Canvas::new(&mut expected, SIDE, SIDE);
-                renderer.draw_region(&scene, &mut canvas, everything);
+                let canvas = Canvas::new(&mut expected, SIDE, SIDE);
+                let plan = Plan {
+                    threads: 1 + frame % 4,
+                    rows: 16,
+                };
+                renderer.draw_regions(&scene, canvas, &[everything], plan);
                 assert!(
                     *shown == expected,
                     "frame {frame} differs in one of {buffers} buffers"
@@ -406,6 +322,79 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn large_frames_have_a_painter_for_each_thread() {
+        let mut renderer = CpuRenderer::default();
+        for (width, height) in [(64, 64), (1024, 1024)] {
+            let mut pixels = vec![0; width * height];
+            let scene = scene([quad(square(0.0, 0.0, width as f32), gpui::blue())]);
+            renderer.forget();
+            let regions = renderer.draw(&scene, Canvas::new(&mut pixels, width, height), 1);
+            assert_eq!(renderer.painters.len(), Plan::new(&regions).threads);
+            assert!(pixels.iter().all(|pixel| *pixel == 0xff00_00ff));
+        }
+    }
+
+    #[test]
+    fn gradients_only_hide_what_they_cover_completely() {
+        let everything = square(0.0, 0.0, SIDE as f32);
+        // The first two cover half of the pixels at their left or upper edge.
+        for (left, top, end, x, y) in [
+            (2.5, 0.0, gpui::blue(), 3.0, 50.0),
+            (0.0, 2.5, gpui::blue(), 50.0, 3.0),
+            (0.0, 0.0, gpui::blue().opacity(0.5), 50.0, 50.0),
+        ] {
+            let start = gpui::linear_color_stop(gpui::blue(), 0.0);
+            let gradient = Primitive::from(Quad {
+                bounds: square(left, top, SIDE as f32),
+                content_mask: ContentMask { bounds: everything },
+                background: gpui::linear_gradient(0.0, start, gpui::linear_color_stop(end, 1.0)),
+                ..Quad::default()
+            });
+            let layers = [quad(everything, gpui::white()), gradient];
+            // What is drawn again around the dot starts with the pixels at the edge.
+            let [first, second] = [gpui::red(), gpui::green()].map(|color| {
+                let dot = quad(square(x, y, 4.0), color);
+                scene(layers.iter().cloned().chain([dot]))
+            });
+            let mut renderer = CpuRenderer::default();
+            let mut changed = vec![0; SIDE * SIDE];
+            renderer.draw(&first, Canvas::new(&mut changed, SIDE, SIDE), 1);
+            renderer.draw(&second, Canvas::new(&mut changed, SIDE, SIDE), 1);
+
+            let mut fresh = vec![0; SIDE * SIDE];
+            renderer.forget();
+            renderer.draw(&second, Canvas::new(&mut fresh, SIDE, SIDE), 1);
+            assert!(changed == fresh, "around the dot at ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn stripes_look_the_same_in_bands() {
+        let everything = DamageRegion {
+            left: 0,
+            top: 0,
+            right: SIDE as i32,
+            bottom: SIDE as i32,
+        };
+        // Seen from another row, the edges of these stripes would be rounded the other way.
+        let bounds = square(0.54, 0.3, 120.0);
+        let stripes = scene([Primitive::from(Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::pattern_slash(gpui::white(), 3.0, 4.0),
+            ..Quad::default()
+        })]);
+        let mut renderer = CpuRenderer::default();
+        let [whole, bands] = [usize::MAX, 16].map(|rows| {
+            let mut pixels = vec![0; SIDE * SIDE];
+            let canvas = Canvas::new(&mut pixels, SIDE, SIDE);
+            renderer.draw_regions(&stripes, canvas, &[everything], Plan { threads: 1, rows });
+            pixels
+        });
+        assert!(whole == bands);
     }
 
     #[test]
@@ -624,11 +613,16 @@ mod tests {
         let inner = square(32.0, 32.0, 32.0);
 
         let make = |inner_color| {
-            scene([
+            let dot = |index| {
+                let [column, row] = [index % 5, index / 5].map(|cell| 34.0 + 6.0 * cell as f32);
+                quad(square(column, row, 4.0), gpui::black())
+            };
+            let layers = [
                 quad(full, gpui::red()),
                 quad(panel, gpui::blue()),
                 quad(inner, inner_color),
-            ])
+            ];
+            scene(layers.into_iter().chain((0..20).map(dot)))
         };
 
         let first = make(gpui::green());
@@ -649,6 +643,9 @@ mod tests {
             right: 64,
             bottom: 64,
         };
-        assert_eq!(renderer.last_opaque_cover(&second, region), Some((0, 2)));
+        assert_eq!(
+            Batches::new(&second).last_opaque_cover(region),
+            Some((0, 2))
+        );
     }
 }

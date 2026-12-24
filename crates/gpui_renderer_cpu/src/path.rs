@@ -12,7 +12,7 @@ use gpui::{Bounds, PaintedPath, PathCurve, PathTile, Point, ScaledPixels};
 use crate::{
     Canvas,
     blend::{self, with_four},
-    paint::{BackgroundPaint, Paint},
+    paint::{BackgroundPaint, Paint, Strips},
     renderer::covered,
 };
 
@@ -70,6 +70,7 @@ impl Paths {
     pub(crate) fn draw(
         &mut self,
         path: &PaintedPath,
+        strips: &mut Strips,
         canvas: &mut Canvas<'_>,
         region: DamageRegion,
     ) {
@@ -93,10 +94,10 @@ impl Paths {
         let Some(visible) = visible else {
             return;
         };
-        let mut fill = BackgroundPaint::new(&paint.color, &paint.bounds, visible);
+        let mut fill = BackgroundPaint::new(&paint.color, &paint.bounds, visible, strips);
         let is_even_odd = paint.even_odd.as_bool();
         for tile in path.tiles() {
-            let area = area_of(tile);
+            let area = canvas.cut(area_of(tile));
             if area.is_empty() {
                 continue;
             }
@@ -182,7 +183,7 @@ impl Paths {
         &mut self,
         backdrop: f32,
         is_even_odd: bool,
-        paint: &mut BackgroundPaint,
+        paint: &mut BackgroundPaint<'_>,
         canvas: &mut Canvas<'_>,
         area: DamageRegion,
     ) {
@@ -232,7 +233,7 @@ impl Paths {
 fn blend_covered(
     row: &mut [u32],
     coverage: &[f32],
-    paint: &mut BackgroundPaint,
+    paint: &mut BackgroundPaint<'_>,
     left: i32,
     y: i32,
 ) {

@@ -55,24 +55,26 @@ impl Four {
 }
 
 /// The background of a quad or a path.
-pub(crate) enum BackgroundPaint {
+pub(crate) enum BackgroundPaint<'a> {
     Solid {
         color: Color,
         wash: Wash,
         four: Four,
     },
-    Varied(VariedPaint),
+    Varied(VariedPaint<'a>),
 }
 
-impl BackgroundPaint {
+impl<'a> BackgroundPaint<'a> {
     /// Prepares to draw the pixels in `area` of a background that extends over `bounds`.
     pub(crate) fn new(
         background: &Background,
         bounds: &Bounds<ScaledPixels>,
         area: DamageRegion,
+        strips: &'a mut Strips,
     ) -> Self {
         let origin = [bounds.origin.x.as_f32(), bounds.origin.y.as_f32()];
-        let kind = match background.kind() {
+        let background = background.kind();
+        let kind = match background {
             BackgroundKind::Solid(color) => return Self::solid(color),
             BackgroundKind::LinearGradient {
                 angle,
@@ -103,10 +105,20 @@ impl BackgroundPaint {
                 size,
             },
         };
+        let is_repeating = match &kind {
+            Kind::Gradient(gradient) => matches!(gradient.direction, Direction::Across),
+            Kind::Slash { .. } | Kind::Checkerboard { .. } => true,
+        };
         Self::Varied(VariedPaint {
             kind,
             area,
-            strips: Default::default(),
+            strips: is_repeating.then(|| {
+                strips.get(Place {
+                    background,
+                    bounds: *bounds,
+                    area,
+                })
+            }),
             four: Four::default(),
         })
     }
@@ -130,7 +142,7 @@ impl BackgroundPaint {
     }
 }
 
-impl Paint for BackgroundPaint {
+impl Paint for BackgroundPaint<'_> {
     fn fill(&mut self, row: &mut [u32], x: i32, y: i32) {
         match self {
             Self::Solid { wash, .. } => wash.blend(row),
@@ -156,10 +168,11 @@ impl Paint for BackgroundPaint {
 }
 
 /// A background whose pixels differ.
-pub(crate) struct VariedPaint {
+pub(crate) struct VariedPaint<'a> {
     kind: Kind,
     area: DamageRegion,
-    strips: [Option<Strip>; 4],
+    /// The rows that repeat, if the background has any.
+    strips: Option<&'a mut [Option<Strip>; 4]>,
     four: Four,
 }
 
@@ -186,7 +199,36 @@ enum Strip {
     Translucent(Layers),
 }
 
-impl VariedPaint {
+/// Remembers the rows of the last few backgrounds for the next band and the next frame. The one
+/// that was drawn last is the first.
+#[derive(Default)]
+pub(crate) struct Strips(Vec<(Place, [Option<Strip>; 4])>);
+
+/// What the rows of a background depend on.
+#[derive(Clone, Copy, PartialEq)]
+struct Place {
+    background: BackgroundKind,
+    bounds: Bounds<ScaledPixels>,
+    area: DamageRegion,
+}
+
+impl Strips {
+    /// How many backgrounds are remembered.
+    const MOST: usize = 8;
+
+    fn get(&mut self, place: Place) -> &mut [Option<Strip>; 4] {
+        match self.0.iter().position(|(other, _)| *other == place) {
+            Some(index) => self.0[..=index].rotate_right(1),
+            None => {
+                self.0.truncate(Self::MOST - 1);
+                self.0.insert(0, (place, Default::default()));
+            }
+        }
+        &mut self.0[0].1
+    }
+}
+
+impl VariedPaint<'_> {
     fn four(&mut self, x: i32, y: i32) -> &Four {
         self.four = Four::new(std::array::from_fn(|index| self.color(x + index as i32, y)));
         &self.four
@@ -238,25 +280,83 @@ impl VariedPaint {
                 (row as usize % 2, 0, width)
             }
         };
-        if self.strips[strip].is_none() {
+        let Some(strips) = self.strips.take() else {
+            return;
+        };
+        let strip = strips[strip].get_or_insert_with(|| {
             let row = y - offset;
             let colors = (area.left..area.left + length).map(|x| self.color(x, row));
             let is_opaque = matches!(&self.kind, Kind::Gradient(gradient) if gradient.is_opaque);
-            self.strips[strip] = Some(if is_opaque {
+            if is_opaque {
                 Strip::Opaque(colors.map(blend::opaque_pixel).collect())
             } else {
                 let mut layers = Layers::default();
                 colors.for_each(|color| layers.push(Layer::new(color)));
                 Strip::Translucent(layers)
-            });
-        }
+            }
+        });
         let first = (x - area.left + offset) as usize;
-        match &self.strips[strip] {
-            Some(Strip::Opaque(pixels)) => {
+        match strip {
+            Strip::Opaque(pixels) => {
                 row.copy_from_slice(&pixels[first..first + row.len()]);
             }
-            Some(Strip::Translucent(layers)) => layers.blend(row, first),
-            None => {}
+            Strip::Translucent(layers) => layers.blend(row, first),
         }
+        self.strips = Some(strips);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{black, linear_color_stop, linear_gradient, point, size, white};
+
+    #[test]
+    fn rows_are_computed_once_for_the_last_backgrounds() {
+        const MARK: u32 = 0x1234_5678;
+        let bounds = |left: f32| Bounds {
+            origin: point(left.into(), 0.0.into()),
+            size: size(64.0.into(), 64.0.into()),
+        };
+        let area = |right| DamageRegion {
+            left: 0,
+            top: 0,
+            right,
+            bottom: 64,
+        };
+        let gradient = |end| {
+            let (from, to) = (black(), white());
+            linear_gradient(
+                90.0,
+                linear_color_stop(from, 0.0),
+                linear_color_stop(to, end),
+            )
+        };
+        let fill = |strips: &mut Strips, (end, left, right): (f32, f32, i32)| {
+            let mut row = [0; 32];
+            let mut paint =
+                BackgroundPaint::new(&gradient(end), &bounds(left), area(right), strips);
+            paint.fill(&mut row, 0, 0);
+            row[0]
+        };
+        let mut strips = Strips::default();
+        let first = (1.0, 0.0, 64);
+        assert_ne!(fill(&mut strips, first), MARK);
+        let Some(Strip::Opaque(pixels)) = &mut strips.0[0].1[0] else {
+            panic!("the row isn't kept");
+        };
+        pixels[0] = MARK;
+        for other in [(0.5, 0.0, 64), (1.0, 8.0, 64), (1.0, 0.0, 32)] {
+            assert_ne!(fill(&mut strips, other), MARK, "{other:?}");
+            assert_eq!(fill(&mut strips, first), MARK, "after {other:?}");
+        }
+        let mut fill_others = |count: usize| {
+            for index in 0..count {
+                fill(&mut strips, (0.25, index as f32, 64));
+            }
+            fill(&mut strips, first)
+        };
+        assert_eq!(fill_others(Strips::MOST - 1), MARK);
+        assert_ne!(fill_others(Strips::MOST), MARK);
     }
 }

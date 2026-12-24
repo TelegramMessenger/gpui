@@ -11,6 +11,7 @@ mod damage;
 pub use damage::{DamageRegion, MAX_DAMAGE_REGIONS};
 #[cfg(gpui_frame_damage)]
 pub use gpui::{DamageRegion, MAX_DAMAGE_REGIONS};
+mod frame;
 mod glyph;
 mod gradient;
 #[cfg(any(test, feature = "headless-renderer"))]

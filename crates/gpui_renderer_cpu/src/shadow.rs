@@ -1,4 +1,4 @@
-use std::{ops::Range, rc::Rc};
+use std::{ops::Range, sync::Arc};
 
 use crate::DamageRegion;
 use crate::corner::CornerCurve;
@@ -22,7 +22,7 @@ pub(crate) struct Shadows {
     strengths: Vec<u16>,
 }
 
-type BlurredCorners = Cache<BlurredCorner, 7, 64>;
+type BlurredCorners = Cache<Arc<BlurredCorner>, 7, 64>;
 
 /// What an inset shadow leaves out.
 enum Hole {
@@ -153,7 +153,7 @@ struct BlurredBox {
 
 /// A corner on the pixel grid.
 struct PlacedCorner {
-    corner: Rc<BlurredCorner>,
+    corner: Arc<BlurredCorner>,
     /// The first column and row, seen from the middle of the box, where the corner bends.
     bend: [i32; 2],
 }
@@ -237,8 +237,9 @@ impl BlurredBox {
                 min_edge: min_edge.min(6.0 * scale),
                 offset: [offset_x, offset_y],
             };
+            let corner = corners.get(shape.key(), || Arc::new(BlurredCorner::new(shape)));
             PlacedCorner {
-                corner: corners.get(shape.key(), || BlurredCorner::new(shape)),
+                corner: corner.clone(),
                 bend: [column, row],
             }
         };

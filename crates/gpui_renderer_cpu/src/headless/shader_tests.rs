@@ -21,6 +21,7 @@ use gpui::{
 use gpui_renderer_wgpu::WgpuHeadlessRenderer;
 
 use super::CpuHeadlessRenderer;
+use crate::{Canvas, CpuRenderer, DamageRegion, frame::Plan};
 
 /// How many scenes each test draws, and the width and height of each.
 const SCENES: u32 = 150;
@@ -624,18 +625,50 @@ fn images_match_the_shaders() -> Result<()> {
     assert_matches_shaders(image, ROUNDED_TEXTURE_POSITIONS)
 }
 
+fn any(random: &mut Random, scale: f32, tiles: &[AtlasTile]) -> Primitive {
+    match random.below(7) {
+        0 => quad(random, scale),
+        1 => shadow(random, scale),
+        2 => underline(random, scale),
+        3 => path(random, scale),
+        4 => monochrome(random, scale, tiles),
+        5 => subpixel(random, scale, tiles),
+        _ => image(random, scale, tiles),
+    }
+}
+
 #[test]
 fn primitives_of_all_kinds_match_the_shaders() -> Result<()> {
-    assert_matches_shaders(
-        |random, scale, tiles| match random.below(7) {
-            0 => quad(random, scale),
-            1 => shadow(random, scale),
-            2 => underline(random, scale),
-            3 => path(random, scale),
-            4 => monochrome(random, scale, tiles),
-            5 => subpixel(random, scale, tiles),
-            _ => image(random, scale, tiles),
-        },
-        ROUNDED_TEXTURE_POSITIONS,
-    )
+    assert_matches_shaders(any, ROUNDED_TEXTURE_POSITIONS)
+}
+
+#[test]
+fn primitives_of_all_kinds_look_the_same_in_bands() -> Result<()> {
+    let mut renderer = CpuRenderer::default();
+    let tiles = insert_tiles(&**renderer.sprite_atlas())?;
+    // Two regions side by side, and one below.
+    let regions = [[0, 3, 70, 100], [70, 0, SIDE, 90], [20, 100, 150, SIDE]];
+    let regions = regions.map(|[left, top, right, bottom]| DamageRegion {
+        left,
+        top,
+        right,
+        bottom,
+    });
+    for seed in 1..=SCENES {
+        let mut random = Random::new(seed);
+        let scale = random.pick(&[1.0, 1.25, 1.5, 2.0]);
+        let mut scene = Scene::default();
+        for _ in 0..40 {
+            scene.insert_primitive(any(&mut random, scale, &tiles));
+        }
+        scene.finish();
+        let [whole, bands] = [(1, usize::MAX), (3, 16)].map(|(threads, rows)| {
+            let mut pixels = vec![0x8080_8080; (SIDE * SIDE) as usize];
+            let canvas = Canvas::new(&mut pixels, SIDE as usize, SIDE as usize);
+            renderer.draw_regions(&scene, canvas, &regions, Plan { threads, rows });
+            pixels
+        });
+        assert!(whole == bands, "scene {seed} has other pixels in bands");
+    }
+    Ok(())
 }

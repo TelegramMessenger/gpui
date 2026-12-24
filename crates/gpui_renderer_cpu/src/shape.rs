@@ -1,6 +1,6 @@
 //! Boxes with rounded corners and borders.
 
-use std::{ops::Range, rc::Rc};
+use std::{ops::Range, sync::Arc};
 
 use crate::DamageRegion;
 use crate::corner::CornerCurve;
@@ -17,13 +17,13 @@ use crate::{
 /// Finds out how boxes cover their pixels, and remembers their corners.
 #[derive(Default)]
 pub(crate) struct Shapes {
-    corners: Cache<Corner, 10, 64>,
+    corners: Cache<Arc<Corner>, 10, 64>,
 }
 
 /// A box on the pixel grid.
 pub(crate) struct Shape {
     /// The left and the right corner at the top, and those at the bottom.
-    corners: [[Rc<Corner>; 2]; 2],
+    corners: [[Arc<Corner>; 2]; 2],
     /// The grid lines around the box.
     left: i32,
     top: i32,
@@ -147,7 +147,12 @@ impl Shapes {
                 [offset_right, offset_bottom],
             ),
         ];
-        let mut get = |shape: &CornerShape| self.corners.get(shape.key(), || Corner::new(shape));
+        let mut get = |shape: &CornerShape| {
+            let corner = self
+                .corners
+                .get(shape.key(), || Arc::new(Corner::new(shape)));
+            corner.clone()
+        };
         let first = get(&corner_shapes[0]);
         // Usually all corners are the same.
         let mut other = |index: usize| {
@@ -223,7 +228,7 @@ impl Shape {
     /// The rows of `area` that show nothing but what is inside the box.
     pub(crate) fn plain_rows(&self, area: &DamageRegion) -> Range<i32> {
         let [top, bottom] = &self.corners;
-        let height = |[left, right]: &[Rc<Corner>; 2]| left.height().max(right.height());
+        let height = |[left, right]: &[Arc<Corner>; 2]| left.height().max(right.height());
         let start = self.top + height(top);
         let end = self.bottom - height(bottom);
         let start = start.min(self.middle[1]).max(area.top).min(area.bottom);

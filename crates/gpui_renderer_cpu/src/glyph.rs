@@ -1,6 +1,6 @@
 //! Glyphs and other sprites that only have a coverage and are drawn in one color.
 
-use std::{ops::Range, rc::Rc};
+use std::ops::Range;
 
 use crate::DamageRegion;
 use gpui::{
@@ -20,7 +20,6 @@ use crate::{
 /// Draws glyphs, and remembers how to correct them for the latest colors.
 pub(crate) struct Glyphs {
     correction: GlyphCorrection,
-    pub(crate) is_bgr: bool,
     inks: Cache<Ink, 5, 64>,
     /// Memory for sprites that don't show their tile as it is.
     coverage: Vec<u8>,
@@ -38,7 +37,6 @@ impl Default for Glyphs {
     fn default() -> Self {
         Self {
             correction: GlyphCorrection::from_env(),
-            is_bgr: false,
             inks: Cache::default(),
             coverage: Vec::new(),
             subpixel_coverage: Vec::new(),
@@ -50,7 +48,7 @@ impl Glyphs {
     pub(crate) fn draw_monochrome(
         &mut self,
         sprite: &MonochromeSprite,
-        tiles: &Tiles<'_>,
+        tiles: Tiles<'_>,
         canvas: &mut Canvas<'_>,
         region: DamageRegion,
     ) {
@@ -66,7 +64,7 @@ impl Glyphs {
             region,
             &mut buffer,
         ) {
-            let ink = self.ink(sprite.color, false);
+            let ink = ink(&mut self.inks, sprite.color, false, &self.correction);
             let stride = canvas.stride();
             let pixels = canvas.pixels_from(area.left, area.top);
             with_whole_blocks(pixels, stride, &tile, |pixels| {
@@ -79,7 +77,8 @@ impl Glyphs {
     pub(crate) fn draw_subpixel(
         &mut self,
         sprite: &SubpixelSprite,
-        tiles: &Tiles<'_>,
+        is_bgr: bool,
+        tiles: Tiles<'_>,
         canvas: &mut Canvas<'_>,
         region: DamageRegion,
     ) {
@@ -95,8 +94,7 @@ impl Glyphs {
             region,
             &mut buffer,
         ) {
-            let is_bgr = self.is_bgr;
-            let ink = self.ink(sprite.color, true);
+            let ink = ink(&mut self.inks, sprite.color, true, &self.correction);
             let stride = canvas.stride();
             let pixels = canvas.pixels_from(area.left, area.top);
             with_whole_blocks(pixels, stride, &tile, |pixels| {
@@ -105,14 +103,19 @@ impl Glyphs {
         }
         self.subpixel_coverage = buffer;
     }
+}
 
-    fn ink(&mut self, color: Hsla, is_subpixel: bool) -> Rc<Ink> {
-        let Hsla { h, s, l, a } = color;
-        let [h, s, l, a] = [h, s, l, a].map(f32::to_bits);
-        self.inks.get([u32::from(is_subpixel), h, s, l, a], || {
-            Ink::new(blend::color(color), is_subpixel, &self.correction)
-        })
-    }
+fn ink<'a>(
+    inks: &'a mut Cache<Ink, 5, 64>,
+    color: Hsla,
+    is_subpixel: bool,
+    correction: &GlyphCorrection,
+) -> &'a Ink {
+    let Hsla { h, s, l, a } = color;
+    let [h, s, l, a] = [h, s, l, a].map(f32::to_bits);
+    inks.get([u32::from(is_subpixel), h, s, l, a], || {
+        Ink::new(blend::color(color), is_subpixel, correction)
+    })
 }
 
 impl Ink {
@@ -358,15 +361,18 @@ fn columns_inside(corners: &[[i64; 2]; 4], y: i32) -> Range<i32> {
     start..end
 }
 
-fn transformed_bounds(
+pub(crate) fn transformed_bounds(
     matrix: &TransformationMatrix,
     bounds: Bounds<ScaledPixels>,
 ) -> Bounds<ScaledPixels> {
-    if *matrix == TransformationMatrix::unit() {
-        return bounds;
-    }
     let [[xx, xy], [yx, yy]] = matrix.rotation_scale;
     let [tx, ty] = matrix.translation;
+    // As integers, all six numbers are compared at once.
+    if [xx, xy, yx, yy, tx, ty].map(f32::to_bits)
+        == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(f32::to_bits)
+    {
+        return bounds;
+    }
     let [first, rest @ ..] = [
         bounds.origin,
         bounds.top_right(),

@@ -1,7 +1,4 @@
-use std::{
-    borrow::Cow,
-    cell::{Ref, RefCell},
-};
+use std::{borrow::Cow, cell::RefCell};
 
 use anyhow::{Result, ensure};
 use gpui::{
@@ -153,22 +150,23 @@ impl<T> TileList<T> {
 }
 
 /// The tiles while a frame is drawn.
-pub(crate) struct Tiles<'a>(Ref<'a, AtlasState<Textures>>);
+#[derive(Clone, Copy)]
+pub(crate) struct Tiles<'a>(&'a Textures);
 
-impl Tiles<'_> {
-    pub(crate) fn monochrome(&self, tile: &AtlasTile) -> Option<Tile<'_, u8>> {
-        let (tile, _) = self.0.backend.monochrome.get(&tile.bounds)?;
+impl<'a> Tiles<'a> {
+    pub(crate) fn monochrome(self, tile: &AtlasTile) -> Option<Tile<'a, u8>> {
+        let (tile, _) = self.0.monochrome.get(&tile.bounds)?;
         Some(tile)
     }
 
-    pub(crate) fn subpixel(&self, tile: &AtlasTile) -> Option<Tile<'_, u32>> {
-        let (tile, _) = self.0.backend.subpixel.get(&tile.bounds)?;
+    pub(crate) fn subpixel(self, tile: &AtlasTile) -> Option<Tile<'a, u32>> {
+        let (tile, _) = self.0.subpixel.get(&tile.bounds)?;
         Some(tile)
     }
 
     /// The pixels of an image and whether all of them are opaque.
-    pub(crate) fn polychrome(&self, tile: &AtlasTile) -> Option<(Tile<'_, u32>, bool)> {
-        self.0.backend.polychrome.get(&tile.bounds)
+    pub(crate) fn polychrome(self, tile: &AtlasTile) -> Option<(Tile<'a, u32>, bool)> {
+        self.0.polychrome.get(&tile.bounds)
     }
 }
 
@@ -196,8 +194,9 @@ impl CpuAtlas {
         !self.state.borrow().backend.changes.is_empty()
     }
 
-    pub(crate) fn tiles(&self) -> Tiles<'_> {
-        Tiles(self.state.borrow())
+    /// Calls `draw` with the tiles.
+    pub(crate) fn with_tiles<T>(&self, draw: impl FnOnce(Tiles<'_>) -> T) -> T {
+        draw(Tiles(&self.state.borrow().backend))
     }
 }
 

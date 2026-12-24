@@ -9,6 +9,8 @@ pub struct Canvas<'a> {
     pixels: &'a mut [u32],
     width: usize,
     height: usize,
+    /// The number of the first row, which isn't zero in a part of a canvas.
+    top: usize,
 }
 
 impl<'a> Canvas<'a> {
@@ -25,6 +27,30 @@ impl<'a> Canvas<'a> {
             pixels,
             width,
             height,
+            top: 0,
+        }
+    }
+
+    /// Cuts the canvas into bands of up to `rows` rows.
+    pub(crate) fn split(self, rows: usize) -> impl Iterator<Item = Self> {
+        let Self { pixels, width, .. } = self;
+        pixels
+            .chunks_mut(width.saturating_mul(rows).max(1))
+            .enumerate()
+            .map(move |(index, pixels)| Self {
+                height: pixels.len() / width,
+                pixels,
+                width,
+                top: index * rows,
+            })
+    }
+
+    /// The part of `area` that is in the rows of this canvas.
+    pub(crate) fn cut(&self, area: DamageRegion) -> DamageRegion {
+        DamageRegion {
+            top: area.top.max(self.top as i32),
+            bottom: area.bottom.min((self.top + self.height) as i32),
+            ..area
         }
     }
 
@@ -42,7 +68,7 @@ impl<'a> Canvas<'a> {
         let rows = (area.bottom - area.top).max(0) as usize;
         self.pixels
             .chunks_exact_mut(self.width.max(1))
-            .skip(area.top as usize)
+            .skip((area.top as usize).saturating_sub(self.top))
             .take(rows)
             .zip(area.top..)
             .map(move |(row, y)| (y, &mut row[columns.clone()]))
@@ -55,6 +81,6 @@ impl<'a> Canvas<'a> {
 
     /// All pixels from one on, to the right and in the rows below.
     pub(crate) fn pixels_from(&mut self, x: i32, y: i32) -> &mut [u32] {
-        &mut self.pixels[y as usize * self.width + x as usize..]
+        &mut self.pixels[(y as usize - self.top) * self.width + x as usize..]
     }
 }

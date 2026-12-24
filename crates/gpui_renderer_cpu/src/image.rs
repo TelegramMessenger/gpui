@@ -14,7 +14,7 @@ use crate::{
 
 pub(crate) fn draw(
     sprite: &PolychromeSprite,
-    tiles: &Tiles<'_>,
+    tiles: Tiles<'_>,
     shapes: &mut Shapes,
     canvas: &mut Canvas<'_>,
     region: DamageRegion,

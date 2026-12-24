@@ -1,9 +1,7 @@
-use std::rc::Rc;
-
 /// Remembers values that take a while to compute. A new one replaces the one before it in the
 /// slot that its key hashes to, so there are never more than `SLOTS`.
 pub(crate) struct Cache<T, const KEY: usize, const SLOTS: usize> {
-    slots: Box<[Option<(Key<KEY>, Rc<T>)>]>,
+    slots: Box<[Option<(Key<KEY>, T)>]>,
 }
 
 /// The bits of all numbers that a value depends on.
@@ -18,30 +16,23 @@ impl<T, const KEY: usize, const SLOTS: usize> Default for Cache<T, KEY, SLOTS> {
 }
 
 impl<T, const KEY: usize, const SLOTS: usize> Cache<T, KEY, SLOTS> {
-    pub(crate) fn get(&mut self, key: Key<KEY>, compute: impl FnOnce() -> T) -> Rc<T> {
+    pub(crate) fn get(&mut self, key: Key<KEY>, compute: impl FnOnce() -> T) -> &T {
         let hash = key.iter().fold(0, |hash: u32, bits| {
             (hash.rotate_left(5) ^ bits).wrapping_mul(0x9e37_79b9)
         });
         let sets = (SLOTS / 2).max(1);
         let base = ((hash >> 16) as usize % sets) * 2;
-        if let Some((slot_key, value)) = &self.slots[base]
-            && *slot_key == key
-        {
-            return value.clone();
+        let holds = |slot: &Option<(Key<KEY>, T)>| {
+            slot.as_ref().is_some_and(|(slot_key, _)| *slot_key == key)
+        };
+        if !holds(&self.slots[base]) {
+            // Either the value is in the second slot, or the older one of the two makes room.
+            if base + 1 < SLOTS {
+                self.slots.swap(base, base + 1);
+            }
+            self.slots[base].take_if(|(slot_key, _)| *slot_key != key);
         }
-        if base + 1 < SLOTS
-            && let Some((slot_key, value)) = &self.slots[base + 1]
-            && *slot_key == key
-        {
-            let value = value.clone();
-            self.slots.swap(base, base + 1);
-            return value;
-        }
-        let value = Rc::new(compute());
-        if base + 1 < SLOTS {
-            self.slots[base + 1] = self.slots[base].take();
-        }
-        self.slots[base] = Some((key, value.clone()));
+        let (_, value) = self.slots[base].get_or_insert_with(|| (key, compute()));
         value
     }
 }

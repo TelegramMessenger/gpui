@@ -7,7 +7,7 @@ use crate::{
     Canvas,
     blend::{self, Channels, Color, Wash, with_four},
     corner::{Cover, StraightEdges, inner_edge, is_opposite_deeper},
-    paint::{BackgroundPaint, Paint},
+    paint::{BackgroundPaint, Paint, Strips},
     renderer::covered,
     shape::{Middle, Row, Shape, Shapes, Side},
 };
@@ -15,10 +15,12 @@ use crate::{
 pub(crate) fn draw(
     quad: &Quad,
     shapes: &mut Shapes,
+    strips: &mut Strips,
     canvas: &mut Canvas<'_>,
     region: DamageRegion,
 ) {
-    let area = covered(&quad.bounds, &quad.content_mask, region);
+    let whole = covered(&quad.bounds, &quad.content_mask, region);
+    let area = canvas.cut(whole);
     if area.is_empty() {
         return;
     }
@@ -40,7 +42,7 @@ pub(crate) fn draw(
         StraightEdges::Hard,
         has_border.then_some(&quad.border_widths),
     );
-    let mut paint = BackgroundPaint::new(&quad.background, &quad.bounds, area);
+    let mut paint = BackgroundPaint::new(&quad.background, &quad.bounds, whole, strips);
     if has_border {
         Frame::new(quad, shape).draw(&mut paint, canvas, area);
     } else {
@@ -70,7 +72,7 @@ impl Frame {
         }
     }
 
-    fn draw(&self, paint: &mut BackgroundPaint, canvas: &mut Canvas<'_>, area: DamageRegion) {
+    fn draw(&self, paint: &mut BackgroundPaint<'_>, canvas: &mut Canvas<'_>, area: DamageRegion) {
         let plain = self.shape.plain_rows(&area);
         for y in area.top..plain.start {
             self.draw_row(paint, canvas, &area, y);
@@ -90,7 +92,7 @@ impl Frame {
 
     fn draw_row(
         &self,
-        paint: &mut BackgroundPaint,
+        paint: &mut BackgroundPaint<'_>,
         canvas: &mut Canvas<'_>,
         area: &DamageRegion,
         y: i32,
@@ -124,7 +126,7 @@ impl Frame {
     }
 
     /// The color of pixels that are all covered alike, if the background has only one.
-    fn wash(&self, cover: Cover, paint: &BackgroundPaint) -> Option<Wash> {
+    fn wash(&self, cover: Cover, paint: &BackgroundPaint<'_>) -> Option<Wash> {
         let border = cover.border * self.color[3];
         let background = match paint {
             BackgroundPaint::Solid { color, .. } => *color,
@@ -146,7 +148,7 @@ impl Frame {
     /// Draws pixels from column `x` on.
     fn blend(
         &self,
-        paint: &mut BackgroundPaint,
+        paint: &mut BackgroundPaint<'_>,
         canvas: &mut Canvas<'_>,
         x: i32,
         y: i32,
