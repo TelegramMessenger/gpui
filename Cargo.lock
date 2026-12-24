@@ -2484,6 +2484,7 @@ dependencies = [
  "rand 0.9.5",
  "raw-window-handle",
  "serde_json",
+ "skrifa 0.50.0",
  "smallvec",
  "unicode-bidi",
  "unicode-properties",

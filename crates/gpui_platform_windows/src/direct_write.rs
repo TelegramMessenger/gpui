@@ -1,4 +1,6 @@
+mod simple_lines;
 mod simple_text;
+mod word_rules;
 
 use std::{
     borrow::Cow,
@@ -35,6 +37,7 @@ use windows::{
 use windows_numerics::Vector2;
 
 use gpui::*;
+use simple_lines::{DrawnGlyph, SimpleLines};
 
 pub(crate) struct FontRenderingParams {
     gamma_ratios: [f32; 4],
@@ -117,6 +120,7 @@ struct DirectWriteComponents {
     factory: IDWriteFactory5,
     in_memory_loader: IDWriteInMemoryFontFileLoader,
     builder: IDWriteFontSetBuilder1,
+    text_analyzer: IDWriteTextAnalyzer1,
     text_renderer: TextRendererWrapper,
     system_ui_font_name: SharedString,
     system_subpixel_rendering: bool,
@@ -147,6 +151,9 @@ struct DirectWriteState {
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
     simple_text_needs_no_typography: FxHashMap<FontId, bool>,
+    simple_lines: SimpleLines,
+    /// The glyphs of a text layout, if the cache of simple lines asks for them.
+    drawn_glyphs: Option<Vec<DrawnGlyph>>,
     run_order_scratch: Vec<(f32, usize)>,
     index_converter: StringIndexConverter,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
@@ -161,6 +168,8 @@ impl DirectWriteTextSystem {
         let in_memory_loader = unsafe { factory.CreateInMemoryFontFileLoader()? };
         unsafe { factory.RegisterFontFileLoader(&in_memory_loader)? };
         let builder = unsafe { factory.CreateFontSetBuilder()? };
+        // SAFETY: The factory is a live COM object.
+        let text_analyzer = unsafe { factory.CreateTextAnalyzer()? }.cast()?;
         let mut locale = [0u16; LOCALE_NAME_MAX_LENGTH as usize];
         unsafe { GetUserDefaultLocaleName(&mut locale) };
         let locale = HSTRING::from_wide(&locale);
@@ -173,6 +182,7 @@ impl DirectWriteTextSystem {
             factory,
             in_memory_loader,
             builder,
+            text_analyzer,
             text_renderer,
             system_ui_font_name,
             system_subpixel_rendering,
@@ -207,6 +217,8 @@ impl DirectWriteTextSystem {
                 layout_line_scratch: Vec::new(),
                 glyph_utf16_starts_scratch: Vec::new(),
                 simple_text_needs_no_typography: FxHashMap::default(),
+                simple_lines: SimpleLines::default(),
+                drawn_glyphs: None,
                 run_order_scratch: Vec::new(),
                 index_converter: StringIndexConverter::default(),
                 missing_glyph_sink: None,
@@ -803,6 +815,11 @@ impl DirectWriteState {
         } else {
             None
         };
+        if let Some(layout) =
+            self.layout_simple_line(components, text, font_size, font_runs, tab_interval)?
+        {
+            return Ok(layout);
+        }
         if !text.contains(is_line_separator) {
             return self.layout_line_without_separators(
                 components,
@@ -2134,6 +2151,21 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             } else {
                 glyphs.collect()
             };
+            if let Some(drawn) = &mut context.text_system.drawn_glyphs {
+                drawn.extend(glyphs.iter().enumerate().map(|(position, glyph)| {
+                    let offset =
+                        glyph_offsets.map_or_else(Default::default, |offsets| offsets[position]);
+                    DrawnGlyph {
+                        font_id,
+                        id: glyph.id,
+                        index: glyph.index,
+                        is_emoji: glyph.is_emoji,
+                        advance: glyph_advances[position],
+                        advance_offset: offset.advanceOffset,
+                        ascender_offset: offset.ascenderOffset,
+                    }
+                }));
+            }
             let mut space = 0;
             if glyphs.iter().any(|glyph| glyph.is_emoji) {
                 // SAFETY: Both pointers are to one value, as the count says.

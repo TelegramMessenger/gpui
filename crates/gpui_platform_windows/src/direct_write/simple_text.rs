@@ -20,7 +20,7 @@ impl DirectWriteState {
                 .all(|run| self.simple_text_needs_no_typography(run.font_id))
     }
 
-    fn simple_text_needs_no_typography(&mut self, font_id: FontId) -> bool {
+    pub(super) fn simple_text_needs_no_typography(&mut self, font_id: FontId) -> bool {
         let font = &self.fonts[font_id.0];
         *self
             .simple_text_needs_no_typography
