@@ -951,6 +951,11 @@ impl WgpuRenderer {
         let (surface, new_context) = match existing_instance {
             Some(instance) => (create_surface(&instance, raw_window_handle)?, None),
             None => {
+                // Loading a driver takes memory even if its adapter is rejected afterwards.
+                anyhow::ensure!(
+                    !(reject_software && WgpuContext::has_only_software()),
+                    "This machine has no GPU"
+                );
                 let (surface, context) = WgpuContext::new_with_surface(
                     window,
                     |instance| create_surface(instance, raw_window_handle),
@@ -4725,6 +4730,47 @@ mod tests {
     };
     #[cfg(not(target_family = "wasm"))]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+
+    /// The window doesn't exist, so a driver that gets it fails with another error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_driver_sees_the_window_if_only_software_can_draw_it() {
+        use raw_window_handle::{
+            DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
+            XcbDisplayHandle, XcbWindowHandle,
+        };
+
+        #[derive(Clone, Debug)]
+        struct NoWindow;
+        impl HasWindowHandle for NoWindow {
+            fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+                let handle = XcbWindowHandle::new(std::num::NonZeroU32::MIN);
+                Ok(unsafe { WindowHandle::borrow_raw(handle.into()) })
+            }
+        }
+        impl HasDisplayHandle for NoWindow {
+            fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+                Ok(unsafe { DisplayHandle::borrow_raw(XcbDisplayHandle::new(None, 0).into()) })
+            }
+        }
+
+        let chosen = std::env::var_os("GPUI_DEVICE_ID").is_some();
+        if chosen || crate::vulkan_driver_filter().is_none() {
+            return;
+        }
+        let config = WgpuSurfaceConfig {
+            size: Size {
+                width: DevicePixels(1),
+                height: DevicePixels(1),
+            },
+            transparent: false,
+            preferred_present_mode: None,
+        };
+        let created =
+            WgpuRenderer::new_rejecting_software(GpuContext::default(), &NoWindow, config, None);
+        let error = created.err().expect("there is no GPU").to_string();
+        assert_eq!(error, "This machine has no GPU");
+    }
 
     #[test]
     fn compacted_batches_preserve_order_across_visibility_blocks() {

@@ -6,10 +6,10 @@ use anyhow::Context as _;
 #[cfg(not(target_family = "wasm"))]
 use gpui_util::ResultExt;
 use parking_lot::Mutex;
-#[cfg(not(target_family = "wasm"))]
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_family = "wasm"))]
+use std::{ffi::OsString, path::Path};
 use wgpu::TextureFormat;
 
 #[derive(Clone)]
@@ -345,6 +345,15 @@ impl WgpuContext {
             errors,
             pipelines: SharedPipelines::default(),
         }
+    }
+
+    /// Whether a search for a GPU would only load drivers that draw on the processor.
+    ///
+    /// `false` if the environment chooses a driver or a device, because that can be a GPU
+    /// that has no device files here.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn has_only_software() -> bool {
+        Self::device_id_filter().is_none() && vulkan_driver_filter().is_some()
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -1005,17 +1014,17 @@ fn headless_vulkan_precedes_gl(info: &wgpu::AdapterInfo) -> bool {
 /// installed, and keeps all of them for as long as the instance exists.
 ///
 /// `None` when the machine may have a GPU, or when the environment already chooses drivers.
-/// Programs that inherit the variable run on the same machine, so they need those drivers as
-/// little.
+/// Setting the variable to this value isn't such a choice. Programs that inherit it run on the
+/// same machine, so they need those drivers as little.
 #[cfg(not(target_family = "wasm"))]
 pub fn vulkan_driver_filter() -> Option<(&'static str, &'static str)> {
-    driver_filter(Path::new("/"), |name| std::env::var_os(name).is_some())
+    driver_filter(Path::new("/"), |name| std::env::var_os(name))
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn driver_filter(
     root: &Path,
-    is_set: impl Fn(&str) -> bool,
+    value: impl Fn(&str) -> Option<OsString>,
 ) -> Option<(&'static str, &'static str)> {
     const FILTER: &str = "VK_LOADER_DRIVERS_DISABLE";
     const CHOICES: [&str; 5] = [
@@ -1031,7 +1040,9 @@ fn driver_filter(
     const DRIVERS: &str = "asahi_icd*,broadcom_icd*,dzn_icd*,freedreno_icd*,\
         gfxstream_vk_icd*,intel_hasvk_icd*,intel_icd*,nouveau_icd*,panfrost_icd*,\
         powervr_mesa_icd*,radeon_icd*,virtio_icd*";
-    let is_chosen = CHOICES.iter().any(|name| is_set(name));
+    let is_chosen = CHOICES
+        .iter()
+        .any(|name| value(name).is_some_and(|value| *name != FILTER || value != DRIVERS));
     (!is_chosen && !may_have_gpu(root)).then_some((FILTER, DRIVERS))
 }
 
@@ -1039,6 +1050,7 @@ fn driver_filter(
 ///
 /// The drivers in the Linux kernel create a DRM render node for every GPU. Drivers that
 /// vendors ship themselves, and the one for GPUs of a Windows host, create other devices.
+/// NVIDIA's driver may do so only when a program first uses it, so its card counts as well.
 #[cfg(not(target_family = "wasm"))]
 fn may_have_gpu(root: &Path) -> bool {
     const OTHER_DEVICES: [&str; 7] = [
@@ -1056,14 +1068,35 @@ fn may_have_gpu(root: &Path) -> bool {
     }
     // A sandbox can hide either directory.
     let nodes = ["dev/dri", "sys/class/drm"].map(|directory| root.join(directory).read_dir());
-    nodes.into_iter().any(|nodes| match nodes {
+    let has_render_node = nodes.into_iter().any(|nodes| match nodes {
         Ok(nodes) => nodes.flatten().any(|node| {
             let name = node.file_name();
             name.to_string_lossy().starts_with("renderD")
                 && !is_virtio_without_3d(&root.join("sys/class/drm").join(name).join("device"))
         }),
         Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-    })
+    });
+    has_render_node || has_nvidia_gpu(root)
+}
+
+/// Whether NVIDIA's kernel module is loaded, or a display controller of NVIDIA is on the PCI bus.
+/// A file that exists but can't be read counts as a sign of one.
+#[cfg(not(target_family = "wasm"))]
+fn has_nvidia_gpu(root: &Path) -> bool {
+    let possible = |found: std::io::Result<bool>| {
+        found.unwrap_or_else(|error| error.kind() != std::io::ErrorKind::NotFound)
+    };
+    let starts_with = |file: &Path, prefix| {
+        possible(std::fs::read_to_string(file).map(|value| value.starts_with(prefix)))
+    };
+    let cards = root.join("sys/bus/pci/devices").read_dir();
+    possible(root.join("proc/driver/nvidia").try_exists())
+        || possible(cards.map(|cards| {
+            cards.flatten().map(|card| card.path()).any(|card| {
+                starts_with(&card.join("vendor"), "0x10de")
+                    && starts_with(&card.join("class"), "0x03")
+            })
+        }))
 }
 
 /// Whether `device` holds the virtio GPU of a virtual machine whose host doesn't render for
@@ -1346,6 +1379,23 @@ mod tests {
         assert!(check(&[hidden_render]));
         assert!(check(&[("dev/nvidiactl", "")]));
         assert!(check(&[("dev/dxg", "")]));
+        assert!(check(&[card, ("dev/dri/card1", ""), other_render]));
+
+        let pci = |vendor, class| {
+            check(&[
+                card,
+                ("sys/bus/pci/devices/0000:01:00.0/vendor", vendor),
+                ("sys/bus/pci/devices/0000:01:00.0/class", class),
+            ])
+        };
+        assert!(check(&[("proc/driver/nvidia/version", "")]));
+        assert!(pci("0x10de\n", "0x030000\n"));
+        assert!(pci("0x10de\n", "0x030200\n"));
+        assert!(!pci("0x10de\n", "0x040300\n"));
+        assert!(!pci("0x1234\n", "0x030000\n"));
+        // Neither can be read as the directory that it should be.
+        assert!(check(&[("sys/bus/pci/devices", "")]));
+        assert!(check(&[("proc/driver", "")]));
 
         assert!(!check(&[card, render, (virtio, "0100000000\n")]));
         assert!(check(&[card, render, (virtio, "1100000000\n")]));
@@ -1356,7 +1406,8 @@ mod tests {
     #[test]
     fn gpu_drivers_are_skipped_without_a_gpu() {
         let root = std::env::temp_dir().join(format!("gpui-driver-filter-{}", std::process::id()));
-        let (_, drivers) = super::driver_filter(&root, |_| false).unwrap();
+        let filter = super::driver_filter(&root, |_| None);
+        let (_, drivers) = filter.unwrap();
         assert!(drivers.split(',').count() <= 16);
         let is_skipped = |manifest: &str| {
             let mut prefixes = drivers
@@ -1370,11 +1421,24 @@ mod tests {
         assert!(!is_skipped("vk_swiftshader_icd.json"));
         assert!(!is_skipped("nvidia_icd.json"));
 
-        for choice in ["VK_LOADER_DRIVERS_DISABLE", "VK_DRIVER_FILES"] {
-            assert_eq!(super::driver_filter(&root, |name| name == choice), None);
+        for choice in [
+            "VK_LOADER_DRIVERS_DISABLE",
+            "VK_LOADER_DRIVERS_SELECT",
+            "VK_DRIVER_FILES",
+            "VK_ICD_FILENAMES",
+            "VK_ADD_DRIVER_FILES",
+        ] {
+            let chosen = |name: &str| (name == choice).then(|| "virtio_icd*".into());
+            assert_eq!(super::driver_filter(&root, chosen), None);
         }
+        let set_by_gpui = |name: &str| {
+            let (variable, drivers) = filter.unwrap();
+            (name == variable).then(|| drivers.into())
+        };
+        assert_eq!(super::driver_filter(&root, set_by_gpui), filter);
+
         std::fs::create_dir_all(root.join("dev/dri/renderD128")).unwrap();
-        let with_gpu = super::driver_filter(&root, |_| false);
+        let with_gpu = super::driver_filter(&root, |_| None);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(with_gpu, None);
     }
