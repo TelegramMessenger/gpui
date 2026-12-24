@@ -280,8 +280,8 @@ pub(crate) struct X11ClientState {
     pub(super) capslock: Capslock,
     // TODO: Can the other updates to `modifiers` be removed so that this is unnecessary?
     // capslock logic was done analog to modifiers
-    last_modifiers_changed_event: Modifiers,
-    last_capslock_changed_event: Capslock,
+    /// The modifiers that the focused window last heard of.
+    reported_modifiers: Option<(Modifiers, Capslock)>,
 
     pub(crate) compose_state: Option<xkbc::compose::State>,
     compose_loader: Option<ComposeLoader>,
@@ -352,6 +352,7 @@ impl X11ClientStatePtr {
         let had_focus = state.keyboard_focused_window == Some(x_window);
         if had_focus {
             state.keyboard_focused_window = None;
+            state.reported_modifiers = None;
             // The next focused window must not continue the composition of this one.
             state.reset_compose();
         }
@@ -669,8 +670,7 @@ impl X11Connection {
                 },
                 modifiers: Modifiers::default(),
                 capslock: Capslock::default(),
-                last_modifiers_changed_event: Modifiers::default(),
-                last_capslock_changed_event: Capslock::default(),
+                reported_modifiers: None,
                 loop_handle: handle.clone(),
                 common,
                 click: ClickState::default(),
@@ -1762,8 +1762,21 @@ impl X11Client {
                 state.reset_compose();
                 state.restore_cursor_after_hide();
                 let composing = state.composing;
+                state.modifiers = Modifiers::default();
+                let reported_modifiers = state.reported_modifiers.take();
                 drop(state);
                 window.set_active(false);
+                // The releases go to another window. A window behind a dialog may have missed one
+                // before. An app can close the window as soon as it is inactive.
+                if let Some((modifiers, capslock)) = reported_modifiers
+                    && (modifiers != Modifiers::default() || window.is_blocked())
+                    && self.get_window(event.event).is_some()
+                {
+                    window.handle_input(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                        modifiers: Modifiers::default(),
+                        capslock,
+                    }));
+                }
                 self.reset_ime();
                 // Not every input method sends the composed text when it is reset. An accent of our
                 // own compose state goes.
@@ -2205,8 +2218,16 @@ impl X11Client {
         state.mouse_focused_window = None;
         state.pointer_grabbed = None;
         let pressed_button = pressed_button_from_mask(event.buttons[0]);
-        let modifiers = modifiers_from_xinput_info(event.mods);
-        state.modifiers = modifiers;
+        let focused_window = state.keyboard_focused_window;
+        let modifiers = if focused_window == Some(x_window) {
+            modifiers_from_xinput_info(event.mods)
+        } else {
+            // Another window hears when they are released.
+            Modifiers::default()
+        };
+        if focused_window.is_none_or(|focused| focused == x_window) {
+            state.modifiers = modifiers;
+        }
         drop(state);
 
         let window = self.get_window(x_window)?;
@@ -2395,15 +2416,12 @@ impl X11Client {
         let window = state.keyboard_focused_window?;
         let modifiers = modifiers_from_xkb(&state.xkb);
         let capslock = capslock_from_xkb(&state.xkb);
-        if state.last_modifiers_changed_event == modifiers
-            && state.last_capslock_changed_event == capslock
-        {
+        let last_report = state.reported_modifiers.replace((modifiers, capslock));
+        if last_report == Some((modifiers, capslock)) {
             return None;
         }
         state.modifiers = modifiers;
-        state.last_modifiers_changed_event = modifiers;
         state.capslock = capslock;
-        state.last_capslock_changed_event = capslock;
         drop(state);
 
         self.get_window(window)?

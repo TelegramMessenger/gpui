@@ -10,8 +10,8 @@
 //! receives the keys that no view used, as AppKit passes them back up.
 
 use super::{
-    MacWindowState, convert_mouse_position, discard_marked_text, report_modifiers,
-    window_state_if_set, with_input_handler,
+    MacWindowState, convert_mouse_position, discard_marked_text, name_release_like_press,
+    report_modifiers, window_state_if_set, with_input_handler,
 };
 use crate::events::platform_input_from_native;
 use gpui::{
@@ -878,7 +878,8 @@ extern "C" fn send_event(this: &AnyObject, _: Sel, event: *mut AnyObject) {
                 taken.len() != count
             });
             if was_taken {
-                if let Some(key_up) = platform_input_from_native(event, None) {
+                if let Some(mut key_up) = platform_input_from_native(event, None) {
+                    name_release_like_press(key_code, &mut key_up);
                     pass_input_to_gpui(&window_state, key_up);
                 }
                 return;
@@ -1164,7 +1165,9 @@ unsafe fn key_down_for_native_view(
         lock.native_views.containing(first_responder)?;
         let window_height = lock.content_size().height;
         drop(lock);
-        match platform_input_from_native(event, Some(window_height))? {
+        let mut input = platform_input_from_native(event, Some(window_height))?;
+        name_release_like_press(msg_send![event, keyCode], &mut input);
+        match input {
             PlatformInput::KeyDown(key_down) => Some(key_down),
             _ => None,
         }
@@ -1411,14 +1414,19 @@ extern "C" fn become_first_responder(this: &AnyObject, _: Sel) -> Bool {
         let Some(lock) = window_state.try_lock() else {
             return accepted;
         };
-        if !accepted.as_bool() || lock.native_views.views.is_empty() {
+        if !accepted.as_bool() {
+            return accepted;
+        }
+        let has_native_views = !lock.native_views.views.is_empty();
+        let executor = lock.foreground_executor.clone();
+        drop(lock);
+        // The keyboard can come from the last native view, which the window no longer lists.
+        update_accessibility_focus(&window_state, true);
+        if !has_native_views {
             return accepted;
         }
         // A native first responder consumes modifier changes, so GPUI may have missed
         // some. GPUI can be in the middle of an update here, so report them afterwards.
-        let executor = lock.foreground_executor.clone();
-        drop(lock);
-        update_accessibility_focus(&window_state, true);
         executor
             .spawn(async move { report_modifiers(&window_state) })
             .detach();

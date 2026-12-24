@@ -28,6 +28,8 @@ pub(super) struct TestWindowState {
     bounds: Bounds<Pixels>,
     handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
+    #[cfg(test)]
+    requested_display_id: Option<DisplayId>,
     title: Option<String>,
     #[cfg(target_os = "macos")]
     edited: bool,
@@ -169,6 +171,8 @@ impl TestWindow {
             last_a11y_tree_nodes: 0,
             bounds: params.window_bounds.get_bounds(),
             display,
+            #[cfg(test)]
+            requested_display_id: params.display_id,
             platform,
             handle,
             sprite_atlas,

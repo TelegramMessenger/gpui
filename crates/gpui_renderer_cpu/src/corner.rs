@@ -187,7 +187,8 @@ impl CornerShape {
             circular_corner_distance(from_middle, radius)
         };
         let whole = (0.5 - outer).clamp(0.0, 1.0);
-        if !self.has_border {
+        // The edge of a corner between two sides without a border is soft too.
+        if !self.has_border || border == [inner_edge(0.0); 2] {
             return Cover { whole, border: 0.0 };
         }
         let radii = border.map(|width| radius - width);

@@ -47,7 +47,7 @@ use crate::messages::{
     WM_GPUI_START_WINDOW_DRAG,
 };
 use crate::platform::WindowsPlatformInner;
-use crate::saved_bounds::display_for_saved_bounds;
+use crate::saved_bounds::displays_for_saved_bounds;
 use crate::system_settings::WindowsSystemSettings;
 use crate::util::{
     configure_dwm_dark_mode, get_window_long, logical_point, null_terminated, set_window_long,
@@ -830,6 +830,18 @@ impl WindowsWindowInner {
             }
     }
 
+    /// The window that gets the focus for this one: itself, or the dialog that blocks it.
+    pub(crate) fn focus_target(&self) -> Option<HWND> {
+        if self.can_activate() {
+            return Some(self.hwnd);
+        }
+        // SAFETY: IsWindowVisible inspects the registered HWND on the UI thread.
+        if !self.is_registered() || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            return None;
+        }
+        self.resources.registry.blocking_dialog(self.hwnd)
+    }
+
     pub(crate) fn activate(self: &Rc<Self>, activation: Activation) {
         let this = self.clone();
         self.resources
@@ -839,21 +851,28 @@ impl WindowsWindowInner {
                     Activation::Window => this.show_initially(),
                     Activation::Application => {}
                 }
-                if !this.can_activate() {
+                if this.focus_target().is_none() {
                     return;
                 }
-                // SAFETY: The target is registered on this UI thread. Restoring can
-                // re-enter window procedures, so recheck it before requesting focus.
+                // SAFETY: The window is registered on this UI thread. Restoring can
+                // re-enter window procedures, so look for the target again before
+                // requesting focus.
                 unsafe {
                     if IsIconic(this.hwnd).as_bool() {
                         this.show_window(SW_RESTORE);
-                        if !this.can_activate() {
-                            return;
-                        }
                     }
-                    // Windows may deny activation. A launcher forwarding an open
-                    // request can grant permission with AllowSetForegroundWindow.
-                    let _ = SetForegroundWindow(this.hwnd);
+                    // The user can minimize a dialog of the app, too.
+                    let registry = &this.resources.registry;
+                    if let Some(dialog) = this.focus_target().and_then(|hwnd| registry.get(hwnd))
+                        && IsIconic(dialog.hwnd).as_bool()
+                    {
+                        dialog.show_window(SW_RESTORE);
+                    }
+                    if let Some(target) = this.focus_target() {
+                        // Windows may deny activation. A launcher forwarding an open
+                        // request can grant permission with AllowSetForegroundWindow.
+                        let _ = SetForegroundWindow(target);
+                    }
                 }
             })
             .detach();
@@ -1055,17 +1074,17 @@ impl WindowResources {
         }
 
         let hinstance = get_module_handle();
-        let target = params
-            .display_id
-            .and_then(WindowsDisplay::new)
-            .or_else(WindowsDisplay::primary_monitor)
-            .context("failed to find any monitor")?;
         let appearance = self
             .platform
             .upgrade()
             .context("platform closed")?
             .window_appearance();
-        let (display, requested_frame) = restore_bounds(target, params.window_bounds);
+        let named = params.display_id.and_then(WindowsDisplay::new);
+        let primary = WindowsDisplay::primary_monitor()
+            .or(named)
+            .context("failed to find any monitor")?;
+        let (target, display, requested_frame) =
+            restore_bounds(named, primary, params.window_bounds);
         let border_offset =
             WindowBorderOffset::new(dwstyle, dwexstyle, display.dpi(), hide_title_bar)?;
         // The visible border can only be measured once the HWND exists, so start
@@ -2602,34 +2621,42 @@ fn rect_bounds(rect: RECT) -> Bounds<DevicePixels> {
     )
 }
 
-/// The display ID locates the maximized or fullscreen HWND, not necessarily
-/// its restore frame. It is the primary display's if the app named none. Logical
-/// coordinates can overlap at different scales; prefer the target display, then
-/// the first matching monitor in enumeration order.
+/// Returns the display that a window covers if it opens maximized or fullscreen, and its restore
+/// frame with the display that one is on.
+///
+/// Logical coordinates can overlap at different scales; prefer the display that the app named, or
+/// the primary one if it named none, then the first matching monitor in enumeration order.
 fn restore_bounds(
-    target: WindowsDisplay,
+    named: Option<WindowsDisplay>,
+    primary: WindowsDisplay,
     bounds: WindowBounds,
-) -> (WindowsDisplay, Bounds<DevicePixels>) {
+) -> (WindowsDisplay, WindowsDisplay, Bounds<DevicePixels>) {
     let requested = bounds.get_bounds();
     let display_for_monitor =
         |monitor| WindowsDisplay::new(WindowsDisplay::display_id_for_monitor(monitor));
-    if let Some(display) = display_for_saved_bounds(
-        target.handle,
-        WindowsDisplay::primary_monitor().map_or(target.handle, |display| display.handle),
+    let (covers, shown_on) = displays_for_saved_bounds(
+        named.map(|display| display.handle),
+        primary.handle,
         available_monitors(),
         matches!(bounds, WindowBounds::Windowed(_)),
         |monitor| {
             display_for_monitor(monitor)
                 .is_some_and(|display| display.check_given_bounds(requested))
         },
-    )
-    .and_then(display_for_monitor)
-    {
-        return (display, requested.to_device_pixels(display.scale_factor()));
+    );
+    if let Some(display) = shown_on.and_then(display_for_monitor) {
+        let target = display_for_monitor(covers).unwrap_or(display);
+        let frame = requested.to_device_pixels(display.scale_factor());
+        return (target, display, frame);
     }
+    let target = named.unwrap_or(primary);
     let work = target.visible_bounds();
     let fallback = Bounds::centered_at(work.center(), DEFAULT_WINDOW_SIZE.min(&work.size));
-    (target, fallback.to_device_pixels(target.scale_factor()))
+    (
+        target,
+        target,
+        fallback.to_device_pixels(target.scale_factor()),
+    )
 }
 
 fn system_backdrop(
@@ -4126,7 +4153,7 @@ pub(crate) mod tests {
         )?
     }
 
-    async fn open_on_private_desktop(
+    async fn open_hidden(
         cx: &mut gpui::AsyncWindowContext,
         kind: gpui::WindowKind,
     ) -> anyhow::Result<super::HWND> {
@@ -4138,12 +4165,277 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let handle = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
-        let hwnd = handle.update(cx, |_, window, _| window_hwnd(window))?;
+        handle.update(cx, |_, window, _| window_hwnd(window))
+    }
+
+    async fn open_on_private_desktop(
+        cx: &mut gpui::AsyncWindowContext,
+        kind: gpui::WindowKind,
+    ) -> anyhow::Result<super::HWND> {
+        let hwnd = open_hidden(cx, kind).await?;
         // SAFETY: Show only the test's own HWND on a private desktop.
         unsafe {
             let _ = super::ShowWindow(hwnd, super::SW_SHOWNA);
         }
         Ok(hwnd)
+    }
+
+    /// Disables the owner and opens a window on it that GPUI doesn't know, as a file dialog or a
+    /// message box does. The dialog shows a tooltip.
+    fn open_native_dialog(owner: super::HWND) -> windows_core::Result<super::HWND> {
+        use super::{
+            CreateWindowExW, EnableWindow, SetActiveWindow, WS_CAPTION, WS_EX_NOACTIVATE,
+            WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        let create = |ex_style, style, owner| {
+            let (class, title) = (w!("STATIC"), w!("native"));
+            let style = style | WS_POPUP | WS_VISIBLE;
+            let (width, height) = (200, 100);
+            // SAFETY: The class is a system class and the owner is live on this thread.
+            unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    class,
+                    title,
+                    style,
+                    0,
+                    0,
+                    width,
+                    height,
+                    Some(owner),
+                    None,
+                    None,
+                    None,
+                )
+            }
+        };
+        // SAFETY: Both windows are live on this thread.
+        unsafe {
+            let _ = EnableWindow(owner, false);
+            let dialog = create(Default::default(), WS_CAPTION, owner)?;
+            create(WS_EX_NOACTIVATE | WS_EX_TOPMOST, Default::default(), dialog)?;
+            let _ = SetActiveWindow(dialog);
+            Ok(dialog)
+        }
+    }
+
+    fn close_native_dialog(dialog: super::HWND, owner: super::HWND) -> windows_core::Result<()> {
+        // SAFETY: Both windows are live on this thread. The tooltip goes with the dialog.
+        unsafe {
+            let _ = super::EnableWindow(owner, true);
+            super::DestroyWindow(dialog)
+        }
+    }
+
+    #[test]
+    fn activation_brings_back_a_minimized_window_with_its_dialog() -> anyhow::Result<()> {
+        use super::{
+            DestroyWindow, GetActiveWindow, IsWindowEnabled, IsWindowVisible, SW_SHOWMINNOACTIVE,
+            SW_SHOWNA, SetActiveWindow, ShowWindow,
+        };
+        use gpui::{WindowBounds, WindowKind};
+
+        let _desktop = private_desktop()?;
+        inspect_window(WindowBounds::Windowed, None, async move |cx, owner, _| {
+            // Use up the first show.
+            update_and_wait(cx, |window| window.activate_window()).await;
+            minimized_after_pending_shows(owner);
+            // Such as a notification, which stays when the owner is minimized.
+            open_on_private_desktop(cx, WindowKind::PopUp).await?;
+            for native in [false, true] {
+                // SAFETY: The owner belongs to this thread on a private desktop.
+                unsafe {
+                    let _ = ShowWindow(owner, SW_SHOWNA);
+                    let _ = SetActiveWindow(owner);
+                }
+                let dialog = if native {
+                    open_native_dialog(owner)?
+                } else {
+                    open_on_private_desktop(cx, WindowKind::Dialog).await?
+                };
+                for whole_app in [false, true] {
+                    // SAFETY: Both HWNDs are live on this thread.
+                    unsafe {
+                        let _ = ShowWindow(owner, SW_SHOWMINNOACTIVE);
+                    }
+                    anyhow::ensure!(minimized_after_pending_shows(owner));
+                    // SAFETY: Both HWNDs are live on this thread.
+                    unsafe {
+                        anyhow::ensure!(!IsWindowEnabled(owner).as_bool());
+                        anyhow::ensure!(!IsWindowVisible(dialog).as_bool());
+                    }
+                    cx.update(|window, cx| {
+                        if whole_app {
+                            cx.activate(true);
+                        } else {
+                            window.activate_window();
+                        }
+                    })?;
+                    cx.foreground_executor().spawn(async {}).await;
+                    let case = format!("native dialog: {native}, whole app: {whole_app}");
+                    anyhow::ensure!(!minimized_after_pending_shows(owner), "{case}");
+                    // SAFETY: Both HWNDs are live on this thread.
+                    unsafe {
+                        anyhow::ensure!(IsWindowVisible(dialog).as_bool(), "{case}");
+                        anyhow::ensure!(!IsWindowEnabled(owner).as_bool(), "{case}");
+                        anyhow::ensure!(GetActiveWindow() == dialog, "{case}");
+                    }
+                }
+                if native {
+                    close_native_dialog(dialog, owner)?;
+                    continue;
+                }
+                // A dialog of the app has a button to minimize it.
+                // SAFETY: The dialog is live on this thread.
+                unsafe {
+                    let _ = ShowWindow(dialog, SW_SHOWMINNOACTIVE);
+                }
+                anyhow::ensure!(minimized_after_pending_shows(dialog));
+                cx.update(|window, _| window.activate_window())?;
+                cx.foreground_executor().spawn(async {}).await;
+                anyhow::ensure!(!minimized_after_pending_shows(dialog));
+                // SAFETY: The dialog is live on this thread.
+                unsafe {
+                    anyhow::ensure!(GetActiveWindow() == dialog, "after it was minimized");
+                    DestroyWindow(dialog)?;
+                }
+            }
+            Ok(())
+        })?
+    }
+
+    #[test]
+    fn a_window_finds_its_own_native_dialog() -> anyhow::Result<()> {
+        use super::{
+            DestroyWindow, GetActiveWindow, SW_SHOWMINNOACTIVE, SW_SHOWNA, SetActiveWindow,
+            ShowWindow,
+        };
+        use gpui::{WindowBounds, WindowKind};
+
+        let _desktop = private_desktop()?;
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, main, _| {
+                // SAFETY: The window belongs to this thread on a private desktop.
+                unsafe {
+                    let _ = ShowWindow(main, SW_SHOWNA);
+                    let _ = SetActiveWindow(main);
+                }
+                let settings = open_on_private_desktop(cx, WindowKind::Floating).await?;
+                let dialog = open_native_dialog(settings)?;
+                // The user can go back to the main window, which the dialog doesn't block.
+                // SAFETY: The window is live on this thread.
+                unsafe {
+                    let _ = SetActiveWindow(main);
+                }
+                let settings_window = platform.window_for_test(settings).unwrap();
+                settings_window.activate(super::Activation::Window);
+                cx.foreground_executor().spawn(async {}).await;
+                // SAFETY: GetActiveWindow only queries the state of this thread.
+                anyhow::ensure!(unsafe { GetActiveWindow() } == dialog);
+                close_native_dialog(dialog, settings)?;
+
+                // The settings aren't the dialog of the main window, even if they are in front.
+                let dialog = open_native_dialog(main)?;
+                for minimized in [false, true] {
+                    // SAFETY: Both windows are live on this thread.
+                    unsafe {
+                        let _ = SetActiveWindow(settings);
+                        if minimized {
+                            let _ = ShowWindow(main, SW_SHOWMINNOACTIVE);
+                        }
+                    }
+                    anyhow::ensure!(minimized_after_pending_shows(main) == minimized);
+                    let main_window = platform.window_for_test(main).unwrap();
+                    main_window.activate(super::Activation::Window);
+                    cx.foreground_executor().spawn(async {}).await;
+                    anyhow::ensure!(!minimized_after_pending_shows(main));
+                    // SAFETY: GetActiveWindow only queries the state of this thread.
+                    let active = unsafe { GetActiveWindow() };
+                    anyhow::ensure!(active == dialog, "minimized: {minimized}");
+                }
+                close_native_dialog(dialog, main)?;
+
+                // Another dialog that closes doesn't take the focus from the native one.
+                // SAFETY: The window is live on this thread.
+                unsafe {
+                    let _ = SetActiveWindow(main);
+                }
+                let first = open_on_private_desktop(cx, WindowKind::Dialog).await?;
+                let second = open_on_private_desktop(cx, WindowKind::Dialog).await?;
+                let dialog = open_native_dialog(second)?;
+                // SAFETY: Each window is destroyed once, on its own thread.
+                unsafe {
+                    DestroyWindow(first)?;
+                    anyhow::ensure!(GetActiveWindow() == dialog, "after the first one closed");
+                    close_native_dialog(dialog, second)?;
+                    DestroyWindow(second)?;
+                }
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn activation_finds_the_dialog_in_front() -> anyhow::Result<()> {
+        use super::{GetActiveWindow, SW_SHOWMINNOACTIVE, SW_SHOWNA, SetActiveWindow, ShowWindow};
+        use gpui::{WindowBounds, WindowKind};
+
+        let _desktop = private_desktop()?;
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, main, _| {
+                let other = open_on_private_desktop(cx, WindowKind::Normal).await?;
+                // SAFETY: The window belongs to this thread on a private desktop.
+                unsafe {
+                    let _ = ShowWindow(main, SW_SHOWNA);
+                    let _ = SetActiveWindow(main);
+                }
+                // The app shows this dialog later.
+                open_hidden(cx, WindowKind::Dialog).await?;
+                let main_window = platform.window_for_test(main).unwrap();
+                let target = main_window.resources.registry.activation_target(None);
+                anyhow::ensure!(target.map(|window| window.hwnd) == Some(other));
+
+                // The main window stays active, so it owns both dialogs.
+                open_on_private_desktop(cx, WindowKind::Dialog).await?;
+                let front = open_on_private_desktop(cx, WindowKind::Dialog).await?;
+                // SAFETY: The window is live on this thread.
+                unsafe {
+                    let _ = SetActiveWindow(front);
+                }
+                main_window.activate(super::Activation::Window);
+                cx.foreground_executor().spawn(async {}).await;
+                // SAFETY: GetActiveWindow only queries the state of this thread.
+                anyhow::ensure!(unsafe { GetActiveWindow() } == front);
+
+                // While the main window is minimized, the dialogs that it shows are hidden, too.
+                // SAFETY: The window is live on this thread.
+                unsafe {
+                    let _ = SetActiveWindow(main);
+                }
+                open_hidden(cx, WindowKind::Dialog).await?;
+                // SAFETY: As above.
+                unsafe {
+                    let _ = ShowWindow(main, SW_SHOWMINNOACTIVE);
+                }
+                anyhow::ensure!(minimized_after_pending_shows(main));
+                main_window.activate(super::Activation::Window);
+                cx.foreground_executor().spawn(async {}).await;
+                // SAFETY: GetActiveWindow only queries the state of this thread.
+                let active = unsafe { GetActiveWindow() };
+                anyhow::ensure!(active == front, "after the window was minimized");
+                Ok(())
+            },
+        )?
     }
 
     #[test]
@@ -6065,27 +6357,18 @@ pub(crate) mod tests {
 
     #[test]
     fn maximized_window_restores_on_its_normal_display() -> anyhow::Result<()> {
-        use super::WindowsDisplay;
         use gpui::{PlatformDisplay, WindowBounds};
 
-        let Some(primary) = WindowsDisplay::primary_monitor() else {
+        let Some((primary, other, expected)) = frame_on_second_display() else {
+            eprintln!(
+                "Skipping cross-display restore: requires a second display with its own coordinates"
+            );
             return Ok(());
         };
-        let Some(other) = WindowsDisplay::displays()
-            .into_iter()
-            .find(|display| display.id() != primary.id())
-        else {
-            eprintln!("Skipping cross-display restore: requires two monitors");
-            return Ok(());
-        };
-        let other = WindowsDisplay::new(other.id()).unwrap();
-        let expected = Bounds::new(
-            other.visible_bounds().origin + point(px(200.), px(100.)),
-            size(px(400.), px(300.)),
-        );
         let (saved, actual, display, reopened, restored) =
             inspect_window(WindowBounds::Windowed, None, async move |cx, _, _| {
-                let hwnd = reopen(cx, (WindowBounds::Maximized(expected), other.id()), None).await;
+                let bounds = WindowBounds::Maximized(expected);
+                let hwnd = reopen(cx, bounds, Some(other.id()), None).await;
                 move_maximized(hwnd, primary);
                 cx.foreground_executor().spawn(async {}).await;
                 let saved = save(cx);
@@ -6093,7 +6376,7 @@ pub(crate) mod tests {
                 cx.foreground_executor().spawn(async {}).await;
                 let actual = visible_frame(hwnd);
                 let display = save(cx).1;
-                let hwnd = reopen(cx, saved, None).await;
+                let hwnd = reopen(cx, saved.0, Some(saved.1), None).await;
                 let reopened = save(cx);
                 restore(hwnd);
                 (saved, actual, display, reopened, visible_frame(hwnd))
@@ -6109,6 +6392,63 @@ pub(crate) mod tests {
         assert_eq!(reopened, saved);
         assert_eq!(restored, actual);
         Ok(())
+    }
+
+    #[test]
+    fn a_window_covers_the_display_its_restore_frame_is_on() -> anyhow::Result<()> {
+        use gpui::{PlatformDisplay, WindowBounds};
+
+        let Some((_, other, frame)) = frame_on_second_display() else {
+            eprintln!("Skipping reopening: requires a second display with its own coordinates");
+            return Ok(());
+        };
+        for state in [WindowBounds::Maximized, WindowBounds::Fullscreen] {
+            let (reopened, restored) =
+                inspect_window(WindowBounds::Windowed, None, async move |cx, _, _| {
+                    let hwnd = reopen(cx, state(frame), None, None).await;
+                    let reopened = save(cx);
+                    if matches!(reopened.0, WindowBounds::Maximized(_)) {
+                        restore(hwnd);
+                    } else {
+                        update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                    }
+                    (reopened, visible_frame(hwnd))
+                })?;
+            let scale = other.scale_factor();
+            assert_eq!(reopened.1, other.id());
+            assert_eq!(
+                std::mem::discriminant(&reopened.0),
+                std::mem::discriminant(&state(frame))
+            );
+            assert_eq!(
+                reopened.0.get_bounds().to_device_pixels(scale),
+                frame.to_device_pixels(scale)
+            );
+            assert_eq!(restored, frame.to_device_pixels(scale));
+        }
+        Ok(())
+    }
+
+    /// The primary display, another one and a frame on that one. With different scales, the frame
+    /// can have coordinates of the primary display too, which is no use here.
+    fn frame_on_second_display() -> Option<(
+        super::WindowsDisplay,
+        super::WindowsDisplay,
+        Bounds<gpui::Pixels>,
+    )> {
+        use super::WindowsDisplay;
+        use gpui::PlatformDisplay;
+
+        let primary = WindowsDisplay::primary_monitor()?;
+        let other = WindowsDisplay::displays()
+            .into_iter()
+            .find(|display| display.id() != primary.id())?;
+        let other = WindowsDisplay::new(other.id())?;
+        let frame = Bounds::new(
+            other.visible_bounds().origin + point(px(200.), px(100.)),
+            size(px(400.), px(300.)),
+        );
+        (!primary.check_given_bounds(frame)).then_some((primary, other, frame))
     }
 
     #[test]
@@ -6486,7 +6826,7 @@ pub(crate) mod tests {
                 WindowBounds::Maximized(missing),
                 WindowBounds::Fullscreen(missing),
             ] {
-                let (_, frame) = super::restore_bounds(target, saved);
+                let (_, _, frame) = super::restore_bounds(None, target, saved);
                 assert_eq!(frame, expected.to_device_pixels(target.scale_factor()));
             }
         }
@@ -7491,7 +7831,7 @@ pub(crate) mod tests {
                     let (reported, scale) = cx
                         .update(|window, _| (window.bounds(), window.scale_factor()))
                         .unwrap();
-                    let hwnd = reopen(cx, saved, next_titlebar).await;
+                    let hwnd = reopen(cx, saved.0, Some(saved.1), next_titlebar).await;
                     let reopened = save(cx);
                     restore(hwnd);
                     (
@@ -7571,7 +7911,8 @@ pub(crate) mod tests {
 
     async fn reopen(
         cx: &mut gpui::AsyncWindowContext,
-        (bounds, display): (gpui::WindowBounds, gpui::DisplayId),
+        bounds: gpui::WindowBounds,
+        display_id: Option<gpui::DisplayId>,
         titlebar: Option<gpui::TitlebarOptions>,
     ) -> super::HWND {
         use gpui::{AppContext, Empty, WindowOptions};
@@ -7581,7 +7922,7 @@ pub(crate) mod tests {
             .open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
-                    display_id: Some(display),
+                    display_id,
                     titlebar,
                     show: false,
                     ..Default::default()

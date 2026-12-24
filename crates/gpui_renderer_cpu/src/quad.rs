@@ -357,7 +357,8 @@ impl Dashes {
         let centered = (position + period / 2.0 - DASH / 2.0) % period - period / 2.0;
         let distance = centered.abs() - DASH / 2.0;
         if velocity == 0.0 {
-            // Neither side of the corner has a border, but its edge is soft.
+            // There is no border on this side or corner itself. A wide one of the opposite side
+            // covers it, or its edge is soft.
             return if distance < 0.0 { 1.0 } else { 0.0 };
         }
         (0.5 - distance / velocity).clamp(0.0, 1.0)

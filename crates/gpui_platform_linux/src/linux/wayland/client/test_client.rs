@@ -225,13 +225,18 @@ impl TestClient {
     /// Like `emit`, for events that the client finds together, as after it was busy.
     pub(super) fn emit_together(&mut self, object: u32, events: &[(u16, Vec<u32>)]) {
         for (opcode, arguments) in events {
-            let arguments = arguments
-                .iter()
-                .flat_map(|argument| argument.to_ne_bytes())
-                .collect::<Vec<_>>();
-            send_event(&mut self.compositor, object, (*opcode).into(), &arguments).expect("event");
+            self.queue(object, *opcode, arguments);
         }
         self.dispatch();
+    }
+
+    /// Sends an event over the connection, which the client handles at the next `dispatch`.
+    pub(super) fn queue(&mut self, object: u32, opcode: u16, arguments: &[u32]) {
+        let arguments = arguments
+            .iter()
+            .flat_map(|argument| argument.to_ne_bytes())
+            .collect::<Vec<_>>();
+        send_event(&mut self.compositor, object, opcode.into(), &arguments).expect("event");
     }
 
     /// The arguments of every such request that the compositor received, in order.

@@ -17,8 +17,11 @@ use windows::Win32::{
     Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow},
     System::Threading::GetCurrentThreadId,
     UI::{
-        Input::KeyboardAndMouse::GetActiveWindow,
-        WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible, PostMessageW},
+        Input::KeyboardAndMouse::{GetActiveWindow, IsWindowEnabled},
+        WindowsAndMessaging::{
+            EnumThreadWindows, EnumWindows, GW_OWNER, GetWindow, IsIconic, IsWindowVisible,
+            PostMessageW,
+        },
     },
 };
 
@@ -103,10 +106,50 @@ impl WindowRegistry {
             .any(|window| window.modal_owner == Some(owner))
     }
 
+    /// The dialog that blocks `owner`, directly or through other dialogs, and takes input. The
+    /// last ones can be native. They run on their own threads, and GPUI doesn't know their windows.
+    pub(super) fn blocking_dialog(&self, owner: HWND) -> Option<HWND> {
+        // SAFETY: IsIconic queries the HWND without retaining it.
+        let is_minimized = unsafe { IsIconic(owner) }.as_bool();
+        windows_from_top(None)?.into_iter().find(|hwnd| {
+            let mut window = *hwnd;
+            // SAFETY: These calls only query windows, and accept handles that are no longer valid.
+            unsafe {
+                // Windows hides the dialogs of a minimized window. Others were never shown.
+                if !IsWindowEnabled(window).as_bool()
+                    || !(is_minimized || IsWindowVisible(window).as_bool())
+                {
+                    return false;
+                }
+                while self.get(window).is_none() {
+                    window = match GetWindow(window, GW_OWNER) {
+                        // Dialogs disable their owners. Tooltips don't.
+                        Ok(owner) if !IsWindowEnabled(owner).as_bool() => owner,
+                        _ => return false,
+                    };
+                }
+            }
+            self.leads_to(window, owner)
+        })
+    }
+
+    /// Whether the window is `owner` or a modal dialog on it, directly or through other dialogs.
+    fn leads_to(&self, window: HWND, owner: HWND) -> bool {
+        let mut next = Some(window);
+        while let Some(hwnd) = next {
+            if hwnd == owner {
+                return true;
+            }
+            next = self.get(hwnd).and_then(|window| window.modal_owner);
+        }
+        false
+    }
+
     /// Keep owned windows and minimized windows in native Z order. Unlike
     /// minimization, hiding clears WS_VISIBLE and takes a window out of the stack.
     pub(crate) fn window_stack(&self) -> Option<impl Iterator<Item = Rc<WindowsWindowInner>>> {
-        let windows = thread_windows()?;
+        // SAFETY: GetCurrentThreadId has no preconditions.
+        let windows = windows_from_top(Some(unsafe { GetCurrentThreadId() }))?;
         Some(windows.into_iter().filter_map(|hwnd| {
             let window = self.get(hwnd)?;
             // SAFETY: IsWindowVisible queries the HWND without retaining it.
@@ -135,6 +178,7 @@ impl WindowRegistry {
         })
     }
 
+    /// The window for [`WindowsWindowInner::activate`]. A dialog can block it.
     pub(crate) fn activation_target(
         &self,
         active: Option<Rc<WindowsWindowInner>>,
@@ -145,18 +189,16 @@ impl WindowRegistry {
             return active;
         }
 
-        let candidates = self.window_stack()?.filter(|window| window.can_activate());
+        let candidates = self
+            .window_stack()?
+            .filter(|window| window.focus_target().is_some());
         let mut frontmost = None;
         let mut popup = None;
         for candidate in candidates {
-            if let Some(active) = &active {
-                let mut owner = candidate.modal_owner;
-                while let Some(hwnd) = owner {
-                    if hwnd == active.hwnd {
-                        return Some(candidate);
-                    }
-                    owner = self.get(hwnd).and_then(|window| window.modal_owner);
-                }
+            if let Some(active) = &active
+                && self.leads_to(candidate.hwnd, active.hwnd)
+            {
+                return Some(candidate);
             }
             if candidate.is_popup() {
                 popup.get_or_insert(candidate);
@@ -229,9 +271,10 @@ impl WindowRegistry {
     }
 }
 
-fn thread_windows() -> Option<Vec<HWND>> {
+/// The top-level windows of a thread, or of the whole desktop, in Z order.
+fn windows_from_top(thread: Option<u32>) -> Option<Vec<HWND>> {
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
-        // SAFETY: EnumThreadWindows calls us synchronously with exclusive access to the vector.
+        // SAFETY: Windows calls us synchronously with exclusive access to the vector.
         unsafe { &mut *(data.0 as *mut Vec<HWND>) }.push(hwnd);
         true.into()
     }
@@ -239,8 +282,13 @@ fn thread_windows() -> Option<Vec<HWND>> {
     let mut windows = Vec::new();
     let data = LPARAM(std::ptr::from_mut(&mut windows) as isize);
     // SAFETY: The vector lives through the final callback and is not otherwise accessed.
-    let result = unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(collect), data) };
-    result.as_bool().then_some(windows)
+    let complete = unsafe {
+        match thread {
+            Some(thread) => EnumThreadWindows(thread, Some(collect), data).as_bool(),
+            None => EnumWindows(Some(collect), data).is_ok(),
+        }
+    };
+    complete.then_some(windows)
 }
 
 /// The vsync thread holds a read lock while using HWNDs. Removing a window

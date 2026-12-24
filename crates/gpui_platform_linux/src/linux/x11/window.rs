@@ -5,7 +5,9 @@ use calloop::{
 };
 use x11rb::connection::RequestConnection;
 
-use crate::linux::{ImeInput, Renderer, RendererContext, X11ClientStatePtr};
+use crate::linux::{
+    ImeInput, Renderer, RendererContext, X11ClientStatePtr, reaches_blocked_window,
+};
 use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
     Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
@@ -1981,8 +1983,7 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn handle_input(&self, input: PlatformInput) {
-        // The pointer can still leave a blocked window, which has to end its hover.
-        if self.is_blocked() && !matches!(input, PlatformInput::MouseExited(_)) {
+        if self.is_blocked() && !reaches_blocked_window(&input, self.state.borrow().focused) {
             return;
         }
         let callback = self.callbacks.borrow_mut().input.take();

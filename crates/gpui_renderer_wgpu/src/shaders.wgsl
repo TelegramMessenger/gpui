@@ -885,7 +885,10 @@ fn bordered_quad_color(input: QuadVarying) -> vec4<f32> {
             var border_color = input.border_color;
 
             // Dashed border logic when border_style == 1
-            if (quad_border_style == 1u) {
+            if (all(border == vec2<f32>(0.0))) {
+                // The soft edge of a corner between two sides without a border.
+                border_color.a = 0.0;
+            } else if (quad_border_style == 1u) {
                 // Position along the perimeter in "dash space", where each dash
                 // period has length 1
                 var t = 0.0;

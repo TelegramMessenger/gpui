@@ -2781,6 +2781,12 @@ impl Window {
             .as_ref()
             .map(|display| display.id())
             .or(target_display_id);
+        // The Windows backend looks for the display of the bounds, if the app named none.
+        let requested_display_id = if cfg!(target_os = "windows") {
+            target_display_id.filter(|target| Some(*target) == display_id)
+        } else {
+            display_id
+        };
         #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "x11"))]
         let explicit_window_position = window_bounds.is_some() && kind != crate::WindowKind::PopUp;
         let window_bounds = window_bounds.unwrap_or_else(|| {
@@ -2801,7 +2807,7 @@ impl Window {
                 is_minimizable,
                 focus,
                 show,
-                display_id,
+                display_id: requested_display_id,
                 window_min_size,
                 app_id: app_id.clone(),
                 icon,
@@ -12593,6 +12599,35 @@ mod tests {
             .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
             .unwrap();
         assert_eq!(opened_display, Some(second_id));
+    }
+
+    #[gpui::test]
+    fn windows_learns_which_display_the_app_named(cx: &mut TestAppContext) {
+        use crate::DisplayId;
+
+        let primary = cx.update(|cx| cx.primary_display().unwrap().id());
+        let bounds = Bounds::new(point(px(20.), px(20.)), size(px(400.), px(300.)));
+        // Saved bounds can be on another display. Only the Windows backend looks for it, and a
+        // maximized window covers the primary display if the app named that one.
+        let unnamed = (!cfg!(target_os = "windows")).then_some(primary);
+        let disconnected = DisplayId::new(999);
+        for (named, expected) in [
+            (None, unnamed),
+            (Some(primary), Some(primary)),
+            (Some(disconnected), unnamed),
+        ] {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Maximized(bounds)),
+                display_id: named,
+                ..Default::default()
+            };
+            let window = cx
+                .application_handle()
+                .open_window(options, |_, cx| cx.new(|_| Empty))
+                .unwrap();
+            let window = cx.platform().expect_window(window.into());
+            assert_eq!(window.requested_display_id(), expected, "named {named:?}");
+        }
     }
 
     #[gpui::test]

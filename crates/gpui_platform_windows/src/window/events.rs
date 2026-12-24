@@ -409,8 +409,10 @@ impl WindowsWindowInner {
         if let Some(owner) = self.modal_owner {
             let registry = &self.resources.registry;
             let target = if registry.has_modal_dialog(owner) {
+                // A dialog that another one blocks leaves the focus where it is.
                 registry
                     .activation_target(registry.get(owner))
+                    .filter(|window| window.can_activate())
                     .map(|window| window.hwnd)
             } else {
                 // SAFETY: The dialog is being destroyed before its native owner.

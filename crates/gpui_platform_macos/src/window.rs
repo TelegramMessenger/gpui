@@ -27,7 +27,7 @@ use core_graphics::display::CGDirectDisplayID;
 use ctor::ctor;
 use futures::channel::oneshot;
 use gpui_platform_apple::display_link::DisplayLinkFrames;
-use gpui_util::ResultExt;
+use gpui_util::{ResultExt, collections::FxHashMap};
 use objc2::{
     AnyThread, MainThreadMarker, MainThreadOnly, Message, class, msg_send,
     rc::{Retained, autoreleasepool},
@@ -61,7 +61,7 @@ use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
     borrow::Cow,
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::{CStr, CString, c_void},
     mem,
     ops::Range,
@@ -277,6 +277,14 @@ unsafe fn build_classes() {
             decl.add_method(
                 sel!(characterIndexForPoint:),
                 character_index_for_point as extern "C" fn(_, Sel, NSPoint) -> NSUInteger,
+            );
+            decl.add_method(
+                sel!(accessibilityFocusedUIElement),
+                accessibility_focused_element as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityHitTest:),
+                accessibility_hit_test as extern "C" fn(_, Sel, NSPoint) -> *mut AnyObject,
             );
             native_views::add_view_methods(&mut decl);
             crate::quick_look::add_view_methods(&mut decl);
@@ -2800,13 +2808,16 @@ impl PlatformWindow for MacWindow {
         };
         let action_handler = A11yActionHandler(callbacks.action);
 
-        let adapter = unsafe {
+        let mut adapter = unsafe {
             accesskit_macos::SubclassingAdapter::for_window(
                 lock.native_window as *mut c_void,
                 activation_handler,
                 action_handler,
             )
         };
+        // AppKit can give a window the keyboard while it opens, before there is an adapter to tell.
+        // Nobody has asked this one for elements yet, so it has no events to raise.
+        let _ = adapter.update_view_focus_state(native_views::gpui_view_is_focused(&lock));
 
         lock.accesskit_adapter = Some(adapter);
     }
@@ -2825,6 +2836,45 @@ impl PlatformWindow for MacWindow {
 
     fn a11y_update_window_bounds(&self) {
         // macOS handles window bounds tracking automatically via NSAccessibility.
+    }
+}
+
+/// The view that AccessKit answers for, if accessibility isn't turned off.
+///
+/// AppKit asks the view with the keyboard for the focused element, and the view at a point for the
+/// element there. Both are the GPUI view, which passes the questions on.
+fn accessible_content(this: &AnyObject) -> Option<Retained<NSView>> {
+    // SAFETY: `this` is the live GPUI view, whose state outlives it.
+    let window_state = unsafe { window_state_if_set(this) }?;
+    let lock = window_state.try_lock()?;
+    lock.accesskit_adapter.as_ref()?;
+    lock.native_window().contentView()
+}
+
+extern "C" fn accessibility_focused_element(this: &AnyObject, _: Sel) -> *mut AnyObject {
+    // SAFETY: Every `NSView` implements this method of `NSAccessibility`.
+    unsafe {
+        let element: *mut AnyObject = accessible_content(this).map_or(ptr::null_mut(), |content| {
+            msg_send![&*content, accessibilityFocusedUIElement]
+        });
+        if !element.is_null() {
+            return element;
+        }
+        msg_send![super(this, class!(NSView)), accessibilityFocusedUIElement]
+    }
+}
+
+extern "C" fn accessibility_hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObject {
+    // SAFETY: Every `NSView` implements this method of `NSAccessibility`.
+    unsafe {
+        let element: *mut AnyObject = accessible_content(this).map_or(
+            ptr::null_mut(),
+            |content| msg_send![&*content, accessibilityHitTest: point],
+        );
+        if !element.is_null() {
+            return element;
+        }
+        msg_send![super(this, class!(NSView)), accessibilityHitTest: point]
     }
 }
 
@@ -3240,6 +3290,28 @@ fn send_to_input_context(this: &AnyObject, native_event: *mut AnyObject) -> Bool
     }
 }
 
+thread_local! {
+    /// The name that each key had at its last press, by key code. The press can go to one window
+    /// and the release to another, which got the keyboard in between.
+    static PRESSED_KEYS: RefCell<FxHashMap<u16, String>> = RefCell::default();
+}
+
+/// Gives the release of a key the name of its press. Shift may be up by then, and the key that was
+/// pressed as `!` would be released as `1`.
+fn name_release_like_press(key_code: u16, event: &mut PlatformInput) {
+    PRESSED_KEYS.with_borrow_mut(|pressed_keys| match event {
+        PlatformInput::KeyDown(press) if !press.is_held => {
+            pressed_keys.insert(key_code, press.keystroke.key.clone());
+        }
+        PlatformInput::KeyUp(release) => {
+            if let Some(key) = pressed_keys.remove(&key_code) {
+                release.keystroke.key = key;
+            }
+        }
+        _ => {}
+    });
+}
+
 extern "C" fn handle_key_event(
     this: &AnyObject,
     native_event: *mut AnyObject,
@@ -3251,9 +3323,12 @@ extern "C" fn handle_key_event(
     let window_height = lock.content_size().height;
     let event = unsafe { platform_input_from_native(native_event, Some(window_height)) };
 
-    let Some(event) = event else {
+    let Some(mut event) = event else {
         return Bool::NO;
     };
+    // SAFETY: AppKit calls this with a live key event.
+    let key_code: u16 = unsafe { msg_send![native_event, keyCode] };
+    name_release_like_press(key_code, &mut event);
 
     let run_callback = |event: PlatformInput| -> Bool {
         let mut callback = window_state.as_ref().lock().event_callback.take();

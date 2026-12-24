@@ -102,6 +102,12 @@ impl TestWindow {
         }
     }
 
+    /// The display that the platform was asked to open the window on.
+    #[cfg(test)]
+    pub(crate) fn requested_display_id(&self) -> Option<DisplayId> {
+        self.0.lock().requested_display_id
+    }
+
     /// Moves the window to the display with the given ID.
     pub fn simulate_move_to_display(&self, display_id: DisplayId) {
         let callback = {

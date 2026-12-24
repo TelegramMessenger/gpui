@@ -2,6 +2,7 @@ cfg_select! {
     target_os = "macos" => {
         use gpui_macros::platform_test as test;
         use runner::NativeTest;
+        mod accessibility;
         mod driver;
         mod macos;
         mod input;

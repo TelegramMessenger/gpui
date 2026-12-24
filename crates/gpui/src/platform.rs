@@ -3422,7 +3422,10 @@ pub struct WindowOptions {
     pub is_minimizable: bool,
 
     /// The display to create the window on. If neither this nor `window_bounds` is set, the window
-    /// is created on the active window's display. Otherwise, it falls back to the primary display.
+    /// is created on the active window's display. Otherwise, it falls back to the primary display,
+    /// or on Windows and X11 to the display that `window_bounds` are on. Set it if you can: on
+    /// Windows, displays with different scales can share coordinates, and then the primary display
+    /// is preferred.
     pub display_id: Option<DisplayId>,
 
     /// The appearance of the window background.

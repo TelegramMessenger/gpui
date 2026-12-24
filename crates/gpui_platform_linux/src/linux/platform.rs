@@ -42,7 +42,9 @@ use gpui::{
     WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{BackgroundExecutor, MouseButton, Pixels, Point, WindowId, px};
+use gpui::{
+    BackgroundExecutor, Modifiers, MouseButton, Pixels, PlatformInput, Point, WindowId, px,
+};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -1451,6 +1453,20 @@ impl ClickState {
             .get(&button)
             .copied()
             .unwrap_or(self.current_count)
+    }
+}
+
+/// Whether a window gets this input while a dialog blocks it. The pointer and the keyboard can still
+/// leave the window, which ends its hover and releases its modifiers.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn reaches_blocked_window(input: &PlatformInput, is_active: bool) -> bool {
+    match input {
+        PlatformInput::MouseExited(_) => true,
+        // While the window has the keyboard, the release of a modifier can run a key binding.
+        PlatformInput::ModifiersChanged(event) => {
+            !is_active && event.modifiers == Modifiers::default()
+        }
+        _ => false,
     }
 }
 

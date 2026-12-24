@@ -695,6 +695,25 @@ mod tests {
     }
 
     #[test]
+    fn a_bottom_border_leaves_the_top_corners_clear() {
+        let bounds = square(0.0, 0.0, 12.0);
+        let mut border_widths = gpui::Edges::default();
+        border_widths.bottom = 2.0.into();
+        let scene = scene([Primitive::from(Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            border_color: gpui::white(),
+            border_widths,
+            corner_radii: gpui::Corners::all(4.0.into()),
+            ..Quad::default()
+        })]);
+        let mut pixels = vec![0; SIDE * SIDE];
+        CpuRenderer::default().draw(&scene, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+        assert!(pixels[..3 * SIDE].iter().all(|pixel| *pixel == 0));
+        assert_eq!(pixels[11 * SIDE + 6], 0xffff_ffff);
+    }
+
+    #[test]
     fn edges_at_the_same_place_leave_no_gap() {
         let whole = DamageRegion {
             left: 0,

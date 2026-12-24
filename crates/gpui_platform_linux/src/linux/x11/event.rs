@@ -43,12 +43,14 @@ pub(crate) fn modifiers_from_state(state: xproto::KeyButMask) -> Modifiers {
 }
 
 pub(crate) fn modifiers_from_xinput_info(modifier_info: xinput::ModifierInfo) -> Modifiers {
+    // The X.Org server leaves `effective` empty when the pointer enters or leaves a window.
+    let held = (modifier_info.base | modifier_info.latched | modifier_info.locked) as u16;
+    let is_held = |modifier: ModMask| held & modifier.bits() == modifier.bits();
     Modifiers {
-        control: modifier_info.effective as u16 & ModMask::CONTROL.bits()
-            == ModMask::CONTROL.bits(),
-        alt: modifier_info.effective as u16 & ModMask::M1.bits() == ModMask::M1.bits(),
-        shift: modifier_info.effective as u16 & ModMask::SHIFT.bits() == ModMask::SHIFT.bits(),
-        platform: modifier_info.effective as u16 & ModMask::M4.bits() == ModMask::M4.bits(),
+        control: is_held(ModMask::CONTROL),
+        alt: is_held(ModMask::M1),
+        shift: is_held(ModMask::SHIFT),
+        platform: is_held(ModMask::M4),
         function: false,
     }
 }

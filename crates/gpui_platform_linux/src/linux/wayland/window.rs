@@ -36,7 +36,7 @@ use super::cpu_surface::WaylandCpuSurface;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, Renderer, RendererContext, WaylandClientStatePtr,
-    get_window,
+    get_window, reaches_blocked_window,
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
@@ -2167,10 +2167,9 @@ impl WaylandWindowStatePtr {
     pub(crate) fn handle_input(&self, input: PlatformInput) {
         let input = match input {
             input if !self.is_blocked() => input,
-            // The pointer and a file drag can still leave a blocked window, which has to end
-            // its hover and the drag.
-            PlatformInput::MouseExited(_)
-            | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => input,
+            input if reaches_blocked_window(&input, self.state.borrow().active) => input,
+            // A file drag can still leave a blocked window, which has to end the drag.
+            PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => input,
             // A dialog opened during the drag. The window takes no files, but the drag is over.
             PlatformInput::FileDrop(FileDropEvent::Submit { .. }) => {
                 PlatformInput::FileDrop(FileDropEvent::Exited)

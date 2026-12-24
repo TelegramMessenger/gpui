@@ -164,7 +164,6 @@ fn quad(random: &mut Random, scale: f32) -> Primitive {
         }
     };
     let border_widths = widths(random);
-    let border_color = random.color();
     Quad {
         order: 0,
         border_style: random.pick(&[BorderStyle::Solid, BorderStyle::Solid, BorderStyle::Dashed]),
@@ -173,13 +172,7 @@ fn quad(random: &mut Random, scale: f32) -> Primitive {
         bounds: random.bounds(scale),
         content_mask: random.mask(scale),
         background: random.background(),
-        // The shaders blend the border color into the edge of rounded corners even if there is no
-        // border. GPUI passes a transparent color then.
-        border_color: if border_widths == Edges::default() {
-            gpui::transparent_black()
-        } else {
-            border_color
-        },
+        border_color: random.color(),
         corner_radii: if random.chance(3) {
             Corners::default()
         } else {

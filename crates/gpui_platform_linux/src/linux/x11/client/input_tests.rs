@@ -30,6 +30,16 @@ impl TestWindow {
             Some(event.position.map(|value| f32::from(value) * scale_factor))
         })
     }
+
+    /// Whether Control was held, in each report of the modifiers.
+    fn control_reports(&self) -> Vec<bool> {
+        let input = self.input.borrow();
+        let reports = input.iter().filter_map(|input| match input {
+            PlatformInput::ModifiersChanged(event) => Some(event.modifiers.control),
+            _ => None,
+        });
+        reports.collect()
+    }
 }
 
 impl Display {
@@ -55,13 +65,18 @@ impl Display {
 
     /// Shows a window at the top left of the screen.
     fn open_window(&mut self, id: u64) -> TestWindow {
+        self.open_window_of_kind(id, WindowKind::Normal)
+    }
+
+    /// A dialog belongs to the window that has the keyboard.
+    fn open_window_of_kind(&mut self, id: u64, kind: WindowKind) -> TestWindow {
         let params = WindowParams {
             window_bounds: WindowBounds::Windowed(Bounds::new(
                 Point::default(),
                 gpui::size(px(100.), px(100.)),
             )),
             titlebar: None,
-            kind: WindowKind::Normal,
+            kind,
             is_movable: true,
             app_owns_titlebar_drag: false,
             is_resizable: true,
@@ -196,6 +211,98 @@ fn isolated_display_releases_a_key_by_the_name_of_its_press() {
         names().iter().any(|(kind, _)| *kind == "up")
     });
     assert_eq!(names(), [("down", "!".to_owned()), ("up", "!".to_owned())]);
+}
+
+// An app can show its shortcuts while Control is held.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_window_without_the_keyboard_sees_modifiers_as_released() {
+    let mut display = Display::connect();
+    let (first, second) = (display.open_window(1), display.open_window(2));
+
+    xdotool(&["windowfocus", &first.id.to_string(), "keydown", "ctrl"]);
+    display.wait_until("the first window sees Control", || {
+        first.control_reports().last() == Some(&true)
+    });
+    xdotool(&["windowfocus", &second.id.to_string()]);
+    display.wait_until("the second window sees Control", || {
+        second.control_reports().last() == Some(&true)
+    });
+    assert_eq!(first.control_reports().last(), Some(&false));
+    assert_eq!(second.window.modifiers(), Modifiers::control());
+
+    xdotool(&["keyup", "ctrl"]);
+    display.wait_until("the second window sees the release", || {
+        second.control_reports().last() == Some(&false)
+    });
+
+    // A dialog of the app can take the keyboard too. Until then, the release of a modifier must
+    // not run a key binding behind the dialog.
+    xdotool(&["keydown", "ctrl"]);
+    display.wait_until("the second window sees Control again", || {
+        second.control_reports().last() == Some(&true)
+    });
+    let dialog = display.open_window_of_kind(3, WindowKind::Dialog);
+    xdotool(&["keyup", "ctrl"]);
+    let client = display.client.0.clone();
+    display.wait_until("the key is up", || {
+        client.0.borrow().modifiers == Modifiers::default()
+    });
+    assert_eq!(second.control_reports().last(), Some(&true));
+    xdotool(&["windowfocus", &dialog.id.to_string()]);
+    display.wait_until("the second window hears of it", || {
+        second.control_reports().last() == Some(&false)
+    });
+}
+
+// Ctrl+W can close a window, and the user goes on with another shortcut.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_window_after_a_closed_one_sees_held_modifiers() {
+    let mut display = Display::connect();
+    let (first, second) = (display.open_window(1), display.open_window(2));
+    xdotool(&["windowfocus", &first.id.to_string(), "keydown", "ctrl"]);
+    display.wait_until("the first window sees Control", || {
+        first.control_reports().last() == Some(&true)
+    });
+    drop(first);
+    xdotool(&["windowfocus", &second.id.to_string()]);
+    display.wait_until("the second window sees Control", || {
+        second.control_reports().last() == Some(&true)
+    });
+    xdotool(&["keyup", "ctrl"]);
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_modifiers_stay_held_when_the_pointer_enters_and_leaves() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let is_control_held = |input: &PlatformInput| match input {
+        PlatformInput::ModifiersChanged(event) => Some(event.modifiers.control),
+        PlatformInput::MouseMove(event) => Some(event.modifiers.control),
+        PlatformInput::MouseExited(event) => Some(event.modifiers.control),
+        _ => None,
+    };
+    let reports = || {
+        let input = window.input.borrow();
+        input.iter().filter_map(is_control_held).collect::<Vec<_>>()
+    };
+
+    xdotool(&["mousemove", "500", "300"]);
+    xdotool(&["windowfocus", &window.id.to_string(), "keydown", "ctrl"]);
+    display.wait_until("the window sees Control", || {
+        reports().last() == Some(&true)
+    });
+    window.input.borrow_mut().clear();
+    xdotool(&["mousemove", "50", "50"]);
+    display.wait_until("the pointer enters", || window.is_hovered.get());
+    xdotool(&["mousemove", "500", "300"]);
+    display.wait_until("the pointer leaves", || !window.is_hovered.get());
+    xdotool(&["keyup", "ctrl"]);
+    let reports = reports();
+    assert!(reports.len() >= 2, "{reports:?}");
+    assert!(reports.iter().all(|held| *held), "{reports:?}");
 }
 
 // `hide_cursor_until_mouse_moves` hides the cursor while the user types.
@@ -365,11 +472,20 @@ fn isolated_display_ends_the_hover_when_the_pointer_leaves_during_a_grab() {
 
     menu.focus(window.id);
     display.wait_until("the window has the focus again", has_focus);
+    xdotool(&["keydown", "ctrl"]);
     menu.grab_pointer();
     menu.move_pointer(610, 410);
     menu.ungrab_pointer();
     menu.focus(menu.window);
     display.wait_until("the hover ends", || !window.is_hovered.get());
+    xdotool(&["keyup", "ctrl"]);
+    // The window doesn't hear of the release.
+    let input = window.input.borrow();
+    let modifiers = input.iter().rev().find_map(|input| match input {
+        PlatformInput::MouseExited(event) => Some(event.modifiers),
+        _ => None,
+    });
+    assert_eq!(modifiers, Some(Modifiers::default()));
 }
 
 #[test]

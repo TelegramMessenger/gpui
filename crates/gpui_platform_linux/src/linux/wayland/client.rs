@@ -922,6 +922,25 @@ impl WaylandClientState {
 #[derive(Clone)]
 pub(crate) struct WaylandClientStatePtr(Weak<RefCell<WaylandClientState>>);
 
+/// Tells the focused window that the keyboard left it.
+fn end_keyboard_focus(mut state: RefMut<WaylandClientState>) {
+    let (modifiers, capslock) = (state.modifiers, state.capslock);
+    let Some(window) = state.take_keyboard_focus() else {
+        return;
+    };
+    drop(state);
+    window.handle_ime(ImeInput::DeleteText);
+    window.set_focused(false);
+    // The releases go to another window. A window behind a dialog may have missed one before. An
+    // app can close the window as soon as it is inactive.
+    if (modifiers != Modifiers::default() || window.is_blocked()) && window.surface().is_alive() {
+        window.handle_input(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+            modifiers: Modifiers::default(),
+            capslock,
+        }));
+    }
+}
+
 impl WaylandClientStatePtr {
     pub(super) fn get_client(&self) -> Rc<RefCell<WaylandClientState>> {
         self.0
@@ -2653,17 +2672,15 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
             capabilities: WEnum::Value(capabilities),
         } = event
         {
+            // The last move can change the cursor, which still needs the pointer.
+            this.send_pending_mouse_move();
             let client = this.get_client();
             let mut state = client.borrow_mut();
             if !capabilities.contains(wl_seat::Capability::Keyboard) {
                 if let Some(wl_keyboard) = state.wl_keyboard.take() {
                     wl_keyboard.release();
-                    if let Some(window) = state.take_keyboard_focus() {
-                        drop(state);
-                        window.handle_ime(ImeInput::DeleteText);
-                        window.set_focused(false);
-                        state = client.borrow_mut();
-                    }
+                    end_keyboard_focus(state);
+                    state = client.borrow_mut();
                 }
             } else if state.wl_keyboard.is_none() {
                 let keyboard = seat.get_keyboard(qh, ());
@@ -2851,11 +2868,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 {
                     return;
                 }
-                if let Some(window) = state.take_keyboard_focus() {
-                    drop(state);
-                    window.handle_ime(ImeInput::DeleteText);
-                    window.set_focused(false);
-                }
+                end_keyboard_focus(state);
             }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
@@ -3418,10 +3431,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     *last_position = position;
                 }
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
+                    // Another window hears when they are released.
+                    let has_keyboard = state
+                        .keyboard_focused_window
+                        .as_ref()
+                        .is_some_and(|window| window.ptr_eq(&focused_window));
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position: state.mouse_location.unwrap(),
                         pressed_button: state.held_buttons.pressed_button(),
-                        modifiers: state.modifiers,
+                        modifiers: if has_keyboard {
+                            state.modifiers
+                        } else {
+                            Modifiers::default()
+                        },
                     });
                     state.mouse_focused_window = None;
                     state.mouse_location = None;
@@ -4543,6 +4565,65 @@ mod tests {
         assert!(!window.is_hovered());
         assert!(client.state().wl_pointer.is_none());
         client.wayland.set_cursor_style(CursorStyle::PointingHand);
+    }
+
+    #[test]
+    fn the_last_move_of_a_removed_pointer_can_change_the_cursor() {
+        let mut client = TestClient::connect();
+        let window = client.open_window();
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Pointer),
+            },
+        );
+        let pointer = client.state().wl_pointer.clone().expect("a pointer");
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 10.0,
+                surface_y: 10.0,
+            },
+        );
+        let inputs = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let inputs = inputs.clone();
+            let state = Rc::downgrade(&client.wayland.0);
+            move |input| {
+                let (kind, position) = match input {
+                    PlatformInput::MouseMove(event) => {
+                        let state = state.upgrade().expect("client");
+                        WaylandConnection::apply_cursor_style(
+                            &mut state.borrow_mut(),
+                            CursorStyle::PointingHand,
+                        );
+                        ("move", event.position)
+                    }
+                    PlatformInput::MouseExited(event) => ("exit", event.position),
+                    _ => return Default::default(),
+                };
+                inputs.borrow_mut().push((kind, f32::from(position.x)));
+                Default::default()
+            }
+        }));
+
+        // The mouse is unplugged while the app is busy, so the client finds both events together.
+        client.queue(
+            pointer.id().protocol_id(),
+            wl_pointer::EVT_MOTION_OPCODE,
+            &[0, 30 << 8, 10 << 8],
+        );
+        client.queue(
+            seat.id().protocol_id(),
+            wl_seat::EVT_CAPABILITIES_OPCODE,
+            &[wl_seat::Capability::empty().bits()],
+        );
+        client.dispatch();
+        assert_eq!(inputs.take(), [("move", 30.), ("exit", 30.)]);
+        assert!(!window.is_hovered());
     }
 
     #[test]
@@ -6388,6 +6469,101 @@ mod tests {
             },
         );
         assert_eq!(client.state().modifiers, Modifiers::default());
+    }
+
+    #[test]
+    fn a_window_that_loses_the_keyboard_reports_held_modifiers_as_released() {
+        const CONTROL: u32 = 1 << 2;
+
+        let client = TestClient::connect();
+        let keyboard = client.enable_keyboard();
+        let keymap = TEST_KEYMAP.as_bytes();
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd: keymap_file(keymap),
+                size: keymap.len() as u32,
+            },
+        );
+        let windows = [client.open_window(), client.open_window()];
+        let reports = windows.each_ref().map(|window| {
+            let reports = Rc::new(RefCell::new(Vec::new()));
+            window.on_input(Box::new({
+                let reports = reports.clone();
+                move |input| {
+                    match input {
+                        PlatformInput::ModifiersChanged(event) => {
+                            reports.borrow_mut().push(event.modifiers);
+                        }
+                        PlatformInput::MouseExited(event) => {
+                            reports.borrow_mut().push(event.modifiers);
+                        }
+                        _ => {}
+                    }
+                    gpui::DispatchEventResult::default()
+                }
+            }));
+            reports
+        });
+        let set_modifiers = |mods_depressed| {
+            let modifiers = wl_keyboard::Event::Modifiers {
+                serial: 1,
+                mods_depressed,
+                mods_latched: 0,
+                mods_locked: 0,
+                group: 0,
+            };
+            client.send(&keyboard, modifiers);
+        };
+        let enter = |window: &WaylandWindow, mods_depressed| {
+            let enter = wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            };
+            client.send(&keyboard, enter);
+            set_modifiers(mods_depressed);
+        };
+        let leave = |window: &WaylandWindow| {
+            let surface = window.0.surface();
+            client.send(&keyboard, wl_keyboard::Event::Leave { serial: 1, surface });
+        };
+
+        enter(&windows[0], CONTROL);
+        leave(&windows[0]);
+        enter(&windows[1], CONTROL);
+        let (held, released) = (Modifiers::control(), Modifiers::default());
+        assert_eq!(*reports[0].borrow(), [held, released]);
+        assert_eq!(*reports[1].borrow(), [held]);
+
+        // The pointer can still pass over the first window.
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        let surface = windows[0].0.surface();
+        let enter_pointer = wl_pointer::Event::Enter {
+            serial: 1,
+            surface: surface.clone(),
+            surface_x: 30.0,
+            surface_y: 40.0,
+        };
+        client.send(&pointer, enter_pointer);
+        client.send(&pointer, wl_pointer::Event::Leave { serial: 1, surface });
+        assert_eq!(reports[0].borrow_mut().pop(), Some(released));
+        assert_eq!(*reports[0].borrow(), [held, released]);
+
+        // A dialog of the app can take the keyboard too. Until then, the release of a modifier must
+        // not run a key binding behind the dialog.
+        let dialog = client.open_window_of_kind(WindowKind::Dialog, Some(&windows[1]));
+        windows[1].0.add_child(dialog.0.surface().id(), true);
+        set_modifiers(0);
+        assert_eq!(*reports[1].borrow(), [held]);
+        leave(&windows[1]);
+        assert_eq!(*reports[1].borrow(), [held, released]);
+
+        // Without held modifiers there is nothing to release.
+        enter(&windows[0], 0);
+        leave(&windows[0]);
+        assert_eq!(*reports[0].borrow(), [held, released, released]);
     }
 
     #[test]

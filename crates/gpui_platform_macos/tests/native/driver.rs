@@ -1,8 +1,9 @@
 use crate::input::{Probe, Wheel};
 use crate::macos::native_view;
+use futures::channel::oneshot;
 use gpui::{AsyncApp, Pixels, Point, WindowHandle};
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+use objc2::{MainThreadMarker, rc::Retained};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow};
 use objc2_foundation::{NSPoint, NSString};
 
 pub(super) async fn compose_acute_e<V: gpui::Render + 'static>(
@@ -36,21 +37,65 @@ pub(super) async fn press_key<V: gpui::Render + 'static>(
     modifiers: NSEventModifierFlags,
     cx: &mut AsyncApp,
 ) {
+    for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+        send_key(handle, kind, code, characters, modifiers, cx).await;
+    }
+}
+
+/// Sends the press or the release of a key to the window's view.
+pub(super) async fn send_key<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    kind: NSEventType,
+    code: u16,
+    characters: &str,
+    modifiers: NSEventModifierFlags,
+    cx: &mut AsyncApp,
+) {
     // AppKit calls back into GPUI synchronously. Release the app borrow first.
     let view = handle
         .update(cx, |_, window, _| native_view(window))
         .unwrap();
-    let number = view.window().unwrap().windowNumber();
+    let event = key_event(&view.window().unwrap(), kind, code, characters, modifiers);
+    if kind == NSEventType::KeyDown {
+        view.keyDown(&event);
+    } else {
+        view.keyUp(&event);
+    }
+}
+
+pub(super) fn key_event(
+    window: &NSWindow,
+    kind: NSEventType,
+    code: u16,
+    characters: &str,
+    modifiers: NSEventModifierFlags,
+) -> Retained<NSEvent> {
     let key = NSString::from_str(characters);
-    for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
-        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            kind, NSPoint::default(), modifiers, 0., number, None, &key, &key, false, code,
-        ).unwrap();
-        if kind == NSEventType::KeyDown {
-            view.keyDown(&event);
-        } else {
-            view.keyUp(&event);
-        }
+    NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        kind, NSPoint::default(), modifiers, 0., window.windowNumber(), None, &key, &key, false, code,
+    ).unwrap()
+}
+
+/// Waits until `view` has the keyboard. An embedded view gets it with the first frame that shows it.
+pub(super) async fn wait_for_keyboard<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    view: &NSView,
+    cx: &mut AsyncApp,
+) {
+    let window = handle
+        .update(cx, |_, window, _| native_view(window).window())
+        .unwrap()
+        .unwrap();
+    while window.firstResponder().as_deref() != Some(&**view) {
+        let (send, frame) = oneshot::channel();
+        handle
+            .update(cx, |_, window, _| {
+                window.on_next_frame(move |_, _| {
+                    let _ = send.send(());
+                });
+            })
+            .unwrap();
+        frame.await.unwrap();
     }
 }
 
@@ -65,11 +110,8 @@ pub(super) async fn release_key_through_app<V: gpui::Render + 'static>(
     let view = handle
         .update(cx, |_, window, _| native_view(window))
         .unwrap();
-    let number = view.window().unwrap().windowNumber();
-    let key = NSString::from_str(characters);
-    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-        NSEventType::KeyUp, NSPoint::default(), modifiers, 0., number, None, &key, &key, false, code,
-    ).unwrap();
+    let window = view.window().unwrap();
+    let event = key_event(&window, NSEventType::KeyUp, code, characters, modifiers);
     NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
 }
 

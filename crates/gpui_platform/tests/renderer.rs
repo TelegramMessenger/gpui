@@ -28,7 +28,6 @@ fn headless_renderer() -> Result<Box<dyn PlatformHeadlessRenderer>> {
     gpui_platform::current_headless_renderer()?.context("this platform has no headless renderer")
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn a_bottom_border_leaves_the_top_corners_clear() -> Result<()> {
     let mut quad = solid_quad(0., 0., 12., 12., gpui::transparent_black());
@@ -47,6 +46,25 @@ fn a_bottom_border_leaves_the_top_corners_clear() -> Result<()> {
         }
     }
     assert_pixel(&image, 6, 11, WHITE);
+    Ok(())
+}
+
+#[test]
+fn a_border_color_without_a_border_leaves_the_corners_clear() -> Result<()> {
+    let mut quad = solid_quad(0., 0., 12., 12., gpui::black());
+    quad.corner_radii = Corners::all(ScaledPixels(4.));
+    quad.border_color = gpui::white();
+
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 12., 12., gpui::black()));
+    scene.insert_primitive(quad);
+    scene.finish();
+    let image = headless_renderer()?.render_scene_to_image(&scene, device_size(12, 12))?;
+    for y in 0..12 {
+        for x in 0..12 {
+            assert_pixel(&image, x, y, BLACK);
+        }
+    }
     Ok(())
 }
 
