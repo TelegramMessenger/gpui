@@ -1749,6 +1749,21 @@ impl WaylandConnection {
 }
 
 impl WaylandConnection {
+    #[cfg(test)]
+    pub(crate) fn decoration_test_surface(
+        &self,
+        handle: AnyWindowHandle,
+    ) -> super::decoration_test_support::SurfaceProbe {
+        let state = self.0.borrow();
+        let surface = state
+            .windows
+            .values()
+            .find(|window| window.handle().window_id() == handle.window_id())
+            .and_then(WaylandWindowStatePtr::xdg_surface)
+            .expect("xdg_surface for the probe window");
+        super::decoration_test_support::SurfaceProbe::new(surface, state.globals.qh.clone())
+    }
+
     pub(crate) fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(self.0.borrow().keyboard_layout.clone())
     }

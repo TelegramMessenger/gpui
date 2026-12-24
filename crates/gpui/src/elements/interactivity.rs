@@ -4326,6 +4326,22 @@ impl Interactivity {
 
         if let Some(hitbox) = hitbox
             && let Some(cursor_style) = cx.style_drag_over(|value, cx| {
+                let payload_type = value.type_id();
+                if !self.drag_drop.as_ref().is_some_and(|drag| {
+                    drag.drag_over_styles
+                        .iter()
+                        .any(|(state_type, _)| *state_type == payload_type)
+                        || drag
+                            .group_drag_over_styles
+                            .iter()
+                            .any(|(state_type, _)| *state_type == payload_type)
+                        || drag
+                            .drop_listeners
+                            .iter()
+                            .any(|(state_type, _)| *state_type == payload_type)
+                }) {
+                    return;
+                }
                 let Some(drag) = &self.drag_drop else {
                     return;
                 };

@@ -6952,10 +6952,29 @@ impl Window {
         }
     }
 
-    /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
+    /// Paint the inset shadows from `layers` into the scene at the current z-index. Should
     /// be called after the element's background so the shadow layers on top of the fill.
     /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
     pub fn paint_inset_shadows(
+        &mut self,
+        element: Bounds<Pixels>,
+        radii: Corners<Pixels>,
+        layers: &[BoxShadow],
+    ) {
+        self.invalidator.debug_assert_paint();
+        for run in layers.split(|shadow| {
+            shadow.inset
+                && shadow.offset == Point::default()
+                && shadow.blur_radius == Pixels::ZERO
+                && shadow.spread_radius == Pixels::ZERO
+        }) {
+            if !run.is_empty() {
+                self.paint_inset_shadow_run(element, radii, run);
+            }
+        }
+    }
+
+    fn paint_inset_shadow_run(
         &mut self,
         bounds: Bounds<Pixels>,
         corner_radii: Corners<Pixels>,
@@ -17788,6 +17807,33 @@ mod tests {
             cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         }
+    }
+
+    #[gpui::test]
+    fn zero_inset_shadow_does_not_paint_a_corner_outline(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(40.), px(40.)));
+            let radii = Corners::all(px(8.));
+            for (x, y, blur, spread, expected) in [
+                (0., 0., 0., 0., 0),
+                (2., 0., 0., 0., 1),
+                (0., 2., 0., 0., 1),
+                (0., 0., 2., 0., 1),
+                (0., 0., 0., 2., 1),
+            ] {
+                let shadow = crate::BoxShadow::new(px(x), px(y), crate::red())
+                    .blur_radius(px(blur))
+                    .spread_radius(px(spread))
+                    .inset();
+                window.clear_painted_scene();
+                window.paint_inset_shadows(bounds, radii, &[shadow]);
+                assert_eq!(
+                    window.flatten_painted_scene().shadows.len(),
+                    expected,
+                    "offset=({x}, {y}), blur={blur}, spread={spread}"
+                );
+            }
+        });
     }
 
     #[derive(Clone, Copy, PartialEq)]

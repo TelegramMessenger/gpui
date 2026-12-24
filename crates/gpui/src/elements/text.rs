@@ -2299,6 +2299,42 @@ mod tests {
     }
 
     #[crate::test]
+    fn resizing_a_clamped_label_keeps_punctuation_without_a_marker(cx: &mut TestAppContext) {
+        const SOURCE: &str = "C++ libraries";
+
+        struct Label {
+            marker: SharedString,
+            layout: TextLayout,
+        }
+
+        impl Render for Label {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let text = StyledText::new(SOURCE);
+                self.layout = text.layout().clone();
+                div()
+                    .w_full()
+                    .text_size(px(20.))
+                    .line_clamp(1)
+                    .text_overflow(TextOverflow::Truncate(self.marker.clone()))
+                    .child(text)
+            }
+        }
+
+        for (marker, clamped) in [("", "C++"), ("…", "C…")] {
+            let (label, window) = cx.add_window_view(|_, _| Label {
+                marker: marker.into(),
+                layout: TextLayout::default(),
+            });
+            for (width, expected) in [(200., SOURCE), (37., clamped), (200., SOURCE)] {
+                window.simulate_resize(size(px(width), px(100.)));
+                window.run_frame();
+                let visible = label.read_with(&window, |label, _| label.layout.text());
+                assert_eq!(visible, expected, "width {width}, marker {marker:?}");
+            }
+        }
+    }
+
+    #[crate::test]
     fn text_layout_excludes_lines_past_the_clamp(cx: &mut crate::TestAppContext) {
         let mut window = cx.add_empty_window();
         for (ellipsis, expected) in [(false, "α\nβ"), (true, "α\nβ…")] {

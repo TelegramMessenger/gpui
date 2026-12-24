@@ -517,6 +517,8 @@ impl WaylandSurfaceState {
         match self {
             WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.ack_configure(serial);
+                #[cfg(test)]
+                super::decoration_test_support::record_ack(xdg_surface, serial);
             }
             WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState { layer_surface, .. }) => {
                 layer_surface.ack_configure(serial);
@@ -1623,6 +1625,10 @@ impl WaylandWindowStatePtr {
         event: zxdg_toplevel_decoration_v1::Event,
     ) {
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
+            #[cfg(test)]
+            if let Some(surface) = self.xdg_surface() {
+                super::decoration_test_support::record_decoration(&surface, mode);
+            }
             match mode {
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide) => {
                     self.state.borrow_mut().decorations = WindowDecorations::Server;
@@ -2755,24 +2761,14 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn request_decorations(&self, decorations: WindowDecorations) {
-        let mut state = self.borrow_mut();
-        match state.surface_state.decoration().as_ref() {
-            Some(decoration) => {
-                decoration.set_mode(decorations.to_xdg());
-                state.decorations = decorations;
-                update_window(state);
-            }
-            None => {
-                if matches!(decorations, WindowDecorations::Server) {
-                    log::info!(
-                        "Server-side decorations requested, but the Wayland server does not support them. Falling back to client-side decorations."
-                    );
-                }
-                state.decorations = WindowDecorations::Client;
-                update_window(state);
-            }
+        let state = self.borrow();
+        if let Some(decoration) = state.surface_state.decoration() {
+            decoration.set_mode(decorations.to_xdg());
+        } else if decorations == WindowDecorations::Server {
+            log::info!(
+                "Server-side decorations requested, but the Wayland server does not support them. Falling back to client-side decorations."
+            );
         }
-        self.0.request_redraw();
     }
 
     fn window_controls(&self) -> WindowControls {

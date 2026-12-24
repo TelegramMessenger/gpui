@@ -916,7 +916,7 @@ impl X11WindowState {
                         x_window,
                         xproto::AtomEnum::WM_NAME,
                         xproto::AtomEnum::STRING,
-                        title.as_bytes(),
+                        &latin1_window_title(title),
                     ),
                 )?;
                 check_reply(
@@ -2198,6 +2198,13 @@ impl X11WindowStatePtr {
     }
 }
 
+fn latin1_window_title(title: &str) -> Vec<u8> {
+    title
+        .chars()
+        .map(|character| u8::try_from(character).unwrap_or(b'?'))
+        .collect()
+}
+
 impl PlatformWindow for X11Window {
     gpui::if_wayland! {
         fn set_exclusive_zone(&self, _zone: Pixels) {}
@@ -2511,7 +2518,7 @@ impl PlatformWindow for X11Window {
                 self.0.x_window,
                 xproto::AtomEnum::WM_NAME,
                 xproto::AtomEnum::STRING,
-                title.as_bytes(),
+                &latin1_window_title(title),
             ),
         )
         .log_err();

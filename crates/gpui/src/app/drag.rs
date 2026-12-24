@@ -83,6 +83,9 @@ impl Render for ExternalPaths {
     }
 }
 
+#[cfg(test)]
+mod typed_drag_tests;
+
 impl App {
     /// Is there currently something being dragged?
     pub fn has_active_drag(&self) -> bool {

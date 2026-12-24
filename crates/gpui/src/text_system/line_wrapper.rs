@@ -805,6 +805,11 @@ impl LineWrapper {
                 }
             }
         }
+        let trim_truncation_end: fn(&str) -> &str = if truncation_affix.is_empty() {
+            |text| text
+        } else {
+            trim_truncation_end
+        };
 
         drop(break_indices);
         if needs_truncation {

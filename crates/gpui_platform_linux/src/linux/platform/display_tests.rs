@@ -2520,3 +2520,226 @@ fn check_selection(cx: &AsyncApp) {
         assert_eq!(cx.read_clipboard(ClipboardKind::Standard), Some(item));
     });
 }
+
+#[cfg(feature = "x11")]
+#[test]
+#[ignore = "requires an isolated X11 display"]
+fn isolated_display_x11_window_title() {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+
+    assert_eq!(std::env::var("GPUI_TEST_COMPOSITOR").as_deref(), Ok("X11"));
+    assert_eq!(
+        std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap(),
+        std::env::var("DISPLAY").unwrap()
+    );
+    run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
+        Box::pin(async move {
+            assert_eq!(cx.update(|cx| cx.compositor_name()), "X11");
+            let options = WindowOptions {
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("Café".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_, cx| cx.new(|_| gpui::Empty))
+                .await
+                .unwrap();
+            let id = x11_window(handle, cx).parse().unwrap();
+            let (observer, _) = x11rb::connect(None).unwrap();
+            let atom = |name: &[u8]| {
+                observer
+                    .intern_atom(false, name)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .atom
+            };
+            let net_name = atom(b"_NET_WM_NAME");
+            let utf8 = atom(b"UTF8_STRING");
+            let wm_name = AtomEnum::WM_NAME;
+            let string = AtomEnum::STRING;
+            let assert_title = |stage: &str, title: &str, legacy: &[u8]| {
+                let modern = observer
+                    .get_property(false, id, net_name, utf8, 0, 64)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                let fallback = observer
+                    .get_property(false, id, wm_name, string, 0, 64)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                assert_eq!((modern.type_, modern.format), (utf8, 8));
+                assert_eq!(modern.value, title.as_bytes(), "_NET_WM_NAME");
+                assert_eq!((fallback.type_, fallback.format), (string.into(), 8));
+                assert_eq!(
+                    fallback.value, legacy,
+                    "WM_NAME after {stage} for {title:?}"
+                );
+            };
+            assert_title("creation", "Café", b"Caf\xe9");
+            for (title, legacy) in [
+                ("Café", &b"Caf\xe9"[..]),
+                ("Café 東京", &b"Caf\xe9 ??"[..]),
+                ("", &b""[..]),
+            ] {
+                handle
+                    .update(cx, |_, window, _| window.set_window_title(title))
+                    .unwrap();
+                assert_title("update", title, legacy);
+            }
+        })
+    });
+}
+
+#[cfg(feature = "wayland")]
+mod decoration_negotiation {
+    use super::*;
+    use crate::linux::wayland::decoration_test_support::{DecorationMode, SurfaceAcknowledgement};
+    use gpui::{Context, Decorations, Empty, WindowDecorations};
+    use std::cell::RefCell;
+    use wayland_backend::protocol::WEnum;
+
+    struct Observation {
+        before: bool,
+        pending: bool,
+        after: bool,
+        acknowledgement: SurfaceAcknowledgement,
+    }
+
+    thread_local! {
+        static SCENARIO_INPUT: RefCell<Option<(Rc<LinuxPlatform>, bool)>> = const { RefCell::new(None) };
+        static OBSERVATION: RefCell<Option<Observation>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    #[ignore = "requires a private Sway display"]
+    fn isolated_sway_decoration_negotiation() {
+        assert_eq!(
+            std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap(),
+            std::env::var("WAYLAND_DISPLAY").unwrap()
+        );
+        assert!(std::env::var_os("WAYLAND_SOCKET").is_none());
+        let (expect_server, expect_configure) =
+            match std::env::var("GPUI_TEST_SWAY_WINDOW").as_deref() {
+                Ok("tiled") => (true, None),
+                Ok("floating") => (false, Some(WEnum::Value(DecorationMode::ClientSide))),
+                _ => panic!("GPUI_TEST_SWAY_WINDOW must be tiled or floating"),
+            };
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::WAYLAND));
+        SCENARIO_INPUT.set(Some((platform.clone(), expect_configure.is_some())));
+        run_app(platform, scenario);
+        let result = OBSERVATION
+            .take()
+            .expect("timed out waiting for configure/ack on the probe surface");
+        assert!(
+            result.before,
+            "Sway must start with server-side decorations"
+        );
+        assert!(
+            result.pending,
+            "the request changed the mode before configure"
+        );
+        assert_eq!(
+            result.acknowledgement.decoration, expect_configure,
+            "decoration event paired with the acknowledged surface configure"
+        );
+        assert_eq!(result.after, expect_server, "mode after Sway's reply");
+    }
+
+    fn scenario(cx: &mut AsyncApp) -> futures::future::LocalBoxFuture<'_, ()> {
+        Box::pin(async move {
+            let (platform, waits_for_decoration) = SCENARIO_INPUT.take().unwrap();
+            let timeout = cx.background_executor().timer(Duration::from_secs(10));
+            futures::select! {
+                _ = observe_decoration(cx, platform, waits_for_decoration).fuse() => {},
+                _ = timeout.fuse() => {},
+            }
+        })
+    }
+
+    async fn observe_decoration(
+        cx: &mut AsyncApp,
+        platform: Rc<LinuxPlatform>,
+        waits_for_decoration: bool,
+    ) {
+        let (surface, opened) = oneshot::channel();
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    app_id: Some("gpui-k20-probe".into()),
+                    window_decorations: Some(WindowDecorations::Server),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let connection = platform.connection.borrow();
+                    let crate::linux::DisplayConnection::Wayland(connection) = &*connection else {
+                        panic!("probe window must use Wayland");
+                    };
+                    let probe =
+                        connection.decoration_test_surface(gpui::Window::window_handle(window));
+                    let initial = probe.observe();
+                    assert!(surface.send((probe, initial)).is_ok());
+                    cx.new(|_| DecorationProbeView)
+                },
+            )
+            .await
+            .unwrap();
+        let (probe, mut initial) = opened.await.expect("probe surface");
+        let server = Some(WEnum::Value(DecorationMode::ServerSide));
+        loop {
+            let acknowledgement = initial.next().await.expect("initial probe surface ack");
+            if acknowledgement.decoration == server {
+                break;
+            }
+        }
+        probe.sync().await.expect("Wayland sync before request");
+        let mut acknowledgements = probe.observe();
+        println!("Probe surface: xdg_surface@{}", probe.surface_id());
+        let (before, pending) = window
+            .update(cx, |_, window, _| {
+                let before = matches!(window.window_decorations(), Decorations::Server);
+                println!("Before the request: server-side={before}");
+                window.request_decorations(WindowDecorations::Client);
+                let pending = matches!(window.window_decorations(), Decorations::Server);
+                println!("Immediately after the request: server-side={pending}");
+                (before, pending)
+            })
+            .unwrap();
+
+        let acknowledgement = loop {
+            let acknowledgement = acknowledgements.next().await.expect("probe surface ack");
+            if !waits_for_decoration || acknowledgement.decoration.is_some() {
+                break acknowledgement;
+            }
+        };
+        probe.sync().await.expect("Wayland sync after ack");
+        let after = window
+            .update(cx, |_, window, _| {
+                matches!(window.window_decorations(), Decorations::Server)
+            })
+            .unwrap();
+        println!(
+            "Probe acknowledgement: xdg_surface@{} ack_configure({})",
+            probe.surface_id(),
+            acknowledgement.serial
+        );
+        println!("After the compositor reply: server-side={after}");
+        OBSERVATION.set(Some(Observation {
+            before,
+            pending,
+            after,
+            acknowledgement,
+        }));
+    }
+
+    struct DecorationProbeView;
+
+    impl Render for DecorationProbeView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            Empty
+        }
+    }
+}
