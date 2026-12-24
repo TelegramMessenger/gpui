@@ -403,6 +403,44 @@ fn check_refresh_loop_stops_while_idle() {
     assert!(dispatch_until(&|| refreshes.get() > 2));
 }
 
+#[cfg(feature = "x11")]
+#[test]
+#[ignore = "requires a private display"]
+fn isolated_display_single_clipboard_buffer() {
+    if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() != Ok("X11") {
+        return;
+    }
+    assert_eq!(
+        std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap(),
+        std::env::var("DISPLAY").unwrap()
+    );
+    let platform = LinuxPlatform::new(WindowingModes::all());
+    let client = crate::linux::X11Connection::attach(
+        platform.loop_handle.clone(),
+        platform.common.clone(),
+        &gpui::GraphicalEnvironment::detect(),
+    )
+    .unwrap();
+    let kind = ClipboardKind::Standard;
+    for item in [
+        ClipboardItem::new_string_with_json_metadata("a\r\n🦀".into(), vec![3, 4]),
+        Image::from_bytes(ImageFormat::PNG, PNG.to_vec()).into(),
+    ] {
+        client.write_clipboard(kind, item.clone());
+        let read = || client.read_clipboard(kind, &platform.clipboard_image_preferences.borrow());
+        assert_eq!(read().as_ref(), Some(&item));
+        assert_eq!(read().as_ref(), Some(&item));
+        let state = (*client).0.borrow();
+        let cached = state.clipboard_item.as_ref().unwrap();
+        let capacity = match cached.entries() {
+            [gpui::ClipboardEntry::String(string)] => string.text.capacity(),
+            [gpui::ClipboardEntry::Image(image)] => image.bytes.capacity(),
+            _ => panic!("missing cached clipboard entry"),
+        };
+        assert_eq!(capacity, 0, "the client kept a second buffer");
+    }
+}
+
 async fn exercise_display(cx: &mut AsyncApp) {
     // Neither --ignored nor the window manager opt-in authorizes global input.
     let compositor = cx.update(|cx| cx.compositor_name());

@@ -2659,11 +2659,14 @@ impl X11Client {
 
     pub(crate) fn write_clipboard(&self, kind: ClipboardKind, item: gpui::ClipboardItem) {
         let mut state = self.0.borrow_mut();
-        state
+        let Some(item) = state
             .clipboard
-            .set(&item, kind, clipboard::WaitConfig::None)
+            .set_owned(item, kind, clipboard::WaitConfig::None)
             .with_context(|| format!("X11: Failed to write to clipboard ({kind:?})"))
-            .log_with_level(log::Level::Debug);
+            .log_with_level(log::Level::Debug)
+        else {
+            return;
+        };
         match kind {
             ClipboardKind::Standard => state.clipboard_item = Some(item),
             ClipboardKind::Primary => state.primary_item = Some(item),
@@ -2675,6 +2678,20 @@ impl X11Client {
         kind: ClipboardKind,
         preferences: &gpui::ClipboardImagePreferences,
     ) -> Option<gpui::ClipboardItem> {
+        if let Some(item) = self.cached_clipboard_item(kind)
+            && let Some(item) = self.0.borrow().clipboard.restore(item, kind)
+        {
+            return Some(item);
+        }
+        self.0
+            .borrow()
+            .clipboard
+            .get_any(kind, preferences)
+            .with_context(|| format!("X11: Failed to read from clipboard ({kind:?})"))
+            .log_with_level(log::Level::Debug)
+    }
+
+    fn cached_clipboard_item(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         let state = self.0.borrow_mut();
         // if the last copy was from this app, return our cached item
         // which has metadata attached.
@@ -2684,11 +2701,7 @@ impl X11Client {
                 ClipboardKind::Primary => state.primary_item.clone(),
             };
         }
-        state
-            .clipboard
-            .get_any(kind, preferences)
-            .with_context(|| format!("X11: Failed to read from clipboard ({kind:?})"))
-            .log_with_level(log::Level::Debug)
+        None
     }
 
     /// Activates the topmost window of the app, unless one of its windows has the focus. During a

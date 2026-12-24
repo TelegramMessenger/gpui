@@ -221,6 +221,8 @@ struct Selection {
     data_changed: Condvar,
 }
 
+mod owned;
+
 #[derive(Debug, Clone)]
 struct ClipboardData {
     bytes: Vec<u8>,
