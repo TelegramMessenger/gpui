@@ -176,14 +176,64 @@ impl ImageDecoder for DefaultImageDecoder {
                 }
             }
             format => {
+                use image::ImageDecoder as _;
                 let Some(decoder) = static_decoder(bytes, format)? else {
                     return Ok(None);
                 };
-                decode_static_image(decoder, max_image_bytes)?
+                if format == image::ImageFormat::Png
+                    && decoder.color_type() == image::ColorType::Rgba8
+                {
+                    decode_rgba8_png(decoder, max_image_bytes)?
+                } else {
+                    decode_static_image(decoder, max_image_bytes)?
+                }
             }
         };
         Ok(Some(image))
     }
+}
+
+fn decode_rgba8_png(
+    mut decoder: impl image::ImageDecoder,
+    max_image_bytes: u64,
+) -> Result<RenderImage> {
+    use image::metadata::Orientation::*;
+
+    check_decoded_size(&decoder, max_image_bytes)?;
+    let orientation = decoder.orientation().context("reading PNG orientation")?;
+    let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
+    let frame = match orientation {
+        Rotate90 | Rotate90FlipH | Rotate270 | Rotate270FlipH => {
+            let rgba = image.into_rgba8();
+            let reverse_x = matches!(orientation, Rotate270 | Rotate270FlipH);
+            let reverse_y = matches!(orientation, Rotate90 | Rotate270FlipH);
+            let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+            let mut pixels = vec![[0; 4]; width * height];
+            // Transpose in strips so the active destination rows stay in cache.
+            const STRIP: usize = 32;
+            for start in (0..width).step_by(STRIP) {
+                let end = (start + STRIP).min(width);
+                for (y, row) in rgba.as_chunks::<4>().0.chunks_exact(width).enumerate() {
+                    let column = if reverse_y { height - 1 - y } else { y };
+                    for (x, &[r, g, b, a]) in (start..end).zip(&row[start..end]) {
+                        let row = if reverse_x { width - 1 - x } else { x };
+                        pixels[row * height + column] = [b, g, r, a];
+                    }
+                }
+            }
+            ImageFrame::from_bgra(
+                rgba.height(),
+                rgba.width(),
+                pixels.into_flattened(),
+                Duration::ZERO,
+            )?
+        }
+        NoTransforms | Rotate180 | FlipHorizontal | FlipVertical => {
+            image.apply_orientation(orientation);
+            ImageFrame::from_rgba(image.into_rgba8(), Duration::ZERO)?
+        }
+    };
+    Ok(RenderImage::from_frames([frame]))
 }
 
 fn rgba_bytes(width: u32, height: u32) -> u64 {
@@ -784,6 +834,49 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn rgba_png_orientation_matches_image_and_respects_the_decode_limit() -> Result<()> {
+        use image::{ImageEncoder as _, codecs::png::PngEncoder, metadata::Orientation};
+
+        // Cross a strip boundary with distinct channels and non-opaque alpha.
+        let source = RgbaImage::from_fn(35, 7, |x, y| {
+            Rgba([x as u8, y as u8, (3 * x + y) as u8, (7 * x + y) as u8])
+        });
+        for tag in 0..=9 {
+            let mut png = Vec::new();
+            let mut encoder = PngEncoder::new(&mut png);
+            match tag {
+                0 => {}
+                9 => encoder.set_exif_metadata(vec![0x49, 0x49, 42])?,
+                _ => encoder.set_exif_metadata(vec![
+                    0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, tag, 0, 0, 0,
+                    0, 0, 0, 0,
+                ])?,
+            }
+            encoder.write_image(
+                &source,
+                source.width(),
+                source.height(),
+                image::ExtendedColorType::Rgba8,
+            )?;
+            let mut limits = ImageDecodeLimits {
+                max_image_bytes: source.len() as u64,
+                ..ImageDecodeLimits::default()
+            };
+            let decoded = DefaultImageDecoder.decode(&png, None, limits)?.unwrap();
+            let mut expected = DynamicImage::ImageRgba8(source.clone());
+            if let Some(orientation) = Orientation::from_exif(tag) {
+                expected.apply_orientation(orientation);
+            }
+            let frame = ImageFrame::from_rgba(expected.into_rgba8(), Duration::ZERO)?;
+            assert_eq!(decoded.size(0), frame.size(), "EXIF {tag}");
+            assert_eq!(decoded.as_bytes(0).unwrap(), frame.as_bytes(), "EXIF {tag}");
+            limits.max_image_bytes -= 1;
+            assert!(DefaultImageDecoder.decode(&png, None, limits).is_err());
+        }
+        Ok(())
     }
 
     #[test]
