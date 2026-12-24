@@ -582,6 +582,13 @@ impl WindowsWindowInner {
         ) else {
             return Some(1);
         };
+        let types_character = matches!(
+            &input,
+            PlatformInput::KeyDown(KeyDownEvent { keystroke, .. })
+                if keystroke.key_char.is_some()
+                    && !keystroke.modifiers.platform
+                    && keystroke.modifiers.control == keystroke.modifiers.alt
+        );
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -591,7 +598,13 @@ impl WindowsWindowInner {
 
         self.state.callbacks.input.set(Some(func));
 
-        if handled { Some(0) } else { Some(1) }
+        if !handled {
+            return Some(1);
+        }
+        if types_character {
+            crate::keyboard::end_dead_key(vkey, lparam);
+        }
+        Some(0)
     }
 
     fn handle_keyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {

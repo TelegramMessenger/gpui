@@ -25,12 +25,15 @@ async fn window_title_round_trip(cx: &mut AsyncApp) {
     handle
         .update(cx, |_, window, _| {
             assert_eq!(window.window_title(), "Initial – title");
-            for title in ["Updated 🦀", ""] {
+            // Wayland ends the connection of an app that sends such a title as it is.
+            let long = "я".repeat(5000);
+            for title in ["Updated 🦀", &long, ""] {
                 window.set_window_title(title);
                 assert_eq!(window.window_title(), title);
             }
         })
         .unwrap();
+    open_window(cx).await;
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use crate::{
     AnyTooltip, AnyView, App, Bounds, DispatchPhase, EntityId, FileDropEvent, LongPressEvent,
-    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollEvent, Task,
-    TooltipId, TouchPhase, Window,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Task,
+    TooltipId, TouchPhase, Window, px, size,
 };
 use std::{
     any::{Any, TypeId},
@@ -190,7 +190,13 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
                 );
                 // A press or scroll changes the target under the pointer, so cancel any pending
                 // tooltip and dismiss non-hoverable tooltips when the tooltip itself isn't hovered.
-                clear_active_tooltip_if_dismissible(&active_tooltip, tooltip_id, window);
+                // Fingers that rest on a touchpad send a scroll event too, but it moves nothing.
+                let moves_nothing = event.downcast_ref::<ScrollEvent>().is_some_and(|scroll| {
+                    scroll.delta.pixel_delta(px(1.), size(px(1.), px(1.))) == Point::default()
+                });
+                if !moves_nothing {
+                    clear_active_tooltip_if_dismissible(&active_tooltip, tooltip_id, window);
+                }
             } else if event_type == TypeId::of::<MouseExitEvent>() {
                 // No mouse move reports that the pointer left the window.
                 clear_active_tooltip(&active_tooltip, window);

@@ -68,9 +68,13 @@ pub(crate) struct Callbacks {
     button_layout_changed: Option<Box<dyn FnMut()>>,
 }
 
-/// `wayland-client` panics on a string with a NUL byte.
+/// The longest string in a request, in bytes. A longer message than 4096 bytes ends the connection,
+/// and with it the app. The string shares it with a header and the other arguments.
+const STRING_LIMIT: usize = 4000;
+
+/// Prepares text for a request. `wayland-client` panics on a string with a NUL byte.
 fn wayland_string(text: &str) -> String {
-    text.replace('\0', " ")
+    text[..text.floor_char_boundary(STRING_LIMIT)].replace('\0', " ")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3673,6 +3677,41 @@ mod fullscreen_output_tests {
     delegate_noop!(State: ignore xdg_wm_base::XdgWmBase);
     delegate_noop!(State: ignore xdg_surface::XdgSurface);
     delegate_noop!(State: ignore xdg_toplevel::XdgToplevel);
+
+    #[test]
+    fn long_titles_fit_into_one_message() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let queue = connection.new_event_queue::<State>();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let compositor: wl_compositor::WlCompositor = registry.bind(1, 1, &handle, ());
+        let wm_base: xdg_wm_base::XdgWmBase = registry.bind(2, 1, &handle, ());
+        let surface = compositor.create_surface(&handle, ());
+        let toplevel = wm_base
+            .get_xdg_surface(&surface, &handle, ())
+            .get_toplevel(&handle, ());
+        connection.flush().unwrap();
+        let mut requests = vec![0; 32 * 1024];
+        assert!(server.read(&mut requests).unwrap() > 0);
+
+        for title in ["short".to_string(), "я".repeat(5000), "語".repeat(3000)] {
+            toplevel.set_title(wayland_string(&title));
+            connection.flush().unwrap();
+            let received = server.read(&mut requests).unwrap();
+            // The object, the size with the request, the length of the text, and the text.
+            let word = |ix: usize| {
+                let bytes = requests[ix * 4..].first_chunk().unwrap();
+                u32::from_ne_bytes(*bytes) as usize
+            };
+            let (size, length) = (word(1) >> 16, word(2));
+            assert_eq!(received, size);
+            assert!(size <= 4096, "a message of {size} bytes");
+            let sent = str::from_utf8(&requests[12..12 + length - 1]).unwrap();
+            assert!(title.starts_with(sent));
+            assert!(sent.len() >= title.len().min(3990), "only {}", sent.len());
+        }
+    }
 
     #[test]
     fn windows_open_fullscreen_on_their_display() {

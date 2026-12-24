@@ -25,6 +25,7 @@ use core_text::{
         kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait,
     },
     line::CTLine,
+    run::CTRun,
     string_attributes::{kCTFontAttributeName, kCTParagraphStyleAttributeName},
 };
 use font_kit::{
@@ -45,11 +46,14 @@ use gpui::{
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use gpui_util::font_data_cache::FontDataCache;
-use objc2_core_text::{CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier};
+use objc2_core_text::{
+    CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier, CTRunStatus,
+};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use pathfinder_geometry::{rect::RectF, vector::Vector2F};
 use smallvec::SmallVec;
 use std::{borrow::Cow, char, convert::TryFrom, ops::Range, ptr::NonNull, sync::Arc};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(target_os = "macos")]
 use {
@@ -1335,6 +1339,14 @@ impl AppleTextSystemState {
         let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
         let mut ix_converter = StringIndexConverter::new(text);
         let mut missing_text_indices = Vec::new();
+        let mut hanging_space_x = 0.;
+        let joins_characters = !text_is_ascii && text.chars().any(may_join_another);
+        let letter_starts = if joins_characters {
+            text.grapheme_indices(true).map(|(ix, _)| ix).collect()
+        } else {
+            Vec::new()
+        };
+        let mut run_glyphs = Vec::new();
         for run in glyph_runs.into_iter() {
             let attributes = run.attributes().unwrap();
             let font = unsafe {
@@ -1397,16 +1409,43 @@ impl AppleTextSystemState {
                 if is_last_resort || glyph_id == 0 {
                     missing_text_indices.push(utf8_ix);
                 }
-                glyphs.push(ShapedGlyph {
+                if position.x < hanging_space_x && text[utf8_ix..].starts_with(char::is_whitespace)
+                {
+                    hanging_space_x = position.x;
+                }
+                let glyph = ShapedGlyph {
                     id: GlyphId(glyph_id as u32),
                     position: point(position.x as f32, -position.y as f32).map(px),
                     index: utf8_ix,
                     is_emoji: self.is_color_glyph(font_id, GlyphId(glyph_id.into())),
-                });
+                };
+                if joins_characters {
+                    run_glyphs.push(glyph);
+                } else {
+                    glyphs.push(glyph);
+                }
+            }
+            if joins_characters {
+                join_clusters(
+                    text,
+                    &letter_starts,
+                    &mut run_glyphs,
+                    is_right_to_left(&run),
+                );
+                for glyph in run_glyphs.drain(..) {
+                    glyphs.push(glyph);
+                }
             }
         }
         if runs.last().is_some_and(|run| run.glyphs.is_empty()) {
             runs.pop();
+        }
+        // Core Text hangs the spaces at the end of a right-to-left line over its left edge, but
+        // counts them in the width.
+        if hanging_space_x < 0. {
+            for run in &mut runs {
+                run.glyphs.translate(0, px(-hanging_space_x as f32));
+            }
         }
         if let Some(sink) = &self.missing_glyph_sink {
             let missing_glyphs =
@@ -1426,6 +1465,111 @@ impl AppleTextSystemState {
             descent: max_descent.into(),
             len: text.len(),
         }
+    }
+}
+
+fn is_right_to_left(run: &CTRun) -> bool {
+    // SAFETY: Both types stand for the same Core Text object, which `run` keeps alive.
+    let status = unsafe { (*run.as_concrete_TypeRef().cast::<objc2_core_text::CTRun>()).status() };
+    status.contains(CTRunStatus::RightToLeft)
+}
+
+/// Whether a character may form one letter with the one before or after it. Most text has none, and
+/// each of its characters stands alone: Latin, Greek and Cyrillic letters, punctuation, symbols, and
+/// Chinese, Japanese and Korean characters.
+fn may_join_another(character: char) -> bool {
+    !matches!(
+        character,
+        '\0'..='\u{2ff}'
+            | '\u{370}'..='\u{482}'
+            | '\u{48a}'..='\u{590}'
+            | '\u{200e}'..='\u{20cf}'
+            | '\u{2100}'..='\u{2bff}'
+            | '\u{3000}'..='\u{3029}'
+            | '\u{3030}'..='\u{3098}'
+            | '\u{309b}'..='\u{9fff}'
+            | '\u{ac00}'..='\u{d7a3}'
+            | '\u{ff01}'..='\u{ff9d}'
+    )
+}
+
+/// Whether the character at `index` always belongs to the letter before it.
+fn is_mark(text: &str, index: usize) -> bool {
+    let Some(character) = text[index..].chars().next() else {
+        return false;
+    };
+    let mut with_letter = [b'a'; 5];
+    let len = 1 + character.encode_utf8(&mut with_letter[1..]).len();
+    str::from_utf8(&with_letter[..len]).is_ok_and(|text| text.graphemes(true).count() == 1)
+}
+
+/// Gives all glyphs of a cluster in a run the index of its first character, as the other platforms'
+/// text systems do. `letter_starts` are the starts of all letters of the text.
+///
+/// Core Text gives each glyph the index of its own character. A mark over a letter has another
+/// index than the letter then, and Indic scripts draw some characters before the ones they follow
+/// in the text, such as the vowel sign of हि. Carets and hits need whole letters in the order in
+/// which the run reads.
+fn join_clusters(
+    text: &str,
+    letter_starts: &[usize],
+    glyphs: &mut [ShapedGlyph],
+    is_right_to_left: bool,
+) {
+    let mut indices = glyphs
+        .iter()
+        .map(|glyph| glyph.index)
+        .collect::<SmallVec<[usize; 64]>>();
+    indices.sort_unstable();
+    let Some(&run_start) = indices.first() else {
+        return;
+    };
+    // The letter of a mark in another font is in another run.
+    let letter_start = |index| {
+        letter_starts[letter_starts.partition_point(|&start| start <= index) - 1].max(run_start)
+    };
+    indices.dedup_by_key(|index| letter_start(*index));
+    // The second letter of a ligature, like the alef of لا, has no glyph but those of its marks. They
+    // belong to the first letter. A letter with other glyphs stays a letter, like र्टी without a
+    // glyph for its first character.
+    indices.retain(|index| *index == letter_start(*index) || !is_mark(text, *index));
+    let starts = indices
+        .into_iter()
+        .map(letter_start)
+        .collect::<SmallVec<[usize; 64]>>();
+    let cluster_start = |index| starts[starts.partition_point(|&start| start <= index) - 1];
+
+    if is_right_to_left {
+        // The left edge of a cluster is the one of its first glyph. Marks come before their letter,
+        // and so do dots that a font draws as glyphs of their own.
+        for letter in glyphs.chunk_by_mut(|a, b| cluster_start(a.index) == cluster_start(b.index)) {
+            letter.reverse();
+            letter.sort_by_key(|glyph| glyph.index);
+            let start = cluster_start(letter[0].index);
+            for glyph in letter {
+                glyph.index = start;
+            }
+        }
+        return;
+    }
+
+    // Join the letters that trade places. A cluster starts where all glyphs before it are of
+    // earlier text and all others are not.
+    let mut following = SmallVec::<[usize; 32]>::from_elem(0, glyphs.len());
+    let mut smallest = usize::MAX;
+    for (glyph, following) in glyphs.iter_mut().zip(&mut following).rev() {
+        glyph.index = cluster_start(glyph.index);
+        smallest = smallest.min(glyph.index);
+        *following = smallest;
+    }
+    let mut cluster = smallest;
+    let mut largest = None;
+    for (glyph, following) in glyphs.iter_mut().zip(following) {
+        if largest.is_some_and(|largest| largest < following) {
+            cluster = following;
+        }
+        largest = largest.max(Some(glyph.index));
+        glyph.index = cluster;
     }
 }
 
@@ -1846,17 +1990,18 @@ mod optical_size_tests {
 mod tests {
     use super::{
         CFNumber, CFString, CTFontTraits, MAX_SHAPED_RUN_TEXT, MAX_SIZED_FONTS,
-        has_required_font_traits, kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait,
-        kCTFontWidthTrait,
+        has_required_font_traits, join_clusters, kCTFontSlantTrait, kCTFontSymbolicTrait,
+        kCTFontWeightTrait, kCTFontWidthTrait, may_join_another,
     };
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
     use core_text::font::CTFontNameSpecifier;
     use gpui::{
-        DevicePixels, FontFallbacks, FontRun, FontWeight, LineLayout, PlatformTextSystem,
-        RenderGlyphParams, font, point, px,
+        DevicePixels, FontFallbacks, FontRun, FontWeight, GlyphId, LineLayout, PlatformTextSystem,
+        RenderGlyphParams, ShapedGlyph, font, point, px,
     };
     use std::{borrow::Cow, sync::Arc};
+    use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
     #[test]
     fn required_font_traits_must_be_present_and_numeric() {
@@ -2574,5 +2719,106 @@ mod tests {
             let all = ink(bounds.dilate(DevicePixels(200)));
             assert_eq!(ink(bounds), all, "{family}: clipped glyph");
         }
+    }
+
+    #[test]
+    fn characters_that_stand_alone_have_letter_boundaries_on_both_sides() {
+        for character in ('\0'..=char::MAX).filter(|&character| !may_join_another(character)) {
+            let text = format!("a{character}a");
+            for index in [1, 1 + character.len_utf8()] {
+                let mut cursor = GraphemeCursor::new(index, text.len(), true);
+                assert_eq!(
+                    cursor.is_boundary(&text, 0),
+                    Ok(true),
+                    "{character:?} at {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn carets_around_arabic_words_stand_at_their_edges() {
+        let system = AppleTextSystem::new();
+        let font_id = system.font_id(&font(".SystemUIFont")).unwrap();
+        // The system font draws the dots of في with glyphs of their own, and لإ with one glyph.
+        for word in ["في", "ل\u{652}إ\u{650}س", "الْإِسْلَامُ"] {
+            let len = word.len();
+            let layout = system.layout_line(word, px(16.), &[FontRun { len, font_id }]);
+            let caret = |index| {
+                let bounds = layout.caret_bounds_for_index(index, px(20.));
+                bounds.unwrap().origin.x
+            };
+            assert_eq!((caret(0), caret(len)), (layout.width, px(0.)), "{word}");
+        }
+    }
+
+    #[test]
+    fn letters_that_trade_places_join_and_others_stay_apart() {
+        // Returns the place of each glyph in the run before, and its cluster.
+        let clusters = |text: &str, indices: &[usize], is_right_to_left| {
+            let mut glyphs = indices
+                .iter()
+                .enumerate()
+                .map(|(ix, &index)| ShapedGlyph {
+                    id: GlyphId(ix as u32),
+                    position: point(px(ix as f32), px(0.)),
+                    index,
+                    is_emoji: false,
+                })
+                .collect::<Vec<_>>();
+            let letter_starts = text.grapheme_indices(true).map(|(ix, _)| ix);
+            join_clusters(
+                text,
+                &letter_starts.collect::<Vec<_>>(),
+                &mut glyphs,
+                is_right_to_left,
+            );
+            glyphs
+                .iter()
+                .map(|glyph| (glyph.id.0, glyph.index))
+                .collect::<Vec<_>>()
+        };
+        // The first letter of ರ್ಮ is drawn after the second, and they are two graphemes.
+        assert_eq!(
+            clusters("ಅರ್ಮಅ", &[0, 9, 3, 12], false),
+            [(0, 0), (1, 3), (2, 3), (3, 12)]
+        );
+        // A run of its own for the last letter and its mark.
+        assert_eq!(clusters("कमि", &[6, 3], false), [(0, 3), (1, 3)]);
+        // Only the letter tells the left edge of its cluster, so it comes before its marks.
+        assert_eq!(
+            clusters("ש\u{5b8}\u{5c1}ל", &[6, 2, 4, 0], true),
+            [(0, 6), (3, 0), (1, 0), (2, 0)]
+        );
+        // Some fonts draw the dots of a letter with a glyph of their own.
+        assert_eq!(clusters("ن", &[0, 0], true), [(1, 0), (0, 0)]);
+        assert_eq!(
+            clusters("زن\u{650}", &[4, 2, 2, 0, 0], true),
+            [(2, 2), (1, 2), (0, 2), (4, 0), (3, 0)]
+        );
+        // The system font draws lam and alef with one glyph, which gets the index of the lam. The
+        // mark on the alef belongs to it too.
+        assert_eq!(
+            clusters("ل\u{652}إ\u{650}س", &[8, 6, 2, 0], true),
+            [(0, 8), (3, 0), (2, 0), (1, 0)]
+        );
+        // One glyph for three letters, with marks on the second and third.
+        assert_eq!(
+            clusters("لل\u{651}ه\u{650}", &[8, 4, 0], true),
+            [(2, 0), (1, 0), (0, 0)]
+        );
+        // Core Text gives no glyph of र्टी the index of the र, but it is a letter of its own.
+        assert_eq!(
+            clusters("पार्टी", &[0, 3, 12, 15], false),
+            [(0, 0), (1, 0), (2, 6), (3, 6)]
+        );
+        // The vowel sign of the third letter is drawn before the ligature with the second.
+        assert_eq!(
+            clusters("ಸ್ತ್ರೀ", &[0, 3, 9, 15], false),
+            [(0, 0), (1, 0), (2, 0), (3, 0)]
+        );
+        // The letter of the mark is in another run.
+        assert_eq!(clusters("a\u{301}b", &[1, 3], false), [(0, 1), (1, 3)]);
+        assert_eq!(clusters("", &[], false), []);
     }
 }

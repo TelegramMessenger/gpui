@@ -9536,6 +9536,45 @@ mod tests {
     }
 
     #[test]
+    fn tooltip_stays_while_fingers_rest_on_the_touchpad() {
+        let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
+        let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
+        let active_tooltip = weak_active_tooltip.upgrade().unwrap();
+        let scroll = |test_app: &mut TestAppContext, touch_phase, distance| {
+            let event = ScrollEvent {
+                position: point(px(10.), px(10.)),
+                delta: ScrollDelta::Pixels(point(px(0.), distance)),
+                touch_phase,
+                ..Default::default()
+            };
+            test_app
+                .update_window(any_window, |_, window, cx| {
+                    window.dispatch_event(event.to_platform_input(), cx);
+                })
+                .unwrap();
+        };
+
+        scroll(&mut test_app, TouchPhase::Started, px(0.));
+        scroll(&mut test_app, TouchPhase::Ended, px(0.));
+        assert!(matches!(
+            active_tooltip.borrow().as_ref(),
+            Some(ActiveTooltip::WaitingForShow { .. })
+        ));
+
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.run_until_parked();
+        scroll(&mut test_app, TouchPhase::Started, px(0.));
+        scroll(&mut test_app, TouchPhase::Cancelled, px(0.));
+        assert!(matches!(
+            active_tooltip.borrow().as_ref(),
+            Some(ActiveTooltip::Visible { .. })
+        ));
+
+        scroll(&mut test_app, TouchPhase::Moved, px(-10.));
+        assert!(active_tooltip.borrow().is_none());
+    }
+
+    #[test]
     fn tooltip_waiting_for_show_is_cancelled_by_mouse_press() {
         let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
 

@@ -40,13 +40,13 @@ use windows::{
 };
 
 #[test]
-fn handled_backspace_and_enter_end_the_pending_dead_key() -> anyhow::Result<()> {
+fn handled_keys_end_the_pending_dead_key() -> anyhow::Result<()> {
     use windows::{
         Win32::UI::Input::KeyboardAndMouse::{
             ActivateKeyboardLayout, GetKeyboardLayoutList, GetKeyboardState, HKL, KLF_NOTELLSHELL,
             LoadKeyboardLayoutW, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetKeyboardState,
             UnloadKeyboardLayout, VK_A, VK_BACK, VK_CONTROL, VK_E, VK_ESCAPE, VK_F9, VK_LEFT,
-            VK_OEM_7, VK_RETURN, VK_TAB,
+            VK_OEM_7, VK_Q, VK_RETURN, VK_TAB,
         },
         core::w,
     };
@@ -60,6 +60,9 @@ fn handled_backspace_and_enter_end_the_pending_dead_key() -> anyhow::Result<()> 
         (VK_ESCAPE, false, "'<escape>e"),
         // The window doesn't handle Tab, so Windows translates it as well.
         (VK_TAB, false, "'e"),
+        // The app gets the accent with these letters, so the next letter has none.
+        (VK_A, false, "<a (Some(\"á\"), false)>e"),
+        (VK_Q, false, "<q (Some(\"'q\"), false)>e"),
         // Windows keeps the dead key pending for these two.
         (VK_LEFT, false, "<left>é"),
         (VK_A, true, "<a>é"),
@@ -84,7 +87,7 @@ fn handled_backspace_and_enter_end_the_pending_dead_key() -> anyhow::Result<()> 
             inner.state.callbacks.input.set(Some(Box::new(move |event| {
                 let mut propagate = true;
                 if let PlatformInput::KeyDown(event) = event
-                    && let key @ ("a" | "backspace" | "enter" | "escape" | "left" | "f8") =
+                    && let key @ ("a" | "backspace" | "enter" | "escape" | "left" | "q" | "f8") =
                         event.keystroke.key.as_str()
                 {
                     propagate = false;

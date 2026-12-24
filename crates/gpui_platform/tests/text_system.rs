@@ -1411,6 +1411,187 @@ fn wrapped_hebrew_keeps_the_logical_start_on_the_first_row() -> Result<()> {
     Ok(())
 }
 
+/// A space at the end of a right-to-left line is at its left edge. The caret after it is there too,
+/// and the caret before the first letter stays at the right edge.
+#[test]
+fn spaces_at_the_end_of_right_to_left_lines_stay_inside_the_line() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(text_system)));
+    let height = px(20.);
+    let line = |text: &'static str| {
+        let runs = [TextRun {
+            len: text.len(),
+            font: font("Noto Sans Hebrew"),
+            ..Default::default()
+        }];
+        system.shape_line(text.into(), px(16.), &runs, None)
+    };
+    let word = line("אבג").width();
+    let space = line("אבג אבג").width() - word * 2.;
+    for (text, spaces) in [
+        ("אבג ", 1.),
+        ("אבג  ", 2.),
+        // An invisible mark for the direction doesn't change where the space is.
+        ("אבג \u{200f}", 1.),
+    ] {
+        let line = line(text);
+        assert!(
+            (line.width() - word - space * spaces).abs() < px(0.01),
+            "{text:?} is {:?} wide, its word {word:?} and a space {space:?}",
+            line.width()
+        );
+        for (index, expected) in [(0, line.width()), ("אבג".len(), space * spaces)] {
+            let caret = line
+                .caret_bounds_for_index(index, height)
+                .context("missing caret")?;
+            assert!(
+                (caret.origin.x - expected).abs() < px(0.01),
+                "the caret at {index} of {text:?} is at {:?} instead of {expected:?}",
+                caret.origin.x
+            );
+        }
+        for glyph in line.runs.iter().flat_map(|run| &run.glyphs) {
+            assert!(
+                glyph.position.x > px(-0.01),
+                "{text:?}: the glyph for {} is at {:?}, outside the line",
+                glyph.index,
+                glyph.position.x
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Check that every glyph of `letters` belongs to the start of a letter, and that carets and
+/// clicks find the letters in the order in which they are drawn.
+#[track_caller]
+fn assert_carets_between_letters(layout: &LineLayout, letters: &[&str], right_to_left: bool) {
+    let mut starts = vec![0];
+    for letter in letters {
+        starts.push(starts[starts.len() - 1] + letter.len());
+    }
+    for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
+        assert!(
+            starts.contains(&glyph.index),
+            "{letters:?}: a glyph belongs to {}, inside a letter",
+            glyph.index
+        );
+    }
+
+    let mut carets = starts
+        .iter()
+        .map(|&index| {
+            let caret = layout.caret_bounds_for_index(index, px(20.)).unwrap();
+            (caret.origin.x, index)
+        })
+        .collect::<Vec<_>>();
+    if right_to_left {
+        carets.reverse();
+    }
+    assert!(
+        carets.is_sorted_by(|left, right| left.0 < right.0),
+        "the carets of {letters:?} are at {carets:?}"
+    );
+    let (left, right) = (carets[0], carets[letters.len()]);
+    assert!(
+        left.0.abs() < px(0.01) && (right.0 - layout.width).abs() < px(0.01),
+        "the outer carets of {letters:?} are at {left:?} and {right:?} in {:?}",
+        layout.width
+    );
+    for (x, index) in carets {
+        assert_eq!(layout.closest_index_for_x(x), index, "{letters:?} at {x:?}");
+    }
+}
+
+/// A click beside a letter with marks puts the caret before or after all of them, on the side
+/// where the letter is.
+#[test]
+fn marks_belong_to_their_letter() -> Result<()> {
+    let system = text_system_with_ibm_plex()?;
+    system.add_fonts(vec![
+        Cow::Borrowed(NOTO_ARABIC),
+        Cow::Borrowed(NOTO_DEVANAGARI),
+        Cow::Borrowed(NOTO_HEBREW),
+    ])?;
+    let fallbacks = [
+        "Noto Sans Arabic",
+        "Noto Sans Devanagari",
+        "Noto Sans Hebrew",
+    ];
+    for (letters, right_to_left) in [
+        (&["ע\u{5b4}", "ב\u{5b0}", "ר\u{5b4}", "י", "ת"][..], true),
+        (&["ש\u{5b8}\u{5c1}", "ל", "ו\u{5b9}", "ם"], true),
+        // This mark hangs over the end of the line.
+        (&["א", "ל\u{5b9}"], true),
+        (&["م\u{64f}", "ح\u{64e}", "م\u{64e}\u{651}", "د"], true),
+        (&["म", "मे\u{902}"], false),
+        (&["x", "q\u{301}"], false),
+    ] {
+        let layout = layout_with_script_fallbacks(&*system, &letters.concat(), &fallbacks)?;
+        assert_carets_between_letters(&layout, letters, right_to_left);
+    }
+    Ok(())
+}
+
+/// The vowel sign of हि is drawn before its consonant, and the र of र्म is drawn as a mark over
+/// the letter that follows it. The glyphs of such a syllable all belong to its start, so that
+/// carets, clicks and selections find it where it is drawn.
+#[test]
+fn reordered_devanagari_glyphs_belong_to_the_start_of_their_syllable() -> Result<()> {
+    let system = text_system_with_ibm_plex()?;
+    system.add_fonts(vec![Cow::Borrowed(NOTO_DEVANAGARI)])?;
+    for syllables in [
+        &["कि"][..],
+        &["कि", "ता", "ब"],
+        &["श", "क्ति"],
+        &["ध", "र्म"],
+        &["पा", "र्टी"],
+        &["अ", " ", "हि", "मा"],
+        &["क", "म", "ल"],
+    ] {
+        let layout =
+            layout_with_script_fallbacks(&*system, &syllables.concat(), &["Noto Sans Devanagari"])?;
+        assert_carets_between_letters(&layout, syllables, false);
+    }
+    Ok(())
+}
+
+/// A row that starts with a syllable whose vowel sign is drawn first starts with that sign.
+#[test]
+fn wrapped_devanagari_rows_start_with_their_first_syllable() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_DEVANAGARI)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(text_system)));
+    let text = "फिर मिलेंगे दिल्ली में";
+    let runs = |len| {
+        [TextRun {
+            len,
+            font: Font {
+                fallbacks: Some(FontFallbacks::from_fonts(vec![
+                    "Noto Sans Devanagari".into(),
+                ])),
+                ..font("IBM Plex Sans")
+            },
+            ..Default::default()
+        }]
+    };
+    let second = text.find('द').context("missing the second row")?;
+    let first_row = system.layout_line(&text[..second], px(16.), &runs(second), None);
+    let width = first_row.width + px(1.);
+    let lines = system.shape_text(text.into(), px(16.), &runs(text.len()), Some(width), None)?;
+    let starts = lines[0]
+        .rows()
+        .map(|row| {
+            let (_, glyphs) = row.runs().next().context("a row without glyphs")?;
+            let glyph = glyphs.first().context("a run without glyphs")?;
+            anyhow::Ok((glyph.index, glyph.position.x - row.start_x()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(starts, [(0, px(0.)), (second, px(0.))]);
+    Ok(())
+}
+
 /// The space a row wraps at takes no part in centering or right-aligning the row. It keeps its
 /// caret position after the last word.
 #[test]
@@ -1835,6 +2016,9 @@ fn layout_line_orders_words_by_the_paragraph_direction() -> Result<()> {
     let mut cases: Vec<(&str, &[char])> = vec![
         // Right-to-left paragraphs.
         ("\u{0633}\u{0645} ab", &['\u{0633}', '\u{0645}', 'b', 'a']),
+        // The space at the end belongs to the line, at its left edge.
+        ("\u{0633}\u{0645} ", &['\u{0633}', '\u{0645}', ' ']),
+        ("\u{0633}\u{0645}\u{0633} ", &['\u{0645}', ' ']),
         // Left-to-right paragraphs.
         ("ab \u{0633}\u{0645}", &['\u{0633}', '\u{0645}', 'b', 'a']),
         ("12 ab \u{0633}", &['\u{0633}', 'b', 'a', '2', '1']),
@@ -1868,7 +2052,7 @@ fn layout_line_orders_words_by_the_paragraph_direction() -> Result<()> {
         );
         for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
             assert!(
-                glyph.position.x >= Pixels::ZERO && glyph.position.x < layout.width,
+                glyph.position.x > px(-0.01) && glyph.position.x < layout.width,
                 "{text:?}: glyph at x = {:?} is outside the line's width {:?}",
                 glyph.position.x,
                 layout.width

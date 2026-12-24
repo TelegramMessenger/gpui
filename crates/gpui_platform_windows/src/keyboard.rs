@@ -259,37 +259,50 @@ pub(crate) fn parse_normal_key(
 ///
 /// `TranslateMessage` would end it, but it doesn't run for a key press that the app handles.
 /// Backspace, Enter and Escape type both. The arrows and Ctrl+A leave a dead key pending in
-/// Windows too. Alt+F types the accent and a printable character, so if the app handles it, the
-/// dead key stays pending.
+/// Windows too. A key that types a printable character has the accent in its `key_char`, see
+/// [`end_dead_key`]. Alt+F types one as well, but if the app handles it, the dead key stays
+/// pending.
 pub(crate) fn finish_dead_key(vkey: VIRTUAL_KEY, lparam: LPARAM) -> Option<String> {
-    let mut keyboard_state = [0u8; 256];
-    // SAFETY: Windows writes the state of all 256 virtual keys to the array.
-    unsafe { GetKeyboardState(&mut keyboard_state) }.ok()?;
-
-    let translate = |flags| {
-        let mut buffer = [0u16; 8];
-        // SAFETY: The state has 256 entries and the buffer is writable for its whole length.
-        let len = unsafe {
-            ToUnicode(
-                vkey.0 as u32,
-                lparam.hiword() as u32,
-                Some(&keyboard_state),
-                &mut buffer,
-                flags,
-            )
-        };
-        String::from_utf16(&buffer[..usize::try_from(len).ok()?]).ok()
-    };
-
-    // Flag 0x4 keeps the dead key pending. Only a key that ends one types an accent and a
-    // control character together.
-    let text = translate(0x4)?;
+    // Only a key that ends a dead key types an accent and a control character together.
+    let text = translate_key(vkey, lparam, KEEP_DEAD_KEY)?;
     let accent = text.strip_suffix(char::is_control)?;
     if accent.is_empty() {
         return None;
     }
-    translate(0);
+    translate_key(vkey, lparam, 0);
     Some(accent.to_string())
+}
+
+/// Ends the pending dead key after the app handled a key press that types a character.
+///
+/// The app got the accent with this character, so the next one must not get it again. A dead key
+/// that the app handles types no character yet and doesn't become pending.
+pub(crate) fn end_dead_key(vkey: VIRTUAL_KEY, lparam: LPARAM) {
+    if translate_key(vkey, lparam, KEEP_DEAD_KEY).is_some_and(|text| !text.is_empty()) {
+        translate_key(vkey, lparam, 0);
+    }
+}
+
+/// A flag of `ToUnicode` that leaves the pending dead key as it is.
+const KEEP_DEAD_KEY: u32 = 0x4;
+
+/// The text that a key types with the current modifiers and dead key, or `None` for a dead key.
+fn translate_key(vkey: VIRTUAL_KEY, lparam: LPARAM, flags: u32) -> Option<String> {
+    let mut keyboard_state = [0u8; 256];
+    // SAFETY: Windows writes the state of all 256 virtual keys to the array.
+    unsafe { GetKeyboardState(&mut keyboard_state) }.ok()?;
+    let mut buffer = [0u16; 8];
+    // SAFETY: The state has 256 entries and the buffer is writable for its whole length.
+    let len = unsafe {
+        ToUnicode(
+            vkey.0 as u32,
+            lparam.hiword() as u32,
+            Some(&keyboard_state),
+            &mut buffer,
+            flags,
+        )
+    };
+    String::from_utf16(&buffer[..usize::try_from(len).ok()?]).ok()
 }
 
 fn process_key(vkey: VIRTUAL_KEY, scan_code: u16) -> (Option<String>, bool) {

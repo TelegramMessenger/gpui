@@ -510,7 +510,7 @@ impl LineLayout {
     }
 
     /// Record that the only character of a line reads from right to left, which the order of its
-    /// glyphs can't show. Core Text gives a letter and its marks indices of their own, so make
+    /// glyphs can't show. Marks from another font than the letter have indices of their own, so make
     /// them one cluster that starts with the letter, whose left edge is where the caret goes.
     fn find_lone_direction(&mut self, text: &str) {
         let indices = || {
@@ -6118,7 +6118,7 @@ mod tests {
         );
     }
 
-    /// Core Text gives a letter and each of its marks an index of their own, in either order.
+    /// Marks from another font than the letter have an index of their own, in either order.
     #[test]
     fn single_right_to_left_letter_with_marks_is_one_cluster() {
         let letter = "\u{5d0}\u{5b8}\u{5bc}";

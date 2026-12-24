@@ -2320,6 +2320,7 @@ dependencies = [
  "pathfinder_geometry",
  "smallvec",
  "thiserror 2.0.21",
+ "unicode-segmentation",
  "zed-font-kit",
 ]
 
