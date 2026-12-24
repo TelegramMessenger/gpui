@@ -80,6 +80,20 @@ impl SerialTracker {
         self.serials.insert(kind, serial);
     }
 
+    /// Attributes the latest press to the window below the one that got it and now closes.
+    /// The app often handles a click in a menu after the menu has closed.
+    pub(super) fn move_press(
+        &mut self,
+        closed: &wl_surface::WlSurface,
+        below: wl_surface::WlSurface,
+    ) {
+        if let Some(press) = &mut self.latest_press
+            && press.focused_surface.as_ref() == Some(closed)
+        {
+            press.focused_surface = Some(below);
+        }
+    }
+
     /// Returns the latest tracked serial of the provided [`SerialKind`].
     ///
     /// Returns a serial with a raw value of 0 if the kind has not been tracked.

@@ -333,6 +333,7 @@ impl PlatformTextSystem for CosmicTextSystem {
             Family::Monospace => db
                 .faces()
                 .filter(|face| face.monospaced)
+                .filter(|face| has_letters(face))
                 .find_map(|face| face.families.first())
                 .map(|(name, _)| name.clone().into()),
             Family::SansSerif if available(state.system_font_fallback.as_str()) => {
@@ -1276,6 +1277,10 @@ impl CosmicTextSystemState {
             };
         };
 
+        if text.bytes().any(is_unmapped_line_break) {
+            remove_unmapped_line_breaks(text, line_is_rtl, &mut layout);
+        }
+
         if line_is_rtl {
             // cosmic-text lays a right-to-left line out from its right edge, so
             // its glyphs come back in right-to-left order. GPUI's wrapping and
@@ -1734,6 +1739,52 @@ fn charmap_of(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -
     db.with_face_data(id, Charmap::of).flatten()
 }
 
+/// Whether `byte` is a vertical tab or a form feed. They break a line as a line feed does, but fonts
+/// have no glyph for them, so shaping would draw a box.
+fn is_unmapped_line_break(byte: u8) -> bool {
+    matches!(byte, 0x0b | 0x0c)
+}
+
+/// Removes the boxes for vertical tabs and form feeds, and moves what is to the right of them left.
+fn remove_unmapped_line_breaks(
+    text: &str,
+    line_is_rtl: bool,
+    layout: &mut cosmic_text::LayoutLine,
+) {
+    let is_box =
+        |glyph: &cosmic_text::LayoutGlyph| is_unmapped_line_break(text.as_bytes()[glyph.start]);
+    let mut removed = 0.;
+    let move_left = |glyph: &mut cosmic_text::LayoutGlyph| {
+        glyph.x -= removed;
+        if is_box(glyph) {
+            removed += glyph.w;
+        }
+    };
+    // cosmic-text lays a right-to-left line out from its right edge.
+    if line_is_rtl {
+        layout.glyphs.iter_mut().rev().for_each(move_left);
+    } else {
+        layout.glyphs.iter_mut().for_each(move_left);
+    }
+    layout.glyphs.retain(|glyph| !is_box(glyph));
+    layout.w -= removed;
+}
+
+/// Whether a face can draw text, unlike the faces of emoji and icons.
+fn has_letters(face: &cosmic_text::fontdb::FaceInfo) -> bool {
+    use cosmic_text::skrifa::MetadataProvider as _;
+    let mut db = cosmic_text::fontdb::Database::new();
+    let ids = db.load_font_source(face.source.clone());
+    ids.into_iter().any(|id| {
+        db.with_face_data(id, |data, face_index| {
+            face_index == face.index
+                && FontRef::from_index(data, face_index)
+                    .is_ok_and(|font| font.charmap().map('m').is_some())
+        })
+        .unwrap_or(false)
+    })
+}
+
 fn font_face_info(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> FontFaceInfo {
     db.with_face_data(id, |data, face_index| {
         FontFaceInfo::from_font_data(data, face_index, COLOR_GLYPH_SUPPORT)
@@ -1762,6 +1813,9 @@ fn order_runs_in_rtl_words(line: &mut ShapeLine) {
         }
     }
 }
+
+#[cfg(test)]
+mod missing_glyph_tests;
 
 #[cfg(test)]
 mod tests {

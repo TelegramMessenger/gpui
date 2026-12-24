@@ -123,6 +123,9 @@ const MIN_KEYCODE: u32 = 8;
 const UNKNOWN_KEYBOARD_LAYOUT_NAME: SharedString = SharedString::new_static("unknown");
 const XDG_ACTIVATION_TOKEN_ENV_VAR: &str = "XDG_ACTIVATION_TOKEN";
 
+#[cfg(test)]
+mod window_shape_tests;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ImeCursorRectangle {
     x: i32,
@@ -683,6 +686,11 @@ impl WaylandClientStatePtr {
             .borrow()
             .serial_tracker
             .activation_context()
+    }
+
+    pub(super) fn move_press(&self, closed: &wl_surface::WlSurface, below: wl_surface::WlSurface) {
+        let client = self.get_client();
+        client.borrow_mut().serial_tracker.move_press(closed, below);
     }
 
     pub(super) fn start_external_drag(

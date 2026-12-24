@@ -81,6 +81,12 @@ impl ImageCacheItem {
         self.0.get()
     }
 
+    fn retry_if_failed(&self, cx: &mut App) {
+        if let Some(Err(_)) = self.get() {
+            cx.redraw_failed_images();
+        }
+    }
+
     /// Returns the cached result or subscribes the current view to completion.
     pub fn use_image(&self, window: &Window) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         self.0.use_by(window.current_view())
@@ -159,6 +165,9 @@ impl RetainAllImageCache {
 
     /// Clear the image cache.
     pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
+        for item in self.0.values() {
+            item.retry_if_failed(cx);
+        }
         for (_, item) in std::mem::take(&mut self.0) {
             if let Some(Ok(image)) = item.get() {
                 cx.drop_image(image, Some(window));
@@ -168,6 +177,9 @@ impl RetainAllImageCache {
 
     /// Remove the image from the cache by the given source.
     pub fn remove(&mut self, source: &Resource, window: &mut Window, cx: &mut App) {
+        if let Some(item) = self.0.get(&hash(source)) {
+            item.retry_if_failed(cx);
+        }
         let hash = hash(source);
         if let Some(item) = self.0.remove(&hash)
             && let Some(Ok(image)) = item.get()

@@ -813,7 +813,8 @@ impl ListState {
             return Point::new(px(0.), -state.max_scroll_offset());
         }
 
-        Point::new(px(0.), -state.scroll_top(&state.logical_scroll_top()))
+        let offset = state.scroll_top(&state.logical_scroll_top());
+        Point::new(px(0.), -offset.clamp(px(0.), state.max_scroll_offset()))
     }
 
     /// Return the bounds of the viewport in pixels.
@@ -980,6 +981,15 @@ impl StateInner {
             item_ix: start.count,
             offset_in_item: y - start.height,
         }
+    }
+
+    /// Whether the item of `offset` is measured and shorter than the offset in it.
+    fn ends_before(&self, offset: &ListOffset) -> bool {
+        let (_, _, item) = self
+            .items
+            .find::<Count, _>((), &Count(offset.item_ix), Bias::Right);
+        item.and_then(ListItem::size)
+            .is_some_and(|size| size.height < offset.offset_in_item)
     }
 
     fn is_item_ready(&self, index: usize, cx: &App) -> bool {
@@ -1469,7 +1479,16 @@ impl StateInner {
 
         self.follow_state.stop_following();
 
-        if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
+        if self.alignment == ListAlignment::Top
+            && dragged_to_end
+            && self.scrollbar_drag_start_height.is_some()
+        {
+            // The frozen bottom isn't the end of a list that grew since the drag started.
+            self.set_scroll_anchor(Some(ListOffset {
+                item_ix: self.items.summary().count,
+                offset_in_item: px(0.),
+            }));
+        } else if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.set_scroll_anchor(None);
         } else {
             self.set_scroll_anchor(Some(self.list_offset_at_y(new_scroll_top)));
@@ -1639,6 +1658,18 @@ impl Element for List {
                 }
             }
         };
+
+        // A row can be shorter than its hint, which leaves the anchor past its end. Anchor the
+        // row in view, so that a change to the one above it doesn't move the list.
+        if let Some(anchor) = state.scroll_anchor
+            && anchor.pending.is_none()
+            && state.ends_before(&anchor.position)
+        {
+            let position = state.list_offset_at_y(state.scroll_top(&anchor.position));
+            if let Some(anchor) = state.scroll_anchor.as_mut() {
+                anchor.position = position;
+            }
+        }
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
@@ -2549,6 +2580,35 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 5);
         assert_eq!(offset.offset_in_item, px(40.));
+    }
+
+    #[gpui::test]
+    fn replacing_a_row_above_the_viewport_keeps_a_list_with_hints_in_place(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = &mut cx.add_empty_window();
+        // The hint is twice as tall as the rows.
+        let state =
+            ListState::new(40, crate::ListAlignment::Top, px(0.)).with_uniform_item_height(px(40.));
+        let draw = |cx: &mut VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| TestListView(state.clone())).into_any_element()
+            });
+        };
+        draw(cx);
+        // Stops 35px into the hint of an unmeasured row, which is only 20px tall.
+        let anchor = ListOffset {
+            item_ix: 10,
+            offset_in_item: px(35.),
+        };
+        state.scroll_to(anchor);
+        draw(cx);
+        let top = state.bounds_for_item(11).unwrap().top();
+        assert_eq!(top, px(-15.));
+
+        state.splice(10..11, 1);
+        draw(cx);
+        assert_eq!(state.bounds_for_item(11).unwrap().top(), top);
     }
 
     #[gpui::test]
@@ -3679,6 +3739,29 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 3);
         assert_eq!(offset.offset_in_item, px(0.));
+    }
+
+    #[gpui::test]
+    fn dragging_the_scrollbar_down_reaches_the_end_of_a_list_that_grew(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        // The rows are twice as tall as the hint.
+        let state =
+            ListState::new(20, crate::ListAlignment::Top, px(0.)).with_uniform_item_height(px(10.));
+        let draw = |cx: &mut VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| TestListView(state.clone())).into_any_element()
+            });
+        };
+        draw(cx);
+        state.scrollbar_drag_started();
+        let end = state.max_offset_for_scrollbar().y;
+        state.set_offset_from_scrollbar(point(px(0.), -end / 2.));
+        draw(cx);
+        state.set_offset_from_scrollbar(point(px(0.), -end));
+        draw(cx);
+        assert_eq!(state.bounds_for_item(19).unwrap().bottom(), px(100.));
+        // The thumb stays inside its track.
+        assert_eq!(state.scroll_px_offset_for_scrollbar().y, -end);
     }
 
     #[gpui::test]

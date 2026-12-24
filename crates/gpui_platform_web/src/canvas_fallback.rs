@@ -112,8 +112,9 @@ fn is_cjk(grapheme: &str) -> bool {
     }
 
     suffix.is_empty()
-        && (matches!(base, '\u{3131}'..='\u{3163}')
-            || "、。〈〉《》「」『』【】〔〕（）［］｛｝，．！？：；・ー々〆".contains(base))
+        && (matches!(base, '\u{3131}'..='\u{3163}' | '\u{ff01}'..='\u{ff5e}' | '\u{ffe0}'..='\u{ffe6}')
+            || "〇ゝゞヽヾ〜、。〈〉《》「」『』【】〔〕（）［］｛｝，．！？：；・ー々〆"
+                .contains(base))
 }
 
 fn is_single_modern_trailing_jamo(text: &str) -> bool {
@@ -277,6 +278,22 @@ mod tests {
                     "{text:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn zero_and_wide_forms_are_cjk_text() {
+        for text in [
+            "〇", "ゝ", "ゞ", "ヽ", "ヾ", "〜", "～", "０", "９", "Ａ", "ｚ", "％", "＋", "￥",
+        ] {
+            assert_eq!(
+                classify_canvas_fallback(text),
+                Some(CanvasFallback {
+                    is_emoji: false,
+                    emoji_presentation: false,
+                }),
+                "{text:?}"
+            );
         }
     }
 

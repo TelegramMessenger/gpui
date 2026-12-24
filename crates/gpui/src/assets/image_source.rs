@@ -145,6 +145,14 @@ impl ImageSource {
 
     /// Remove this image source from the asset system
     pub fn remove_asset(&self, cx: &mut App) {
+        let loaded = match self {
+            ImageSource::Resource(resource) => cx.loaded_asset::<ImgResourceLoader>(resource),
+            ImageSource::Custom(_) | ImageSource::Render(_) => None,
+            ImageSource::Image(data) => cx.loaded_asset::<AssetLogger<MemoryImageLoader>>(data),
+        };
+        if let Some(Err(_)) = loaded {
+            cx.redraw_failed_images();
+        }
         match self {
             ImageSource::Resource(resource) => {
                 cx.remove_asset::<ImgResourceLoader>(resource);

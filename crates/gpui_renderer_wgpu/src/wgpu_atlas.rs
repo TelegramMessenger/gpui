@@ -428,7 +428,7 @@ impl WgpuAtlasTextures {
             }
         }
 
-        let texture = self.push_texture(size, texture_kind, dedicated, is_image);
+        let texture = self.push_texture(size, texture_kind, dedicated, is_image)?;
         texture.allocate(size)
     }
 
@@ -438,7 +438,7 @@ impl WgpuAtlasTextures {
         kind: AtlasTextureKind,
         dedicated: bool,
         is_image: bool,
-    ) -> &mut WgpuAtlasTexture {
+    ) -> Option<&mut WgpuAtlasTexture> {
         let max_texture_size = self.max_texture_size as i32;
         let max_atlas_size = Size {
             width: DevicePixels(max_texture_size),
@@ -454,6 +454,14 @@ impl WgpuAtlasTextures {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
         };
+        // Without memory for it, a texture is invalid, and so is every frame that uses it. In a
+        // browser, that isn't known yet when this function returns.
+        #[cfg(not(target_family = "wasm"))]
+        let errors = [
+            wgpu::ErrorFilter::OutOfMemory,
+            wgpu::ErrorFilter::Validation,
+        ]
+        .map(|filter| self.device.push_error_scope(filter));
         let bytes_per_pixel = match format {
             wgpu::TextureFormat::R8Unorm => 1usize,
             _ => 4usize,
@@ -477,6 +485,16 @@ impl WgpuAtlasTextures {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let [out_of_memory, validation] = errors;
+            let error =
+                gpui::block_on(async { validation.pop().await.or(out_of_memory.pop().await) });
+            if let Some(error) = error {
+                log::error!("no texture of {size:?} for the atlas: {error}");
+                return None;
+            }
+        }
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -503,18 +521,10 @@ impl WgpuAtlasTextures {
 
         if let Some(ix) = index {
             texture_list.textures[ix] = Some(atlas_texture);
-            texture_list
-                .textures
-                .get_mut(ix)
-                .and_then(|t| t.as_mut())
-                .expect("texture must exist")
+            texture_list.textures.get_mut(ix).and_then(|t| t.as_mut())
         } else {
             texture_list.textures.push(Some(atlas_texture));
-            texture_list
-                .textures
-                .last_mut()
-                .and_then(|t| t.as_mut())
-                .expect("texture must exist")
+            texture_list.textures.last_mut().and_then(|t| t.as_mut())
         }
     }
 

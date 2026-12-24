@@ -2,6 +2,8 @@
 
 mod cosmic_text_system;
 mod wgpu_atlas;
+#[cfg(all(test, target_os = "linux"))]
+mod wgpu_atlas_memory_tests;
 mod wgpu_context;
 mod wgpu_renderer;
 

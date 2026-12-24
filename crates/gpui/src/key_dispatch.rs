@@ -2197,6 +2197,86 @@ mod tests {
     }
 
     #[crate::test]
+    fn a_waiting_key_does_not_prevent_the_default_of_the_next_one(cx: &mut TestAppContext) {
+        use crate::{
+            InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _, div,
+        };
+
+        struct Dialog {
+            button: FocusHandle,
+            clicks: Rc<Cell<usize>>,
+            prevented: Rc<RefCell<Vec<(String, bool)>>>,
+        }
+
+        impl Render for Dialog {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let prevented = self.prevented.clone();
+                div()
+                    .on_key_down(move |event, window, _| {
+                        let key = event.keystroke.key.clone();
+                        let types_ahead = key == "g";
+                        prevented
+                            .borrow_mut()
+                            .push((key, window.default_prevented()));
+                        if types_ahead {
+                            window.prevent_default();
+                        }
+                    })
+                    .child(
+                        div()
+                            .id("button")
+                            .track_focus(&self.button)
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                    )
+            }
+        }
+
+        // Nothing handles the action of `g`, so the key acts as if it was not bound.
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("g", SecondaryTestAction, None),
+                KeyBinding::new("g g", TestAction, None),
+            ])
+        });
+        let clicks = Rc::new(Cell::new(0));
+        let prevented = Rc::new(RefCell::new(Vec::new()));
+        let (_, mut cx) = cx.add_window_view(|window, cx| {
+            let button = cx.focus_handle();
+            window.focus(&button, cx);
+            Dialog {
+                button,
+                clicks: clicks.clone(),
+                prevented: prevented.clone(),
+            }
+        });
+
+        cx.simulate_keystrokes("g enter");
+        cx.simulate_event(crate::KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(
+            prevented.take(),
+            [("g".to_string(), false), ("enter".to_string(), false)]
+        );
+
+        // An interceptor of the next key runs before the waiting key is dispatched.
+        let _interceptor = cx.update(|_, cx| {
+            cx.intercept_keystrokes(|event, window, _| {
+                if event.keystroke.key == "enter" {
+                    window.prevent_default();
+                }
+            })
+        });
+        cx.simulate_keystrokes("g enter");
+        cx.simulate_event(crate::KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        assert_eq!(clicks.get(), 1);
+    }
+
+    #[crate::test]
     fn test_printable_pending_input_replays_on_timeout(cx: &mut TestAppContext) {
         cx.update(|cx| {
             cx.bind_keys([KeyBinding::new("j k", TestAction, Some("Terminal"))]);

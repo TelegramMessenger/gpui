@@ -61,6 +61,9 @@ async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
             #[cfg(target_os = "windows")]
             assert_eq!(frame.origin, initial.origin);
             assert_eq!(saved, WindowBounds::Windowed(frame));
+            // Sway waits for the restored size, also when the window closes, and gives a window that
+            // opens in the meantime the old size.
+            crate::transition::wait_for_wayland_presentation(handle, cx).await;
         }
     }
 }

@@ -12,6 +12,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
+mod failed_image_tests;
 mod image;
 #[cfg(feature = "image")]
 mod image_adapter;

@@ -14,7 +14,7 @@ cargo test "${backend[@]}" --no-run
 
 run_tests() {
     cargo test "${platform[@]}" --test native --test lifecycle
-    cargo test "${backend[@]}" isolated_display_input_and_clipboard -- --ignored
+    cargo test "${backend[@]}" isolated_display -- --ignored --test-threads=1
 }
 
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET

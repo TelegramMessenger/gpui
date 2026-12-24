@@ -801,6 +801,15 @@ impl Drop for WaylandWindow {
         }
 
         let client = state.client.clone();
+        // Several menus can close at once, in any order.
+        let below = std::iter::successors(state.parent.clone(), |window| {
+            window.state.borrow().parent.clone()
+        })
+        .map(|window| window.surface())
+        .find(|surface| surface.is_alive());
+        if let Some(below) = below {
+            client.move_press(&state.surface, below);
+        }
 
         state.renderer.take();
 
@@ -940,6 +949,10 @@ impl WaylandWindowStatePtr {
     /// rectangles are relative to it, while gpui coordinates are surface-local.
     pub(crate) fn window_geometry(&self) -> Bounds<Pixels> {
         let state = self.state.borrow();
+        if state.surface_state.layer_surface().is_some() {
+            // A layer surface has no window geometry. Its popups are relative to all of it.
+            return state.bounds.map_origin(|_| px(0.0));
+        }
         inset_by_tiling(
             state.bounds.map_origin(|_| px(0.0)),
             state.inset(),
@@ -1533,6 +1546,14 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn rescale(&self, scale: f32) {
+        // Fractional scales are multiples of 1/120. One that was rounded down as a float would
+        // draw half a pixel of the window's edge into a buffer that is a pixel too small.
+        let exact = (f64::from(scale) * 120.).round() / 120.;
+        let scale = if f64::from(scale) < exact {
+            scale.next_up()
+        } else {
+            scale
+        };
         self.set_size_and_scale(None, Some(scale));
     }
 
@@ -2245,6 +2266,8 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_client_inset(&self, inset: Pixels) {
+        // The compositor only takes whole sizes, with and without the shadow.
+        let inset = inset.round();
         let mut state = self.borrow_mut();
         if Some(inset) != state.client_inset {
             state.client_inset = Some(inset);
@@ -2479,7 +2502,13 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
                 let blur = blur_manager.create(&state.surface, &state.globals.qh, ());
                 state.kde_blur = Some(blur);
             }
-            state.kde_blur.as_ref().unwrap().commit();
+            add_rounded_rect(area, state.client_corner_radii, |x, y, width, height| {
+                region.add(x, y, width, height);
+            });
+            let blur = state.kde_blur.as_ref().unwrap();
+            // Without a region KWin blurs the shadow around the window too.
+            blur.set_region(Some(&region));
+            blur.commit();
         } else {
             blur_manager.unset(&state.surface);
             if let Some(b) = state.kde_blur.take() {

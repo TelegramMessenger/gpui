@@ -1380,7 +1380,10 @@ impl X11Client {
             Event::XinputMotion(event) => {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
-                state.restore_cursor_after_hide();
+                // Scrolling arrives as a motion as well, on axes of its own.
+                if event.valuator_mask[0] & 3 != 0 {
+                    state.restore_cursor_after_hide();
+                }
                 if window.is_blocked() {
                     // We want to set the cursor to the default arrow
                     // when the window is blocked
@@ -2841,6 +2844,11 @@ fn legacy_get_randr_scale_factor(connection: &XCBConnection, root: u32) -> Optio
 }
 
 fn get_dpi_factor((width_px, height_px): (u32, u32), (width_mm, height_mm): (u64, u64)) -> f32 {
+    // Some TVs and projectors report their aspect ratio instead of their size.
+    if matches!((width_mm, height_mm), (160, 90 | 100) | (16, 9 | 10)) {
+        return 1.0;
+    }
+
     let ppmm = ((width_px as f64 * height_px as f64) / (width_mm as f64 * height_mm as f64)).sqrt(); // pixels per mm
 
     const MM_PER_INCH: f64 = 25.4;
@@ -2906,6 +2914,11 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 
     key_event_state
 }
+
+#[cfg(test)]
+mod input_tests;
+#[cfg(test)]
+mod scale_tests;
 
 #[cfg(test)]
 mod tests {
