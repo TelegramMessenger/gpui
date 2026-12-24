@@ -1222,6 +1222,7 @@ impl MetalRenderer {
                     scene.surfaces.len(),
                 )
             })?;
+        self.path_scratch.finish_frame();
         let depth_texture = self.depth_texture_matching(texture)?;
 
         let mut command_encoder = new_command_encoder_for_texture(
@@ -2362,11 +2363,84 @@ impl<T> PreparedSlice<'_, T> {
     }
 }
 
+const MAX_IDLE_PATH_SCRATCH_BYTES: usize = 64 * 1024;
+
 #[derive(Default)]
 struct PathScratch {
     paints: Vec<gpui::PathPaint>,
     curves: Vec<gpui::PathCurve>,
     tiles: Vec<gpui::PathTile>,
+    low_usage_frames: u32,
+    peak_low_paints: usize,
+    peak_low_curves: usize,
+    peak_low_tiles: usize,
+}
+
+impl PathScratch {
+    fn allocated_bytes(&self) -> usize {
+        self.paints
+            .capacity()
+            .saturating_mul(mem::size_of::<gpui::PathPaint>())
+            .saturating_add(
+                self.curves
+                    .capacity()
+                    .saturating_mul(mem::size_of::<gpui::PathCurve>()),
+            )
+            .saturating_add(
+                self.tiles
+                    .capacity()
+                    .saturating_mul(mem::size_of::<gpui::PathTile>()),
+            )
+    }
+
+    fn used_bytes(&self) -> usize {
+        self.paints
+            .len()
+            .saturating_mul(mem::size_of::<gpui::PathPaint>())
+            .saturating_add(
+                self.curves
+                    .len()
+                    .saturating_mul(mem::size_of::<gpui::PathCurve>()),
+            )
+            .saturating_add(
+                self.tiles
+                    .len()
+                    .saturating_mul(mem::size_of::<gpui::PathTile>()),
+            )
+    }
+
+    fn finish_frame(&mut self) {
+        let allocated = self.allocated_bytes();
+        let used = self.used_bytes();
+        if allocated > MAX_IDLE_PATH_SCRATCH_BYTES
+            && used <= allocated / INSTANCE_BUFFER_SHRINK_DIVISOR
+        {
+            self.peak_low_paints = self.peak_low_paints.max(self.paints.len());
+            self.peak_low_curves = self.peak_low_curves.max(self.curves.len());
+            self.peak_low_tiles = self.peak_low_tiles.max(self.tiles.len());
+            self.low_usage_frames += 1;
+            if self.low_usage_frames >= INSTANCE_BUFFER_SHRINK_FRAMES {
+                self.paints.clear();
+                self.curves.clear();
+                self.tiles.clear();
+                self.paints
+                    .shrink_to(self.peak_low_paints.saturating_mul(2));
+                self.curves
+                    .shrink_to(self.peak_low_curves.saturating_mul(2));
+                self.tiles
+                    .shrink_to(self.peak_low_tiles.saturating_mul(2));
+                self.low_usage_frames = 0;
+                self.peak_low_paints = 0;
+                self.peak_low_curves = 0;
+                self.peak_low_tiles = 0;
+            }
+        } else {
+            self.low_usage_frames = 0;
+            self.peak_low_paints = 0;
+            self.peak_low_curves = 0;
+            self.peak_low_tiles = 0;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -5086,5 +5160,24 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         assert_eq!(plain_image.as_bytes(), recorded_image.as_bytes());
         assert_eq!(renderer.group_target_frame().len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn path_scratch_shrinks_after_sustained_low_usage() {
+        let mut scratch = PathScratch::default();
+        scratch.paints.reserve(2048);
+        scratch.curves.reserve(4096);
+        scratch.tiles.reserve(4096);
+        let initial_bytes = scratch.allocated_bytes();
+        assert!(initial_bytes > MAX_IDLE_PATH_SCRATCH_BYTES);
+
+        for _ in 0..INSTANCE_BUFFER_SHRINK_FRAMES - 1 {
+            scratch.finish_frame();
+            assert_eq!(scratch.allocated_bytes(), initial_bytes);
+        }
+
+        scratch.finish_frame();
+        assert_eq!(scratch.allocated_bytes(), 0);
+        assert_eq!(scratch.low_usage_frames, 0);
     }
 }
