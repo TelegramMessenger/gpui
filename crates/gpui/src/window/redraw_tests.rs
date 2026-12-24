@@ -740,13 +740,18 @@ fn truncating_a_long_line_shapes_only_its_start(cx: &mut TestAppContext) {
     for word in ["abc ", "abcdefghijkl", "привет мир ", "a  é日本 "] {
         let long = word.repeat(4000 / word.len());
         // Too short for its start to be shaped on its own.
-        let short = word.repeat(300 / word.len());
+        let short = word.repeat(100 / word.len());
+        let message = word.repeat(300 / word.len());
         for overflow in [&end, &start, &middle] {
             let (text, shaped) = shown_in(200., &long, overflow);
             let (short_text, _) = shown_in(200., &short, overflow);
             assert_eq!(first(&text), first(&short_text), "{overflow:?}");
             assert_eq!(last(&text), last(&short_text), "{overflow:?}");
-            assert!(shaped < 700, "{shaped} bytes of {word:?}, {overflow:?}");
+            assert!(shaped < 400, "{shaped} bytes of {word:?}, {overflow:?}");
+            let (text, shaped) = shown_in(200., &message, overflow);
+            assert_eq!(first(&text), first(&short_text), "{overflow:?}");
+            assert_eq!(last(&text), last(&short_text), "{overflow:?}");
+            assert!(shaped < 200, "{shaped} bytes of {word:?}, {overflow:?}");
         }
         // Text that fits, and text of several lines, is shaped as a whole.
         assert_eq!(shown_in(200., word, &end).0, word);

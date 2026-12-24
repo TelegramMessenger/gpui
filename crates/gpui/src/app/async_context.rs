@@ -85,7 +85,17 @@ impl AppContext for AsyncApp {
         entity_id: EntityId,
         f: impl FnOnce(&mut Window, &mut App) -> R,
     ) -> Option<R> {
-        self.try_update(|cx| cx.with_window(entity_id, f)).ok()?
+        self.try_update(|cx| {
+            cx.with_window(entity_id, |window, cx| {
+                if window.is_native_close_requested() {
+                    None
+                } else {
+                    Some(f(window, cx))
+                }
+            })
+        })
+        .ok()?
+        .flatten()
     }
 
     #[track_caller]
@@ -164,6 +174,80 @@ mod native_close_tests {
             .update(&mut cx.to_async(), |view, _, _| view.0 += 1)
             .unwrap();
         assert_eq!(window.read_with(cx, |view, _| view.0).unwrap(), 1);
+    }
+
+    #[gpui::test]
+    fn closing_window_rejects_entity_and_with_window_updates(cx: &mut TestAppContext) {
+        let closing = cx.add_window(|_, _| TestView(0));
+        let native_window = cx.platform().expect_window(closing.into());
+        let entity = closing.entity(cx).unwrap();
+        let weak = entity.downgrade();
+        closing
+            .update(cx, |_, window, cx| {
+                window.on_window_should_close(cx, |_, _| true);
+            })
+            .unwrap();
+        let mut async_cx = cx.to_async();
+        let mut window_cx = AsyncWindowContext::new_context(async_cx.clone(), closing.into());
+
+        assert!(native_window.simulate_should_close());
+        native_window.simulate_close();
+
+        assert_eq!(
+            entity
+                .update_in(&mut window_cx, |view, _, _| view.0 += 1)
+                .unwrap_err()
+                .to_string(),
+            "window is closing"
+        );
+        assert!(
+            weak.update_in(&mut async_cx, |view, _, _| view.0 += 1)
+                .is_err()
+        );
+        assert_eq!(
+            <AsyncApp as AppContext>::with_window(&mut async_cx, entity.entity_id(), |_, _| ()),
+            None
+        );
+        assert_eq!(
+            <AsyncWindowContext as AppContext>::with_window(
+                &mut window_cx,
+                entity.entity_id(),
+                |_, _| ()
+            ),
+            None
+        );
+        assert_eq!(entity.read_with(cx, |view, _| view.0), 0);
+    }
+
+    #[gpui::test]
+    fn cancelled_native_close_preserves_entity_and_with_window_updates(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| TestView(0));
+        let native_window = cx.platform().expect_window(window.into());
+        let entity = window.entity(cx).unwrap();
+        let weak = entity.downgrade();
+        window
+            .update(cx, |_, window, cx| {
+                window.on_window_should_close(cx, |_, _| false);
+            })
+            .unwrap();
+        let mut async_cx = cx.to_async();
+        let mut window_cx = AsyncWindowContext::new_context(async_cx.clone(), window.into());
+
+        assert!(!native_window.simulate_should_close());
+        entity
+            .update_in(&mut window_cx, |view, _, _| view.0 += 1)
+            .unwrap();
+        weak.update_in(&mut async_cx, |view, _, _| view.0 += 1)
+            .unwrap();
+        <AsyncApp as AppContext>::with_window(&mut async_cx, entity.entity_id(), |_, _| ())
+            .unwrap();
+        <AsyncWindowContext as AppContext>::with_window(
+            &mut window_cx,
+            entity.entity_id(),
+            |_, _| (),
+        )
+        .unwrap();
+        assert_eq!(window.read_with(cx, |view, _| view.0).unwrap(), 2);
     }
 }
 
@@ -438,8 +522,17 @@ impl AppContext for AsyncWindowContext {
     ) -> Option<R> {
         // An entity created outside a window has no current window until it is rendered.
         self.app
-            .try_update(|cx| cx.with_window_or(entity_id, self.window.window_id(), f))
+            .try_update(|cx| {
+                cx.with_window_or(entity_id, self.window.window_id(), |window, cx| {
+                    if window.is_native_close_requested() {
+                        None
+                    } else {
+                        Some(f(window, cx))
+                    }
+                })
+            })
             .ok()
+            .flatten()
             .flatten()
     }
 
@@ -488,10 +581,15 @@ impl WindowContext for AsyncWindowContext {
             .try_update(|cx| {
                 // An entity created outside a window has no current window until it is rendered.
                 cx.with_window_or(view.entity_id(), self.window.window_id(), |window, app| {
-                    view.update(app, |entity, cx| update(entity, window, cx))
+                    if window.is_native_close_requested() {
+                        None
+                    } else {
+                        Some(view.update(app, |entity, cx| update(entity, window, cx)))
+                    }
                 })
             })?
-            .context("entity has no current window")
+            .context("entity has no current window")?
+            .context("window is closing")
     }
 }
 

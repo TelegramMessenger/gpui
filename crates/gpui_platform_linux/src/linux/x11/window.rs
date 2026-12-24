@@ -1551,6 +1551,7 @@ impl X11WindowStatePtr {
             let was_vertical = state.wm_state.maximized_vertical;
             let was_horizontal = state.wm_state.maximized_horizontal;
             self.set_wm_properties(state)?;
+            self.update_client_inset(&mut self.state.borrow_mut());
             if self.state.borrow().wm_state.fullscreen != was_fullscreen {
                 self.notify_resize();
             }
@@ -1587,6 +1588,7 @@ impl X11WindowStatePtr {
         if let Some(edges) = EdgeConstraints::from_reply(&reply) {
             if state.edge_constraints != edges {
                 state.edge_constraints = edges;
+                self.update_client_inset(&mut state);
                 state.redraw_requested = true;
                 self.schedule_frame();
             }
@@ -2983,15 +2985,11 @@ impl PlatformWindow for X11Window {
             return;
         };
 
-        match decorations {
-            WindowDecorations::Server => {
-                state.decorations = WindowDecorations::Server;
-                state.update_transparency();
-            }
-            WindowDecorations::Client => {
-                state.decorations = WindowDecorations::Client;
-                state.update_transparency();
-            }
+        if state.decorations != decorations {
+            state.decorations = decorations;
+            state.update_transparency();
+            state.redraw_requested = true;
+            self.0.schedule_frame();
         }
 
         drop(state);

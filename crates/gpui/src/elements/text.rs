@@ -1376,12 +1376,19 @@ impl ShapeUntilTooWide<'_> {
             let text_system = window.text_system();
             text_system.shape_text(text, font_size, runs, wrap_width, line_clamp)
         };
-        // Rounded so that the shaped start can be reused while the width changes.
+        // Rounded so that the shaped start can be reused while the width changes. A quarter of it
+        // is enough for most fonts.
         let start_len = ((width / font_size * 8.) as usize)
             .checked_next_power_of_two()
-            .filter(|&len| len <= text.len() / 4 && !text.contains('\n'));
-        if let Some(len) = start_len {
-            let start = shape(SharedString::new(&text[..text.floor_char_boundary(len)]))?;
+            .filter(|_| !text.contains('\n'));
+        for len in start_len.into_iter().flat_map(|len| [len / 4, len]) {
+            let Some((end, _)) = text.char_indices().nth(len) else {
+                continue;
+            };
+            if end == 0 || end > text.len() / 4 {
+                continue;
+            }
+            let start = shape(SharedString::new(&text[..end]))?;
             // The last cluster can be narrower next to the text that follows it.
             let certain_width = width + font_size;
             if start

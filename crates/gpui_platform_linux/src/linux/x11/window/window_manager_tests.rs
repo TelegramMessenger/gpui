@@ -8,7 +8,8 @@ use futures::{
 use gpui::{
     App, AppContext as _, Application, AsyncApp, Bounds, Context, Decorations,
     InteractiveElement as _, IntoElement, MouseButton, Render, Styled as _, Tiling, Window,
-    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, div, px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
+    WindowOptions, div, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -58,6 +59,14 @@ impl Render for Probe {
 
 async fn wait_for(expected: Seen, seen: &mut UnboundedReceiver<Seen>) {
     while seen.next().await.expect("the window is open") != expected {}
+}
+
+async fn wait_until(cx: &mut AsyncApp, mut done: impl FnMut(&mut AsyncApp) -> bool) {
+    while !done(cx) {
+        cx.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
 }
 
 fn x_window(window: &Window) -> XWindow {
@@ -129,6 +138,32 @@ impl WindowManager {
             .unwrap()
             .check()
             .unwrap();
+    }
+
+    fn set_cardinal(&self, window: XWindow, property: &str, values: &[u32]) {
+        let property = self.atom(property);
+        self.0
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                property,
+                AtomEnum::CARDINAL,
+                values,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    fn values(&self, window: XWindow, property: &str) -> Option<Vec<u32>> {
+        let property = self.atom(property);
+        let reply = self
+            .0
+            .get_property(false, window, property, AtomEnum::ANY, 0, 64)
+            .unwrap()
+            .reply()
+            .unwrap();
+        reply.value32().map(Iterator::collect)
     }
 
     /// Receives the requests of the windows from now on.
@@ -320,5 +355,130 @@ fn isolated_display_gives_an_activated_popup_the_keyboard() {
             .unwrap();
         let focus = manager.0.get_input_focus().unwrap().reply().unwrap().focus;
         assert_eq!(focus, popup);
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_updates_client_insets_after_window_manager_changes() {
+    let _display = DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+    let manager = WindowManager::connect();
+    manager.support_client_decorations();
+    run(manager, async |manager, window, _, cx| {
+        let id = window.update(cx, |_, window, _| x_window(window)).unwrap();
+        let scale = window
+            .update(cx, |_, window, _| window.scale_factor())
+            .unwrap();
+        let inset = (10. * scale) as u32;
+        let (width, height) = window
+            .update(cx, |_, window, _| {
+                let size = window.bounds().size.to_device_pixels(scale);
+                (size.width.0 as u32, size.height.0 as u32)
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, _| {
+                window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+                window.set_client_inset(px(10.));
+            })
+            .unwrap();
+
+        let extents = || manager.values(id, "_GTK_FRAME_EXTENTS");
+        let blur = || manager.values(id, "_KDE_NET_WM_BLUR_BEHIND_REGION");
+        assert_eq!(extents(), Some(vec![inset; 4]));
+        assert_eq!(
+            blur(),
+            Some(vec![inset, inset, width - 2 * inset, height - 2 * inset])
+        );
+
+        manager.set_atoms(id, "_NET_WM_STATE", &["_NET_WM_STATE_FULLSCREEN"]);
+        wait_until(cx, |_| extents() == Some(vec![0; 4])).await;
+        assert_eq!(blur(), Some(Vec::new()));
+
+        manager.set_atoms(id, "_NET_WM_STATE", &[]);
+        wait_until(cx, |_| extents() == Some(vec![inset; 4])).await;
+        assert_eq!(
+            blur(),
+            Some(vec![inset, inset, width - 2 * inset, height - 2 * inset])
+        );
+
+        manager.set_cardinal(id, "_GTK_EDGE_CONSTRAINTS", &[1 << 6]);
+        wait_until(cx, |_| extents() == Some(vec![0, inset, inset, inset])).await;
+        assert_eq!(
+            blur(),
+            Some(vec![0, inset, width - inset, height - 2 * inset])
+        );
+
+        manager.set_cardinal(id, "_GTK_EDGE_CONSTRAINTS", &[1 << 6 | 1 << 0]);
+        wait_until(cx, |_| extents() == Some(vec![0, inset, 0, inset])).await;
+        assert_eq!(blur(), Some(vec![0, 0, width - inset, height - inset]));
+
+        manager.set_cardinal(id, "_GTK_EDGE_CONSTRAINTS", &[0]);
+        wait_until(cx, |_| extents() == Some(vec![inset; 4])).await;
+        assert_eq!(
+            blur(),
+            Some(vec![inset, inset, width - 2 * inset, height - 2 * inset])
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_updates_a_window_when_its_decorations_change() {
+    let _display = DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+    let manager = WindowManager::connect();
+    manager.support_client_decorations();
+    run(manager, async |manager, window, seen, cx| {
+        let (id, opaque) = window
+            .update(cx, |_, window, _| {
+                let size = window.bounds().size.to_device_pixels(window.scale_factor());
+                let opaque = vec![0, 0, size.width.0 as u32, size.height.0 as u32];
+                (x_window(window), opaque)
+            })
+            .unwrap();
+        let client = Decorations::Client {
+            tiling: Tiling::default(),
+        };
+
+        for (requested, drawn, region) in [
+            (
+                WindowDecorations::Server,
+                Decorations::Server,
+                Some(&opaque),
+            ),
+            (WindowDecorations::Client, client, None),
+            (
+                WindowDecorations::Server,
+                Decorations::Server,
+                Some(&opaque),
+            ),
+        ] {
+            window
+                .update(cx, |_, window, _| window.request_decorations(requested))
+                .unwrap();
+            wait_for(Seen::Frame(drawn), seen).await;
+            wait_until(cx, |_| {
+                manager.values(id, "_NET_WM_OPAQUE_REGION").as_ref() == region
+            })
+            .await;
+        }
+
+        // Wait until the app is idle, then ask for the same decorations again.
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+        while seen.try_recv().is_ok() {}
+        window
+            .update(cx, |_, window, _| {
+                window.request_decorations(WindowDecorations::Server);
+            })
+            .unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+        assert!(
+            seen.try_recv().is_err(),
+            "the window drew after the same decorations were requested"
+        );
     });
 }
