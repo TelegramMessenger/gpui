@@ -1312,9 +1312,13 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 // notifying us that we should delete our data now.
                 log::trace!("Somebody else owns the clipboard now");
 
-                if let Some(selection) = context.kind_of(event.selection) {
-                    let selection = context.selection_of(selection);
+                if let Some(kind) = context.kind_of(event.selection) {
+                    let selection = context.selection_of(kind);
                     let mut data_guard = selection.data.write();
+                    // A newer write can reclaim ownership before an earlier SelectionClear is read.
+                    if context.is_owner(kind)? {
+                        continue;
+                    }
                     *data_guard = None;
 
                     // It is important that this mutex is locked at the time of calling
@@ -2023,6 +2027,63 @@ mod tests {
                 (1002, ImageFormat::from_mime_type("image/custom-a").unwrap()),
             ]
         );
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn stale_selection_clear_does_not_discard_reclaimed_selection() {
+        use x11rb::protocol::xproto::{DESTROY_NOTIFY_EVENT, DestroyNotifyEvent};
+
+        let display = std::env::var("DISPLAY").unwrap();
+        let other = XContext::new(&display).unwrap();
+        for reclaim in [true, false] {
+            let mut inner = Inner::new(&display).unwrap();
+            let server = &inner.server;
+            let selection = server
+                .conn
+                .intern_atom(false, b"_GPUI_TEST_RECLAIM")
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom;
+            inner.atoms.CLIPBOARD = selection;
+            let kind = inner.kind_of(selection).unwrap();
+            let copy = || {
+                inner.write(Vec::new(), kind, WaitConfig::None).unwrap();
+                assert!(inner.is_owner(kind).unwrap());
+            };
+            copy();
+            other
+                .conn
+                .set_selection_owner(other.win_id, selection, Time::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+            if reclaim {
+                copy();
+            }
+
+            // Stop the loop after the queued SelectionClear without destroying the owner.
+            server
+                .conn
+                .send_event(
+                    false,
+                    server.win_id,
+                    EventMask::NO_EVENT,
+                    DestroyNotifyEvent {
+                        response_type: DESTROY_NOTIFY_EVENT,
+                        sequence: 0,
+                        event: server.win_id,
+                        window: server.win_id,
+                    },
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            let inner = Arc::new(inner);
+            serve_requests(inner.clone()).unwrap();
+            assert_eq!(inner.clipboard.data.read().is_some(), reclaim);
+        }
     }
 
     #[test]
