@@ -15,8 +15,15 @@ use windows::{
     core::{Interface as _, PCWSTR, w},
 };
 
-/// Encodes the first frame with the WIC codecs installed on this machine.
-pub(crate) fn convert_to_png(bytes: &[u8], limits: ImageDecodeLimits) -> Result<Vec<u8>> {
+/// The first frame of an image, in straight BGRA.
+pub(crate) struct Frame {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
+/// Decodes the first frame with the WIC codecs installed on this machine.
+pub(crate) fn decode_first_frame(bytes: &[u8], limits: ImageDecodeLimits) -> Result<Frame> {
     let ImageDecodeLimits {
         max_image_bytes,
         max_frame_bytes,
@@ -30,7 +37,7 @@ pub(crate) fn convert_to_png(bytes: &[u8], limits: ImageDecodeLimits) -> Result<
 
     // SAFETY: WindowsPlatform initializes OLE on the calling thread. All COM objects
     // stay in this apartment. SHCreateMemStream copies the bounded input, and the
-    // streams outlive their codecs. Null vendor pointers allow WIC codec selection.
+    // stream outlives its codec. A null vendor pointer allows WIC codec selection.
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -83,6 +90,26 @@ pub(crate) fn convert_to_png(bytes: &[u8], limits: ImageDecodeLimits) -> Result<
         );
 
         let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame)?;
+        // The validated frame fits in the transparent canvas from (left, top) through its
+        // final row.
+        let mut bgra = vec![0; u32::try_from(area * 4)? as usize];
+        let stride = canvas_width * 4;
+        let offset = top * stride + left * 4;
+        source.CopyPixels(ptr::null(), stride, &mut bgra[offset as usize..])?;
+        Ok(Frame {
+            width: canvas_width,
+            height: canvas_height,
+            bgra,
+        })
+    }
+}
+
+/// Encodes a frame with the PNG codec that is part of WIC.
+pub(crate) fn encode_png(frame: &Frame, limits: ImageDecodeLimits) -> Result<Vec<u8>> {
+    // SAFETY: As in `decode_first_frame`. The pixels outlive the encoder.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let output = SHCreateMemStream(None).context("creating PNG output stream")?;
         let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, ptr::null())?;
         encoder.Initialize(&output, WICBitmapEncoderNoCache)?;
@@ -90,7 +117,7 @@ pub(crate) fn convert_to_png(bytes: &[u8], limits: ImageDecodeLimits) -> Result<
         encoder.CreateNewFrame(&mut destination, ptr::null_mut())?;
         let destination = destination.context("missing WIC encoder frame")?;
         destination.Initialize(None)?;
-        destination.SetSize(canvas_width, canvas_height)?;
+        destination.SetSize(frame.width, frame.height)?;
         let mut format = GUID_WICPixelFormat32bppBGRA;
         destination.SetPixelFormat(&mut format)?;
         ensure!(
@@ -98,23 +125,13 @@ pub(crate) fn convert_to_png(bytes: &[u8], limits: ImageDecodeLimits) -> Result<
             "PNG encoder rejected BGRA"
         );
 
-        if (width, height) == (canvas_width, canvas_height) {
-            destination.WriteSource(&source, ptr::null())?;
-        } else {
-            // SAFETY: The validated frame fits in the transparent canvas from
-            // (left, top) through its final row. Both calls finish before drop.
-            let mut canvas = vec![0; u32::try_from(area * 4)? as usize];
-            let stride = canvas_width * 4;
-            let offset = top * stride + left * 4;
-            source.CopyPixels(ptr::null(), stride, &mut canvas[offset as usize..])?;
-            destination.WritePixels(canvas_height, stride, &canvas)?;
-        }
+        destination.WritePixels(frame.height, frame.width * 4, &frame.bgra)?;
         destination.Commit()?;
         encoder.Commit()?;
 
         let len = IStream_Size(&output)?;
         ensure!(
-            len > 0 && len <= max_image_bytes,
+            len > 0 && len <= limits.max_image_bytes,
             "invalid clipboard PNG length"
         );
         let len = u32::try_from(len)?;
@@ -125,6 +142,33 @@ pub(crate) fn convert_to_png(bytes: &[u8], limits: ImageDecodeLimits) -> Result<
         IStream_Read(&output, png.as_mut_ptr().cast(), len)?;
         Ok(png)
     }
+}
+
+/// Encodes a frame as `CF_DIB`: a header and the rows from bottom to top.
+///
+/// Programs that read only bitmaps ignore transparency, so the frame is put on white.
+pub(crate) fn encode_dib(frame: &Frame) -> Vec<u8> {
+    const HEADER_SIZE: u32 = 40;
+    const PLANES_AND_BIT_COUNT: u32 = 1 | 32 << 16;
+
+    let mut header = [0; HEADER_SIZE as usize / 4];
+    header[..4].copy_from_slice(&[HEADER_SIZE, frame.width, frame.height, PLANES_AND_BIT_COUNT]);
+    let mut dib = Vec::with_capacity(HEADER_SIZE as usize + frame.bgra.len());
+    dib.extend(header.into_iter().flat_map(u32::to_le_bytes));
+    for row in frame.bgra.chunks_exact(frame.width as usize * 4).rev() {
+        dib.extend_from_slice(row);
+    }
+    let (pixels, _) = dib[HEADER_SIZE as usize..].as_chunks_mut();
+    for [b, g, r, a] in pixels {
+        let alpha = u32::from(*a);
+        if alpha < 255 {
+            for color in [b, g, r] {
+                *color = ((u32::from(*color) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+            }
+            *a = 255;
+        }
+    }
+    dib
 }
 
 /// # Safety

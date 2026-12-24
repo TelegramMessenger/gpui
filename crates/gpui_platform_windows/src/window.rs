@@ -5931,6 +5931,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn content_keeps_its_logical_size_when_the_scale_changes() -> anyhow::Result<()> {
+        use windows::Win32::UI::{
+            HiDpi::GetDpiForWindow,
+            WindowsAndMessaging::{
+                GetWindowRect, SendMessageW, WM_DPICHANGED, WM_GETDPISCALEDSIZE,
+            },
+        };
+
+        for titlebar in [None, Some(gpui::TitlebarOptions::default())] {
+            let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+            let (before, after) = inspect_window_on(
+                platform.clone(),
+                gpui::WindowBounds::Windowed,
+                titlebar,
+                async move |_, hwnd, _| {
+                    let inner = platform.window_for_test(hwnd).unwrap();
+                    let borders = &inner.state.border_offset;
+                    if inner.hide_title_bar {
+                        // As if the window came from a display where this border is thicker.
+                        borders.set_top(borders.top_offset.get() + 4);
+                    }
+                    let window_rect = || {
+                        let mut rect = super::RECT::default();
+                        // SAFETY: The window is live, and `rect` outlives the call.
+                        unsafe { GetWindowRect(hwnd, &mut rect).unwrap() };
+                        rect
+                    };
+                    let content = || {
+                        let window = super::rect_bounds(window_rect()).size;
+                        size(
+                            DevicePixels(window.width.0 - borders.width_offset.get()),
+                            DevicePixels(window.height.0 - borders.height_offset.get()),
+                        )
+                    };
+                    let before = content();
+                    let mut rect = window_rect();
+                    let mut scaled = super::SIZE {
+                        cx: rect.right - rect.left,
+                        cy: rect.bottom - rect.top,
+                    };
+                    // SAFETY: Each message is handled before its argument goes out of scope.
+                    unsafe {
+                        let dpi = GetDpiForWindow(hwnd) as usize * 2;
+                        let handled = SendMessageW(
+                            hwnd,
+                            WM_GETDPISCALEDSIZE,
+                            Some(super::WPARAM(dpi)),
+                            Some(super::LPARAM(&raw mut scaled as isize)),
+                        );
+                        // Otherwise Windows scales the window with its borders.
+                        if handled.0 == 0 {
+                            scaled.cx *= 2;
+                            scaled.cy *= 2;
+                        }
+                        rect.right = rect.left + scaled.cx;
+                        rect.bottom = rect.top + scaled.cy;
+                        SendMessageW(
+                            hwnd,
+                            WM_DPICHANGED,
+                            Some(super::WPARAM(dpi | dpi << 16)),
+                            Some(super::LPARAM(&raw const rect as isize)),
+                        );
+                    }
+                    (before, content())
+                },
+            )?;
+            assert_eq!(after, before.map(|side| DevicePixels(side.0 * 2)));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_resize_updates_the_display_of_a_window() -> anyhow::Result<()> {
         use windows::Win32::{
             Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},

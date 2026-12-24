@@ -2105,6 +2105,10 @@ impl Element for InteractiveText {
                             None
                         };
                         update_hover(updated, event.clone(), window, cx);
+                        // The pointer left the text, so the move isn't the listener's to stop.
+                        if !is_hovered {
+                            cx.propagate();
+                        }
                     }
                 });
 
@@ -2123,6 +2127,7 @@ impl Element for InteractiveText {
                             modifiers,
                         };
                         update_hover(None, event, window, cx);
+                        cx.propagate();
                     }
                 });
 
@@ -3196,6 +3201,40 @@ mod tests {
         move_text(&view, cx, px(200.));
         cx.run_frame();
         assert!(cx.debug_bounds("tooltip").is_none());
+    }
+
+    #[crate::test]
+    fn interactive_text_that_the_pointer_left_does_not_stop_the_mouse_move(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::InteractiveElement as _;
+
+        struct View(Rc<RefCell<Vec<&'static str>>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let (text, parent) = (self.0.clone(), self.0.clone());
+                div()
+                    .size_full()
+                    .on_mouse_move(move |_, _, _| parent.borrow_mut().push("move"))
+                    .child(
+                        InteractiveText::new("text", StyledText::new("some text")).on_hover(
+                            move |index, _, _, cx| {
+                                text.borrow_mut().push(index.map_or("end", |_| "start"));
+                                cx.stop_propagation();
+                            },
+                        ),
+                    )
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_, ref mut cx) = cx.add_window_view(|_, _| View(events.clone()));
+        cx.simulate_mouse_move(point(px(2.), px(2.)), None, Default::default());
+        // The text has the pointer, so it can keep the move from the elements around it.
+        assert_eq!(events.take(), ["start"]);
+        cx.simulate_mouse_move(point(px(2.), px(200.)), None, Default::default());
+        assert_eq!(events.take(), ["end", "move"]);
     }
 
     #[crate::test]

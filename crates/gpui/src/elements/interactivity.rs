@@ -103,19 +103,20 @@ fn dispatch_drop_listeners(
     if listeners.peek().is_none() {
         return;
     }
+    // A rejected drag stays active for the elements behind this one, until the release ends it.
+    if let Some(predicate) = can_drop_predicate
+        && cx.with_active_drag_hidden(|drag, cx| predicate(drag.value.as_ref(), window, cx))
+            != Some(true)
+    {
+        return;
+    }
     cx.dispatch_drag_drop(|value, cx| {
-        if let Some(predicate) = can_drop_predicate
-            && !predicate(value, window, cx)
-        {
-            return;
-        }
         for (_, listener) in listeners {
             listener(value, window, cx);
         }
         cx.stop_propagation();
     })
     .expect("checked for an active drag of this type above");
-    // Even a rejected drop consumes the drag and must clear its preview.
     window.refresh();
 }
 
@@ -2941,6 +2942,11 @@ impl Interactivity {
             }
 
             this.paint_drag_over_handler(hitbox, window, cx);
+            if let Some(hitbox) = hitbox
+                && this.hover_style.is_some()
+            {
+                window.record_hover_style(GroupHitbox::Static(hitbox.id));
+            }
 
             if style.visibility == Visibility::Hidden {
                 this.paint_hover_group_handler(hitbox, element_state.as_deref(), window, cx);
@@ -3253,8 +3259,9 @@ impl Interactivity {
         let painted_group_hovered = group_hover_hitbox
             .as_ref()
             .is_some_and(|group_hitbox| group_hitbox.is_hovered(window));
-        if group_hover_hitbox.is_some() {
+        if let Some(group_hitbox) = &group_hover_hitbox {
             painted_hover.group = painted_group_hovered;
+            window.record_hover_style(group_hitbox.clone());
         }
 
         let merged_hover_listener = if drag_listener.is_none()
@@ -3794,7 +3801,13 @@ impl Interactivity {
         let update_hover = move |is_hovered: bool, window: &mut Window, cx: &mut App| {
             if is_hovered != hover_listener_state.get() && (hover_can_start || !is_hovered) {
                 hover_listener_state.set(is_hovered);
+                // The listener is told about the hover and doesn't handle the mouse move, so it
+                // must not stop the event for the other elements.
+                let was_propagating = cx.is_propagating();
                 hover_listener(&is_hovered, window, cx);
+                if was_propagating {
+                    cx.propagate();
+                }
             }
         };
         let hover_listener_mode = self.hover_listener_mode;
@@ -4000,6 +4013,7 @@ impl Interactivity {
         };
         if let Some(group_hitbox) = self.styling_group(&group_hover.group, hitbox, window, cx) {
             let was_hovered = group_hitbox.is_hovered(window);
+            window.record_hover_style(group_hitbox.clone());
             let current_view = window.current_view();
             window.on_hover_input(move |window, cx| {
                 let hovered = group_hitbox.is_hovered(window);
@@ -4545,13 +4559,13 @@ pub struct ElementHoverState {
 }
 
 #[derive(Clone)]
-enum GroupHitbox {
+pub(crate) enum GroupHitbox {
     Static(HitboxId),
     Dynamic(Rc<Cell<HitboxId>>),
 }
 
 impl GroupHitbox {
-    fn is_hovered(&self, window: &Window) -> bool {
+    pub(crate) fn is_hovered(&self, window: &Window) -> bool {
         match self {
             Self::Static(id) => id.is_hovered(window),
             Self::Dynamic(cell) => cell.get().is_hovered(window),
@@ -6829,6 +6843,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_drop_that_a_child_rejects_reaches_its_parent(cx: &mut TestAppContext) {
+        struct Column {
+            card_accepts: bool,
+            dropped_on: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for Column {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let card_accepts = self.card_accepts;
+                let record = |target| {
+                    let dropped_on = self.dropped_on.clone();
+                    move |_: &u32, _: &mut Window, _: &mut App| dropped_on.borrow_mut().push(target)
+                };
+                div().size_full().on_drop(record("column")).child(
+                    div()
+                        .id("card")
+                        .size(px(50.))
+                        .on_drag(7_u32, |_, _, _, cx| cx.new(|_| crate::Empty))
+                        .can_drop(move |_, _, _| card_accepts)
+                        .on_drop(record("card")),
+                )
+            }
+        }
+
+        for (card_accepts, target) in [(true, "card"), (false, "column")] {
+            let dropped_on = Rc::new(RefCell::new(Vec::new()));
+            let (_, mut cx) = cx.add_window_view(|_, _| Column {
+                card_accepts,
+                dropped_on: dropped_on.clone(),
+            });
+            let left = MouseButton::Left;
+            cx.simulate_mouse_down(point(px(10.), px(10.)), left, Modifiers::none());
+            cx.simulate_mouse_move(point(px(30.), px(30.)), Some(left), Modifiers::none());
+            cx.simulate_mouse_up(point(px(30.), px(30.)), left, Modifiers::none());
+            assert_eq!(*dropped_on.borrow(), [target]);
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        }
+    }
+
+    #[gpui::test]
     fn only_the_window_under_the_pointer_draws_the_drag_preview(cx: &mut TestAppContext) {
         struct Preview;
 
@@ -7693,8 +7747,6 @@ mod tests {
         cx.simulate_mouse_move(point(px(150.), px(50.)), None, Modifiers::none());
         cx.run_until_parked_with_frame();
         assert_eq!(*transitions.borrow(), [true]);
-        // Изменение стиля при входе может перерисовать цель до появления перекрытия.
-        let renders_on_enter = renders.get();
 
         for (covered, expected) in [(true, &[true, false][..]), (false, &[true, false, true])] {
             root.update(cx, |root, cx| {
@@ -7705,8 +7757,98 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(*transitions.borrow(), expected);
         }
-        assert_eq!(renders.get(), renders_on_enter);
-        renders_on_enter
+        renders.get()
+    }
+
+    #[gpui::test]
+    fn hover_styles_in_a_cached_view_follow_an_overlay_under_a_still_pointer(
+        cx: &mut TestAppContext,
+    ) {
+        struct Target(Box<dyn Fn() -> Div>);
+
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                (self.0)()
+            }
+        }
+
+        struct Root {
+            target: Entity<Target>,
+            covered: bool,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let full_size = StyleRefinement::default().size_full();
+                div()
+                    .size(px(100.))
+                    .child(self.target.clone().cached(full_size))
+                    .when(self.covered, |this| {
+                        this.child(div().absolute().inset_0().occlude())
+                    })
+            }
+        }
+
+        let highlight = || {
+            div()
+                .size_full()
+                .group_hover("row", |style| style.bg(crate::red()))
+        };
+        let nested = cx.new(|_| Target(Box::new(highlight)));
+        let targets: [Box<dyn Fn() -> Div>; 5] = [
+            Box::new(|| div().size_full().hover(|style| style.bg(crate::red()))),
+            Box::new(|| {
+                div()
+                    .size_full()
+                    .bg(crate::red())
+                    .invisible()
+                    .hover(|style| style.visible())
+            }),
+            Box::new(move || div().group("row").size_full().child(highlight())),
+            Box::new(|| {
+                let shown_on_hover = div()
+                    .size_full()
+                    .bg(crate::red())
+                    .invisible()
+                    .group_hover("row", |style| style.visible());
+                div().group("row").size_full().child(shown_on_hover)
+            }),
+            Box::new(move || {
+                let full_size = StyleRefinement::default().size_full();
+                div()
+                    .group("row")
+                    .size_full()
+                    .child(nested.clone().cached(full_size))
+            }),
+        ];
+        for (ix, target) in targets.into_iter().enumerate() {
+            let (root, mut cx) = cx.add_window_view(|_, cx| Root {
+                target: cx.new(|_| Target(target)),
+                covered: false,
+            });
+            let cx = &mut cx;
+            let highlighted = |cx: &mut VisualTestContext| {
+                cx.update(|window, _| {
+                    window
+                        .painted_quads()
+                        .iter()
+                        .any(|quad| quad.background.as_solid() == Some(crate::red()))
+                })
+            };
+            cx.simulate_mouse_move(point(px(50.), px(50.)), None, Modifiers::none());
+            cx.run_until_parked_with_frame();
+            assert!(highlighted(cx), "target {ix}");
+
+            for covered in [true, false] {
+                root.update(cx, |root, cx| {
+                    root.covered = covered;
+                    cx.notify();
+                });
+                cx.run_until_parked_with_frame();
+                cx.run_until_parked_with_frame();
+                assert_eq!(highlighted(cx), !covered, "target {ix}");
+            }
+        }
     }
 
     #[gpui::test]
@@ -8043,6 +8185,45 @@ mod tests {
         assert_eq!(transitions.take(), [("card", false), ("next", true)]);
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
         assert_eq!(transitions.take(), [("next", false), ("card", true)]);
+    }
+
+    #[gpui::test]
+    fn hover_listener_does_not_stop_the_mouse_move(cx: &mut TestAppContext) {
+        struct View(Rc<RefCell<Vec<&'static str>>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let record = || {
+                    let events = self.0.clone();
+                    move |event| events.borrow_mut().push(event)
+                };
+                let (parent, scrollbar, next) = (record(), record(), record());
+                div()
+                    .flex()
+                    .on_mouse_move(move |_, _, _| parent("move"))
+                    .child(div().id("scrollbar").size(px(20.)).on_hover(
+                        move |is_hovered, _, cx| {
+                            scrollbar(if *is_hovered { "start" } else { "end" });
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .child(
+                        div()
+                            .id("next")
+                            .size(px(20.))
+                            .on_hover(move |_, _, _| next("next")),
+                    )
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_, ref mut cx) = cx.add_window_view(|_, _| View(events.clone()));
+        cx.simulate_mouse_move(point(px(50.), px(10.)), None, Modifiers::none());
+        events.take();
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        assert_eq!(events.take(), ["start", "move"]);
+        cx.simulate_mouse_move(point(px(30.), px(10.)), None, Modifiers::none());
+        assert_eq!(events.take(), ["end", "next", "move"]);
     }
 
     #[gpui::test]

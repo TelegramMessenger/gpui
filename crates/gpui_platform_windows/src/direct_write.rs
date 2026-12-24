@@ -630,6 +630,7 @@ impl DirectWriteState {
                         if fonts.GetFontCount() == 0
                             && let Some(wws_family) =
                                 wws_family_for_typographic_family(font_set, &family_name)
+                                    .or_else(|| Some(win32_family(font_set, &family_name)?.1))
                         {
                             fonts = matching_fonts(&wws_family)?;
                             family_name = wws_family;
@@ -710,7 +711,7 @@ impl DirectWriteState {
         let family = gpui::font_name_with_fallbacks_shared(family, system_ui_font_name);
         let fontset = unsafe { collection.GetFontSet().log_err()? };
         let font_family_h = HSTRING::from(family.as_str());
-        let matching_fonts = |family: &HSTRING| unsafe {
+        let matching_fonts = |fontset: &IDWriteFontSet, family: &HSTRING| unsafe {
             fontset
                 .GetMatchingFonts(
                     family,
@@ -720,13 +721,26 @@ impl DirectWriteState {
                 )
                 .log_err()
         };
-        let mut font = matching_fonts(&font_family_h)?;
+        let mut font = matching_fonts(&fontset, &font_family_h)?;
         let mut font_family_h = font_family_h;
-        if unsafe { font.GetFontCount() } == 0
-            && let Some(wws_family) = wws_family_for_typographic_family(&fontset, &font_family_h)
-        {
-            font = matching_fonts(&wws_family)?;
-            font_family_h = wws_family;
+        if unsafe { font.GetFontCount() } == 0 {
+            if let Some(wws_family) = wws_family_for_typographic_family(&fontset, &font_family_h) {
+                font = matching_fonts(&fontset, &wws_family)?;
+                font_family_h = wws_family;
+            } else if let Some((fonts, wws_family)) = win32_family(&fontset, &font_family_h) {
+                let named = matching_fonts(&fonts, &wws_family)?;
+                // Look the face up in the whole family, as the layout does. Otherwise the bold of
+                // "Segoe UI Light" would be a simulation here and "Segoe UI Bold" in the layout.
+                font = unsafe {
+                    let named = named.GetFontFaceReference(0).log_err()?;
+                    let named = named.CreateFontFace().log_err()?;
+                    let (weight, stretch) = (named.GetWeight(), named.GetStretch());
+                    fontset
+                        .GetMatchingFonts(&wws_family, weight, stretch, named.GetStyle())
+                        .log_err()?
+                };
+                font_family_h = wws_family;
+            }
         }
         let total_number = unsafe { font.GetFontCount() };
         for index in 0..total_number {
@@ -784,7 +798,8 @@ impl DirectWriteState {
                     interval
                 }
             };
-            Some(font_size * interval)
+            // DirectWrite rejects a tab stop of zero.
+            (interval > 0.0).then(|| font_size * interval)
         } else {
             None
         };
@@ -889,6 +904,7 @@ impl DirectWriteState {
             let base_font = &self.fonts[first_run.font_id.0];
             let base_weight = base_font.font_face.GetWeight();
             let base_style = base_font.font_face.GetStyle();
+            let base_stretch = base_font.font_face.GetStretch();
             let text_layout = {
                 let format: IDWriteTextFormat1 = components
                     .factory
@@ -897,7 +913,7 @@ impl DirectWriteState {
                         &base_font.font_collection,
                         base_weight,
                         base_style,
-                        DWRITE_FONT_STRETCH_NORMAL,
+                        base_stretch,
                         font_size.as_f32(),
                         &components.locale,
                     )?
@@ -996,6 +1012,10 @@ impl DirectWriteState {
                     if weight != base_weight {
                         text_layout.SetFontWeight(weight, text_range)?;
                     }
+                    let stretch = font_info.font_face.GetStretch();
+                    if stretch != base_stretch {
+                        text_layout.SetFontStretch(stretch, text_range)?;
+                    }
                     text_layout.SetTypography(&font_info.features, text_range)?;
                 }
                 break_ligatures = !break_ligatures;
@@ -1034,6 +1054,9 @@ impl DirectWriteState {
                         &requested_fonts,
                     )?;
                 }
+            }
+            if text.contains(starts_or_requests_emoji) {
+                join_emoji_glyphs(text, &mut runs);
             }
 
             Ok(LineLayout {
@@ -1089,7 +1112,7 @@ impl DirectWriteState {
                         &base.font_family_h,
                         base.font_face.GetWeight(),
                         base.font_face.GetStyle(),
-                        DWRITE_FONT_STRETCH_NORMAL,
+                        base.font_face.GetStretch(),
                         &mut mapped_length,
                         &mut mapped_font,
                         &mut scale,
@@ -1990,7 +2013,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         if let Some(text) = text {
             // Tabs have layout advances but no glyph advances. Keep invisible
             // glyphs so LineLayout can map their byte indices to caret positions.
-            let mut glyphs = ShapedGlyphs::default();
+            let mut glyphs = Vec::new();
             let mut run_left = f32::INFINITY;
             for (offset, &character) in text.iter().enumerate() {
                 if character != u16::from(b'\t') {
@@ -2024,6 +2047,10 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 run_left = run_left.min(metrics.left);
             }
             if !glyphs.is_empty() {
+                if glyphrun.bidiLevel % 2 == 1 {
+                    glyphs.reverse();
+                }
+                let glyphs = ShapedGlyphs::from_vec(glyphs);
                 context.push_run(run_left, ShapedRun { font_id, glyphs });
             }
         } else {
@@ -2278,6 +2305,29 @@ fn monochrome_emoji(
         .collect()
 }
 
+/// Gives all glyphs of an emoji the index of its start, so that no caret goes inside it.
+///
+/// Segoe UI Emoji draws a flag as two letters, and people with different skin tones one by one.
+fn join_emoji_glyphs(text: &str, runs: &mut [ShapedRun]) {
+    let emoji: Vec<_> = text
+        .grapheme_indices(true)
+        .filter(|(_, grapheme)| grapheme.contains(starts_or_requests_emoji))
+        .map(|(start, grapheme)| start..start + grapheme.len())
+        .collect();
+    for run in runs {
+        let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
+        for glyph in &mut glyphs {
+            let following = emoji.partition_point(|range| range.end <= glyph.index);
+            if let Some(range) = emoji.get(following)
+                && range.start < glyph.index
+            {
+                glyph.index = range.start;
+            }
+        }
+        run.glyphs = ShapedGlyphs::from_vec(glyphs);
+    }
+}
+
 /// Returns whether `grapheme` should look like an emoji rather than text, by the rules of
 /// UTS #51.
 fn has_emoji_presentation(grapheme: &str) -> bool {
@@ -2516,13 +2566,37 @@ fn wws_family_for_typographic_family(
     fontset: &IDWriteFontSet,
     typographic_family: &HSTRING,
 ) -> Option<HSTRING> {
+    let property = DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME;
+    wws_family(&fonts_with_property(fontset, property, typographic_family)?)
+}
+
+/// Returns the fonts in `fontset` whose Win32 family name is `name`, and their
+/// weight-stretch-style family name.
+///
+/// GDI and most font pickers give a family at most a regular, a bold and their italic faces, so
+/// they name the others separately: the condensed "Arial" is "Arial Narrow".
+fn win32_family(fontset: &IDWriteFontSet, name: &HSTRING) -> Option<(IDWriteFontSet, HSTRING)> {
+    let fonts = fonts_with_property(fontset, DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME, name)?;
+    let family = wws_family(&fonts)?;
+    Some((fonts, family))
+}
+
+fn fonts_with_property(
+    fontset: &IDWriteFontSet,
+    id: DWRITE_FONT_PROPERTY_ID,
+    value: &HSTRING,
+) -> Option<IDWriteFontSet> {
     let property = DWRITE_FONT_PROPERTY {
-        propertyId: DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME,
-        propertyValue: PCWSTR(typographic_family.as_ptr()),
+        propertyId: id,
+        propertyValue: PCWSTR(value.as_ptr()),
         localeName: PCWSTR::null(),
     };
-    // SAFETY: `property` borrows `typographic_family`, which outlives the call.
-    let fonts = unsafe { fontset.GetMatchingFonts2(&[property]).log_err()? };
+    // SAFETY: `property` borrows `value`, which outlives the call.
+    unsafe { fontset.GetMatchingFonts2(&[property]).log_err() }
+}
+
+/// The weight-stretch-style family name of the first font in `fonts`.
+fn wws_family(fonts: &IDWriteFontSet) -> Option<HSTRING> {
     // SAFETY: `fonts` is a valid font set returned by DirectWrite.
     let families = unsafe {
         fonts
@@ -2958,7 +3032,8 @@ mod tests {
         DirectWriteTextSystem, FontTable, get_font_names_from_collection,
         get_typographic_names_from_collection,
     };
-    use std::{borrow::Cow, sync::Arc};
+    use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
+    use unicode_segmentation::UnicodeSegmentation as _;
 
     use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
     use anyhow::{Context, Result};
@@ -2966,6 +3041,7 @@ mod tests {
         Font, FontFallbacks, FontRun, FontStyle, FontWeight, GlyphId, PlatformTextSystem,
         RenderGlyphParams, px,
     };
+    use itertools::Itertools as _;
     use windows::{
         Win32::Graphics::DirectWrite::{
             DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
@@ -3443,6 +3519,39 @@ mod tests {
         Ok(())
     }
 
+    /// Icon fonts often have no space, and their `.notdef` has no width either.
+    #[test]
+    fn a_font_without_a_space_width_does_not_hide_its_line() -> Result<()> {
+        let mut icons = include_bytes!("../../gpui/test_fonts/GpuiTestWithoutM.ttf").to_vec();
+        let record = icons.windows(4).position(|tag| tag == b"hmtx");
+        let record = record.context("missing hmtx table")?;
+        let table = u32::from_be_bytes(icons[record + 8..record + 12].try_into()?) as usize;
+        // The font stores one advance for all of its glyphs.
+        icons[table..table + 2].fill(0);
+
+        let system = DirectWriteTextSystem::new()?;
+        system.add_fonts(vec![Cow::Owned(icons)])?;
+        let [icons, segoe] = ["GpuiTestWithoutM", "Segoe UI"].map(|family| {
+            system.font_id(&Font {
+                family: family.into(),
+                ..Default::default()
+            })
+        });
+        let (icons, segoe) = (icons?, segoe?);
+        for text in ["x", "x Home", "x\tHome"] {
+            let runs = [(icons, 1), (segoe, text.len() - 1)];
+            let layout = system.layout_line(
+                text,
+                px(16.),
+                &runs.map(|(font_id, len)| FontRun { font_id, len }),
+            );
+            let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+            let indices: Vec<_> = glyphs.map(|glyph| glyph.index).collect();
+            assert_eq!(indices, Vec::from_iter(0..text.len()), "{text:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_merge_unicode_ranges() {
         let range = |first, last| DWRITE_UNICODE_RANGE { first, last };
@@ -3484,6 +3593,74 @@ mod tests {
                 })?;
             }
         }
+        Ok(())
+    }
+
+    /// Most Windows programs list the semibold IBM Plex Sans as the family "IBM Plex Sans SmBld",
+    /// like "Segoe UI Semibold" or "Arial Narrow".
+    #[test]
+    fn families_are_found_by_the_names_other_programs_show() -> Result<()> {
+        let regular = include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+        let semibold =
+            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf");
+        let mut condensed = semibold.to_vec();
+        let record = condensed.windows(4).position(|tag| tag == b"OS/2");
+        let record = record.context("missing OS/2 table")?;
+        let table = u32::from_be_bytes(condensed[record + 8..record + 12].try_into()?) as usize;
+        // usWidthClass
+        condensed[table + 6..table + 8].copy_from_slice(&3u16.to_be_bytes());
+
+        for (width, semibold) in [("normal", semibold.to_vec()), ("condensed", condensed)] {
+            let system = DirectWriteTextSystem::new()?;
+            system.add_fonts(vec![Cow::Borrowed(regular), Cow::Owned(semibold)])?;
+            let [regular, semibold] = ["IBM Plex Sans", "IBM Plex Sans SmBld"].map(|family| {
+                system.font_id(&Font {
+                    family: family.into(),
+                    ..Default::default()
+                })
+            });
+            let (regular, semibold) = (regular?, semibold?);
+            assert_ne!(regular, semibold);
+            for fonts in [[semibold, regular], [regular, semibold]] {
+                let runs = fonts.map(|font_id| FontRun { font_id, len: 2 });
+                let layout = system.layout_line("abcd", px(16.), &runs);
+                let drawn: Vec<_> = layout.runs.iter().map(|run| run.font_id).collect();
+                assert_eq!(drawn, fonts, "{width}");
+            }
+        }
+
+        let system = DirectWriteTextSystem::new()?;
+        let bold = system.font_id(&Font {
+            family: "Segoe UI Light".into(),
+            weight: FontWeight::BOLD,
+            ..Default::default()
+        })?;
+        let runs = [FontRun {
+            font_id: bold,
+            len: 2,
+        }];
+        let layout = system.layout_line("ab", px(16.), &runs);
+        assert_eq!(layout.runs[0].font_id, bold);
+
+        system.add_fonts(vec![
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestWithoutM.ttf")),
+            Cow::Borrowed(semibold),
+        ])?;
+        let without_m = system.font_id(&Font {
+            family: "GpuiTestWithoutM".into(),
+            fallbacks: Some(FontFallbacks::from_fonts(vec![
+                "IBM Plex Sans SmBld".into(),
+            ])),
+            ..Default::default()
+        })?;
+        let runs = [FontRun {
+            font_id: without_m,
+            len: 1,
+        }];
+        let layout = system.layout_line("m", px(16.), &runs);
+        let state = system.state.read();
+        let drawn = &state.fonts[layout.runs[0].font_id.0].font_family_h;
+        assert_eq!(drawn.to_string(), "IBM Plex Sans");
         Ok(())
     }
 
@@ -3776,11 +3953,12 @@ mod tests {
         };
         let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}";
         let couple = "\u{1f469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f468}";
-        // DirectWrite splits the couple into two clusters, so from the right it starts at its middle.
+        // DirectWrite splits the couple into two clusters.
         for (left, emoji, right) in [
             ("a", family, "b"),
             ("ב", family, "א"),
             ("a", couple, "b"),
+            ("ב", couple, "א"),
             ("a", "\u{1f600}", "b"),
             ("ב", "\u{1f600}", "א"),
         ] {
@@ -3800,6 +3978,63 @@ mod tests {
                     (edge - expected).abs() < px(0.01),
                     "an emoji of {text:?} starts at {edge:?}, expected {expected:?}"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn carets_go_around_emoji_drawn_with_several_glyphs() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+        ))])?;
+        let couple = "🧑🏻\u{200d}❤\u{fe0f}\u{200d}🧑🏿";
+        // These start with a sign that fonts for text have too, in black.
+        let black_signs = [
+            "☝🏽",
+            "✌🏽",
+            "⛹🏽",
+            "🏳\u{fe0f}\u{200d}🌈",
+            "❤\u{fe0f}\u{200d}🔥",
+        ];
+        let emoji = ["🇺🇦", "🫱🏻\u{200d}🫲🏿", couple]
+            .into_iter()
+            .chain(black_signs);
+        for (emoji, family) in
+            emoji.cartesian_product(["Segoe UI", "Segoe UI Symbol", "IBM Plex Sans", "Consolas"])
+        {
+            let font_id = system.font_id(&gpui::font(family))?;
+            for (before, after) in [("", ""), ("a", "b"), ("א", "ב")] {
+                let text = format!("{before}{emoji}{emoji}{after}");
+                let runs = [FontRun {
+                    len: text.len(),
+                    font_id,
+                }];
+                let layout = system.layout_line(&text, px(16.), &runs);
+                let graphemes = text.grapheme_indices(true).map(|(index, _)| index);
+                let expected = BTreeSet::from_iter(graphemes.chain([text.len()]));
+                let clicks = (0..=layout.width.as_f32() as u32)
+                    .map(|x| layout.closest_index_for_x(px(x as f32)));
+                assert_eq!(
+                    BTreeSet::from_iter(clicks),
+                    expected,
+                    "{text:?} in {family}"
+                );
+
+                // Segoe UI Emoji has no colors for flags.
+                if emoji == "🇺🇦" {
+                    continue;
+                }
+                let letters = before.len()..text.len() - after.len();
+                for run in &layout.runs {
+                    let mut glyphs = run.glyphs.iter();
+                    assert_eq!(
+                        glyphs.any(|glyph| letters.contains(&glyph.index)),
+                        run.glyphs.iter().any(|glyph| glyph.is_emoji),
+                        "{text:?} in {family} is partly black"
+                    );
+                }
             }
         }
         Ok(())
@@ -3872,6 +4107,37 @@ mod tests {
                 (1, 20., 0, true),
             ]
         );
+    }
+
+    #[test]
+    fn carets_beside_tabs_of_a_right_to_left_line_go_leftwards() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        for text in ["\t\tאב", "א\t\t\tב"] {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            let layout = system.layout_line(text, px(16.), &runs);
+            let carets: Vec<_> = text
+                .char_indices()
+                .map(|(index, _)| index)
+                .chain([text.len()])
+                .filter_map(|index| layout.caret_bounds_for_index(index, px(20.)))
+                .map(|caret| caret.origin.x)
+                .collect();
+            assert_eq!(carets.len(), text.chars().count() + 1);
+            assert!(
+                carets.is_sorted_by(|a, b| a > b),
+                "{text:?} has carets at {carets:?}"
+            );
+            assert_eq!(carets[0], layout.width, "{text:?}");
+            assert_eq!(layout.closest_index_for_x(layout.width), 0, "{text:?}");
+        }
+        Ok(())
     }
 
     #[test]

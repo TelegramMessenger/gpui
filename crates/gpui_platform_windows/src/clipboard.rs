@@ -103,29 +103,40 @@ fn get_clipboard_data(format: u32) -> Option<LockedGlobal> {
     LockedGlobal::lock(global)
 }
 
-fn png_fallback(item: &ClipboardItem) -> Option<Vec<u8>> {
-    if item.entries().iter().any(
-        |entry| matches!(entry, ClipboardEntry::Image(image) if image.format == ImageFormat::PNG),
-    ) {
-        return None;
-    }
+/// An image of `item` in the formats that other programs read: PNG, unless `item` has one, and a
+/// bitmap, from which Windows makes every other bitmap format.
+fn image_fallbacks(item: &ClipboardItem) -> Vec<(u32, Vec<u8>)> {
+    let limits = ImageDecodeLimits::default();
+    let images = item.entries().iter().filter_map(|entry| match entry {
+        ClipboardEntry::Image(image) if image.format != ImageFormat::SVG => Some(image),
+        _ => None,
+    });
+    // The clipboard keeps one image of a format, the last. The bitmap has to show the same one.
+    let png = images
+        .clone()
+        .rfind(|image| image.format == ImageFormat::PNG);
+    let frame = images
+        .filter(|image| png.is_none_or(|png| std::ptr::eq(*image, png)))
+        .find_map(|image| {
+            crate::wic::decode_first_frame(image.bytes(), limits)
+                .map_err(|error| {
+                    log::debug!("No clipboard fallbacks for {:?}: {error:#}", image.format)
+                })
+                .ok()
+        });
+    let Some(frame) = frame else {
+        return Vec::new();
+    };
 
-    item.entries().iter().find_map(|entry| {
-        let ClipboardEntry::Image(image) = entry else {
-            return None;
-        };
-        if image.format == ImageFormat::SVG {
-            return None;
+    let mut fallbacks = Vec::new();
+    if png.is_none() {
+        match crate::wic::encode_png(&frame, limits) {
+            Ok(png) => fallbacks.push((*CLIPBOARD_PNG_FORMAT, png)),
+            Err(error) => log::debug!("No clipboard PNG fallback: {error:#}"),
         }
-        crate::wic::convert_to_png(image.bytes(), ImageDecodeLimits::default())
-            .map_err(|error| {
-                log::debug!(
-                    "No clipboard PNG fallback for {:?}: {error:#}",
-                    image.format
-                )
-            })
-            .ok()
-    })
+    }
+    fallbacks.push((CF_DIB.0 as u32, crate::wic::encode_dib(&frame)));
+    fallbacks
 }
 
 pub(crate) fn write_to_clipboard(owner: HWND, item: ClipboardItem) {
@@ -199,8 +210,8 @@ fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
     if let Some(index) = file_index {
         formats.insert(index, (CF_HDROP.0 as u32, paths.into_global()?));
     }
-    if let Some(png) = png_fallback(item) {
-        formats.push((*CLIPBOARD_PNG_FORMAT, global_bytes(&png)?));
+    for (format, bytes) in image_fallbacks(item) {
+        formats.push((format, global_bytes(&bytes)?));
     }
     Ok(formats)
 }
@@ -629,6 +640,11 @@ mod tests {
         assert_eq!(names, [r"C:\Temp\雪.txt", r"C:\Temp\🦀 folder"]);
     }
 
+    fn png_fallback(item: &ClipboardItem) -> Option<Vec<u8>> {
+        let mut fallbacks = image_fallbacks(item).into_iter();
+        fallbacks.find_map(|(format, bytes)| (format == *CLIPBOARD_PNG_FORMAT).then_some(bytes))
+    }
+
     #[test]
     fn clipboard_joins_string_entries_into_one_text() {
         let item = ClipboardItem {
@@ -886,9 +902,9 @@ mod tests {
             max_frame_bytes: 16,
             ..ImageDecodeLimits::default()
         };
-        crate::wic::convert_to_png(GIF, limits).unwrap();
+        crate::wic::decode_first_frame(GIF, limits).unwrap();
         limits.max_frame_bytes = 15;
-        let error = crate::wic::convert_to_png(GIF, limits).unwrap_err();
+        let error = crate::wic::decode_first_frame(GIF, limits).err().unwrap();
         assert!(error.to_string().contains("canvas exceeds"), "{error}");
     }
 
@@ -1032,6 +1048,53 @@ mod tests {
         assert_eq!(pixels.dimensions(), (2, 2));
         assert_eq!(pixels.get_pixel(0, 0).0, [0, 0, 0, 0]);
         assert_eq!(pixels.get_pixel(1, 1).0, [255, 0, 0, 255]);
+    }
+
+    /// Many programs, such as those made with Windows Forms, only paste standard formats.
+    #[test]
+    fn copied_images_can_be_pasted_as_bitmaps() {
+        let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
+        let png = |colors: [[u8; 4]; 4]| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_raw(2, 2, colors.concat())
+                .unwrap()
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            Image::from_bytes(ImageFormat::PNG, png.into_inner())
+        };
+        let picture = png([
+            [10, 20, 30, 255],
+            [40, 50, 60, 255],
+            [0, 0, 0, 0],
+            [255, 0, 0, 51],
+        ]);
+        let gif = Image::from_bytes(ImageFormat::GIF, GIF.to_vec());
+        for (format, images) in [
+            (ImageFormat::PNG, vec![picture.clone()]),
+            // The clipboard keeps the last image of a format.
+            (ImageFormat::PNG, vec![png([[9; 4]; 4]), picture]),
+            (ImageFormat::GIF, vec![gif]),
+        ] {
+            let item = ClipboardItem {
+                entries: images.into_iter().map(Into::into).collect(),
+            };
+            let formats = prepare_formats(&item).unwrap();
+            // Programs take the first format they know, so the image itself comes first.
+            assert_eq!(formats[0].0, image_format_id(&format).unwrap());
+            let (id, dib) = formats.last().unwrap();
+            assert_eq!(*id, CF_DIB.0 as u32, "{format:?}");
+            let bmp = convert_dib_to_bmp(LockedGlobal::lock(**dib).unwrap().as_bytes()).unwrap();
+            let pixels = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+                .unwrap()
+                .into_rgb8();
+            assert_eq!(pixels.dimensions(), (2, 2));
+            let expected = if format == ImageFormat::PNG {
+                [[10, 20, 30], [40, 50, 60], [255; 3], [255, 204, 204]]
+            } else {
+                [[255; 3], [255; 3], [255; 3], [255, 0, 0]]
+            };
+            assert_eq!(pixels.into_raw(), expected.concat(), "{format:?}");
+        }
     }
 
     #[test]

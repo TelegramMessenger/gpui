@@ -1,0 +1,1 @@
+gpui: A drag whose release the window missed now ends when the pointer moves with no button held, also over another window of the app. The preview followed the pointer until the next click, which then dropped the item.

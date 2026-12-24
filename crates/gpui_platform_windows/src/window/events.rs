@@ -139,6 +139,7 @@ impl WindowsWindowInner {
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
+            WM_GETDPISCALEDSIZE => self.handle_get_dpi_scaled_size_msg(handle, wparam, lparam),
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
             WM_NCHITTEST => self.hit_test(
@@ -1162,6 +1163,44 @@ impl WindowsWindowInner {
         }
     }
 
+    /// Windows sends this before `WM_DPICHANGED`. By default it scales the window
+    /// together with its borders, but those don't grow in proportion, so the
+    /// content would change its logical size.
+    fn handle_get_dpi_scaled_size_msg(
+        &self,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
+        // SAFETY: This is the live HWND receiving the message.
+        let minimized = unsafe { IsIconic(handle) }.as_bool();
+        if minimized || self.state.is_fullscreen() || self.state.is_maximized() {
+            return None;
+        }
+        let new_dpi = wparam.0 as u32;
+        let borders = &self.state.border_offset;
+        let new_borders = borders.clone();
+        new_borders
+            .update(handle, new_dpi, self.hide_title_bar)
+            .log_err()?;
+        if self.hide_title_bar {
+            // The top border is as thick as DWM draws it, which is only known once the window has
+            // its new scale. `WM_DPICHANGED` makes up for the difference.
+            new_borders.set_top(borders.top_offset.get());
+        }
+        // SAFETY: Windows supplies a SIZE that is writable for the duration of this message.
+        let window = unsafe { &mut *(lparam.0 as *mut SIZE) };
+        let content = size(
+            DevicePixels(window.cx - borders.width_offset.get()),
+            DevicePixels(window.cy - borders.height_offset.get()),
+        )
+        .to_pixels(self.state.scale_factor.get())
+        .to_device_pixels(new_dpi as f32 / USER_DEFAULT_SCREEN_DPI as f32);
+        window.cx = content.width.0 + new_borders.width_offset.get();
+        window.cy = content.height.0 + new_borders.height_offset.get();
+        Some(1)
+    }
+
     fn handle_dpi_changed_msg(
         self: &Rc<Self>,
         handle: HWND,
@@ -1174,6 +1213,7 @@ impl WindowsWindowInner {
         let is_maximized = self.state.is_maximized();
         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
         self.state.scale_factor.set(new_scale_factor);
+        let previous_top = self.state.border_offset.top_offset.get();
         self.state
             .border_offset
             .update(handle, new_dpi as u32, self.hide_title_bar)
@@ -1203,7 +1243,10 @@ impl WindowsWindowInner {
                 .log_err();
         } else {
             // SAFETY: WM_DPICHANGED supplies a RECT valid for the duration of this message.
-            let rect = unsafe { *(lparam.0 as *const RECT) };
+            let mut rect = unsafe { *(lparam.0 as *const RECT) };
+            if self.hide_title_bar {
+                rect.bottom += self.state.border_offset.top_offset.get() - previous_top;
+            }
             self.state
                 .place_rect(rect, SET_WINDOW_POS_FLAGS::default())
                 .log_err();

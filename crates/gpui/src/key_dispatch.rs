@@ -158,7 +158,7 @@ enum PendingDispatchUpdate {
 
 // Most elements have no keyboard handlers. A clickable element usually registers
 // one key-down and one key-up handler together.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct KeyboardListeners {
     pub(crate) keys: SmallVec<[KeyListener; 2]>,
     pub(crate) modifiers: SmallVec<[ModifiersChangedListener; 1]>,

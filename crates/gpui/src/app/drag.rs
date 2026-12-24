@@ -113,6 +113,20 @@ impl App {
         true
     }
 
+    /// Ends a drag that began in one of the app's windows, without a drop.
+    pub(crate) fn cancel_local_drag(&mut self, window: &mut Window) {
+        if let Some(ActiveDrag {
+            owner: DragOwner::Source(source_window),
+            ..
+        }) = self.drag.active
+        {
+            self.stop_active_drag(window);
+            if let Some(Some(source_window)) = self.windows.get_mut(source_window) {
+                source_window.forget_pressed_buttons();
+            }
+        }
+    }
+
     /// Sets the cursor style for the currently active drag operation.
     pub fn set_active_drag_cursor_style(
         &mut self,
@@ -208,7 +222,7 @@ impl App {
         })
     }
 
-    fn with_active_drag_hidden<R>(
+    pub(crate) fn with_active_drag_hidden<R>(
         &mut self,
         callback: impl FnOnce(&AnyDrag, &mut Self) -> R,
     ) -> Option<R> {
@@ -227,7 +241,7 @@ impl App {
         Some(result)
     }
 
-    /// Consumes the drag before dispatching drop predicates and listeners, even if they reject it.
+    /// Consumes the drag before dispatching drop listeners.
     /// The platform session, if any, remains until the platform ends it.
     pub(crate) fn dispatch_drag_drop(
         &mut self,

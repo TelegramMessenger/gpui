@@ -59,7 +59,7 @@ use crate::{
     app::{AccessRecording, Effect},
     arena::Arena,
     element::PathHash,
-    elements::{EnclosingGroup, GroupHitboxes},
+    elements::{EnclosingGroup, GroupHitbox, GroupHitboxes},
     key_dispatch::{DispatchNodeId, DispatchResult, DispatchTree, Replay},
     point,
     prelude::*,
@@ -109,10 +109,11 @@ use std::{
 };
 use uuid::Uuid;
 
+use dispatch::PathKeyboardListeners;
 use focus::AnyWindowFocusListener;
 use frame_records::{
     CheckoutSlot, DeferredDrawId, DragOverHoverBinding, ElementStateId, FrameRecordId,
-    FrameRecords, FrameRecordsCheckpoint, FreedRecords,
+    FrameRecords, FrameRecordsCheckpoint, FreedRecords, HoverStyleBinding,
 };
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 use native_view::NativeViewState;
@@ -5080,6 +5081,15 @@ impl Window {
         self.pressed_buttons.contains_key(&button)
     }
 
+    pub(crate) fn forget_pressed_buttons(&mut self) {
+        if !self.pressed_buttons.is_empty() {
+            self.pressed_buttons.clear();
+            self.secondary_drag_buttons.clear();
+            self.captured_hitbox = None;
+            self.refresh();
+        }
+    }
+
     pub(crate) fn track_preheld_drag_buttons(&mut self, drag_button: MouseButton) {
         self.secondary_drag_buttons.clear();
         self.secondary_drag_buttons.extend(
@@ -5257,6 +5267,10 @@ impl Window {
             .collect();
         for listener in hover_listeners {
             listener(self, cx);
+        }
+        // A drag hides hover styles, and its end redraws them all.
+        if !cx.has_active_drag() {
+            self.update_reused_hover_styles(cx);
         }
 
         let dirty_views_used = self.dirty_views.len();
@@ -6196,6 +6210,36 @@ impl Window {
         if !self.rendered_frame.records.is_at_root() {
             let listener = Rc::new(listener);
             self.rendered_frame.records.record_hover_listener(listener);
+        }
+    }
+
+    /// Remembers whether a hover style of the current view was painted, to draw the view again if
+    /// a later frame reuses it while the hover has changed.
+    pub(crate) fn record_hover_style(&mut self, hitbox: GroupHitbox) {
+        if !self.rendered_frame.records.is_at_root() {
+            let was_hovered = hitbox.is_hovered(self);
+            let owner = self.current_view();
+            self.rendered_frame
+                .records
+                .record_hover_style(HoverStyleBinding {
+                    owner,
+                    hitbox,
+                    was_hovered,
+                });
+        }
+    }
+
+    fn update_reused_hover_styles(&self, cx: &mut App) {
+        for style in self
+            .rendered_frame
+            .records
+            .reused_hover_bindings()
+            .flat_map(|bindings| &bindings.hover_styles)
+        {
+            if style.hitbox.is_hovered(self) != style.was_hovered {
+                let owner = style.owner;
+                self.defer(cx, move |_, cx| cx.notify(owner));
+            }
         }
     }
 
@@ -8625,11 +8669,9 @@ impl Window {
                 self.modifiers = mouse_move.modifiers;
                 // The window missed the release, for example because the window manager took over the
                 // pointer to move the window. Drawing drops the presses of buttons that are up.
-                if mouse_move.pressed_button.is_none() && !self.pressed_buttons.is_empty() {
-                    self.pressed_buttons.clear();
-                    self.secondary_drag_buttons.clear();
-                    self.captured_hitbox = None;
-                    self.refresh();
+                if mouse_move.pressed_button.is_none() {
+                    cx.cancel_local_drag(self);
+                    self.forget_pressed_buttons();
                 }
                 PlatformInput::MouseMove(mouse_move)
             }
@@ -9366,7 +9408,7 @@ impl Window {
                 event,
                 None,
                 InputPreference::KeyBindings,
-                self.rendered_frame.dispatch_tree.dispatch_path(node_id),
+                &self.keyboard_listeners(node_id),
                 self.context_stack(),
                 cx,
             );
@@ -9387,9 +9429,8 @@ impl Window {
         if !cx.is_propagating() {
             // The tap was consumed, but listeners still track which modifiers are held.
             let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-            let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
             cx.propagate();
-            self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
+            self.dispatch_modifiers_changed_event(event, &self.keyboard_listeners(node_id), cx);
             cx.stop_propagation();
             return;
         }
@@ -9423,7 +9464,7 @@ impl Window {
                     event,
                     Some(&keystroke),
                     input_preference,
-                    dispatch_path,
+                    &self.keyboard_listeners(node_id),
                     self.context_stack(),
                     cx,
                 );
@@ -9437,7 +9478,7 @@ impl Window {
             &dispatch_path,
         );
 
-        let input_preference = loop {
+        let (input_preference, listeners) = loop {
             while let Some(replay) = match_result.to_replay.take() {
                 self.replay_pending_input(
                     replay,
@@ -9460,6 +9501,7 @@ impl Window {
                 );
             }
 
+            let listeners = self.keyboard_listeners(node_id);
             if !match_result.pending.is_empty() {
                 let previous_timeout = currently_pending.timeout.take();
                 currently_pending.keystrokes = match_result.pending;
@@ -9504,37 +9546,35 @@ impl Window {
                 };
                 self.pending_input = Some(currently_pending);
                 self.pending_input_changed(cx);
-                self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
+                self.dispatch_modifiers_changed_event(event, &listeners, cx);
                 cx.stop_propagation();
                 return;
             }
 
             // Interceptors or replayed actions may have changed whether the input handler accepts text.
             let input_preference = self.input_preference(prefer_character_input, cx);
-            if input_preference == InputPreference::KeyBindings {
-                for binding in match_result.bindings {
-                    self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
-                    if !cx.is_propagating() {
-                        // The action handled the tap, but listeners still track which modifiers are held.
-                        cx.propagate();
-                        self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
-                        cx.stop_propagation();
-                        cx.dispatch_keystroke_observers(
-                            &keystroke,
-                            input_preference,
-                            Some(binding.action.as_ref()),
-                            match_result.context_stack,
-                            self,
-                        );
-                        self.pending_input_changed(cx);
-                        return;
-                    }
-                }
+            if input_preference == InputPreference::KeyBindings
+                && let Some(binding) =
+                    self.dispatch_bindings_on_node(node_id, match_result.bindings, cx)
+            {
+                // The action handled the tap, but listeners still track which modifiers are held.
+                cx.propagate();
+                self.dispatch_modifiers_changed_event(event, &listeners, cx);
+                cx.stop_propagation();
+                cx.dispatch_keystroke_observers(
+                    &keystroke,
+                    input_preference,
+                    Some(binding.action.as_ref()),
+                    match_result.context_stack,
+                    self,
+                );
+                self.pending_input_changed(cx);
+                return;
             }
 
             // Nothing handled the binding, so its earlier keys act as if it did not exist.
             if match_result.prefix.is_empty() {
-                break input_preference;
+                break (input_preference, listeners);
             }
             if self.invalidator.is_dirty() {
                 self.draw(cx).clear(cx);
@@ -9556,7 +9596,7 @@ impl Window {
             event,
             Some(&keystroke),
             input_preference,
-            dispatch_path,
+            &listeners,
             match_result.context_stack,
             cx,
         );
@@ -9638,16 +9678,16 @@ impl Window {
         event: &dyn Any,
         recognized_keystroke: Option<&Keystroke>,
         input_preference: InputPreference,
-        dispatch_path: SmallVec<[DispatchNodeId; 32]>,
+        listeners: &PathKeyboardListeners,
         context_stack: Vec<KeyContext>,
         cx: &mut App,
     ) {
-        self.dispatch_key_down_up_event(event, &dispatch_path, cx);
+        self.dispatch_key_down_up_event(event, listeners, cx);
         if !cx.is_propagating() {
             return;
         }
 
-        self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
+        self.dispatch_modifiers_changed_event(event, listeners, cx);
         if !cx.is_propagating() {
             return;
         }
@@ -9684,36 +9724,19 @@ impl Window {
     fn dispatch_key_down_up_event(
         &mut self,
         event: &dyn Any,
-        dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
+        listeners: &PathKeyboardListeners,
         cx: &mut App,
     ) {
-        // Capture phase
-        for node_id in dispatch_path {
-            let node = self.rendered_frame.dispatch_tree.node(*node_id);
-
-            let Some(listeners) = &node.keyboard_listeners else {
-                continue;
-            };
-            for key_listener in listeners.keys.clone() {
-                key_listener(event, DispatchPhase::Capture, self, cx);
-                if !cx.is_propagating() {
-                    return;
-                }
+        for key_listener in listeners.iter().flat_map(|listeners| &listeners.keys) {
+            key_listener(event, DispatchPhase::Capture, self, cx);
+            if !cx.is_propagating() {
+                return;
             }
         }
-
-        // Bubble phase
-        for node_id in dispatch_path.iter().rev() {
-            // Handle low level key events
-            let node = self.rendered_frame.dispatch_tree.node(*node_id);
-            let Some(listeners) = &node.keyboard_listeners else {
-                continue;
-            };
-            for key_listener in listeners.keys.clone() {
-                key_listener(event, DispatchPhase::Bubble, self, cx);
-                if !cx.is_propagating() {
-                    return;
-                }
+        for key_listener in listeners.iter().rev().flat_map(|listeners| &listeners.keys) {
+            key_listener(event, DispatchPhase::Bubble, self, cx);
+            if !cx.is_propagating() {
+                return;
             }
         }
     }
@@ -9721,22 +9744,20 @@ impl Window {
     fn dispatch_modifiers_changed_event(
         &mut self,
         event: &dyn Any,
-        dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
+        listeners: &PathKeyboardListeners,
         cx: &mut App,
     ) {
         let Some(event) = event.downcast_ref::<ModifiersChangedEvent>() else {
             return;
         };
-        for node_id in dispatch_path.iter().rev() {
-            let node = self.rendered_frame.dispatch_tree.node(*node_id);
-            let Some(listeners) = &node.keyboard_listeners else {
-                continue;
-            };
-            for listener in listeners.modifiers.clone() {
-                listener(event, self, cx);
-                if !cx.is_propagating() {
-                    return;
-                }
+        for listener in listeners
+            .iter()
+            .rev()
+            .flat_map(|listeners| &listeners.modifiers)
+        {
+            listener(event, self, cx);
+            if !cx.is_propagating() {
+                return;
             }
         }
     }
@@ -9893,7 +9914,7 @@ impl Window {
         let flags = key_flags[keystroke_count - 1];
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let default_prevented = self.default_prevented;
-        let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        let listeners = self.keyboard_listeners(node_id);
         let context_stack = self.context_stack();
 
         let event = KeyDownEvent {
@@ -9904,21 +9925,18 @@ impl Window {
 
         cx.propagate();
         let input_preference = self.input_preference(event.prefer_character_input, cx);
-        if input_preference == InputPreference::KeyBindings {
-            for binding in replay.bindings {
-                self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
-                if !cx.is_propagating() {
-                    key_flags.drain(..keystroke_count);
-                    cx.dispatch_keystroke_observers(
-                        &replay.keystroke,
-                        input_preference,
-                        Some(binding.action.as_ref()),
-                        context_stack,
-                        self,
-                    );
-                    return;
-                }
-            }
+        if input_preference == InputPreference::KeyBindings
+            && let Some(binding) = self.dispatch_bindings_on_node(node_id, replay.bindings, cx)
+        {
+            key_flags.drain(..keystroke_count);
+            cx.dispatch_keystroke_observers(
+                &replay.keystroke,
+                input_preference,
+                Some(binding.action.as_ref()),
+                context_stack,
+                self,
+            );
+            return;
         }
 
         if !replay.prefix.is_empty() {
@@ -9937,7 +9955,7 @@ impl Window {
 
         key_flags.remove(0);
         if flags.is_key_down {
-            self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
+            self.dispatch_key_down_up_event(&event, &listeners, cx);
             // The key dispatched next has a default of its own, which an interceptor may have
             // prevented already.
             self.default_prevented = default_prevented;
@@ -15457,15 +15475,6 @@ mod tests {
         // compositor shows its overview, and is then clicked over the window.
         cx.update_window(drag.window, |_, window, cx| {
             window.dispatch_event(
-                MouseMoveEvent {
-                    position,
-                    pressed_button: None,
-                    modifiers: Default::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
                 MouseDownEvent {
                     position,
                     button: MouseButton::Left,
@@ -15490,6 +15499,41 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*drag.observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn a_move_with_no_button_held_ends_a_drag_whose_release_was_lost(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("drag-without-a-button");
+        let drag = start_drag(cx, path, false);
+        let position = point(px(30.), px(30.));
+
+        let mut window = crate::VisualTestContext::from_window(drag.window, cx);
+        window.simulate_mouse_move(position, None, Default::default());
+        assert!(!window.update(|_, cx| cx.has_active_drag()));
+        assert_eq!(*drag.observed_drag_moves.borrow(), []);
+
+        window.simulate_click(position, Default::default());
+        assert_eq!(*drag.observed_drops.borrow(), Vec::<PathBuf>::new());
+    }
+
+    #[gpui::test]
+    fn a_move_with_no_button_held_in_another_window_ends_the_press_of_a_drag(
+        cx: &mut TestAppContext,
+    ) {
+        let drag = start_drag(cx, std::env::temp_dir().join("drag-to-a-window"), false);
+        let other_window = cx.add_window(|_, _| Empty).into();
+        let is_pressed = |cx: &mut TestAppContext| {
+            cx.update_window(drag.window, |_, window, _| {
+                window.is_mouse_button_pressed(MouseButton::Left)
+            })
+            .unwrap()
+        };
+        assert!(is_pressed(cx));
+
+        let mut other_window = crate::VisualTestContext::from_window(other_window, cx);
+        other_window.simulate_mouse_move(point(px(30.), px(30.)), None, Default::default());
+        assert!(!cx.update(|cx| cx.has_active_drag()));
+        assert!(!is_pressed(cx));
     }
 
     #[gpui::test]
