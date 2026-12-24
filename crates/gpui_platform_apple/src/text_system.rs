@@ -136,6 +136,16 @@ struct FontKey {
     font_fallbacks: Option<FontFallbacks>,
 }
 
+/// A loaded face with features and fallbacks.
+#[derive(PartialEq, Eq, Hash)]
+struct VariantKey {
+    face: FontId,
+    features: FontFeatures,
+    fallbacks: Option<FontFallbacks>,
+    /// Fallbacks can name faces the app added, so they are looked up again once there are more.
+    added_faces: usize,
+}
+
 struct TabParagraphStyle(CFType);
 
 // This contains only immutable CTParagraphStyle objects, which Core Text permits
@@ -143,6 +153,7 @@ struct TabParagraphStyle(CFType);
 unsafe impl Send for TabParagraphStyle {}
 unsafe impl Sync for TabParagraphStyle {}
 
+#[derive(Clone)]
 struct LoadedFont {
     font: FontKitFont,
     face_info: FontFaceInfo,
@@ -158,7 +169,9 @@ struct AppleTextSystemState {
     serialized_faces: FontDataCache<FontId>,
     font_selections: FxHashMap<Font, FontId>,
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
+    /// The faces of whole families, loaded without features and fallbacks.
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
+    variants: FxHashMap<VariantKey, FontId>,
     /// The source face includes its features and fallbacks. The coordinate is clamped.
     variations: FxHashMap<(FontId, u64), FontId>,
     tab_paragraph_styles: FxHashMap<(FontId, Pixels), TabParagraphStyle>,
@@ -280,6 +293,7 @@ impl AppleTextSystem {
                 font_selections: FxHashMap::default(),
                 font_ids_by_postscript_name: FxHashMap::default(),
                 font_ids_by_font_key: FxHashMap::default(),
+                variants: FxHashMap::default(),
                 variations: FxHashMap::default(),
                 tab_paragraph_styles: FxHashMap::default(),
                 shaped_runs: ShapedRunCache::default(),
@@ -341,18 +355,18 @@ impl PlatformTextSystem for AppleTextSystem {
             Ok(*font_id)
         } else {
             let mut lock = RwLockUpgradableReadGuard::upgrade(lock);
-            let font_key = FontKey {
+            let family_key = FontKey {
                 font_family: font.family.clone(),
-                font_features: font.features.clone(),
-                font_fallbacks: font.fallbacks.clone(),
+                font_features: FontFeatures::default(),
+                font_fallbacks: None,
             };
-            let candidates = if let Some(font_ids) = lock.font_ids_by_font_key.get(&font_key) {
+            let candidates = if let Some(font_ids) = lock.font_ids_by_font_key.get(&family_key) {
                 font_ids.as_slice()
             } else {
-                let font_ids =
-                    lock.load_family(&font.family, &font.features, font.fallbacks.as_ref())?;
-                lock.font_ids_by_font_key.insert(font_key.clone(), font_ids);
-                lock.font_ids_by_font_key[&font_key].as_ref()
+                let font_ids = lock.load_family(&font.family)?;
+                lock.font_ids_by_font_key
+                    .insert(family_key.clone(), font_ids);
+                lock.font_ids_by_font_key[&family_key].as_ref()
             };
 
             let candidate_properties = candidates
@@ -370,6 +384,7 @@ impl PlatformTextSystem for AppleTextSystem {
             )?;
 
             let font_id = candidates[ix];
+            let font_id = lock.variant(font_id, font)?;
             let font_id = lock.instance_for_weight(font_id, font.weight);
             lock.font_selections.insert(font.clone(), font_id);
             Ok(font_id)
@@ -542,12 +557,7 @@ impl AppleTextSystemState {
         Ok(())
     }
 
-    fn load_family(
-        &mut self,
-        name: &str,
-        features: &FontFeatures,
-        fallbacks: Option<&FontFallbacks>,
-    ) -> Result<SmallVec<[FontId; 4]>> {
+    fn load_family(&mut self, name: &str) -> Result<SmallVec<[FontId; 4]>> {
         let name = gpui::font_name_with_fallbacks(name, ".AppleSystemUIFont");
 
         let mut font_ids = SmallVec::new();
@@ -559,7 +569,7 @@ impl AppleTextSystemState {
         for font in family.fonts() {
             let mut font = font.load()?;
 
-            apply_features_and_fallbacks(&mut font, features, fallbacks, &self.added_faces)?;
+            apply_features_and_fallbacks(&mut font, &FontFeatures::default(), None, &[])?;
             let native_font = font.native_font();
             let full_name = native_font.get_string_by_name_key(CTFontNameSpecifier::Full);
             let postscript_name =
@@ -603,10 +613,9 @@ impl AppleTextSystemState {
                 continue;
             };
             // Dedup is scoped to this single `load_family` call (issue #55472).
-            // The same family can be reloaded later under a different `FontKey`
-            // (different features/fallbacks); a global check against
-            // `font_ids_by_postscript_name` would skip every already-registered
-            // font and leave the second call's `font_ids` empty.
+            // The same family can be reloaded later, after `add_fonts`; a global
+            // check against `font_ids_by_postscript_name` would skip every
+            // already-registered font and leave the second call's `font_ids` empty.
             if !postscript_names_seen.insert(postscript_name.clone()) {
                 log::warn!(
                     "skipping duplicate font {full_name:?} with PostScript name \
@@ -633,6 +642,37 @@ impl AppleTextSystemState {
             });
         }
         Ok(font_ids)
+    }
+
+    /// The loaded `face` with the features and fallbacks of `font`. Loading a whole family again
+    /// for them would take milliseconds, and an app often uses them for one of its faces only.
+    fn variant(&mut self, face: FontId, font: &Font) -> Result<FontId> {
+        if font.features == FontFeatures::default() && font.fallbacks.is_none() {
+            return Ok(face);
+        }
+        let key = VariantKey {
+            face,
+            features: font.features.clone(),
+            fallbacks: font.fallbacks.clone(),
+            added_faces: self.added_faces.len(),
+        };
+        if let Some(font_id) = self.variants.get(&key) {
+            return Ok(*font_id);
+        }
+        let mut loaded = self.fonts[face.0].clone();
+        apply_features_and_fallbacks(
+            &mut loaded.font,
+            &font.features,
+            font.fallbacks.as_ref(),
+            &self.added_faces,
+        )?;
+        let font_id = FontId(self.fonts.len());
+        if let Some(name) = loaded.font.postscript_name() {
+            self.font_ids_by_postscript_name.insert(name, font_id);
+        }
+        self.fonts.push(loaded);
+        self.variants.insert(key, font_id);
+        Ok(font_id)
     }
 
     fn instance_for_weight(&mut self, font_id: FontId, weight: FontWeight) -> FontId {
@@ -1569,6 +1609,148 @@ fn fontkit_style(style: FontStyle) -> FontkitStyle {
         FontStyle::Normal => FontkitStyle::Normal,
         FontStyle::Italic => FontkitStyle::Italic,
         FontStyle::Oblique => FontkitStyle::Oblique,
+    }
+}
+
+#[cfg(test)]
+mod variant_tests {
+    use super::{
+        AppleTextSystem, FontFallbacks, FontFeatures, FontId, FontRun, FontWeight, LoadedFont,
+        PlatformTextSystem, apply_features_and_fallbacks,
+    };
+    use gpui::{font, px};
+    use std::borrow::Cow;
+
+    #[test]
+    fn features_and_fallbacks_load_only_the_face_in_use() {
+        let text_system = AppleTextSystem::new();
+        let loaded = || text_system.state.read().fonts.len();
+        let plain = font(".SystemUIFont");
+        let plain_id = text_system.font_id(&plain).unwrap();
+        let family = loaded();
+        assert!(family > 1);
+
+        let mut digits = plain.clone();
+        digits.features = FontFeatures::new([("tnum".parse().unwrap(), 1)]);
+        let digits_id = text_system.font_id(&digits).unwrap();
+        assert_ne!(digits_id, plain_id);
+        assert_eq!(loaded(), family + 1);
+        let mut bold = digits.clone();
+        bold.weight = FontWeight::BOLD;
+        assert_ne!(text_system.font_id(&bold).unwrap(), digits_id);
+        assert_eq!(loaded(), family + 2);
+        let mut with_fallbacks = digits.clone();
+        with_fallbacks.fallbacks = Some(FontFallbacks::from_fonts(vec!["Menlo".into()]));
+        assert_ne!(text_system.font_id(&with_fallbacks).unwrap(), digits_id);
+        assert_eq!(loaded(), family + 3);
+
+        let mut zeros = plain.clone();
+        zeros.features = FontFeatures::new([("zero".parse().unwrap(), 1)]);
+        assert_ne!(text_system.font_id(&zeros).unwrap(), digits_id);
+        assert_eq!(loaded(), family + 4);
+
+        for (font, id) in [(&plain, plain_id), (&digits, digits_id)] {
+            assert_eq!(text_system.font_id(font).unwrap(), id);
+        }
+        assert_eq!(loaded(), family + 4);
+    }
+
+    #[test]
+    fn weights_that_select_the_same_face_share_its_variant() {
+        let text_system = AppleTextSystem::new();
+        let mut font = font("Helvetica");
+        font.features = FontFeatures::new([("liga".parse().unwrap(), 0)]);
+        let id = text_system.font_id(&font).unwrap();
+        let loaded = text_system.state.read().fonts.len();
+        font.weight = FontWeight(410.);
+        assert_eq!(text_system.font_id(&font).unwrap(), id);
+        assert_eq!(text_system.state.read().fonts.len(), loaded);
+    }
+
+    #[test]
+    fn features_and_fallbacks_match_a_face_loaded_with_them() {
+        let text = "0123 1/2 office fi 11:11 \u{e000}";
+        let line = |text_system: &AppleTextSystem, font_id| {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            let layout = text_system.layout_line(text, px(17.), &runs);
+            layout
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter())
+                .map(|glyph| (glyph.id, glyph.index, glyph.position))
+                .collect::<Vec<_>>()
+        };
+        let mut lines = Vec::new();
+        for (family, features, fallback) in [
+            (".SystemUIFont", vec![], None),
+            (".SystemUIFont", vec![("tnum", 1)], None),
+            (".SystemUIFont", vec![("frac", 1), ("tnum", 1)], None),
+            ("Helvetica", vec![("liga", 0)], None),
+            ("Helvetica", vec![], Some("Menlo")),
+        ] {
+            let mut font = font(family);
+            font.features = FontFeatures::new(
+                features
+                    .iter()
+                    .map(|(tag, value)| (tag.parse().unwrap(), *value)),
+            );
+            font.fallbacks = fallback.map(|name| FontFallbacks::from_fonts(vec![name.into()]));
+            let text_system = AppleTextSystem::new();
+            let font_id = text_system.font_id(&font).unwrap();
+            let made = line(&text_system, font_id);
+
+            // Load the same face again, and give it the features and fallbacks directly.
+            let mut state = text_system.state.write();
+            let name = state.fonts[font_id.0].font.postscript_name().unwrap();
+            let family = gpui::font_name_with_fallbacks(family, ".AppleSystemUIFont");
+            let handles = state.system_source.select_family_by_name(family).unwrap();
+            let mut face = handles
+                .fonts()
+                .iter()
+                .map(|handle| handle.load().unwrap())
+                .find(|face| face.postscript_name().as_ref() == Some(&name))
+                .unwrap();
+            apply_features_and_fallbacks(&mut face, &font.features, font.fallbacks.as_ref(), &[])
+                .unwrap();
+            let direct_id = FontId(state.fonts.len());
+            let direct = LoadedFont {
+                font: face,
+                ..state.fonts[font_id.0].clone()
+            };
+            state.fonts.push(direct);
+            drop(state);
+            assert_eq!(made, line(&text_system, direct_id), "{font:?}");
+            lines.push(made);
+        }
+        assert_ne!(lines[0], lines[1]);
+        assert_ne!(lines[1], lines[2]);
+    }
+
+    #[test]
+    fn fallbacks_find_a_family_that_is_added_later() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                "../../gpui/test_fonts/GpuiTestColor.ttf"
+            ))])
+            .unwrap();
+        let mut primary = font("GpuiTestColor");
+        primary.features = FontFeatures::new([("liga".parse().unwrap(), 0)]);
+        primary.fallbacks = Some(FontFallbacks::from_fonts(vec!["GpuiTestFallback".into()]));
+        let before = fonts.font_id(&primary).unwrap();
+        fonts
+            .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                "../../gpui/test_fonts/GpuiTestFallback-Regular.ttf"
+            ))])
+            .unwrap();
+        primary.weight = FontWeight::BOLD;
+        let after = fonts.font_id(&primary).unwrap();
+        assert_ne!(before, after);
+        let regular = fonts.font_id(&font("GpuiTestFallback")).unwrap();
+        assert_eq!(fonts.fallback_font(after, 'y', &[]), Some(regular));
     }
 }
 

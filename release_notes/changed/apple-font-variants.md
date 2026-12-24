@@ -1,0 +1,1 @@
+gpui_platform_apple: Load only the face in use when a text first uses other font features or fallbacks on macOS and iOS. The whole font family was loaded again for each new combination, which took about 6 ms for the system font.
