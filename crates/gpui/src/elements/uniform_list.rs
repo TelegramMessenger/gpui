@@ -509,7 +509,9 @@ impl Element for UniformList {
                     let is_scrolled_horizontally =
                         can_scroll_horizontally && scroll_offset.x != PrecisePixels::ZERO;
                     if is_scrolled_horizontally && content_width <= padded_bounds.size.width {
-                        scroll_offset.x = PrecisePixels::ZERO;
+                        if content_size.width <= padded_bounds.size.width {
+                            scroll_offset.x = PrecisePixels::ZERO;
+                        }
                     }
 
                     if let Some(DeferredScrollToItem {
@@ -1328,6 +1330,53 @@ mod test {
             Nearest => target.saturating_sub(5).clamp(slots.start, slots.end - 1),
         };
         target.saturating_sub(slot).min(10)
+    }
+
+    #[gpui::test]
+    fn horizontal_scroll_survives_negative_padding_when_content_overflows(cx: &mut TestAppContext) {
+        use crate::{ListHorizontalSizingBehavior, div, util::FluentBuilder};
+
+        struct Columns {
+            handle: UniformListScrollHandle,
+            width: Pixels,
+        }
+
+        impl Render for Columns {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let width = self.width;
+                uniform_list("columns", 2, move |range, _, _| {
+                    range
+                        .map(|index| div().when(index == 1, |row| row.w(width)).h(px(10.)))
+                        .collect::<Vec<_>>()
+                })
+                .with_width_from_item(Some(1))
+                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                .track_scroll(&self.handle)
+                .pl(px(-10.))
+                .size_full()
+            }
+        }
+
+        let cx = &mut cx.add_empty_window();
+        let handle = UniformListScrollHandle::new();
+        let base = handle.0.borrow().base_handle.clone();
+        base.set_offset(point(px(-5.), px(0.)));
+        let view = cx.new(|_| Columns {
+            handle,
+            width: px(115.),
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(40.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(base.max_offset().x, px(5.));
+        assert_eq!(base.offset().x, px(-5.));
+
+        cx.update(|_, cx| view.update(cx, |view, _| view.width = px(110.)));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(40.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(base.max_offset().x, px(0.));
+        assert_eq!(base.offset().x, px(0.));
     }
 
     #[gpui::test]

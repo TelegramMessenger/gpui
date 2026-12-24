@@ -76,6 +76,7 @@ struct StateInner {
     overdraw: Pixels,
     reset: bool,
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
+    scrollbar_drag_max_offset: Option<Pixels>,
     scrollbar_drag_start_height: Option<Pixels>,
     measuring_behavior: ListMeasuringBehavior,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
@@ -369,6 +370,7 @@ impl ListState {
             overdraw,
             scroll_handler: None,
             reset: false,
+            scrollbar_drag_max_offset: None,
             scrollbar_drag_start_height: None,
             measuring_behavior: ListMeasuringBehavior::default(),
             item_measurement_ready: None,
@@ -438,10 +440,22 @@ impl ListState {
     }
 
     fn reset_with_size_hint(&self, count: usize, size_hint: Option<Size<Pixels>>) {
+        self.reset_with_size_hint_inner(count, size_hint);
+        let state = self.0.borrow();
+        if state.follow_state.is_following()
+            && (state.alignment == ListAlignment::Top || size_hint.is_none())
+        {
+            drop(state);
+            self.scroll_to_end();
+        }
+    }
+
+    fn reset_with_size_hint_inner(&self, count: usize, size_hint: Option<Size<Pixels>>) {
         let mut state = self.0.borrow_mut();
         state.reset = true;
         state.measuring_behavior.reset();
         state.set_scroll_anchor(None);
+        state.scrollbar_drag_max_offset = None;
         state.scrollbar_drag_start_height = None;
         state.item_height_hint = size_hint.map(|hint| hint.height);
         state.items = Self::unmeasured_items(count, size_hint);
@@ -948,6 +962,7 @@ impl ListState {
     /// as items in the overdraw get measured, and help offset scroll position changes accordingly.
     pub fn scrollbar_drag_started(&self) {
         let mut state = self.0.borrow_mut();
+        state.scrollbar_drag_max_offset = Some(state.max_scroll_offset());
         state.scrollbar_drag_start_height = Some(state.items.summary().height);
     }
 
@@ -955,7 +970,9 @@ impl ListState {
     ///
     /// See `scrollbar_drag_started`.
     pub fn scrollbar_drag_ended(&self) {
-        self.0.borrow_mut().scrollbar_drag_start_height.take();
+        let mut state = self.0.borrow_mut();
+        state.scrollbar_drag_max_offset = None;
+        state.scrollbar_drag_start_height = None;
     }
 
     /// Returns `true` if the scrollbar is currently being dragged.
@@ -977,7 +994,7 @@ impl ListState {
     /// This value remains constant while dragging to prevent the scrollbar from moving away unexpectedly.
     pub fn max_offset_for_scrollbar(&self) -> Point<Pixels> {
         let state = self.0.borrow();
-        point(Pixels::ZERO, state.max_scroll_offset())
+        point(Pixels::ZERO, state.scrollbar_max_offset())
     }
 
     /// Returns the current scroll offset adjusted for the scrollbar.
@@ -986,6 +1003,18 @@ impl ListState {
     /// limited to the range reported by [`Self::max_offset_for_scrollbar`].
     pub fn scroll_px_offset_for_scrollbar(&self) -> Point<Pixels> {
         let state = &self.0.borrow();
+
+        if let Some(max) = state.scrollbar_drag_max_offset {
+            let offset =
+                if state.scroll_anchor.is_none() && state.alignment == ListAlignment::Bottom {
+                    max
+                } else {
+                    state
+                        .scroll_top(&state.logical_scroll_top())
+                        .clamp(px(0.), max)
+                };
+            return Point::new(px(0.), -offset);
+        }
 
         if state.scroll_anchor.is_none() && state.alignment == ListAlignment::Bottom {
             return Point::new(px(0.), -state.max_scroll_offset());
@@ -2061,12 +2090,17 @@ impl StateInner {
 
     // Scrollbar support
 
+    fn scrollbar_max_offset(&self) -> Pixels {
+        self.scrollbar_drag_max_offset
+            .unwrap_or_else(|| self.max_scroll_offset())
+    }
+
     fn set_offset_from_scrollbar(&mut self, point: Point<Pixels>) {
         if self.last_layout_bounds.is_none() {
             return;
         }
 
-        let scroll_max = self.max_scroll_offset();
+        let scroll_max = self.scrollbar_max_offset();
         let new_scroll_top = (-point.y).max(px(0.)).min(scroll_max);
 
         // If content grew during the drag, the frozen bottom is below the
@@ -2844,6 +2878,38 @@ mod test {
         );
         assert_eq!(scroll_top.item_ix, 0);
         assert_eq!(scroll_top.offset_in_item, px(10.));
+    }
+
+    #[gpui::test]
+    fn disabling_tail_after_reset_keeps_the_new_end(cx: &mut TestAppContext) {
+        let ref mut cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
+        state.set_follow_mode(FollowMode::Tail);
+        draw_painted_list(&state, [0.; 2], |_| 20., cx);
+
+        state.reset_with_uniform_height(15, px(20.));
+        state.set_follow_mode(FollowMode::Normal);
+
+        let rows = draw_painted_list(&state, [0.; 2], |_| 20., cx);
+        assert_eq!(rows[0].0, 10);
+        assert!(!state.is_following_tail());
+    }
+
+    #[gpui::test]
+    fn scrollbar_drag_keeps_its_range_across_resizes(cx: &mut TestAppContext) {
+        let ref mut cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
+        let row = |_| div().h(px(50.)).into_any();
+        draw_list(&state, 200., row, cx);
+        state.scrollbar_drag_started();
+
+        for height in [100., 400.] {
+            draw_list(&state, height, row, cx);
+            assert_eq!(state.max_offset_for_scrollbar().y, px(300.));
+        }
+
+        state.scrollbar_drag_ended();
+        assert_eq!(state.max_offset_for_scrollbar().y, px(100.));
     }
 
     #[gpui::test]

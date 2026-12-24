@@ -530,9 +530,15 @@ impl<'a, T: 'static> Context<'a, T> {
         mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
+        let mut had_pending_input = window.has_pending_keystrokes();
         window
             .pending_input_observers
             .insert(Box::new(move |window, cx| {
+                let has_pending_input = window.has_pending_keystrokes();
+                if !had_pending_input && !has_pending_input {
+                    return view.is_upgradable();
+                }
+                had_pending_input = has_pending_input;
                 view.update(cx, |view, cx| callback(view, window, cx))
                     .is_ok()
             }))

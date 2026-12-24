@@ -461,6 +461,15 @@ struct MissingGlyphCallbackSlot {
     entry: RefCell<Option<MissingGlyphCallbackEntry>>,
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(entry) = self.missing_glyph_callback.entry.take() {
+            self.text_system().disable_missing_glyph_reporting();
+            drop(entry);
+        }
+    }
+}
+
 impl MissingGlyphCallbackSlot {
     fn replace(&self, callback: MissingGlyphCallback) -> Rc<()> {
         let registration = Rc::new(());
@@ -1417,6 +1426,7 @@ impl App {
                 .boxed_local(),
             );
         }
+        self.drag = DragState::default();
 
         self.windows.clear();
         self.window_handles.clear();
@@ -1778,7 +1788,14 @@ impl App {
     ///
     /// This method returns None if the platform doesn't implement the method yet.
     pub fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
-        self.platform.window_stack()
+        self.platform
+            .window_stack()
+            .map(|windows| self.live_window_stack(windows))
+    }
+
+    fn live_window_stack(&self, mut windows: Vec<AnyWindowHandle>) -> Vec<AnyWindowHandle> {
+        windows.retain(|window| self.windows.contains_key(window.window_id()));
+        windows
     }
 
     /// Returns a handle to the window that is currently focused at the platform level, if one exists.
@@ -5817,6 +5834,65 @@ mod test {
             cx.emit(10u32);
         });
         drop((observation, subscription));
+    }
+
+    #[gpui::test]
+    fn window_stack_excludes_windows_being_reported_closed(cx: &mut TestAppContext) {
+        let bottom = cx.add_window(|_, _| Empty);
+        let middle = cx.add_window(|_, _| Empty);
+        let top = cx.add_window(|_, _| Empty);
+        let stack = vec![top.into(), middle.into(), bottom.into()];
+        top.update(cx, |_, _, cx| {
+            assert_eq!(cx.live_window_stack(stack.clone()), stack);
+        })
+        .unwrap();
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.read(|cx| {
+            let observed = observed.clone();
+            cx.on_window_closed(move |cx, _| {
+                observed.replace(cx.live_window_stack(stack.clone()));
+            })
+        });
+        middle
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert_eq!(observed.take(), vec![top.into(), bottom.into()]);
+    }
+
+    #[gpui::test]
+    fn shutdown_ends_the_drag_when_it_closes_all_windows(cx: &mut TestAppContext) {
+        cx.add_empty_window()
+            .simulate_event(crate::FileDropEvent::Entered {
+                position: crate::point(crate::px(20.), crate::px(20.)),
+                paths: crate::ExternalPaths::default(),
+            });
+        assert!(cx.read(crate::App::has_active_drag));
+
+        cx.quit();
+        cx.run_until_parked();
+
+        assert!(!cx.read(crate::App::has_active_drag));
+    }
+
+    #[gpui::test]
+    fn dropping_app_releases_unfired_missing_glyph_callback(cx: &mut TestAppContext) {
+        let app = cx.new_app();
+        let text = std::sync::Arc::downgrade(app.text_system());
+        let slot = Rc::new(RefCell::new(None));
+        let subscription = app.read(|cx| {
+            let slot = slot.clone();
+            cx.on_missing_glyphs(move |_, _| {
+                slot.borrow_mut().take();
+            })
+        });
+        slot.replace(Some(subscription));
+
+        let weak = Rc::downgrade(&slot);
+        drop(slot);
+        drop(app);
+        assert!(text.upgrade().is_none());
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

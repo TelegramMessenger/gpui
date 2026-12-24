@@ -33,6 +33,8 @@ impl Svg {
     /// Set the path to the SVG file for this element.
     pub fn path(mut self, path: impl Into<SharedString>) -> Self {
         self.path = Some(path.into());
+        self.external_path = None;
+        self.data = None;
         self
     }
 
@@ -40,6 +42,8 @@ impl Svg {
     /// resolved against the directory containing this file.
     pub fn external_path(mut self, path: impl Into<SharedString>) -> Self {
         self.external_path = Some(path.into());
+        self.path = None;
+        self.data = None;
         self
     }
 
@@ -372,6 +376,190 @@ mod tests {
         <rect width="8" height="16"/>
         <image href="nested.svg" width="16" height="16"/>
     </svg>"#;
+
+    #[crate::test]
+    fn svg_source_setters_replace_previous_source(cx: &mut TestAppContext) {
+        #[derive(Default)]
+        struct OverrideFiles {
+            reads: parking_lot::Mutex<Vec<PathBuf>>,
+        }
+
+        impl FileSystem for OverrideFiles {
+            fn read<'a>(
+                &'a self,
+                path: &'a Path,
+                _: ReadLimit,
+            ) -> BoxFuture<'a, io::Result<Vec<u8>>> {
+                Box::pin(async move {
+                    if !path.to_string_lossy().starts_with("virtual/icon-") {
+                        return Err(io::ErrorKind::NotFound.into());
+                    }
+                    self.reads.lock().push(path.to_owned());
+                    Ok(br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"><rect width="32" height="16"/></svg>"#.to_vec())
+                })
+            }
+        }
+
+        const DATA_SQUARE: &[u8] =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>"#;
+
+        struct EmbeddedSvg(&'static [u8]);
+
+        impl crate::AssetSource for EmbeddedSvg {
+            fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+                Ok((path == "embedded.svg").then_some(std::borrow::Cow::Borrowed(self.0)))
+            }
+
+            fn list(&self, _: &str) -> anyhow::Result<Vec<crate::SharedString>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct Icon {
+            build: fn() -> crate::Svg,
+        }
+
+        impl Render for Icon {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                (self.build)().size(px(16.)).text_color(red())
+            }
+        }
+
+        const EMBEDDED_BAR: &[u8] =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="4"><rect width="16" height="4"/></svg>"#;
+
+        let files = Arc::new(OverrideFiles::default());
+        cx.update(|app| app.set_file_system(files.clone()));
+        cx.update(|cx| {
+            cx.svg_renderer = crate::SvgRenderer::new(
+                Arc::new(EmbeddedSvg(EMBEDDED_BAR)),
+                cx.text_system().clone(),
+            );
+        });
+
+        let (view, mut cx) = cx.add_window_view(|_, _| Icon { build: svg });
+        cx.update(|window, _| window.set_scale_factor(1.));
+
+        type Case = (&'static str, fn() -> crate::Svg, f32, bool);
+        let cases: [Case; 10] = [
+            (
+                "external_path -> path",
+                || {
+                    svg()
+                        .external_path("virtual/icon-1.svg")
+                        .path("embedded.svg")
+                },
+                4.,
+                false,
+            ),
+            (
+                "external_path -> data",
+                || svg().external_path("virtual/icon-2.svg").data(DATA_SQUARE),
+                16.,
+                false,
+            ),
+            (
+                "data -> path",
+                || svg().data(DATA_SQUARE).path("embedded.svg"),
+                4.,
+                false,
+            ),
+            (
+                "path -> data",
+                || svg().path("embedded.svg").data(DATA_SQUARE),
+                16.,
+                false,
+            ),
+            (
+                "data -> external_path",
+                || svg().data(DATA_SQUARE).external_path("virtual/icon-5.svg"),
+                8.,
+                true,
+            ),
+            (
+                "path -> external_path",
+                || {
+                    svg()
+                        .path("embedded.svg")
+                        .external_path("virtual/icon-6.svg")
+                },
+                8.,
+                true,
+            ),
+            (
+                "external_path -> data -> path",
+                || {
+                    svg()
+                        .external_path("virtual/icon-7.svg")
+                        .data(DATA_SQUARE)
+                        .path("embedded.svg")
+                },
+                4.,
+                false,
+            ),
+            (
+                "path -> data -> external_path",
+                || {
+                    svg()
+                        .path("embedded.svg")
+                        .data(DATA_SQUARE)
+                        .external_path("virtual/icon-8.svg")
+                },
+                8.,
+                true,
+            ),
+            (
+                "path -> external_path -> data",
+                || {
+                    svg()
+                        .path("embedded.svg")
+                        .external_path("virtual/icon-9.svg")
+                        .data(DATA_SQUARE)
+                },
+                16.,
+                false,
+            ),
+            (
+                "external_path -> path -> data",
+                || {
+                    svg()
+                        .external_path("virtual/icon-10.svg")
+                        .path("embedded.svg")
+                        .data(DATA_SQUARE)
+                },
+                16.,
+                false,
+            ),
+        ];
+
+        for (label, build, expected_height, expects_external_read) in cases {
+            files.reads.lock().clear();
+            view.update(&mut cx, |view, cx| {
+                view.build = build;
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            let reads_external = !files.reads.lock().is_empty();
+            assert_eq!(
+                reads_external, expects_external_read,
+                "{label}: external read mismatch"
+            );
+            cx.update(|window, _| {
+                let [sprite] = window.rendered_frame.scene.monochrome_sprites.as_slice() else {
+                    panic!("{label}: expected one painted SVG sprite");
+                };
+                assert_eq!(sprite.bounds.size.height.0, expected_height, "{label}");
+            });
+        }
+    }
 
     impl FileSystem for VirtualFiles {
         fn read<'a>(

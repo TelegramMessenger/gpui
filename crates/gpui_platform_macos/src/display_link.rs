@@ -58,7 +58,8 @@ use crate::main_thread_marker;
 use anyhow::Result;
 use core_graphics::display::CGDirectDisplayID;
 use dispatch2::{
-    _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
+    _dispatch_source_type_data_replace, DispatchObject, DispatchQueue, DispatchRetained,
+    DispatchSource,
 };
 use gpui::{FrameRequestSource, PlatformFrameSignal};
 use gpui_scheduler::Instant;
@@ -96,6 +97,15 @@ struct DisplayLinkSubscriber {
     id: SubscriberId,
     frame_requests: DispatchRetained<DispatchSource>,
     signal: Arc<PlatformFrameSignal>,
+}
+
+impl Drop for DisplayLinkSubscriber {
+    fn drop(&mut self) {
+        // A tick can already be queued on the window's reusable source.
+        // DATA_REPLACE with zero withdraws it before the main queue runs.
+        self.frame_requests.merge_data(0);
+        self.signal.take();
+    }
 }
 
 // SAFETY: Both fields wrapping raw pointers are refcounted handles to
@@ -250,14 +260,9 @@ fn subscribe(
             let mut registry = lock_registry();
             if let Some(entry) = registry.displays.get_mut(&display_id) {
                 entry.running = false;
-                entry.subscribers.retain(|subscriber| {
-                    if subscriber.id == subscriber_id {
-                        subscriber.signal.take();
-                        false
-                    } else {
-                        true
-                    }
-                });
+                entry
+                    .subscribers
+                    .retain(|subscriber| subscriber.id != subscriber_id);
             }
             return Err(error);
         }
@@ -302,13 +307,17 @@ pub(crate) struct WindowFrameSource {
 }
 
 impl WindowFrameSource {
-    pub(crate) fn new(data: *mut c_void, callback: extern "C" fn(*mut c_void)) -> Self {
+    pub(crate) fn new(
+        data: *mut c_void,
+        callback: extern "C" fn(*mut c_void),
+        queue: &DispatchQueue,
+    ) -> Self {
         let frame_requests = unsafe {
             let frame_requests = DispatchSource::new(
-                &raw const _dispatch_source_type_data_add as *mut _,
+                &raw const _dispatch_source_type_data_replace as *mut _,
                 0,
                 0,
-                Some(DispatchQueue::main()),
+                Some(queue),
             );
             frame_requests.set_context(data);
             frame_requests.set_event_handler_f(callback);
@@ -348,7 +357,6 @@ impl WindowFrameSource {
         if let Some((display_id, subscriber_id)) = self.registration.take() {
             unsubscribe(display_id, subscriber_id);
         }
-        self.signal.take();
     }
 }
 
@@ -555,6 +563,34 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_a_subscriber_discards_its_queued_frame() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static FRAMES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn frame(_: *mut c_void) {
+            FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let queue = DispatchQueue::new("gpui.test.frames", None);
+        let source = WindowFrameSource::new(std::ptr::null_mut(), frame, &queue);
+        let subscriber = DisplayLinkSubscriber {
+            id: SubscriberId(0),
+            frame_requests: source.frame_requests.clone(),
+            signal: source.signal.clone(),
+        };
+        queue.suspend();
+        subscriber.frame_requests.merge_data(1);
+        drop(subscriber);
+        queue.resume();
+        queue.exec_sync(|| {});
+        assert_eq!(FRAMES.load(Ordering::Relaxed), 0);
+
+        source.frame_requests.merge_data(1);
+        queue.exec_sync(|| {});
+        assert_eq!(FRAMES.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn host_timestamp_preserves_request_age_at_different_clock_rates() {

@@ -1432,6 +1432,78 @@ mod tests {
         cx.simulate_modifiers_change(crate::Modifiers::default());
     }
 
+    #[crate::test]
+    fn pending_input_observers_only_run_for_chords(cx: &mut TestAppContext) {
+        let (ref mut cx, actions, _) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-d", TestAction, None),
+                KeyBinding::new("ctrl-b h", TestAction, None),
+            ],
+        );
+        let observer = cx.update(|window, cx| {
+            cx.new(|cx: &mut Context<Vec<bool>>| {
+                cx.observe_pending_input(window, |states, window, _| {
+                    states.push(window.has_pending_keystrokes());
+                })
+                .detach();
+                Vec::new()
+            })
+        });
+
+        cx.simulate_keystrokes("x ctrl-d");
+        assert_eq!(actions.get(), 1);
+        cx.update(|_, cx| assert!(observer.read(cx).is_empty()));
+
+        // Focus changes while input is empty do not create a notification.
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        cx.update(|_, cx| assert!(observer.read(cx).is_empty()));
+
+        cx.simulate_keystrokes("ctrl-b");
+        cx.update(|_, cx| assert_eq!(observer.read(cx), &[true]));
+
+        // A subscriber created in the middle of a chord sees its completion.
+        let mid_chord_observer = cx.update(|window, cx| {
+            cx.new(|cx: &mut Context<Vec<bool>>| {
+                cx.observe_pending_input(window, |states, window, _| {
+                    states.push(window.has_pending_keystrokes());
+                })
+                .detach();
+                Vec::new()
+            })
+        });
+        cx.simulate_keystrokes("h");
+        cx.update(|_, cx| {
+            assert_eq!(observer.read(cx), &[true, false]);
+            assert_eq!(mid_chord_observer.read(cx), &[false]);
+        });
+        assert_eq!(actions.get(), 2);
+
+        // Clearing an active chord on blur still notifies the original observer.
+        cx.simulate_keystrokes("ctrl-b");
+        cx.update(|window, cx| window.focus(&cx.focus_handle(), cx));
+        cx.update(|_, cx| assert_eq!(observer.read(cx), &[true, false, true, false]));
+        cx.update(|window, _| window.activate_window());
+
+        // Dropping the view must remove the detached callback on the next ordinary key.
+        let marker = std::rc::Rc::new(());
+        let marker_for_callback = marker.clone();
+        let dropped_observer = cx.update(|window, cx| {
+            cx.new(|cx: &mut Context<()>| {
+                cx.observe_pending_input(window, move |_, _, _| {
+                    let _ = &marker_for_callback;
+                })
+                .detach();
+            })
+        });
+        drop(dropped_observer);
+        assert_eq!(std::rc::Rc::strong_count(&marker), 2);
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_keystrokes("x");
+        assert_eq!(std::rc::Rc::strong_count(&marker), 1);
+    }
+
     #[test]
     fn test_keybinding_for_action_bounds() {
         let tree = test_dispatch_tree(vec![KeyBinding::new(

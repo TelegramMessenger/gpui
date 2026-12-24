@@ -191,8 +191,8 @@ impl Render for FallbackPromptRenderer {
             .children(self.actions.iter().enumerate().map(|(ix, action)| {
                 div()
                     .flex()
-                    .flex_row()
-                    .justify_around()
+                    .flex_col()
+                    .text_center()
                     .border_1()
                     .border_color(opaque_grey(0.2, 0.5))
                     .mt_1()
@@ -255,6 +255,60 @@ impl EventEmitter<PromptResponse> for FallbackPromptRenderer {}
 impl Focusable for FallbackPromptRenderer {
     fn focus_handle(&self, _: &crate::App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+#[cfg(test)]
+mod fallback_prompt_button_tests {
+    use crate::{
+        Modifiers, PromptLevel, TestAppContext, Window, fallback_prompt_renderer, opaque_grey, px,
+    };
+
+    fn button_bounds(window: &mut Window) -> Vec<crate::Bounds<crate::Pixels>> {
+        let mut bounds = Vec::new();
+        for quad in &window.rendered_frame.scene.quads {
+            if quad.border_color == opaque_grey(0.2, 0.5) {
+                let bound = quad.bounds.map(|value| px(value.0 / window.scale_factor()));
+                if !bounds.contains(&bound) {
+                    bounds.push(bound);
+                }
+            }
+        }
+        bounds
+    }
+
+    #[gpui::test]
+    fn fallback_prompt_wraps_long_button_labels_without_regressing_short_or_multiple_buttons(
+        cx: &mut TestAppContext,
+    ) {
+        let ref mut cx = cx.add_empty_window();
+        let mut measure = |actions: &[&str]| {
+            let mut answer = cx.update(|window, cx| {
+                cx.set_prompt_builder(fallback_prompt_renderer);
+                let answer = window.prompt(PromptLevel::Info, "message", None, actions, cx);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                answer
+            });
+            cx.run_until_parked();
+            let bounds = cx.update(|window, _| button_bounds(window));
+            let button = bounds[0];
+            cx.simulate_click(button.center(), Modifiers::default());
+            assert_eq!(answer.try_recv(), Ok(Some(0)));
+            bounds
+        };
+
+        let short = measure(&["Ok"]);
+        let long = measure(&["Discard unsaved changes and close all open tabs"]);
+        let multiple_short = measure(&["Cancel", "Ok"]);
+        let multiple_long = measure(&["Cancel", "Discard unsaved changes and close all open tabs"]);
+
+        assert_eq!(short.len(), 1);
+        assert_eq!(long.len(), 1);
+        assert_eq!(multiple_short.len(), 2);
+        assert_eq!(multiple_long.len(), 2);
+        assert!(long[0].size.height > short[0].size.height);
+        assert!(multiple_long[1].size.height > multiple_short[1].size.height);
     }
 }
 
