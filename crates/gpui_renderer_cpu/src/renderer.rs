@@ -380,6 +380,38 @@ mod tests {
     }
 
     #[test]
+    fn a_box_with_negative_radii_hides_nothing_around_it() {
+        const SIDE: usize = 256;
+        let everything = square(0.0, 0.0, SIDE as f32);
+        let gradient = gpui::linear_gradient(
+            45.0,
+            gpui::linear_color_stop(gpui::red(), 0.0),
+            gpui::linear_color_stop(gpui::blue(), 1.0),
+        );
+        let mask = ContentMask { bounds: everything };
+        let scene = scene([
+            Primitive::from(Quad {
+                bounds: everything,
+                content_mask: mask,
+                background: gradient,
+                ..Quad::default()
+            }),
+            Primitive::from(Quad {
+                bounds: square(60.3, 60.3, 100.0),
+                content_mask: mask,
+                background: gpui::white().into(),
+                border_widths: gpui::Edges::all(2.0.into()),
+                border_color: gpui::white(),
+                corner_radii: gpui::Corners::all((-8.0).into()),
+                ..Quad::default()
+            }),
+        ]);
+        let mut pixels = vec![0; SIDE * SIDE];
+        CpuRenderer::default().draw(&scene, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+        assert!(pixels.iter().all(|pixel| pixel >> 24 == 0xff));
+    }
+
+    #[test]
     fn stripes_look_the_same_in_bands() {
         let everything = DamageRegion {
             left: 0,

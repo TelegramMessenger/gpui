@@ -41,6 +41,18 @@ const CHUNK: usize = 16;
 /// Behind fewer pixels of an image, it takes longer to leave out what they hide.
 const HIDDEN: i64 = 1 << 15;
 
+/// With fewer pixels, a gradient, a pattern or an image is drawn whole, whatever hides it.
+pub(crate) const COSTLY: i64 = 1 << 14;
+
+/// Around fewer hidden pixels, drawing in parts takes longer than drawing them.
+pub(crate) const COVERED: i64 = 1 << 11;
+
+/// After cutting one of them into this many parts, it is drawn like that.
+const MOST_PARTS: usize = 24;
+
+/// After finding this many covers, a frame stops looking for more.
+const MOST_COVERS: usize = 32;
+
 /// How to draw a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Plan {
@@ -239,6 +251,36 @@ fn covers_opaquely(quad: &Quad, area: DamageRegion) -> bool {
     is_opaque && covered(&quad.bounds, &quad.content_mask, area) == area
 }
 
+/// A box or an image that hides everything behind it.
+struct Cover {
+    batch: usize,
+    index: usize,
+    /// The pixels that it hides.
+    inside: DamageRegion,
+}
+
+/// What is left of `area` without the pixels that `covers` hide.
+fn without_covers<'a>(
+    area: DamageRegion,
+    covers: impl Iterator<Item = &'a Cover>,
+) -> Vec<DamageRegion> {
+    let mut parts = vec![area];
+    for cover in covers {
+        let mut at = 0;
+        while at < parts.len() && parts.len() < MOST_PARTS {
+            let hidden = parts[at].intersect(cover.inside);
+            if hidden.is_empty() || pixels(&hidden) < COVERED {
+                at += 1;
+                continue;
+            }
+            let part = parts.swap_remove(at);
+            let around = around(part, hidden).into_iter();
+            parts.extend(around.filter(|part| !part.is_empty()));
+        }
+    }
+    parts
+}
+
 /// What a thread draws with, kept from frame to frame for its caches.
 #[derive(Default)]
 pub(crate) struct Painter {
@@ -319,6 +361,76 @@ impl Painter {
         largest
     }
 
+    /// Finds what hides a part of the quad or image at `place`, or of what is drawn after it.
+    fn covers(
+        &mut self,
+        frame: &Frame<'_>,
+        place: (usize, usize),
+        part: DamageRegion,
+    ) -> Vec<Cover> {
+        let mut covers = Vec::new();
+        for (number, batch) in frame.batches.0.iter().enumerate().skip(place.0) {
+            if covers.len() >= MOST_COVERS {
+                break;
+            }
+            if batch.rows.start >= part.bottom || batch.rows.end <= part.top {
+                continue;
+            }
+            let mut add = |index, inside: Option<DamageRegion>| {
+                if let Some(inside) = inside
+                    && (number, index) > place
+                    && !inside.is_empty()
+                    && pixels(&inside) >= COVERED
+                {
+                    covers.push(Cover {
+                        batch: number,
+                        index,
+                        inside,
+                    });
+                }
+            };
+            match batch.primitives {
+                Primitives::Quads(quads) => {
+                    for (index, quad) in quads.iter().enumerate() {
+                        add(index, quad::opaque_part(quad, part));
+                    }
+                }
+                Primitives::PolychromeSprites(sprites) => {
+                    for (index, sprite) in sprites.iter().enumerate() {
+                        if image::is_large(sprite, COVERED) {
+                            let shapes = &mut self.shapes;
+                            add(index, image::opaque_part(sprite, frame.tiles, shapes, part));
+                        }
+                    }
+                }
+                Primitives::Shadows(_)
+                | Primitives::Paths(_)
+                | Primitives::Underlines(_)
+                | Primitives::MonochromeSprites(_)
+                | Primitives::SubpixelSprites(_) => {}
+            }
+        }
+        covers
+    }
+
+    /// The parts of `area` where the quad or image at `place` shows. `covers` are looked for when
+    /// the first large one needs them, because most frames have none.
+    fn visible(
+        &mut self,
+        frame: &Frame<'_>,
+        covers: &mut Option<Vec<Cover>>,
+        place: (usize, usize),
+        area: DamageRegion,
+        part: DamageRegion,
+    ) -> Vec<DamageRegion> {
+        if area.is_empty() || pixels(&area) < COSTLY {
+            return vec![area];
+        }
+        let covers = covers.get_or_insert_with(|| self.covers(frame, place, part));
+        let is_later = |cover: &&Cover| (cover.batch, cover.index) > place;
+        without_covers(area, covers.iter().filter(is_later))
+    }
+
     /// Draws a part of the rows of `region` that `canvas` has. `cover` hides everything behind it
     /// in this part.
     fn draw_part(
@@ -334,8 +446,9 @@ impl Painter {
                 row.fill(frame.background);
             }
         }
+        let mut covers = None;
         let (first_batch, mut first) = cover.unwrap_or_default();
-        for batch in &frame.batches.0[first_batch..] {
+        for (number, batch) in frame.batches.0.iter().enumerate().skip(first_batch) {
             if batch.rows.start >= part.bottom || batch.rows.end <= part.top {
                 continue;
             }
@@ -347,7 +460,23 @@ impl Painter {
                 }
                 // Quads and paths get the whole region, whose first row their patterns start at.
                 Primitives::Quads(quads) => {
-                    for quad in &quads[std::mem::take(&mut first)..] {
+                    let first = std::mem::take(&mut first);
+                    for (index, quad) in quads.iter().enumerate().skip(first) {
+                        if quad.background.as_solid().is_none() {
+                            let area = covered(&quad.bounds, &quad.content_mask, part);
+                            let place = (number, index);
+                            for area in self.visible(frame, &mut covers, place, area, part) {
+                                quad::draw(
+                                    quad,
+                                    &mut self.shapes,
+                                    &mut self.strips,
+                                    &mut self.ramps,
+                                    &mut canvas.limited(area),
+                                    region,
+                                );
+                            }
+                            continue;
+                        }
                         quad::draw(
                             quad,
                             &mut self.shapes,
@@ -382,7 +511,16 @@ impl Painter {
                     }
                 }
                 Primitives::PolychromeSprites(sprites) => {
-                    for sprite in &sprites[std::mem::take(&mut first)..] {
+                    let first = std::mem::take(&mut first);
+                    for (index, sprite) in sprites.iter().enumerate().skip(first) {
+                        if image::is_large(sprite, COSTLY) {
+                            let area = covered(&sprite.bounds, &sprite.content_mask, part);
+                            let place = (number, index);
+                            for area in self.visible(frame, &mut covers, place, area, part) {
+                                image::draw(sprite, frame.tiles, &mut self.shapes, canvas, area);
+                            }
+                            continue;
+                        }
                         image::draw(sprite, frame.tiles, &mut self.shapes, canvas, part);
                     }
                 }

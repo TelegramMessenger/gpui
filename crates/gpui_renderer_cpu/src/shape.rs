@@ -233,7 +233,9 @@ impl Shape {
         let end = self.bottom - height(bottom);
         let start = start.min(self.middle[1]).max(area.top).min(area.bottom);
         let end = end.max(self.middle[1]).max(start).min(area.bottom);
-        if start < end && self.row(start, area).is_plain() {
+        let is_plain = |row| self.row(row, area).is_plain();
+        // The corners at the bottom can cover the sides differently than those at the top.
+        if start < end && is_plain(start) && is_plain(end - 1) {
             start..end
         } else {
             start..start
@@ -311,4 +313,50 @@ pub(crate) fn ceil(value: f32) -> i32 {
 pub(crate) fn floor(value: f32) -> i32 {
     let whole = value as i32;
     whole.saturating_sub(i32::from((whole as f32) > value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, size};
+
+    #[test]
+    fn all_plain_rows_are_plain() {
+        let everything = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 64,
+        };
+        let radii = [0.4, 1.0, 6.9, 12.5].map(ScaledPixels);
+        let mut shapes = Shapes::default();
+        let curves = [CornerCurve::Circular, CornerCurve::Continuous];
+        for (above, below) in radii
+            .iter()
+            .flat_map(|a| radii.iter().map(move |b| (*a, *b)))
+        {
+            for (step, curve) in (0..160).flat_map(|step| curves.map(|curve| (step, curve))) {
+                let bounds = Bounds {
+                    origin: point((8.0 + step as f32 / 80.0).into(), 4.0.into()),
+                    size: size(40.0.into(), 48.0.into()),
+                };
+                let radii = Corners {
+                    top_left: above,
+                    top_right: above,
+                    bottom_left: below,
+                    bottom_right: below,
+                };
+                let edges = StraightEdges::Soft;
+                let shape = shapes.get(&bounds, &radii, curve, edges, None);
+                let mask = gpui::ContentMask { bounds };
+                let area = crate::renderer::covered(&bounds, &mask, everything);
+                for y in shape.plain_rows(&area) {
+                    assert!(
+                        shape.row(y, &area).is_plain(),
+                        "row {y} of {bounds:?} with {radii:?}"
+                    );
+                }
+            }
+        }
+    }
 }

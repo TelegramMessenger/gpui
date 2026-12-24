@@ -1,16 +1,17 @@
 use std::f32::consts::FRAC_PI_2;
 
 use crate::DamageRegion;
-use gpui::{BorderStyle, Bounds, Corners, Edges, Quad};
+use gpui::{BackgroundKind, BorderStyle, Bounds, Corners, Edges, Quad};
 
 use crate::{
     Canvas,
     blend::{self, Channels, Color, Wash, with_four},
-    corner::{Cover, StraightEdges, inner_edge, is_opposite_deeper},
+    corner::{CornerCurve, Cover, StraightEdges, inner_edge, is_opposite_deeper},
+    frame::COVERED,
     gradient::Ramps,
     paint::{BackgroundPaint, Paint, Strips},
     renderer::covered,
-    shape::{Middle, Row, Shape, Shapes, Side},
+    shape::{Middle, Row, Shape, Shapes, Side, ceil, floor},
 };
 
 pub(crate) fn draw(
@@ -50,6 +51,41 @@ pub(crate) fn draw(
     } else {
         shape.fill(&mut paint, canvas, area);
     }
+}
+
+/// The part of `region` where nothing behind the box shows, without its edges and corners.
+pub(crate) fn opaque_part(quad: &Quad, region: DamageRegion) -> Option<DamageRegion> {
+    let Bounds { origin, size } = &quad.bounds;
+    if size.width.as_f32() * size.height.as_f32() < COVERED as f32 {
+        return None;
+    }
+    let is_opaque = match quad.background.kind() {
+        BackgroundKind::Solid(color) => color.a >= 1.0,
+        BackgroundKind::LinearGradient { stops, .. } => {
+            stops.iter().all(|stop| stop.color.a >= 1.0)
+        }
+        BackgroundKind::PatternSlash { .. } | BackgroundKind::Checkerboard { .. } => false,
+    };
+    if !is_opaque {
+        return None;
+    }
+    let radii = quad.corner_radii.map(|radius| radius.as_f32());
+    let radius = (radii.top_left.max(radii.top_right))
+        .max(radii.bottom_right.max(radii.bottom_left))
+        .max(0.0);
+    let corner = match crate::corner::curve!(quad) {
+        // A square in a circle leaves 1 - 1 / √2 of the radius on each side.
+        CornerCurve::Circular => 0.3 * radius,
+        CornerCurve::Continuous => radius,
+    };
+    let edge = corner + 1.0;
+    let inside = DamageRegion {
+        left: ceil(origin.x.as_f32() + edge),
+        top: ceil(origin.y.as_f32() + edge),
+        right: floor(origin.x.as_f32() + size.width.as_f32() - edge),
+        bottom: floor(origin.y.as_f32() + size.height.as_f32() - edge),
+    };
+    Some(covered(&quad.bounds, &quad.content_mask, region).intersect(inside))
 }
 
 /// A box with a border.

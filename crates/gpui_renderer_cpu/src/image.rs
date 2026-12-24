@@ -53,6 +53,15 @@ fn shape(sprite: &PolychromeSprite, shapes: &mut Shapes) -> Shape {
     )
 }
 
+/// Whether the rows between the round corners of the image can have this many pixels.
+pub(crate) fn is_large(sprite: &PolychromeSprite, pixels: i64) -> bool {
+    let [width, height] = [sprite.bounds.size.width, sprite.bounds.size.height];
+    let radii = &sprite.corner_radii;
+    let above = radii.top_left.max(radii.top_right);
+    let below = radii.bottom_left.max(radii.bottom_right);
+    width.as_f32() * (height - above - below).as_f32() >= pixels as f32
+}
+
 /// The part of `region` where nothing behind the image shows. It ends at the first and last row
 /// of round corners, and is empty if a soft edge is in it.
 pub(crate) fn opaque_part(

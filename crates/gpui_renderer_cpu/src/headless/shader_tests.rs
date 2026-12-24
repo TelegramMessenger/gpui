@@ -21,7 +21,10 @@ use gpui::{
 use gpui_renderer_wgpu::WgpuHeadlessRenderer;
 
 use super::CpuHeadlessRenderer;
-use crate::{Canvas, CpuRenderer, DamageRegion, frame::Plan};
+use crate::{
+    Canvas, CpuRenderer, DamageRegion,
+    frame::{COSTLY, Plan},
+};
 
 /// How many scenes each test draws, and the width and height of each.
 const SCENES: u32 = 150;
@@ -662,6 +665,94 @@ fn primitives_of_all_kinds_look_the_same_in_bands() -> Result<()> {
             pixels
         });
         assert!(whole == bands, "scene {seed} has other pixels in bands");
+    }
+    Ok(())
+}
+
+/// A primitive that is large enough to have hidden parts, or to hide parts of others.
+fn large(random: &mut Random, scale: f32, tiles: &[AtlasTile]) -> Primitive {
+    let bounds = |random: &mut Random| {
+        let mut along = |end| random.eighths(end) * scale;
+        let origin = [along(200) - 40.0, along(200) - 40.0];
+        scaled(origin, [along(300) + 40.0, along(300) + 40.0], 1.0)
+    };
+    let mask = |random: &mut Random| ContentMask {
+        bounds: if random.chance(3) {
+            bounds(random)
+                .map_origin(|value| value.floor())
+                .map_size(|size| size.ceil())
+        } else {
+            scaled([0.0; 2], [1000.0; 2], 1.0)
+        },
+    };
+    let opaque = |random: &mut Random| hsla(random.below(100) as f32 / 100.0, 0.7, 0.5, 1.0);
+    match (random.below(8), image(random, scale, tiles)) {
+        (0, Primitive::PolychromeSprite(mut sprite)) => {
+            sprite.bounds = bounds(random);
+            sprite.content_mask = mask(random);
+            sprite.into()
+        }
+        (1, _) => {
+            let Primitive::Shadow(mut shadow) = shadow(random, scale) else {
+                unreachable!("a shadow is a shadow");
+            };
+            shadow.shape_bounds = bounds(random);
+            shadow.content_mask = mask(random);
+            shadow.bounds = shadow.shape_bounds.dilate(shadow.blur_radius * 3.0);
+            shadow.into()
+        }
+        (kind, _) => {
+            let Primitive::Quad(mut quad) = quad(random, scale) else {
+                unreachable!("a quad is a quad");
+            };
+            quad.bounds = bounds(random);
+            quad.content_mask = mask(random);
+            if kind < 6 {
+                let start = linear_color_stop(opaque(random), 0.0);
+                quad.background = match kind {
+                    2 | 3 => opaque(random).into(),
+                    _ => linear_gradient(
+                        random.pick(&[0.0, 90.0, 135.0, 30.5]),
+                        start,
+                        linear_color_stop(opaque(random), 1.0),
+                    ),
+                };
+            }
+            quad.into()
+        }
+    }
+}
+
+/// A band of fewer than [`COSTLY`] pixels leaves out nothing that is hidden.
+#[test]
+fn backgrounds_look_the_same_without_their_hidden_parts() -> Result<()> {
+    const SIDE: usize = 320;
+    let mut renderer = CpuRenderer::default();
+    let tiles = insert_tiles(&**renderer.sprite_atlas())?;
+    let everything = DamageRegion {
+        left: 0,
+        top: 0,
+        right: SIDE as i32,
+        bottom: SIDE as i32,
+    };
+    for seed in 1..=2 * SCENES {
+        let mut random = Random::new(seed);
+        let scale = random.pick(&[1.0, 1.25, 1.5, 2.0]);
+        let mut scene = Scene::default();
+        for _ in 0..12 {
+            scene.insert_primitive(match random.below(4) {
+                0 => any(&mut random, scale, &tiles),
+                _ => large(&mut random, scale, &tiles),
+            });
+        }
+        scene.finish();
+        let [whole, bands] = [usize::MAX, (COSTLY as usize - 1) / SIDE].map(|rows| {
+            let mut pixels = vec![0x8080_8080; SIDE * SIDE];
+            let canvas = Canvas::new(&mut pixels, SIDE, SIDE);
+            renderer.draw_regions(&scene, canvas, &[everything], Plan { threads: 1, rows });
+            pixels
+        });
+        assert!(whole == bands, "scene {seed} differs");
     }
     Ok(())
 }
