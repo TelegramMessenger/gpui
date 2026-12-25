@@ -711,6 +711,18 @@ fn changed_primitives(
     let end = after.len() - suffix;
     let after = &mut after[..end];
 
+    if let Some(changes) = replacements(before, after) {
+        for &i in &changes {
+            add(before[i].region);
+        }
+        for i in changes {
+            let region = measure(prefix + i);
+            after[i].region = region;
+            add(region);
+        }
+        return;
+    }
+
     // После отсечения одинаковых краёв два одиночных элемента заведомо различаются.
     let mut pairs =
         if before.is_empty() || after.is_empty() || (before.len() == 1 && after.len() == 1) {
@@ -734,6 +746,29 @@ fn changed_primitives(
         after[index].region = region;
         add(region);
     }
+}
+
+fn replacements(before: &[Painted], after: &mut [Painted]) -> Option<SmallVec<[usize; 32]>> {
+    if before.len() != after.len() || before.len() < 32 {
+        return None;
+    }
+    let mut changes = SmallVec::<[usize; 32]>::new();
+    let limit = changes.capacity().min(before.len() / 16);
+    for (i, (old, new)) in before.iter().zip(after.iter_mut()).enumerate() {
+        if old.key == new.key {
+            new.region = old.region;
+        } else if changes.len() == limit {
+            return None;
+        } else {
+            changes.push(i);
+        }
+    }
+    for &old in &changes {
+        if changes.iter().any(|&new| before[old].key == after[new].key) {
+            return None;
+        }
+    }
+    Some(changes)
 }
 
 /// The indices below `count` that aren't in `kept`, which grows.
@@ -1943,6 +1978,48 @@ mod tests {
             let image = test_effects::green_image();
             assert!(!advance(over(&image, 32.0)).is_empty(), "replaced");
         }
+    }
+
+    #[test]
+    fn distant_replacements_keep_the_intervening_regions() {
+        let painted = |key| Painted {
+            key,
+            region: region(key as i32, 0, key as i32 + 1, 1),
+        };
+        let before = (0..256).map(painted).collect::<Vec<_>>();
+        let mut after = before.clone();
+        after[6] = painted(300);
+        after[81] = painted(300);
+        after[221] = painted(301);
+        let mut measured = after.clone();
+        for item in &mut measured {
+            item.region = DamageRegion::default();
+        }
+        let mut changed = Vec::new();
+        let mut looked_up = Vec::new();
+        changed_primitives(
+            &before,
+            &mut measured,
+            |i| {
+                looked_up.push(i);
+                after[i].region
+            },
+            |area| changed.push(area.left),
+        );
+        assert_eq!(changed, [6, 81, 221, 300, 300, 301]);
+        assert_eq!(looked_up, [6, 81, 221]);
+        for (item, expected) in measured.iter().zip(&after) {
+            assert_eq!(item.region, expected.region);
+        }
+        assert_eq!(
+            replacements(&before, &mut after).as_deref(),
+            Some([6, 81, 221].as_slice())
+        );
+        after[6] = before[221];
+        assert!(replacements(&before, &mut after).is_none());
+        assert!(replacements(&before, &mut after[1..]).is_none());
+        after.reverse();
+        assert!(replacements(&before, &mut after).is_none());
     }
 
     #[test]
