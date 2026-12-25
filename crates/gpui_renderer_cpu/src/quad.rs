@@ -111,54 +111,73 @@ impl Frame {
     }
 
     fn draw(&self, paint: &mut BackgroundPaint<'_>, canvas: &mut Canvas<'_>, area: DamageRegion) {
+        let [top, bottom] = self.shape.straight_rows(&area);
+        for y in area.top..top.start {
+            self.draw_rows(paint, canvas, &area, y..y + 1);
+        }
         let plain = self.shape.plain_rows(&area);
-        for y in area.top..plain.start {
-            self.draw_row(paint, canvas, &area, y);
+        if plain.is_empty() {
+            for rows in [top, bottom.clone()] {
+                if !rows.is_empty() {
+                    self.draw_rows(paint, canvas, &area, rows);
+                }
+            }
+        } else {
+            for (y, row) in canvas.rows(DamageRegion {
+                top: plain.start,
+                bottom: plain.end,
+                ..area
+            }) {
+                paint.fill(row, area.left, y);
+            }
         }
-        let inside = DamageRegion {
-            top: plain.start,
-            bottom: plain.end,
-            ..area
-        };
-        for (y, row) in canvas.rows(inside) {
-            paint.fill(row, area.left, y);
-        }
-        for y in plain.end..area.bottom {
-            self.draw_row(paint, canvas, &area, y);
+        for y in bottom.end..area.bottom {
+            self.draw_rows(paint, canvas, &area, y..y + 1);
         }
     }
 
-    fn draw_row(
+    fn draw_rows(
         &self,
         paint: &mut BackgroundPaint<'_>,
         canvas: &mut Canvas<'_>,
         area: &DamageRegion,
-        y: i32,
+        rows: std::ops::Range<i32>,
     ) {
-        let Row { sides, middles } = self.shape.row(y, area);
+        let Row { sides, middles } = self.shape.row(rows.start, area);
         for Side { x, whole, border } in sides {
-            let covers = whole.iter().zip(border);
-            let covers = covers.map(|(&whole, &border)| Cover { whole, border });
-            self.blend(paint, canvas, x, y, covers);
+            if whole.is_empty() {
+                continue;
+            }
+            for y in rows.clone() {
+                let covers = whole.iter().zip(border);
+                let covers = covers.map(|(&whole, &border)| Cover { whole, border });
+                self.blend(paint, canvas, x, y, covers);
+            }
         }
         for Middle { columns, cover } in middles {
             if columns.is_empty() {
                 continue;
             }
             let x = columns.start;
-            if self.dashes.is_some() && cover.border > 0.0 {
-                let covers = std::iter::repeat_n(cover, columns.len());
-                self.blend(paint, canvas, x, y, covers);
-                continue;
-            }
-            let row = &mut canvas.pixels_from(x, y)[..columns.len()];
-            if let Some(wash) = self.wash(cover, paint) {
-                wash.blend(row);
-            } else if cover.border == 0.0 && cover.whole == 1.0 {
-                paint.fill(row, x, y);
+            let wash = if self.dashes.is_some() && cover.border > 0.0 {
+                None
             } else {
-                let covers = std::iter::repeat_n(cover, columns.len());
-                self.blend(paint, canvas, x, y, covers);
+                self.wash(cover, paint)
+            };
+            for y in rows.clone() {
+                if let Some(wash) = &wash {
+                    wash.blend(&mut canvas.pixels_from(x, y)[..columns.len()]);
+                } else if cover.border == 0.0 && cover.whole == 1.0 {
+                    paint.fill(&mut canvas.pixels_from(x, y)[..columns.len()], x, y);
+                } else {
+                    self.blend(
+                        paint,
+                        canvas,
+                        x,
+                        y,
+                        std::iter::repeat_n(cover, columns.len()),
+                    );
+                }
             }
         }
     }
@@ -443,6 +462,75 @@ impl Dashes {
                 starts.right + (point[1] - radii.top_right) * sides.right,
                 sides.right,
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{ScaledPixels, point, rgba, size};
+
+    #[test]
+    fn clipped_borders_match_painting_one_row_at_a_time() {
+        let bounds = Bounds::new(
+            point(ScaledPixels(1.25), ScaledPixels(2.5)),
+            size(ScaledPixels(39.5), ScaledPixels(70.25)),
+        );
+        let mut shapes = Shapes::default();
+        for border_style in [BorderStyle::Solid, BorderStyle::Dashed] {
+            for left in [0, 5, 21] {
+                let area = DamageRegion {
+                    left,
+                    top: 4,
+                    right: 44,
+                    bottom: 71,
+                };
+                let quad = Quad {
+                    bounds,
+                    content_mask: gpui::ContentMask { bounds },
+                    border_style,
+                    corner_radii: Corners {
+                        top_left: ScaledPixels(7.),
+                        top_right: ScaledPixels(3.),
+                        bottom_left: ScaledPixels(1.),
+                        bottom_right: ScaledPixels(14.),
+                    },
+                    border_widths: Edges {
+                        top: ScaledPixels(2.),
+                        right: ScaledPixels(1.5),
+                        bottom: ScaledPixels(5.),
+                        left: ScaledPixels(1.),
+                    },
+                    border_color: rgba(0xb32233a1).into(),
+                    background: rgba(0x349e4c85).into(),
+                    ..Quad::default()
+                };
+                let mut expected = vec![0xffaabbcc; 44 * 74];
+                let mut actual = expected.clone();
+                let mut paint = |pixels: &mut [u32], region| {
+                    draw(
+                        &quad,
+                        &mut shapes,
+                        &mut Strips::default(),
+                        &mut Ramps::default(),
+                        &mut Canvas::new(pixels, 44, 74),
+                        region,
+                    )
+                };
+                for y in area.top..area.bottom {
+                    paint(
+                        &mut expected,
+                        DamageRegion {
+                            top: y,
+                            bottom: y + 1,
+                            ..area
+                        },
+                    );
+                }
+                paint(&mut actual, area);
+                assert_eq!(actual, expected);
+            }
         }
     }
 }

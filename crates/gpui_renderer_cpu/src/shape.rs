@@ -225,14 +225,21 @@ impl Shape {
         }
     }
 
-    /// The rows of `area` that show nothing but what is inside the box.
-    pub(crate) fn plain_rows(&self, area: &DamageRegion) -> Range<i32> {
+    pub(crate) fn straight_rows(&self, area: &DamageRegion) -> [Range<i32>; 2] {
         let [top, bottom] = &self.corners;
         let height = |[left, right]: &[Arc<Corner>; 2]| left.height().max(right.height());
         let start = self.top + height(top);
         let end = self.bottom - height(bottom);
         let start = start.min(self.middle[1]).max(area.top).min(area.bottom);
         let end = end.max(self.middle[1]).max(start).min(area.bottom);
+        let center = self.middle[1].clamp(start, end);
+        [start..center, center..end]
+    }
+
+    /// The rows of `area` that show nothing but what is inside the box.
+    pub(crate) fn plain_rows(&self, area: &DamageRegion) -> Range<i32> {
+        let [top, bottom] = self.straight_rows(area);
+        let (start, end) = (top.start, bottom.end);
         let is_plain = |row| self.row(row, area).is_plain();
         // The corners at the bottom can cover the sides differently than those at the top.
         if start < end && is_plain(start) && is_plain(end - 1) {
