@@ -13,6 +13,7 @@ use gpui::{
 };
 use std::{
     borrow::Cow,
+    collections::HashSet,
     mem,
     sync::{Arc, Mutex},
 };
@@ -1071,6 +1072,100 @@ fn cached_mixed_script_layouts_match_uncached_ones() -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// The cache tells the same text apart by every part of the request that changes its layout, and
+/// forgets the layouts made before fonts were added.
+#[test]
+fn cached_layouts_depend_on_fonts_features_fallbacks_sizes_and_rows() -> Result<()> {
+    let system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
+    system.add_fonts(vec![
+        Cow::Borrowed(IBM_PLEX),
+        Cow::Borrowed(NOTO_ARABIC),
+        Cow::Borrowed(NOTO_HEBREW),
+    ])?;
+
+    let with_fallback = |family: &'static str| Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec![family.into()])),
+        ..font("Lilex")
+    };
+    let fonts = [
+        font("Lilex"),
+        font("IBM Plex Sans"),
+        Font {
+            features: FontFeatures::disable_ligatures(),
+            ..font("Lilex")
+        },
+        with_fallback("Noto Sans Arabic"),
+        with_fallback("Noto Sans Hebrew"),
+    ];
+    let texts = [
+        "a -> b != c",
+        "12 مرحبا بالعالم 34 -> رسالة",
+        "one שלום 56, עולם two",
+        "مُحَمَّد said שָׁלוֹם 7 times",
+        "שלום مرحبا 中文 🎉 -> 👩‍👩‍👧",
+    ];
+    // The first half of the text can have another font than the second one.
+    let describe = |window: &WindowTextSystem,
+                    text: &str,
+                    fonts: [&Font; 2],
+                    size,
+                    width: Option<f32>,
+                    rows| {
+        let half = text.floor_char_boundary(text.len() / 2);
+        let runs = [(half, fonts[0]), (text.len() - half, fonts[1])].map(|(len, font)| TextRun {
+            len,
+            font: font.clone(),
+            ..Default::default()
+        });
+        let text = SharedString::new(text);
+        let lines = window.shape_text(text, px(size), &runs, width.map(px), rows)?;
+        let layouts = lines
+            .iter()
+            .map(|line| format!("{:?}{:?}", line.unwrapped_layout, line.wrap_boundaries()));
+        anyhow::Ok(layouts.collect::<String>())
+    };
+
+    let cached = WindowTextSystem::new(system.clone());
+    let mut without_lilex = None;
+    for has_lilex in [false, true] {
+        if has_lilex {
+            system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        }
+        let mut different = HashSet::new();
+        for _ in 0..2 {
+            for text in texts {
+                for first in &fonts {
+                    for second in &fonts {
+                        for size in [12., 17.] {
+                            for width in [None, Some(40.), Some(90.)] {
+                                for rows in [None, Some(2)] {
+                                    let fonts = [first, second];
+                                    let fresh = WindowTextSystem::new(system.clone());
+                                    let expected =
+                                        describe(&fresh, text, fonts, size, width, rows)?;
+                                    assert_eq!(
+                                        describe(&cached, text, fonts, size, width, rows)?,
+                                        expected,
+                                        "{text:?} {fonts:?} {size}px at {width:?} in {rows:?} rows"
+                                    );
+                                    different.insert(expected);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Otherwise a cache that ignores a part of the request could pass.
+        if has_lilex {
+            assert!(different.len() > texts.len() * fonts.len() * fonts.len() * 2);
+            assert_ne!(without_lilex.as_ref(), Some(&different));
+        }
+        without_lilex = Some(different);
     }
     Ok(())
 }
