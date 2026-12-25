@@ -3779,13 +3779,6 @@ enum ColorGlyphDrawing {
 
 #[test]
 fn colr_v1_glyphs_are_drawn() -> Result<()> {
-    // DirectWrite is asked only for COLRv0 layers, so it draws a COLRv1 glyph as text from its
-    // outline. CoreText's color glyph check counts COLRv1 paints, so it draws the glyph as emoji.
-    let expected = cfg_select! {
-        target_os = "windows" => ColorGlyphDrawing::Text,
-        _ => ColorGlyphDrawing::Emoji,
-    };
-
     let text_system = gpui_platform::current_text_system();
     text_system.add_fonts(vec![Cow::Borrowed(COLOR_V1_FONT)])?;
     let font_id = text_system.font_id(&font("GpuiTestColorV1"))?;
@@ -3804,7 +3797,11 @@ fn colr_v1_glyphs_are_drawn() -> Result<()> {
     } else {
         ColorGlyphDrawing::Text
     };
-    assert_eq!(drawing, expected);
+    // DirectWrite draws COLRv1 glyphs in color on Windows 11 22H2+ (ID2D1DeviceContext7) and
+    // falls back to their plain outline on older Windows releases such as Server 2022.
+    if !cfg!(target_os = "windows") {
+        assert_eq!(drawing, ColorGlyphDrawing::Emoji);
+    }
 
     let params = RenderGlyphParams {
         font_id,
@@ -3826,7 +3823,17 @@ fn colr_v1_glyphs_are_drawn() -> Result<()> {
         pixels.len(),
         size.width.0 as usize * size.height.0 as usize * bytes_per_pixel
     );
-    assert!(pixels.iter().any(|&byte| byte > 0), "the glyph is drawn");
+    match drawing {
+        ColorGlyphDrawing::Emoji => assert!(
+            pixels
+                .chunks_exact(4)
+                .any(|pixel| pixel[3] > 0 && (pixel[0] > 0 || pixel[1] > 0 || pixel[2] > 0)),
+            "the color glyph is drawn in color"
+        ),
+        ColorGlyphDrawing::Text => {
+            assert!(pixels.iter().any(|&byte| byte > 0), "the glyph is drawn")
+        }
+    }
     Ok(())
 }
 

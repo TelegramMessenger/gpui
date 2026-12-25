@@ -1,3 +1,4 @@
+mod colr_v1;
 mod fallback_fonts;
 mod glyph_batches;
 mod plain_emoji;
@@ -1535,8 +1536,18 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
     ) -> Result<Option<ColorGlyph>> {
-        let glyph_ids = [params.glyph_id.0 as u16];
+        let glyph_id = params.glyph_id.0 as u16;
+        let glyph_ids = [glyph_id];
+        let font_face = &self.fonts[params.font_id.0].font_face;
         self.with_glyph_run(params, &glyph_ids, |glyph_run, origin| {
+            // `IDWriteFactory4::TranslateColorGlyphRun` rejects `COLR_PAINT_TREE` with
+            // `E_INVALIDARG`, so probe and draw `COLR` v1 paint graphs through Direct2D first.
+            if let Some(renderer) = colr_v1::renderer()
+                && let Some((bounds, pixels)) =
+                    renderer.render_glyph(font_face, glyph_run, glyph_id, origin)?
+            {
+                return Ok(Some(ColorGlyph::Bitmap { bounds, pixels }));
+            }
             let color_runs = match unsafe {
                 components.factory.TranslateColorGlyphRun(
                     origin,
@@ -1565,14 +1576,7 @@ impl DirectWriteState {
                     && let Some(format) = bitmap_image_format(image_format)
                 {
                     let layer = &color_run.Base;
-                    let run_glyph_id = if layer.glyphRun.glyphCount > 0
-                        && !layer.glyphRun.glyphIndices.is_null()
-                    {
-                        // SAFETY: DirectWrite guarantees `glyphCount` valid entries.
-                        unsafe { *layer.glyphRun.glyphIndices }
-                    } else {
-                        params.glyph_id.0 as u16
-                    };
+                    let run_glyph_id = color_run_glyph_id(layer, params.glyph_id);
                     let font_face = (*layer.glyphRun.fontFace)
                         .as_ref()
                         .context("color bitmap glyph run has no font face")?
@@ -1595,6 +1599,49 @@ impl DirectWriteState {
             } else {
                 Ok(None)
             }
+        })
+    }
+
+    #[cfg(test)]
+    fn has_color_glyph(
+        &self,
+        components: &DirectWriteComponents,
+        params: &RenderGlyphParams,
+        paint_reader: Option<&IDWritePaintReader>,
+    ) -> Result<bool> {
+        let glyph_id = params.glyph_id.0 as u16;
+        if let Some(reader) = paint_reader
+            && colr_v1::ColrV1Renderer::reader_has_paint_glyph(reader, glyph_id)
+        {
+            return Ok(true);
+        }
+        let glyph_ids = [glyph_id];
+        self.with_glyph_run(params, &glyph_ids, |glyph_run, origin| {
+            let color_runs = match unsafe {
+                components.factory.TranslateColorGlyphRun(
+                    origin,
+                    glyph_run,
+                    None,
+                    COLOR_GLYPH_FORMATS,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                    None,
+                    0,
+                )
+            } {
+                Ok(color_runs) => color_runs,
+                Err(error) if error.code() == DWRITE_E_NOCOLOR => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            while unsafe { color_runs.MoveNext() }?.as_bool() {
+                let color_run = unsafe { &*color_runs.GetCurrentRun()? };
+                let image_format = strip_outline_formats(color_run.glyphImageFormat);
+                if image_format == DWRITE_GLYPH_IMAGE_FORMATS_COLR
+                    || bitmap_image_format(image_format).is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
     }
 
@@ -1835,7 +1882,9 @@ impl DirectWriteState {
         }
         let analysis = match analysis {
             Some(GlyphAnalysis::Monochrome(analysis)) => analysis,
-            _ => self.glyph_analysis(components, params, &glyph_ids)?,
+            Some(GlyphAnalysis::Color(_) | GlyphAnalysis::ColorBitmap(_)) | None => {
+                self.glyph_analysis(components, params, &glyph_ids)?
+            }
         };
         let mask = self.rasterize_monochrome(analysis, params, glyph_bounds)?;
         Ok((glyph_bounds.size, mask))
@@ -2052,6 +2101,15 @@ const COLOR_GLYPH_FORMATS: DWRITE_GLYPH_IMAGE_FORMATS = DWRITE_GLYPH_IMAGE_FORMA
         | DWRITE_GLYPH_IMAGE_FORMATS_TIFF.0
         | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8.0,
 );
+
+fn color_run_glyph_id(layer: &DWRITE_COLOR_GLYPH_RUN, fallback: GlyphId) -> u16 {
+    if layer.glyphRun.glyphCount > 0 && !layer.glyphRun.glyphIndices.is_null() {
+        // SAFETY: DirectWrite guarantees `glyphCount` valid entries.
+        unsafe { *layer.glyphRun.glyphIndices }
+    } else {
+        fallback.0 as u16
+    }
+}
 
 const MAX_BITMAP_GLYPH_DIM: u32 = 4096;
 const MAX_BITMAP_GLYPH_ORIGIN: f32 = 4. * MAX_BITMAP_GLYPH_DIM as f32;
@@ -3500,15 +3558,22 @@ fn get_system_ui_font_name() -> SharedString {
     }
 }
 
-/// The glyphs DirectWrite draws in color: `COLR` version 0 layers and color bitmaps (`CBDT` and
-/// `sbix`: `PNG`, `JPEG`, `TIFF`, and `PREMULTIPLIED_B8G8R8A8`).
-const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
-    colr: ColrSupport::Layers,
-    bitmaps: ColorBitmapSupport::Drawn,
-};
+/// The glyphs DirectWrite draws in color: `COLR` version 0 layers, `COLR` version 1 paint graphs
+/// (when supported by Direct2D on this Windows version), and color bitmaps (`CBDT` and `sbix`:
+/// `PNG`, `JPEG`, `TIFF`, and `PREMULTIPLIED_B8G8R8A8`).
+fn color_glyph_support() -> ColorGlyphSupport {
+    ColorGlyphSupport {
+        colr: if colr_v1::renderer().is_some() {
+            ColrSupport::LayersAndPaintGraphs
+        } else {
+            ColrSupport::Layers
+        },
+        bitmaps: ColorBitmapSupport::Drawn,
+    }
+}
 
 fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
-    FontFaceInfo::from_tables(|tag| FontTable::new(font_face, tag), COLOR_GLYPH_SUPPORT)
+    FontFaceInfo::from_tables(|tag| FontTable::new(font_face, tag), color_glyph_support())
 }
 
 /// A table of a font face, borrowed from DirectWrite.
@@ -3603,6 +3668,8 @@ fn is_line_separator(character: char) -> bool {
 mod batch_tests;
 #[cfg(test)]
 mod color_bitmap_tests;
+#[cfg(test)]
+mod colr_v1_tests;
 #[cfg(test)]
 mod emoji_line_tests;
 #[cfg(test)]
@@ -4887,6 +4954,8 @@ mod tests {
         assert_eq!(font.font_family_h, "Segoe UI Emoji");
         // SAFETY: `font_face` is a valid font face the state owns.
         let glyph_count = unsafe { font.font_face.GetGlyphCount() };
+        let paint_reader = super::colr_v1::renderer()
+            .and_then(|renderer| renderer.create_paint_reader(&font.font_face));
         let mut mismatches = Vec::new();
         let mut color_glyph_count = 0;
         for glyph_id in (0..u32::from(glyph_count)).map(GlyphId) {
@@ -4900,7 +4969,8 @@ mod tests {
                 subpixel_rendering: false,
                 dilation: 0,
             };
-            let drawn_in_color = !state.color_layers(&fonts.components, &params)?.is_empty();
+            let drawn_in_color =
+                state.has_color_glyph(&fonts.components, &params, paint_reader.as_ref())?;
             let is_color_glyph = font.face_info.is_color_glyph(glyph_id);
             color_glyph_count += usize::from(is_color_glyph);
             if drawn_in_color != is_color_glyph {

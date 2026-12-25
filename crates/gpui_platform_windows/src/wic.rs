@@ -39,7 +39,7 @@ pub(crate) struct PremultipliedFrame {
     pub(crate) pbgra: Vec<u8>,
 }
 
-fn ensure_com_apartment() -> Result<Option<ComApartment>> {
+pub(crate) fn ensure_com_apartment() -> Result<Option<ComApartment>> {
     // Use STA so uninitializing on return never tears down the process-wide MTA that WinRT
     // `FactoryCache` statics (such as `GlobalizationPreferences::Languages`) may be using.
     match ComApartment::new(COINIT_APARTMENTTHREADED) {
@@ -208,7 +208,7 @@ unsafe fn scale_bitmap_source(
 /// # Safety
 /// `source` must be a valid `32bppPBGRA` bitmap of dimensions `(width, height)` in the current
 /// COM apartment.
-unsafe fn copy_pbgra_frame(
+pub(crate) unsafe fn copy_pbgra_frame(
     source: &IWICBitmapSource,
     width: u32,
     height: u32,
