@@ -1028,6 +1028,78 @@ fn continuous_corners_of_a_wide_box_have_no_steps() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn scaled_content_looks_the_same_as_on_a_display_with_that_scale() -> Result<()> {
+    use gpui::{
+        AppContext as _, Context, IntoElement, ParentElement as _, PathBuilder, Render,
+        Styled as _, TestAppContext, VisualTestContext, Window, canvas, div,
+    };
+
+    struct Page;
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let circle = |bounds: gpui::Bounds<gpui::Pixels>, _, window: &mut Window, _: &mut _| {
+                let mut path = PathBuilder::stroke(px(1.5));
+                path.move_to(bounds.origin);
+                path.curve_to(bounds.bottom_right(), bounds.top_right());
+                let path = path.build().expect("the path has a segment");
+                window.paint_path(path, gpui::red());
+            };
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .p(px(7.))
+                .gap(px(3.))
+                .bg(gpui::white())
+                .font_family("IBM Plex Sans")
+                .text_size(px(13.))
+                .child("Sharp text, not an enlarged picture")
+                .child(
+                    div()
+                        .h(px(31.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(gpui::black())
+                        .bg(gpui::blue())
+                        .shadow_md(),
+                )
+                .child(div().h(px(1.)).bg(gpui::black()))
+                .child(canvas(|_, _, _| (), circle).size(px(40.)))
+        }
+    }
+
+    let screenshot = |points: Size<gpui::Pixels>, display: f32, content: f32| {
+        let text_system = gpui_platform::current_text_system();
+        let plex = include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+        text_system.add_fonts(vec![Cow::Borrowed(plex)])?;
+        let mut cx = TestAppContext::builder()
+            .with_text_system(text_system)
+            .with_renderer_factory(gpui_platform::current_headless_renderer)
+            .build();
+        let window = cx.open_window(points, |_, _| Page);
+        let mut cx = VisualTestContext::from_window(window.into(), &cx);
+        cx.platform_window().simulate_scale_factor_change(display);
+        cx.update(|window, cx| window.set_content_scale(content, cx));
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| window.capture_screenshot(cx))?
+    };
+    // The same pixels of a display each time, so also the same pictures.
+    let plain = screenshot(size(px(320.), px(160.)), 1.5, 1.)?;
+    let scaled = screenshot(size(px(480.), px(240.)), 1., 1.5)?;
+    assert_eq!(plain.size(), device_size(480, 240));
+    assert_eq!(scaled.size(), plain.size());
+    assert!(scaled.pixels() == plain.pixels(), "the pictures differ");
+    let unscaled = screenshot(size(px(480.), px(240.)), 1., 1.)?;
+    assert!(
+        unscaled.pixels() != plain.pixels(),
+        "the scale changes nothing"
+    );
+    Ok(())
+}
+
 // Painting takes a window, and `TestAppContext` needs `test-support`, which dev-dependencies
 // leave off.
 #[cfg(feature = "test-support")]

@@ -977,6 +977,52 @@ pub enum PlatformInput {
 }
 
 impl PlatformInput {
+    /// Divides every position and every distance in pixels by `scale`.
+    pub(crate) fn unscale(&mut self, scale: f32) {
+        if scale == 1. {
+            return;
+        }
+        let unscale = |point: &mut Point<Pixels>| *point = *point / scale;
+        match self {
+            PlatformInput::MouseDown(event) => unscale(&mut event.position),
+            PlatformInput::MouseUp(event) => unscale(&mut event.position),
+            PlatformInput::MousePressure(event) => unscale(&mut event.position),
+            PlatformInput::MouseMove(event) => unscale(&mut event.position),
+            PlatformInput::MouseExited(event) => unscale(&mut event.position),
+            PlatformInput::Scroll(event) => {
+                unscale(&mut event.position);
+                if let ScrollDelta::Pixels(delta) = &mut event.delta {
+                    unscale(delta);
+                }
+            }
+            PlatformInput::Pinch(event) => unscale(&mut event.position),
+            PlatformInput::LongPress(event) => {
+                unscale(&mut event.start_position);
+                unscale(&mut event.position);
+            }
+            PlatformInput::TouchDrag(event) => {
+                unscale(&mut event.start_position);
+                unscale(&mut event.position);
+            }
+            PlatformInput::BackGesture(event) => unscale(&mut event.start_position),
+            PlatformInput::FileDrop(
+                FileDropEvent::Entered { position, .. }
+                | FileDropEvent::Pending { position }
+                | FileDropEvent::Submit { position },
+            ) => unscale(position),
+            PlatformInput::Touch(event) => {
+                unscale(&mut event.position);
+                if let Some(position) = &mut event.predicted_position {
+                    unscale(position);
+                }
+            }
+            PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_)
+            | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => {}
+        }
+    }
+
     pub(crate) fn mouse_event(&self) -> Option<&dyn Any> {
         match self {
             PlatformInput::KeyDown { .. } => None,

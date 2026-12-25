@@ -1144,6 +1144,15 @@ mod tests {
             Some(id)
         );
 
+        // The platform asks in its own pixels, which the content's scale doesn't change.
+        let outside = point(px(150.), px(150.));
+        assert_eq!(platform.hit_test_native_view(outside), None);
+        window
+            .update(cx, |_, window, cx| window.set_content_scale(2., cx))
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(platform.hit_test_native_view(outside), Some(id));
+
         window
             .update(cx, |v, _, cx| {
                 v.cover = true;

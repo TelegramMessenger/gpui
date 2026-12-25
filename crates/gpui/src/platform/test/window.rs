@@ -31,6 +31,26 @@ pub(super) struct TestWindowState {
     display: Rc<dyn PlatformDisplay>,
     #[cfg(test)]
     requested_display_id: Option<DisplayId>,
+    #[cfg(test)]
+    requested_popup: Option<crate::popup::PopupOptions>,
+    #[cfg(test)]
+    ime_position: Option<Bounds<Pixels>>,
+    #[cfg(test)]
+    input_region: Option<Vec<Bounds<Pixels>>>,
+    #[cfg(test)]
+    client_inset: Option<Pixels>,
+    #[cfg(all(
+        test,
+        any(target_os = "linux", target_os = "freebsd"),
+        feature = "wayland"
+    ))]
+    client_corner_radii: Option<crate::Corners<Pixels>>,
+    #[cfg(all(
+        test,
+        any(target_os = "linux", target_os = "freebsd"),
+        feature = "wayland"
+    ))]
+    exclusive_zone: Option<Pixels>,
     title: Option<String>,
     #[cfg(target_os = "macos")]
     edited: bool,
@@ -174,6 +194,29 @@ impl TestWindow {
             display,
             #[cfg(test)]
             requested_display_id: params.display_id,
+            #[cfg(test)]
+            requested_popup: match params.kind {
+                crate::WindowKind::AnchoredPopup(options) => Some(options),
+                _ => None,
+            },
+            #[cfg(test)]
+            ime_position: None,
+            #[cfg(test)]
+            input_region: None,
+            #[cfg(test)]
+            client_inset: None,
+            #[cfg(all(
+                test,
+                any(target_os = "linux", target_os = "freebsd"),
+                feature = "wayland"
+            ))]
+            client_corner_radii: None,
+            #[cfg(all(
+                test,
+                any(target_os = "linux", target_os = "freebsd"),
+                feature = "wayland"
+            ))]
+            exclusive_zone: None,
             platform,
             handle,
             sprite_atlas,
@@ -855,7 +898,22 @@ impl PlatformWindow for TestWindow {
         state.start_external_drag_result
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
+        #[cfg(test)]
+        {
+            self.0.lock().ime_position = Some(_bounds);
+        }
+    }
+
+    #[cfg(test)]
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        self.0.lock().input_region = region.map(<[_]>::to_vec);
+    }
+
+    #[cfg(test)]
+    fn set_client_inset(&self, inset: Pixels) {
+        self.0.lock().client_inset = Some(inset);
+    }
 
     fn supports_backdrop_effects(&self) -> bool {
         self.0
@@ -893,11 +951,21 @@ impl PlatformWindow for TestWindow {
     }
 
     if_wayland! {
-        fn set_exclusive_zone(&self, _zone: Pixels) {}
+        fn set_exclusive_zone(&self, _zone: Pixels) {
+            #[cfg(test)]
+            {
+                self.0.lock().exclusive_zone = Some(_zone);
+            }
+        }
 
         fn set_exclusive_edge(&self, _edge: crate::layer_shell::Anchor) {}
 
-        fn set_client_corner_radii(&self, _radii: crate::Corners<Pixels>) {}
+        fn set_client_corner_radii(&self, _radii: crate::Corners<Pixels>) {
+            #[cfg(test)]
+            {
+                self.0.lock().client_corner_radii = Some(_radii);
+            }
+        }
     }
 }
 

@@ -108,6 +108,50 @@ impl TestWindow {
         self.0.lock().requested_display_id
     }
 
+    /// The placement that the platform was asked for, if the window is an anchored popup.
+    #[cfg(test)]
+    pub(crate) fn requested_popup(&self) -> Option<crate::popup::PopupOptions> {
+        self.0.lock().requested_popup.clone()
+    }
+
+    /// Where the input method was last told that the caret is.
+    #[cfg(test)]
+    pub(crate) fn ime_position(&self) -> Option<Bounds<Pixels>> {
+        self.0.lock().ime_position
+    }
+
+    /// The region the application last limited input to.
+    #[cfg(test)]
+    pub(crate) fn input_region(&self) -> Option<Vec<Bounds<Pixels>>> {
+        self.0.lock().input_region.clone()
+    }
+
+    /// The width of the invisible decorations the application last asked for.
+    #[cfg(test)]
+    pub(crate) fn client_inset(&self) -> Option<Pixels> {
+        self.0.lock().client_inset
+    }
+
+    /// The corner radii the application last asked for.
+    #[cfg(all(
+        test,
+        any(target_os = "linux", target_os = "freebsd"),
+        feature = "wayland"
+    ))]
+    pub(crate) fn client_corner_radii(&self) -> Option<crate::Corners<Pixels>> {
+        self.0.lock().client_corner_radii
+    }
+
+    /// The exclusive zone the application last asked for.
+    #[cfg(all(
+        test,
+        any(target_os = "linux", target_os = "freebsd"),
+        feature = "wayland"
+    ))]
+    pub(crate) fn exclusive_zone(&self) -> Option<Pixels> {
+        self.0.lock().exclusive_zone
+    }
+
     /// Moves the window to the display with the given ID.
     pub fn simulate_move_to_display(&self, display_id: DisplayId) {
         let callback = {

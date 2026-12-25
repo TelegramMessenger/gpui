@@ -125,6 +125,39 @@ async fn resize_updates_viewport_with_and_without_a_titlebar(cx: &mut AsyncApp) 
 }
 
 #[test]
+async fn content_scale_changes_the_viewport_but_not_the_window(cx: &mut AsyncApp) {
+    let handle = open_window(cx).await;
+    let (frame, viewport, scale_factor) = handle
+        .update(cx, |_, window, cx| {
+            let before = (
+                window.bounds(),
+                window.viewport_size(),
+                window.scale_factor(),
+            );
+            window.set_content_scale(1.25, cx);
+            before
+        })
+        .unwrap();
+    handle
+        .update(cx, |_, window, _| {
+            assert_eq!(window.bounds(), frame);
+            assert_eq!(window.viewport_size(), viewport.map(|side| side / 1.25));
+            assert_eq!(window.scale_factor(), scale_factor * 1.25);
+        })
+        .unwrap();
+    // The platform is asked for a size of the content and answers with one of the display.
+    let requested = size(px(400.), px(240.));
+    change_size(
+        handle,
+        requested,
+        Window::viewport_size,
+        |window| window.resize(requested),
+        cx,
+    )
+    .await;
+}
+
+#[test]
 async fn successive_resize_bursts_apply_the_last_request(cx: &mut AsyncApp) {
     let handle = open_window(cx).await;
     // Backends can coalesce intermediate sizes. Wait for each burst to finish

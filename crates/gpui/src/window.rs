@@ -1,4 +1,6 @@
 pub(crate) mod a11y;
+#[cfg(test)]
+mod content_scale_tests;
 mod dispatch;
 #[cfg(test)]
 mod dispatch_node_tests;
@@ -2284,6 +2286,7 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    content_scale: f32,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
@@ -2802,6 +2805,18 @@ impl Window {
                 .map(Window::window_bounds);
             default_bounds(active_window_bounds, display.as_deref())
         });
+        let kind = match kind {
+            crate::WindowKind::AnchoredPopup(mut options) => {
+                let parent = cx.windows.get(options.parent.window_id());
+                if let Some(Some(parent)) = parent {
+                    let scale = parent.content_scale;
+                    options.anchor_rect = options.anchor_rect.map(|value| value * scale);
+                    options.offset *= scale;
+                }
+                crate::WindowKind::AnchoredPopup(options)
+            }
+            kind => kind,
+        };
         let mut platform_window = cx.platform.open_window(
             handle,
             WindowParams {
@@ -3445,9 +3460,12 @@ impl Window {
         }));
         platform_window.on_input({
             let mut cx = cx.to_async();
-            Box::new(move |event| {
+            Box::new(move |mut event| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        event.unscale(window.content_scale);
+                        window.dispatch_event(event, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -3491,7 +3509,7 @@ impl Window {
                 // updated, in which case the event stays with GPUI.
                 handle
                     .update(&mut cx, |_, window, _| {
-                        window.hit_test_native_view(position)
+                        window.hit_test_native_view(position / window.content_scale)
                     })
                     .ok()
                     .flatten()
@@ -3605,6 +3623,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            content_scale: 1.,
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
@@ -3941,6 +3960,12 @@ impl Window {
     /// space and may extend under other surfaces. (Wayland layer-shell windows only)
     #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     pub fn set_exclusive_zone(&self, zone: Pixels) {
+        // 0 and -1 aren't distances.
+        let zone = if zone > px(0.) {
+            zone * self.content_scale
+        } else {
+            zone
+        };
         self.platform_window.set_exclusive_zone(zone);
     }
 
@@ -3968,7 +3993,11 @@ impl Window {
     /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input.
     /// - `None` resets the region to the default, so the whole window receives input again.
     pub fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
-        self.platform_window.set_input_region(region);
+        let scaled = region.map(|region| {
+            let scale = |bounds: &Bounds<Pixels>| bounds.map(|value| value * self.content_scale);
+            region.iter().map(scale).collect::<Vec<_>>()
+        });
+        self.platform_window.set_input_region(scaled.as_deref());
     }
 
     /// Returns the [`WindowBounds`] to use when reopening this window.
@@ -4248,18 +4277,19 @@ impl Window {
     }
 
     fn update_bounds(&mut self, cx: &mut App) {
-        let scale_factor = self.platform_window.scale_factor();
+        let scale_factor = self.platform_window.scale_factor() * self.content_scale;
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
                 layout_engine.clear_layout_cache();
             }
         }
-        self.viewport_size = self.platform_window.content_size();
+        let content_size = self.platform_window.content_size();
+        self.viewport_size = content_size.map(|value| value / self.content_scale);
         self.mode = WindowMode::of(&*self.platform_window);
         self.platform_window.a11y_update_window_bounds();
         cx.sync_window_update_display(self);
-        self.mouse_position = self.platform_window.mouse_position();
+        self.mouse_position = self.platform_window.mouse_position() / self.content_scale;
     }
 
     fn notify_bounds_observers(&mut self, cx: &mut App) {
@@ -4350,6 +4380,8 @@ impl Window {
     ///   the actual position.
     /// - Web: the canvas, with a zero origin.
     ///
+    /// The bounds don't depend on [`Self::content_scale`].
+    ///
     /// The size can exceed [`Self::viewport_size`] by the window's frame: a
     /// native titlebar on macOS and Windows, and the visible border on Windows.
     ///
@@ -4363,7 +4395,13 @@ impl Window {
 
     /// Returns the regions of this window obscured by system UI and the keyboard.
     pub fn insets(&self) -> WindowInsets {
-        self.platform_window.insets()
+        let insets = self.platform_window.insets();
+        let scale = |value: &Pixels| *value / self.content_scale;
+        WindowInsets {
+            safe_area: insets.safe_area.map(scale),
+            ime: insets.ime.map(scale),
+            corner_radii: insets.corner_radii.map(scale),
+        }
     }
 
     /// Renders the current frame's scene to a texture and returns the pixel data as a BGRA image.
@@ -4411,7 +4449,8 @@ impl Window {
     /// or window manager may still move the window. To restore geometry read
     /// from [`Self::bounds`], use [`Self::set_bounds`] instead.
     pub fn resize(&mut self, size: Size<Pixels>) {
-        self.platform_window.resize(size);
+        self.platform_window
+            .resize(size.map(|value| value * self.content_scale));
     }
 
     /// Requests new bounds (origin and size) for the window.
@@ -4486,7 +4525,8 @@ impl Window {
     /// During drawing this is a consistent frame snapshot. Outside drawing it
     /// reflects the latest platform sample, not a synchronous geometry query.
     pub fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.visual_viewport_bounds()
+        let bounds = self.platform_window.visual_viewport_bounds();
+        bounds.map(|value| value / self.content_scale)
     }
 
     /// Returns a conservative rectangle avoiding platform-known obscured content.
@@ -4494,7 +4534,7 @@ impl Window {
     /// Intersects the visual viewport with the full layout area inset by system
     /// safe areas and keyboard occlusion. Unknown overlays cannot be excluded.
     pub fn fully_visible_bounds(&self) -> Bounds<Pixels> {
-        let insets = self.platform_window.insets().effective();
+        let insets = self.insets().effective();
         let viewport = self.viewport_size();
         let left = insets.left.max(Pixels::ZERO).min(viewport.width);
         let top = insets.top.max(Pixels::ZERO).min(viewport.height);
@@ -4543,7 +4583,8 @@ impl Window {
     /// Opens the native window menu at a position relative to the client area on Windows,
     /// Wayland and X11.
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        self.platform_window
+            .show_window_menu(position * self.content_scale)
     }
 
     /// Hands an active pointer press to the window system to move the window.
@@ -4556,13 +4597,15 @@ impl Window {
     /// Sets the width of invisible client-side decorations.
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
-        self.platform_window.set_client_inset(inset);
+        self.platform_window
+            .set_client_inset(inset * self.content_scale);
     }
 
     /// Sets the client-drawn corner radii so platform effects can match the window's shape.
     #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     pub fn set_client_corner_radii(&mut self, radii: Corners<Pixels>) {
-        self.platform_window.set_client_corner_radii(radii);
+        self.platform_window
+            .set_client_corner_radii(radii.map(|value| *value * self.content_scale));
     }
 
     /// Returns the client_inset value by [`Self::set_client_inset`].
@@ -4603,7 +4646,8 @@ impl Window {
     /// Sets the position of the macOS traffic light buttons.
     #[cfg(target_os = "macos")]
     pub fn set_traffic_light_position(&self, position: Point<Pixels>) {
-        self.platform_window.set_traffic_light_position(position);
+        self.platform_window
+            .set_traffic_light_position(position * self.content_scale);
     }
 
     /// Shows or hides the native titlebar where supported. Currently only macOS
@@ -4693,11 +4737,45 @@ impl Window {
         self.platform_window.show_character_palette();
     }
 
-    /// The scale factor of the display associated with the window. For example, it could
+    /// The number of device pixels in a logical pixel: the scale factor of the display
+    /// associated with the window times [`Self::content_scale`]. For example, it could
     /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
     /// be rendered as two pixels on screen.
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    /// How much larger the window's content is than the display's scale factor makes it. The
+    /// default is 1.
+    pub fn content_scale(&self) -> f32 {
+        self.content_scale
+    }
+
+    /// Enlarges or shrinks everything the window draws, as the zoom of a browser does, and keeps
+    /// the size of the window. Text and shapes stay sharp.
+    ///
+    /// The content is laid out in a [`Self::viewport_size`] that is smaller by this scale.
+    /// Everything in window coordinates is in the scaled pixels of the content: elements, the
+    /// positions of events, insets, and the size [`Self::resize`] takes. [`Self::bounds`] and
+    /// [`Self::set_bounds`] stay in the pixels of the display, and so do the bounds and the
+    /// minimum size in [`WindowOptions`].
+    ///
+    /// The scale is for this window only: a popup keeps its place at its anchor, but is shown
+    /// at its own scale. Set the input region, the exclusive zone, the client corner radii and
+    /// the position of the traffic lights again after a change, if the app uses them.
+    ///
+    /// Scales that aren't finite or positive are ignored.
+    pub fn set_content_scale(&mut self, scale: f32, cx: &mut App) {
+        if !scale.is_finite() || scale <= 0. || scale == self.content_scale {
+            return;
+        }
+        self.content_scale = scale;
+        if let Some(inset) = self.client_inset {
+            self.set_client_inset(inset);
+        }
+        self.bounds_changed(cx);
+        // The next frame lays the text out anew, so the caret has its place only after it.
+        self.on_next_frame(|window, _| window.invalidate_character_coordinates());
     }
 
     /// Overrides the display scale factor for tests.
