@@ -922,11 +922,17 @@ struct HeldButtons(SmallVec<[MouseButton; 2]>);
 
 impl HeldButtons {
     fn press(&mut self, button: MouseButton) {
-        self.0.push(button);
+        if !self.0.contains(&button) {
+            self.0.push(button);
+        }
     }
 
     fn release(&mut self, button: MouseButton) {
         self.0.retain(|held| *held != button);
+    }
+
+    fn take(&mut self) -> SmallVec<[MouseButton; 2]> {
+        mem::take(&mut self.0)
     }
 
     fn clear(&mut self) {
@@ -3801,9 +3807,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { surface, .. } => {
-                if let Some(external_drag) = &mut state.external_drag {
-                    external_drag.pointer_left = true;
-                }
+                let drag_took_pointer = state.external_drag.as_mut().is_some_and(|drag| {
+                    let started = !drag.pointer_left && drag.window.surface().id() == surface.id();
+                    drag.pointer_left = true;
+                    started
+                });
                 // The gesture can end after the pointer has left the surface it began on.
                 if let Some(position) = state.mouse_location
                     && let Some((target, last_position)) = &mut state.pinch_target
@@ -3829,23 +3837,49 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         .keyboard_focused_window
                         .as_ref()
                         .is_some_and(|window| window.ptr_eq(&focused_window));
+                    let modifiers = if has_keyboard {
+                        state.modifiers
+                    } else {
+                        Modifiers::default()
+                    };
+                    let mut cancelled_buttons = state.held_buttons.take();
+                    let exit_pressed_button =
+                        if drag_took_pointer && cancelled_buttons.contains(&MouseButton::Left) {
+                            cancelled_buttons.retain(|button| *button != MouseButton::Left);
+                            Some(MouseButton::Left)
+                        } else {
+                            None
+                        };
+                    // The compositor keeps an implicit grab until every button is released, so
+                    // leaving with buttons held means a move, resize, popup, shortcut, or removed
+                    // pointer took it away without sending releases.
+                    let mouse_ups: SmallVec<[PlatformInput; 2]> = cancelled_buttons
+                        .into_iter()
+                        .map(|button| {
+                            PlatformInput::MouseUp(MouseUpEvent {
+                                button,
+                                // An off-window release ends the press without clicking a hitbox (gpui#615).
+                                position: point(px(-1.), px(-1.)),
+                                modifiers,
+                                click_count: state.click.release_count(button),
+                            })
+                        })
+                        .collect();
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position,
-                        pressed_button: state.held_buttons.pressed_button(),
-                        modifiers: if has_keyboard {
-                            state.modifiers
-                        } else {
-                            Modifiers::default()
-                        },
+                        pressed_button: exit_pressed_button,
+                        modifiers,
                     });
                     state.mouse_focused_window = None;
                     state.mouse_location = None;
-                    state.held_buttons.clear();
                     state.cursor_hidden_window = None;
 
                     drop(state);
                     if let Some(scroll_cancel) = scroll_cancel {
                         focused_window.handle_input(scroll_cancel);
+                    }
+                    for mouse_up in mouse_ups {
+                        focused_window.handle_input(mouse_up);
                     }
                     focused_window.handle_input(input);
                     focused_window.set_hovered(false);
@@ -9132,6 +9166,363 @@ mod tests {
         assert_eq!(*events.borrow(), ["released"]);
         assert!(client.state().external_drag.is_some());
         assert!(accepted.is_alive());
+    }
+
+    #[test]
+    fn leaving_cancels_held_buttons_before_mouse_exited() {
+        use wl_pointer::ButtonState::{Pressed, Released};
+        const BTN_LEFT: u32 = 0x110;
+        const BTN_RIGHT: u32 = 0x111;
+        const CONTROL: u32 = 1 << 2;
+
+        let client = TestClient::connect();
+        let keyboard = client.enable_keyboard();
+        let keymap = TEST_KEYMAP.as_bytes();
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd: keymap_file(keymap),
+                size: keymap.len() as u32,
+            },
+        );
+        let window = client.open_window();
+        let dialog = client.open_window();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let events = events.clone();
+            move |input| {
+                match input {
+                    PlatformInput::MouseUp(event) => events.borrow_mut().push((
+                        "up",
+                        Some(event.button),
+                        event.position,
+                        event.modifiers,
+                        event.click_count,
+                    )),
+                    PlatformInput::MouseExited(event) => events.borrow_mut().push((
+                        "exit",
+                        event.pressed_button,
+                        event.position,
+                        event.modifiers,
+                        0,
+                    )),
+                    _ => {}
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        let enter_pointer = |serial| {
+            client.send(
+                &pointer,
+                wl_pointer::Event::Enter {
+                    serial,
+                    surface: window.0.surface(),
+                    surface_x: 30.,
+                    surface_y: 40.,
+                },
+            );
+        };
+        let button = |serial, code, state| {
+            client.send(
+                &pointer,
+                wl_pointer::Event::Button {
+                    serial,
+                    time: serial * 1_000,
+                    button: code,
+                    state: WEnum::Value(state),
+                },
+            );
+        };
+        let leave_pointer = |serial| {
+            client.send(
+                &pointer,
+                wl_pointer::Event::Leave {
+                    serial,
+                    surface: window.0.surface(),
+                },
+            );
+        };
+
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Modifiers {
+                serial: 2,
+                mods_depressed: CONTROL,
+                mods_latched: 0,
+                mods_locked: 0,
+                group: 0,
+            },
+        );
+
+        let inside = point(px(30.), px(40.));
+        let cancelled = point(px(-1.), px(-1.));
+
+        // 1. Multiple held buttons cancel off-window in press order before MouseExited.
+        enter_pointer(3);
+        button(4, BTN_LEFT, Pressed);
+        button(5, BTN_RIGHT, Pressed);
+        leave_pointer(6);
+        assert_eq!(
+            events.take(),
+            [
+                (
+                    "up",
+                    Some(MouseButton::Left),
+                    cancelled,
+                    Modifiers::control(),
+                    1
+                ),
+                (
+                    "up",
+                    Some(MouseButton::Right),
+                    cancelled,
+                    Modifiers::control(),
+                    1
+                ),
+                ("exit", None, inside, Modifiers::control(), 0),
+            ]
+        );
+        assert!(!window.is_hovered());
+
+        // 2. Without keyboard focus, cancelled releases drop modifiers just like MouseExited.
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Leave {
+                serial: 7,
+                surface: window.0.surface(),
+            },
+        );
+        enter_pointer(8);
+        button(9, BTN_LEFT, Pressed);
+        leave_pointer(10);
+        assert_eq!(
+            events.take(),
+            [
+                (
+                    "up",
+                    Some(MouseButton::Left),
+                    cancelled,
+                    Modifiers::default(),
+                    1
+                ),
+                ("exit", None, inside, Modifiers::default(), 0),
+            ]
+        );
+
+        // 3. Normal release leaves no held button to cancel on Leave.
+        enter_pointer(11);
+        button(12, BTN_LEFT, Pressed);
+        button(13, BTN_LEFT, Released);
+        leave_pointer(14);
+        assert_eq!(
+            events.take(),
+            [
+                (
+                    "up",
+                    Some(MouseButton::Left),
+                    inside,
+                    Modifiers::default(),
+                    1
+                ),
+                ("exit", None, inside, Modifiers::default(), 0),
+            ]
+        );
+
+        // 4. A press started before a modal dialog blocked the window still cancels on Leave,
+        // while a press ignored while blocked does not produce a stray MouseUp.
+        enter_pointer(15);
+        button(16, BTN_LEFT, Pressed);
+        window.0.add_child(dialog.0.surface().id(), true);
+        button(17, BTN_RIGHT, Pressed);
+        leave_pointer(18);
+        assert_eq!(
+            events.take(),
+            [
+                (
+                    "up",
+                    Some(MouseButton::Left),
+                    cancelled,
+                    Modifiers::default(),
+                    1
+                ),
+                ("exit", None, inside, Modifiers::default(), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn losing_pointer_capability_cancels_held_buttons() {
+        use wl_pointer::ButtonState::Pressed;
+        const BTN_LEFT: u32 = 0x110;
+
+        let client = TestClient::connect();
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Pointer),
+            },
+        );
+        let pointer = client.state().wl_pointer.clone().expect("pointer");
+        let window = client.open_window();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let events = events.clone();
+            move |input| {
+                match input {
+                    PlatformInput::MouseUp(event) => {
+                        events
+                            .borrow_mut()
+                            .push(("up", Some(event.button), event.position));
+                    }
+                    PlatformInput::MouseExited(event) => {
+                        events
+                            .borrow_mut()
+                            .push(("exit", event.pressed_button, event.position));
+                    }
+                    _ => {}
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 15.,
+                surface_y: 25.,
+            },
+        );
+        client.send(
+            &pointer,
+            wl_pointer::Event::Button {
+                serial: 2,
+                time: 20,
+                button: BTN_LEFT,
+                state: WEnum::Value(Pressed),
+            },
+        );
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::empty()),
+            },
+        );
+
+        assert_eq!(
+            events.take(),
+            [
+                ("up", Some(MouseButton::Left), point(px(-1.), px(-1.))),
+                ("exit", None, point(px(15.), px(25.))),
+            ]
+        );
+        assert!(!window.is_hovered());
+    }
+
+    #[test]
+    fn external_drag_leave_keeps_left_button_while_cancelling_others() {
+        use wl_pointer::ButtonState::Pressed;
+        const BTN_LEFT: u32 = 0x110;
+        const BTN_RIGHT: u32 = 0x111;
+        const DATA_DEVICE_MANAGER: RegistryEvent =
+            RegistryEvent::Global(6, "wl_data_device_manager", 3);
+
+        let client = TestClient::connect_with(&[DATA_DEVICE_MANAGER], &[]);
+        let window = client.open_window();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let events = events.clone();
+            move |input| {
+                match input {
+                    PlatformInput::MouseUp(event) => {
+                        events
+                            .borrow_mut()
+                            .push(("up", Some(event.button), event.position));
+                    }
+                    PlatformInput::MouseExited(event) => {
+                        events
+                            .borrow_mut()
+                            .push(("exit", event.pressed_button, event.position));
+                    }
+                    _ => {}
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        let enter = |serial| {
+            client.send(
+                &pointer,
+                wl_pointer::Event::Enter {
+                    serial,
+                    surface: window.0.surface(),
+                    surface_x: 10.,
+                    surface_y: 20.,
+                },
+            );
+        };
+        let press = |serial, code| {
+            client.send(
+                &pointer,
+                wl_pointer::Event::Button {
+                    serial,
+                    time: serial * 10,
+                    button: code,
+                    state: WEnum::Value(Pressed),
+                },
+            );
+        };
+        let leave = |serial| {
+            client.send(
+                &pointer,
+                wl_pointer::Event::Leave {
+                    serial,
+                    surface: window.0.surface(),
+                },
+            );
+        };
+
+        enter(1);
+        press(2, BTN_LEFT);
+        press(3, BTN_RIGHT);
+        let paths = FileDragPaths::new([(PathBuf::from("/tmp/file"), false)]);
+        assert!(
+            WaylandClientStatePtr(Rc::downgrade(&client.wayland.0))
+                .start_external_drag(&window.0.surface(), &ExternalDragPayload::Files(paths))
+        );
+        leave(4);
+        assert_eq!(
+            events.take(),
+            [
+                ("up", Some(MouseButton::Right), point(px(-1.), px(-1.))),
+                ("exit", Some(MouseButton::Left), point(px(10.), px(20.))),
+            ]
+        );
+
+        // Once the drag already took the pointer, a later press on the same window still cancels
+        // on Leave even if the previous drag target has not finished yet.
+        enter(5);
+        press(6, BTN_LEFT);
+        leave(7);
+        assert_eq!(
+            events.take(),
+            [
+                ("up", Some(MouseButton::Left), point(px(-1.), px(-1.))),
+                ("exit", None, point(px(10.), px(20.))),
+            ]
+        );
     }
 
     #[test]
