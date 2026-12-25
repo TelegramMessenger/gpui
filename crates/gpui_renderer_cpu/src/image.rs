@@ -102,7 +102,7 @@ struct ImagePaint<'a> {
     opacity: f32,
     is_grayscale: bool,
     is_premultiplied: bool,
-    is_opaque: bool,
+    tile_is_opaque: bool,
     area: DamageRegion,
     placement: Placement,
     /// The filtered pixels of a row, for the columns of `area`.
@@ -171,7 +171,7 @@ impl<'a> ImagePaint<'a> {
             opacity,
             is_grayscale: sprite.grayscale.as_bool(),
             is_premultiplied: sprite.pad != 0,
-            is_opaque: is_opaque && opacity >= 1.0,
+            tile_is_opaque: is_opaque,
             area,
             placement,
             row: Vec::new(),
@@ -234,7 +234,8 @@ impl<'a> ImagePaint<'a> {
 
 impl Paint for ImagePaint<'_> {
     fn fill(&mut self, row: &mut [u32], x: i32, y: i32) {
-        if self.is_opaque
+        if self.tile_is_opaque
+            && self.opacity >= 1.0
             && !self.is_grayscale
             && x == self.area.left
             && row.len() == (self.area.right - self.area.left) as usize
@@ -270,10 +271,12 @@ impl Paint for ImagePaint<'_> {
             }
         }
         let (opacity, is_opaque, is_premultiplied) =
-            (self.opacity, self.is_opaque, self.is_premultiplied);
+            (self.opacity, self.tile_is_opaque, self.is_premultiplied);
         let pixels = &self.pixels(x, y)[..row.len()];
-        if is_opaque {
+        if is_opaque && opacity >= 1.0 {
             row.copy_from_slice(pixels);
+        } else if is_opaque {
+            fade_opaque(row, pixels, blend::weight(opacity), is_premultiplied);
         } else {
             blend_pixels(row, pixels, blend::weight(opacity), is_premultiplied);
         }
@@ -302,6 +305,27 @@ fn gray(pixel: u32) -> u32 {
     u32::from_le_bytes([gray, gray, gray, alpha])
 }
 
+fn fade_opaque(row: &mut [u32], pixels: &[u32], opacity: u16, premultiplied: bool) {
+    let alpha = upper_half(widen(255), opacity);
+    let source = if premultiplied { opacity } else { alpha };
+    let blend = |below: &mut [u32; 4], above: &[u32; 4]| {
+        let colors = above.map(u32::to_le_bytes);
+        let mut bytes = below.map(u32::to_le_bytes);
+        for (byte, color) in bytes
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(colors.as_flattened())
+        {
+            *byte = blend::add(
+                upper_half(widen(*color), source),
+                upper_half(widen(*byte), FULL - alpha),
+            );
+        }
+        *below = bytes.map(u32::from_le_bytes);
+    };
+    blend_blocks(row, pixels, blend);
+}
+
 /// Blends pixels over a row, fading them by the weight `opacity`.
 fn blend_pixels(row: &mut [u32], pixels: &[u32], opacity: u16, is_premultiplied: bool) {
     let blend = |below: &mut [u32; 4], pixels: &[u32; 4]| {
@@ -320,6 +344,10 @@ fn blend_pixels(row: &mut [u32], pixels: &[u32], opacity: u16, is_premultiplied:
             blend_straight(below, pixels, opacity);
         }
     };
+    blend_blocks(row, pixels, blend);
+}
+
+fn blend_blocks(row: &mut [u32], pixels: &[u32], blend: impl Fn(&mut [u32; 4], &[u32; 4])) {
     let (blocks, rest) = row.as_chunks_mut();
     let (pixel_blocks, rest_pixels) = pixels.as_chunks();
     for (below, pixels) in blocks.iter_mut().zip(pixel_blocks) {
@@ -398,5 +426,40 @@ fn blend_covered(
             *byte = blend::add(color, upper_half(widen(*byte), FULL - weight));
         }
         *below = u32::from_le_bytes(bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fading_an_opaque_tile_matches_blending_every_texel() {
+        let pixels = [
+            0xff00ff80, 0xff7f00ff, 0xffffffff, 0xff000000, 0xff43da25, 0xffab2e98, 0xff00dafe,
+        ];
+        for opacity in 0..=FULL {
+            let length = 4 + usize::from(opacity % 4);
+            for premultiplied in [false, true] {
+                let mut expected = [0x9481d93c; 7];
+                let mut actual = expected;
+                blend_pixels(
+                    &mut expected[..length],
+                    &pixels[..length],
+                    opacity,
+                    premultiplied,
+                );
+                fade_opaque(
+                    &mut actual[..length],
+                    &pixels[..length],
+                    opacity,
+                    premultiplied,
+                );
+                assert_eq!(
+                    actual, expected,
+                    "opacity {opacity}, premultiplied {premultiplied}"
+                );
+            }
+        }
     }
 }
