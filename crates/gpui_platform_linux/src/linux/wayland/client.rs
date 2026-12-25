@@ -2627,6 +2627,20 @@ pub(crate) fn get_window(
     state.windows.get(surface_id).cloned()
 }
 
+impl WaylandClientStatePtr {
+    fn dispatch_to_window(
+        &self,
+        surface_id: &ObjectId,
+        handle: impl FnOnce(WaylandWindowStatePtr),
+    ) {
+        let client = self.get_client();
+        let window = get_window(&mut client.borrow_mut(), surface_id);
+        if let Some(window) = window {
+            handle(window);
+        }
+    }
+}
+
 impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -2753,19 +2767,11 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ObjectId> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let client = this.get_client();
-        let mut state = client.borrow_mut();
-        let Some(window) = get_window(&mut state, surface_id) else {
-            return;
-        };
-
-        drop(state);
-        let should_close = window.handle_toplevel_event(event);
-
-        if should_close {
-            // The close logic will be handled in drop_window()
-            window.close();
-        }
+        this.dispatch_to_window(surface_id, |window| {
+            if window.handle_toplevel_event(event) {
+                window.close();
+            }
+        });
     }
 }
 
@@ -2804,19 +2810,11 @@ impl Dispatch<xdg_popup::XdgPopup, ObjectId> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let client = this.get_client();
-        let mut state = client.borrow_mut();
-        let Some(window) = get_window(&mut state, surface_id) else {
-            return;
-        };
-
-        drop(state);
-        let should_close = window.handle_popup_event(event);
-
-        if should_close {
-            // The close logic will be handled in drop_window()
-            window.close();
-        }
+        this.dispatch_to_window(surface_id, |window| {
+            if window.handle_popup_event(event) {
+                window.close();
+            }
+        });
     }
 }
 
@@ -4245,15 +4243,9 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ObjectId> for Wayland
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let client = this.get_client();
-        let mut state = client.borrow_mut();
-
-        let Some(window) = get_window(&mut state, surface_id) else {
-            return;
-        };
-
-        drop(state);
-        window.handle_fractional_scale_event(event);
+        this.dispatch_to_window(surface_id, |window| {
+            window.handle_fractional_scale_event(event)
+        });
     }
 }
 
@@ -4268,14 +4260,9 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ObjectId>
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let client = this.get_client();
-        let mut state = client.borrow_mut();
-        let Some(window) = get_window(&mut state, surface_id) else {
-            return;
-        };
-
-        drop(state);
-        window.handle_toplevel_decoration_event(event);
+        this.dispatch_to_window(surface_id, |window| {
+            window.handle_toplevel_decoration_event(event)
+        });
     }
 }
 
