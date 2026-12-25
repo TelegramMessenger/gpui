@@ -16,7 +16,8 @@ use std::cell::{LazyCell, RefCell};
 use std::num::NonZeroU64;
 use std::ops::{Deref, Range};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 const INITIAL_INSTANCE_DATA_CAPACITY: u64 = 64 * 1024;
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
@@ -156,6 +157,8 @@ impl PipelineMask {
             | Self::POLY_SPRITES.0,
     );
     const CLEAR_SHADERS: Self = Self(Self::CLEAR_OPAQUE.0 | Self::CLEAR_TRANSPARENT.0);
+    #[cfg(not(target_family = "wasm"))]
+    const ALL: Self = Self(Self::MAIN_SHADERS.0 | Self::CLEAR_SHADERS.0 | Self::SUBPIXEL_SPRITES.0);
 
     const fn is_empty(self) -> bool {
         self.0 == 0
@@ -189,8 +192,33 @@ impl PipelineMask {
 /// same shaders again when it opens and when its surface or depth format changes.
 #[derive(Clone, Default)]
 pub(crate) struct SharedPipelines {
-    scene: Arc<Mutex<FxHashMap<PipelineKey, wgpu::RenderPipeline>>>,
+    scene: Arc<Mutex<FxHashMap<PipelineKey, Arc<OnceLock<wgpu::RenderPipeline>>>>>,
     effects: Arc<Mutex<effect::EffectPipelines>>,
+    #[cfg(not(target_family = "wasm"))]
+    ahead: Arc<CompileAhead>,
+}
+
+/// The one thread of a device that compiles pipelines before a frame needs them.
+///
+/// Dropping the last renderer or context of the device stops the thread and waits for it, so that
+/// it can't release the GPU after the connection to the display is closed.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct CompileAhead {
+    thread: OnceLock<Option<std::thread::JoinHandle<()>>>,
+    stop: Arc<AtomicBool>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for CompileAhead {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(Some(thread)) = self.thread.take()
+            && thread.join().is_err()
+        {
+            log::warn!("Compiling pipelines ahead panicked");
+        }
+    }
 }
 
 impl SharedPipelines {
@@ -199,7 +227,9 @@ impl SharedPipelines {
         key: PipelineKey,
         create: impl FnOnce() -> wgpu::RenderPipeline,
     ) -> wgpu::RenderPipeline {
-        self.scene.lock().entry(key).or_insert_with(create).clone()
+        // Compile outside the lock, so that a frame waits only for a pipeline it draws with.
+        let pipeline = Arc::clone(self.scene.lock().entry(key).or_default());
+        pipeline.get_or_init(create).clone()
     }
 }
 
@@ -226,6 +256,8 @@ struct WgpuPipelines {
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: Option<wgpu::RenderPipeline>,
     compiled: PipelineMask,
+    /// Set to skip the pipelines that are left to compile.
+    stop: Arc<AtomicBool>,
     surface_format: wgpu::TextureFormat,
     premultiplied_alpha: bool,
     alpha_mode: wgpu::CompositeAlphaMode,
@@ -559,6 +591,7 @@ impl InstanceScratch {
     }
 }
 
+#[derive(Clone)]
 struct WgpuBindGroupLayouts {
     globals: wgpu::BindGroupLayout,
     instances: wgpu::BindGroupLayout,
@@ -1433,6 +1466,7 @@ impl WgpuPipelines {
             subpixel_sprites: None,
             poly_sprites: None,
             compiled: PipelineMask::EMPTY,
+            stop: Arc::default(),
             surface_format,
             premultiplied_alpha: alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
             alpha_mode,
@@ -1440,6 +1474,54 @@ impl WgpuPipelines {
             dual_source_blending: dual_source_blending && device_has_feature,
             uses_texture_instance_data,
         }
+    }
+
+    /// Compiles the pipelines that no frame has needed yet on another thread, so that the first
+    /// frame with a shadow, a path or an image doesn't wait for the shader compiler.
+    ///
+    /// Only the first call for a device does so, and only for the formats of these pipelines.
+    #[cfg(not(target_family = "wasm"))]
+    fn compile_rest(
+        &self,
+        device: &wgpu::Device,
+        layouts: &WgpuBindGroupLayouts,
+        adapter: &wgpu::AdapterInfo,
+    ) {
+        // wgpu holds the lock of a GL context while it compiles, and submitting and presenting
+        // a frame take it too. A software adapter compiles to machine code, which costs it more
+        // memory than it saves time.
+        if adapter.backend == wgpu::Backend::Gl || adapter.device_type == wgpu::DeviceType::Cpu {
+            return;
+        }
+        let ahead = &self.shared.ahead;
+        ahead.thread.get_or_init(|| {
+            // The thread must not own what waits for it.
+            let shared = SharedPipelines {
+                scene: Arc::clone(&self.shared.scene),
+                effects: Arc::clone(&self.shared.effects),
+                ahead: Arc::default(),
+            };
+            let mut pipelines = Self::new(
+                device,
+                &shared,
+                self.surface_format,
+                self.alpha_mode,
+                self.depth_format,
+                self.dual_source_blending,
+                self.uses_texture_instance_data,
+            );
+            pipelines.stop = Arc::clone(&ahead.stop);
+            let rest = PipelineMask::ALL.without(self.compiled);
+            let device = device.clone();
+            let layouts = layouts.clone();
+            std::thread::Builder::new()
+                .name("gpui pipelines".to_owned())
+                .spawn(move || {
+                    pipelines.ensure(&device, &layouts, rest);
+                })
+                .inspect_err(|error| log::warn!("Failed to compile pipelines ahead: {error}"))
+                .ok()
+        });
     }
 
     fn needed_for_frame(
@@ -1506,6 +1588,8 @@ impl WgpuPipelines {
             return 0;
         }
 
+        // Looked at before each pipeline, so that whoever waits for a thread waits for one.
+        let wanted = |pipeline| missing.contains(pipeline) && !self.stop.load(Ordering::Relaxed);
         let blend_mode = if self.premultiplied_alpha {
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
         } else {
@@ -1605,7 +1689,7 @@ impl WgpuPipelines {
                 write_mask: wgpu::ColorWrites::ALL,
             };
 
-            if missing.contains(PipelineMask::QUADS) {
+            if wanted(PipelineMask::QUADS) {
                 self.quads = Some(create_pipeline(
                     "quads",
                     "vs_quad",
@@ -1621,7 +1705,7 @@ impl WgpuPipelines {
                 self.compiled = self.compiled.union(PipelineMask::QUADS);
                 compiled_count += 1;
             }
-            if missing.contains(PipelineMask::OPAQUE_QUADS) {
+            if wanted(PipelineMask::OPAQUE_QUADS) {
                 self.opaque_quads = Some(create_pipeline(
                     "opaque_quads",
                     "vs_opaque_quad",
@@ -1637,7 +1721,7 @@ impl WgpuPipelines {
                 self.compiled = self.compiled.union(PipelineMask::OPAQUE_QUADS);
                 compiled_count += 1;
             }
-            if missing.contains(PipelineMask::OPAQUE_GRADIENTS) {
+            if wanted(PipelineMask::OPAQUE_GRADIENTS) {
                 self.opaque_gradients = Some(create_pipeline(
                     "opaque_gradients",
                     "vs_opaque_gradient",
@@ -1653,7 +1737,7 @@ impl WgpuPipelines {
                 self.compiled = self.compiled.union(PipelineMask::OPAQUE_GRADIENTS);
                 compiled_count += 1;
             }
-            if missing.contains(PipelineMask::SHADOWS) {
+            if wanted(PipelineMask::SHADOWS) {
                 self.shadows = Some(create_pipeline(
                     "shadows",
                     "vs_shadow",
@@ -1669,7 +1753,7 @@ impl WgpuPipelines {
                 self.compiled = self.compiled.union(PipelineMask::SHADOWS);
                 compiled_count += 1;
             }
-            if missing.contains(PipelineMask::PATH_TILES) {
+            if wanted(PipelineMask::PATH_TILES) {
                 self.path_tiles = Some(create_pipeline(
                     "path_tiles",
                     "vs_path_tile",
@@ -1685,7 +1769,7 @@ impl WgpuPipelines {
                 self.compiled = self.compiled.union(PipelineMask::PATH_TILES);
                 compiled_count += 1;
             }
-            if missing.contains(PipelineMask::UNDERLINES) {
+            if wanted(PipelineMask::UNDERLINES) {
                 self.underlines = Some(create_pipeline(
                     "underlines",
                     "vs_underline",
@@ -1701,7 +1785,7 @@ impl WgpuPipelines {
                 self.compiled = self.compiled.union(PipelineMask::UNDERLINES);
                 compiled_count += 1;
             }
-            if missing.contains(PipelineMask::MONO_SPRITES) {
+            if wanted(PipelineMask::MONO_SPRITES) {
                 self.mono_sprites = Some(create_pipeline(
                     "mono_sprites",
                     "vs_mono_sprite",
@@ -1717,7 +1801,7 @@ impl WgpuPipelines {
                 self.compiled = self.compiled.union(PipelineMask::MONO_SPRITES);
                 compiled_count += 1;
             }
-            if missing.contains(PipelineMask::POLY_SPRITES) {
+            if wanted(PipelineMask::POLY_SPRITES) {
                 self.poly_sprites = Some(create_pipeline(
                     "poly_sprites",
                     "vs_poly_sprite",
@@ -1738,7 +1822,7 @@ impl WgpuPipelines {
             }
         }
 
-        if missing.contains(PipelineMask::SUBPIXEL_SPRITES) && self.dual_source_blending {
+        if wanted(PipelineMask::SUBPIXEL_SPRITES) && self.dual_source_blending {
             let subpixel_shader_source = if self.uses_texture_instance_data {
                 SUBPIXEL_WEBGL_SHADERS
             } else {
@@ -1854,12 +1938,12 @@ impl WgpuPipelines {
                     })
                 })
             };
-            if missing.contains(PipelineMask::CLEAR_OPAQUE) {
+            if wanted(PipelineMask::CLEAR_OPAQUE) {
                 self.clear_opaque = Some(make_clear("clear_rect_opaque", "fs_clear_opaque"));
                 self.compiled = self.compiled.union(PipelineMask::CLEAR_OPAQUE);
                 compiled_count += 1;
             }
-            if missing.contains(PipelineMask::CLEAR_TRANSPARENT) {
+            if wanted(PipelineMask::CLEAR_TRANSPARENT) {
                 self.clear_transparent =
                     Some(make_clear("clear_rect_transparent", "fs_clear_transparent"));
                 self.compiled = self.compiled.union(PipelineMask::CLEAR_TRANSPARENT);
@@ -2233,6 +2317,12 @@ impl SurfaceRenderer {
         let presenting = gpui::enter_frame_stage(gpui::FrameStage::Present);
         core.resources.queue.present(frame);
         drop(presenting);
+        #[cfg(not(target_family = "wasm"))]
+        core.resources.pipelines.compile_rest(
+            &core.resources.device,
+            &core.resources.bind_group_layouts,
+            &core.adapter_info,
+        );
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();
@@ -8315,6 +8405,186 @@ fn fs_main() -> @location(0) vec4<f32> {
         assert_eq!(alternate.2, expected.2);
         second.core.rebuild_pipelines(format, alpha_mode);
         assert!(render(&mut second)? == expected);
+        Ok(())
+    }
+
+    /// Other tests use the same device, so this takes pipelines that they don't fill.
+    #[cfg(not(target_family = "wasm"))]
+    fn renderer_with_own_pipelines() -> anyhow::Result<WgpuHeadlessRenderer> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        renderer.core.resources.pipelines.shared = SharedPipelines::default();
+        Ok(renderer)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn adapter_as(
+        renderer: &WgpuHeadlessRenderer,
+        backend: wgpu::Backend,
+        device_type: wgpu::DeviceType,
+    ) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            backend,
+            device_type,
+            ..renderer.core.adapter_info.clone()
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn compile_rest(renderer: &WgpuHeadlessRenderer, adapter: &wgpu::AdapterInfo) {
+        let resources = &renderer.core.resources;
+        resources
+            .pipelines
+            .compile_rest(&resources.device, &resources.bind_group_layouts, adapter);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn wait_for_compiling(renderer: &mut WgpuHeadlessRenderer) -> anyhow::Result<()> {
+        Arc::get_mut(&mut renderer.core.resources.pipelines.shared.ahead)
+            .and_then(|ahead| ahead.thread.take())
+            .flatten()
+            .context("no thread was started")?
+            .join()
+            .map_err(|_| anyhow::anyhow!("compiling failed"))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn ready(renderer: &WgpuHeadlessRenderer) -> Vec<&'static str> {
+        let pipelines = renderer.core.resources.pipelines.shared.scene.lock();
+        let mut names: Vec<_> = pipelines
+            .iter()
+            .filter(|(_, pipeline)| pipeline.get().is_some())
+            .map(|(key, _)| key.name)
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn pipelines_compiled_on_another_thread_are_ready_for_the_first_frame_that_needs_them()
+    -> anyhow::Result<()> {
+        let mut plain = Scene::default();
+        plain.insert_primitive(composite_quad(0.0, 0.0, 64.0, 48.0));
+        plain.finish();
+        let mut shaded = Scene::default();
+        shaded.insert_primitive(composite_quad(0.0, 0.0, 64.0, 48.0));
+        shaded.insert_primitive(translucent_quad(8.0, 8.0, 16.0, 16.0, gpui::blue()));
+        shaded.insert_primitive(gpui::Underline {
+            order: 0,
+            wave_thickness: 2.0.into(),
+            bounds: Bounds {
+                origin: Point::new(4.0.into(), 30.0.into()),
+                size: Size::new(40.0.into(), 4.0.into()),
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: Point::default(),
+                    size: Size::new(64.0.into(), 48.0.into()),
+                },
+            },
+            color: gpui::red(),
+            thickness: 2.0.into(),
+            wavy: false.into(),
+        });
+        shaded.finish();
+        let viewport = device_size(64, 48);
+        let expected = WgpuHeadlessRenderer::new()?.render_scene_to_image(&shaded, viewport)?;
+
+        let mut renderer = renderer_with_own_pipelines()?;
+        renderer.render_scene(&plain, viewport)?;
+        assert_eq!(ready(&renderer), ["opaque_quads", "quads"]);
+
+        // The adapter of the tests can be a software one, so pretend that it isn't.
+        let on_gpu = adapter_as(
+            &renderer,
+            wgpu::Backend::Vulkan,
+            wgpu::DeviceType::IntegratedGpu,
+        );
+        for (backend, device_type) in [
+            (wgpu::Backend::Gl, wgpu::DeviceType::IntegratedGpu),
+            (wgpu::Backend::Gl, wgpu::DeviceType::Other),
+            (wgpu::Backend::Vulkan, wgpu::DeviceType::Cpu),
+        ] {
+            compile_rest(&renderer, &adapter_as(&renderer, backend, device_type));
+            assert!(
+                renderer
+                    .core
+                    .resources
+                    .pipelines
+                    .shared
+                    .ahead
+                    .thread
+                    .get()
+                    .is_none(),
+                "{backend:?} {device_type:?}"
+            );
+        }
+        compile_rest(&renderer, &on_gpu);
+        // Another variant of the pipelines doesn't get another thread.
+        renderer.core.use_depth_format(DEPTH32_FORMAT);
+        compile_rest(&renderer, &on_gpu);
+        renderer.core.use_depth_format(DEPTH16_FORMAT);
+        wait_for_compiling(&mut renderer)?;
+
+        let compiled = ready(&renderer);
+        for name in ["underlines", "shadows", "path_tiles", "poly_sprites"] {
+            assert!(
+                compiled.contains(&name),
+                "{name} is missing in {compiled:?}"
+            );
+        }
+        assert!(
+            renderer
+                .core
+                .resources
+                .pipelines
+                .shared
+                .scene
+                .lock()
+                .keys()
+                .all(|key| key.depth_format == DEPTH16_FORMAT)
+        );
+        assert!(renderer.render_scene_to_image(&shaded, viewport)? == expected);
+        assert_eq!(ready(&renderer), compiled);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn the_thread_that_compiles_pipelines_ends_with_the_last_owner_of_the_device()
+    -> anyhow::Result<()> {
+        let renderer = renderer_with_own_pipelines()?;
+        let on_gpu = adapter_as(
+            &renderer,
+            wgpu::Backend::Vulkan,
+            wgpu::DeviceType::IntegratedGpu,
+        );
+        let context = renderer.core.resources.pipelines.shared.clone();
+        compile_rest(&renderer, &on_gpu);
+        let scene = Arc::clone(&context.scene);
+
+        drop(renderer);
+        assert!(!context.ahead.stop.load(Ordering::Relaxed));
+        drop(context);
+        // The thread has a reference until it ends.
+        assert_eq!(Arc::strong_count(&scene), 1);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_thread_that_is_told_to_stop_compiles_no_more_pipelines() -> anyhow::Result<()> {
+        let mut renderer = renderer_with_own_pipelines()?;
+        let on_gpu = adapter_as(
+            &renderer,
+            wgpu::Backend::Vulkan,
+            wgpu::DeviceType::IntegratedGpu,
+        );
+        let stop = &renderer.core.resources.pipelines.shared.ahead.stop;
+        stop.store(true, Ordering::Relaxed);
+        compile_rest(&renderer, &on_gpu);
+        wait_for_compiling(&mut renderer)?;
+        assert_eq!(ready(&renderer), [""; 0]);
         Ok(())
     }
 
