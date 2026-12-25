@@ -185,25 +185,47 @@ impl<T: Texel> StoredTile<T> {
 }
 
 impl StoredTile<u32> {
-    fn reuse<P>(
-        mut texels: Vec<u32>,
-        width: usize,
-        height: usize,
-        pixels: &[P],
-        convert: impl Fn(&P) -> u32,
-    ) -> Self {
-        let tile = Tile::refill(&mut texels, width, height, |y, row| {
-            let pixels = &pixels[y * width..][..width];
-            for (texel, pixel) in row.iter_mut().zip(pixels) {
-                *texel = convert(pixel);
+    fn from_bgra(spare: Option<Vec<u32>>, width: usize, height: usize, pixels: &[[u8; 4]]) -> Self {
+        let mut is_opaque = true;
+        let (texels, stride) = match spare {
+            Some(mut texels) => {
+                let tile = Tile::refill(&mut texels, width, height, |y, row| {
+                    copy_bgra_row(row, &pixels[y * width..][..width], &mut is_opaque);
+                });
+                let stride = tile.stride;
+                (texels, stride)
             }
-        });
+            None => {
+                let stride = width.next_multiple_of(BLOCK);
+                let mut texels = Vec::with_capacity(stride * height);
+                let padding = &[0u32; BLOCK][..stride - width];
+                for src in pixels.chunks_exact(width) {
+                    if is_opaque {
+                        let mut joined = u32::MAX;
+                        texels.extend(src.iter().map(|bytes| {
+                            let value = u32::from_le_bytes(*bytes);
+                            joined &= value;
+                            value
+                        }));
+                        if joined >> 24 != 0xff {
+                            is_opaque = false;
+                        }
+                    } else {
+                        texels.extend(src.iter().map(|bytes| u32::from_le_bytes(*bytes)));
+                    }
+                    if !padding.is_empty() {
+                        texels.extend_from_slice(padding);
+                    }
+                }
+                (texels, stride)
+            }
+        };
         Self {
-            stride: tile.stride,
+            stride,
             texels: Texels::Owned(texels),
             width,
             height,
-            is_opaque: false,
+            is_opaque,
             is_large_image: false,
         }
     }
@@ -241,6 +263,33 @@ impl StoredTile<u32> {
             }
             joined >> 24 == 0xff
         })
+    }
+}
+
+fn copy_bgra_row(dst: &mut [u32], src: &[[u8; 4]], is_opaque: &mut bool) {
+    if *is_opaque {
+        let (dst_blocks, dst_rest) = dst.as_chunks_mut::<16>();
+        let (src_blocks, src_rest) = src.as_chunks::<16>();
+        let mut joined = u32::MAX;
+        for (out, input) in dst_blocks.iter_mut().zip(src_blocks) {
+            for (texel, bytes) in out.iter_mut().zip(input) {
+                let value = u32::from_le_bytes(*bytes);
+                *texel = value;
+                joined &= value;
+            }
+        }
+        for (texel, bytes) in dst_rest.iter_mut().zip(src_rest) {
+            let value = u32::from_le_bytes(*bytes);
+            *texel = value;
+            joined &= value;
+        }
+        if joined >> 24 != 0xff {
+            *is_opaque = false;
+        }
+    } else {
+        for (texel, bytes) in dst.iter_mut().zip(src) {
+            *texel = u32::from_le_bytes(*bytes);
+        }
     }
 }
 
@@ -510,19 +559,14 @@ impl AtlasBackend for Textures {
             }
             AtlasTextureKind::Polychrome => {
                 let pixels = bytes.as_chunks().0;
-                let convert = |bytes: &[u8; 4]| u32::from_le_bytes(*bytes);
                 let large = is_large_image(kind, is_image, size);
                 if large {
                     self.large_images_since_frame.push(size);
                 }
-                let mut tile = match large
+                let spare = large
                     .then(|| self.take_spare_polychrome(width, height))
-                    .flatten()
-                {
-                    Some(texels) => StoredTile::reuse(texels, width, height, pixels, convert),
-                    None => StoredTile::new(width, height, pixels, convert),
-                };
-                tile.is_opaque = tile.has_only_opaque_colors();
+                    .flatten();
+                let mut tile = StoredTile::from_bgra(spare, width, height, pixels);
                 tile.is_large_image = large;
                 self.polychrome.insert(tile)
             }
@@ -965,5 +1009,65 @@ mod tests {
         atlas.trim_tile_index();
         assert_eq!(spare_count(&atlas), 0);
         Ok(())
+    }
+
+    #[test]
+    fn from_bgra_matches_new_and_detects_translucency_for_fresh_and_reused_tiles() {
+        for (width, height) in [
+            (1, 1),
+            (3, 2),
+            (4, 3),
+            (5, 4),
+            (16, 2),
+            (17, 3),
+            (63, 4),
+            (64, 4),
+        ] {
+            let opaque_bytes = picture(width, height, 7);
+            let opaque_pixels = opaque_bytes.as_chunks().0;
+            let reference = StoredTile::new(width, height, opaque_pixels, |bytes| {
+                u32::from_le_bytes(*bytes)
+            });
+
+            let fresh = StoredTile::from_bgra(None, width, height, opaque_pixels);
+            assert_eq!(fresh.stride, reference.stride);
+            assert_eq!(*fresh.texels, *reference.texels);
+            assert!(fresh.is_opaque);
+            assert_eq!(fresh.is_opaque, fresh.has_only_opaque_colors());
+
+            let dirty = vec![0xdead_beef; reference.stride * height];
+            let reused = StoredTile::from_bgra(Some(dirty), width, height, opaque_pixels);
+            assert_eq!(reused.stride, reference.stride);
+            assert_eq!(*reused.texels, *reference.texels);
+            assert!(reused.is_opaque);
+            assert_eq!(reused.is_opaque, reused.has_only_opaque_colors());
+
+            let positions = [
+                (0, 0),
+                (width - 1, 0),
+                (width / 2, height / 2),
+                (0, height - 1),
+                (width - 1, height - 1),
+            ];
+            for (tx, ty) in positions {
+                let mut translucent_bytes = opaque_bytes.clone();
+                translucent_bytes[(ty * width + tx) * 4 + 3] = 0xfe;
+                let translucent_pixels = translucent_bytes.as_chunks().0;
+                let expected = StoredTile::new(width, height, translucent_pixels, |bytes| {
+                    u32::from_le_bytes(*bytes)
+                });
+
+                let fresh = StoredTile::from_bgra(None, width, height, translucent_pixels);
+                assert_eq!(*fresh.texels, *expected.texels);
+                assert!(!fresh.is_opaque);
+                assert_eq!(fresh.is_opaque, fresh.has_only_opaque_colors());
+
+                let dirty = vec![0xdead_beef; expected.stride * height];
+                let reused = StoredTile::from_bgra(Some(dirty), width, height, translucent_pixels);
+                assert_eq!(*reused.texels, *expected.texels);
+                assert!(!reused.is_opaque);
+                assert_eq!(reused.is_opaque, reused.has_only_opaque_colors());
+            }
+        }
     }
 }
