@@ -360,6 +360,24 @@ mod image_tests {
         assert_too_large(gif.to_image_data(svg_renderer()));
     }
 
+    #[gpui::test]
+    fn getting_a_render_image_reuses_the_memory_asset(cx: &mut crate::TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        let image = Arc::new(Image::from_bytes(ImageFormat::WEBP, ANIMATED_WEBP.to_vec()));
+        cx.update(|window, cx| {
+            let _ = image.clone().get_render_image(window, cx);
+            assert!(image.is_asset_cached(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let first = image.clone().get_render_image(window, cx).unwrap();
+            let second = image.clone().get_render_image(window, cx).unwrap();
+            assert!(Arc::ptr_eq(&first, &second));
+            image.clone().remove_asset(cx);
+            assert!(!image.is_asset_cached(cx));
+        });
+    }
+
     #[test]
     fn test_animated_webp_image_to_image_data_decodes_frames() {
         let image = Image::from_bytes(ImageFormat::WEBP, ANIMATED_WEBP.to_vec());

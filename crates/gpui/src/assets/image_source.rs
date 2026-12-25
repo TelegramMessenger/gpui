@@ -114,30 +114,8 @@ impl ImageSource {
             }
             ImageSource::Custom(loading_fn) => loading_fn(window, cx),
             ImageSource::Render(data) => Some(Ok(data.to_owned())),
-            ImageSource::Image(data) => {
-                window.use_asset::<AssetLogger<MemoryImageLoader>>(data, cx)
-            }
-        }
-    }
-
-    pub(crate) fn get_data(
-        &self,
-        cache: Option<AnyImageCache>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        match self {
-            ImageSource::Resource(resource) => {
-                if let Some(cache) = cache {
-                    cache.load(resource, window, cx)
-                } else {
-                    window.get_asset::<ImgResourceLoader>(resource, cx)
-                }
-            }
-            ImageSource::Custom(loading_fn) => loading_fn(window, cx),
-            ImageSource::Render(data) => Some(Ok(data.to_owned())),
-            ImageSource::Image(data) => {
-                window.get_asset::<AssetLogger<MemoryImageLoader>>(data, cx)
+            ImageSource::Image(image) => {
+                window.use_asset::<AssetLogger<MemoryImageLoader>>(image, cx)
             }
         }
     }
@@ -201,8 +179,8 @@ impl Image {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Arc<RenderImage>> {
-        ImageSource::Image(self)
-            .get_data(None, window, cx)
+        window
+            .get_asset::<AssetLogger<MemoryImageLoader>>(&self, cx)
             .and_then(|result| result.ok())
     }
 
