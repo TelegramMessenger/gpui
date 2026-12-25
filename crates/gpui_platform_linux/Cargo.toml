@@ -150,3 +150,4 @@ gpui_renderer_wgpu = { workspace = true, optional = true, features = ["fontconfi
 async-io.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 gpui_renderer_wgpu = { workspace = true, features = ["test-support"] }
+rand.workspace = true

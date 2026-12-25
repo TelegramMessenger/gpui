@@ -12,7 +12,7 @@ use gpui_renderer_cpu::{Canvas, CpuRenderer, MAX_DAMAGE_REGIONS};
 use smallvec::{SmallVec, smallvec};
 use wayland_client::{
     Proxy,
-    protocol::{wl_buffer, wl_shm, wl_surface},
+    protocol::{wl_buffer, wl_shm, wl_shm_pool, wl_surface},
 };
 
 use super::client::Globals;
@@ -26,8 +26,7 @@ const MAX_STALE_PARTS: usize = 2 * MAX_DAMAGE_REGIONS;
 pub(super) struct WaylandCpuSurface {
     globals: Globals,
     surface: wl_surface::WlSurface,
-    size: Size<DevicePixels>,
-    format: wl_shm::Format,
+    shape: Shape,
     buffers: Vec<Buffer>,
     presented: Option<usize>,
 }
@@ -51,9 +50,27 @@ impl BufferAvailability {
 
 struct Buffer {
     proxy: wl_buffer::WlBuffer,
+    /// Never changes its size.
+    pool: wl_shm_pool::WlShmPool,
+    shape: Shape,
     memory: SharedMemory,
     availability: BufferAvailability,
     pending: StaleParts,
+}
+
+/// How the compositor reads the memory of a buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    size: Size<DevicePixels>,
+    format: wl_shm::Format,
+}
+
+impl Shape {
+    fn pixels(&self) -> anyhow::Result<usize> {
+        usize::from(self.size.width)
+            .checked_mul(self.size.height.into())
+            .context("the Wayland window is too large to draw")
+    }
 }
 
 /// What changed in a window since a buffer was drawn.
@@ -61,6 +78,13 @@ struct Buffer {
 struct StaleParts(SmallVec<[Bounds<DevicePixels>; MAX_STALE_PARTS]>);
 
 impl StaleParts {
+    fn all(size: Size<DevicePixels>) -> Self {
+        Self(smallvec![Bounds {
+            origin: Default::default(),
+            size,
+        }])
+    }
+
     fn add(&mut self, part: Bounds<DevicePixels>) {
         if self.0.iter().any(|stale| part.is_contained_within(stale)) {
             return;
@@ -75,9 +99,76 @@ impl StaleParts {
     }
 }
 
+impl Buffer {
+    fn new(shape: Shape, globals: &Globals) -> anyhow::Result<Self> {
+        let (memory, descriptor) = SharedMemory::new(shape.pixels()?)?;
+        let length = i32::try_from(memory.capacity())?;
+        let availability = BufferAvailability::default();
+        let pool = globals
+            .shm
+            .create_pool(descriptor.as_fd(), length, &globals.qh, ());
+        Ok(Self {
+            proxy: create_proxy(&pool, shape, &availability, globals),
+            pool,
+            shape,
+            memory,
+            availability,
+            pending: StaleParts::all(shape.size),
+        })
+    }
+
+    /// Lets the next frame have another size or format in the same memory. Returns `false` if that
+    /// needs a new buffer.
+    fn reshape(&mut self, shape: Shape, globals: &Globals) -> bool {
+        // The compositor may read the memory until it releases the buffer.
+        if !self.availability.available()
+            || !shape
+                .pixels()
+                .is_ok_and(|pixels| self.memory.resize(pixels))
+        {
+            return false;
+        }
+        self.proxy.destroy();
+        // An event of the old proxy must not release the new one.
+        self.availability = BufferAvailability::default();
+        self.proxy = create_proxy(&self.pool, shape, &self.availability, globals);
+        self.shape = shape;
+        self.pending = StaleParts::all(shape.size);
+        true
+    }
+
+    /// Whether to keep a buffer that the compositor still reads, although the window has another
+    /// shape. Without this limit, a window that shrinks once would keep the memory of a large one.
+    fn may_be_reshaped_later(&self, shape: Shape) -> bool {
+        let (Ok(current), Ok(next)) = (self.shape.pixels(), shape.pixels()) else {
+            return false;
+        };
+        !self.availability.available() && current <= next + next / 2
+    }
+}
+
+fn create_proxy(
+    pool: &wl_shm_pool::WlShmPool,
+    Shape { size, format }: Shape,
+    availability: &BufferAvailability,
+    globals: &Globals,
+) -> wl_buffer::WlBuffer {
+    let width = i32::from(size.width);
+    pool.create_buffer(
+        0,
+        width,
+        size.height.into(),
+        width * 4,
+        format,
+        &globals.qh,
+        availability.clone(),
+    )
+}
+
 impl Drop for Buffer {
     fn drop(&mut self) {
         self.proxy.destroy();
+        self.pool.destroy();
     }
 }
 
@@ -86,73 +177,59 @@ impl WaylandCpuSurface {
         Self {
             globals,
             surface,
-            size: Size::default(),
-            format: wl_shm::Format::Argb8888,
+            shape: Shape {
+                size: Size::default(),
+                format: wl_shm::Format::Argb8888,
+            },
             buffers: Vec::new(),
             presented: None,
         }
     }
 
-    fn buffer(&self, pixels: usize) -> anyhow::Result<Buffer> {
-        let length = i32::try_from(pixels * size_of::<u32>())?;
-        let width = i32::from(self.size.width);
-        let height = i32::from(self.size.height);
-        let (memory, descriptor) = SharedMemory::new(pixels)?;
-        let availability = BufferAvailability::default();
-        let pool = self
-            .globals
-            .shm
-            .create_pool(descriptor.as_fd(), length, &self.globals.qh, ());
-        let proxy = pool.create_buffer(
-            0,
-            width,
-            height,
-            width * 4,
-            self.format,
-            &self.globals.qh,
-            availability.clone(),
-        );
-        pool.destroy();
-        Ok(Buffer {
-            proxy,
-            memory,
-            availability,
-            pending: StaleParts(smallvec![Bounds {
-                origin: Default::default(),
-                size: self.size,
-            }]),
-        })
+    /// Finds or makes a buffer for the next frame that the compositor doesn't read, unless it
+    /// reads all of them.
+    fn slot_to_draw(&mut self) -> anyhow::Result<Option<usize>> {
+        let available = |buffer: &Buffer| buffer.availability.available();
+        if let Some(slot) = self.buffers.iter().position(available) {
+            let buffer = &mut self.buffers[slot];
+            if buffer.shape != self.shape && !buffer.reshape(self.shape, &self.globals) {
+                *buffer = Buffer::new(self.shape, &self.globals)?;
+            }
+            return Ok(Some(slot));
+        }
+        if self.buffers.len() < MAX_BUFFERS {
+            self.buffers.push(Buffer::new(self.shape, &self.globals)?);
+            return Ok(Some(self.buffers.len() - 1));
+        }
+        // The first frame of a new size doesn't wait. The compositor keeps the memory of a buffer
+        // that is dropped while it reads it.
+        let outdated = |buffer: &Buffer| buffer.shape != self.shape;
+        let Some(slot) = self.buffers.iter().position(outdated) else {
+            return Ok(None);
+        };
+        self.buffers[slot] = Buffer::new(self.shape, &self.globals)?;
+        Ok(Some(slot))
     }
 }
 
 impl CpuSurface for WaylandCpuSurface {
     fn configure(&mut self, size: Size<DevicePixels>, transparent: bool) {
-        self.size = size;
-        self.format = if transparent {
+        let format = if transparent {
             wl_shm::Format::Argb8888
         } else {
             wl_shm::Format::Xrgb8888
         };
-        self.buffers.clear();
+        self.shape = Shape { size, format };
         self.presented = None;
+        // This doesn't wait for the next frames, because they may not need every buffer.
+        self.buffers.retain_mut(|buffer| {
+            buffer.reshape(self.shape, &self.globals) || buffer.may_be_reshaped_later(self.shape)
+        });
     }
 
     fn draw(&mut self, renderer: &mut CpuRenderer, scene: &Scene) -> anyhow::Result<bool> {
-        let width = usize::from(self.size.width);
-        let height = usize::from(self.size.height);
-        let count = width
-            .checked_mul(height)
-            .context("the Wayland window is too large to draw")?;
-        let slot = if let Some(slot) = self
-            .buffers
-            .iter()
-            .position(|buffer| buffer.availability.available())
-        {
-            slot
-        } else if self.buffers.len() < MAX_BUFFERS {
-            self.buffers.push(self.buffer(count)?);
-            self.buffers.len() - 1
-        } else {
+        let Shape { size, .. } = self.shape;
+        let Some(slot) = self.slot_to_draw()? else {
             return Ok(false);
         };
 
@@ -162,8 +239,8 @@ impl CpuSurface for WaylandCpuSurface {
         let pending = std::mem::take(&mut self.buffers[slot].pending);
         let canvas = Canvas::new(
             self.buffers[slot].memory.pixels(),
-            self.size.width.into(),
-            self.size.height.into(),
+            size.width.into(),
+            size.height.into(),
         );
         let changed = renderer.draw(scene, canvas, 1);
         if let Some(latest) = self.presented
@@ -179,7 +256,7 @@ impl CpuSurface for WaylandCpuSurface {
             copy_unpainted_rows(
                 previous.memory.read_pixels(),
                 next.memory.pixels(),
-                width,
+                size.width.into(),
                 &pending,
                 &changed,
             );
@@ -297,8 +374,231 @@ fn copy_rows(source: &[u32], destination: &mut [u32], width: usize, region: Boun
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{point, size};
+    use crate::linux::{GIVES_MEMORY_BACK, wayland::client::test_client::TestClient};
+    use gpui::{ContentMask, Quad, point, size};
     use gpui_renderer_cpu::DamageRegion;
+    use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+    use std::collections::HashSet;
+    use wayland_client::protocol::{wl_buffer::REQ_DESTROY_OPCODE, wl_shm_pool};
+
+    struct TestWindow {
+        surface: WaylandCpuSurface,
+        renderer: CpuRenderer,
+        /// Draws the same frames into new memory for every size.
+        expected: (CpuRenderer, Vec<u32>),
+        shape: (i32, i32, bool),
+        buffers: HashSet<u32>,
+        pools: HashSet<u32>,
+    }
+
+    impl TestWindow {
+        fn new(client: &TestClient) -> Self {
+            let globals = client.globals();
+            let surface = globals.compositor.create_surface(&globals.qh, ());
+            Self {
+                surface: WaylandCpuSurface::new(surface, globals),
+                renderer: CpuRenderer::default(),
+                expected: Default::default(),
+                shape: (0, 0, false),
+                buffers: HashSet::default(),
+                pools: HashSet::default(),
+            }
+        }
+
+        fn configure(&mut self, width: i32, height: i32, transparent: bool) {
+            self.shape = (width, height, transparent);
+            let size = size(width.into(), height.into());
+            self.renderer.update_transparency(transparent);
+            self.leaves_busy_buffers_alone(|this| this.surface.configure(size, transparent));
+            self.expected.0.update_transparency(transparent);
+            self.expected.1 = vec![0; (width * height) as usize];
+        }
+
+        /// Draws the frame if there is a buffer, and compares it with one in new memory.
+        fn draw(&mut self, squares: &[(i32, i32, gpui::Hsla)]) -> bool {
+            let mut scene = Scene::default();
+            for &(x, y, color) in squares {
+                let bounds = Bounds::new(point(x, y), size(9, 7)).map(|side| (side as f32).into());
+                scene.insert_primitive(Quad {
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    background: color.into(),
+                    ..Default::default()
+                });
+            }
+            scene.finish();
+
+            let drawn = self.leaves_busy_buffers_alone(|this| {
+                this.surface.draw(&mut this.renderer, &scene).unwrap()
+            });
+            if !drawn {
+                return false;
+            }
+            let (width, height, transparent) = self.shape;
+            let (renderer, pixels) = &mut self.expected;
+            let canvas = Canvas::new(pixels, width as usize, height as usize);
+            renderer.draw(&scene, canvas, 1);
+            let buffer = &self.surface.buffers[self.surface.presented.unwrap()];
+            assert!(!buffer.availability.available());
+            assert_eq!(buffer.shape.size, size(width.into(), height.into()));
+            let format = buffer.shape.format;
+            assert_eq!(format == wl_shm::Format::Argb8888, transparent);
+            assert!(buffer.memory.read_pixels() == pixels, "{:?}", self.shape);
+            true
+        }
+
+        /// The compositor may read these while `change` runs.
+        fn leaves_busy_buffers_alone<R>(&mut self, change: impl FnOnce(&mut Self) -> R) -> R {
+            let contents = |this: &Self, only_busy: bool| {
+                let buffers = this.surface.buffers.iter();
+                buffers
+                    .filter(|buffer| !only_busy || !buffer.availability.available())
+                    .map(|buffer| (buffer.pool.id(), buffer.memory.read_pixels().to_vec()))
+                    .collect::<Vec<_>>()
+            };
+            let busy = contents(self, true);
+            let result = change(self);
+            let kept = contents(self, false);
+            for (pool, pixels) in busy {
+                let buffer = kept.iter().find(|(other, _)| *other == pool);
+                assert!(buffer.is_none_or(|(_, now)| *now == pixels), "{pool}");
+            }
+            assert!(self.surface.buffers.len() <= MAX_BUFFERS);
+            for buffer in &self.surface.buffers {
+                let pixels = buffer.shape.pixels().unwrap();
+                assert_eq!(buffer.memory.read_pixels().len(), pixels);
+                self.buffers.insert(buffer.proxy.id().protocol_id());
+                self.pools.insert(buffer.pool.id().protocol_id());
+            }
+            result
+        }
+
+        fn release(&mut self, client: &TestClient, slot: usize) {
+            if let Some(buffer) = self.surface.buffers.get(slot) {
+                let event = wl_buffer::Event::Release;
+                client.send_with_data(&buffer.proxy, event, &buffer.availability);
+                assert!(buffer.availability.available());
+            }
+        }
+
+        fn close(self, client: &TestClient) {
+            drop(self.surface);
+            for buffer in self.buffers {
+                assert_eq!(client.requests(buffer, REQ_DESTROY_OPCODE).len(), 1);
+            }
+            for pool in self.pools {
+                let destroyed = client.requests(pool, wl_shm_pool::REQ_DESTROY_OPCODE);
+                assert_eq!(destroyed.len(), 1);
+                let resized = client.requests(pool, wl_shm_pool::REQ_RESIZE_OPCODE);
+                assert!(resized.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn windows_of_changing_sizes_show_the_same_as_in_new_memory() {
+        let client = TestClient::connect();
+        let mut random = StdRng::seed_from_u64(1);
+        let mut windows = [TestWindow::new(&client), TestWindow::new(&client)];
+        let mut frames = 0;
+        for window in &mut windows {
+            window.configure(200, 100, false);
+        }
+        for _ in 0..3000 {
+            let window = &mut windows[random.random_range(0..2)];
+            let (width, height, transparent) = window.shape;
+            match random.random_range(0..10) {
+                0 => window.configure(
+                    random.random_range(1..400),
+                    random.random_range(1..300),
+                    transparent,
+                ),
+                // An edge that is dragged.
+                1..=3 => window.configure(
+                    (width + random.random_range(-5..=5)).max(1),
+                    (height + random.random_range(-5..=5)).max(1),
+                    transparent,
+                ),
+                // Another scale.
+                4 if width < 400 => window.configure(width * 2, height * 2, transparent),
+                5 => window.configure(width, height, !transparent),
+                6..=7 => window.release(&client, random.random_range(0..MAX_BUFFERS)),
+                _ => {
+                    let squares = std::array::from_fn::<_, 4, _>(|_| {
+                        let color = gpui::hsla(random.random(), 1., 0.5, random.random());
+                        let x = random.random_range(-5..width);
+                        (x, random.random_range(-5..height), color)
+                    });
+                    frames += usize::from(window.draw(&squares));
+                }
+            }
+        }
+        assert!(frames > 200, "{frames}");
+        for window in windows {
+            window.close(&client);
+        }
+    }
+
+    #[test]
+    fn a_resize_keeps_the_memory_until_it_is_too_small() {
+        let client = TestClient::connect();
+        let mut window = TestWindow::new(&client);
+        window.configure(100, 100, false);
+        assert!(window.draw(&[]));
+        let pool = window.surface.buffers[0].pool.id();
+        for (side, keeps_memory) in [(99, true), (10, true), (122, true), (123, false)] {
+            window.release(&client, 0);
+            let old = window.surface.buffers[0].availability.clone();
+            window.configure(side, side, false);
+            assert!(window.draw(&[(1, 2, gpui::red())]));
+            assert_eq!(window.surface.buffers.len(), 1);
+            old.released();
+            assert!(!window.surface.buffers[0].availability.available());
+            let same_pool = window.surface.buffers[0].pool.id() == pool;
+            assert_eq!(same_pool, keeps_memory, "{side}");
+        }
+        window.close(&client);
+    }
+
+    #[test]
+    fn a_new_size_is_drawn_while_the_compositor_reads_all_buffers() {
+        let client = TestClient::connect();
+        let mut window = TestWindow::new(&client);
+        window.configure(100, 100, false);
+        for _ in 0..MAX_BUFFERS {
+            assert!(window.draw(&[]));
+        }
+        assert!(!window.draw(&[]));
+        window.configure(101, 100, false);
+        for _ in 0..MAX_BUFFERS {
+            assert!(window.draw(&[]));
+        }
+        assert!(!window.draw(&[]));
+        window.close(&client);
+    }
+
+    #[test]
+    fn a_window_that_shrinks_keeps_no_large_buffers() {
+        let client = TestClient::connect();
+        for released in 0..=MAX_BUFFERS {
+            let mut window = TestWindow::new(&client);
+            window.configure(400, 300, false);
+            for _ in 0..MAX_BUFFERS {
+                assert!(window.draw(&[]));
+            }
+            for slot in 0..released {
+                window.release(&client, slot);
+            }
+            window.configure(20, 10, false);
+            let kept = if GIVES_MEMORY_BACK { released } else { 0 };
+            assert_eq!(window.surface.buffers.len(), kept);
+            assert!(window.draw(&[]));
+            for buffer in &window.surface.buffers {
+                assert_eq!(buffer.memory.read_pixels().len(), 200);
+            }
+            window.close(&client);
+        }
+    }
 
     #[test]
     fn the_compositor_must_release_a_submitted_buffer_before_reuse() {

@@ -112,7 +112,7 @@ impl RendererContext {
 
 /// Memory that a display server shows in a window.
 pub(crate) trait CpuSurface {
-    /// Drops the memory, because the next frame has another size or transparency.
+    /// Forgets what the memory shows, because the next frame has another size or transparency.
     fn configure(&mut self, size: Size<DevicePixels>, transparent: bool);
 
     /// Draws what changed in `scene` and shows it.

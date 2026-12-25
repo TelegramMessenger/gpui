@@ -35,6 +35,8 @@ pub(crate) struct X11CpuSurface {
     size: Size<DevicePixels>,
     shares_memory: bool,
     frame: Option<Frame>,
+    /// Whether the frame has the size of the window.
+    frame_fits: bool,
     /// The part of the window whose contents the server lost since the last frame.
     exposed: Bounds<DevicePixels>,
 }
@@ -95,6 +97,7 @@ impl X11CpuSurface {
             size: Size::default(),
             shares_memory,
             frame: None,
+            frame_fits: false,
             exposed: Bounds::default(),
         })
     }
@@ -120,8 +123,22 @@ impl X11CpuSurface {
         }
     }
 
-    fn new_frame(&mut self) -> Frame {
-        let pixels = usize::from(self.size.width) * usize::from(self.size.height);
+    /// Gives the next frame the size of the window, in the memory of the last one if it can.
+    fn fit_frame(&mut self) -> anyhow::Result<()> {
+        let pixels = usize::from(self.size.width)
+            .checked_mul(self.size.height.into())
+            .context("the X11 window is too large to draw")?;
+        let reused = match &mut self.frame {
+            Some(Frame::Shared(frame)) => frame.resize(&self.window.xcb, pixels)?,
+            Some(Frame::Private(_)) | None => false,
+        };
+        if !reused {
+            self.frame = Some(self.new_frame(pixels));
+        }
+        Ok(())
+    }
+
+    fn new_frame(&mut self, pixels: usize) -> Frame {
         if self.shares_memory {
             match SharedFrame::new(&self.window.xcb, pixels) {
                 Ok(frame) => return Frame::Shared(frame),
@@ -139,19 +156,17 @@ impl CpuSurface for X11CpuSurface {
     // Whether a window can be transparent is up to its visual.
     fn configure(&mut self, size: Size<DevicePixels>, _transparent: bool) {
         self.size = size;
-        self.frame = None;
+        self.frame_fits = false;
         self.exposed = Bounds::default();
     }
 
     fn draw(&mut self, renderer: &mut CpuRenderer, scene: &Scene) -> anyhow::Result<bool> {
-        let frame = match &mut self.frame {
-            Some(frame) => frame,
-            None => {
-                renderer.forget();
-                let frame = self.new_frame();
-                self.frame.insert(frame)
-            }
-        };
+        if !self.frame_fits {
+            renderer.forget();
+            self.fit_frame()?;
+            self.frame_fits = true;
+        }
+        let frame = self.frame.as_mut().context("the window has no frame")?;
         let pixels = match frame {
             Frame::Shared(frame) => frame.pixels(&self.window.xcb)?,
             Frame::Private(pixels) => pixels,
@@ -194,10 +209,22 @@ impl SharedFrame {
     /// The pixels to draw. Blocks until the server has copied the ones of the last frame, which
     /// it usually has reported long before.
     fn pixels(&mut self, xcb: &XCBConnection) -> anyhow::Result<&mut [u32]> {
-        if self.pending_copy.take().is_some() {
-            xcb.sync().context("X11 sync failed")?;
-        }
+        self.wait_for_copy(xcb)?;
         Ok(self.memory.pixels())
+    }
+
+    /// Changes the number of pixels. Returns `false` if that needs new memory.
+    fn resize(&mut self, xcb: &XCBConnection, pixels: usize) -> anyhow::Result<bool> {
+        self.wait_for_copy(xcb)?;
+        Ok(self.memory.resize(pixels))
+    }
+
+    fn wait_for_copy(&mut self, xcb: &XCBConnection) -> anyhow::Result<()> {
+        if self.pending_copy.is_some() {
+            xcb.sync().context("X11 sync failed")?;
+            self.pending_copy = None;
+        }
+        Ok(())
     }
 
     fn copy_to(
@@ -331,7 +358,9 @@ fn rows(frame: &[u32], size: Size<DevicePixels>, part: Bounds<DevicePixels>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linux::GIVES_MEMORY_BACK;
     use gpui::{ContentMask, Quad};
+    use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
     use x11rb::protocol::{
         Event,
         xproto::{ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, WindowClass},
@@ -389,6 +418,42 @@ mod tests {
                 }
                 xcb.destroy_window(window.surface.window.id).unwrap();
             }
+        }
+    }
+
+    /// Only run by linux-window-tests.sh on a private Xvfb.
+    #[test]
+    #[ignore = "requires a private X server"]
+    fn isolated_display_shows_all_sizes_from_the_same_memory() {
+        let (xcb, screen) = XCBConnection::connect(None).unwrap();
+        let xcb = Rc::new(xcb);
+        let mut windows = [24, 32].map(|depth| TestWindow::new(&xcb, screen, depth, true));
+        // The server keeps no contents of covered windows.
+        let beside = ConfigureWindowAux::new().x(500);
+        xcb.configure_window(windows[1].surface.window.id, &beside)
+            .unwrap();
+        for window in &mut windows {
+            window.resize(200, 150);
+        }
+        let segments = windows
+            .each_mut()
+            .map(|window| window.shared_frame().segment.seg());
+        let mut random = StdRng::seed_from_u64(1);
+        for _ in 0..200 {
+            let window = &mut windows[random.random_range(0..2)];
+            window.resize(random.random_range(16..220), random.random_range(16..200));
+        }
+        for (window, segment) in windows.iter_mut().zip(segments) {
+            if GIVES_MEMORY_BACK {
+                assert_eq!(window.shared_frame().segment.seg(), segment);
+            }
+            // Doesn't fit.
+            window.resize(400, 200);
+            assert_ne!(window.shared_frame().segment.seg(), segment);
+            window.surface.shares_memory = false;
+            window.resize(400, 300);
+            window.resize(30, 20);
+            xcb.destroy_window(window.surface.window.id).unwrap();
         }
     }
 
@@ -459,11 +524,18 @@ mod tests {
             assert!(self.surface.is_intact());
             self.compare(square);
 
+            self.resize(80, 60);
+        }
+
+        fn resize(&mut self, width: u16, height: u16) {
             let Target { xcb, id, .. } = &self.surface.window;
-            let larger = ConfigureWindowAux::new().width(80).height(60);
-            xcb.configure_window(*id, &larger).unwrap();
-            self.renderer.forget();
-            self.surface.configure(bounds(0, 0, 80, 60).size, false);
+            let size = ConfigureWindowAux::new()
+                .width(u32::from(width))
+                .height(u32::from(height));
+            xcb.configure_window(*id, &size).unwrap();
+            let window = bounds(0, 0, width.into(), height.into());
+            self.surface.configure(window.size, false);
+            let square = bounds(i32::from(width) / 2, i32::from(height) / 2, 8, 6);
             self.draw(square);
             self.compare(square);
         }
@@ -480,10 +552,25 @@ mod tests {
             self.surface.copy_completed(*last);
             assert!(self.shared_frame().pending_copy.is_none());
 
+            self.check_waiting(bounds(30, 20, 10, 10), |frame, xcb| {
+                frame.pixels(xcb).unwrap();
+            });
+            self.check_waiting(bounds(5, 5, 10, 10), |frame, xcb| {
+                let pixels = frame.memory.pixels().len();
+                assert!(frame.resize(xcb, pixels).unwrap());
+            });
+        }
+
+        /// Changes a part of the window and checks that `wait` returns after the server copied it.
+        fn check_waiting(
+            &mut self,
+            square: Bounds<DevicePixels>,
+            wait: impl FnOnce(&mut SharedFrame, &XCBConnection),
+        ) {
             // The server doesn't look at other requests until the end of the grab.
             let (other, _) = XCBConnection::connect(None).unwrap();
             other.grab_server().unwrap().check().unwrap();
-            self.draw(bounds(30, 20, 10, 10));
+            self.draw(square);
             let (send, waiting) = std::sync::mpsc::channel();
             let ungrab = std::thread::spawn(move || {
                 waiting.recv().unwrap();
@@ -491,8 +578,9 @@ mod tests {
             });
             send.send(()).unwrap();
             let xcb = self.surface.window.xcb.clone();
-            self.shared_frame().pixels(&xcb).unwrap();
+            wait(self.shared_frame(), &xcb);
             assert_eq!(self.completions().len(), 1, "the memory was still in use");
+            assert!(self.shared_frame().pending_copy.is_none());
             ungrab.join().unwrap();
         }
 

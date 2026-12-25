@@ -15,7 +15,7 @@ use wayland_client::{
 };
 
 use super::{
-    WaylandClientState, WaylandClientStatePtr, WaylandConnection, WaylandWindow,
+    Globals, WaylandClientState, WaylandClientStatePtr, WaylandConnection, WaylandWindow,
     WaylandWindowStatePtr,
 };
 use crate::linux::LinuxCommon;
@@ -172,6 +172,10 @@ impl TestClient {
         window
     }
 
+    pub(in crate::linux::wayland) fn globals(&self) -> Globals {
+        self.state().globals.clone()
+    }
+
     pub(super) fn state(&self) -> Ref<'_, WaylandClientState> {
         self.wayland.0.borrow()
     }
@@ -205,8 +209,12 @@ impl TestClient {
     }
 
     /// Like `send`, for an object that was created with `data`.
-    pub(super) fn send_with_data<P, D>(&self, proxy: &P, event: P::Event, data: &D)
-    where
+    pub(in crate::linux::wayland) fn send_with_data<P, D>(
+        &self,
+        proxy: &P,
+        event: P::Event,
+        data: &D,
+    ) where
         P: Proxy + 'static,
         WaylandClientStatePtr: Dispatch<P, D>,
     {
