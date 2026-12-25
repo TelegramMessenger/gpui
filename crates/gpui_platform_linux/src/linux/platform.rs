@@ -658,6 +658,42 @@ impl Drop for LinuxPlatform {
     }
 }
 
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn file_picker_url(uri: &ashpd::Uri) -> Option<url::Url> {
+    let url = url::Url::parse(uri.as_str()).ok()?;
+    (url.scheme() == "file" && !url.path().contains("%00")).then_some(url)
+}
+
+#[cfg(all(test, any(feature = "wayland", feature = "x11")))]
+#[test]
+fn file_picker_urls_name_local_files_only() {
+    let path = |uri| {
+        file_picker_url(&ashpd::Uri::parse(uri).unwrap())?
+            .to_file_path()
+            .ok()
+    };
+    assert_eq!(path("file:///tmp/a%20b"), Some(PathBuf::from("/tmp/a b")));
+    assert_eq!(path("file:///tmp/%2500"), Some(PathBuf::from("/tmp/%00")));
+    for uri in [
+        "trash:///tmp/a",
+        "sftp://localhost/tmp/a",
+        "file://server/tmp/a",
+        "file:///tmp/a%00b",
+    ] {
+        assert_eq!(path(uri), None, "{uri}");
+    }
+}
+
+#[cfg(all(test, any(feature = "wayland", feature = "x11")))]
+#[test]
+fn file_picker_rejects_invalid_save_paths_before_opening_the_dialog() {
+    let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+    for (directory, name) in [("/tmp/a\0b", None), ("/tmp", Some("a\0b"))] {
+        let mut reply = platform.prompt_for_new_path(Path::new(directory), name);
+        assert!(matches!(reply.try_recv(), Ok(Some(Err(_)))));
+    }
+}
+
 impl Platform for LinuxPlatform {
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
@@ -950,7 +986,7 @@ impl Platform for LinuxPlatform {
                         response
                             .uris()
                             .iter()
-                            .filter_map(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
+                            .filter_map(file_picker_url)
                             .filter_map(|uri: url::Url| uri.to_file_path().ok())
                             .collect::<Vec<_>>(),
                     )),
@@ -969,6 +1005,13 @@ impl Platform for LinuxPlatform {
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (done_tx, done_rx) = oneshot::channel();
+
+        if directory.as_os_str().as_encoded_bytes().contains(&0)
+            || suggested_name.is_some_and(|name| name.contains('\0'))
+        {
+            let _ = done_tx.send(Err(anyhow!("Save paths cannot contain a NUL byte")));
+            return done_rx;
+        }
 
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
         let _ = (done_tx.send(Ok(None)), directory, suggested_name);
@@ -1014,7 +1057,7 @@ impl Platform for LinuxPlatform {
                         Ok(response) => Ok(response
                             .uris()
                             .first()
-                            .and_then(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
+                            .and_then(file_picker_url)
                             .and_then(|uri: url::Url| uri.to_file_path().ok())),
                         Err(error) if file_picker_response_was_cancelled(&error) => Ok(None),
                         Err(e) => Err(e.into()),
