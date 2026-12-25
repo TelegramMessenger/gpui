@@ -23,6 +23,7 @@ mod system_notifications;
 mod text_system;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod touch;
+mod url_scheme;
 #[cfg(feature = "wayland")]
 mod wayland;
 #[cfg(all(test, feature = "x11"))]

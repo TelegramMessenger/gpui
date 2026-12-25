@@ -34,6 +34,7 @@ use crate::linux::{
     Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, fallback_backend,
     select_backend,
     system_notifications::{AppIdentity, SystemNotificationState},
+    url_scheme,
 };
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
@@ -1288,8 +1289,24 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| common.callbacks.text_scale_factor_change = Some(callback));
     }
 
-    fn register_url_scheme(&self, _: &str) -> Task<anyhow::Result<()>> {
-        Task::ready(Err(anyhow!("register_url_scheme unimplemented")))
+    fn register_url_scheme(&self, scheme: &str) -> Task<anyhow::Result<()>> {
+        if let Err(error) = gpui::validate_url_scheme(scheme) {
+            return Task::ready(Err(error));
+        }
+        let scheme = scheme.to_ascii_lowercase();
+        let app_identity = self.with_common(|common| {
+            common
+                .app_identity
+                .as_ref()
+                .map(|identity| (identity.identifier.clone(), identity.name.clone()))
+        });
+        let executable = match self.app_path() {
+            Ok(path) => restart_program(path, env::var_os("APPIMAGE"), env::var_os("APPDIR")),
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let executor = self.foreground_executor().background_executor();
+        executor
+            .spawn(async move { url_scheme::register(&scheme, app_identity.as_ref(), &executable) })
     }
 
     fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {

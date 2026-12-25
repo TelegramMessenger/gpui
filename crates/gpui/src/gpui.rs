@@ -302,7 +302,7 @@ pub use platform::{
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowButton, WindowButtonLayout,
     WindowControls, WindowDecorations, WindowInsets, WindowKind, WindowOptions, WindowParams,
     WindowVisibility, WindowingRequest, get_gamma_correction_ratios, popup,
-    refresh_interval_from_hz,
+    refresh_interval_from_hz, validate_url_scheme,
 };
 #[cfg(feature = "bench-support")]
 pub use platform::{GpuStats, GpuStatsUnsupported};

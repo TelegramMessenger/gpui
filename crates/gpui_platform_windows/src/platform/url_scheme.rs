@@ -23,11 +23,7 @@ pub(super) fn register(scheme: &str) -> Result<()> {
 /// its schemes at every launch must not report one each time.
 fn write(classes: &Key, scheme: &str, executable: &Path) -> Result<bool> {
     // A name like `.txt` or `a\b` would write to a file type or to a nested key.
-    let is_scheme = scheme.starts_with(|first: char| first.is_ascii_alphabetic())
-        && scheme
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte));
-    anyhow::ensure!(is_scheme, "{scheme:?} is not a valid URL scheme");
+    gpui::validate_url_scheme(scheme)?;
 
     let mut command = OsString::from("\"");
     command.push(dunce::simplified(executable));
