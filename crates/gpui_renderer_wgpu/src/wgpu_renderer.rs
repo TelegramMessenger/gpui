@@ -794,7 +794,14 @@ enum RendererState {
     Released,
 }
 
-pub struct WgpuRenderer {
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod window;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub type WgpuRenderer = window::WindowRenderer<SurfaceRenderer>;
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+pub use SurfaceRenderer as WgpuRenderer;
+
+pub struct SurfaceRenderer {
     /// Shared GPU context for device recovery coordination (unused on WASM).
     #[allow(dead_code)]
     context: Option<GpuContext>,
@@ -882,7 +889,7 @@ impl SurfaceFormats {
     }
 }
 
-impl WgpuRenderer {
+impl SurfaceRenderer {
     fn core(&self) -> Option<&WgpuRendererCore> {
         match &self.state {
             RendererState::Ready { core, .. } | RendererState::Unconfigured { core } => Some(core),
@@ -1004,7 +1011,9 @@ impl WgpuRenderer {
             atlas,
         )
     }
+}
 
+impl WgpuRenderer {
     #[cfg(target_family = "wasm")]
     pub fn new_from_canvas(
         context: &WgpuContext,
@@ -1137,7 +1146,9 @@ impl WgpuRenderer {
 
         Ok((surface_config, transparent_alpha_mode, opaque_alpha_mode))
     }
+}
 
+impl SurfaceRenderer {
     fn new_internal(
         gpu_context: Option<GpuContext>,
         context: &WgpuContext,
@@ -1848,7 +1859,7 @@ impl WgpuPipelines {
     }
 }
 
-impl WgpuRenderer {
+impl SurfaceRenderer {
     /// Records the new drawable size and reconfigures the surface when one is present.
     /// The size is kept even without GPU resources so that recovery restores it.
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
@@ -3904,7 +3915,7 @@ impl WgpuRendererCore {
     }
 }
 
-impl WgpuRenderer {
+impl SurfaceRenderer {
     /// Mark the surface as unconfigured so rendering is skipped until a new
     /// surface is provided via [`replace_surface`](Self::replace_surface).
     ///
@@ -4021,7 +4032,7 @@ impl WgpuRenderer {
     /// This method coordinates recovery across multiple windows:
     /// - The first window to call this will recreate the shared context
     /// - Subsequent windows will adopt the already-recovered context
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", target_os = "linux", target_os = "freebsd")))]
     pub fn recover<W>(&mut self, window: &W) -> anyhow::Result<()>
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,

@@ -44,6 +44,9 @@ pub(crate) use wayland::*;
 #[cfg(feature = "x11")]
 pub(crate) use x11::*;
 
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod gpu_recovery;
+
 use std::rc::Rc;
 
 use gpui::WindowingModes;

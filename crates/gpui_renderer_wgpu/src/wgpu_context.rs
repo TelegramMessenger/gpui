@@ -34,10 +34,58 @@ pub struct WgpuContext {
 #[derive(Default)]
 pub struct DeviceErrorState {
     lost: AtomicBool,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    recovery: Mutex<RecoveryDeadline>,
     last_error: Mutex<(u64, Option<String>)>,
 }
 
+#[derive(Debug)]
+pub(crate) struct IncompatibleSurface(String);
+
+impl std::fmt::Display for IncompatibleSurface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for IncompatibleSurface {}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[derive(Default)]
+struct RecoveryDeadline(Option<std::time::Instant>);
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+impl RecoveryDeadline {
+    fn observe_loss(&mut self, now: std::time::Instant) -> std::time::Instant {
+        *self.0.get_or_insert_with(|| now + Self::DELAY)
+    }
+
+    fn begin_attempt(&mut self, now: std::time::Instant) -> bool {
+        if now < self.observe_loss(now) {
+            return false;
+        }
+        self.defer(now);
+        true
+    }
+
+    fn defer(&mut self, now: std::time::Instant) {
+        self.0 = Some(now + Self::DELAY);
+    }
+
+    const DELAY: std::time::Duration = std::time::Duration::from_millis(350);
+}
+
 impl DeviceErrorState {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn begin_recovery_attempt(&self, now: std::time::Instant) -> bool {
+        self.recovery.lock().begin_attempt(now)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn defer_recovery(&self, now: std::time::Instant) {
+        self.recovery.lock().defer(now);
+    }
+
     fn install(device: &wgpu::Device) -> Arc<Self> {
         let errors = Arc::new(Self::default());
         device.set_device_lost_callback({
@@ -58,7 +106,12 @@ impl DeviceErrorState {
 
     /// Returns true if the GPU device was lost (e.g., due to driver crash, suspend/resume).
     pub fn device_lost(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
+        let lost = self.lost.load(Ordering::Relaxed);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if lost {
+            self.recovery.lock().observe_loss(std::time::Instant::now());
+        }
+        lost
     }
 
     fn record(&self, error: String) {
@@ -653,13 +706,12 @@ impl WgpuContext {
         let caps = surface.get_capabilities(&self.adapter);
         if caps.formats.is_empty() {
             let info = self.adapter.get_info();
-            anyhow::bail!(
+            return Err(IncompatibleSurface(format!(
                 "Adapter {:?} (backend={:?}, device={:#06x}) is not compatible with the \
                  display surface for this window.",
-                info.name,
-                info.backend,
-                info.device,
-            );
+                info.name, info.backend, info.device,
+            ))
+            .into());
         }
         Ok(())
     }
@@ -1548,6 +1600,90 @@ mod tests {
         transparent: false,
         preferred_present_mode: None,
     };
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn recovery_waits_after_loss_and_after_each_failed_attempt() {
+        use std::time::{Duration, Instant};
+
+        let first = std::sync::Arc::new(DeviceErrorState::default());
+        let second = first.clone();
+        let start = Instant::now();
+        let delay = Duration::from_millis(350);
+        let just_before = delay - Duration::from_nanos(1);
+
+        assert_eq!(first.recovery.lock().observe_loss(start), start + delay);
+        assert_eq!(
+            second.recovery.lock().observe_loss(start + just_before),
+            start + delay
+        );
+        assert!(!first.begin_recovery_attempt(start));
+        assert!(!second.begin_recovery_attempt(start + just_before));
+        assert!(second.begin_recovery_attempt(start + delay));
+        assert!(!first.begin_recovery_attempt(start + delay));
+
+        let failed = start + delay + Duration::from_millis(40);
+        second.defer_recovery(failed);
+        assert!(!second.begin_recovery_attempt(failed + just_before));
+        assert!(first.begin_recovery_attempt(failed + delay));
+        assert!(!second.begin_recovery_attempt(failed + delay));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn a_window_can_open_and_resize_while_the_display_has_no_device() -> anyhow::Result<()> {
+        use crate::{GpuContext, WgpuRenderer};
+        use gpui::{AtlasKey, PlatformAtlas as _, RenderSvgParams};
+        use raw_window_handle::{
+            DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
+        };
+        use std::{rc::Rc, sync::atomic::Ordering};
+
+        #[derive(Clone, Debug)]
+        struct Unmapped;
+        impl HasWindowHandle for Unmapped {
+            fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+                Err(HandleError::Unavailable)
+            }
+        }
+        impl HasDisplayHandle for Unmapped {
+            fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+                Err(HandleError::Unavailable)
+            }
+        }
+
+        let (mut context, _) = WgpuContext::new_headless()?;
+        context.errors = Default::default();
+        context.errors.lost.store(true, Ordering::Relaxed);
+        let shared = GpuContext::default();
+        shared.replace(Some(context));
+
+        let mut window = WgpuRenderer::new(shared.clone(), &Unmapped, SURFACE_CONFIG, None)?;
+        assert!(window.device_lost());
+        let atlas = window.sprite_atlas().clone();
+        let extent = size(DevicePixels(480), DevicePixels(270));
+        window.update_drawable_size(extent);
+        let icon = AtlasKey::Svg(RenderSvgParams {
+            path: "icon.svg".into(),
+            size: extent,
+        });
+        assert!(
+            atlas
+                .get_or_insert_with(icon, &mut || panic!("upload to lost device"))?
+                .is_none()
+        );
+        assert!(window.recover(&Unmapped).is_err());
+        assert!(
+            shared
+                .borrow()
+                .as_ref()
+                .is_some_and(WgpuContext::device_lost)
+        );
+        assert!(window.device_lost());
+        assert_eq!(window.viewport_size(), extent);
+        assert!(Rc::ptr_eq(window.sprite_atlas(), &atlas));
+        Ok(())
+    }
 
     #[test]
     fn selection_error_says_why_each_adapter_failed() {

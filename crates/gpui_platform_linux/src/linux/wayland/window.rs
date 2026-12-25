@@ -1479,6 +1479,16 @@ impl WaylandWindowStatePtr {
             return;
         }
 
+        if state
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.device_lost())
+        {
+            self.frame_loop.set(FrameLoop::Parked);
+            state.client.schedule_gpu_recovery();
+            return;
+        }
+
         if state.presentation.requires_presentation() {
             // Before the first present, or when throttling skipped draw, a
             // callback may never arrive. Otherwise let the compositor pace
@@ -1539,6 +1549,25 @@ impl WaylandWindowStatePtr {
                 FrameRequestSource::LocalSchedule,
             );
         }
+    }
+
+    pub(super) fn needs_gpu_recovery(&self) -> bool {
+        self.state
+            .borrow()
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.device_lost())
+    }
+
+    pub(super) fn wake_gpu_recovery(&self) {
+        if !self.needs_gpu_recovery() {
+            return;
+        }
+
+        if self.frame_loop.get() == FrameLoop::AwaitingCallback {
+            self.frame_loop.set(FrameLoop::Parked);
+        }
+        self.request_redraw();
     }
 
     pub(crate) fn retry_timer_fired(&self, signal_at: Instant) {
@@ -2831,11 +2860,11 @@ impl PlatformWindow for WaylandWindow {
                     .display_ptr()
                     .cast::<std::ffi::c_void>(),
             };
-            match renderer.recover(&raw_window) {
-                Ok(()) => {}
-                Err(err) => {
-                    log::warn!("GPU recovery failed, will retry on next frame: {err}");
-                }
+            if let Err(error) = renderer.recover(&raw_window) {
+                crate::linux::gpu_recovery::GpuRecovery::log_attempt_error(&error);
+                state.redraw_requested = false;
+                state.client.schedule_gpu_recovery();
+                return gpui::DrawOutcome::Presented;
             }
 
             state.redraw_requested = true;

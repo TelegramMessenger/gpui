@@ -521,6 +521,7 @@ pub(crate) struct WaylandClientState {
     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
     // Surface to Window mapping
     windows: FxHashMap<ObjectId, WaylandWindowStatePtr>,
+    gpu_recovery: crate::linux::gpu_recovery::GpuRecovery,
     // Output to scale mapping
     outputs: FxHashMap<ObjectId, Output>,
     // Kept after each `done`, since outputs only resend the properties that
@@ -952,6 +953,27 @@ impl WaylandClientStatePtr {
         self.0
             .upgrade()
             .expect("The pointer should always be valid when dispatching in wayland")
+    }
+
+    pub(super) fn schedule_gpu_recovery(&self) {
+        let Some(client) = self.0.upgrade() else {
+            return;
+        };
+        let state = client.borrow();
+        self.arm_gpu_recovery(&state);
+    }
+
+    fn arm_gpu_recovery(&self, state: &WaylandClientState) {
+        let client = self.0.clone();
+        state.gpu_recovery.schedule(&state.loop_handle, move || {
+            let Some(client) = client.upgrade() else {
+                return;
+            };
+            let windows: Vec<_> = client.borrow().windows.values().cloned().collect();
+            for window in windows {
+                window.wake_gpu_recovery();
+            }
+        });
     }
 
     /// Reports that the outputs may have changed. The client state and
@@ -1639,6 +1661,7 @@ impl WaylandConnection {
             output_globals,
             wl_outputs,
             windows: FxHashMap::default(),
+            gpu_recovery: Default::default(),
             common,
             keyboard_layout: LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME),
             keymap_state: None,
@@ -1918,6 +1941,9 @@ impl WaylandConnection {
             target_output,
         )?;
 
+        if window.0.needs_gpu_recovery() {
+            WaylandClientStatePtr(Rc::downgrade(&self.0)).arm_gpu_recovery(&state);
+        }
         if window.0.toplevel().is_some() {
             state.consume_startup_activation_token(&window.0.surface());
         }

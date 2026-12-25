@@ -237,6 +237,7 @@ pub(crate) struct X11ClientState {
     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
     this: X11ClientStatePtr,
     pub(crate) loop_handle: LoopHandle<'static, ()>,
+    gpu_recovery: crate::linux::gpu_recovery::GpuRecovery,
     /// Long-lived sources this client registered on the loop, removed when its
     /// [`X11Connection`] drops.
     registrations: Vec<RegistrationToken>,
@@ -331,6 +332,32 @@ pub(crate) struct X11ClientState {
 pub(crate) struct X11ClientStatePtr(pub(super) Weak<RefCell<X11ClientState>>);
 
 impl X11ClientStatePtr {
+    pub(super) fn schedule_gpu_recovery(&self) {
+        let Some(client) = self.get_client() else {
+            return;
+        };
+        let state = client.0.borrow();
+        self.arm_gpu_recovery(&state);
+    }
+
+    fn arm_gpu_recovery(&self, state: &X11ClientState) {
+        let client = self.0.clone();
+        state.gpu_recovery.schedule(&state.loop_handle, move || {
+            let Some(client) = client.upgrade() else {
+                return;
+            };
+            let windows: Vec<_> = client
+                .borrow()
+                .windows
+                .values()
+                .map(|window| window.window.clone())
+                .collect();
+            for window in windows {
+                window.wake_gpu_recovery();
+            }
+        });
+    }
+
     pub(super) fn get_client(&self) -> Option<X11Client> {
         self.0.upgrade().map(X11Client)
     }
@@ -689,6 +716,7 @@ impl X11Connection {
             RefCell::new(X11ClientState {
                 this: X11ClientStatePtr(this.clone()),
                 registrations: Vec::new(),
+                gpu_recovery: Default::default(),
                 graphical_environment: GraphicalEnvironment {
                     activation_token: None,
                     ..environment.clone()
@@ -2716,6 +2744,9 @@ impl X11Client {
         };
 
         state.windows.insert(x_window, window_ref);
+        if window.0.needs_gpu_recovery() {
+            state.this.arm_gpu_recovery(&state);
+        }
         Ok(Box::new(window))
     }
 

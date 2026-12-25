@@ -1839,6 +1839,20 @@ impl X11WindowStatePtr {
         !state.children.is_empty()
     }
 
+    pub(super) fn needs_gpu_recovery(&self) -> bool {
+        self.state
+            .borrow()
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.device_lost())
+    }
+
+    pub(super) fn wake_gpu_recovery(&self) {
+        if self.needs_gpu_recovery() {
+            self.request_redraw();
+        }
+    }
+
     pub(crate) fn close(&self) {
         let state = self.state.borrow();
         let client = state.client.clone();
@@ -2887,11 +2901,11 @@ impl PlatformWindow for X11Window {
                 window_id: self.0.x_window,
                 visual_id: inner.visual_id,
             };
-            match renderer.recover(&raw_window) {
-                Ok(()) => {}
-                Err(err) => {
-                    log::warn!("GPU recovery failed, will retry on next frame: {err}");
-                }
+            if let Err(error) = renderer.recover(&raw_window) {
+                crate::linux::gpu_recovery::GpuRecovery::log_attempt_error(&error);
+                inner.redraw_requested = false;
+                inner.client.schedule_gpu_recovery();
+                return gpui::DrawOutcome::Presented;
             }
 
             inner.redraw_requested = true;

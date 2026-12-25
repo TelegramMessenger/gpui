@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use crate::WgpuContext;
+use crate::{DeviceErrorState, WgpuContext};
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(1024),
@@ -134,6 +134,7 @@ impl WgpuAtlasMemoryStats {
 }
 
 struct WgpuAtlasTextures {
+    device_errors: Option<Arc<DeviceErrorState>>,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     max_texture_size: u32,
@@ -174,8 +175,18 @@ impl WgpuAtlas {
         queue: Arc<wgpu::Queue>,
         color_texture_format: wgpu::TextureFormat,
     ) -> Self {
+        Self::new_with_errors(None, device, queue, color_texture_format)
+    }
+
+    fn new_with_errors(
+        device_errors: Option<Arc<DeviceErrorState>>,
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        color_texture_format: wgpu::TextureFormat,
+    ) -> Self {
         let max_texture_size = device.limits().max_texture_dimension_2d;
         let state = AtlasState::new(WgpuAtlasTextures {
+            device_errors,
             device,
             queue,
             max_texture_size,
@@ -208,7 +219,8 @@ impl WgpuAtlas {
     }
 
     pub fn from_context(context: &WgpuContext) -> Self {
-        Self::new(
+        Self::new_with_errors(
+            Some(context.errors().clone()),
             context.device.clone(),
             context.queue.clone(),
             context.color_texture_format(),
@@ -397,6 +409,7 @@ impl WgpuAtlas {
     /// The atlas will lazily recreate textures as needed on subsequent frames.
     pub fn handle_device_lost(&self, context: &WgpuContext) {
         self.state.borrow_mut().clear(|textures| {
+            textures.device_errors = Some(context.errors().clone());
             textures.device = context.device.clone();
             textures.queue = context.queue.clone();
             textures.max_texture_size = textures.device.limits().max_texture_dimension_2d;
@@ -418,6 +431,15 @@ impl WgpuAtlas {
             }
         });
     }
+
+    fn device_lost(&self) -> bool {
+        self.state
+            .borrow()
+            .backend
+            .device_errors
+            .as_ref()
+            .is_some_and(|errors| errors.device_lost())
+    }
 }
 
 impl PlatformAtlas for WgpuAtlas {
@@ -426,6 +448,9 @@ impl PlatformAtlas for WgpuAtlas {
         key: gpui::RenderSvgParams,
         build: &mut dyn FnMut() -> Result<Option<gpui::SvgAlphaMask>>,
     ) -> Result<Option<gpui::AtlasEntry>> {
+        if self.device_lost() {
+            return Ok(None);
+        }
         self.state.borrow_mut().get_or_insert_svg_with(key, build)
     }
 
@@ -438,10 +463,16 @@ impl PlatformAtlas for WgpuAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
+        if self.device_lost() {
+            return Ok(None);
+        }
         self.state.borrow_mut().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
+        if self.device_lost() {
+            return;
+        }
         #[cfg(not(target_family = "wasm"))]
         let reclaim_targets = {
             let mut state = self.state.borrow_mut();
@@ -468,6 +499,9 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+        if self.device_lost() {
+            return;
+        }
         #[cfg(not(target_family = "wasm"))]
         let reclaim_targets = {
             let mut state = self.state.borrow_mut();
