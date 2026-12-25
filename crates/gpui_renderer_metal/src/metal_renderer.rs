@@ -5,8 +5,8 @@ use block2::RcBlock;
 use gpui::BgraImage;
 use gpui::{
     AtlasTextureId, Bounds, ContentMask, DamageRect, DevicePixels, INITIAL_INSTANCE_BUFFER_SIZE,
-    InstanceBufferRetention, MAX_INSTANCE_BUFFER_SIZE, PaintSurface, PathScratch, PrimitiveBatch,
-    ScaledPixels, Scene, Size, clamp_scissor_bounds, damage_intersects_clipped,
+    InstanceBufferRetention, InstanceScratch, MAX_INSTANCE_BUFFER_SIZE, PaintSurface, PathScratch,
+    PrimitiveBatch, ScaledPixels, Scene, Size, clamp_scissor_bounds, damage_intersects_clipped,
     for_each_visible_path_tile_run, for_each_visible_run, quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
@@ -249,7 +249,7 @@ pub struct MetalRenderer {
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     has_cached_surfaces: bool,
     drawable_damage: Vec<(usize, Option<Bounds<DevicePixels>>)>,
-    partial_instance_scratch: PartialInstanceScratch,
+    partial_instance_scratch: InstanceScratch,
     path_scratch: PathScratch,
     last_drawable_size: Option<Size<DevicePixels>>,
     /// Offscreen render target reused across `render_scene` calls when
@@ -399,7 +399,7 @@ impl MetalRenderer {
             core_video_texture_cache,
             has_cached_surfaces: false,
             drawable_damage: Vec::new(),
-            partial_instance_scratch: PartialInstanceScratch::default(),
+            partial_instance_scratch: InstanceScratch::default(),
             path_scratch: PathScratch::default(),
             last_drawable_size: None,
             #[cfg(any(test, feature = "headless-renderer"))]
@@ -1193,7 +1193,7 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
         damage: Option<Bounds<DevicePixels>>,
-        scratch: &mut PartialInstanceScratch,
+        scratch: &mut InstanceScratch,
     ) -> Result<()> {
         let alpha = if self.opaque { 1. } else { 0. };
         let clear_color = MTLClearColor {
@@ -1223,7 +1223,7 @@ impl MetalRenderer {
         });
         let damage_rect = scissor_bounds.map(DamageRect::from_device_bounds);
         self.pipelines.prepare(scene, scissor.is_some())?;
-        let (instance_bindings, prepared) =
+        let (instance_bindings, quad_count) =
             write_instances(scene, writer, scratch, &mut self.path_scratch, damage_rect)
                 .with_context(|| format!("writing instance data: {}", scene.summary()))?;
         let depth_texture = self.depth_texture_matching(texture)?;
@@ -1254,7 +1254,7 @@ impl MetalRenderer {
                 );
             }
         }
-        let quad_count = prepared.quads.len();
+        let compacted = scratch.active;
         let depth_scale = quad_depth_scale(quad_count);
         set_global_inputs(&command_encoder, &viewport_size, &depth_scale);
 
@@ -1266,7 +1266,7 @@ impl MetalRenderer {
                 let original = scene
                     .quads
                     .partition_point(|quad| quad.order <= custom.order);
-                prepared.quads.compact_range(0..original).end
+                scratch.compact_quad_range(0..original).end
             });
         let mut painted = backdrops.next().unwrap_or(quad_count);
         self.draw_opaque_quads(0..painted, quad_count, &instance_bindings, &command_encoder);
@@ -1301,11 +1301,11 @@ impl MetalRenderer {
                     self.pipelines.shadows_pipeline_state.state(),
                     &instance_bindings.shadows,
                     ShadowInputIndex::Shadows as usize,
-                    prepared.shadows.compact_range(range),
+                    scratch.shadows.range_if(compacted, range),
                     &command_encoder,
                 ),
                 PrimitiveBatch::Quads(range) => {
-                    let range = prepared.quads.compact_range(range);
+                    let range = scratch.compact_quad_range(range);
                     quad_cursor += range.len() as u32;
                     self.draw_instances(
                         self.pipelines.quads_pipeline_state.state(),
@@ -1328,21 +1328,21 @@ impl MetalRenderer {
                     self.pipelines.underlines_pipeline_state.state(),
                     &instance_bindings.underlines,
                     UnderlineInputIndex::Underlines as usize,
-                    prepared.underlines.compact_range(range),
+                    scratch.underlines.range_if(compacted, range),
                     &command_encoder,
                 ),
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => self.draw_sprites(
                     self.pipelines.monochrome_sprites_pipeline_state.state(),
                     &instance_bindings.monochrome_sprites,
                     texture_id,
-                    prepared.monochrome_sprites.compact_range(range),
+                    scratch.monochrome_sprites.range_if(compacted, range),
                     &command_encoder,
                 ),
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => self.draw_sprites(
                     self.pipelines.polychrome_sprites_pipeline_state.state(),
                     &instance_bindings.polychrome_sprites,
                     texture_id,
-                    prepared.polychrome_sprites.compact_range(range),
+                    scratch.polychrome_sprites.range_if(compacted, range),
                     &command_encoder,
                 ),
                 PrimitiveBatch::Customs(range) => {
@@ -2076,184 +2076,30 @@ fn new_core_video_texture_cache(
     Ok(unsafe { CFRetained::from_raw(cache) })
 }
 
-enum PreparedSlice<'a, T> {
-    Original(&'a [T]),
-    Contiguous {
-        items: &'a [T],
-        start: usize,
-    },
-    Filtered {
-        items: &'a [T],
-        offsets: &'a [usize],
-    },
-}
-
-impl<T> PreparedSlice<'_, T> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Original(items) | Self::Contiguous { items, .. } => items.len(),
-            Self::Filtered { offsets, .. } => offsets[offsets.len() - 1],
-        }
-    }
-
-    fn compact_range(&self, range: Range<usize>) -> Range<usize> {
-        match self {
-            Self::Original(_) => range,
-            Self::Contiguous { items, start } => {
-                let local = |i: usize| i.saturating_sub(*start).min(items.len());
-                local(range.start)..local(range.end)
-            }
-            Self::Filtered { offsets, .. } => offsets[range.start]..offsets[range.end],
-        }
-    }
-
-    fn upload(&self, writer: &mut InstanceBufferWriter) -> Result<InstanceBinding>
-    where
-        T: Copy,
-    {
-        match self {
-            Self::Original(items) | Self::Contiguous { items, .. } => writer.write(items),
-            Self::Filtered { items, offsets } => {
-                let (binding, destination) = writer.allocate::<T>(self.len())?;
-                for (item, step) in items.iter().zip(offsets.windows(2)) {
-                    if step[0] != step[1] {
-                        destination[step[0]].write(*item);
-                    }
-                }
-                Ok(binding)
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct PartialInstanceScratch {
-    quad_offsets: Vec<usize>,
-    shadow_offsets: Vec<usize>,
-    underline_offsets: Vec<usize>,
-    monochrome_offsets: Vec<usize>,
-    polychrome_offsets: Vec<usize>,
-}
-
-impl PartialInstanceScratch {
-    fn release(&mut self) {
-        self.quad_offsets = Vec::new();
-        self.shadow_offsets = Vec::new();
-        self.underline_offsets = Vec::new();
-        self.monochrome_offsets = Vec::new();
-        self.polychrome_offsets = Vec::new();
-    }
-}
-
-fn prepare_slice<'a, T>(
-    items: &'a [T],
-    rect: DamageRect,
-    offsets: &'a mut Vec<usize>,
-    mut visible: impl FnMut(&T, DamageRect) -> bool,
-) -> PreparedSlice<'a, T> {
-    offsets.clear();
-    let mut start = 0;
-    let mut count = 0;
-    for (index, item) in items.iter().enumerate() {
-        if visible(item, rect) {
-            if count == 0 {
-                start = index;
-            } else if offsets.is_empty() && index != start + count {
-                offsets.reserve(items.len() + 1);
-                offsets.resize(start + 1, 0);
-                offsets.extend(1..=count);
-                offsets.resize(index + 1, count);
-            }
-            count += 1;
-        }
-        if !offsets.is_empty() {
-            offsets.push(count);
-        }
-    }
-    if offsets.is_empty() {
-        PreparedSlice::Contiguous {
-            items: &items[start..start + count],
-            start,
-        }
-    } else {
-        PreparedSlice::Filtered { items, offsets }
-    }
-}
-
-struct PreparedInstances<'a> {
-    quads: PreparedSlice<'a, gpui::Quad>,
-    shadows: PreparedSlice<'a, gpui::Shadow>,
-    underlines: PreparedSlice<'a, gpui::Underline>,
-    monochrome_sprites: PreparedSlice<'a, gpui::MonochromeSprite>,
-    polychrome_sprites: PreparedSlice<'a, gpui::PolychromeSprite>,
-}
-
-fn write_instances<'a>(
-    scene: &'a Scene,
+fn write_instances(
+    scene: &Scene,
     writer: &mut InstanceBufferWriter,
-    scratch: &'a mut PartialInstanceScratch,
+    scratch: &mut InstanceScratch,
     paths: &mut PathScratch,
     damage: Option<DamageRect>,
-) -> Result<(InstanceBindings, PreparedInstances<'a>)> {
-    let prepared = if let Some(rect) = damage {
-        PreparedInstances {
-            quads: prepare_slice(
-                &scene.quads,
-                rect,
-                &mut scratch.quad_offsets,
-                |quad, rect| rect.intersects_clipped(quad.bounds, &quad.content_mask),
-            ),
-            shadows: prepare_slice(
-                &scene.shadows,
-                rect,
-                &mut scratch.shadow_offsets,
-                |shadow, rect| rect.intersects_clipped(shadow.bounds, &shadow.content_mask),
-            ),
-            underlines: prepare_slice(
-                &scene.underlines,
-                rect,
-                &mut scratch.underline_offsets,
-                |underline, rect| {
-                    rect.intersects_clipped(underline.bounds, &underline.content_mask)
-                },
-            ),
-            monochrome_sprites: prepare_slice(
-                &scene.monochrome_sprites,
-                rect,
-                &mut scratch.monochrome_offsets,
-                |sprite, rect| {
-                    rect.intersects_clipped(
-                        sprite.transformation.transform_bounds(sprite.bounds),
-                        &sprite.content_mask,
-                    )
-                },
-            ),
-            polychrome_sprites: prepare_slice(
-                &scene.polychrome_sprites,
-                rect,
-                &mut scratch.polychrome_offsets,
-                |sprite, rect| rect.intersects_clipped(sprite.bounds, &sprite.content_mask),
-            ),
-        }
+) -> Result<(InstanceBindings, usize)> {
+    if let Some(rect) = damage {
+        scratch.prepare(scene, &[rect], true);
     } else {
-        PreparedInstances {
-            quads: PreparedSlice::Original(&scene.quads),
-            shadows: PreparedSlice::Original(&scene.shadows),
-            underlines: PreparedSlice::Original(&scene.underlines),
-            monochrome_sprites: PreparedSlice::Original(&scene.monochrome_sprites),
-            polychrome_sprites: PreparedSlice::Original(&scene.polychrome_sprites),
-        }
-    };
+        scratch.deactivate();
+    }
+    let slices = scratch.slices(scene);
+    let quad_count = slices.quads.len();
     paths.prepare(&scene.paths, damage.as_slice());
     let bindings = InstanceBindings {
-        quads: prepared.quads.upload(writer)?,
+        quads: writer.write(slices.quads)?,
         path_tiles: writer.write(&paths.tiles)?,
         path_curves: writer.write(&paths.curves)?,
         path_paints: writer.write(&paths.paints)?,
-        shadows: prepared.shadows.upload(writer)?,
-        underlines: prepared.underlines.upload(writer)?,
-        monochrome_sprites: prepared.monochrome_sprites.upload(writer)?,
-        polychrome_sprites: prepared.polychrome_sprites.upload(writer)?,
+        shadows: writer.write(slices.shadows)?,
+        underlines: writer.write(slices.underlines)?,
+        monochrome_sprites: writer.write(slices.monochrome_sprites)?,
+        polychrome_sprites: writer.write(slices.polychrome_sprites)?,
         surfaces: writer.write_iter(scene.surfaces.iter().map(|surface| SurfaceBounds {
             bounds: surface.bounds,
             content_mask: surface.content_mask,
@@ -2266,7 +2112,8 @@ fn write_instances<'a>(
         }))?,
     };
     paths.finish_frame();
-    Ok((bindings, prepared))
+    scratch.finish_frame();
+    Ok((bindings, quad_count))
 }
 
 struct InstanceBatch {
@@ -3949,24 +3796,22 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
     #[test]
     fn one_visible_run_uploads_from_the_scene_without_offsets() {
         let source = [0, 1, 2, 3, 4, 5];
-        let mut offsets = Vec::new();
+        let mut compacted = gpui::CompactedInstances::default();
         let rect = DamageRect::from_device_bounds(Bounds::new(
             gpui::point(DevicePixels(0), DevicePixels(0)),
             size(DevicePixels(8), DevicePixels(8)),
         ));
-        let selected = prepare_slice(&source, rect, &mut offsets, |&i, _| (2..5).contains(&i));
-        let PreparedSlice::Contiguous { items, start } = selected else {
-            panic!("expected a slice of the scene")
-        };
-        assert_eq!(start, 2);
+        compacted.prepare(&source, &[rect], |&i, _| (2..5).contains(&i));
+        let items = compacted.items_or(&source);
         assert!(std::ptr::eq(items, &source[2..5]));
-        assert_eq!(offsets.capacity(), 0);
+        assert_eq!(compacted.capacities(), (0, 0));
+        assert_eq!(compacted.compact_range(2..5), 0..3);
     }
 
     #[test]
     fn partial_uploads_preserve_every_batch_boundary() {
         let source = [0, 1, 2, 3, 4, 5, 6, 7];
-        let mut offsets = Vec::new();
+        let mut compacted = gpui::CompactedInstances::default();
         let rect = DamageRect::from_device_bounds(Bounds::new(
             gpui::point(DevicePixels(0), DevicePixels(0)),
             size(DevicePixels(8), DevicePixels(8)),
@@ -3975,19 +3820,60 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             let source = &source[..len];
             for mask in 0..(1_u32 << len) {
                 let visible = |&i: &u32| mask & (1_u32 << i) != 0;
-                let prepared = prepare_slice(source, rect, &mut offsets, |item, _| visible(item));
+                compacted.prepare(source, &[rect], |item, _| visible(item));
                 let expected = |end: usize| source[..end].iter().copied().filter(visible).count();
-                assert_eq!(prepared.len(), expected(len));
+                assert_eq!(compacted.items_or(source).len(), expected(len));
                 for start in 0..=len {
                     for end in start..=len {
                         assert_eq!(
-                            prepared.compact_range(start..end),
+                            compacted.compact_range(start..end),
                             expected(start)..expected(end)
                         );
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn partial_instance_scratch_shrinks_after_sustained_full_redraws() -> Result<()> {
+        let viewport = size(DevicePixels(256), DevicePixels(256));
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let mut scene = Scene::default();
+        let mask = gpui::ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+                size: size(ScaledPixels(256.), ScaledPixels(256.)),
+            },
+        };
+        for i in 0..2048 {
+            let x = if i % 2 == 0 { 2. } else { 200. };
+            scene.insert_primitive(gpui::Quad {
+                bounds: Bounds {
+                    origin: gpui::point(ScaledPixels(x), ScaledPixels((i % 64) as f32 * 4.)),
+                    size: size(ScaledPixels(8.), ScaledPixels(4.)),
+                },
+                content_mask: mask,
+                background: gpui::blue().into(),
+                ..Default::default()
+            });
+        }
+        scene.finish();
+        let left = Some(Bounds::new(
+            gpui::point(DevicePixels(0), DevicePixels(0)),
+            size(DevicePixels(32), DevicePixels(256)),
+        ));
+        renderer.render_scene_damaged(&scene, viewport, None)?;
+        renderer.render_scene_damaged(&scene, viewport, left)?;
+        let peak = renderer.partial_instance_scratch.quads.capacities();
+        assert!(peak.0 >= 1024 && peak.1 > 0);
+        for _ in 1..gpui::SHRINK_FRAMES {
+            renderer.render_scene_damaged(&scene, viewport, None)?;
+        }
+        assert_eq!(renderer.partial_instance_scratch.quads.capacities(), peak);
+        renderer.render_scene_damaged(&scene, viewport, None)?;
+        assert_eq!(renderer.partial_instance_scratch.quads.capacities(), (0, 0));
+        Ok(())
     }
 
     #[test]

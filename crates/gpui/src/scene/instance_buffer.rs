@@ -2,8 +2,9 @@
 //! the Metal, WGPU, and D3D11 renderers.
 
 use crate::{
-    BufferRetention, DamageRect, MAX_DAMAGE_REGIONS, PaintedPath, PathCurve, PathPaint, PathTile,
-    SHRINK_FRAMES, buffer_retention::SHRINK_DIVISOR, damage_intersects_clipped,
+    BufferRetention, DamageRect, MAX_DAMAGE_REGIONS, MonochromeSprite, PaintedPath, PathCurve,
+    PathPaint, PathTile, PolychromeSprite, Quad, SHRINK_FRAMES, Scene, Shadow, SubpixelSprite,
+    Underline, buffer_retention::SHRINK_DIVISOR, damage_intersects_clipped,
 };
 use anyhow::{Result, ensure};
 use smallvec::SmallVec;
@@ -284,6 +285,331 @@ pub fn for_each_visible_path_tile_run(
     cursor
 }
 
+#[derive(Clone, Copy)]
+struct InstanceBlock {
+    before: usize,
+    mask: u64,
+}
+
+/// Bitmask-indexed partial-redraw compaction for a single primitive array.
+pub struct CompactedInstances<T> {
+    items: Vec<T>,
+    blocks: Vec<InstanceBlock>,
+    first: Range<usize>,
+    tail_start: usize,
+    retention: ScratchRetention<2>,
+}
+
+impl<T> Default for CompactedInstances<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            blocks: Vec::new(),
+            first: 0..0,
+            tail_start: 0,
+            retention: ScratchRetention::default(),
+        }
+    }
+}
+
+impl<T: Copy> CompactedInstances<T> {
+    const BLOCK_SIZE: usize = u64::BITS as usize;
+
+    /// Selects elements of `source` visible in any of `regions`.
+    pub fn prepare(
+        &mut self,
+        source: &[T],
+        regions: &[DamageRect],
+        mut visible: impl FnMut(&T, DamageRect) -> bool,
+    ) {
+        self.items.clear();
+        self.blocks.clear();
+        self.first = 0..0;
+        self.tail_start = 0;
+        match regions {
+            [] => {}
+            &[region] => self.collect_visible(source, |item| visible(item, region)),
+            _ => self.collect_visible(source, |item| {
+                regions.iter().any(|&region| visible(item, region))
+            }),
+        }
+    }
+
+    fn collect_visible(&mut self, source: &[T], mut visible: impl FnMut(&T) -> bool) {
+        let mut run = 0..0;
+        for (index, item) in source.iter().enumerate() {
+            if !visible(item) {
+                continue;
+            }
+            if index != run.end {
+                if !run.is_empty() {
+                    self.items.extend_from_slice(&source[run.clone()]);
+                    self.items.push(*item);
+                    self.tail_start = index + 1;
+                    self.collect_tail(&source[self.tail_start..], visible);
+                    break;
+                }
+                run.start = index;
+            }
+            run.end = index + 1;
+        }
+        self.first = run;
+    }
+
+    fn collect_tail(&mut self, source: &[T], mut visible: impl FnMut(&T) -> bool) {
+        for (index, group) in source.chunks(Self::BLOCK_SIZE).enumerate() {
+            let before = self.items.len();
+            let mut mask = 0;
+            for (bit, item) in group.iter().enumerate() {
+                if visible(item) {
+                    mask |= 1_u64 << bit;
+                    self.items.push(*item);
+                }
+            }
+            if mask != 0 {
+                self.blocks.resize(index, InstanceBlock { before, mask: 0 });
+                self.blocks.push(InstanceBlock { before, mask });
+            }
+        }
+    }
+
+    /// Updates low-usage retention state and shrinks backing vectors after [`SHRINK_FRAMES`]
+    /// low-usage frames, clearing first when `active` is `false`.
+    pub fn finish_frame(&mut self, active: bool) {
+        if !active {
+            self.items.clear();
+            self.blocks.clear();
+        }
+        let allocated = self.items.capacity() * size_of::<T>()
+            + self.blocks.capacity() * size_of::<InstanceBlock>();
+        let used =
+            self.items.len() * size_of::<T>() + self.blocks.len() * size_of::<InstanceBlock>();
+        if let Some([items, blocks]) =
+            self.retention
+                .finish_frame(allocated, used, [self.items.len(), self.blocks.len()])
+        {
+            self.items.shrink_to(items);
+            self.blocks.shrink_to(blocks);
+        }
+    }
+
+    /// Returns the compacted slice or the borrowed contiguous subslice of `source`.
+    pub fn items_or<'a>(&'a self, source: &'a [T]) -> &'a [T] {
+        if self.items.is_empty() {
+            &source[self.first.clone()]
+        } else {
+            &self.items
+        }
+    }
+
+    /// Maps an original `source` index `range` into the compacted slice from [`Self::items_or`].
+    pub fn compact_range(&self, range: Range<usize>) -> Range<usize> {
+        let offset = |index: usize| {
+            if self.items.is_empty() || index < self.tail_start {
+                return index.saturating_sub(self.first.start).min(self.first.len());
+            }
+            let index = index - self.tail_start;
+            let Some(block) = self.blocks.get(index / Self::BLOCK_SIZE) else {
+                return self.items.len();
+            };
+            let bit = index % Self::BLOCK_SIZE;
+            match block.mask {
+                0 => block.before,
+                u64::MAX => block.before + bit,
+                mask => block.before + (mask & ((1_u64 << bit) - 1)).count_ones() as usize,
+            }
+        };
+        offset(range.start)..offset(range.end)
+    }
+
+    /// Maps `range` through [`Self::compact_range`] when `active`, or returns `range` unchanged.
+    pub fn range_if(&self, active: bool, range: Range<usize>) -> Range<usize> {
+        if active {
+            self.compact_range(range)
+        } else {
+            range
+        }
+    }
+
+    /// Returns the uploaded slice and mapped `range` for compacted (`active`) or full-scene draws.
+    pub fn slice_and_range<'a>(
+        &'a self,
+        active: bool,
+        source: &'a [T],
+        range: Range<usize>,
+    ) -> (&'a [T], Range<usize>) {
+        if active {
+            (self.items_or(source), self.compact_range(range))
+        } else {
+            (source, range)
+        }
+    }
+
+    /// Returns `(items_capacity, blocks_capacity)` for memory diagnostics and tests.
+    pub fn capacities(&self) -> (usize, usize) {
+        (self.items.capacity(), self.blocks.capacity())
+    }
+}
+
+/// Borrowed slices of every GPU primitive array for one frame upload.
+pub struct InstanceSlices<'a> {
+    /// Quads to upload (full, trimmed starting at `quad_base`, or compacted).
+    pub quads: &'a [Quad],
+    /// Starting source index of `quads[0]` when trimmed rather than compacted.
+    pub quad_base: usize,
+    /// Shadows to upload.
+    pub shadows: &'a [Shadow],
+    /// Underlines to upload.
+    pub underlines: &'a [Underline],
+    /// Monochrome sprites to upload.
+    pub monochrome_sprites: &'a [MonochromeSprite],
+    /// Subpixel sprites to upload.
+    pub subpixel_sprites: &'a [SubpixelSprite],
+    /// Polychrome sprites to upload.
+    pub polychrome_sprites: &'a [PolychromeSprite],
+}
+
+impl<'a> InstanceSlices<'a> {
+    /// Borrows all primitive slices directly from `scene`.
+    pub fn from_scene(scene: &'a Scene) -> Self {
+        Self {
+            quads: &scene.quads,
+            quad_base: 0,
+            shadows: &scene.shadows,
+            underlines: &scene.underlines,
+            monochrome_sprites: &scene.monochrome_sprites,
+            subpixel_sprites: &scene.subpixel_sprites,
+            polychrome_sprites: &scene.polychrome_sprites,
+        }
+    }
+}
+
+/// Reusable partial-redraw compaction buffers for a scene's primitive arrays.
+#[derive(Default)]
+pub struct InstanceScratch {
+    /// Whether the current frame uses compacted partial-redraw buffers.
+    pub active: bool,
+    compacted_quads: bool,
+    quad_range: Range<usize>,
+    /// Compacted quads (when prepared with `compact_quads = true`).
+    pub quads: CompactedInstances<Quad>,
+    /// Compacted shadows.
+    pub shadows: CompactedInstances<Shadow>,
+    /// Compacted underlines.
+    pub underlines: CompactedInstances<Underline>,
+    /// Compacted monochrome sprites.
+    pub monochrome_sprites: CompactedInstances<MonochromeSprite>,
+    /// Compacted subpixel sprites.
+    pub subpixel_sprites: CompactedInstances<SubpixelSprite>,
+    /// Compacted polychrome sprites.
+    pub polychrome_sprites: CompactedInstances<PolychromeSprite>,
+}
+
+impl InstanceScratch {
+    /// Compacts visible primitives for `regions`. When `compact_quads` is `true`, quads are
+    /// compacted like other primitives; otherwise single-region draws trim quads to their outer
+    /// visible span.
+    pub fn prepare(&mut self, scene: &Scene, regions: &[DamageRect], compact_quads: bool) {
+        self.active = true;
+        self.compacted_quads = compact_quads;
+        if compact_quads {
+            self.quads.prepare(&scene.quads, regions, |quad, region| {
+                region.intersects_clipped(quad.bounds, &quad.content_mask)
+            });
+        } else {
+            self.quad_range = match regions {
+                [region] => {
+                    let mut visible = scene.quads.iter().enumerate().filter(|(_, quad)| {
+                        region.intersects_clipped(quad.bounds, &quad.content_mask)
+                    });
+                    match visible.next() {
+                        Some((first, _)) => {
+                            let last = visible.next_back().map_or(first, |(index, _)| index);
+                            first..last + 1
+                        }
+                        None => 0..0,
+                    }
+                }
+                _ => 0..scene.quads.len(),
+            };
+        }
+        self.shadows
+            .prepare(&scene.shadows, regions, |shadow, region| {
+                region.intersects_clipped(shadow.bounds, &shadow.content_mask)
+            });
+        self.underlines
+            .prepare(&scene.underlines, regions, |underline, region| {
+                region.intersects_clipped(underline.bounds, &underline.content_mask)
+            });
+        self.monochrome_sprites
+            .prepare(&scene.monochrome_sprites, regions, |sprite, region| {
+                region.intersects_clipped(
+                    sprite.transformation.transform_bounds(sprite.bounds),
+                    &sprite.content_mask,
+                )
+            });
+        self.subpixel_sprites
+            .prepare(&scene.subpixel_sprites, regions, |sprite, region| {
+                region.intersects_clipped(
+                    sprite.transformation.transform_bounds(sprite.bounds),
+                    &sprite.content_mask,
+                )
+            });
+        self.polychrome_sprites
+            .prepare(&scene.polychrome_sprites, regions, |sprite, region| {
+                region.intersects_clipped(sprite.bounds, &sprite.content_mask)
+            });
+    }
+
+    /// Marks the current frame as an uncompacted full-scene draw.
+    pub fn deactivate(&mut self) {
+        self.active = false;
+        self.compacted_quads = false;
+    }
+
+    /// Returns the primitive slices to upload for `scene`.
+    pub fn slices<'a>(&'a self, scene: &'a Scene) -> InstanceSlices<'a> {
+        if !self.active {
+            return InstanceSlices::from_scene(scene);
+        }
+        let (quads, quad_base) = if self.compacted_quads {
+            (self.quads.items_or(&scene.quads), 0)
+        } else {
+            (&scene.quads[self.quad_range.clone()], self.quad_range.start)
+        };
+        InstanceSlices {
+            quads,
+            quad_base,
+            shadows: self.shadows.items_or(&scene.shadows),
+            underlines: self.underlines.items_or(&scene.underlines),
+            monochrome_sprites: self.monochrome_sprites.items_or(&scene.monochrome_sprites),
+            subpixel_sprites: self.subpixel_sprites.items_or(&scene.subpixel_sprites),
+            polychrome_sprites: self.polychrome_sprites.items_or(&scene.polychrome_sprites),
+        }
+    }
+
+    /// Maps a quad batch `range` when quads were compacted, or returns `range` unchanged.
+    pub fn compact_quad_range(&self, range: Range<usize>) -> Range<usize> {
+        self.quads
+            .range_if(self.active && self.compacted_quads, range)
+    }
+
+    /// Updates low-usage retention state across all primitive scratch buffers.
+    pub fn finish_frame(&mut self) {
+        self.quads.finish_frame(self.active && self.compacted_quads);
+        self.shadows.finish_frame(self.active);
+        self.underlines.finish_frame(self.active);
+        self.monochrome_sprites.finish_frame(self.active);
+        self.subpixel_sprites.finish_frame(self.active);
+        self.polychrome_sprites.finish_frame(self.active);
+    }
+
+    /// Releases all backing scratch allocations immediately.
+    pub fn release(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +859,235 @@ mod tests {
             Scene::default().summary(),
             "0 paths, 0 shadows, 0 quads, 0 underlines, 0 mono, 0 subpixel, 0 poly, 0 surfaces"
         );
+    }
+
+    #[test]
+    fn compacted_instances_borrows_contiguous_and_tracks_block_boundaries() {
+        let source: Vec<usize> = (0..260).collect();
+        let left = DamageRect::from_scissor((0, 0, 8, 8));
+        let right = DamageRect::from_scissor((20, 0, 8, 8));
+        let mut compacted = CompactedInstances::default();
+
+        // Single contiguous run borrows from `source` with zero heap allocations.
+        compacted.prepare(&source, &[left], |&i, _| (10..20).contains(&i));
+        let slice = compacted.items_or(&source);
+        assert!(std::ptr::eq(slice, &source[10..20]));
+        assert_eq!(compacted.capacities(), (0, 0));
+        assert_eq!(compacted.compact_range(0..10), 0..0);
+        assert_eq!(compacted.compact_range(5..15), 0..5);
+        assert_eq!(compacted.compact_range(15..30), 5..10);
+        assert_eq!(compacted.range_if(false, 5..15), 5..15);
+        assert_eq!(compacted.range_if(true, 5..15), 0..5);
+        assert_eq!(
+            compacted.slice_and_range(false, &source, 5..15).0.len(),
+            260
+        );
+        assert_eq!(
+            compacted.slice_and_range(true, &source, 5..15),
+            (&source[10..20], 0..5)
+        );
+
+        // Disjoint runs across multiple 64-item blocks (including full all-ones and empty blocks).
+        let is_vis = |&i: &usize, region: DamageRect| {
+            if region == left {
+                matches!(i, 0 | 2 | 130..=193 | 257)
+            } else {
+                matches!(i, 2 | 258 | 259)
+            }
+        };
+        compacted.prepare(&source, &[left, right], is_vis);
+        let expected: Vec<usize> = source
+            .iter()
+            .copied()
+            .filter(|i| is_vis(i, left) || is_vis(i, right))
+            .collect();
+        assert_eq!(compacted.items_or(&source), expected);
+        for end in [0, 1, 2, 3, 64, 130, 160, 194, 256, 258, 260] {
+            for start in [0, 1, 2, 65, 130, 194, 257] {
+                if start <= end {
+                    let before = |x| expected.partition_point(|v| *v < x);
+                    assert_eq!(
+                        compacted.compact_range(start..end),
+                        before(start)..before(end)
+                    );
+                }
+            }
+        }
+
+        // Empty region list selects nothing.
+        compacted.prepare(&source, &[], |_, _| unreachable!());
+        assert!(compacted.items_or(&source).is_empty());
+        assert_eq!(compacted.compact_range(0..source.len()), 0..0);
+    }
+
+    #[test]
+    fn instance_scratch_handles_trimmed_compacted_and_shrinking_frames() {
+        let full_mask = ContentMask {
+            bounds: Bounds {
+                origin: point(0.0.into(), 0.0.into()),
+                size: size(1000.0.into(), 1000.0.into()),
+            },
+        };
+        let clipped_mask = ContentMask {
+            bounds: Bounds {
+                origin: point(300.0.into(), 0.0.into()),
+                size: size(100.0.into(), 100.0.into()),
+            },
+        };
+        let rect = |x: f32| Bounds {
+            origin: point(x.into(), 0.0.into()),
+            size: size(8.0.into(), 8.0.into()),
+        };
+        let shift_left = crate::TransformationMatrix {
+            rotation_scale: [[1.0, 0.0], [0.0, 1.0]],
+            translation: [-495.0, 0.0],
+        };
+        let mut scene = Scene::default();
+        for i in 0..4096 {
+            let x = if i % 2 == 0 { 2.0 } else { 400.0 };
+            scene.quads.push(Quad {
+                bounds: rect(x),
+                content_mask: full_mask,
+                ..Default::default()
+            });
+        }
+        let make_shadow = |x: f32, content_mask| Shadow {
+            order: 0,
+            blur_radius: 0.0.into(),
+            bounds: rect(x),
+            corner_radii: Default::default(),
+            content_mask,
+            color: Default::default(),
+            shape_bounds: rect(x),
+            shape_corner_radii: Default::default(),
+            inset: false.into(),
+            corner_curve: Default::default(),
+            pad: 0,
+        };
+        let make_underline = |x: f32| Underline {
+            order: 0,
+            wave_thickness: 1.0.into(),
+            bounds: rect(x),
+            content_mask: full_mask,
+            color: Default::default(),
+            thickness: 1.0.into(),
+            wavy: false.into(),
+        };
+        let tile = crate::AtlasTile {
+            texture_id: crate::AtlasTextureId {
+                index: 0,
+                kind: crate::AtlasTextureKind::Monochrome,
+            },
+            tile_id: crate::TileId(0),
+            padding: 0,
+            bounds: Bounds::default(),
+        };
+        let make_mono = |transformation| MonochromeSprite {
+            order: 0,
+            animation: Default::default(),
+            tile,
+            bounds: rect(500.0),
+            content_mask: full_mask,
+            color: Default::default(),
+            transformation,
+        };
+        let make_subpixel = |transformation| SubpixelSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            bounds: rect(500.0),
+            content_mask: full_mask,
+            color: Default::default(),
+            transformation,
+        };
+        let make_poly = |x: f32| PolychromeSprite {
+            order: 0,
+            corner_curve: Default::default(),
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds: rect(x),
+            content_mask: full_mask,
+            corner_radii: Default::default(),
+        };
+        scene
+            .shadows
+            .extend([make_shadow(2.0, full_mask), make_shadow(2.0, clipped_mask)]);
+        scene
+            .underlines
+            .extend([make_underline(400.0), make_underline(2.0)]);
+        scene.monochrome_sprites.extend([
+            make_mono(shift_left),
+            make_mono(crate::TransformationMatrix::unit()),
+        ]);
+        scene.subpixel_sprites.extend([
+            make_subpixel(shift_left),
+            make_subpixel(crate::TransformationMatrix::unit()),
+        ]);
+        scene
+            .polychrome_sprites
+            .extend([make_poly(400.0), make_poly(2.0)]);
+
+        let left = DamageRect::from_scissor((0, 0, 20, 20));
+        let right = DamageRect::from_scissor((390, 0, 20, 20));
+        let empty = DamageRect::from_scissor((800, 0, 20, 20));
+
+        // Trimmed-quads mode: single region trims outer visible span (including non-zero quad_base
+        // and empty span), multi-region keeps all quads, and all 5 non-quad kinds filter accurately.
+        let mut scratch = InstanceScratch::default();
+        scratch.prepare(&scene, &[left], false);
+        assert!(scratch.active);
+        let slices = scratch.slices(&scene);
+        assert_eq!(slices.quad_base, 0);
+        assert_eq!(slices.quads.len(), 4095);
+        assert_eq!(slices.shadows.len(), 1);
+        assert_eq!(slices.underlines.len(), 1);
+        assert_eq!(slices.monochrome_sprites.len(), 1);
+        assert_eq!(slices.subpixel_sprites.len(), 1);
+        assert_eq!(slices.polychrome_sprites.len(), 1);
+        assert_eq!(scratch.compact_quad_range(10..20), 10..20);
+
+        scratch.prepare(&scene, &[right], false);
+        let slices = scratch.slices(&scene);
+        assert_eq!(slices.quad_base, 1);
+        assert_eq!(slices.quads.len(), 4095);
+
+        scratch.prepare(&scene, &[empty], false);
+        let slices = scratch.slices(&scene);
+        assert_eq!(slices.quad_base, 0);
+        assert!(slices.quads.is_empty());
+
+        scratch.prepare(&scene, &[left, right], false);
+        assert_eq!(scratch.slices(&scene).quads.len(), 4096);
+
+        // Compacted-quads mode drops invisible quads and remaps ranges.
+        scratch.prepare(&scene, &[left], true);
+        let slices = scratch.slices(&scene);
+        assert_eq!(slices.quad_base, 0);
+        assert_eq!(slices.quads.len(), 2048);
+        assert_eq!(slices.subpixel_sprites.len(), 1);
+        assert_eq!(scratch.compact_quad_range(0..10), 0..5);
+        let peak = scratch.quads.capacities();
+        assert!(peak.0 >= 2048 && peak.1 > 0);
+
+        // Deactivating restores full slices and releases scratch after `SHRINK_FRAMES`.
+        scratch.deactivate();
+        assert!(!scratch.active);
+        assert_eq!(scratch.slices(&scene).quads.len(), 4096);
+        assert_eq!(scratch.compact_quad_range(0..10), 0..10);
+        for _ in 1..SHRINK_FRAMES {
+            scratch.finish_frame();
+        }
+        assert_eq!(scratch.quads.capacities(), peak);
+        scratch.finish_frame();
+        assert_eq!(scratch.quads.capacities(), (0, 0));
+
+        // Explicit `release` frees retained capacity immediately.
+        scratch.prepare(&scene, &[left], true);
+        assert!(scratch.quads.capacities().0 >= 2048);
+        scratch.release();
+        assert!(!scratch.active);
+        assert_eq!(scratch.quads.capacities(), (0, 0));
     }
 }

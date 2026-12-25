@@ -352,14 +352,14 @@ pub use scene::{
     SpriteAnimationId, SubpixelSprite, Underline, clamp_scissor_bounds, damage_intersects_clipped,
     for_each_visible_run, group_target_extent, quad_depth, quad_depth_scale,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use scene::{CompositeImage, max_channel_delta};
 #[doc(hidden)]
 pub use scene::{
-    INITIAL_INSTANCE_BUFFER_SIZE, InstanceBufferRetention, MAX_IDLE_SCRATCH_BYTES,
-    MAX_INSTANCE_BUFFER_SIZE, PathScratch, ScratchRetention, can_use_depth16,
-    for_each_visible_path_tile_run,
+    CompactedInstances, INITIAL_INSTANCE_BUFFER_SIZE, InstanceBufferRetention, InstanceScratch,
+    InstanceSlices, MAX_IDLE_SCRATCH_BYTES, MAX_INSTANCE_BUFFER_SIZE, PathScratch,
+    ScratchRetention, can_use_depth16, for_each_visible_path_tile_run,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use scene::{CompositeImage, max_channel_delta};
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use seeds::calculate_seeds;
 pub use shared_uri::SharedUri;

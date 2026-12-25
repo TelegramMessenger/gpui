@@ -3,9 +3,9 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, Bounds, DamageRect, DevicePixels, FrameDamage, GpuSpecs,
-    INITIAL_INSTANCE_BUFFER_SIZE, InstanceBufferRetention, MAX_DAMAGE_REGIONS,
-    MAX_INSTANCE_BUFFER_SIZE, PaintedFrame, PathScratch, PrimitiveBatch, ScaledPixels, Scene,
-    ScratchRetention, Size, can_use_depth16, clamp_scissor_bounds, damage_intersects_clipped,
+    INITIAL_INSTANCE_BUFFER_SIZE, InstanceBufferRetention, InstanceScratch, InstanceSlices,
+    MAX_DAMAGE_REGIONS, MAX_INSTANCE_BUFFER_SIZE, PaintedFrame, PathScratch, PrimitiveBatch,
+    ScaledPixels, Scene, Size, can_use_depth16, clamp_scissor_bounds, damage_intersects_clipped,
     for_each_visible_path_tile_run, for_each_visible_run, get_gamma_correction_ratios, quad_depth,
     quad_depth_scale,
 };
@@ -327,247 +327,6 @@ impl InstanceBindings {
             index.clamp(self.quad_range.start, self.quad_range.end) - self.quad_range.start
         };
         local(range.start)..local(range.end)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct InstanceBlock {
-    // Число записанных элементов до этого блока из 64 исходных позиций.
-    before: usize,
-    mask: u64,
-}
-
-struct CompactedInstances<T> {
-    items: Vec<T>,
-    blocks: Vec<InstanceBlock>,
-    first: Range<usize>,
-    tail_start: usize,
-    retention: ScratchRetention<2>,
-}
-
-impl<T> Default for CompactedInstances<T> {
-    fn default() -> Self {
-        Self {
-            items: Vec::new(),
-            blocks: Vec::new(),
-            first: 0..0,
-            tail_start: 0,
-            retention: ScratchRetention::default(),
-        }
-    }
-}
-
-impl<T: Copy> CompactedInstances<T> {
-    const BLOCK_SIZE: usize = u64::BITS as usize;
-
-    fn prepare(
-        &mut self,
-        source: &[T],
-        regions: &[DamageRect],
-        mut visible: impl FnMut(&T, DamageRect) -> bool,
-    ) {
-        self.items.clear();
-        self.blocks.clear();
-        self.first = 0..0;
-        self.tail_start = 0;
-        match regions {
-            [] => {}
-            &[region] => self.collect_visible(source, |item| visible(item, region)),
-            _ => self.collect_visible(source, |item| {
-                regions.iter().any(|&region| visible(item, region))
-            }),
-        }
-    }
-
-    fn collect_visible(&mut self, source: &[T], mut visible: impl FnMut(&T) -> bool) {
-        let mut run = 0..0;
-        for (index, item) in source.iter().enumerate() {
-            if !visible(item) {
-                continue;
-            }
-            if index != run.end {
-                if !run.is_empty() {
-                    self.items.extend_from_slice(&source[run.clone()]);
-                    self.items.push(*item);
-                    self.tail_start = index + 1;
-                    self.collect_tail(&source[self.tail_start..], visible);
-                    break;
-                }
-                run.start = index;
-            }
-            run.end = index + 1;
-        }
-        self.first = run;
-    }
-
-    fn collect_tail(&mut self, source: &[T], mut visible: impl FnMut(&T) -> bool) {
-        for (index, group) in source.chunks(Self::BLOCK_SIZE).enumerate() {
-            let before = self.items.len();
-            let mut mask = 0;
-            for (bit, item) in group.iter().enumerate() {
-                if visible(item) {
-                    mask |= 1_u64 << bit;
-                    self.items.push(*item);
-                }
-            }
-            if mask != 0 {
-                // Пустой хвост не хранится. Промежутки внутри массива имеют общий счётчик.
-                self.blocks.resize(index, InstanceBlock { before, mask: 0 });
-                self.blocks.push(InstanceBlock { before, mask });
-            }
-        }
-    }
-
-    fn finish_frame(&mut self, active: bool) {
-        if !active {
-            self.items.clear();
-            self.blocks.clear();
-        }
-        let allocated = self.items.capacity() * size_of::<T>()
-            + self.blocks.capacity() * size_of::<InstanceBlock>();
-        let used =
-            self.items.len() * size_of::<T>() + self.blocks.len() * size_of::<InstanceBlock>();
-        if let Some([items, blocks]) =
-            self.retention
-                .finish_frame(allocated, used, [self.items.len(), self.blocks.len()])
-        {
-            self.items.shrink_to(items);
-            self.blocks.shrink_to(blocks);
-        }
-    }
-
-    fn items_or<'a>(&'a self, source: &'a [T]) -> &'a [T] {
-        if self.items.is_empty() {
-            &source[self.first.clone()]
-        } else {
-            &self.items
-        }
-    }
-
-    fn compact_range(&self, range: Range<usize>) -> Range<usize> {
-        let offset = |index: usize| {
-            if self.items.is_empty() || index < self.tail_start {
-                return index.saturating_sub(self.first.start).min(self.first.len());
-            }
-            let index = index - self.tail_start;
-            let Some(block) = self.blocks.get(index / Self::BLOCK_SIZE) else {
-                return self.items.len();
-            };
-            let bit = index % Self::BLOCK_SIZE;
-            match block.mask {
-                0 => block.before,
-                u64::MAX => block.before + bit,
-                mask => block.before + (mask & ((1_u64 << bit) - 1)).count_ones() as usize,
-            }
-        };
-        offset(range.start)..offset(range.end)
-    }
-}
-
-struct InstanceSlices<'a> {
-    quads: &'a [gpui::Quad],
-    quad_base: usize,
-    shadows: &'a [gpui::Shadow],
-    underlines: &'a [gpui::Underline],
-    monochrome_sprites: &'a [gpui::MonochromeSprite],
-    subpixel_sprites: &'a [gpui::SubpixelSprite],
-    polychrome_sprites: &'a [gpui::PolychromeSprite],
-}
-
-impl<'a> InstanceSlices<'a> {
-    fn from_scene(scene: &'a Scene) -> Self {
-        Self {
-            quads: &scene.quads,
-            quad_base: 0,
-            shadows: &scene.shadows,
-            underlines: &scene.underlines,
-            monochrome_sprites: &scene.monochrome_sprites,
-            subpixel_sprites: &scene.subpixel_sprites,
-            polychrome_sprites: &scene.polychrome_sprites,
-        }
-    }
-}
-
-#[derive(Default)]
-struct InstanceScratch {
-    active: bool,
-    quad_range: Range<usize>,
-    shadows: CompactedInstances<gpui::Shadow>,
-    underlines: CompactedInstances<gpui::Underline>,
-    monochrome_sprites: CompactedInstances<gpui::MonochromeSprite>,
-    subpixel_sprites: CompactedInstances<gpui::SubpixelSprite>,
-    polychrome_sprites: CompactedInstances<gpui::PolychromeSprite>,
-}
-
-impl InstanceScratch {
-    fn prepare(&mut self, scene: &Scene, regions: &[DamageRect]) {
-        self.active = true;
-        self.quad_range = match regions {
-            [region] => {
-                let mut visible =
-                    scene.quads.iter().enumerate().filter(|(_, quad)| {
-                        region.intersects_clipped(quad.bounds, &quad.content_mask)
-                    });
-                match visible.next() {
-                    Some((first, _)) => {
-                        let last = visible.next_back().map_or(first, |(index, _)| index);
-                        first..last + 1
-                    }
-                    None => 0..0,
-                }
-            }
-            _ => 0..scene.quads.len(),
-        };
-        self.shadows
-            .prepare(&scene.shadows, regions, |shadow, region| {
-                region.intersects_clipped(shadow.bounds, &shadow.content_mask)
-            });
-        self.underlines
-            .prepare(&scene.underlines, regions, |underline, region| {
-                region.intersects_clipped(underline.bounds, &underline.content_mask)
-            });
-        self.monochrome_sprites
-            .prepare(&scene.monochrome_sprites, regions, |sprite, region| {
-                region.intersects_clipped(
-                    sprite.transformation.transform_bounds(sprite.bounds),
-                    &sprite.content_mask,
-                )
-            });
-        self.subpixel_sprites
-            .prepare(&scene.subpixel_sprites, regions, |sprite, region| {
-                region.intersects_clipped(
-                    sprite.transformation.transform_bounds(sprite.bounds),
-                    &sprite.content_mask,
-                )
-            });
-        self.polychrome_sprites
-            .prepare(&scene.polychrome_sprites, regions, |sprite, region| {
-                region.intersects_clipped(sprite.bounds, &sprite.content_mask)
-            });
-    }
-
-    fn slices<'a>(&'a self, scene: &'a Scene) -> InstanceSlices<'a> {
-        InstanceSlices {
-            quads: &scene.quads[self.quad_range.clone()],
-            quad_base: self.quad_range.start,
-            shadows: self.shadows.items_or(&scene.shadows),
-            underlines: self.underlines.items_or(&scene.underlines),
-            monochrome_sprites: self.monochrome_sprites.items_or(&scene.monochrome_sprites),
-            subpixel_sprites: self.subpixel_sprites.items_or(&scene.subpixel_sprites),
-            polychrome_sprites: self.polychrome_sprites.items_or(&scene.polychrome_sprites),
-        }
-    }
-
-    fn finish_frame(&mut self) {
-        self.shadows.finish_frame(self.active);
-        self.underlines.finish_frame(self.active);
-        self.monochrome_sprites.finish_frame(self.active);
-        self.subpixel_sprites.finish_frame(self.active);
-        self.polychrome_sprites.finish_frame(self.active);
-    }
-
-    fn release(&mut self) {
-        *self = Self::default();
     }
 }
 
@@ -2815,14 +2574,11 @@ impl WgpuRendererCore {
                         );
                     }
                     PrimitiveBatch::Shadows(range) => {
-                        let (items, range) = if compacted {
-                            (
-                                self.instance_scratch.shadows.items_or(&scene.shadows),
-                                self.instance_scratch.shadows.compact_range(range),
-                            )
-                        } else {
-                            (scene.shadows.as_slice(), range)
-                        };
+                        let (items, range) = self.instance_scratch.shadows.slice_and_range(
+                            compacted,
+                            &scene.shadows,
+                            range,
+                        );
                         if range.is_empty() {
                             continue;
                         }
@@ -2884,14 +2640,11 @@ impl WgpuRendererCore {
                         );
                     }
                     PrimitiveBatch::Underlines(range) => {
-                        let (items, range) = if compacted {
-                            (
-                                self.instance_scratch.underlines.items_or(&scene.underlines),
-                                self.instance_scratch.underlines.compact_range(range),
-                            )
-                        } else {
-                            (scene.underlines.as_slice(), range)
-                        };
+                        let (items, range) = self.instance_scratch.underlines.slice_and_range(
+                            compacted,
+                            &scene.underlines,
+                            range,
+                        );
                         if range.is_empty() {
                             continue;
                         }
@@ -2916,18 +2669,10 @@ impl WgpuRendererCore {
                         );
                     }
                     PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                        let (items, range) = if compacted {
-                            (
-                                self.instance_scratch
-                                    .monochrome_sprites
-                                    .items_or(&scene.monochrome_sprites),
-                                self.instance_scratch
-                                    .monochrome_sprites
-                                    .compact_range(range),
-                            )
-                        } else {
-                            (scene.monochrome_sprites.as_slice(), range)
-                        };
+                        let (items, range) = self
+                            .instance_scratch
+                            .monochrome_sprites
+                            .slice_and_range(compacted, &scene.monochrome_sprites, range);
                         if range.is_empty() {
                             continue;
                         }
@@ -2954,16 +2699,10 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                        let (items, range) = if compacted {
-                            (
-                                self.instance_scratch
-                                    .subpixel_sprites
-                                    .items_or(&scene.subpixel_sprites),
-                                self.instance_scratch.subpixel_sprites.compact_range(range),
-                            )
-                        } else {
-                            (scene.subpixel_sprites.as_slice(), range)
-                        };
+                        let (items, range) = self
+                            .instance_scratch
+                            .subpixel_sprites
+                            .slice_and_range(compacted, &scene.subpixel_sprites, range);
                         if range.is_empty() {
                             continue;
                         }
@@ -2992,18 +2731,10 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                        let (items, range) = if compacted {
-                            (
-                                self.instance_scratch
-                                    .polychrome_sprites
-                                    .items_or(&scene.polychrome_sprites),
-                                self.instance_scratch
-                                    .polychrome_sprites
-                                    .compact_range(range),
-                            )
-                        } else {
-                            (scene.polychrome_sprites.as_slice(), range)
-                        };
+                        let (items, range) = self
+                            .instance_scratch
+                            .polychrome_sprites
+                            .slice_and_range(compacted, &scene.polychrome_sprites, range);
                         if range.is_empty() {
                             continue;
                         }
@@ -3241,36 +2972,27 @@ impl WgpuRendererCore {
         let mut path_scratch = std::mem::take(&mut self.path_scratch);
         let shared_paths = path_scratch.prepare_scissors(&scene.paths, scissors);
         let partial = scissors.iter().all(Option::is_some);
-        let result = if partial {
+        let mut scratch = std::mem::take(&mut self.instance_scratch);
+        if partial {
             let regions = scissors
                 .iter()
                 .flatten()
                 .copied()
                 .map(DamageRect::from_scissor)
                 .collect::<SmallVec<[DamageRect; MAX_DAMAGE_REGIONS]>>();
-            let mut scratch = std::mem::take(&mut self.instance_scratch);
-            scratch.prepare(scene, &regions);
-            let slices = scratch.slices(scene);
-            let result = self.write_instances_with_paths(
-                &path_scratch,
-                shared_paths,
-                instance_offset,
-                slices,
-                scissors.len() == 1,
-            );
-            self.instance_scratch = scratch;
-            result
+            scratch.prepare(scene, &regions, false);
         } else {
-            self.instance_scratch.active = false;
-            self.write_instances_with_paths(
-                &path_scratch,
-                shared_paths,
-                instance_offset,
-                InstanceSlices::from_scene(scene),
-                false,
-            )
-        };
-        self.instance_scratch.finish_frame();
+            scratch.deactivate();
+        }
+        let result = self.write_instances_with_paths(
+            &path_scratch,
+            shared_paths,
+            instance_offset,
+            scratch.slices(scene),
+            partial && scissors.len() == 1,
+        );
+        scratch.finish_frame();
+        self.instance_scratch = scratch;
         path_scratch.finish_frame();
         self.path_scratch = path_scratch;
         result
@@ -4882,7 +4604,7 @@ impl RenderingParameters {
 mod tests {
     use super::*;
     use gpui::{
-        BorderStyle, ColorSpace, ContentMask, Corners, CustomPass, Edges, Hsla,
+        BorderStyle, ColorSpace, CompactedInstances, ContentMask, Corners, CustomPass, Edges, Hsla,
         MAX_IDLE_SCRATCH_BYTES, MonochromeSprite, PaintedPath, PathCurve, PathPaint, PathTile,
         Point, PolychromeSprite, Quad, SHRINK_FRAMES, Shadow, Size, SubpixelSprite, Underline,
         linear_color_stop, linear_gradient,
@@ -5082,8 +4804,7 @@ mod tests {
             device_size(256, 4),
         ));
         let capacity = |renderer: &WgpuHeadlessRenderer| {
-            let scratch = &renderer.core.instance_scratch.underlines;
-            (scratch.items.capacity(), scratch.blocks.capacity())
+            renderer.core.instance_scratch.underlines.capacities()
         };
         renderer.render_scene_damaged(&text, viewport, None)?;
         let reference = renderer.read_image()?;
@@ -5129,8 +4850,7 @@ mod tests {
         let region = DamageRect::from_scissor((0, 0, 10, 10));
         scratch.prepare(&source, &[region], |&i, _| (2..5).contains(&i));
         assert_eq!(scratch.items_or(&source), &source[2..5]);
-        assert_eq!(scratch.items.capacity(), 0);
-        assert_eq!(scratch.blocks.capacity(), 0);
+        assert_eq!(scratch.capacities(), (0, 0));
         assert!(std::ptr::eq(scratch.items_or(&source), &source[2..5]));
     }
 

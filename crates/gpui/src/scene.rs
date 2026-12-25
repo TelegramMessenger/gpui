@@ -22,8 +22,9 @@ pub use damage::{
 };
 pub use group_targets::{GroupTarget, GroupTargetFrame, GroupTargetPool, group_target_extent};
 pub use instance_buffer::{
-    INITIAL_INSTANCE_BUFFER_SIZE, InstanceBufferRetention, MAX_IDLE_SCRATCH_BYTES,
-    MAX_INSTANCE_BUFFER_SIZE, PathScratch, ScratchRetention, for_each_visible_path_tile_run,
+    CompactedInstances, INITIAL_INSTANCE_BUFFER_SIZE, InstanceBufferRetention, InstanceScratch,
+    InstanceSlices, MAX_IDLE_SCRATCH_BYTES, MAX_INSTANCE_BUFFER_SIZE, PathScratch,
+    ScratchRetention, for_each_visible_path_tile_run,
 };
 pub use painted_frame::PaintedFrame;
 
