@@ -15,7 +15,7 @@ use crate::{
 
 /// Draws scenes on the processor.
 ///
-/// It keeps no pixels: the caller owns the memory of its window and passes it to
+/// The caller owns the memory of its window and passes it to
 /// [`draw`](Self::draw). On platforms without GPUI frame damage tracking, mixed
 /// scenes are drawn in full and only single-buffered quad scenes update incrementally.
 #[derive(Default)]
@@ -433,6 +433,97 @@ mod tests {
         assert!(!renderer.shows(&second));
         renderer.draw(&second, Canvas::new(&mut pixels, SIDE, SIDE), 1);
         assert_eq!(pixels[SIDE * SIDE - 1], 0xffff_ffff);
+    }
+
+    #[test]
+    fn cached_pictures_match_the_first_frame_and_skip_crops() -> Result<()> {
+        let mut renderer = CpuRenderer::default();
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(image_key(1), &mut || {
+                let extent = size(DevicePixels(100), DevicePixels(90));
+                let pixels: Vec<u8> = (0..9000)
+                    .flat_map(|i| [i as u8, (i / 100) as u8, 0, 255])
+                    .collect();
+                Ok(Some((extent, pixels.into())))
+            })?
+            .context("the atlas has no tile")?;
+        let atlas = renderer.sprite_atlas().clone();
+        let original = atlas.texture_bytes(tile.texture_id);
+        let mut draw = |tile: AtlasTile, x| {
+            let picture = scene([image(tile, square(x, -5., 43.))]);
+            let mut pixels = vec![0; SIDE * SIDE];
+            renderer.forget();
+            renderer.draw(&picture, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+            pixels
+        };
+        let fractional = draw(tile, 1.25);
+        let first = draw(tile, 1.);
+        assert_ne!(fractional, first);
+        assert_eq!(draw(tile, 1.), first);
+        assert_eq!(draw(tile, 1.25), fractional);
+        let bytes = original + 43 * 43 * 4;
+        assert_eq!(atlas.texture_bytes(tile.texture_id), bytes);
+        let mut other = tile;
+        other.bounds.size.width = DevicePixels(80);
+        other.bounds.origin.x += DevicePixels(17);
+        let second = draw(other, 1.);
+        assert_ne!(first, second);
+        assert_eq!(atlas.texture_bytes(tile.texture_id), bytes, "cropping");
+        assert_eq!(draw(other, 1.), second);
+        assert_eq!(atlas.texture_bytes(tile.texture_id), bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn scrolling_reuses_the_small_picture_only_while_the_tile_is_live() -> Result<()> {
+        let mut renderer = CpuRenderer::default();
+        let atlas = renderer.sprite_atlas().clone();
+        let upload = |id, color: [u8; 4]| {
+            let extent = size(DevicePixels(100), DevicePixels(100));
+            atlas
+                .get_or_insert_with(image_key(id), &mut || {
+                    Ok(Some((extent, color.repeat(100 * 100).into())))
+                })?
+                .context("the atlas has no tile")
+        };
+        let photo = upload(1, [0, 0, 255, 255])?;
+        let original = atlas.texture_bytes(photo.texture_id);
+        let mut pixels = vec![0; SIDE * SIDE];
+        let whole = DamageRegion {
+            left: 0,
+            top: 0,
+            right: SIDE as i32,
+            bottom: SIDE as i32,
+        };
+        for edge in [40., 42., 44., 46.] {
+            let frame = scene([image(photo, square(0., 0., edge))]);
+            let canvas = Canvas::new(&mut pixels, SIDE, SIDE);
+            let plan = Plan {
+                threads: 2,
+                rows: 16,
+            };
+            renderer.draw_regions(&frame, canvas, &[whole], plan);
+            assert_eq!(atlas.texture_bytes(photo.texture_id), original, "zooming");
+        }
+        for y in 0..3 {
+            let frame = scene([image(photo, square(0., y as f32, 50.))]);
+            renderer.draw(&frame, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+            assert_eq!(pixels[y * SIDE], 0xffff_0000);
+        }
+        let bytes = atlas.texture_bytes(photo.texture_id);
+        assert_eq!(bytes, original + 50 * 50 * 4);
+
+        atlas.remove(&image_key(1));
+        assert_eq!(atlas.texture_bytes(photo.texture_id), 0);
+        let next = upload(2, [255, 0, 0, 255])?;
+        assert_eq!(photo.bounds, next.bounds);
+        for y in 3..6 {
+            let frame = scene([image(next, square(0., y as f32, 50.))]);
+            renderer.draw(&frame, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+            assert_eq!(pixels[y * SIDE], 0xff00_00ff);
+        }
+        Ok(())
     }
 
     #[test]

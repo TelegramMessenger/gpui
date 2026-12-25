@@ -27,6 +27,17 @@ pub(crate) fn draw(
     let Some((tile, is_opaque)) = tiles.polychrome(&sprite.tile) else {
         return;
     };
+    let pixels = tiles.thumbnail(sprite, tile, area);
+    let tile = pixels.as_ref().map_or(tile, |texels| {
+        let width = sprite.bounds.size.width.as_f32() as usize;
+        Tile {
+            texels,
+            width,
+            height: sprite.bounds.size.height.as_f32() as usize,
+            stride: width,
+            is_padded: false,
+        }
+    });
     let mut paint = ImagePaint::new(sprite, tile, opacity, is_opaque, area);
     if has_sharp_edges(sprite) {
         for (y, row) in canvas.rows(area) {

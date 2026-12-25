@@ -12,6 +12,8 @@ use gpui::AtlasChanges;
 
 use crate::sample::{Texel, Tile};
 
+mod thumbnails;
+
 /// The largest side of an image. There is no hardware limit, but callers scale down what doesn't
 /// fit, and nothing on a screen needs more.
 const MAX_TEXTURE_SIZE: DevicePixels = DevicePixels(16384);
@@ -33,6 +35,7 @@ struct Textures {
     monochrome: TileList<u8>,
     /// `0xAARRGGBB` for each pixel of an image.
     polychrome: TileList<u32>,
+    thumbnails: thumbnails::Thumbnails,
     /// How much a glyph covers of the blue, green and red subpixels, in the same format.
     subpixel: TileList<u32>,
     #[cfg(gpui_frame_damage)]
@@ -213,7 +216,10 @@ impl CpuAtlas {
 
     /// Calls `draw` with the tiles.
     pub(crate) fn with_tiles<T>(&self, draw: impl FnOnce(Tiles<'_>) -> T) -> T {
-        draw(Tiles(&self.state.borrow().backend))
+        let mut state = self.state.borrow_mut();
+        let thumbnails = &mut state.backend.thumbnails;
+        thumbnails.frame = thumbnails.frame.wrapping_add(1);
+        draw(Tiles(&state.backend))
     }
 }
 
@@ -319,7 +325,10 @@ impl AtlasBackend for Textures {
         let origin = tile.bounds.origin;
         let _was_there = match tile.texture_id.kind {
             AtlasTextureKind::Monochrome => self.monochrome.remove(origin),
-            AtlasTextureKind::Polychrome => self.polychrome.remove(origin),
+            AtlasTextureKind::Polychrome => {
+                self.thumbnails.remove(origin);
+                self.polychrome.remove(origin)
+            }
             AtlasTextureKind::Subpixel => self.subpixel.remove(origin),
         };
         #[cfg(gpui_frame_damage)]
@@ -331,7 +340,7 @@ impl AtlasBackend for Textures {
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
         match texture_id.kind {
             AtlasTextureKind::Monochrome => self.monochrome.bytes,
-            AtlasTextureKind::Polychrome => self.polychrome.bytes,
+            AtlasTextureKind::Polychrome => self.polychrome.bytes + self.thumbnails.bytes(),
             AtlasTextureKind::Subpixel => self.subpixel.bytes,
         }
     }
