@@ -177,7 +177,7 @@ impl TestClient {
         let window =
             WaylandWindow::without_renderer(id, globals, pointer, kind, parent, popup_grab);
         let surface_id = window.0.surface().id();
-        state.windows.insert(surface_id, window.0.clone());
+        state.register_window(surface_id, window.0.clone());
         window
     }
 

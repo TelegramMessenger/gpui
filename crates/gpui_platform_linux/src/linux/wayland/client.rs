@@ -539,6 +539,7 @@ pub(crate) struct WaylandClientState {
     compose_state: Option<xkb::compose::State>,
     compose_loader: Option<ComposeLoader>,
     drag: DragState,
+    drop_target: Option<ObjectId>,
     external_drag: Option<ExternalDrag>,
     click: ClickState,
     repeat: KeyRepeat,
@@ -562,6 +563,7 @@ pub(crate) struct WaylandClientState {
     held_buttons: HeldButtons,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
+    window_order: Vec<ObjectId>,
     loop_handle: LoopHandle<'static, ()>,
     cursor_style: Option<CursorStyle>,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
@@ -581,6 +583,74 @@ pub(crate) struct WaylandClientState {
 }
 
 impl WaylandClientState {
+    pub(super) fn register_window(&mut self, surface_id: ObjectId, window: WaylandWindowStatePtr) {
+        self.windows.insert(surface_id.clone(), window);
+        self.raise_window(&surface_id);
+    }
+
+    fn raise_window(&mut self, surface_id: &ObjectId) {
+        if !self.windows.contains_key(surface_id) {
+            return;
+        }
+        self.window_order.retain(|id| id != surface_id);
+        self.window_order.insert(0, surface_id.clone());
+    }
+
+    fn raise_focused_window(&mut self, window: &WaylandWindowStatePtr) {
+        let surface_id = window.surface().id();
+        let root = outside_popups(window.clone(), WaylandWindowStatePtr::popup_parent);
+        let root_id = root.surface().id();
+        if root_id != surface_id {
+            self.raise_window(&root_id);
+        }
+        self.raise_window(&surface_id);
+    }
+
+    fn topmost_toplevel(&self) -> Option<WaylandWindowStatePtr> {
+        self.window_order
+            .iter()
+            .filter_map(|id| self.windows.get(id))
+            .find(|window| !window.is_dismissed() && window.toplevel().is_some())
+            .cloned()
+    }
+
+    fn activation_target(&self) -> Option<WaylandWindowStatePtr> {
+        if let Some(drop_target) = self.drop_target.as_ref() {
+            let target = self
+                .windows
+                .get(drop_target)
+                .filter(|window| !window.is_dismissed())
+                .cloned()
+                .and_then(|window| {
+                    portal_parent(window, WaylandWindowStatePtr::popup_parent, |window| {
+                        !window.is_dismissed() && window.toplevel().is_some()
+                    })
+                })?;
+            let already_focused = self
+                .keyboard_focused_window
+                .as_ref()
+                .is_some_and(|focused| {
+                    outside_popups(focused.clone(), WaylandWindowStatePtr::popup_parent)
+                        .ptr_eq(&target)
+                });
+            return (!already_focused).then_some(target);
+        }
+        if self.keyboard_focused_window.is_some() {
+            return None;
+        }
+        self.topmost_toplevel()
+    }
+
+    fn portal_parent_window(&self) -> Option<WaylandWindowStatePtr> {
+        if let Some(focused) = self.keyboard_focused_window.clone() {
+            portal_parent(focused, WaylandWindowStatePtr::popup_parent, |window| {
+                !window.is_dismissed() && window.toplevel().is_some()
+            })
+        } else {
+            self.topmost_toplevel()
+        }
+    }
+
     fn take_keyboard_focus(&mut self) -> Option<WaylandWindowStatePtr> {
         self.enter_token = None;
         // После потери фокуса клиент больше не получает отпускания клавиш.
@@ -1352,6 +1422,10 @@ impl WaylandClientStatePtr {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         let closed_window = state.windows.remove(surface_id).unwrap();
+        state.window_order.retain(|id| id != surface_id);
+        if state.drop_target.as_ref() == Some(surface_id) {
+            state.drop_target = None;
+        }
         if let Some(window) = state.mouse_focused_window.take()
             && !window.ptr_eq(&closed_window)
         {
@@ -1496,6 +1570,13 @@ impl WaylandClientState {
 ///
 /// Not `Clone`: dropping it tears down the connection and its event-loop sources.
 pub(crate) struct WaylandConnection(Rc<RefCell<WaylandClientState>>);
+
+fn activate_app(client: &RefCell<WaylandClientState>) {
+    let target = client.borrow().activation_target();
+    if let Some(window) = target {
+        window.activate();
+    }
+}
 
 fn apply_appearance(client: &RefCell<WaylandClientState>) {
     // Observers run inside the callback and can use the client.
@@ -1738,6 +1819,7 @@ impl WaylandConnection {
                 position: Point::default(),
                 previous_drop: None,
             },
+            drop_target: None,
             external_drag: None,
             click: ClickState::default(),
             repeat: KeyRepeat {
@@ -1768,6 +1850,7 @@ impl WaylandConnection {
             held_buttons: HeldButtons::default(),
             mouse_focused_window: None,
             keyboard_focused_window: None,
+            window_order: Vec::new(),
             loop_handle: handle.clone(),
             enter_token: None,
             cursor_style: None,
@@ -2042,7 +2125,7 @@ impl WaylandConnection {
         if window.0.toplevel().is_some() {
             state.consume_startup_activation_token(&window.0.surface());
         }
-        state.windows.insert(surface_id, window.0.clone());
+        state.register_window(surface_id, window.0.clone());
         let mut scales = state.outputs.values().map(|output| output.scale);
         let scale = scales
             .next()
@@ -2285,6 +2368,12 @@ impl WaylandConnection {
         }
     }
 
+    /// Activates the most recently focused toplevel window of the app, unless one of its
+    /// windows has the focus. During a file drop, activates the window with the files.
+    pub(crate) fn activate(&self) {
+        activate_app(&self.0);
+    }
+
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
         self.0
             .borrow_mut()
@@ -2294,7 +2383,15 @@ impl WaylandConnection {
     }
 
     pub(crate) fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
-        None
+        let state = self.0.borrow();
+        let handles = state
+            .window_order
+            .iter()
+            .filter_map(|id| state.windows.get(id))
+            .filter(|window| !window.is_dismissed())
+            .map(|window| window.handle())
+            .collect();
+        Some(handles)
     }
 
     pub(crate) fn apply_appearance(&self) {
@@ -2317,14 +2414,7 @@ impl WaylandConnection {
         }
 
         let client_state = self.0.borrow();
-        let parent = client_state
-            .keyboard_focused_window
-            .clone()
-            .and_then(|focused| {
-                portal_parent(focused, WaylandWindowStatePtr::popup_parent, |window| {
-                    window.toplevel().is_some()
-                })
-            });
+        let parent = client_state.portal_parent_window();
         inner(parent.map(|window| window.surface()))
     }
 }
@@ -3099,6 +3189,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             }
             wl_keyboard::Event::Enter { surface, .. } => {
                 state.keyboard_focused_window = get_window(&mut state, &surface.id());
+                if let Some(focused) = state.keyboard_focused_window.clone() {
+                    state.raise_focused_window(&focused);
+                }
                 state.enter_token = Some(());
             }
             wl_keyboard::Event::Leave { surface, .. } => {
@@ -4347,7 +4440,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                         return false;
                                     }
                                     let blocked = window.is_blocked();
-                                    window.handle_input(PlatformInput::FileDrop(event));
+                                    dispatch_drop_input(
+                                        &client,
+                                        &window,
+                                        PlatformInput::FileDrop(event),
+                                    );
                                     !blocked
                                 });
                             }
@@ -4377,7 +4474,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 let input = state.drag.handle_drop();
                 drop(state);
                 if let Some((drag_window, input)) = input {
-                    drag_window.handle_input(input);
+                    dispatch_drop_input(&client, &drag_window, input);
                 }
             }
             _ => {}
@@ -4387,6 +4484,34 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
     event_created_child!(WaylandClientStatePtr, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
     ]);
+}
+
+struct DropTargetGuard {
+    client: Rc<RefCell<WaylandClientState>>,
+    previous: Option<ObjectId>,
+}
+
+impl Drop for DropTargetGuard {
+    fn drop(&mut self) {
+        self.client.borrow_mut().drop_target = self.previous.take();
+    }
+}
+
+fn dispatch_drop_input(
+    client: &Rc<RefCell<WaylandClientState>>,
+    window: &WaylandWindowStatePtr,
+    input: PlatformInput,
+) {
+    let _guard =
+        matches!(input, PlatformInput::FileDrop(FileDropEvent::Submit { .. })).then(|| {
+            let surface_id = window.surface().id();
+            let previous = client.borrow_mut().drop_target.replace(surface_id);
+            DropTargetGuard {
+                client: client.clone(),
+                previous,
+            }
+        });
+    window.handle_input(input);
 }
 
 impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
@@ -5043,6 +5168,359 @@ mod tests {
         window.activate();
         assert_eq!(activated().len(), 1);
         assert_eq!(asked(), 1);
+    }
+
+    #[test]
+    fn app_activate_raises_the_last_focused_toplevel_and_uses_notification_tokens() {
+        let globals = &[RegistryEvent::Global(100, "xdg_activation_v1", 1)];
+        let client = TestClient::connect_with(globals, &[]);
+        let keyboard = client.enable_keyboard();
+        let first = client.open_window();
+        let second = client.open_window();
+        let first_surface = first.0.surface().id().protocol_id();
+        let activation = client
+            .state()
+            .globals
+            .activation
+            .clone()
+            .expect("xdg-activation")
+            .id()
+            .protocol_id();
+        let activated = || client.requests(activation, xdg_activation_v1::REQ_ACTIVATE_OPCODE);
+        let asked = || {
+            client
+                .requests(
+                    activation,
+                    xdg_activation_v1::REQ_GET_ACTIVATION_TOKEN_OPCODE,
+                )
+                .len()
+        };
+
+        assert_eq!(
+            client.wayland.window_stack(),
+            Some(vec![second.0.handle(), first.0.handle()])
+        );
+
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: first.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        assert_eq!(
+            client.wayland.window_stack(),
+            Some(vec![first.0.handle(), second.0.handle()])
+        );
+
+        let common = client.state().common.clone();
+        common
+            .borrow()
+            .system_notifications
+            .set_activation_token("tok");
+
+        // While one of our windows has focus, activating the app does nothing and keeps the token.
+        client.wayland.activate();
+        assert!(activated().is_empty());
+        assert_eq!(asked(), 0);
+
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Leave {
+                serial: 2,
+                surface: first.0.surface(),
+            },
+        );
+        assert_eq!(client.wayland.active_window(), None);
+
+        client.wayland.activate();
+        let token = [4, u32::from_ne_bytes(*b"tok\0")];
+        assert_eq!(activated(), [[token[0], token[1], first_surface]]);
+        assert_eq!(asked(), 0);
+
+        // Without a notification token, activating the app asks the compositor for one.
+        client.wayland.activate();
+        assert_eq!(activated().len(), 1);
+        assert_eq!(asked(), 1);
+    }
+
+    #[test]
+    fn app_activate_skips_popups_layer_shells_and_closed_windows() {
+        let globals = &[
+            RegistryEvent::Global(100, "xdg_activation_v1", 1),
+            RegistryEvent::Global(101, "zwlr_layer_shell_v1", 4),
+        ];
+        let client = TestClient::connect_with(globals, &[]);
+        let keyboard = client.enable_keyboard();
+        let first = client.open_window();
+        let second = client.open_window();
+        let first_surface = first.0.surface().id().protocol_id();
+        let second_surface = second.0.surface().id().protocol_id();
+        let popup = client.open_popup(&first, false).expect("popup");
+        let layer = client.open_window_of_kind(WindowKind::LayerShell(Default::default()), None);
+        let activation = client
+            .state()
+            .globals
+            .activation
+            .clone()
+            .expect("xdg-activation")
+            .id()
+            .protocol_id();
+        let activated = || client.requests(activation, xdg_activation_v1::REQ_ACTIVATE_OPCODE);
+        let common = client.state().common.clone();
+
+        // Focusing a popup keeps its parent toplevel ahead of older windows.
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: popup.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        assert_eq!(
+            client.wayland.window_stack(),
+            Some(vec![
+                popup.0.handle(),
+                first.0.handle(),
+                layer.0.handle(),
+                second.0.handle(),
+            ])
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Leave {
+                serial: 2,
+                surface: popup.0.surface(),
+            },
+        );
+
+        common
+            .borrow()
+            .system_notifications
+            .set_activation_token("one");
+        client.wayland.activate();
+        let one = [4, u32::from_ne_bytes(*b"one\0")];
+        assert_eq!(activated(), [[one[0], one[1], first_surface]]);
+
+        // Closing the topmost toplevel falls back to the remaining toplevel, skipping layer-shell.
+        drop(popup);
+        drop(first);
+        assert_eq!(
+            client.wayland.window_stack(),
+            Some(vec![layer.0.handle(), second.0.handle()])
+        );
+
+        common
+            .borrow()
+            .system_notifications
+            .set_activation_token("two");
+        client.wayland.activate();
+        let two = [4, u32::from_ne_bytes(*b"two\0")];
+        assert_eq!(
+            activated(),
+            [
+                [one[0], one[1], first_surface],
+                [two[0], two[1], second_surface]
+            ]
+        );
+    }
+
+    #[test]
+    fn app_activate_during_file_drop_targets_the_dropped_window() {
+        let globals = &[RegistryEvent::Global(100, "xdg_activation_v1", 1)];
+        let client = TestClient::connect_with(globals, &[]);
+        let keyboard = client.enable_keyboard();
+        let first = client.open_window();
+        let second = client.open_window();
+        let second_surface = second.0.surface().id().protocol_id();
+        let activation = client
+            .state()
+            .globals
+            .activation
+            .clone()
+            .expect("xdg-activation")
+            .id()
+            .protocol_id();
+        let activated = || client.requests(activation, xdg_activation_v1::REQ_ACTIVATE_OPCODE);
+        let asked = || {
+            client
+                .requests(
+                    activation,
+                    xdg_activation_v1::REQ_GET_ACTIVATION_TOKEN_OPCODE,
+                )
+                .len()
+        };
+
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: first.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+
+        let attach_submit_activator = |window: &WaylandWindow| {
+            let state = Rc::downgrade(&client.wayland.0);
+            window.on_input(Box::new(move |input| {
+                if matches!(input, PlatformInput::FileDrop(FileDropEvent::Submit { .. })) {
+                    let state = state.upgrade().expect("wayland client");
+                    activate_app(&state);
+                }
+                Default::default()
+            }));
+        };
+        attach_submit_activator(&first);
+        attach_submit_activator(&second);
+
+        // Dropping onto the unfocused second window activates it even though the first has focus.
+        let common = client.state().common.clone();
+        common
+            .borrow()
+            .system_notifications
+            .set_activation_token("drp");
+        dispatch_drop_input(
+            &client.wayland.0,
+            &second.0,
+            PlatformInput::FileDrop(FileDropEvent::Submit {
+                position: point(px(10.0), px(20.0)),
+            }),
+        );
+        let token = [4, u32::from_ne_bytes(*b"drp\0")];
+        assert_eq!(activated(), [[token[0], token[1], second_surface]]);
+        assert_eq!(asked(), 0);
+        assert!(client.state().drop_target.is_none());
+
+        // Dropping onto a popup of the unfocused second window activates its parent toplevel.
+        let popup = client.open_popup(&second, false).expect("popup");
+        attach_submit_activator(&popup);
+        common
+            .borrow()
+            .system_notifications
+            .set_activation_token("pop");
+        dispatch_drop_input(
+            &client.wayland.0,
+            &popup.0,
+            PlatformInput::FileDrop(FileDropEvent::Submit {
+                position: point(px(5.0), px(5.0)),
+            }),
+        );
+        let pop_token = [4, u32::from_ne_bytes(*b"pop\0")];
+        assert_eq!(
+            activated(),
+            [
+                [token[0], token[1], second_surface],
+                [pop_token[0], pop_token[1], second_surface],
+            ]
+        );
+        assert_eq!(asked(), 0);
+        assert!(client.state().drop_target.is_none());
+
+        // Dropping onto the already focused first window does not re-activate it.
+        dispatch_drop_input(
+            &client.wayland.0,
+            &first.0,
+            PlatformInput::FileDrop(FileDropEvent::Submit {
+                position: point(px(10.0), px(20.0)),
+            }),
+        );
+        assert_eq!(activated().len(), 2);
+        assert_eq!(asked(), 0);
+    }
+
+    #[test]
+    fn display_connection_activate_forwards_to_wayland() {
+        let globals = &[RegistryEvent::Global(100, "xdg_activation_v1", 1)];
+        let client = TestClient::connect_with(globals, &[]);
+        let window = client.open_window();
+        let surface = window.0.surface().id().protocol_id();
+        let activation = client
+            .state()
+            .globals
+            .activation
+            .clone()
+            .expect("xdg-activation")
+            .id()
+            .protocol_id();
+        let common = client.state().common.clone();
+        common
+            .borrow()
+            .system_notifications
+            .set_activation_token("dsp");
+        let connection =
+            crate::linux::DisplayConnection::Wayland(WaylandConnection(client.wayland.0.clone()));
+        connection.activate();
+        std::mem::forget(connection);
+        let token = [4, u32::from_ne_bytes(*b"dsp\0")];
+        assert_eq!(
+            client.requests(activation, xdg_activation_v1::REQ_ACTIVATE_OPCODE),
+            [[token[0], token[1], surface]]
+        );
+    }
+
+    #[test]
+    fn portal_parent_falls_back_to_topmost_toplevel_only_when_unfocused() {
+        let globals = &[RegistryEvent::Global(101, "zwlr_layer_shell_v1", 4)];
+        let client = TestClient::connect_with(globals, &[]);
+        let keyboard = client.enable_keyboard();
+        let first = client.open_window();
+        let second = client.open_window();
+        let layer = client.open_window_of_kind(WindowKind::LayerShell(Default::default()), None);
+
+        // No window has keyboard focus yet: fall back to the most recent toplevel, not layer-shell.
+        assert_eq!(
+            client
+                .state()
+                .portal_parent_window()
+                .map(|window| window.handle()),
+            Some(second.0.handle())
+        );
+
+        // Focusing a layer-shell surface must still return None rather than a background toplevel.
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: layer.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        assert!(client.state().portal_parent_window().is_none());
+
+        // Focus first, then leave: unfocused fallback picks the most recently focused toplevel.
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 2,
+                surface: first.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Leave {
+                serial: 3,
+                surface: first.0.surface(),
+            },
+        );
+        assert_eq!(
+            client
+                .state()
+                .portal_parent_window()
+                .map(|window| window.handle()),
+            Some(first.0.handle())
+        );
+
+        drop(first);
+        assert_eq!(
+            client
+                .state()
+                .portal_parent_window()
+                .map(|window| window.handle()),
+            Some(second.0.handle())
+        );
     }
 
     #[test]

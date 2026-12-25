@@ -1,0 +1,1 @@
+gpui_platform_linux: Activate the right Wayland window from `App::activate`, track the Wayland window stack, activate the target window on file drops, and keep a portal parent when no window has keyboard focus.

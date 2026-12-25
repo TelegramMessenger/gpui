@@ -199,9 +199,11 @@ impl DisplayConnection {
     /// Brings the app to the front, unless one of its windows has the focus.
     pub(crate) fn activate(&self) {
         match self {
+            #[cfg(feature = "wayland")]
+            Self::Wayland(connection) => connection.activate(),
             #[cfg(feature = "x11")]
             Self::X11(connection) => connection.activate(),
-            _ => log::info!("activate is not implemented here, ignoring the call"),
+            Self::Headless(_) => log::info!("activate is not implemented here, ignoring the call"),
         }
     }
 
