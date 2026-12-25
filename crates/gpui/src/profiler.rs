@@ -545,52 +545,42 @@ impl Default for TaskStatistics {
 
 impl TaskStatistics {
     fn record(&mut self, timing: TaskTiming, kind: TaskKind) {
-        self.add_runtime(timing);
+        Self::record_worst(
+            &mut self.longest_runtimes,
+            &mut self.runtime_to_beat,
+            timing,
+            TaskTiming::since_spawn,
+        );
         match kind {
-            TaskKind::Cooperative => self.add_yield_timing(timing),
+            TaskKind::Cooperative => Self::record_worst(
+                &mut self.longest_poll_times,
+                &mut self.poll_time_to_beat,
+                timing,
+                TaskTiming::poll_duration,
+            ),
             #[cfg(all(feature = "profiler", any(test, not(target_family = "wasm"))))]
             TaskKind::Blocking => (),
         }
     }
 
     #[inline(always)]
-    fn add_yield_timing(&mut self, task: TaskTiming) {
-        let yielded_after = task.poll_duration();
-        if yielded_after >= self.poll_time_to_beat {
+    fn record_worst(
+        slots: &mut [TaskTiming; 5],
+        to_beat: &mut Duration,
+        task: TaskTiming,
+        duration: fn(&TaskTiming) -> Duration,
+    ) {
+        if duration(&task) >= *to_beat {
             std::hint::cold_path(); // most tasks are not the worst, optimize for that
-            let to_replace = self
-                .longest_poll_times
+            let to_replace = slots
                 .iter()
-                .position_min_by_key(|task| task.poll_duration())
-                .expect("guarded by the comparison with nth_longest_yield_time");
-            self.longest_poll_times[to_replace] = task;
+                .position_min_by_key(|entry| duration(entry))
+                .expect("never empty");
+            slots[to_replace] = task;
 
-            self.poll_time_to_beat = self
-                .longest_poll_times
+            *to_beat = slots
                 .iter()
-                .map(|task| task.poll_duration())
-                .min()
-                .expect("never empty")
-                .max(MIN_TRACKED_DURATION);
-        }
-    }
-
-    #[inline(always)]
-    fn add_runtime(&mut self, task: TaskTiming) {
-        let runtime = task.since_spawn();
-        if runtime >= self.runtime_to_beat {
-            std::hint::cold_path(); // most tasks are not the worst, optimize for that
-            let to_replace = self
-                .longest_runtimes
-                .iter()
-                .position_min_by_key(|task| task.since_spawn())
-                .expect("guarded by the comparison with nth_longest_yield_time");
-            self.longest_runtimes[to_replace] = task;
-
-            self.runtime_to_beat = self
-                .longest_runtimes
-                .iter()
-                .map(|task| task.since_spawn())
+                .map(duration)
                 .min()
                 .expect("never empty")
                 .max(MIN_TRACKED_DURATION);
