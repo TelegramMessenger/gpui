@@ -7,13 +7,15 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use gpui::{
-    Bounds, DamageRegion, EffectBinding, EffectBlend, EffectContents, EffectEntryPoints,
-    EffectFormat, EffectImage, EffectShader, EffectStep, EffectTarget, EffectTexture, PaintCustom,
-    PlacedEffect, ScaledPixels, Scene, effect_scissor, effect_texture_aliases,
+    BackdropEffect, Bounds, DamageRegion, EffectBinding, EffectBlend, EffectContents,
+    EffectEntryPoints, EffectFormat, EffectImage, EffectShader, EffectStep, EffectTarget,
+    EffectTexture, PaintCustom, PlacedEffect, ScaledPixels, Scene, effect_scissor,
+    effect_texture_aliases,
 };
 use windows::Win32::{
     Foundation::RECT,
@@ -38,6 +40,8 @@ use super::update_buffer;
 const POOL_BYTES: u64 = 32 << 20;
 /// How many frames a temporary texture or buffer survives without being used.
 const IDLE_FRAMES: u64 = 2;
+/// How long a window may keep its last frame while shaders are compiled.
+const LONGEST_WAIT: Duration = Duration::from_millis(250);
 /// The first uniform slot that a shader can't use.
 const MAX_UNIFORM_SLOT: u32 = CONSTANTS_SLOT;
 const MAX_SAMPLERS: u32 = D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
@@ -53,6 +57,8 @@ pub(super) struct Effects {
     pub(super) waits_for_shaders: bool,
     /// The last effects couldn't be drawn, so the app is told to do without.
     refused: bool,
+    /// Since when the window keeps its last frame, because the next one would lack a part of a group.
+    waits_since: Option<Instant>,
     /// Exists while effects of the last frame that had any lack shaders, and is set once those are compiled.
     ready: Option<Arc<AtomicBool>>,
     /// Whether a shader that the current frame needs can't run.
@@ -134,6 +140,8 @@ enum BufferKind {
 pub(super) struct Frame<'a> {
     pub(super) texture: &'a ID3D11Texture2D,
     pub(super) view: &'a Option<ID3D11RenderTargetView>,
+    /// Whether the window shows the last frame until this one is presented.
+    pub(super) shows_last: bool,
     pub(super) size: [u32; 2],
     /// The part of the frame to redraw.
     pub(super) region: DamageRegion,
@@ -192,6 +200,18 @@ pub(super) fn cover_reads(
     }
 }
 
+/// Whether `effect` writes or reads a kept image.
+fn uses_kept_image(effect: &BackdropEffect) -> bool {
+    effect
+        .steps
+        .iter()
+        .flat_map(EffectStep::bindings)
+        .any(|binding| {
+            matches!(binding, EffectBinding::Image(image)
+                if matches!(image.contents, EffectContents::Kept))
+        })
+}
+
 fn drawn_area(placed: &PlacedEffect, [width, height]: [u32; 2]) -> Option<DamageRegion> {
     effect_scissor(placed.effect.bounds, Some(&placed.clip), width, height).map(device_region)
 }
@@ -218,6 +238,7 @@ impl Effects {
             warned_unsupported: false,
             waits_for_shaders,
             refused: false,
+            waits_since: None,
             ready: None,
             has_broken_shader: false,
             incomplete: false,
@@ -260,8 +281,8 @@ impl Effects {
         self.on_ready = Some(callback);
     }
 
-    /// Whether effects are drawn. While shaders are compiled for the first ones, and if they can't be compiled, the
-    /// app is told that they aren't, so that it draws something else.
+    /// Whether effects are drawn. While shaders are compiled that a frame can't do without, and if they can't be
+    /// compiled, the app is told that they aren't, so that it draws something else.
     pub(super) fn supported(&self) -> bool {
         self.supported
             && (!self.refused
@@ -269,6 +290,11 @@ impl Effects {
                     .ready
                     .as_ref()
                     .is_some_and(|ready| ready.load(Ordering::Acquire)))
+    }
+
+    /// Whether the last effects couldn't be drawn, so that the app has to do without.
+    pub(super) fn refused(&self) -> bool {
+        self.refused
     }
 
     /// Has a shader compiled that a later frame will need.
@@ -298,7 +324,8 @@ impl Effects {
     }
 
     /// Prepares the effects of `scene` that are in `region` and returns which of its customs to run. Returns whether
-    /// the app should draw another scene instead, because it was told that effects work and none of them can run.
+    /// the scene must not be shown. If it is [`Self::refused`], the app was told that effects work and has to draw
+    /// another one without them. Otherwise it should draw this one again, as a part of a group will be ready soon.
     pub(super) fn begin_frame(
         &mut self,
         device: &ID3D11Device,
@@ -311,6 +338,7 @@ impl Effects {
         }
         self.release_unused(has_effects);
         self.incomplete = false;
+        let waits_since = self.waits_since.take();
         if !has_effects {
             return Ok((Vec::new(), false));
         }
@@ -326,6 +354,7 @@ impl Effects {
         let was_supported = self.supported();
         self.has_broken_shader = false;
         let (mut visible, mut drawable, mut reads_frame) = (false, false, false);
+        let mut lacks_part_of_group = false;
         let mut runs = Vec::with_capacity(scene.customs.len());
         for custom in &scene.customs {
             let Some(placed) = custom.effect() else {
@@ -348,6 +377,9 @@ impl Effects {
             };
             drawable |= ready;
             self.incomplete |= !ready;
+            // A kept image joins the effects around a group. A frame with only some of them shows a hole, or the
+            // group without its mask or opacity.
+            lacks_part_of_group |= !ready && uses_kept_image(effect);
             let runs_now = ready && draws_in(placed, frame.size, frame.region);
             reads_frame |= runs_now && effect.steps.iter().any(EffectStep::reads_frame);
             runs.push(runs_now);
@@ -373,8 +405,15 @@ impl Effects {
                 }
             }));
         }
-        self.refused = !drawable && (self.incomplete || self.has_broken_shader);
-        let wants_another_scene = self.refused && was_supported && !self.waits_for_shaders;
+        // Doing without effects for a moment is more visible than a frame that stays, if effects are on the screen.
+        let waits = lacks_part_of_group && drawable && frame.shows_last && {
+            let since = waits_since.unwrap_or_else(Instant::now);
+            self.waits_since = Some(since);
+            since.elapsed() < LONGEST_WAIT
+        };
+        self.refused = !waits
+            && (lacks_part_of_group || !drawable && (self.incomplete || self.has_broken_shader));
+        let holds_frame = waits || self.refused && was_supported && !self.waits_for_shaders;
         if reads_frame {
             self.ensure_snapshot(device, frame.texture)?;
         } else if !scene
@@ -385,7 +424,7 @@ impl Effects {
         {
             self.snapshot = None;
         }
-        Ok((runs, wants_another_scene))
+        Ok((runs, holds_frame))
     }
 
     fn release_unused(&mut self, has_effects: bool) {
@@ -1457,10 +1496,10 @@ fn texture_format(format: EffectFormat) -> DXGI_FORMAT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::directx_devices::DirectXDevices;
+    use crate::directx_devices::{DirectXDevices, minimized_window_tests::TestWindow};
     use crate::directx_renderer::{D3D11Renderer, tests::test_renderer};
     use gpui::{
-        BackdropEffect, BgraImage, Damage, WindowBackgroundAppearance, point, size, test_effects,
+        BgraImage, Damage, DevicePixels, WindowBackgroundAppearance, point, size, test_effects,
     };
 
     const SIZE: [u32; 2] = [64, 64];
@@ -2032,7 +2071,9 @@ mod tests {
         assert_eq!(pixel(&image, 16, 32), CYAN);
         assert_eq!(renderer.effects.runs(), 1);
 
-        // One that comes later is left out until it is ready.
+        // One that comes later is left out until it is ready. Its image isn't shared with another effect.
+        let image = test_effects::green_image();
+        let late = test_effects::image_over(image, [32., 0., 32., 64.], SIZE);
         let mut both = scene([]);
         for effect in [
             BackdropEffect {
@@ -2045,13 +2086,16 @@ mod tests {
                     .flat_map(|placed| placed.effect.steps.clone())
                     .collect(),
             },
-            new([32., 0., 32., 64.]),
+            with_new_shaders(late, str::to_owned),
         ] {
             paint(&mut both, effect, 64.);
         }
         both.finish();
+        // Not even a window that could keep its last frame waits for it.
+        let resources = renderer.resources.as_mut().context("no resources")?;
+        resources.shows_frame = true;
         let image = render(&mut renderer, &both)?;
-        assert!(!renderer.holds_frame());
+        assert!(!renderer.holds_frame() && !renderer.defers_frame());
         assert!(renderer.supports_backdrop_effects());
         assert!(renderer.effects.incomplete());
         assert_eq!(pixel(&image, 16, 32), CYAN);
@@ -2059,7 +2103,109 @@ mod tests {
         ready.recv()?;
         let image = render(&mut renderer, &both)?;
         assert!(!renderer.effects.incomplete());
-        assert_eq!(pixel(&image, 48, 32), CYAN);
+        assert_eq!(pixel(&image, 48, 32), GREEN);
+        Ok(())
+    }
+
+    /// A red frame with a green group over it that inverts the red.
+    fn group(start: BackdropEffect, end: BackdropEffect) -> Scene {
+        let everywhere = bounds(0., 0., 64., 64.);
+        let mut scene = Scene::default();
+        fill(&mut scene, everywhere, gpui::red());
+        paint(&mut scene, start, 64.);
+        fill(&mut scene, everywhere, gpui::rgb(0x00ff00).into());
+        paint(&mut scene, end, 64.);
+        scene.finish();
+        scene
+    }
+
+    #[test]
+    fn a_frame_never_shows_a_part_of_a_group() -> Result<()> {
+        let new = |effect| with_new_shaders(effect, str::to_owned);
+        let mut renderer = test_renderer(64, 64)?;
+        let kept = test_effects::kept_image(SIZE);
+        let start = || test_effects::keep(kept.clone());
+        let end = || test_effects::image_over(kept.clone(), [0., 0., 64., 64.], SIZE);
+        let image = render(&mut renderer, &group(start(), end()))?;
+        assert_eq!(pixel(&image, 32, 32), CYAN);
+
+        renderer.effects.waits_for_shaders = false;
+        let (sender, ready) = std::sync::mpsc::channel();
+        renderer.on_effects_ready(Arc::new(move || _ = sender.send(())));
+        for scene in [group(start(), new(end())), group(new(start()), end())] {
+            renderer.render(&scene, CLEAR)?;
+            assert!(renderer.holds_frame());
+            ready.recv()?;
+            assert!(renderer.supports_backdrop_effects());
+            let image = render(&mut renderer, &scene)?;
+            assert!(!renderer.holds_frame());
+            assert_eq!(pixel(&image, 32, 32), CYAN);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_keeps_its_last_frame_while_a_group_lacks_shaders() -> Result<()> {
+        // Whether the app has to draw a scene without effects, and whether the last frame stays.
+        const REFUSED: (bool, bool) = (true, false);
+        const DEFERRED: (bool, bool) = (false, true);
+        const SHOWN: (bool, bool) = (false, false);
+        let window = TestWindow::new()?;
+        let mut renderer = window.renderer(&DirectXDevices::new()?)?;
+        let small = size(DevicePixels(64), DevicePixels(64));
+        renderer.try_resize(small)?;
+        let (sender, ready) = std::sync::mpsc::channel();
+        renderer.on_effects_ready(Arc::new(move || _ = sender.send(())));
+        let draw = |renderer: &mut D3D11Renderer, scene: &Scene| -> Result<_> {
+            while !renderer.supports_backdrop_effects() {
+                ready.recv()?;
+            }
+            renderer.draw(scene, WindowBackgroundAppearance::Opaque)?;
+            Ok((renderer.holds_frame(), renderer.defers_frame()))
+        };
+        let new = |effect| with_new_shaders(effect, str::to_owned);
+        let kept = test_effects::kept_image(SIZE);
+        let start = || test_effects::keep(kept.clone());
+        let end = || test_effects::image_over(kept.clone(), [0., 0., 64., 64.], SIZE);
+        let unfinished = || group(start(), new(end()));
+        let plain = scene([]);
+        // Nothing has to wait for the shaders of `start` below.
+        renderer.effects.waits_for_shaders = true;
+        renderer.render(&group(start(), end()), CLEAR)?;
+        renderer.effects.waits_for_shaders = false;
+
+        // There is no frame that could stay.
+        assert_eq!(draw(&mut renderer, &unfinished())?, REFUSED);
+        assert_eq!(draw(&mut renderer, &plain)?, SHOWN);
+        let scene = unfinished();
+        assert_eq!(draw(&mut renderer, &scene)?, DEFERRED);
+        while draw(&mut renderer, &scene)? != SHOWN {
+            ready.recv()?;
+        }
+        // Without any effect that can be drawn, the app loses nothing.
+        assert_eq!(
+            draw(&mut renderer, &group(new(start()), new(end())))?,
+            REFUSED
+        );
+
+        // The wait has an end, and the next one starts over.
+        assert_eq!(draw(&mut renderer, &plain)?, SHOWN);
+        assert_eq!(draw(&mut renderer, &unfinished())?, DEFERRED);
+        let since = renderer.effects.waits_since.as_mut().context("no wait")?;
+        *since = since.checked_sub(LONGEST_WAIT).context("no earlier time")?;
+        assert_eq!(draw(&mut renderer, &unfinished())?, REFUSED);
+        assert_eq!(draw(&mut renderer, &plain)?, SHOWN);
+        assert_eq!(draw(&mut renderer, &unfinished())?, DEFERRED);
+
+        // The last frame doesn't fill a window of another size.
+        assert_eq!(draw(&mut renderer, &plain)?, SHOWN);
+        renderer.try_resize(size(DevicePixels(80), DevicePixels(64)))?;
+        assert_eq!(draw(&mut renderer, &unfinished())?, REFUSED);
+        // The buffers of a window that was minimized are new.
+        assert_eq!(draw(&mut renderer, &plain)?, SHOWN);
+        renderer.release_window_buffers()?;
+        renderer.try_resize(small)?;
+        assert_eq!(draw(&mut renderer, &unfinished())?, REFUSED);
         Ok(())
     }
 

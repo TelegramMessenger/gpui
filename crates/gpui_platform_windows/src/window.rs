@@ -1634,6 +1634,9 @@ impl PlatformWindow for WindowsWindow {
         // frame that neither presents nor asks for another. This keeps the
         // presentation GPUI sustains after high-rate input going.
         self.request_vsync_frame();
+        if self.state.renderer.borrow().defers_frame() {
+            return gpui::DrawOutcome::Deferred;
+        }
         gpui::DrawOutcome::Presented
     }
 
@@ -3010,6 +3013,118 @@ pub(crate) mod tests {
         )?
     }
 
+    /// A shader that inverts a texture and that nothing has compiled yet, as those are found by the address of their
+    /// source.
+    #[cfg(feature = "d3d11")]
+    fn new_effect_shader() -> gpui::EffectShader {
+        let source = "
+            @group(0) @binding(0) var frame: texture_2d<f32>;
+            @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                return vec4f(f32(i & 1u) * 4. - 1., f32(i >> 1u) * 4. - 1., 0., 1.);
+            }
+            @fragment fn fragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
+                return vec4f(1.) - textureLoad(frame, vec2i(at.xy), 0);
+            }
+        ";
+        gpui::EffectShader {
+            label: "test_glass",
+            source: Box::leak(source.to_owned().into()),
+            half_source: None,
+        }
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn a_window_defers_a_frame_that_lacks_a_part_of_a_group() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::{
+            BackdropEffect,
+            DrawOutcome::{Deferred, Presented},
+            EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage, EffectStep,
+            EffectTarget, EffectTexture, PaintCustom, PlatformWindow, Scene, WindowBounds,
+        };
+        use std::{mem::ManuallyDrop, rc::Rc, time::Duration};
+
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).context("missing window")?;
+                // Only the scenes below reach the renderer.
+                inner.state.callbacks.request_frame.take();
+                inner.state.callbacks.resize.take();
+                // The window still belongs to GPUI, so don't destroy it with this handle.
+                let window = ManuallyDrop::new(super::WindowsWindow { inner });
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(8.), px(8.))).scale(1.);
+                let kept = Rc::new(EffectImage {
+                    texture: EffectTexture {
+                        size: [8, 8],
+                        format: EffectFormat::Rgba8Unorm,
+                        mip_levels: 1,
+                    },
+                    contents: EffectContents::Kept,
+                });
+                let effect = |bindings, target| {
+                    Rc::new(BackdropEffect {
+                        bounds,
+                        textures: Vec::new(),
+                        steps: vec![EffectStep::Draw {
+                            shader: new_effect_shader(),
+                            vertex: "vertex",
+                            fragment: "fragment",
+                            bindings,
+                            target,
+                            blend: EffectBlend::Replace,
+                            vertices: 0..3,
+                            area: Some(bounds),
+                        }],
+                    })
+                };
+                let start = effect(
+                    vec![EffectBinding::Frame, EffectBinding::Image(kept.clone())],
+                    EffectTarget::Kept,
+                );
+                let end = effect(vec![EffectBinding::Image(kept)], EffectTarget::Frame);
+                let draw = |effects: &[&Rc<BackdropEffect>]| {
+                    let mut scene = Scene::default();
+                    for effect in effects {
+                        let clip = gpui::ContentMask { bounds };
+                        scene.insert_primitive(PaintCustom::backdrop_effect(
+                            Rc::clone(effect),
+                            clip,
+                        ));
+                    }
+                    scene.finish();
+                    let outcome = window.draw(&scene);
+                    // GPUI has to build another scene if the renderer asks for one without effects.
+                    (outcome, window.state.force_render_pending.take())
+                };
+                let shows = async |effects: &[&Rc<BackdropEffect>]| {
+                    for _ in 0..3000 {
+                        // An app paints effects only while it is told that they work.
+                        if window.supports_backdrop_effects() && draw(effects) == (Presented, false)
+                        {
+                            return true;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                    }
+                    false
+                };
+
+                ensure!(draw(&[]) == (Presented, false));
+                ensure!(draw(&[&start]) == (Presented, true));
+                ensure!(shows(&[&start]).await, "the first effect was never drawn");
+                ensure!(draw(&[&start, &end]) == (Deferred, false));
+                ensure!(shows(&[&start, &end]).await, "the group was never drawn");
+                Ok(())
+            },
+        )?
+    }
+
     #[cfg(feature = "d3d11")]
     #[test]
     fn a_window_draws_something_else_until_its_effect_can_be_drawn() -> anyhow::Result<()> {
@@ -3064,21 +3179,7 @@ pub(crate) mod tests {
             }
         }
 
-        // Compiled shaders are found by the address of their source, so nothing compiled this one before.
-        let source = "
-            @group(0) @binding(0) var frame: texture_2d<f32>;
-            @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-                return vec4f(f32(i & 1u) * 4. - 1., f32(i >> 1u) * 4. - 1., 0., 1.);
-            }
-            @fragment fn fragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
-                return vec4f(1.) - textureLoad(frame, vec2i(at.xy), 0);
-            }
-        ";
-        let shader = EffectShader {
-            label: "test_glass",
-            source: Box::leak(source.to_owned().into()),
-            half_source: None,
-        };
+        let shader = new_effect_shader();
         let platform = Rc::new(crate::WindowsPlatform::new(false)?);
         inspect_window_on(
             platform.clone(),

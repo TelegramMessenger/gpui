@@ -13,16 +13,52 @@ use windows::{
 use super::{DirectXDevices, Result, get_device, get_dxgi_factory};
 use crate::{D3D11Renderer, FontRenderingParams};
 
-#[test]
-fn a_minimized_warp_window_stays_bufferless_during_device_recovery() -> Result<()> {
-    struct TestWindow(HWND);
-    impl Drop for TestWindow {
-        fn drop(&mut self) {
-            // SAFETY: This test owns the HWND on the thread that created it.
-            let _ = unsafe { DestroyWindow(self.0) };
-        }
+/// A hidden top-level window.
+pub(crate) struct TestWindow(HWND);
+
+impl TestWindow {
+    pub(crate) fn new() -> Result<Self> {
+        // SAFETY: STATIC is a system class. The test owns this window.
+        let window = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("GPUI test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                160,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        Ok(Self(window))
     }
 
+    pub(crate) fn renderer(&self, devices: &DirectXDevices) -> Result<D3D11Renderer> {
+        let font_params = FontRenderingParams {
+            gamma_ratios: [0.0; 4],
+            grayscale_enhanced_contrast: 0.0,
+            subpixel_enhanced_contrast: 0.0,
+            is_bgr: false,
+        };
+        let is_lost = Arc::new(AtomicBool::new(false));
+        D3D11Renderer::new(self.0, devices, true, font_params, is_lost)
+    }
+}
+
+impl Drop for TestWindow {
+    fn drop(&mut self) {
+        // SAFETY: This test owns the HWND on the thread that created it.
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+#[test]
+fn a_minimized_warp_window_stays_bufferless_during_device_recovery() -> Result<()> {
     fn warp_devices() -> Result<DirectXDevices> {
         let dxgi_factory = get_dxgi_factory(false)?;
         // SAFETY: The live factory returns the software adapter without changing system GPU state.
@@ -37,36 +73,8 @@ fn a_minimized_warp_window_stays_bufferless_during_device_recovery() -> Result<(
         })
     }
 
-    // SAFETY: STATIC is a system class. The test owns this hidden top-level window.
-    let window = TestWindow(unsafe {
-        CreateWindowExW(
-            Default::default(),
-            w!("STATIC"),
-            w!("GPUI WARP test"),
-            WS_OVERLAPPEDWINDOW,
-            0,
-            0,
-            160,
-            120,
-            None,
-            None,
-            None,
-            None,
-        )?
-    });
-    let devices = warp_devices()?;
-    let mut renderer = D3D11Renderer::new(
-        window.0,
-        &devices,
-        true,
-        FontRenderingParams {
-            gamma_ratios: [0.0; 4],
-            grayscale_enhanced_contrast: 0.0,
-            subpixel_enhanced_contrast: 0.0,
-            is_bgr: false,
-        },
-        Arc::new(AtomicBool::new(false)),
-    )?;
+    let window = TestWindow::new()?;
+    let mut renderer = window.renderer(&warp_devices()?)?;
     assert!(renderer.gpu_specs()?.is_software_emulated);
     let target = size(DevicePixels(128), DevicePixels(96));
     renderer.try_resize(target)?;

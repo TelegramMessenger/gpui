@@ -236,6 +236,16 @@ impl GraphicsRenderer {
         }
     }
 
+    /// Whether the last frame wasn't presented, because a part of its backdrop effects isn't ready.
+    pub(crate) fn defers_frame(&self) -> bool {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref renderer) => renderer.defers_frame(),
+            #[cfg(test)]
+            Self::Unrendered => false,
+        }
+    }
+
     pub(crate) fn on_effects_ready(&mut self, _callback: Arc<dyn Fn() + Send + Sync>) {
         match *self {
             #[cfg(feature = "d3d11")]

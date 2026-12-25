@@ -10678,8 +10678,10 @@ impl Window {
 
     /// Starts to compile a shader of a [`crate::BackdropEffect`] in the background, before the effect is painted.
     /// Call this when the app's first window opens, with the slowest shaders first: until a shader is compiled,
-    /// [`Self::supports_backdrop_effects`] is false for the frames that need it. All windows share the result. Only
-    /// Direct3D does this, the other renderers compile when they first draw.
+    /// [`Self::supports_backdrop_effects`] is false for the frames that need it. If effects that share an
+    /// [`crate::EffectContents::Kept`] image lack a shader while another effect of the frame can be drawn, the window
+    /// shows its last frame for up to 250 ms before that. All windows share the result. Only Direct3D does this, the
+    /// other renderers compile when they first draw.
     pub fn prepare_effect_shader(&self, shader: EffectShader, entry_points: EffectEntryPoints) {
         self.platform_window
             .prepare_effect_shader(shader, entry_points);

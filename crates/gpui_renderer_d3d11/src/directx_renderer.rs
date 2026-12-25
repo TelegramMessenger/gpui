@@ -184,6 +184,8 @@ struct DirectXResources {
     // Direct3D rendering objects
     /// `None` for offscreen renderers, which draw into a plain texture.
     swap_chain: Option<IDXGISwapChain1>,
+    /// Whether the swap chain has presented a frame of its size, which stays on the screen until the next one.
+    shows_frame: bool,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
@@ -701,10 +703,8 @@ impl D3D11Renderer {
     #[inline]
     /// Presents the back buffer. Returns whether DXGI reported nothing that would hide it.
     fn present(&mut self) -> Result<bool> {
-        let swap_chain = self
-            .resources
-            .as_ref()
-            .context("resources missing")?
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let swap_chain = resources
             .swap_chain
             .as_ref()
             .context("offscreen renderers have no swap chain to present")?;
@@ -712,6 +712,7 @@ impl D3D11Renderer {
         let _stage = gpui::enter_frame_stage(gpui::FrameStage::Present);
         let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
         result.ok().context("Presenting swap chain failed")?;
+        resources.shows_frame = true;
         // Other success codes, such as `DXGI_STATUS_OCCLUDED`, may mean nobody sees the frame.
         Ok(result == S_OK)
     }
@@ -828,11 +829,17 @@ impl D3D11Renderer {
     /// Whether the last scene wasn't presented, because it relies on backdrop effects whose shaders aren't ready. The
     /// app has to draw another one, for which [`Self::supports_backdrop_effects`] is false.
     pub fn holds_frame(&self) -> bool {
-        self.holds_frame
+        self.holds_frame && self.effects.refused()
+    }
+
+    /// Whether the last scene wasn't presented, because shaders for a part of a group of backdrop effects aren't
+    /// ready. The window shows its last frame until the app draws the scene again.
+    pub fn defers_frame(&self) -> bool {
+        self.holds_frame && !self.effects.refused()
     }
 
     /// Whether the next scene's backdrop effects will be drawn. This can change with every frame: it is false while
-    /// the first shaders are being compiled, and if they can't be.
+    /// shaders are being compiled that the last scene can't do without, and if they can't be.
     pub fn supports_backdrop_effects(&self) -> bool {
         self.effects.supported()
     }
@@ -944,15 +951,15 @@ impl D3D11Renderer {
         let frame = effect::Frame {
             texture: &render_target,
             view: &render_target_view,
+            shows_last: resources.shows_frame,
             size,
             region: damage.map_or(whole_target, |damage| {
                 effect::cover_reads(scene, damage.bounds, size)
             }),
         };
-        let (runs_effect, wants_another_scene) =
-            self.effects.begin_frame(&device, scene, &frame)?;
-        self.holds_frame = wants_another_scene;
-        if wants_another_scene {
+        let (runs_effect, holds_frame) = self.effects.begin_frame(&device, scene, &frame)?;
+        self.holds_frame = holds_frame;
+        if holds_frame {
             return Ok(());
         }
         let runs_effect = |index: usize| runs_effect.get(index).is_some_and(|runs| *runs);
@@ -1389,6 +1396,7 @@ impl D3D11Renderer {
         let resources = self.resources.as_mut().context("resources missing")?;
         resources.render_target.take();
         resources.render_target_view.take();
+        resources.shows_frame = false;
 
         // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
         // The app might have moved to a monitor that's attached to a different graphics device.
@@ -1775,6 +1783,7 @@ impl DirectXResources {
 
         Ok(Self {
             swap_chain,
+            shows_frame: false,
             render_target: Some(render_target),
             render_target_view,
             depth_stencil_texture,
