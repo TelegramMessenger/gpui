@@ -291,7 +291,7 @@ impl Element for UniformList {
         _prepaint: &mut Self::PrepaintState,
         builder: &mut crate::A11ySubtreeBuilder,
     ) {
-        if let Some(f) = self.interactivity.a11y_synthetic_children.take() {
+        if let Some(f) = self.interactivity.take_a11y_synthetic_children() {
             f(builder);
         }
     }
@@ -423,13 +423,13 @@ impl Element for UniformList {
         };
 
         let unscrolled = RefCell::default();
-        let shared_scroll_offset = self.interactivity.scroll_offset.clone();
+        let shared_scroll_offset = self.interactivity.scroll_offset().cloned();
         let shared_scroll_offset = shared_scroll_offset.as_deref().unwrap_or(&unscrolled);
         let y_flipped = if let Some(handle) = self.scroll_handle.as_ref() {
             handle.y_flipped()
         } else {
             let y_flipped = self.y_flipped.unwrap_or_default();
-            if self.interactivity.scroll_offset.is_none() {
+            if self.interactivity.scroll_offset().is_none() {
                 if y_flipped {
                     unscrolled.borrow_mut().y = -max_scroll_offset;
                 }
@@ -484,7 +484,8 @@ impl Element for UniformList {
             }
         });
 
-        self.interactivity.uniform_scroll_max_y = Some(max_scroll_offset);
+        self.interactivity
+            .set_uniform_scroll_max_y(max_scroll_offset);
         self.interactivity
             .update_scroll_anchor(bounds.origin, window);
         self.interactivity.prepaint(
@@ -749,14 +750,7 @@ impl UniformList {
         }
 
         let interaction = &self.interactivity;
-        let text_style = if interaction.focus_style.is_none()
-            && interaction.in_focus_style.is_none()
-            && interaction.focus_visible_style.is_none()
-            && interaction.hover_style.is_none()
-            && interaction.group_hover_style.is_none()
-            && interaction.active_style.is_none()
-            && interaction.group_active_style.is_none()
-        {
+        let text_style = if !interaction.has_conditional_styles() {
             let text = &interaction.base_style.text;
             text.is_some().then(|| text.clone())
         } else {
@@ -808,7 +802,8 @@ impl UniformList {
 
     /// Track and render scroll state of this list with reference to the given scroll handle.
     pub fn track_scroll(mut self, handle: &UniformListScrollHandle) -> Self {
-        self.interactivity.tracked_scroll_handle = Some(handle.0.borrow().base_handle.clone());
+        self.interactivity
+            .set_tracked_scroll_handle(handle.0.borrow().base_handle.clone());
         self.scroll_handle = Some(handle.clone());
         self.apply_y_flipped();
         self

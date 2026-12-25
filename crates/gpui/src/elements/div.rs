@@ -17,13 +17,15 @@
 
 use crate::{
     AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, Hitbox,
-    ImageCacheProvider, InspectorElementId, InteractiveElement, Interactivity, LayoutId,
-    ParentElement, Pixels, Size, StyleRefinement, Styled, Window,
+    ImageCacheProvider, InspectorElementId, InteractiveElement, Interactivity, LayoutId, Overflow,
+    ParentElement, Pixels, Size, Style, StyleRefinement, Styled, TextStyleRefinement, Visibility,
+    Window,
     element::{ElementBox, element_box},
     point,
+    window::ClipBounds,
 };
 use smallvec::SmallVec;
-use std::ops::Range;
+use std::{mem, ops::Range};
 
 #[cfg(feature = "stacker")]
 type StackSafe<T> = stacksafe::StackSafe<T>;
@@ -90,14 +92,79 @@ impl Div {
     }
 }
 
-/// A frame state for a `Div` element, which contains layout IDs for its children.
-///
-/// This struct is used internally by the `Div` element to manage the layout state of its children
-/// during the UI update cycle. It holds a small vector of `LayoutId` values, each corresponding to
-/// a child element of the `Div`. These IDs are used to query the layout engine for the computed
-/// bounds of the children after the layout phase is complete.
+enum DivChildLayouts {
+    Empty,
+    One(LayoutId),
+    Many(Box<[LayoutId]>),
+}
+
+impl DivChildLayouts {
+    fn from_smallvec(ids: SmallVec<[LayoutId; 8]>) -> Self {
+        match ids.as_slice() {
+            [] => Self::Empty,
+            [id] => Self::One(*id),
+            _ => Self::Many(ids.into_boxed_slice()),
+        }
+    }
+
+    fn as_slice(&self) -> &[LayoutId] {
+        match self {
+            Self::Empty => &[],
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids,
+        }
+    }
+}
+
+/// A frame state for a `Div` element, which contains layout IDs for its children
+/// when prepaint needs them (scroll containers, `on_children_prepainted`, or inspector).
 pub struct DivFrameState {
-    child_layout_ids: SmallVec<[LayoutId; 8]>,
+    child_layout_ids: DivChildLayouts,
+    plain_has_text_style: bool,
+}
+
+#[inline]
+fn normalize_base_text_underline(text: &mut TextStyleRefinement) {
+    if let Some(line) = &mut text.underline
+        && line.thickness.0.to_bits() == (-0.0_f32).to_bits()
+    {
+        line.thickness = Pixels::ZERO;
+    }
+}
+
+fn prepaint_plain_scoped(
+    children: &mut [StackSafe<AnyElement>],
+    clip: Option<ClipBounds>,
+    opacity: Option<f32>,
+    invisible: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut run_vis = |window: &mut Window| {
+        if invisible {
+            window.with_invisible_contents(true, |window| {
+                for child in &mut *children {
+                    child.prepaint(window, cx);
+                }
+            });
+        } else {
+            for child in &mut *children {
+                child.prepaint(window, cx);
+            }
+        }
+    };
+    let run_opacity = |window: &mut Window| {
+        if opacity.is_some() {
+            window.with_element_opacity(opacity, run_vis);
+        } else {
+            run_vis(window);
+        }
+    };
+    if clip.is_some() {
+        window.with_content_clip(clip, run_opacity);
+    } else {
+        run_opacity(window);
+    }
 }
 
 impl Styled for Div {
@@ -159,7 +226,7 @@ impl Element for Div {
         _prepaint: &mut Self::PrepaintState,
         builder: &mut crate::A11ySubtreeBuilder,
     ) {
-        if let Some(f) = self.interactivity.a11y_synthetic_children.take() {
+        if let Some(f) = self.interactivity.take_a11y_synthetic_children() {
             f(builder);
         }
     }
@@ -172,36 +239,102 @@ impl Element for Div {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut child_layout_ids = SmallVec::new();
+        let has_children = !self.children.is_empty();
+        if self.interactivity.is_plain()
+            && global_id.is_none()
+            && inspector_id.is_none()
+            && self.image_cache.is_none()
+        {
+            let mut child_layout_ids = SmallVec::<[LayoutId; 8]>::new();
+            let mut plain_has_text_style = false;
+            if has_children {
+                if self.interactivity.base_style.text.is_some() {
+                    plain_has_text_style = true;
+                    normalize_base_text_underline(&mut self.interactivity.base_style.text);
+                    window.push_text_style(mem::take(&mut self.interactivity.base_style.text));
+                    for child in &mut self.children {
+                        child_layout_ids.push(child.request_layout(window, cx));
+                    }
+                    if let Some(popped) = window.pop_text_style() {
+                        self.interactivity.base_style.text = popped;
+                    }
+                } else {
+                    for child in &mut self.children {
+                        child_layout_ids.push(child.request_layout(window, cx));
+                    }
+                }
+            }
+            let layout_style = Style::for_layout(&self.interactivity.base_style);
+            let layout_id = window.request_layout_with_style(
+                &layout_style,
+                child_layout_ids.iter().copied(),
+                cx,
+            );
+            let stored_ids = if self.prepaint_listener.is_some() {
+                DivChildLayouts::from_smallvec(child_layout_ids)
+            } else {
+                DivChildLayouts::Empty
+            };
+            return (
+                layout_id,
+                DivFrameState {
+                    child_layout_ids: stored_ids,
+                    plain_has_text_style,
+                },
+            );
+        }
+
+        let mut stored_ids = DivChildLayouts::Empty;
         let image_cache = self
             .image_cache
             .as_mut()
             .map(|provider| provider.provide(window, cx));
-
-        let layout_id = window.with_image_cache(image_cache, |window| {
-            self.interactivity.request_layout_keeping_style(
+        let keep_for_div = self.prepaint_listener.is_some() || inspector_id.is_some();
+        let mut run = |window: &mut Window| {
+            self.interactivity.request_layout_div_interactive(
                 global_id,
                 inspector_id,
+                has_children,
                 window,
                 cx,
-                |style, window, cx| {
-                    window.with_text_style(style.text_style().cloned(), |window| {
-                        child_layout_ids = self
-                            .children
-                            .iter_mut()
-                            .map(|child| child.request_layout(window, cx))
-                            .collect::<SmallVec<_>>();
-                        window.request_layout_with_style(
-                            style,
-                            child_layout_ids.iter().copied(),
-                            cx,
-                        )
-                    })
+                |window, cx| {
+                    let mut child_layout_ids = SmallVec::<[LayoutId; 8]>::new();
+                    for child in &mut self.children {
+                        child_layout_ids.push(child.request_layout(window, cx));
+                    }
+                    child_layout_ids
+                },
+                |interactivity, style, child_layout_ids, window, cx| {
+                    let child_layout_ids = child_layout_ids.unwrap_or_default();
+                    let layout_id = window.request_layout_with_style(
+                        style,
+                        child_layout_ids.iter().copied(),
+                        cx,
+                    );
+                    if !child_layout_ids.is_empty()
+                        && (keep_for_div
+                            || interactivity.tracked_scroll_handle().is_some()
+                            || interactivity.scroll_offset().is_some())
+                    {
+                        stored_ids = DivChildLayouts::from_smallvec(child_layout_ids);
+                    }
+                    layout_id
                 },
             )
-        });
+        };
+        let layout_id = if image_cache.is_some() {
+            window.with_image_cache(image_cache, run)
+        } else {
+            run(window)
+        };
 
-        (layout_id, DivFrameState { child_layout_ids })
+        (
+            layout_id,
+            DivFrameState {
+                child_layout_ids: stored_ids,
+                plain_has_text_style: false,
+            },
+        )
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
@@ -214,6 +347,53 @@ impl Element for Div {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Hitbox> {
+        if self.interactivity.is_plain()
+            && global_id.is_none()
+            && inspector_id.is_none()
+            && self.image_cache.is_none()
+            && self.prepaint_listener.is_none()
+            && self.prepaint_order_fn.is_none()
+            && !window.is_inspector_picking(cx)
+            && self.interactivity.base_style.mouse_cursor.is_none()
+        {
+            let base = &mut self.interactivity.base_style;
+            if base.display == Some(Display::None) {
+                self.children.clear();
+                return None;
+            }
+            if self.children.is_empty() {
+                return None;
+            }
+            let invisible = base.visibility == Some(Visibility::Hidden);
+            let has_clip = base.overflow.x.is_some_and(|o| o != Overflow::Visible)
+                || base.overflow.y.is_some_and(|o| o != Overflow::Visible);
+            let clip = if has_clip {
+                window.overflow_clip_for_refinement(bounds, base)
+            } else {
+                None
+            };
+            let opacity = base.opacity;
+            let has_text_style = request_layout.plain_has_text_style;
+            if has_text_style {
+                window.push_text_style(mem::take(&mut base.text));
+            }
+            if clip.is_none() && opacity.is_none() && !invisible {
+                for child in &mut self.children {
+                    child.prepaint(window, cx);
+                }
+            } else {
+                prepaint_plain_scoped(&mut self.children, clip, opacity, invisible, window, cx);
+            }
+            if has_text_style && let Some(popped) = window.pop_text_style() {
+                self.interactivity.base_style.text = popped;
+            }
+            return None;
+        }
+
+        let has_children_or_hooks = !self.children.is_empty()
+            || self.prepaint_listener.is_some()
+            || self.prepaint_order_fn.is_some();
+
         let image_cache = self
             .image_cache
             .as_mut()
@@ -221,13 +401,14 @@ impl Element for Div {
 
         self.interactivity
             .update_scroll_anchor(bounds.origin, window);
-        let scroll_handle = self.interactivity.tracked_scroll_handle.as_ref();
+        let scroll_handle = self.interactivity.tracked_scroll_handle();
         let report_bounds = self.prepaint_listener.is_some() || scroll_handle.is_some();
+        let child_layout_ids = request_layout.child_layout_ids.as_slice();
         let mut children_bounds = Vec::new();
-        let content_size = if request_layout.child_layout_ids.is_empty()
+        let content_size = if child_layout_ids.is_empty()
             || !(report_bounds
-                || self.interactivity.scroll_offset.is_some()
-                || cfg!(any(feature = "inspector", debug_assertions)))
+                || self.interactivity.scroll_offset().is_some()
+                || inspector_id.is_some())
         {
             Size::default()
         } else {
@@ -239,9 +420,9 @@ impl Element for Div {
             let content_start = bounds.origin + point(insets.left, insets.top);
             let mut child_max = content_start;
             if report_bounds {
-                children_bounds.reserve_exact(request_layout.child_layout_ids.len());
+                children_bounds.reserve_exact(child_layout_ids.len());
             }
-            for child_layout_id in &request_layout.child_layout_ids {
+            for child_layout_id in child_layout_ids {
                 let child_bounds = window.layout_bounds(*child_layout_id);
                 let margin = window.layout_end_margin(*child_layout_id);
                 child_max = child_max
@@ -258,16 +439,17 @@ impl Element for Div {
             } else {
                 std::mem::take(&mut children_bounds)
             };
-            handle.set_children(scroll_bounds, &request_layout.child_layout_ids, window);
+            handle.set_children(scroll_bounds, child_layout_ids, window);
         }
 
         let looks_for_tab_stop = window.tab_stop_reveal.is_looking();
         let mut scroll_view = None;
-        let hitbox = self.interactivity.prepaint(
+        let hitbox = self.interactivity.prepaint_div_interactive(
             global_id,
             inspector_id,
             bounds,
             content_size,
+            has_children_or_hooks,
             window,
             cx,
             |style, scroll_offset, hitbox, window, cx| {
@@ -278,9 +460,8 @@ impl Element for Div {
                     return hitbox;
                 }
 
-                let scroll_offset = window.pixel_snap_point(scroll_offset);
-                window.with_image_cache(image_cache, |window| {
-                    window.with_element_offset(scroll_offset, |window| {
+                let run_in_cache = |window: &mut Window| {
+                    let mut prepaint_children = |window: &mut Window| {
                         if let Some(order_fn) = &self.prepaint_order_fn {
                             let order = order_fn(window, cx);
                             let mut prepainted =
@@ -312,12 +493,23 @@ impl Element for Div {
                                 child.prepaint(window, cx);
                             }
                         }
-                    });
+                    };
+                    if scroll_offset != crate::Point::default() {
+                        let scroll_offset = window.pixel_snap_point(scroll_offset);
+                        window.with_element_offset(scroll_offset, prepaint_children);
+                    } else {
+                        prepaint_children(window);
+                    }
 
                     if let Some(listener) = self.prepaint_listener.as_ref() {
                         listener(children_bounds, window, cx);
                     }
-                });
+                };
+                if image_cache.is_some() {
+                    window.with_image_cache(image_cache, run_in_cache);
+                } else {
+                    run_in_cache(window);
+                }
 
                 if looks_for_tab_stop {
                     let border = style.border_widths.to_pixels(window.rem_size());
@@ -339,36 +531,99 @@ impl Element for Div {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        request_layout: &mut Self::RequestLayoutState,
         hitbox: &mut Option<Hitbox>,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let has_children = !self.children.is_empty();
+        if self.interactivity.is_plain()
+            && global_id.is_none()
+            && inspector_id.is_none()
+            && hitbox.is_none()
+            && self.image_cache.is_none()
+        {
+            let base = &mut self.interactivity.base_style;
+            if base.visibility == Some(Visibility::Hidden) || base.display == Some(Display::None) {
+                return;
+            }
+            let has_clip = base.overflow.x.is_some_and(|o| o != Overflow::Visible)
+                || base.overflow.y.is_some_and(|o| o != Overflow::Visible);
+            let opacity = base.opacity;
+            let mut moved_text = if has_children && request_layout.plain_has_text_style {
+                Some(mem::take(&mut base.text))
+            } else {
+                None
+            };
+            let mut paint_body = |window: &mut Window| {
+                base.paint(bounds, window, cx, |window, cx| {
+                    if !has_children {
+                        if has_clip {
+                            window.with_content_clip(
+                                window.overflow_clip_for_refinement(bounds, base),
+                                |_| {},
+                            );
+                        }
+                        return;
+                    }
+                    let pushed_text = if let Some(text) = moved_text.take() {
+                        window.push_text_style(text);
+                        true
+                    } else {
+                        false
+                    };
+                    if has_clip {
+                        window.with_content_clip(
+                            window.overflow_clip_for_refinement(bounds, base),
+                            |window| {
+                                for child in &mut self.children {
+                                    child.paint(window, cx);
+                                }
+                            },
+                        );
+                    } else {
+                        for child in &mut self.children {
+                            child.paint(window, cx);
+                        }
+                    }
+                    if pushed_text {
+                        let _ = window.pop_text_style();
+                    }
+                });
+            };
+            if opacity.is_some() {
+                window.with_element_opacity(opacity, paint_body);
+            } else {
+                paint_body(window);
+            }
+            return;
+        }
+
         let image_cache = self
             .image_cache
             .as_mut()
             .map(|provider| provider.provide(window, cx));
-
-        window.with_image_cache(image_cache, |window| {
-            self.interactivity.paint(
+        let mut run = |window: &mut Window| {
+            self.interactivity.paint_div_interactive(
                 global_id,
                 inspector_id,
                 bounds,
                 hitbox.as_ref(),
+                has_children,
                 window,
                 cx,
-                |style, window, cx| {
-                    // skip children
-                    if style.display == Display::None {
-                        return;
-                    }
-
+                |window, cx| {
                     for child in &mut self.children {
                         child.paint(window, cx);
                     }
                 },
-            )
-        });
+            );
+        };
+        if image_cache.is_some() {
+            window.with_image_cache(image_cache, run);
+        } else {
+            run(window);
+        }
     }
 }
 
@@ -597,5 +852,153 @@ mod tests {
     #[gpui::test]
     fn dynamic_prepaint_order_ignores_out_of_bounds_indices(cx: &mut TestAppContext) {
         dynamic_prepaint_order_paints_each_child_once(cx, smallvec::smallvec![99, 2, 0]);
+    }
+
+    #[gpui::test]
+    fn plain_div_fast_path_matches_interactive_div_scene_and_text_styles(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let mut draw_tree = |interactive: bool| {
+            let observed_styles = Rc::new(RefCell::new(Vec::new()));
+            let probe =
+                |tag: &'static str, styles: &Rc<RefCell<Vec<(&'static str, crate::TextStyle)>>>| {
+                    let prepaint_styles = styles.clone();
+                    let paint_styles = styles.clone();
+                    crate::canvas(
+                        move |_, window, _| {
+                            prepaint_styles
+                                .borrow_mut()
+                                .push((tag, window.text_style()));
+                        },
+                        move |_, _, window, _| {
+                            paint_styles.borrow_mut().push((tag, window.text_style()));
+                        },
+                    )
+                    .size(px(10.))
+                };
+
+            let maybe_id = |el: Div, id: &'static str| {
+                if interactive {
+                    el.id(id).into_any_element()
+                } else {
+                    el.into_any_element()
+                }
+            };
+
+            let styles = observed_styles.clone();
+            cx.draw(
+                point(px(0.), px(0.)),
+                crate::size(px(200.), px(200.)),
+                move |_, _| {
+                    let mut neg_zero_underline = div()
+                        .flex()
+                        .text_color(crate::red())
+                        .text_size(px(15.))
+                        .child(probe("underline", &styles));
+                    neg_zero_underline.style().text.underline = Some(crate::UnderlineStyle {
+                        thickness: Pixels(-0.0),
+                        color: Some(crate::blue()),
+                        wavy: false,
+                    });
+
+                    maybe_id(
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .bg(crate::rgb(0x101820))
+                            .text_color(crate::green())
+                            .child(maybe_id(
+                                div()
+                                    .h(px(40.))
+                                    .bg(crate::rgb(0x223344))
+                                    .border(px(2.))
+                                    .border_color(crate::blue())
+                                    .rounded(px(4.))
+                                    .overflow_hidden()
+                                    .opacity(0.75)
+                                    .shadow(vec![
+                                        crate::BoxShadow::new(px(1.), px(2.), crate::black())
+                                            .blur_radius(px(3.)),
+                                    ])
+                                    .child(maybe_id(neg_zero_underline, "underline-div"))
+                                    .child(probe("after-underline", &styles)),
+                                "clipped-card",
+                            ))
+                            .child(maybe_id(
+                                div()
+                                    .h(px(20.))
+                                    .bg(crate::red())
+                                    .invisible()
+                                    .child(probe("invisible-child", &styles)),
+                                "invisible-div",
+                            ))
+                            .child(maybe_id(
+                                div()
+                                    .h(px(20.))
+                                    .bg(crate::blue())
+                                    .hidden()
+                                    .child(probe("hidden-child", &styles)),
+                                "hidden-div",
+                            ))
+                            .child(probe("sibling-restored", &styles)),
+                        "root",
+                    )
+                },
+            );
+
+            let (quads, shadows) = cx.update(|window, _| {
+                (
+                    window.rendered_frame.scene.quads.clone(),
+                    window.rendered_frame.scene.shadows.clone(),
+                )
+            });
+            let recorded = observed_styles.borrow().clone();
+            (quads, shadows, recorded)
+        };
+
+        let plain = draw_tree(false);
+        let interactive = draw_tree(true);
+        assert_eq!(plain.0, interactive.0, "quads diverged");
+        assert_eq!(plain.1, interactive.1, "shadows diverged");
+        assert_eq!(plain.2, interactive.2, "text styles diverged");
+        // Verify `-0.0` underline thickness was normalized to `+0.0` on the plain path.
+        let underline = plain
+            .2
+            .iter()
+            .find(|(tag, _)| *tag == "underline")
+            .unwrap()
+            .1
+            .underline
+            .unwrap();
+        assert_eq!(underline.thickness.0.to_bits(), 0.0_f32.to_bits());
+    }
+
+    #[gpui::test]
+    fn div_frame_state_stores_child_layouts_for_zero_one_and_many_children(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = &mut cx.add_empty_window();
+        for count in [0usize, 1, 5] {
+            let reported = Rc::new(RefCell::new(Vec::new()));
+            let reported_clone = reported.clone();
+            cx.draw(
+                point(px(0.), px(0.)),
+                crate::size(px(200.), px(200.)),
+                move |_, _| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .on_children_prepainted(move |bounds, _, _| {
+                            *reported_clone.borrow_mut() = bounds;
+                        })
+                        .children((0..count).map(|i| div().w(px(50.)).h(px(10. + i as f32))))
+                },
+            );
+            let bounds = reported.borrow();
+            assert_eq!(bounds.len(), count);
+            for (i, b) in bounds.iter().enumerate() {
+                assert_eq!(b.size.height, px(10. + i as f32));
+            }
+        }
     }
 }

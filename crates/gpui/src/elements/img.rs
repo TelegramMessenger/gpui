@@ -319,7 +319,7 @@ impl Element for Img {
         _prepaint: &mut Self::PrepaintState,
         builder: &mut crate::A11ySubtreeBuilder,
     ) {
-        if let Some(f) = self.interactivity.a11y_synthetic_children.take() {
+        if let Some(f) = self.interactivity.take_a11y_synthetic_children() {
             f(builder);
         }
     }

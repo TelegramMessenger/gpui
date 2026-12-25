@@ -14,7 +14,7 @@ impl Interactivity {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if self.hover_listener.is_none() {
+        if !self.has_hover_listener() {
             return;
         }
         let hovered = window.with_optional_state_mut(
@@ -30,12 +30,14 @@ impl Interactivity {
         };
 
         // Paint takes the listener, so share it.
-        let listener = self.hover_listener.take().map(Rc::new);
-        self.hover_listener = listener.clone().map(|listener| {
-            Box::new(move |hovered: &bool, window: &mut Window, cx: &mut App| {
-                listener(hovered, window, cx)
-            }) as _
-        });
+        let listener = self.take_hover_listener().map(Rc::new);
+        if let Some(listener) = listener.clone() {
+            self.set_hover_listener(Box::new(
+                move |hovered: &bool, window: &mut Window, cx: &mut App| {
+                    listener(hovered, window, cx)
+                },
+            ));
+        }
         window.defer(cx, move |window, cx| {
             // The mouse listeners of a painted element share this with the element's state.
             if hovered.strong_count() == 1

@@ -73,9 +73,10 @@ impl Interactivity {
         let TabStopReveal::Drawing(Some(target)) = window.tab_stop_reveal else {
             return;
         };
-        let Some(scroll_offset) = self.scroll_offset.as_ref() else {
+        let Some(scroll_offset) = self.scroll_offset() else {
             return;
         };
+        let scroll_max = self.scroll_max();
         let gutter = window.element_scrollbar_gutter();
         let viewport = Bounds::from_corners(
             bounds.origin + point(border.left, border.top),
@@ -89,16 +90,14 @@ impl Interactivity {
                 target.left()..target.right(),
                 viewport.left()..viewport.right(),
             );
-            scroll_offset.x =
-                (previous.x + distance).clamp(-self.scroll_max.x, PrecisePixels::ZERO);
+            scroll_offset.x = (previous.x + distance).clamp(-scroll_max.x, PrecisePixels::ZERO);
         }
         if overflow.y == Overflow::Scroll {
             let distance = distance(
                 target.top()..target.bottom(),
                 viewport.top()..viewport.bottom(),
             );
-            scroll_offset.y =
-                (previous.y + distance).clamp(-self.scroll_max.y, PrecisePixels::ZERO);
+            scroll_offset.y = (previous.y + distance).clamp(-scroll_max.y, PrecisePixels::ZERO);
         }
         if *scroll_offset == previous {
             return;

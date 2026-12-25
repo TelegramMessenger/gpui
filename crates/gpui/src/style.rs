@@ -668,6 +668,93 @@ impl Style {
             _ => Some(ClipBounds::from(bounds)),
         }
     }
+
+    /// Builds a `Style` containing every layout-affecting field from `refinement` without
+    /// cloning visual or text fields (`background`, `box_shadow`, `text`) that layout ignores.
+    #[inline]
+    pub(crate) fn for_layout(refinement: &StyleRefinement) -> Self {
+        let zero_length: Length = px(0.).into();
+        let zero_definite: DefiniteLength = px(0.).into();
+        Style {
+            display: refinement.display.unwrap_or(Display::Block),
+            overflow: Point {
+                x: refinement.overflow.x.unwrap_or(Overflow::Visible),
+                y: refinement.overflow.y.unwrap_or(Overflow::Visible),
+            },
+            scrollbar_width: refinement.scrollbar_width.unwrap_or_default(),
+            position: refinement.position.unwrap_or(Position::Relative),
+            inset: Edges {
+                top: refinement.inset.top.unwrap_or(Length::Auto),
+                right: refinement.inset.right.unwrap_or(Length::Auto),
+                bottom: refinement.inset.bottom.unwrap_or(Length::Auto),
+                left: refinement.inset.left.unwrap_or(Length::Auto),
+            },
+            margin: Edges {
+                top: refinement.margin.top.unwrap_or(zero_length),
+                right: refinement.margin.right.unwrap_or(zero_length),
+                bottom: refinement.margin.bottom.unwrap_or(zero_length),
+                left: refinement.margin.left.unwrap_or(zero_length),
+            },
+            padding: Edges {
+                top: refinement.padding.top.unwrap_or(zero_definite),
+                right: refinement.padding.right.unwrap_or(zero_definite),
+                bottom: refinement.padding.bottom.unwrap_or(zero_definite),
+                left: refinement.padding.left.unwrap_or(zero_definite),
+            },
+            border_widths: Edges {
+                top: refinement.border_widths.top.unwrap_or_default(),
+                right: refinement.border_widths.right.unwrap_or_default(),
+                bottom: refinement.border_widths.bottom.unwrap_or_default(),
+                left: refinement.border_widths.left.unwrap_or_default(),
+            },
+            size: Size {
+                width: refinement.size.width.unwrap_or(Length::Auto),
+                height: refinement.size.height.unwrap_or(Length::Auto),
+            },
+            min_size: Size {
+                width: refinement.min_size.width.unwrap_or(Length::Auto),
+                height: refinement.min_size.height.unwrap_or(Length::Auto),
+            },
+            max_size: Size {
+                width: refinement.max_size.width.unwrap_or(Length::Auto),
+                height: refinement.max_size.height.unwrap_or(Length::Auto),
+            },
+            aspect_ratio: refinement.aspect_ratio,
+            gap: Size {
+                width: refinement.gap.width.unwrap_or_default(),
+                height: refinement.gap.height.unwrap_or_default(),
+            },
+            align_items: refinement.align_items,
+            align_self: refinement.align_self,
+            align_content: refinement.align_content,
+            justify_content: refinement.justify_content,
+            flex_direction: refinement.flex_direction.unwrap_or(FlexDirection::Row),
+            flex_wrap: refinement.flex_wrap.unwrap_or(FlexWrap::NoWrap),
+            flex_grow: refinement.flex_grow.unwrap_or(0.0),
+            flex_shrink: refinement.flex_shrink.unwrap_or(1.0),
+            flex_basis: refinement.flex_basis.unwrap_or(Length::Auto),
+            grid_rows: refinement.grid_rows,
+            grid_cols: refinement.grid_cols,
+            grid_location: refinement.grid_location.clone(),
+
+            // Fields ignored by Taffy layout.
+            visibility: Visibility::Visible,
+            allow_concurrent_scroll: false,
+            restrict_scroll_to_axis: false,
+            background: None,
+            border_color: None,
+            border_style: BorderStyle::default(),
+            corner_radii: Corners::default(),
+            box_shadow: Vec::new(),
+            text: TextStyleRefinement::default(),
+            mouse_cursor: None,
+            opacity: None,
+            #[cfg(debug_assertions)]
+            debug: false,
+            #[cfg(debug_assertions)]
+            debug_below: false,
+        }
+    }
 }
 
 impl Default for Style {
@@ -1603,5 +1690,259 @@ mod tests {
             ObjectFit::ScaleDown.fit(bounds, narrow),
             Bounds::new(point(px(60.), px(45.)), narrow)
         );
+    }
+
+    #[test]
+    fn for_layout_matches_refined_style_on_all_layout_fields() {
+        let mut seed: u64 = 0x51a7_9c3d_1234_5678;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let pick_length = |n: u64| match n % 4 {
+            0 => None,
+            1 => Some(Length::Auto),
+            2 => Some(px((n % 100) as f32).into()),
+            _ => Some(Length::Definite(DefiniteLength::Fraction(
+                ((n % 10) as f32) / 10.0,
+            ))),
+        };
+        let pick_definite = |n: u64| match n % 3 {
+            0 => None,
+            1 => Some(px((n % 50) as f32).into()),
+            _ => Some(DefiniteLength::Fraction(((n % 10) as f32) / 10.0)),
+        };
+        let pick_abs = |n: u64| match n % 3 {
+            0 => None,
+            1 => Some(px((n % 20) as f32).into()),
+            _ => Some(rems(((n % 4) as f32) * 0.5).into()),
+        };
+
+        for case in 0..258 {
+            let mut r = StyleRefinement::default();
+            if case == 0 {
+                // All defaults
+            } else if case == 1 {
+                // Every layout AND visual/text field populated
+                r.display = Some(Display::Grid);
+                r.visibility = Some(Visibility::Hidden);
+                r.overflow = PointRefinement {
+                    x: Some(Overflow::Scroll),
+                    y: Some(Overflow::Hidden),
+                };
+                r.allow_concurrent_scroll = Some(true);
+                r.restrict_scroll_to_axis = Some(true);
+                r.scrollbar_width = Some(px(12.).into());
+                r.position = Some(Position::Absolute);
+                r.inset = EdgesRefinement {
+                    top: Some(px(3.).into()),
+                    right: Some(px(3.).into()),
+                    bottom: Some(px(3.).into()),
+                    left: Some(px(3.).into()),
+                };
+                r.margin = EdgesRefinement {
+                    top: Some(px(4.).into()),
+                    right: Some(px(4.).into()),
+                    bottom: Some(px(4.).into()),
+                    left: Some(px(4.).into()),
+                };
+                r.padding = EdgesRefinement {
+                    top: Some(px(5.).into()),
+                    right: Some(px(5.).into()),
+                    bottom: Some(px(5.).into()),
+                    left: Some(px(5.).into()),
+                };
+                r.border_widths = EdgesRefinement {
+                    top: Some(px(2.).into()),
+                    right: Some(px(2.).into()),
+                    bottom: Some(px(2.).into()),
+                    left: Some(px(2.).into()),
+                };
+                r.size = SizeRefinement {
+                    width: Some(px(80.).into()),
+                    height: Some(px(80.).into()),
+                };
+                r.min_size = SizeRefinement {
+                    width: Some(px(20.).into()),
+                    height: Some(px(20.).into()),
+                };
+                r.max_size = SizeRefinement {
+                    width: Some(px(200.).into()),
+                    height: Some(px(200.).into()),
+                };
+                r.aspect_ratio = Some(1.5);
+                r.gap = SizeRefinement {
+                    width: Some(px(6.).into()),
+                    height: Some(px(6.).into()),
+                };
+                r.align_items = Some(AlignItems::Center);
+                r.align_self = Some(AlignSelf::FlexEnd);
+                r.align_content = Some(AlignContent::SpaceBetween);
+                r.justify_content = Some(JustifyContent::SpaceAround);
+                r.flex_direction = Some(FlexDirection::ColumnReverse);
+                r.flex_wrap = Some(FlexWrap::Wrap);
+                r.flex_grow = Some(2.0);
+                r.flex_shrink = Some(0.5);
+                r.flex_basis = Some(px(40.).into());
+                r.background = Some(crate::red().into());
+                r.border_color = Some(crate::blue());
+                r.border_style = Some(BorderStyle::Dashed);
+                r.corner_radii = CornersRefinement {
+                    top_left: Some(px(8.).into()),
+                    top_right: Some(px(8.).into()),
+                    bottom_right: Some(px(8.).into()),
+                    bottom_left: Some(px(8.).into()),
+                };
+                r.box_shadow = Some(vec![BoxShadow::new(px(1.), px(2.), crate::black())]);
+                r.text.color = Some(crate::green());
+                r.text.font_family = Some("Inter".into());
+                r.mouse_cursor = Some(CursorStyle::PointingHand);
+                r.opacity = Some(0.5);
+                r.grid_cols = Some(GridTemplate {
+                    repeat: 3,
+                    min_size: GridTemplateMinSize::MinContent,
+                });
+                r.grid_rows = Some(GridTemplate {
+                    repeat: 2,
+                    min_size: GridTemplateMinSize::MaxContent,
+                });
+                r.grid_location = Some(GridLocation {
+                    row: crate::GridPlacement::Line(1)..crate::GridPlacement::Span(2),
+                    column: crate::GridPlacement::Auto..crate::GridPlacement::Line(3),
+                });
+            } else {
+                r.display = match next_u64() % 4 {
+                    0 => None,
+                    1 => Some(Display::Block),
+                    2 => Some(Display::Flex),
+                    _ => Some(Display::None),
+                };
+                r.overflow = PointRefinement {
+                    x: match next_u64() % 4 {
+                        0 => None,
+                        1 => Some(Overflow::Visible),
+                        2 => Some(Overflow::Hidden),
+                        _ => Some(Overflow::Scroll),
+                    },
+                    y: match next_u64() % 4 {
+                        0 => None,
+                        1 => Some(Overflow::Visible),
+                        2 => Some(Overflow::Clip),
+                        _ => Some(Overflow::Scroll),
+                    },
+                };
+                r.scrollbar_width = pick_abs(next_u64());
+                r.position = (next_u64() % 2 == 0).then_some(Position::Absolute);
+                r.inset = EdgesRefinement {
+                    top: pick_length(next_u64()),
+                    right: pick_length(next_u64()),
+                    bottom: pick_length(next_u64()),
+                    left: pick_length(next_u64()),
+                };
+                r.margin = EdgesRefinement {
+                    top: pick_length(next_u64()),
+                    right: pick_length(next_u64()),
+                    bottom: pick_length(next_u64()),
+                    left: pick_length(next_u64()),
+                };
+                r.padding = EdgesRefinement {
+                    top: pick_definite(next_u64()),
+                    right: pick_definite(next_u64()),
+                    bottom: pick_definite(next_u64()),
+                    left: pick_definite(next_u64()),
+                };
+                r.border_widths = EdgesRefinement {
+                    top: pick_abs(next_u64()),
+                    right: pick_abs(next_u64()),
+                    bottom: pick_abs(next_u64()),
+                    left: pick_abs(next_u64()),
+                };
+                r.size = SizeRefinement {
+                    width: pick_length(next_u64()),
+                    height: pick_length(next_u64()),
+                };
+                r.min_size = SizeRefinement {
+                    width: pick_length(next_u64()),
+                    height: pick_length(next_u64()),
+                };
+                r.max_size = SizeRefinement {
+                    width: pick_length(next_u64()),
+                    height: pick_length(next_u64()),
+                };
+                r.aspect_ratio = (next_u64() % 3 == 0).then(|| ((next_u64() % 10) + 1) as f32);
+                r.gap = SizeRefinement {
+                    width: pick_definite(next_u64()),
+                    height: pick_definite(next_u64()),
+                };
+                r.align_items = (next_u64() % 2 == 0).then_some(AlignItems::Stretch);
+                r.align_self = (next_u64() % 2 == 0).then_some(AlignSelf::Center);
+                r.align_content = (next_u64() % 2 == 0).then_some(AlignContent::FlexStart);
+                r.justify_content = (next_u64() % 2 == 0).then_some(JustifyContent::End);
+                r.flex_direction = (next_u64() % 2 == 0).then_some(FlexDirection::Column);
+                r.flex_wrap = (next_u64() % 2 == 0).then_some(FlexWrap::WrapReverse);
+                r.flex_grow = (next_u64() % 2 == 0).then(|| (next_u64() % 5) as f32);
+                r.flex_shrink = (next_u64() % 2 == 0).then(|| (next_u64() % 3) as f32);
+                r.flex_basis = pick_length(next_u64());
+                r.grid_cols = (next_u64() % 3 == 0).then_some(GridTemplate {
+                    repeat: 4,
+                    min_size: GridTemplateMinSize::MinContent,
+                });
+                r.grid_rows = (next_u64() % 3 == 0).then_some(GridTemplate {
+                    repeat: 2,
+                    min_size: GridTemplateMinSize::MaxContent,
+                });
+                if next_u64() % 2 == 0 {
+                    r.background = Some(crate::red().into());
+                    r.box_shadow = Some(vec![BoxShadow::new(px(1.), px(1.), crate::black())]);
+                    r.text.color = Some(crate::blue());
+                }
+            }
+
+            let expected = Style::default().refined(r.clone());
+            let actual = Style::for_layout(&r);
+
+            assert_eq!(actual.display, expected.display, "case {case}");
+            assert_eq!(actual.overflow, expected.overflow, "case {case}");
+            assert_eq!(
+                actual.scrollbar_width, expected.scrollbar_width,
+                "case {case}"
+            );
+            assert_eq!(actual.position, expected.position, "case {case}");
+            assert_eq!(actual.inset, expected.inset, "case {case}");
+            assert_eq!(actual.margin, expected.margin, "case {case}");
+            assert_eq!(actual.padding, expected.padding, "case {case}");
+            assert_eq!(actual.border_widths, expected.border_widths, "case {case}");
+            assert_eq!(actual.size, expected.size, "case {case}");
+            assert_eq!(actual.min_size, expected.min_size, "case {case}");
+            assert_eq!(actual.max_size, expected.max_size, "case {case}");
+            assert_eq!(actual.aspect_ratio, expected.aspect_ratio, "case {case}");
+            assert_eq!(actual.gap, expected.gap, "case {case}");
+            assert_eq!(actual.align_items, expected.align_items, "case {case}");
+            assert_eq!(actual.align_self, expected.align_self, "case {case}");
+            assert_eq!(actual.align_content, expected.align_content, "case {case}");
+            assert_eq!(
+                actual.justify_content, expected.justify_content,
+                "case {case}"
+            );
+            assert_eq!(
+                actual.flex_direction, expected.flex_direction,
+                "case {case}"
+            );
+            assert_eq!(actual.flex_wrap, expected.flex_wrap, "case {case}");
+            assert_eq!(actual.flex_grow, expected.flex_grow, "case {case}");
+            assert_eq!(actual.flex_shrink, expected.flex_shrink, "case {case}");
+            assert_eq!(actual.flex_basis, expected.flex_basis, "case {case}");
+            assert_eq!(actual.grid_rows, expected.grid_rows, "case {case}");
+            assert_eq!(actual.grid_cols, expected.grid_cols, "case {case}");
+            assert_eq!(actual.grid_location, expected.grid_location, "case {case}");
+
+            // Visual/text fields must not be cloned into the layout-only style.
+            assert!(actual.background.is_none(), "case {case}");
+            assert!(actual.box_shadow.is_empty(), "case {case}");
+            assert!(!actual.text.is_some(), "case {case}");
+        }
     }
 }
