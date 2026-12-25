@@ -90,7 +90,7 @@ pub struct WindowsPlatform {
     // The below members will never change throughout the entire lifecycle of the app.
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
-    handle: HWND,
+    pub(crate) handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
     display_status_notification: RefCell<Option<HPOWERNOTIFY>>,
@@ -1110,7 +1110,7 @@ impl Platform for WindowsPlatform {
 
     fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         match kind {
-            ClipboardKind::Standard => self.inner.read_from_clipboard(),
+            ClipboardKind::Standard => self.inner.read_from_clipboard(self.handle),
         }
     }
 
@@ -1273,9 +1273,9 @@ impl WindowsPlatformInner {
         self.wake_vsync();
     }
 
-    pub(crate) fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+    pub(crate) fn read_from_clipboard(&self, own_owner: HWND) -> Option<ClipboardItem> {
         let preferences = self.clipboard_image_preferences.borrow().clone();
-        read_from_clipboard(preferences.as_ref())
+        read_from_clipboard(preferences.as_ref(), own_owner)
     }
 
     fn new(context: &PlatformWindowCreateContext, hwnd: HWND) -> Result<Rc<Self>> {

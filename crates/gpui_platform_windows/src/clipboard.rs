@@ -10,6 +10,7 @@ use anyhow::Result;
 use itertools::Itertools;
 use windows::Win32::{
     Foundation::{E_ACCESSDENIED, HANDLE, HGLOBAL, HWND, POINT},
+    Globalization::{CP_ACP, MultiByteToWideChar},
     System::{
         DataExchange::{
             CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
@@ -19,7 +20,7 @@ use windows::Win32::{
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, CLIPBOARD_FORMAT},
     },
-    UI::Shell::{DROPFILES, DragQueryFileW, HDROP},
+    UI::Shell::{DROPFILES, HDROP},
 };
 use windows::core::{Owned, PCWSTR};
 
@@ -29,8 +30,6 @@ use gpui::{
 };
 
 use crate::platform::shell_path;
-
-const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
 
 static CLIPBOARD_HASH_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal text hash")));
@@ -240,8 +239,10 @@ fn joined_string(item: &ClipboardItem) -> Option<ClipboardString> {
         })
 }
 
+/// Reads the clipboard. `own_owner` is the window that our copies leave as the clipboard owner.
 pub(crate) fn read_from_clipboard(
     preferences: Option<&ClipboardImagePreferences>,
+    own_owner: HWND,
 ) -> Option<ClipboardItem> {
     let _clip = ClipboardGuard::open(None)?;
 
@@ -272,6 +273,17 @@ pub(crate) fn read_from_clipboard(
             }
             images.push((format, image));
         }
+    }
+
+    // Another program may render its image only when asked, and its text is what a paste takes.
+    // As on the other platforms, ask for the image only if there is no text.
+    let has_text = entries
+        .iter()
+        .any(|entry| matches!(entry, ClipboardEntry::String(string) if !string.text.is_empty()));
+    // SAFETY: This only queries the owner of the open clipboard.
+    let is_own = unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == own_owner);
+    if has_text && !is_own {
+        images.clear();
     }
 
     order_images(&mut images, preferences);
@@ -319,21 +331,63 @@ pub(crate) fn order_images(
     }
 }
 
-pub(crate) fn with_file_names<F>(hdrop: HDROP, mut f: F)
+pub(crate) fn with_file_names<F>(hdrop: HDROP, f: F)
 where
     F: FnMut(OsString),
 {
-    let file_count = unsafe { DragQueryFileW(hdrop, DRAGDROP_GET_FILES_COUNT, None) };
-    for file_index in 0..file_count {
-        let filename_length = unsafe { DragQueryFileW(hdrop, file_index, None) } as usize;
-        let mut buffer = vec![0u16; filename_length + 1];
-        let ret = unsafe { DragQueryFileW(hdrop, file_index, Some(buffer.as_mut_slice())) };
-        if ret == 0 {
-            log::error!("unable to read file name of dragged file");
-            continue;
-        }
-        f(OsString::from_wide(&buffer[..ret as usize]));
+    if let Some(block) = LockedGlobal::lock(HGLOBAL(hdrop.0)) {
+        drop_file_names(block.as_bytes(), f);
     }
+}
+
+/// Reads the names of a `DROPFILES` block in one pass. `DragQueryFileW` walks the list from its
+/// start for each name, so tens of thousands of files froze the window for seconds.
+fn drop_file_names(block: &[u8], mut f: impl FnMut(OsString)) {
+    let header_size = std::mem::size_of::<DROPFILES>();
+    let field = |at: usize| Some(u32::from_le_bytes(*block.get(at..)?.first_chunk()?));
+    let (Some(offset), Some(wide)) = (
+        field(std::mem::offset_of!(DROPFILES, pFiles)),
+        field(std::mem::offset_of!(DROPFILES, fWide)),
+    ) else {
+        return;
+    };
+    let offset = offset as usize;
+    let Some(list) = block.get(offset..).filter(|_| offset >= header_size) else {
+        return;
+    };
+    // An empty name ends the list, and a name that the block cuts off is left out.
+    if wide != 0 {
+        let words = list.chunks_exact(2);
+        let words = words.map(|word| u16::from_le_bytes([word[0], word[1]]));
+        let words = words.collect_vec();
+        for name in words.split_inclusive(|word| *word == 0) {
+            match name.split_last() {
+                Some((0, name)) if !name.is_empty() => f(OsString::from_wide(name)),
+                _ => return,
+            }
+        }
+    } else {
+        for name in list.split_inclusive(|byte| *byte == 0) {
+            match name.split_last() {
+                Some((0, name)) if !name.is_empty() => {
+                    if let Some(name) = ansi_name(name) {
+                        f(name);
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+fn ansi_name(name: &[u8]) -> Option<OsString> {
+    // SAFETY: The function reads the slice, and writes nothing when no buffer is passed.
+    let len = unsafe { MultiByteToWideChar(CP_ACP, Default::default(), name, None) };
+    let mut wide = vec![0; usize::try_from(len).ok()?];
+    // SAFETY: The binding passes the length of the writable buffer.
+    let len = unsafe { MultiByteToWideChar(CP_ACP, Default::default(), name, Some(&mut wide)) };
+    let wide = wide.get(..usize::try_from(len).ok()?)?;
+    (!wide.is_empty()).then(|| OsString::from_wide(wide))
 }
 
 /// The CF_HDROP file list used by both the clipboard and OLE drag-and-drop.
@@ -648,7 +702,64 @@ mod empty_text_tests;
 mod tests {
     use super::*;
     use crate::util::ComApartment;
-    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+    use windows::Win32::{
+        System::Com::COINIT_APARTMENTTHREADED,
+        UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE},
+    };
+
+    fn drop_block(wide: bool, list: &[u8]) -> Vec<u8> {
+        let mut block = vec![0; 20];
+        block[0] = 20;
+        block[16] = u8::from(wide);
+        block.extend_from_slice(list);
+        block
+    }
+
+    fn names_in(block: &[u8]) -> Vec<OsString> {
+        let mut names = Vec::new();
+        drop_file_names(block, |name| names.push(name));
+        names
+    }
+
+    #[test]
+    fn dropped_file_names_stay_within_the_block() {
+        let wide = |list: &str| {
+            let list = list.encode_utf16().flat_map(u16::to_le_bytes);
+            drop_block(true, &list.collect_vec())
+        };
+        assert_eq!(names_in(&wide("a.txt\0雪\0\0after\0")), ["a.txt", "雪"]);
+        assert_eq!(names_in(&wide("a.txt\0cut")), ["a.txt"]);
+        assert_eq!(names_in(&wide("\0")), [""; 0]);
+        assert_eq!(names_in(&drop_block(true, b"a\0\0\0\0")), ["a"]);
+        assert_eq!(names_in(&drop_block(true, b"a\0\0")), [""; 0]);
+        assert_eq!(
+            names_in(&drop_block(false, b"a.txt\0b\0\0")),
+            ["a.txt", "b"]
+        );
+        assert_eq!(names_in(&drop_block(false, b"cut")), [""; 0]);
+        let mut block = wide("a.txt\0\0");
+        for offset in [0, 19, 255] {
+            block[0] = offset;
+            assert_eq!(names_in(&block), [""; 0]);
+        }
+        assert_eq!(names_in(&block[..19]), [""; 0]);
+    }
+
+    #[test]
+    fn many_dropped_files_are_read_in_one_pass() {
+        let mut files = DropFiles::default();
+        for index in 0..50_000 {
+            let path = format!(r"C:\Users\name\Pictures\IMG_{index:07}.jpg");
+            files.push(Path::new(&path)).unwrap();
+        }
+        let global = files.into_global().unwrap();
+        let started_at = Instant::now();
+        let mut count = 0;
+        with_file_names(HDROP(global.0), |_| count += 1);
+        assert_eq!(count, 50_000);
+        // Reading each name from the start of the list takes more than a minute.
+        assert!(started_at.elapsed() < Duration::from_secs(10));
+    }
 
     fn files(paths: &[&str]) -> ClipboardEntry {
         ClipboardEntry::ExternalPaths(ExternalPaths(
@@ -886,7 +997,10 @@ mod tests {
                 .as_deref(),
                 Some(native)
             );
-            assert_eq!(read_from_clipboard(None), Some(item(expected)));
+            assert_eq!(
+                read_from_clipboard(None, platform.handle),
+                Some(item(expected))
+            );
         }
         for (received, expected) in [
             ("\u{feff}https://t.me/telegram", "https://t.me/telegram"),
@@ -895,12 +1009,12 @@ mod tests {
         ] {
             write_to_clipboard(ClipboardItem::new_string(received.into()));
             assert_eq!(
-                read_from_clipboard(None),
+                read_from_clipboard(None, platform.handle),
                 Some(ClipboardItem::new_string(expected.into()))
             );
             let tagged = ClipboardItem::new_string_with_json_metadata(received.into(), vec![3]);
             write_to_clipboard(tagged.clone());
-            assert_eq!(read_from_clipboard(None), Some(tagged));
+            assert_eq!(read_from_clipboard(None, platform.handle), Some(tagged));
         }
         let text = "héllo\n世界 🦀";
         for item in [
@@ -911,7 +1025,7 @@ mod tests {
             ClipboardItem::new_string("replacement".into()),
         ] {
             write_to_clipboard(item.clone());
-            assert_eq!(read_from_clipboard(None), Some(item));
+            assert_eq!(read_from_clipboard(None, platform.handle), Some(item));
         }
         let image = Image::from_bytes(
             ImageFormat::PNG,
@@ -919,7 +1033,7 @@ mod tests {
         );
         write_to_clipboard(ClipboardItem::new_string("before".into()));
         write_to_clipboard(ClipboardItem::new_image(&image));
-        let result = read_from_clipboard(None).expect("missing clipboard image");
+        let result = read_from_clipboard(None, platform.handle).expect("missing clipboard image");
         let [gpui::ClipboardEntry::Image(actual)] = result.entries() else {
             panic!("expected only an image");
         };
@@ -931,15 +1045,18 @@ mod tests {
             entries: vec![paths.clone()],
         };
         write_to_clipboard(files_only.clone());
-        assert_eq!(read_from_clipboard(None), Some(files_only.clone()));
+        assert_eq!(
+            read_from_clipboard(None, platform.handle),
+            Some(files_only.clone())
+        );
         let mut invalid = ClipboardItem::new_string("do not publish".into());
         invalid.entries.push(files(&[r"C:\valid", "C:\\bad\0path"]));
         write_to_clipboard(invalid);
-        assert_eq!(read_from_clipboard(None), Some(files_only));
+        assert_eq!(read_from_clipboard(None, platform.handle), Some(files_only));
         let mut mixed = ClipboardItem::new_string_with_json_metadata(text.into(), vec![5]);
         mixed.entries.extend([paths, image.clone().into()]);
         write_to_clipboard(mixed.clone());
-        let result = read_from_clipboard(None).unwrap();
+        let result = read_from_clipboard(None, platform.handle).unwrap();
         assert_eq!(result.entries()[..2], mixed.entries()[..2]);
         let [ClipboardEntry::Image(actual)] = &result.entries()[2..] else {
             panic!("missing image alongside files");
@@ -948,7 +1065,49 @@ mod tests {
         assert!(actual.bytes().starts_with(image.bytes()));
         let after = ClipboardItem::new_string("after".into());
         write_to_clipboard(after.clone());
-        assert_eq!(read_from_clipboard(None), Some(after));
+        assert_eq!(read_from_clipboard(None, platform.handle), Some(after));
+
+        // Another program copies a text and a picture of it, as spreadsheets do.
+        write_to_clipboard(mixed);
+        let formats = prepare_formats(&ClipboardItem {
+            entries: vec![ClipboardString::new("cells".into()).into(), image.into()],
+        })
+        .unwrap();
+        // SAFETY: The test owns the window, which outlives the reads.
+        let other = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                None,
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        {
+            let _clip = ClipboardGuard::open(Some(other)).unwrap();
+            // SAFETY: The guard keeps the clipboard open for the live window.
+            unsafe { EmptyClipboard() }.unwrap();
+            publish_formats(formats, |format, global| {
+                // SAFETY: The unlocked allocation belongs to us until the call succeeds.
+                unsafe { SetClipboardData(format, Some(HANDLE(global.0)))? };
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            read_from_clipboard(None, platform.handle),
+            Some(ClipboardItem::new_string("cells".into()))
+        );
+        // SAFETY: The test created this window.
+        unsafe { DestroyWindow(other) }.unwrap();
     }
 
     const GIF: &[u8] = b"GIF89a\x02\0\x02\0\x80\0\0\xff\0\0\0\0\0\
