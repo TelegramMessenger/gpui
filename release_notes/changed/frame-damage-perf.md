@@ -1,0 +1,1 @@
+gpui: Speed up `FrameDamage::advance`, `PaintedFrame::record`, and `TransformationMatrix::is_unit` on all architectures by storing damage keys/regions separately with reused generation-tagged matching buffers and direct primitive hashing, retaining unchanged `MonochromeSprite` prefixes and suffixes in a gap buffer, and checking identity transforms branchlessly.

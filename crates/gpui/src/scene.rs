@@ -2910,6 +2910,11 @@ pub struct SpriteAnimationId(u32);
 impl SpriteAnimationId {
     /// No animation.
     pub const NONE: Self = Self(u32::MAX);
+
+    #[inline(always)]
+    pub(super) fn raw(self) -> u32 {
+        self.0
+    }
 }
 
 impl Default for SpriteAnimationId {

@@ -11,7 +11,7 @@ pub struct PaintedFrame {
     quads: Vec<Quad>,
     paths: Vec<PaintedPath>,
     underlines: Vec<Underline>,
-    monochrome_sprites: Vec<MonochromeSprite>,
+    monochrome_sprites: GapSprites,
     subpixel_sprites: Vec<SubpixelSprite>,
     polychrome_sprites: Vec<PolychromeSprite>,
     effects: Vec<(DrawOrder, u64)>,
@@ -35,7 +35,7 @@ impl PaintedFrame {
         record_slice(&mut self.quads, &scene.quads);
         record_slice(&mut self.paths, &scene.paths);
         record_slice(&mut self.underlines, &scene.underlines);
-        record_slice(&mut self.monochrome_sprites, &scene.monochrome_sprites);
+        self.monochrome_sprites.record(&scene.monochrome_sprites);
         record_slice(&mut self.subpixel_sprites, &scene.subpixel_sprites);
         record_slice(&mut self.polychrome_sprites, &scene.polychrome_sprites);
         self.effects.clear();
@@ -69,7 +69,7 @@ impl PaintedFrame {
             // A spinner or a progress ring changes only paths, and there are far fewer of
             // them than glyphs.
             && self.paths == scene.paths
-            && self.monochrome_sprites == scene.monochrome_sprites
+            && self.monochrome_sprites.matches(&scene.monochrome_sprites)
             && self.subpixel_sprites == scene.subpixel_sprites
             && self.polychrome_sprites == scene.polychrome_sprites
             && self.shadows == scene.shadows
@@ -82,6 +82,214 @@ fn effects(scene: &Scene) -> impl Iterator<Item = (DrawOrder, u64)> {
         .customs
         .iter()
         .filter_map(|custom| Some((custom.order, custom.effect()?.content_key())))
+}
+
+#[derive(Default)]
+struct GapSprites {
+    data: Vec<MonochromeSprite>,
+    gap_start: usize,
+    gap_len: usize,
+}
+
+#[inline(always)]
+fn pair_u32(a: u32, b: u32) -> u64 {
+    u64::from(a) | (u64::from(b) << 32)
+}
+
+#[inline(always)]
+fn pair_f32(a: f32, b: f32) -> u64 {
+    pair_u32(a.to_bits(), b.to_bits())
+}
+
+#[inline(always)]
+fn same_sprite_bits(a: &MonochromeSprite, b: &MonochromeSprite) -> bool {
+    let diff = (pair_u32(a.order, a.animation.raw()) ^ pair_u32(b.order, b.animation.raw()))
+        | (pair_u32(a.tile.texture_id.index, a.tile.texture_id.kind as u32)
+            ^ pair_u32(b.tile.texture_id.index, b.tile.texture_id.kind as u32))
+        | (pair_u32(a.tile.tile_id.0, a.tile.padding) ^ pair_u32(b.tile.tile_id.0, b.tile.padding))
+        | (pair_u32(
+            a.tile.bounds.origin.x.0 as u32,
+            a.tile.bounds.origin.y.0 as u32,
+        ) ^ pair_u32(
+            b.tile.bounds.origin.x.0 as u32,
+            b.tile.bounds.origin.y.0 as u32,
+        ))
+        | (pair_u32(
+            a.tile.bounds.size.width.0 as u32,
+            a.tile.bounds.size.height.0 as u32,
+        ) ^ pair_u32(
+            b.tile.bounds.size.width.0 as u32,
+            b.tile.bounds.size.height.0 as u32,
+        ))
+        | (pair_f32(a.bounds.origin.x.0, a.bounds.origin.y.0)
+            ^ pair_f32(b.bounds.origin.x.0, b.bounds.origin.y.0))
+        | (pair_f32(a.bounds.size.width.0, a.bounds.size.height.0)
+            ^ pair_f32(b.bounds.size.width.0, b.bounds.size.height.0))
+        | (pair_f32(
+            a.content_mask.bounds.origin.x.0,
+            a.content_mask.bounds.origin.y.0,
+        ) ^ pair_f32(
+            b.content_mask.bounds.origin.x.0,
+            b.content_mask.bounds.origin.y.0,
+        ))
+        | (pair_f32(
+            a.content_mask.bounds.size.width.0,
+            a.content_mask.bounds.size.height.0,
+        ) ^ pair_f32(
+            b.content_mask.bounds.size.width.0,
+            b.content_mask.bounds.size.height.0,
+        ))
+        | (pair_f32(a.color.h, a.color.s) ^ pair_f32(b.color.h, b.color.s))
+        | (pair_f32(a.color.l, a.color.a) ^ pair_f32(b.color.l, b.color.a))
+        | (pair_f32(
+            a.transformation.rotation_scale[0][0],
+            a.transformation.rotation_scale[0][1],
+        ) ^ pair_f32(
+            b.transformation.rotation_scale[0][0],
+            b.transformation.rotation_scale[0][1],
+        ))
+        | (pair_f32(
+            a.transformation.rotation_scale[1][0],
+            a.transformation.rotation_scale[1][1],
+        ) ^ pair_f32(
+            b.transformation.rotation_scale[1][0],
+            b.transformation.rotation_scale[1][1],
+        ))
+        | (pair_f32(
+            a.transformation.translation[0],
+            a.transformation.translation[1],
+        ) ^ pair_f32(
+            b.transformation.translation[0],
+            b.transformation.translation[1],
+        ));
+    diff == 0
+}
+
+#[inline]
+fn common_prefix(a: &[MonochromeSprite], b: &[MonochromeSprite]) -> usize {
+    let limit = a.len().min(b.len());
+    let mut i = 0;
+    while i < limit && same_sprite_bits(&a[i], &b[i]) {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn common_suffix(a: &[MonochromeSprite], b: &[MonochromeSprite], limit: usize) -> usize {
+    let mut count = 0;
+    while count < limit && same_sprite_bits(&a[a.len() - 1 - count], &b[b.len() - 1 - count]) {
+        count += 1;
+    }
+    count
+}
+
+impl GapSprites {
+    const SLACK: usize = 256;
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.data.len() - self.gap_len
+    }
+
+    #[inline(always)]
+    fn front(&self) -> &[MonochromeSprite] {
+        &self.data[..self.gap_start]
+    }
+
+    #[inline(always)]
+    fn back(&self) -> &[MonochromeSprite] {
+        &self.data[self.gap_start + self.gap_len..]
+    }
+
+    #[inline]
+    fn matches(&self, current: &[MonochromeSprite]) -> bool {
+        let front = self.front();
+        let back = self.back();
+        current.len() == front.len() + back.len()
+            && current[..front.len()] == *front
+            && current[front.len()..] == *back
+    }
+
+    fn record(&mut self, current: &[MonochromeSprite]) {
+        let old_len = self.len();
+        let new_len = current.len();
+        let recent = old_len.max(new_len);
+        if self.data.capacity() > 1024.max(recent * 4) {
+            self.data = current.to_vec();
+            self.gap_start = new_len;
+            self.gap_len = 0;
+            return;
+        }
+        if old_len == 0 {
+            self.data.clear();
+            self.data.extend_from_slice(current);
+            self.gap_start = new_len;
+            self.gap_len = 0;
+            return;
+        }
+        let front = self.front();
+        let back = self.back();
+        let common = old_len.min(new_len);
+        let front_prefix = common_prefix(front, current);
+        let prefix = if front_prefix == front.len() && front_prefix < common {
+            front_prefix + common_prefix(back, &current[front_prefix..])
+        } else {
+            front_prefix
+        };
+        let max_suffix = common - prefix;
+        let back_limit = back.len().min(max_suffix);
+        let back_suffix = common_suffix(back, current, back_limit);
+        let suffix = if back_suffix == back.len() && back_suffix < max_suffix {
+            let rem = max_suffix - back_suffix;
+            back_suffix + common_suffix(front, &current[..new_len - back_suffix], rem)
+        } else {
+            back_suffix
+        };
+        let old_mid_len = old_len - prefix - suffix;
+        let new_mid = &current[prefix..new_len - suffix];
+        if old_mid_len == 0 && new_mid.is_empty() {
+            return;
+        }
+        if prefix == 0 && suffix == 0 {
+            self.data.clear();
+            self.data.extend_from_slice(current);
+            self.gap_start = new_len;
+            self.gap_len = 0;
+            return;
+        }
+        let target_gap = prefix + old_mid_len;
+        if self.gap_start < target_gap {
+            let shift = target_gap - self.gap_start;
+            self.data.copy_within(
+                self.gap_start + self.gap_len..self.gap_start + self.gap_len + shift,
+                self.gap_start,
+            );
+            self.gap_start = target_gap;
+        } else if self.gap_start > target_gap {
+            self.data
+                .copy_within(target_gap..self.gap_start, target_gap + self.gap_len);
+            self.gap_start = target_gap;
+        }
+        if new_mid.len() <= old_mid_len + self.gap_len {
+            self.data[prefix..prefix + new_mid.len()].copy_from_slice(new_mid);
+            self.gap_len = old_mid_len + self.gap_len - new_mid.len();
+            self.gap_start = prefix + new_mid.len();
+            return;
+        }
+        let slack = Self::SLACK;
+        let mut next = Vec::with_capacity(new_len + slack);
+        next.extend_from_slice(&current[..prefix + new_mid.len()]);
+        if !new_mid.is_empty() {
+            next.resize(prefix + new_mid.len() + slack, new_mid[0]);
+        } else {
+            next.resize(prefix + slack, current[0]);
+        }
+        next.extend_from_slice(&current[new_len - suffix..]);
+        self.data = next;
+        self.gap_start = prefix + new_mid.len();
+        self.gap_len = slack;
+    }
 }
 
 fn record_slice<T: Clone>(previous: &mut Vec<T>, current: &[T]) {
@@ -424,5 +632,174 @@ mod tests {
         assert!(!painted.matches(&plain));
         assert!(painted.record(&plain));
         assert!(painted.matches(&plain));
+    }
+
+    #[test]
+    fn gap_sprites_matches_vec_across_edits_moves_and_edge_floats() {
+        let sprite = |order: u32, x: f32| MonochromeSprite {
+            order,
+            animation: SpriteAnimationId::NONE,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: AtlasTextureKind::Monochrome,
+                },
+                tile_id: TileId(order),
+                padding: 0,
+                bounds: Bounds {
+                    origin: point(crate::DevicePixels(0), crate::DevicePixels(0)),
+                    size: size(crate::DevicePixels(8), crate::DevicePixels(8)),
+                },
+            },
+            bounds: bounds(x),
+            content_mask: ContentMask { bounds: bounds(0.) },
+            color: black(),
+            transformation: TransformationMatrix::unit(),
+        };
+
+        let mut gap = GapSprites::default();
+        let mut state: Vec<MonochromeSprite> = (0..64).map(|i| sprite(i, i as f32)).collect();
+        gap.record(&state);
+        assert!(gap.matches(&state));
+
+        state.insert(20, sprite(200, 20.5));
+        gap.record(&state);
+        assert!(gap.matches(&state));
+        assert!(gap.gap_len > 0);
+
+        state.drain(40..45);
+        gap.record(&state);
+        assert!(gap.matches(&state));
+
+        state.splice(5..8, [sprite(301, 5.1), sprite(302, 5.2)]);
+        gap.record(&state);
+        assert!(gap.matches(&state));
+
+        let orig = state[10];
+        let mut neg = orig;
+        neg.transformation.translation[0] = -0.0;
+        state[10] = neg;
+        assert!(gap.matches(&state));
+        gap.record(&state);
+        assert!(gap.matches(&state));
+        state[10] = orig;
+        gap.record(&state);
+        assert!(gap.matches(&state));
+
+        let mut with_nan = sprite(12, f32::NAN);
+        with_nan.order = 12;
+        state[12] = with_nan;
+        gap.record(&state);
+        assert_eq!(gap.matches(&state), state == state);
+
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u32 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as u32
+        };
+        state = (0..128).map(|i| sprite(i, i as f32)).collect();
+        gap.record(&state);
+        assert!(gap.matches(&state));
+        for step in 0..200u32 {
+            let op = next_u32() % 5;
+            match op {
+                0 if !state.is_empty() => {
+                    let at = next_u32() as usize % state.len();
+                    state[at] = sprite(step + 1000, step as f32);
+                }
+                1 => {
+                    let at = next_u32() as usize % (state.len() + 1);
+                    state.insert(at, sprite(step + 2000, step as f32));
+                }
+                2 if !state.is_empty() => {
+                    let at = next_u32() as usize % state.len();
+                    state.remove(at);
+                }
+                3 => {
+                    let mut wrong = state.clone();
+                    if !wrong.is_empty() {
+                        let at = next_u32() as usize % wrong.len();
+                        wrong[at].order ^= 1;
+                        assert!(!gap.matches(&wrong));
+                    }
+                    continue;
+                }
+                _ => {
+                    let len = (next_u32() % 40) as usize;
+                    state = (0..len)
+                        .map(|i| sprite(step * 100 + i as u32, i as f32))
+                        .collect();
+                }
+            }
+            gap.record(&state);
+            assert!(gap.matches(&state));
+        }
+
+        let large: Vec<MonochromeSprite> = (0..2048).map(|i| sprite(i, i as f32)).collect();
+        gap.record(&large);
+        let peak = gap.data.capacity();
+        let small = [sprite(1, 1.0)];
+        gap.record(&small);
+        assert!(gap.matches(&small));
+        gap.record(&[sprite(2, 2.0)]);
+        assert!(gap.data.capacity() < peak);
+        assert!(gap.matches(&[sprite(2, 2.0)]));
+    }
+
+    #[test]
+    fn same_sprite_bits_detects_every_field_change() {
+        let base = MonochromeSprite {
+            order: 1,
+            animation: SpriteAnimationId::NONE,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 2,
+                    kind: AtlasTextureKind::Monochrome,
+                },
+                tile_id: TileId(3),
+                padding: 4,
+                bounds: Bounds {
+                    origin: point(crate::DevicePixels(5), crate::DevicePixels(6)),
+                    size: size(crate::DevicePixels(7), crate::DevicePixels(8)),
+                },
+            },
+            bounds: bounds(9.0),
+            content_mask: ContentMask {
+                bounds: bounds(10.0),
+            },
+            color: black(),
+            transformation: TransformationMatrix::unit(),
+        };
+        assert!(same_sprite_bits(&base, &base));
+
+        let mut changed = base;
+        changed.order = 2;
+        assert!(!same_sprite_bits(&base, &changed));
+        changed = base;
+        changed.tile.texture_id.index = 99;
+        assert!(!same_sprite_bits(&base, &changed));
+        changed = base;
+        changed.tile.tile_id = TileId(99);
+        assert!(!same_sprite_bits(&base, &changed));
+        changed = base;
+        changed.tile.padding = 99;
+        assert!(!same_sprite_bits(&base, &changed));
+        changed = base;
+        changed.tile.texture_id.kind = AtlasTextureKind::Subpixel;
+        assert!(!same_sprite_bits(&base, &changed));
+        changed = base;
+        changed.tile.bounds.size.height = crate::DevicePixels(9);
+        assert!(!same_sprite_bits(&base, &changed));
+        changed = base;
+        changed.content_mask.bounds.origin.y = crate::ScaledPixels(1.0);
+        assert!(!same_sprite_bits(&base, &changed));
+        changed = base;
+        changed.color = white();
+        assert!(!same_sprite_bits(&base, &changed));
+        changed = base;
+        changed.transformation.translation[1] = -0.0;
+        assert!(!same_sprite_bits(&base, &changed));
     }
 }

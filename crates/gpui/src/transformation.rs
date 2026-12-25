@@ -60,14 +60,19 @@ impl TransformationMatrix {
     }
 
     /// Returns true if this matrix is the identity transform.
-    #[inline]
+    #[inline(always)]
     pub fn is_unit(&self) -> bool {
-        self.rotation_scale[0][0] == 1.0
-            && self.rotation_scale[0][1] == 0.0
-            && self.rotation_scale[1][0] == 0.0
-            && self.rotation_scale[1][1] == 1.0
-            && self.translation[0] == 0.0
-            && self.translation[1] == 0.0
+        const ONE: u32 = 1.0f32.to_bits();
+        const MAG_MASK: u32 = 0x7fff_ffff;
+        let [[xx, xy], [yx, yy]] = self.rotation_scale;
+        let [tx, ty] = self.translation;
+        ((xx.to_bits() ^ ONE)
+            | (xy.to_bits() & MAG_MASK)
+            | (yx.to_bits() & MAG_MASK)
+            | (yy.to_bits() ^ ONE)
+            | (tx.to_bits() & MAG_MASK)
+            | (ty.to_bits() & MAG_MASK))
+            == 0
     }
 
     /// Move the origin by a given point
@@ -505,5 +510,37 @@ impl From<Transformation> for TimedTransformation {
         Self::new(Duration::ZERO)
             .from(transformation)
             .to(transformation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_unit_matches_exact_ieee_equality_for_edge_floats() {
+        assert!(TransformationMatrix::unit().is_unit());
+
+        let mut neg_zero = TransformationMatrix::unit();
+        neg_zero.rotation_scale[0][1] = -0.0;
+        neg_zero.rotation_scale[1][0] = -0.0;
+        neg_zero.translation = [-0.0, -0.0];
+        assert!(neg_zero.is_unit());
+
+        let mut neg_one = TransformationMatrix::unit();
+        neg_one.rotation_scale[0][0] = -1.0;
+        assert!(!neg_one.is_unit());
+
+        let mut tiny = TransformationMatrix::unit();
+        tiny.translation[0] = f32::MIN_POSITIVE;
+        assert!(!tiny.is_unit());
+
+        let mut nan = TransformationMatrix::unit();
+        nan.rotation_scale[1][1] = f32::NAN;
+        assert!(!nan.is_unit());
+
+        let mut nan_tx = TransformationMatrix::unit();
+        nan_tx.translation[1] = f32::NAN;
+        assert!(!nan_tx.is_unit());
     }
 }
