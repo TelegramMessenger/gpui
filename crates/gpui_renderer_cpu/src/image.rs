@@ -475,6 +475,25 @@ fn blend_straight(below: &mut [u32; 4], pixels: &[u32; 4], opacity: u16) {
 
 #[inline(never)]
 fn blend_premultiplied_span(below: &mut [[u32; 4]], pixels: &[[u32; 4]], opacity: u16) {
+    if opacity == FULL {
+        for (below, pixels) in below.iter_mut().zip(pixels) {
+            let source = pixels.map(u32::to_le_bytes);
+            let mut bytes = below.map(u32::to_le_bytes);
+            let keep = source.map(|pixel| [u16::from(255 - pixel[3]); 4]);
+            for ((byte, color), keep) in bytes
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(source.as_flattened())
+                .zip(keep.as_flattened())
+            {
+                let old = u16::from(*byte);
+                let product = old * keep;
+                *byte = blend::add(u16::from(*color) << 8, product + ((product + old) >> 8));
+            }
+            *below = bytes.map(u32::from_le_bytes);
+        }
+        return;
+    }
     for (below, pixels) in below.iter_mut().zip(pixels) {
         let mut keeps = [0u16; 16];
         let mut colors = [[0u8; 4]; 4];
@@ -613,6 +632,22 @@ mod tests {
         let mut in_place = samples;
         gray_in_place(&mut in_place);
         assert_eq!(in_place, expected);
+    }
+
+    #[test]
+    fn full_opacity_keeps_the_same_background_for_every_alpha() {
+        let background =
+            std::array::from_fn::<_, 256, _>(|byte| u32::from_le_bytes([byte as u8; 4]));
+        for alpha in 0..=255 {
+            let pixel = u32::from_le_bytes([0, alpha / 2, 255, alpha]);
+            let mut actual = background;
+            blend_pixels(&mut actual, &[pixel; 256], FULL, true);
+            assert_eq!(
+                actual,
+                background.map(|below| reference_blend_pixel(below, pixel, FULL, true)),
+                "alpha {alpha}"
+            );
+        }
     }
 
     #[test]
