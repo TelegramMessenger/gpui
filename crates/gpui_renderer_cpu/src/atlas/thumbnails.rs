@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{
+    Arc, Mutex, OnceLock, PoisonError,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use gpui::{DevicePixels, Point, PolychromeSprite};
 
@@ -16,6 +19,7 @@ const SIDE: usize = 128;
 pub(super) struct Thumbnails {
     pub(super) frame: u64,
     slots: OnceLock<Box<[Mutex<Option<Entry>>]>>,
+    retained_bytes: AtomicUsize,
 }
 
 struct Entry {
@@ -25,6 +29,14 @@ struct Entry {
     pixels: Option<Arc<Vec<u32>>>,
 }
 
+impl Entry {
+    fn bytes(&self) -> usize {
+        self.pixels
+            .as_ref()
+            .map_or(0, |pixels| size_of_val(pixels.as_slice()))
+    }
+}
+
 impl Thumbnails {
     pub(super) fn remove(&mut self, origin: Point<DevicePixels>) {
         if let Some(slots) = self.slots.get_mut() {
@@ -32,23 +44,16 @@ impl Thumbnails {
             let slot = slots[index % SLOTS]
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner);
-            if slot.as_ref().is_some_and(|entry| entry.index == index) {
-                *slot = None;
+            if let Some(entry) = slot.take_if(|entry| entry.index == index) {
+                *self.retained_bytes.get_mut() -= entry.bytes();
             }
         }
     }
 
     pub(super) fn bytes(&self) -> usize {
-        let Some(slots) = self.slots.get() else {
-            return 0;
-        };
-        slots
-            .iter()
-            .filter_map(|slot| {
-                let slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                Some(size_of_val(slot.as_ref()?.pixels.as_ref()?.as_slice()))
-            })
-            .sum()
+        // Tile accounting is read outside the draw, after all painter threads have joined.
+        // Slot owners update this total under their locks.
+        self.retained_bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -118,16 +123,128 @@ impl Tiles<'_> {
                 scaler.sample_row(&tile, y, row);
             }
             let pixels = Arc::new(pixels);
+            thumbnails
+                .retained_bytes
+                .fetch_add(size_of_val(pixels.as_slice()), Ordering::Relaxed);
             entry.pixels = Some(pixels.clone());
             return Some(pixels);
         }
         // Wait for a second use. A single video frame or a changing zoom need no copy.
-        *slot = Some(Entry {
+        if let Some(previous) = slot.replace(Entry {
             index,
             size,
             first_frame: thumbnails.frame,
             pixels: None,
-        });
+        }) && let Some(pixels) = previous.pixels
+        {
+            thumbnails
+                .retained_bytes
+                .fetch_sub(size_of_val(pixels.as_slice()), Ordering::Relaxed);
+        }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atlas::CpuAtlas;
+    use anyhow::{Context as _, Result};
+    use gpui::{AtlasKey, ImageId, PlatformAtlas, RenderImageParams, point, size};
+
+    #[test]
+    fn accounts_only_for_live_cached_thumbnails() -> Result<()> {
+        let atlas = CpuAtlas::default();
+        let key = |id| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            })
+        };
+        let extent = size(DevicePixels(100), DevicePixels(100));
+        let photos = (0..=SLOTS)
+            .map(|id| {
+                atlas
+                    .get_or_insert_with(key(id), &mut || {
+                        Ok(Some((extent, [0, 0, 255, 255].repeat(100 * 100).into())))
+                    })?
+                    .context("the atlas has no tile")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let texture = photos[0].texture_id;
+        let source_bytes = atlas.texture_bytes(texture);
+        let frame = |pictures: &[(usize, usize)], expected: &[bool]| -> Result<()> {
+            atlas.with_tiles(|tiles| {
+                for (&(index, side), &cached) in pictures.iter().zip(expected) {
+                    let bounds = gpui::Bounds {
+                        origin: point(0.0.into(), 0.0.into()),
+                        size: size((side as f32).into(), (side as f32).into()),
+                    };
+                    let sprite = PolychromeSprite {
+                        order: 0,
+                        #[cfg(gpui_corner_curve)]
+                        corner_curve: Default::default(),
+                        pad: 0,
+                        tile: photos[index],
+                        grayscale: false.into(),
+                        opacity: 1.0,
+                        bounds,
+                        content_mask: gpui::ContentMask { bounds },
+                        corner_radii: Default::default(),
+                    };
+                    let (tile, _) = tiles.polychrome(&sprite.tile).context("missing tile")?;
+                    let area = DamageRegion {
+                        left: 0,
+                        top: 0,
+                        right: side as i32,
+                        bottom: side as i32,
+                    };
+                    assert_eq!(tiles.thumbnail(&sprite, tile, area).is_some(), cached);
+                }
+                Ok(())
+            })
+        };
+
+        frame(&[(0, 20), (1, 30)], &[false, false])?;
+        assert_eq!(atlas.texture_bytes(texture), source_bytes);
+        frame(&[(0, 20), (1, 30)], &[true, true])?;
+        assert_eq!(
+            atlas.texture_bytes(texture),
+            source_bytes + (20 * 20 + 30 * 30) * 4
+        );
+
+        // Replacing a slot evicts its old pixels immediately, before a replacement is cached.
+        frame(&[(SLOTS, 40), (1, 30)], &[false, true])?;
+        assert_eq!(atlas.texture_bytes(texture), source_bytes + 30 * 30 * 4);
+        frame(&[(SLOTS, 40), (1, 30)], &[true, true])?;
+        assert_eq!(
+            atlas.texture_bytes(texture),
+            source_bytes + (40 * 40 + 30 * 30) * 4
+        );
+
+        frame(&[(SLOTS, 40), (1, 25)], &[true, false])?;
+        assert_eq!(atlas.texture_bytes(texture), source_bytes + 40 * 40 * 4);
+        frame(&[(SLOTS, 40), (1, 25)], &[true, true])?;
+        assert_eq!(
+            atlas.texture_bytes(texture),
+            source_bytes + (40 * 40 + 25 * 25) * 4
+        );
+
+        atlas.remove(&key(0));
+        let remaining_source_bytes = source_bytes - source_bytes / photos.len();
+        assert_eq!(
+            atlas.texture_bytes(texture),
+            remaining_source_bytes + (40 * 40 + 25 * 25) * 4
+        );
+        atlas.remove(&key(SLOTS));
+        assert_eq!(
+            atlas.texture_bytes(texture),
+            source_bytes - 2 * (source_bytes / photos.len()) + 25 * 25 * 4
+        );
+        for id in 1..SLOTS {
+            atlas.remove(&key(id));
+        }
+        assert_eq!(atlas.texture_bytes(texture), 0);
+        Ok(())
     }
 }
