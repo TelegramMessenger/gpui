@@ -27,7 +27,6 @@ use crate::{
     PathCurve, PathTile, Pixels, PlacedEffect, Point, ScaledPixels, TimedTransformation,
     TransformationMatrix, path::PathTiles, point, size,
 };
-use smallvec::SmallVec;
 use std::{
     borrow::Cow,
     collections::VecDeque,
@@ -279,6 +278,16 @@ struct SceneRetention {
 }
 
 #[derive(Default)]
+struct UniformSpriteTextures {
+    /// Set by [`Scene::finish`] when every finished sprite in a lane shares one
+    /// [`AtlasTextureId`], paired with the finished vector length so later
+    /// length-changing mutations invalidate the fast path automatically.
+    monochrome: Option<(AtlasTextureId, usize)>,
+    subpixel: Option<(AtlasTextureId, usize)>,
+    polychrome: Option<(AtlasTextureId, usize)>,
+}
+
+#[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
     /// Transient buffer holding primitives only while nested layers are open.
@@ -302,6 +311,7 @@ pub struct Scene {
     culled_layers: usize,
     /// Reusable scratch buffers for index-keyed sorting in [`Self::finish`].
     sort_scratch: SortScratch,
+    uniform_sprite_textures: UniformSpriteTextures,
     composite: CompositeState,
     has_activity: bool,
     frame_peaks: FramePeaks,
@@ -384,6 +394,7 @@ impl Scene {
         self.direct_layer = None;
         self.culled_primitives = 0;
         self.culled_layers = 0;
+        self.uniform_sprite_textures = UniformSpriteTextures::default();
         self.composite.reset_frame();
 
         if !has_activity {
@@ -1342,7 +1353,7 @@ impl Scene {
         let groups = &mut self.composite.quad_groups;
         if groups.is_empty() {
             sort_in_place(&mut self.quads, scratch, |quad| (quad.order, 0));
-        } else if !self.quads.is_sorted_by_key(|q| q.order) {
+        } else if !is_sorted_by_order(&self.quads, |q| q.order) {
             // Draw orders can be shared. Move group identities with the same stable permutation.
             let mut indices: Vec<_> = (0..self.quads.len() as u32).collect();
             sort_in_place(&mut indices, scratch, |&i| {
@@ -1352,23 +1363,26 @@ impl Scene {
             apply_permutation(groups, &mut indices.clone());
             apply_permutation(&mut self.quads, &mut indices);
         }
-        self.paths.sort_by_key(|path| path.order);
+        sort_in_place_non_copy(&mut self.paths, scratch, |path| (path.order, 0));
         sort_in_place(&mut self.underlines, scratch, |underline| {
             (underline.order, 0)
         });
-        sort_in_place(&mut self.monochrome_sprites, scratch, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
+        let monochrome_tex =
+            sort_sprites_in_place(&mut self.monochrome_sprites, scratch, |sprite| {
+                (sprite.order, sprite.tile.texture_id)
+            });
+        let subpixel_tex = sort_sprites_in_place(&mut self.subpixel_sprites, scratch, |sprite| {
+            (sprite.order, sprite.tile.texture_id)
         });
-        sort_in_place(&mut self.subpixel_sprites, scratch, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
+        let polychrome_tex =
+            sort_sprites_in_place(&mut self.polychrome_sprites, scratch, |sprite| {
+                (sprite.order, sprite.tile.texture_id)
+            });
+        sort_in_place_non_copy(&mut self.customs, scratch, |custom| (custom.order, 0));
+        sort_in_place_non_copy(&mut self.surfaces, scratch, |surface| (surface.order, 0));
+        sort_in_place(&mut self.native_views, scratch, |native_view| {
+            (native_view.order, 0)
         });
-        sort_in_place(&mut self.polychrome_sprites, scratch, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
-        });
-        self.customs.sort_by_key(|custom| custom.order);
-        self.surfaces.sort_by_key(|surface| surface.order);
-        self.native_views
-            .sort_by_key(|native_view| native_view.order);
         self.frame_peaks.shadows = self.frame_peaks.shadows.max(self.shadows.len());
         self.frame_peaks.quads = self.frame_peaks.quads.max(self.quads.len());
         self.frame_peaks.paths = self.frame_peaks.paths.max(self.paths.len());
@@ -1393,6 +1407,17 @@ impl Scene {
             self.finish_composite();
         }
         self.cull_occluded();
+        self.uniform_sprite_textures = UniformSpriteTextures {
+            monochrome: monochrome_tex
+                .filter(|_| !self.monochrome_sprites.is_empty())
+                .map(|tex| (tex, self.monochrome_sprites.len())),
+            subpixel: subpixel_tex
+                .filter(|_| !self.subpixel_sprites.is_empty())
+                .map(|tex| (tex, self.subpixel_sprites.len())),
+            polychrome: polychrome_tex
+                .filter(|_| !self.polychrome_sprites.is_empty())
+                .map(|tex| (tex, self.polychrome_sprites.len())),
+        };
 
         // Sorting and culling moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
@@ -1407,15 +1432,97 @@ impl Scene {
     fn collect_occluders(
         &self,
         mut blocks_read: impl FnMut(&Quad) -> bool,
-    ) -> SmallVec<[Occluder; MAX_OCCLUDERS]> {
-        let mut occluders: SmallVec<[Occluder; MAX_OCCLUDERS]> = SmallVec::new();
+    ) -> ([Occluder; MAX_OCCLUDERS], usize) {
+        let mut occluders = [Occluder::EMPTY; MAX_OCCLUDERS];
+        let mut len = 0usize;
         let mut smallest_index = 0usize;
         let mut smallest_area = f32::INFINITY;
+        let mut largest_area = 0.0f32;
+        let mut evicted = false;
         'quads: for (quad_index, quad) in self.quads.iter().enumerate().rev() {
-            if let Some(occluder) = Occluder::from_quad(quad_index, quad) {
-                if occluders.len() == MAX_OCCLUDERS && occluder.area <= smallest_area {
+            // Fast pre-checks using raw clipped bounds (inset by 1 px for AA). Border widths
+            // and corner insets are always non-negative on valid occluders, so they can only
+            // shrink this rectangle further.
+            let bounds = quad.bounds;
+            let width = bounds.size.width.0;
+            let height = bounds.size.height.0;
+            if !(width >= 65.5 && height >= 65.5) {
+                continue;
+            }
+            if len == MAX_OCCLUDERS && (width - 2.0) * (height - 2.0) <= smallest_area {
+                continue;
+            }
+            if quad.background.tag != crate::color::BackgroundTag::Solid
+                || quad.background.solid.a < 1.0
+            {
+                continue;
+            }
+            let mask = quad.content_mask.bounds;
+            let raw_left = bounds.origin.x.0.max(mask.origin.x.0) + 1.0;
+            let raw_top = bounds.origin.y.0.max(mask.origin.y.0) + 1.0;
+            let raw_right =
+                (bounds.origin.x.0 + width).min(mask.origin.x.0 + mask.size.width.0) - 1.0;
+            let raw_bottom =
+                (bounds.origin.y.0 + height).min(mask.origin.y.0 + mask.size.height.0) - 1.0;
+            let raw_width = raw_right - raw_left;
+            let raw_height = raw_bottom - raw_top;
+            if !(raw_width >= 64.0 && raw_height >= 64.0) {
+                continue;
+            }
+            let raw_area = raw_width * raw_height;
+            if len == MAX_OCCLUDERS && raw_area <= smallest_area {
+                continue;
+            }
+            // A rectangle larger than every stored occluder cannot be contained in any of them.
+            if raw_area <= largest_area
+                && occluders[..len].iter().any(|existing| {
+                    raw_left >= existing.left
+                        && raw_top >= existing.top
+                        && raw_right <= existing.right
+                        && raw_bottom <= existing.bottom
+                })
+            {
+                continue;
+            }
+            let border = quad.border_widths;
+            let corners = quad.corner_radii;
+            let unstyled = ((border.top.0.to_bits()
+                | border.right.0.to_bits()
+                | border.bottom.0.to_bits()
+                | border.left.0.to_bits()
+                | corners.top_left.0.to_bits()
+                | corners.top_right.0.to_bits()
+                | corners.bottom_left.0.to_bits()
+                | corners.bottom_right.0.to_bits())
+                & 0x7fff_ffff)
+                == 0;
+            let occluder = if unstyled {
+                Occluder {
+                    quad_index,
+                    order: quad.order,
+                    left: raw_left,
+                    top: raw_top,
+                    right: raw_right,
+                    bottom: raw_bottom,
+                    area: raw_area,
+                }
+            } else {
+                let Some(occluder) = Occluder::from_styled_opaque_quad(quad_index, quad) else {
+                    continue;
+                };
+                if len == MAX_OCCLUDERS && occluder.area <= smallest_area {
                     continue;
                 }
+                if occluder.area <= largest_area
+                    && occluders[..len]
+                        .iter()
+                        .any(|existing| existing.contains(&occluder))
+                {
+                    continue;
+                }
+                occluder
+            };
+            if !self.composite.quad_groups.is_empty() {
                 let mut group = self
                     .composite
                     .quad_groups
@@ -1435,36 +1542,50 @@ impl Scene {
                     }
                     group = layer.parent;
                 }
-                if blocks_read(quad) {
-                    continue;
-                }
-                if occluders
-                    .iter()
-                    .any(|existing| existing.contains(&occluder))
-                {
-                    continue;
-                }
-                if occluders.len() == MAX_OCCLUDERS {
-                    occluders.remove(smallest_index);
-                    occluders.push(occluder);
-                    let (idx, occ) = occluders
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| a.area.total_cmp(&b.area))
-                        .expect("non-empty occluders");
-                    smallest_index = idx;
-                    smallest_area = occ.area;
-                } else {
-                    let idx = occluders.len();
-                    if occluder.area < smallest_area {
-                        smallest_index = idx;
-                        smallest_area = occluder.area;
+            }
+            if blocks_read(quad) {
+                continue;
+            }
+            largest_area = largest_area.max(occluder.area);
+            if len == MAX_OCCLUDERS {
+                // Replace the smallest slot in place instead of shifting on every eviction;
+                // break equal-area ties in favor of the highest `quad_index` to match removal
+                // order, then restore descending `quad_index` once after the loop.
+                occluders[smallest_index] = occluder;
+                evicted = true;
+                let mut min_idx = 0usize;
+                let mut min_area = occluders[0].area;
+                let mut min_quad_index = occluders[0].quad_index;
+                for (idx, occ) in occluders.iter().enumerate().skip(1) {
+                    if occ.area < min_area
+                        || (occ.area == min_area && occ.quad_index > min_quad_index)
+                    {
+                        min_area = occ.area;
+                        min_quad_index = occ.quad_index;
+                        min_idx = idx;
                     }
-                    occluders.push(occluder);
+                }
+                smallest_index = min_idx;
+                smallest_area = min_area;
+            } else {
+                if occluder.area < smallest_area {
+                    smallest_index = len;
+                    smallest_area = occluder.area;
+                }
+                occluders[len] = occluder;
+                len += 1;
+            }
+        }
+        if evicted {
+            for i in 1..len {
+                let mut j = i;
+                while j > 0 && occluders[j - 1].quad_index < occluders[j].quad_index {
+                    occluders.swap(j - 1, j);
+                    j -= 1;
                 }
             }
         }
-        occluders
+        (occluders, len)
     }
 
     fn cull_occluded(&mut self) {
@@ -1493,7 +1614,9 @@ impl Scene {
         };
         // На малых сетках линейный обход дешевле. В крупных сценах считаем
         // фактические сравнения, чтобы не строить дерево при ранних совпадениях.
-        let occluders = if readers.len() < MIN_INDEXED_PASSES {
+        let (occluder_storage, occluder_len) = if readers.is_empty() {
+            self.collect_occluders(|_| false)
+        } else if readers.len() < MIN_INDEXED_PASSES {
             self.collect_occluders(|quad| scan(quad, &mut readers.iter()))
         } else {
             let mut index = TargetReadIndex::default();
@@ -1508,9 +1631,10 @@ impl Scene {
                 hit
             })
         };
-        if occluders.is_empty() {
+        if occluder_len == 0 {
             return;
         }
+        let occluders = &occluder_storage[..occluder_len];
 
         // `occluders` stays sorted by strictly descending `quad_index` and non-increasing `order`,
         // so `prefix_unions[k]` is the tight union of `occluders[..=k]`.
@@ -1536,7 +1660,7 @@ impl Scene {
         // `order` (or `quad_index`) advances.
         culled += cull_copy_by_order(
             &mut self.shadows,
-            &occluders,
+            occluders,
             &prefix_unions,
             true,
             |s| s.order,
@@ -1603,7 +1727,7 @@ impl Scene {
 
         culled += cull_copy_by_order(
             &mut self.underlines,
-            &occluders,
+            occluders,
             &prefix_unions,
             false,
             |u| u.order,
@@ -1614,7 +1738,7 @@ impl Scene {
         let has_animations = !self.animations.is_empty();
         culled += cull_copy_by_order(
             &mut self.monochrome_sprites,
-            &occluders,
+            occluders,
             &prefix_unions,
             false,
             |s| s.order,
@@ -1633,7 +1757,7 @@ impl Scene {
 
         culled += cull_copy_by_order(
             &mut self.subpixel_sprites,
-            &occluders,
+            occluders,
             &prefix_unions,
             false,
             |s| s.order,
@@ -1649,7 +1773,7 @@ impl Scene {
 
         culled += cull_copy_by_order(
             &mut self.polychrome_sprites,
-            &occluders,
+            occluders,
             &prefix_unions,
             false,
             |s| s.order,
@@ -1673,6 +1797,16 @@ impl Scene {
         allow(dead_code)
     )]
     pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
+        // Requires the slices to remain as ordered by [`Self::finish`]. Verify the finished
+        // length and endpoint textures before taking the uniform-texture fast path.
+        let is_uniform = |recorded: Option<(AtlasTextureId, usize)>,
+                          len: usize,
+                          first: Option<AtlasTextureId>,
+                          last: Option<AtlasTextureId>| {
+            recorded.is_some_and(|(tex, recorded_len)| {
+                recorded_len == len && first == Some(tex) && last == Some(tex)
+            })
+        };
         BatchIterator {
             shadows: &self.shadows,
             shadows_start: 0,
@@ -1684,10 +1818,28 @@ impl Scene {
             underlines_start: 0,
             monochrome_sprites: &self.monochrome_sprites,
             monochrome_sprites_start: 0,
+            monochrome_single_texture: is_uniform(
+                self.uniform_sprite_textures.monochrome,
+                self.monochrome_sprites.len(),
+                self.monochrome_sprites.first().map(|s| s.tile.texture_id),
+                self.monochrome_sprites.last().map(|s| s.tile.texture_id),
+            ),
             subpixel_sprites: &self.subpixel_sprites,
             subpixel_sprites_start: 0,
+            subpixel_single_texture: is_uniform(
+                self.uniform_sprite_textures.subpixel,
+                self.subpixel_sprites.len(),
+                self.subpixel_sprites.first().map(|s| s.tile.texture_id),
+                self.subpixel_sprites.last().map(|s| s.tile.texture_id),
+            ),
             polychrome_sprites: &self.polychrome_sprites,
             polychrome_sprites_start: 0,
+            polychrome_single_texture: is_uniform(
+                self.uniform_sprite_textures.polychrome,
+                self.polychrome_sprites.len(),
+                self.polychrome_sprites.first().map(|s| s.tile.texture_id),
+                self.polychrome_sprites.last().map(|s| s.tile.texture_id),
+            ),
             customs: &self.customs,
             customs_start: 0,
             surfaces: &self.surfaces,
@@ -1696,6 +1848,22 @@ impl Scene {
             native_views_start: 0,
         }
     }
+}
+
+#[inline]
+fn is_sorted_by_order<T>(primitives: &[T], order: impl Fn(&T) -> DrawOrder) -> bool {
+    let Some((first, rest)) = primitives.split_first() else {
+        return true;
+    };
+    let mut prev = order(first);
+    for primitive in rest {
+        let cur = order(primitive);
+        if cur < prev {
+            return false;
+        }
+        prev = cur;
+    }
+    true
 }
 
 /// Sorts small index permutations instead of the primitives themselves, then moves each
@@ -1707,22 +1875,165 @@ fn sort_in_place<T: Copy>(
     scratch: &mut SortScratch,
     key: impl Fn(&T) -> (u32, u32),
 ) {
-    // Most neighbors have the same key, which is cheaper to find out than their order.
-    let same_keys = primitives.chunk_by(|a, b| key(a) == key(b));
-    if same_keys.is_sorted_by_key(|run| key(&run[0])) {
+    sort_in_place_with(
+        primitives,
+        scratch,
+        key,
+        apply_permutation,
+        apply_keys_permutation,
+    );
+}
+
+/// Stable index-keyed sort for non-`Copy` primitives (`PaintedPath`, `PaintCustom`,
+/// `PaintSurface`) using cycle swaps so no temporary heap buffer is allocated.
+fn sort_in_place_non_copy<T>(
+    primitives: &mut [T],
+    scratch: &mut SortScratch,
+    key: impl Fn(&T) -> (u32, u32),
+) {
+    sort_in_place_with(
+        primitives,
+        scratch,
+        key,
+        apply_permutation_swap,
+        apply_keys_permutation_swap,
+    );
+}
+
+/// Sorts sprites stably by `(order, texture_id.index)` and returns the shared
+/// [`AtlasTextureId`] (matching both `index` and `kind`) if every sprite in the
+/// non-empty slice uses the same texture.
+fn sort_sprites_in_place<T: Copy>(
+    primitives: &mut [T],
+    scratch: &mut SortScratch,
+    key: impl Fn(&T) -> (DrawOrder, AtlasTextureId),
+) -> Option<AtlasTextureId> {
+    let (first, rest) = primitives.split_first()?;
+    let (first_order, first_tex) = key(first);
+    // Most frames keep all glyphs on one draw order and one atlas texture; checking
+    // direct equality avoids packing and comparing 64-bit sort keys per sprite.
+    let mut index = 0;
+    while index < rest.len() {
+        let (order, tex) = key(&rest[index]);
+        if order != first_order || tex != first_tex {
+            break;
+        }
+        index += 1;
+    }
+    if index == rest.len() {
+        return Some(first_tex);
+    }
+    let mut prev = ((first_order as u64) << 32) | (first_tex.index as u64);
+    let mut single_texture = true;
+    let mut sorted = true;
+    for primitive in &rest[index..] {
+        let (order, tex) = key(primitive);
+        single_texture &= tex == first_tex;
+        let cur = ((order as u64) << 32) | (tex.index as u64);
+        if cur < prev {
+            sorted = false;
+            break;
+        }
+        prev = cur;
+    }
+    if sorted {
+        return single_texture.then_some(first_tex);
+    }
+    let (min_major, max_major, min_minor, max_minor, all_same_tex) = {
+        let (mut min_maj, mut max_maj) = (first_order, first_order);
+        let (mut min_min, mut max_min) = (first_tex.index, first_tex.index);
+        let mut same = true;
+        for primitive in &rest[index..] {
+            let (major, tex) = key(primitive);
+            same &= tex == first_tex;
+            min_maj = min_maj.min(major);
+            max_maj = max_maj.max(major);
+            min_min = min_min.min(tex.index);
+            max_min = max_min.max(tex.index);
+        }
+        (min_maj, max_maj, min_min, max_min, same)
+    };
+    sort_in_place_with_bounds(
+        primitives,
+        scratch,
+        |primitive| {
+            let (order, tex) = key(primitive);
+            (order, tex.index)
+        },
+        min_major,
+        max_major,
+        min_minor,
+        max_minor,
+        apply_permutation,
+        apply_keys_permutation,
+    );
+    all_same_tex.then_some(first_tex)
+}
+
+fn sort_in_place_with<T>(
+    primitives: &mut [T],
+    scratch: &mut SortScratch,
+    key: impl Fn(&T) -> (u32, u32),
+    apply_perm: impl FnOnce(&mut [T], &mut [u32]),
+    apply_keys: impl FnOnce(&mut [T], &mut [(u64, u32)]),
+) {
+    let Some((first, rest)) = primitives.split_first() else {
+        return;
+    };
+    let (major, minor) = key(first);
+    let mut index = 0;
+    while index < rest.len() {
+        let (cur_major, cur_minor) = key(&rest[index]);
+        if cur_major != major || cur_minor != minor {
+            break;
+        }
+        index += 1;
+    }
+    if index == rest.len() {
         return;
     }
-
-    let len = primitives.len();
-    let (mut min_major, mut min_minor) = key(&primitives[0]);
-    let (mut max_major, mut max_minor) = (min_major, min_minor);
-    for primitive in &primitives[1..] {
-        let (major, minor) = key(primitive);
-        min_major = min_major.min(major);
-        max_major = max_major.max(major);
-        min_minor = min_minor.min(minor);
-        max_minor = max_minor.max(minor);
+    let mut prev = ((major as u64) << 32) | (minor as u64);
+    let mut sorted = true;
+    for primitive in &rest[index..] {
+        let (cur_major, cur_minor) = key(primitive);
+        let cur = ((cur_major as u64) << 32) | (cur_minor as u64);
+        if cur < prev {
+            sorted = false;
+            break;
+        }
+        prev = cur;
     }
+    if sorted {
+        return;
+    }
+    let (mut min_major, mut min_minor) = (major, minor);
+    let (mut max_major, mut max_minor) = (major, minor);
+    for primitive in &rest[index..] {
+        let (cur_major, cur_minor) = key(primitive);
+        min_major = min_major.min(cur_major);
+        max_major = max_major.max(cur_major);
+        min_minor = min_minor.min(cur_minor);
+        max_minor = max_minor.max(cur_minor);
+    }
+    sort_in_place_with_bounds(
+        primitives, scratch, key, min_major, max_major, min_minor, max_minor, apply_perm,
+        apply_keys,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sort_in_place_with_bounds<T>(
+    primitives: &mut [T],
+    scratch: &mut SortScratch,
+    key: impl Fn(&T) -> (u32, u32),
+    min_major: u32,
+    max_major: u32,
+    min_minor: u32,
+    max_minor: u32,
+    apply_perm: impl FnOnce(&mut [T], &mut [u32]),
+    apply_keys: impl FnOnce(&mut [T], &mut [(u64, u32)]),
+) {
+    let len = primitives.len();
 
     let max_buckets = len.saturating_mul(2).clamp(64, 8192);
     let major_span = ((max_major - min_major) as usize).checked_add(1);
@@ -1784,7 +2095,7 @@ fn sort_in_place<T: Copy>(
             }
         }
 
-        apply_permutation(primitives, perm);
+        apply_perm(primitives, perm);
         return;
     }
 
@@ -1796,26 +2107,7 @@ fn sort_in_place<T: Copy>(
     }));
     scratch.frame_peak_keys = scratch.frame_peak_keys.max(keys.len());
     keys.sort_unstable();
-
-    // `keys[target].1` is the source index for `target`. Follow each cycle of that
-    // permutation, marking visited slots by pointing them at themselves.
-    for start in 0..len {
-        if keys[start].1 as usize == start {
-            continue;
-        }
-        let displaced = primitives[start];
-        let mut target = start;
-        loop {
-            let source = keys[target].1 as usize;
-            keys[target].1 = target as u32;
-            if source == start {
-                primitives[target] = displaced;
-                break;
-            }
-            primitives[target] = primitives[source];
-            target = source;
-        }
-    }
+    apply_keys(primitives, keys);
 }
 
 fn apply_permutation<T: Copy>(primitives: &mut [T], perm: &mut [u32]) {
@@ -1836,6 +2128,60 @@ fn apply_permutation<T: Copy>(primitives: &mut [T], perm: &mut [u32]) {
             }
             primitives[target] = primitives[source];
             target = source;
+        }
+    }
+}
+
+fn apply_keys_permutation<T: Copy>(primitives: &mut [T], keys: &mut [(u64, u32)]) {
+    for start in 0..primitives.len() {
+        if keys[start].1 as usize == start {
+            continue;
+        }
+        let displaced = primitives[start];
+        let mut target = start;
+        loop {
+            let source = keys[target].1 as usize;
+            keys[target].1 = target as u32;
+            if source == start {
+                primitives[target] = displaced;
+                break;
+            }
+            primitives[target] = primitives[source];
+            target = source;
+        }
+    }
+}
+
+fn apply_permutation_swap<T>(primitives: &mut [T], perm: &mut [u32]) {
+    for start in 0..primitives.len() {
+        let mut target = start;
+        let mut source = perm[target] as usize;
+        perm[target] = target as u32;
+        if source == start {
+            continue;
+        }
+        while source != start {
+            primitives.swap(target, source);
+            target = source;
+            source = perm[target] as usize;
+            perm[target] = target as u32;
+        }
+    }
+}
+
+fn apply_keys_permutation_swap<T>(primitives: &mut [T], keys: &mut [(u64, u32)]) {
+    for start in 0..primitives.len() {
+        let mut target = start;
+        let mut source = keys[target].1 as usize;
+        keys[target].1 = target as u32;
+        if source == start {
+            continue;
+        }
+        while source != start {
+            primitives.swap(target, source);
+            target = source;
+            source = keys[target].1 as usize;
+            keys[target].1 = target as u32;
         }
     }
 }
@@ -2491,10 +2837,13 @@ struct BatchIterator<'a> {
     underlines_start: usize,
     monochrome_sprites: &'a [MonochromeSprite],
     monochrome_sprites_start: usize,
+    monochrome_single_texture: bool,
     subpixel_sprites: &'a [SubpixelSprite],
     subpixel_sprites_start: usize,
+    subpixel_single_texture: bool,
     polychrome_sprites: &'a [PolychromeSprite],
     polychrome_sprites_start: usize,
+    polychrome_single_texture: bool,
     customs: &'a [PaintCustom],
     customs_start: usize,
     surfaces: &'a [PaintSurface],
@@ -2652,13 +3001,17 @@ impl<'a> Iterator for BatchIterator<'a> {
             PrimitiveKind::MonochromeSprite => {
                 let start = self.monochrome_sprites_start;
                 let texture_id = self.monochrome_sprites[start].tile.texture_id;
-                let end = advance_sprite_batch_end(
-                    self.monochrome_sprites,
-                    start,
-                    max_order,
-                    texture_id,
-                    |s| (s.order, s.tile.texture_id),
-                );
+                let end = if self.monochrome_single_texture {
+                    advance_batch_end(self.monochrome_sprites, start, max_order, |s| s.order)
+                } else {
+                    advance_sprite_batch_end(
+                        self.monochrome_sprites,
+                        start,
+                        max_order,
+                        texture_id,
+                        |s| (s.order, s.tile.texture_id),
+                    )
+                };
                 self.monochrome_sprites_start = end;
                 Some(PrimitiveBatch::MonochromeSprites {
                     texture_id,
@@ -2668,13 +3021,17 @@ impl<'a> Iterator for BatchIterator<'a> {
             PrimitiveKind::SubpixelSprite => {
                 let start = self.subpixel_sprites_start;
                 let texture_id = self.subpixel_sprites[start].tile.texture_id;
-                let end = advance_sprite_batch_end(
-                    self.subpixel_sprites,
-                    start,
-                    max_order,
-                    texture_id,
-                    |s| (s.order, s.tile.texture_id),
-                );
+                let end = if self.subpixel_single_texture {
+                    advance_batch_end(self.subpixel_sprites, start, max_order, |s| s.order)
+                } else {
+                    advance_sprite_batch_end(
+                        self.subpixel_sprites,
+                        start,
+                        max_order,
+                        texture_id,
+                        |s| (s.order, s.tile.texture_id),
+                    )
+                };
                 self.subpixel_sprites_start = end;
                 Some(PrimitiveBatch::SubpixelSprites {
                     texture_id,
@@ -2684,13 +3041,17 @@ impl<'a> Iterator for BatchIterator<'a> {
             PrimitiveKind::PolychromeSprite => {
                 let start = self.polychrome_sprites_start;
                 let texture_id = self.polychrome_sprites[start].tile.texture_id;
-                let end = advance_sprite_batch_end(
-                    self.polychrome_sprites,
-                    start,
-                    max_order,
-                    texture_id,
-                    |s| (s.order, s.tile.texture_id),
-                );
+                let end = if self.polychrome_single_texture {
+                    advance_batch_end(self.polychrome_sprites, start, max_order, |s| s.order)
+                } else {
+                    advance_sprite_batch_end(
+                        self.polychrome_sprites,
+                        start,
+                        max_order,
+                        texture_id,
+                        |s| (s.order, s.tile.texture_id),
+                    )
+                };
                 self.polychrome_sprites_start = end;
                 Some(PrimitiveBatch::PolychromeSprites {
                     texture_id,
@@ -3341,6 +3702,16 @@ struct Occluder {
 }
 
 impl Occluder {
+    const EMPTY: Self = Self {
+        quad_index: 0,
+        order: 0,
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        area: 0.0,
+    };
+
     #[inline]
     fn contains(&self, other: &Self) -> bool {
         other.left >= self.left
@@ -3349,45 +3720,59 @@ impl Occluder {
             && other.bottom <= self.bottom
     }
 
-    #[inline]
-    fn from_quad(quad_index: usize, quad: &Quad) -> Option<Self> {
-        // Reject quads too small to reach 64 px after clipping and the 1 px AA inset
-        // before touching style fields or computing the clipped rectangle.
-        if !(quad.bounds.size.width.0 >= 65.5 && quad.bounds.size.height.0 >= 65.5) {
-            return None;
-        }
-        if quad.background.tag != crate::color::BackgroundTag::Solid
-            || quad.background.solid.a < 1.0
-        {
-            return None;
-        }
+    #[cold]
+    fn from_styled_opaque_quad(quad_index: usize, quad: &Quad) -> Option<Self> {
         let border = quad.border_widths;
-        if ![border.top, border.right, border.bottom, border.left]
-            .into_iter()
-            .all(|width| width.0.is_finite() && width.0 >= 0.)
+        let (bt, br, bb, bl) = (border.top.0, border.right.0, border.bottom.0, border.left.0);
+        if !(bt >= 0.0
+            && bt < f32::INFINITY
+            && br >= 0.0
+            && br < f32::INFINITY
+            && bb >= 0.0
+            && bb < f32::INFINITY
+            && bl >= 0.0
+            && bl < f32::INFINITY)
         {
             return None;
         }
         // Intersect with content_mask and inset by 1 px so subpixel / AA edge pixels are never culled.
         let corners = quad.corner_radii;
-        let radius = corners
-            .top_left
-            .max(corners.top_right)
-            .max(corners.bottom_left)
-            .max(corners.bottom_right);
+        let (c0, c1, c2, c3) = (
+            corners.top_left.0,
+            corners.top_right.0,
+            corners.bottom_left.0,
+            corners.bottom_right.0,
+        );
         let bounds = quad.bounds;
-        let long_side = bounds.size.width.max(bounds.size.height);
-        let reach = quad.corner_curve.reach(radius, long_side).as_f32().max(0.);
-        let (inset_x, inset_y) = if bounds.size.width >= bounds.size.height {
-            (reach, 0.)
-        } else {
-            (0., reach)
-        };
+        let w = bounds.size.width.0;
+        let h = bounds.size.height.0;
+        let reach =
+            if ((c0.to_bits() | c1.to_bits() | c2.to_bits() | c3.to_bits()) & 0x7fff_ffff) == 0 {
+                0.0
+            } else if c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0 && c3 >= 0.0 {
+                let radius = c0.max(c1).max(c2).max(c3);
+                match quad.corner_curve {
+                    CornerCurve::Circular => radius,
+                    CornerCurve::Continuous => radius.max((radius * 1.53).min(w.max(h) * 0.5)),
+                }
+            } else {
+                let radius = corners
+                    .top_left
+                    .max(corners.top_right)
+                    .max(corners.bottom_left)
+                    .max(corners.bottom_right);
+                let long_side = bounds.size.width.max(bounds.size.height);
+                quad.corner_curve.reach(radius, long_side).as_f32().max(0.)
+            };
+        let (inset_x, inset_y) = if w >= h { (reach, 0.) } else { (0., reach) };
         let mask = quad.content_mask.bounds;
-        let left = (bounds.left().0 + inset_x.max(border.left.0)).max(mask.left().0) + 1.;
-        let top = (bounds.top().0 + inset_y.max(border.top.0)).max(mask.top().0) + 1.;
-        let right = (bounds.right().0 - inset_x.max(border.right.0)).min(mask.right().0) - 1.;
-        let bottom = (bounds.bottom().0 - inset_y.max(border.bottom.0)).min(mask.bottom().0) - 1.;
+        let left = (bounds.origin.x.0 + inset_x.max(bl)).max(mask.origin.x.0) + 1.;
+        let top = (bounds.origin.y.0 + inset_y.max(bt)).max(mask.origin.y.0) + 1.;
+        let right =
+            (bounds.origin.x.0 + w - inset_x.max(br)).min(mask.origin.x.0 + mask.size.width.0) - 1.;
+        let bottom = (bounds.origin.y.0 + h - inset_y.max(bb))
+            .min(mask.origin.y.0 + mask.size.height.0)
+            - 1.;
         let width = right - left;
         let height = bottom - top;
         // Skip tiny occluders so dense text scenes with many row fills avoid scanning them.
@@ -5997,5 +6382,775 @@ mod tests {
         assert_eq!(direct.native_views[0].order, staged.native_views[0].order);
         assert_eq!(direct.customs.len(), 1);
         assert_eq!(direct.customs[0].order, staged.customs[0].order);
+    }
+
+    #[test]
+    fn sort_in_place_non_copy_matches_stable_sort_across_cycles_ties_and_random_inputs() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct NonCopyItem {
+            order: u32,
+            seq: usize,
+            payload: Rc<usize>,
+        }
+
+        let make = |orders: &[u32]| -> Vec<NonCopyItem> {
+            orders
+                .iter()
+                .enumerate()
+                .map(|(seq, &order)| NonCopyItem {
+                    order,
+                    seq,
+                    payload: Rc::new(seq),
+                })
+                .collect()
+        };
+
+        let mut scratch = SortScratch::default();
+        let cases: Vec<Vec<u32>> = vec![
+            vec![],
+            vec![7],
+            vec![1, 2, 3, 4],
+            vec![4, 3, 2, 1],
+            // Small unsorted (< 16, exercises apply_keys_permutation_swap).
+            vec![5, 1, 5, 2, 1, 3, 2, 5, 0, 3],
+            // Dense unsorted (>= 16, exercises counting sort + apply_permutation_swap).
+            (0..64).map(|i| ((i * 17) % 9) as u32).collect(),
+            // Sparse huge span (>= 16, exceeds max_buckets -> apply_keys_permutation_swap).
+            (0..32)
+                .map(|i| match i % 5 {
+                    0 => u32::MAX,
+                    1 => 0,
+                    2 => u32::MAX - 1,
+                    3 => 100_000,
+                    _ => 50_000,
+                })
+                .collect(),
+            // Already sorted with ties.
+            (0..40).map(|i| (i / 4) as u32).collect(),
+        ];
+
+        for orders in &cases {
+            let mut actual = make(orders);
+            let mut expected = actual.clone();
+            expected.sort_by_key(|item| item.order);
+            sort_in_place_non_copy(&mut actual, &mut scratch, |item| (item.order, 0));
+            assert_eq!(actual, expected);
+            for item in &actual {
+                assert_eq!(*item.payload, item.seq);
+            }
+        }
+
+        // Single-item moves exercising every cycle length.
+        let base: Vec<u32> = (0..24).map(|i| (i / 4) as u32).collect();
+        for from in 0..base.len() {
+            for to in 0..base.len() {
+                let mut orders = base.clone();
+                let moved = orders.remove(from);
+                orders.insert(to, moved);
+                let mut actual = make(&orders);
+                let mut expected = actual.clone();
+                expected.sort_by_key(|item| item.order);
+                sort_in_place_non_copy(&mut actual, &mut scratch, |item| (item.order, 0));
+                assert_eq!(actual, expected, "{from} -> {to}");
+            }
+        }
+
+        // Randomized parity against slice::sort_by_key.
+        let mut seed = 0x5eed_cafe_1234_5678u64;
+        let mut next_u32 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        for _ in 0..120 {
+            let len = (next_u32() % 80) as usize;
+            let sparse = next_u32() % 3 == 0;
+            let orders: Vec<u32> = (0..len)
+                .map(|_| if sparse { next_u32() } else { next_u32() % 12 })
+                .collect();
+            let mut actual = make(&orders);
+            let mut expected = actual.clone();
+            expected.sort_by_key(|item| item.order);
+            sort_in_place_non_copy(&mut actual, &mut scratch, |item| (item.order, 0));
+            assert_eq!(actual, expected);
+        }
+
+        // Verify Scene::finish stably sorts non-Copy paths and customs without losing insertion order.
+        let mut scene = Scene::default();
+        for (i, order) in [3u32, 1, 3, 2, 1, 0, 2, 3, 1, 0, 2, 1, 3, 0, 2, 1, 3, 0]
+            .into_iter()
+            .enumerate()
+        {
+            scene.customs.push(PaintCustom {
+                order,
+                bounds: square(i as f32 * 20.0),
+                content_mask: ContentMask {
+                    bounds: square(i as f32 * 20.0),
+                },
+                reads_target: false,
+                data: Rc::new(i),
+            });
+            let mut builder = crate::PathBuilder::fill();
+            let x = i as f32 * 20.0;
+            builder.move_to(point(crate::px(x), crate::px(0.)));
+            builder.line_to(point(crate::px(x + 8.), crate::px(0.)));
+            builder.line_to(point(crate::px(x + 4.), crate::px(8.)));
+            builder.close();
+            let mut path = PaintedPath::new(
+                builder.build().unwrap(),
+                1.,
+                ContentMask {
+                    bounds: Bounds::new(
+                        point(crate::px(0.), crate::px(0.)),
+                        size(crate::px(1000.), crate::px(100.)),
+                    ),
+                },
+                Hsla {
+                    h: i as f32 * 0.05,
+                    s: 1.,
+                    l: 0.5,
+                    a: 1.,
+                }
+                .into(),
+            );
+            path.order = order;
+            scene.paths.push(path);
+        }
+        let mut expected_ids: Vec<(u32, usize)> = scene
+            .customs
+            .iter()
+            .map(|c| (c.order, *c.data.downcast_ref::<usize>().unwrap()))
+            .collect();
+        expected_ids.sort_by_key(|&(order, _)| order);
+        let mut expected_paths = scene.paths.clone();
+        expected_paths.sort_by_key(|path| path.order);
+        scene.finish();
+        let actual_ids: Vec<(u32, usize)> = scene
+            .customs
+            .iter()
+            .map(|c| (c.order, *c.data.downcast_ref::<usize>().unwrap()))
+            .collect();
+        assert_eq!(actual_ids, expected_ids);
+        assert_eq!(scene.paths, expected_paths);
+    }
+
+    #[test]
+    fn uniform_sprite_texture_batching_guards_and_randomized_parity() {
+        let make_mono = |order: DrawOrder, x: f32, tex: AtlasTextureId| MonochromeSprite {
+            order,
+            animation: SpriteAnimationId::NONE,
+            tile: AtlasTile {
+                texture_id: tex,
+                tile_id: crate::TileId(order),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            bounds: Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(0.)),
+                size(ScaledPixels(8.), ScaledPixels(8.)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(10_000.), ScaledPixels(10_000.)),
+                ),
+            },
+            color: Hsla::default(),
+            transformation: TransformationMatrix::unit(),
+        };
+        let make_sub = |order: DrawOrder, x: f32, tex: AtlasTextureId| SubpixelSprite {
+            order,
+            pad: 0,
+            tile: AtlasTile {
+                texture_id: tex,
+                tile_id: crate::TileId(order),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            bounds: Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(0.)),
+                size(ScaledPixels(8.), ScaledPixels(8.)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(10_000.), ScaledPixels(10_000.)),
+                ),
+            },
+            color: Hsla::default(),
+            transformation: TransformationMatrix::unit(),
+        };
+        let make_poly = |order: DrawOrder, x: f32, tex: AtlasTextureId| PolychromeSprite {
+            order,
+            corner_curve: CornerCurve::default(),
+            pad: 0,
+            tile: AtlasTile {
+                texture_id: tex,
+                tile_id: crate::TileId(order),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds: Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(0.)),
+                size(ScaledPixels(8.), ScaledPixels(8.)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(10_000.), ScaledPixels(10_000.)),
+                ),
+            },
+            corner_radii: Corners::default(),
+        };
+
+        // Reference brute-force batcher that never uses uniform_sprite_textures.
+        let reference_batches = |scene: &Scene| -> Vec<String> {
+            BatchIterator {
+                shadows: &scene.shadows,
+                shadows_start: 0,
+                quads: &scene.quads,
+                quads_start: 0,
+                paths: &scene.paths,
+                paths_start: 0,
+                underlines: &scene.underlines,
+                underlines_start: 0,
+                monochrome_sprites: &scene.monochrome_sprites,
+                monochrome_sprites_start: 0,
+                monochrome_single_texture: false,
+                subpixel_sprites: &scene.subpixel_sprites,
+                subpixel_sprites_start: 0,
+                subpixel_single_texture: false,
+                polychrome_sprites: &scene.polychrome_sprites,
+                polychrome_sprites_start: 0,
+                polychrome_single_texture: false,
+                customs: &scene.customs,
+                customs_start: 0,
+                surfaces: &scene.surfaces,
+                surfaces_start: 0,
+                native_views: &scene.native_views,
+                native_views_start: 0,
+            }
+            .map(|batch| format!("{batch:?}"))
+            .collect()
+        };
+        let actual_batches = |scene: &Scene| -> Vec<String> {
+            scene.batches().map(|batch| format!("{batch:?}")).collect()
+        };
+
+        let mono_0 = AtlasTextureId {
+            index: 0,
+            kind: crate::AtlasTextureKind::Monochrome,
+        };
+        let mono_1 = AtlasTextureId {
+            index: 1,
+            kind: crate::AtlasTextureKind::Monochrome,
+        };
+        let poly_0 = AtlasTextureId {
+            index: 0,
+            kind: crate::AtlasTextureKind::Polychrome,
+        };
+        let poly_1 = AtlasTextureId {
+            index: 1,
+            kind: crate::AtlasTextureKind::Polychrome,
+        };
+
+        // 1. Same texture index with DIFFERENT AtlasTextureKind must NOT be marked uniform
+        //    (both sorted and unsorted).
+        for orders in [[1, 1, 2], [2, 1, 1]] {
+            let mut scene = Scene::default();
+            scene
+                .monochrome_sprites
+                .push(make_mono(orders[0], 0., mono_0));
+            scene
+                .monochrome_sprites
+                .push(make_mono(orders[1], 10., poly_0));
+            scene
+                .monochrome_sprites
+                .push(make_mono(orders[2], 20., mono_0));
+            scene.finish();
+            assert!(scene.uniform_sprite_textures.monochrome.is_none());
+            assert_eq!(actual_batches(&scene), reference_batches(&scene));
+        }
+
+        // 2. Uniform single texture (sorted and unsorted) sets uniform_sprite_textures and
+        //    splits cleanly across interleaved quads (exercising advance_batch_end partition_point).
+        for unsorted in [false, true] {
+            let mut scene = Scene::default();
+            let orders = if unsorted {
+                [5, 1, 3, 1, 5, 3, 1]
+            } else {
+                [1, 1, 1, 3, 3, 5, 5]
+            };
+            for (i, order) in orders.into_iter().enumerate() {
+                scene
+                    .monochrome_sprites
+                    .push(make_mono(order, i as f32 * 10., mono_0));
+                scene
+                    .subpixel_sprites
+                    .push(make_sub(order, i as f32 * 10., mono_0));
+                scene
+                    .polychrome_sprites
+                    .push(make_poly(order, i as f32 * 10., poly_0));
+            }
+            for order in [2u32, 4] {
+                let mut q = test_quad(0., 0., 10., 10., 0.5);
+                q.order = order;
+                scene.quads.push(q);
+            }
+            scene.finish();
+            assert_eq!(scene.uniform_sprite_textures.monochrome, Some((mono_0, 7)));
+            assert_eq!(scene.uniform_sprite_textures.subpixel, Some((mono_0, 7)));
+            assert_eq!(scene.uniform_sprite_textures.polychrome, Some((poly_0, 7)));
+            assert_eq!(actual_batches(&scene), reference_batches(&scene));
+        }
+
+        // 3. Direct mutation after finish() changing length or endpoint texture invalidates
+        //    the uniform fast path.
+        let mut scene = Scene::default();
+        for i in 0..4u32 {
+            scene
+                .monochrome_sprites
+                .push(make_mono(1, i as f32 * 10., mono_0));
+        }
+        scene.finish();
+        assert_eq!(scene.uniform_sprite_textures.monochrome, Some((mono_0, 4)));
+
+        // Length mutation without calling finish().
+        scene.monochrome_sprites.push(make_mono(1, 50., mono_1));
+        assert_eq!(actual_batches(&scene), reference_batches(&scene));
+        scene.monochrome_sprites.pop();
+
+        // Last-element texture mutation keeping the same length.
+        scene.monochrome_sprites[3].tile.texture_id = mono_1;
+        assert_eq!(actual_batches(&scene), reference_batches(&scene));
+        scene.monochrome_sprites[3].tile.texture_id = mono_0;
+
+        // First-element texture mutation keeping the same length.
+        scene.monochrome_sprites[0].tile.texture_id = mono_1;
+        assert_eq!(actual_batches(&scene), reference_batches(&scene));
+
+        // 4. Scene::clear() resets uniform_sprite_textures so direct pushes without finish()
+        //    cannot inherit stale metadata.
+        scene.clear();
+        assert!(scene.uniform_sprite_textures.monochrome.is_none());
+        scene.polychrome_sprites.push(make_poly(1, 0., poly_0));
+        scene.polychrome_sprites.push(make_poly(1, 10., poly_1));
+        scene.polychrome_sprites.push(make_poly(1, 20., poly_0));
+        assert_eq!(actual_batches(&scene), reference_batches(&scene));
+
+        // 5. Partial and full occlusion culling keep uniform_sprite_textures length accurate.
+        let mut scene = Scene::default();
+        let mut covered_mono = make_mono(1, 20., mono_0);
+        covered_mono.bounds.origin.y = ScaledPixels(20.);
+        scene.monochrome_sprites.push(covered_mono);
+        scene.monochrome_sprites.push(make_mono(1, 500., mono_0));
+        let mut cover = test_quad(0., 0., 200., 200., 1.0);
+        cover.content_mask.bounds = cover.bounds;
+        cover.order = 2;
+        scene.quads.push(cover);
+        scene.finish();
+        assert_eq!(scene.monochrome_sprites.len(), 1);
+        assert_eq!(scene.uniform_sprite_textures.monochrome, Some((mono_0, 1)));
+        assert_eq!(actual_batches(&scene), reference_batches(&scene));
+
+        let mut all_culled = Scene::default();
+        all_culled.monochrome_sprites.push(covered_mono);
+        all_culled.quads.push(cover);
+        all_culled.finish();
+        assert!(all_culled.monochrome_sprites.is_empty());
+        assert!(all_culled.uniform_sprite_textures.monochrome.is_none());
+
+        // 6. Randomized parity across single-texture and multi-texture scenes.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_u32 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        for case in 0..80 {
+            let mut scene = Scene::default();
+            let single = case % 2 == 0;
+            let count = 1 + (next_u32() % 48) as usize;
+            for i in 0..count {
+                let order = 1 + (next_u32() % 8);
+                let tex_idx = if single { 0 } else { next_u32() % 3 };
+                match next_u32() % 4 {
+                    0 => {
+                        let mut q = test_quad(i as f32 * 20., 0., 10., 10., 0.5);
+                        q.order = order;
+                        scene.quads.push(q);
+                    }
+                    1 => scene.monochrome_sprites.push(make_mono(
+                        order,
+                        i as f32 * 20.,
+                        AtlasTextureId {
+                            index: tex_idx,
+                            kind: crate::AtlasTextureKind::Monochrome,
+                        },
+                    )),
+                    2 => scene.subpixel_sprites.push(make_sub(
+                        order,
+                        i as f32 * 20.,
+                        AtlasTextureId {
+                            index: tex_idx,
+                            kind: crate::AtlasTextureKind::Monochrome,
+                        },
+                    )),
+                    _ => scene.polychrome_sprites.push(make_poly(
+                        order,
+                        i as f32 * 20.,
+                        AtlasTextureId {
+                            index: tex_idx,
+                            kind: crate::AtlasTextureKind::Polychrome,
+                        },
+                    )),
+                }
+            }
+            scene.finish();
+            assert_eq!(
+                actual_batches(&scene),
+                reference_batches(&scene),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_occluders_matches_reference_across_eviction_ties_styles_and_edge_floats() {
+        // Independent naive reference matching the pre-optimization occluder collector.
+        let ref_from_quad = |quad_index: usize, quad: &Quad| -> Option<Occluder> {
+            if !(quad.bounds.size.width.0 >= 65.5 && quad.bounds.size.height.0 >= 65.5) {
+                return None;
+            }
+            if quad.background.tag != crate::color::BackgroundTag::Solid
+                || quad.background.solid.a < 1.0
+            {
+                return None;
+            }
+            let border = quad.border_widths;
+            if ![border.top, border.right, border.bottom, border.left]
+                .into_iter()
+                .all(|width| width.0.is_finite() && width.0 >= 0.)
+            {
+                return None;
+            }
+            let corners = quad.corner_radii;
+            let radius = corners
+                .top_left
+                .max(corners.top_right)
+                .max(corners.bottom_left)
+                .max(corners.bottom_right);
+            let bounds = quad.bounds;
+            let long_side = bounds.size.width.max(bounds.size.height);
+            let reach = quad.corner_curve.reach(radius, long_side).as_f32().max(0.);
+            let (inset_x, inset_y) = if bounds.size.width >= bounds.size.height {
+                (reach, 0.)
+            } else {
+                (0., reach)
+            };
+            let mask = quad.content_mask.bounds;
+            let left = (bounds.left().0 + inset_x.max(border.left.0)).max(mask.left().0) + 1.;
+            let top = (bounds.top().0 + inset_y.max(border.top.0)).max(mask.top().0) + 1.;
+            let right = (bounds.right().0 - inset_x.max(border.right.0)).min(mask.right().0) - 1.;
+            let bottom =
+                (bounds.bottom().0 - inset_y.max(border.bottom.0)).min(mask.bottom().0) - 1.;
+            let width = right - left;
+            let height = bottom - top;
+            if !(width >= 64.0 && height >= 64.0) {
+                return None;
+            }
+            Some(Occluder {
+                quad_index,
+                order: quad.order,
+                left,
+                top,
+                right,
+                bottom,
+                area: width * height,
+            })
+        };
+        let ref_collect = |scene: &Scene| -> Vec<Occluder> {
+            let mut occluders: Vec<Occluder> = Vec::new();
+            let mut smallest_index = 0usize;
+            let mut smallest_area = f32::INFINITY;
+            for (quad_index, quad) in scene.quads.iter().enumerate().rev() {
+                let Some(occluder) = ref_from_quad(quad_index, quad) else {
+                    continue;
+                };
+                if occluders.len() == MAX_OCCLUDERS && occluder.area <= smallest_area {
+                    continue;
+                }
+                if occluders
+                    .iter()
+                    .any(|existing| existing.contains(&occluder))
+                {
+                    continue;
+                }
+                if occluders.len() == MAX_OCCLUDERS {
+                    occluders.remove(smallest_index);
+                    occluders.push(occluder);
+                    let (idx, occ) = occluders
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| a.area.total_cmp(&b.area))
+                        .unwrap();
+                    smallest_index = idx;
+                    smallest_area = occ.area;
+                } else {
+                    let idx = occluders.len();
+                    if occluder.area < smallest_area {
+                        smallest_index = idx;
+                        smallest_area = occluder.area;
+                    }
+                    occluders.push(occluder);
+                }
+            }
+            occluders
+        };
+        let assert_eq_occluders = |scene: &Scene, label: &str| {
+            let (storage, len) = scene.collect_occluders(|_| false);
+            let actual = &storage[..len];
+            let expected = ref_collect(scene);
+            assert_eq!(actual.len(), expected.len(), "{label}: count mismatch");
+            // Must remain strictly descending in quad_index.
+            assert!(
+                actual.windows(2).all(|w| w[0].quad_index > w[1].quad_index),
+                "{label}: not sorted descending by quad_index"
+            );
+            for (a, e) in actual.iter().zip(&expected) {
+                assert_eq!(a.quad_index, e.quad_index, "{label}");
+                assert_eq!(a.order, e.order, "{label}");
+                assert_eq!(a.left.to_bits(), e.left.to_bits(), "{label}");
+                assert_eq!(a.top.to_bits(), e.top.to_bits(), "{label}");
+                assert_eq!(a.right.to_bits(), e.right.to_bits(), "{label}");
+                assert_eq!(a.bottom.to_bits(), e.bottom.to_bits(), "{label}");
+                assert_eq!(a.area.to_bits(), e.area.to_bits(), "{label}");
+            }
+        };
+
+        // 1. Equal-area tie-breaking during eviction: highest quad_index among tied smallest
+        //    must be evicted first, matching Vec::remove + min_by.
+        let mut tie_scene = Scene::default();
+        // 12 disjoint quads: earlier ones are larger so eviction runs repeatedly;
+        // quads 4..12 share equal areas so tie-breaking decides which slot is evicted.
+        for i in 0..12u32 {
+            let side = if i < 4 {
+                140.0 + (4 - i) as f32 * 10.0
+            } else {
+                100.0
+            };
+            let mut q = test_quad(i as f32 * 200.0, 0.0, side, side, 1.0);
+            q.order = i + 1;
+            tie_scene.quads.push(q);
+        }
+        assert_eq_occluders(&tie_scene, "eviction equal-area ties");
+
+        // 2. Growing nested quads (exercises repeated eviction + final descending sort + largest_area skip).
+        let mut nested = Scene::default();
+        for i in 0..32u32 {
+            let inset = i as f32 * 2.0;
+            let side = 300.0 - 2.0 * inset;
+            let mut q = test_quad(inset, inset, side, side, 1.0);
+            q.order = i + 1;
+            nested.quads.push(q);
+        }
+        assert_eq_occluders(&nested, "nested growing eviction");
+
+        // 3. Styled borders & corners including -0.0, negative, NaN, +Inf, circular & continuous,
+        //    plus quads whose raw_area beats smallest_area but styled area does not (or becomes contained).
+        let mut styled = Scene::default();
+        let mut push_q =
+            |x: f32, w: f32, h: f32, borders: [f32; 4], radii: [f32; 4], curve: CornerCurve| {
+                let mut q = test_quad(x, 0.0, w, h, 1.0);
+                q.order = (styled.quads.len() + 1) as u32;
+                q.border_widths = Edges {
+                    top: ScaledPixels(borders[0]),
+                    right: ScaledPixels(borders[1]),
+                    bottom: ScaledPixels(borders[2]),
+                    left: ScaledPixels(borders[3]),
+                };
+                q.corner_radii = Corners {
+                    top_left: ScaledPixels(radii[0]),
+                    top_right: ScaledPixels(radii[1]),
+                    bottom_right: ScaledPixels(radii[2]),
+                    bottom_left: ScaledPixels(radii[3]),
+                };
+                q.corner_curve = curve;
+                styled.quads.push(q);
+            };
+        // Fill 8 slots first with 100x100 quads.
+        for i in 0..8 {
+            push_q(
+                i as f32 * 200.0,
+                100.0,
+                100.0,
+                [0.0; 4],
+                [0.0; 4],
+                CornerCurve::Circular,
+            );
+        }
+        // Negative-zero borders & corners (must take unstyled fast path and succeed).
+        push_q(
+            2000.0,
+            120.0,
+            120.0,
+            [-0.0; 4],
+            [-0.0; 4],
+            CornerCurve::Circular,
+        );
+        // Invalid borders: negative, NaN, +Inf, -Inf (all must be rejected).
+        push_q(
+            2200.0,
+            150.0,
+            150.0,
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0; 4],
+            CornerCurve::Circular,
+        );
+        push_q(
+            2400.0,
+            150.0,
+            150.0,
+            [0.0, f32::NAN, 0.0, 0.0],
+            [0.0; 4],
+            CornerCurve::Circular,
+        );
+        push_q(
+            2600.0,
+            150.0,
+            150.0,
+            [0.0, 0.0, f32::INFINITY, 0.0],
+            [0.0; 4],
+            CornerCurve::Circular,
+        );
+        push_q(
+            2800.0,
+            150.0,
+            150.0,
+            [0.0, 0.0, 0.0, f32::NEG_INFINITY],
+            [0.0; 4],
+            CornerCurve::Circular,
+        );
+        // NaN and negative corner radii (must hit fallback and match ScaledPixels::max).
+        push_q(
+            3000.0,
+            140.0,
+            140.0,
+            [2.0; 4],
+            [f32::NAN, 8.0, 0.0, 0.0],
+            CornerCurve::Circular,
+        );
+        push_q(
+            3200.0,
+            140.0,
+            140.0,
+            [0.0; 4],
+            [-5.0, 12.0, 0.0, 0.0],
+            CornerCurve::Continuous,
+        );
+        // Continuous corners wider vs taller.
+        push_q(
+            3400.0,
+            200.0,
+            120.0,
+            [4.0, 2.0, 4.0, 2.0],
+            [10.0, 20.0, 5.0, 15.0],
+            CornerCurve::Continuous,
+        );
+        push_q(
+            3700.0,
+            120.0,
+            200.0,
+            [2.0, 4.0, 2.0, 4.0],
+            [10.0, 20.0, 5.0, 15.0],
+            CornerCurve::Continuous,
+        );
+        // Quad whose raw_area > smallest_area but corner inset shrinks area below smallest_area.
+        push_q(
+            4000.0,
+            125.0,
+            125.0,
+            [0.0; 4],
+            [25.0; 4],
+            CornerCurve::Continuous,
+        );
+        // Quad whose raw bounds extend slightly outside an existing occluder, but border inset
+        // shrinks it completely inside that existing occluder.
+        push_q(
+            -4.0,
+            108.0,
+            108.0,
+            [6.0; 4],
+            [0.0; 4],
+            CornerCurve::Circular,
+        );
+        // Reverse so the 8 baseline quads sit at the top (highest quad_index) and styled
+        // quads arrive after them in the reverse scan.
+        styled.quads.reverse();
+        for (i, q) in styled.quads.iter_mut().enumerate() {
+            q.order = (i + 1) as u32;
+        }
+        assert_eq_occluders(&styled, "styled borders corners edge floats");
+
+        // 4. Randomized 150-seed stress parity test.
+        let mut seed = 0xfeed_face_babe_0001u64;
+        let mut next_u32 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        for case in 0..150 {
+            let mut scene = Scene::default();
+            let count = 1 + (next_u32() % 40) as usize;
+            for i in 0..count {
+                let x = (next_u32() % 200) as f32;
+                let y = (next_u32() % 200) as f32;
+                let w = 40.0 + (next_u32() % 200) as f32;
+                let h = 40.0 + (next_u32() % 200) as f32;
+                let alpha = if next_u32() % 5 == 0 { 0.5 } else { 1.0 };
+                let mut q = test_quad(x, y, w, h, alpha);
+                q.order = (i / 2 + 1) as u32;
+                if next_u32() % 3 == 0 {
+                    q.content_mask.bounds = Bounds::new(
+                        point(
+                            ScaledPixels((next_u32() % 180) as f32),
+                            ScaledPixels((next_u32() % 180) as f32),
+                        ),
+                        size(
+                            ScaledPixels(80.0 + (next_u32() % 220) as f32),
+                            ScaledPixels(80.0 + (next_u32() % 220) as f32),
+                        ),
+                    );
+                }
+                if next_u32() % 3 == 0 {
+                    q.border_widths = Edges {
+                        top: ScaledPixels((next_u32() % 12) as f32),
+                        right: ScaledPixels((next_u32() % 12) as f32),
+                        bottom: ScaledPixels((next_u32() % 12) as f32),
+                        left: ScaledPixels((next_u32() % 12) as f32),
+                    };
+                }
+                if next_u32() % 3 == 0 {
+                    q.corner_radii = Corners {
+                        top_left: ScaledPixels((next_u32() % 24) as f32),
+                        top_right: ScaledPixels((next_u32() % 24) as f32),
+                        bottom_right: ScaledPixels((next_u32() % 24) as f32),
+                        bottom_left: ScaledPixels((next_u32() % 24) as f32),
+                    };
+                    q.corner_curve = if next_u32() % 2 == 0 {
+                        CornerCurve::Circular
+                    } else {
+                        CornerCurve::Continuous
+                    };
+                }
+                scene.quads.push(q);
+            }
+            assert_eq_occluders(&scene, &format!("random case {case}"));
+        }
     }
 }
