@@ -1537,15 +1537,23 @@ impl X11Window {
         );
         check_reply(
             failure_context,
-            self.0.xcb.send_event(
-                false,
-                state.x_root_window,
-                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-                message,
-            ),
+            self.send_wm_event(state.x_root_window, message),
         )?;
         xcb_flush(&self.0.xcb);
         Ok(())
+    }
+
+    fn send_wm_event(
+        &self,
+        root: xproto::Window,
+        message: ClientMessageEvent,
+    ) -> Result<VoidCookie<'_, Rc<XCBConnection>>, ConnectionError> {
+        self.0.xcb.send_event(
+            false,
+            root,
+            xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+            message,
+        )
     }
 
     fn get_root_position(
@@ -1590,12 +1598,7 @@ impl X11Window {
         );
         check_reply(
             || "X11 SendEvent to move/resize window failed.",
-            self.0.xcb.send_event(
-                false,
-                state.x_root_window,
-                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-                message,
-            ),
+            self.send_wm_event(state.x_root_window, message),
         )?;
 
         xcb_flush(&self.0.xcb);
@@ -2694,12 +2697,7 @@ impl PlatformWindow for X11Window {
                 moveresize_atom,
                 [flags, x as u32, y as u32, width, height],
             );
-            if let Err(error) = self.0.xcb.send_event(
-                false,
-                x_root_window,
-                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-                message,
-            ) {
+            if let Err(error) = self.send_wm_event(x_root_window, message) {
                 log::error!(
                     "X11 _NET_MOVERESIZE_WINDOW failed. x: {x}, y: {y}, width: {width}, height: {height}: {error}"
                 );
@@ -2954,12 +2952,7 @@ impl PlatformWindow for X11Window {
         );
         check_reply(
             || "X11 SendEvent to minimize window failed.",
-            self.0.xcb.send_event(
-                false,
-                state.x_root_window,
-                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-                message,
-            ),
+            self.send_wm_event(state.x_root_window, message),
         )
         .log_err();
     }
@@ -3183,12 +3176,7 @@ impl PlatformWindow for X11Window {
         );
         check_reply(
             || "X11 SendEvent to show window menu failed.",
-            self.0.xcb.send_event(
-                false,
-                state.x_root_window,
-                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-                message,
-            ),
+            self.send_wm_event(state.x_root_window, message),
         )
         .log_err();
     }
