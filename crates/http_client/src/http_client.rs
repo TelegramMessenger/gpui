@@ -344,15 +344,22 @@ fn parse_proxy_url(value: &str) -> Option<Url> {
     if value.is_empty() {
         return None;
     }
-    let has_scheme_separator = value.split_once("://").is_some_and(|(prefix, _)| {
+    let scheme = value.split_once("://").filter(|(prefix, _)| {
         !prefix
             .bytes()
             .any(|byte| matches!(byte, b'/' | b'?' | b'#' | b':'))
     });
-    let url: Url = if has_scheme_separator {
+    let address = match scheme {
+        Some((_, address)) => address,
+        None => value.strip_prefix("//").unwrap_or(value),
+    };
+    if address.starts_with(['/', '\\']) {
+        return None;
+    }
+    let url: Url = if scheme.is_some() {
         value.parse().ok()?
     } else {
-        format!("http://{value}").parse().ok()?
+        format!("http://{address}").parse().ok()?
     };
     url.has_host().then_some(url)
 }
@@ -656,6 +663,11 @@ mod tests {
             ("://bad", None),
             ("  ://bad  ", None),
             ("http://", None),
+            ("http:///path", None),
+            ("https:///proxy.pac", None),
+            ("//proxy.test:3128", Some("http://proxy.test:3128/")),
+            ("/tmp/proxy.sock", None),
+            (r"http://\path", None),
             ("http://proxy.test:notaport", None),
             ("  proxy.test:3128  ", Some("http://proxy.test:3128/")),
             (

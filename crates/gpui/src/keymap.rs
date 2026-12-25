@@ -1416,6 +1416,53 @@ mod tests {
     }
 
     #[test]
+    fn test_bindings_for_action_leaves_out_descendant_chain_disabled_in_wider_context() {
+        let contexts = ["Workspace", "Pane", "Tab", "Editor mode=full"]
+            .map(|name| KeyContext::parse(name).unwrap());
+        for (context, disabled) in [
+            ("Workspace > Pane > Editor", "Workspace > Editor"),
+            ("Workspace > Pane > Editor", "Workspace > (Pane > Editor)"),
+            ("Workspace > (Pane > Editor)", "Workspace > Pane > Editor"),
+            (
+                "Workspace > Pane > Tab > Editor",
+                "Workspace > Tab > Editor",
+            ),
+            (
+                "Workspace > Pane > Editor && mode == full",
+                "Workspace > Editor",
+            ),
+        ] {
+            let mut keymap = Keymap::default();
+            keymap.add_bindings([
+                KeyBinding::new("tab", ActionAlpha {}, Some(context)),
+                KeyBinding::new("tab", NoAction {}, Some(disabled)),
+            ]);
+
+            let (dispatched, _) =
+                keymap.bindings_for_input(&[Keystroke::parse("tab").unwrap()], &contexts);
+            assert!(dispatched.is_empty(), "{context} vs {disabled}");
+            assert_eq!(
+                keymap.bindings_for_action(&ActionAlpha {}).count(),
+                0,
+                "{context} vs {disabled}"
+            );
+        }
+
+        // A skipped intermediate ancestor can hide a context matched by a negation.
+        let mut keymap = Keymap::default();
+        keymap.add_bindings([
+            KeyBinding::new("tab", ActionAlpha {}, Some("Workspace > Pane > !Editor")),
+            KeyBinding::new("tab", NoAction {}, Some("Workspace > !Editor")),
+        ]);
+        let negated_contexts =
+            ["Workspace", "Editor", "Pane", "Toolbar"].map(|name| KeyContext::parse(name).unwrap());
+        let (dispatched, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("tab").unwrap()], &negated_contexts);
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(keymap.bindings_for_action(&ActionAlpha {}).count(), 1);
+    }
+
+    #[test]
     fn test_unbind_accepts_a_deprecated_action_name() {
         #[derive(Clone, Debug, Default, PartialEq, Action)]
         #[action(namespace = test_only, deprecated_aliases = ["test_only::OldName"])]

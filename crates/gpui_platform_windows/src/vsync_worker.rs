@@ -22,7 +22,13 @@ pub(crate) struct VsyncWorker {
 impl VsyncWorker {
     pub(crate) fn wake(&self) {
         let mut generation = self.generation.lock();
-        *generation = generation.wrapping_add(1);
+        *generation = generation.wrapping_add(2) | 1;
+        self.changed.notify_one();
+    }
+
+    pub(crate) fn wake_for_vsync(&self) {
+        let mut generation = self.generation.lock();
+        *generation = generation.wrapping_add(2);
         self.changed.notify_one();
     }
 
@@ -48,10 +54,37 @@ impl VsyncWorker {
         self.stopped.load(Ordering::Acquire)
     }
 
+    fn take_generation(&self) -> u64 {
+        let mut generation = self.generation.lock();
+        *generation &= !1;
+        *generation
+    }
+
+    fn begin_scan(&self, active: bool, seen: Option<u64>) -> Option<u64> {
+        if active {
+            return None;
+        }
+        let mut generation = self.generation.lock();
+        if seen.is_some_and(|seen| *generation != seen && *generation & 1 == 0) {
+            return None;
+        }
+        *generation &= !1;
+        Some(*generation)
+    }
+
+    #[allow(dead_code)]
     fn check_device(&self, check: impl FnOnce() -> Result<()>) -> Option<u64> {
+        self.check_device_with(None, check)
+    }
+
+    fn check_device_with(
+        &self,
+        pre_snapshot: Option<u64>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Option<u64> {
         // Recovery can synchronously call the UI thread. Take the snapshot
         // first and hold no lock across recovery or the following window scan.
-        let generation = *self.generation.lock();
+        let generation = pre_snapshot.unwrap_or_else(|| self.take_generation());
         if self.is_stopped() {
             return None;
         }
@@ -90,16 +123,17 @@ impl VsyncWorker {
         ) -> Option<bool>,
     ) {
         let mut active = false;
+        let mut seen_generation = None;
         while !self.is_stopped() {
-            let source = if active {
-                wait_for_vsync()
-            } else {
-                gpui::FrameRequestSource::LocalSchedule
+            let (source, pre_snapshot) = match self.begin_scan(active, seen_generation) {
+                None => (wait_for_vsync(), None),
+                Some(generation) => (gpui::FrameRequestSource::LocalSchedule, Some(generation)),
             };
             let at = gpui::PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
-            let Some(generation) = self.check_device(&mut check_device) else {
+            let Some(generation) = self.check_device_with(pre_snapshot, &mut check_device) else {
                 break;
             };
+            seen_generation = Some(generation);
             let Some(needs_vsync) = request_frames(at, source) else {
                 break;
             };
@@ -214,5 +248,140 @@ mod tests {
             |_, _| unreachable!(),
         );
         assert!(replacement.is_stopped());
+    }
+
+    #[test]
+    fn a_paced_wake_waits_for_vsync_after_the_worker_parks() {
+        use gpui::FrameRequestSource::{LocalSchedule, NativeCallback};
+
+        let worker = VsyncWorker::default();
+        let mut scans = [(LocalSchedule, Some(false)), (NativeCallback, None)].into_iter();
+        worker.run(
+            || NativeCallback,
+            || Ok(()),
+            |_, source| {
+                let (expected, result) = scans.next().unwrap();
+                assert_eq!(source, expected);
+                if result == Some(false) {
+                    worker.wake_for_vsync();
+                }
+                result
+            },
+        );
+        assert!(scans.next().is_none());
+    }
+
+    #[test]
+    fn a_paced_wake_during_an_idle_scan_does_not_park() {
+        use gpui::FrameRequestSource::{LocalSchedule, NativeCallback};
+
+        let worker = VsyncWorker::default();
+        let mut checks = 0;
+        let mut scans = [(LocalSchedule, Some(false)), (NativeCallback, None)].into_iter();
+        worker.run(
+            || NativeCallback,
+            || {
+                checks += 1;
+                if checks == 1 {
+                    worker.wake_for_vsync();
+                }
+                Ok(())
+            },
+            |_, source| {
+                let (expected, result) = scans.next().unwrap();
+                assert_eq!(source, expected);
+                result
+            },
+        );
+        assert!(scans.next().is_none());
+    }
+
+    #[test]
+    fn immediate_wake_overrides_paced_wake_in_both_orders() {
+        use gpui::FrameRequestSource::{LocalSchedule, NativeCallback};
+
+        for paced_first in [true, false] {
+            let worker = VsyncWorker::default();
+            let mut scans = [(LocalSchedule, Some(false)), (LocalSchedule, None)].into_iter();
+            worker.run(
+                || NativeCallback,
+                || Ok(()),
+                |_, source| {
+                    let (expected, result) = scans.next().unwrap();
+                    assert_eq!(source, expected);
+                    if result == Some(false) {
+                        if paced_first {
+                            worker.wake_for_vsync();
+                            worker.wake();
+                        } else {
+                            worker.wake();
+                            worker.wake_for_vsync();
+                        }
+                    }
+                    result
+                },
+            );
+            assert!(scans.next().is_none());
+        }
+    }
+
+    #[test]
+    fn a_wake_during_wait_for_vsync_is_cleared_before_the_next_park() {
+        use gpui::FrameRequestSource::{LocalSchedule, NativeCallback};
+
+        let worker = VsyncWorker::default();
+        let mut scans = [
+            (LocalSchedule, Some(true)),
+            (NativeCallback, Some(false)),
+            (NativeCallback, None),
+        ]
+        .into_iter();
+        worker.run(
+            || {
+                worker.wake();
+                NativeCallback
+            },
+            || Ok(()),
+            |_, source| {
+                let (expected, result) = scans.next().unwrap();
+                assert_eq!(source, expected);
+                if result == Some(false) {
+                    worker.wake_for_vsync();
+                }
+                result
+            },
+        );
+        assert!(scans.next().is_none());
+    }
+
+    #[test]
+    fn a_paced_wake_after_idle_begin_scan_is_not_swallowed_by_check_device() {
+        let worker = VsyncWorker::default();
+        assert_eq!(worker.begin_scan(false, Some(0)), Some(0));
+        worker.wake_for_vsync();
+        assert_eq!(worker.check_device_with(Some(0), || Ok(())), Some(0));
+        assert!(!worker.wait_while_idle(0, Duration::ZERO).timed_out());
+        assert_eq!(worker.begin_scan(false, Some(0)), None);
+    }
+
+    #[test]
+    fn idle_timeout_uses_local_schedule_without_waiting_for_vsync() {
+        let worker = VsyncWorker::default();
+        let mut waited = false;
+        let mut scan = 0;
+        worker.run(
+            || {
+                waited = true;
+                gpui::FrameRequestSource::NativeCallback
+            },
+            || Ok(()),
+            |_, source| {
+                scan += 1;
+                assert_eq!(source, gpui::FrameRequestSource::LocalSchedule);
+                if scan == 1 { Some(false) } else { None }
+            },
+        );
+        assert_eq!(scan, 2);
+        assert!(!waited);
     }
 }

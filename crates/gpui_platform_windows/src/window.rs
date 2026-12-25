@@ -594,7 +594,12 @@ impl WindowsWindowInner {
     /// window that can't be presented keeps the request until it can.
     fn request_vsync_frame(&self) {
         if !self.state.frame_requested.swap(true, Ordering::AcqRel) {
-            self.wake_vsync_if_shown();
+            if !self.destroyed.get()
+                && is_shown_and_not_minimized(self.hwnd)
+                && let Some(platform) = self.resources.platform.upgrade()
+            {
+                platform.wake_vsync_for_frame();
+            }
         }
     }
 

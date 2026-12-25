@@ -3772,7 +3772,12 @@ impl TryFrom<&'_ str> for DefiniteLength {
             let percentage = percentage.parse::<f64>().with_context(|| {
                 format!("invalid DefiniteLength '{value}', expected {EXPECTED_DEFINITE_LENGTH}")
             })?;
-            Ok(DefiniteLength::Fraction((percentage / 100.0) as f32))
+            let fraction = (percentage / 100.0) as f32;
+            anyhow::ensure!(
+                fraction.is_finite(),
+                "invalid DefiniteLength '{value}', expected a finite percentage"
+            );
+            Ok(DefiniteLength::Fraction(fraction))
         } else if let Ok(absolute_length) = value.try_into() {
             Ok(DefiniteLength::Absolute(absolute_length))
         } else {
@@ -4359,6 +4364,15 @@ mod tests {
             let length = Length::try_from(value).unwrap();
             assert_eq!(length.to_string(), value);
         }
+    }
+
+    #[test]
+    fn percentage_lengths_require_finite_fractions() {
+        for value in ["NaN%", "inf%", "-inf%", "Infinity%", "1e41%"] {
+            assert!(DefiniteLength::try_from(value).is_err(), "{value}");
+            assert!(Length::try_from(value).is_err(), "{value}");
+        }
+        assert_eq!(DefiniteLength::try_from("1e40%").unwrap(), relative(1e38));
     }
 
     #[test]

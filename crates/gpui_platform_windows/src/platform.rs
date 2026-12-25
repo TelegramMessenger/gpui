@@ -1312,6 +1312,12 @@ impl WindowsPlatformInner {
         }
     }
 
+    pub(crate) fn wake_vsync_for_frame(&self) {
+        if let Some(worker) = self.state.vsync.borrow().as_ref() {
+            worker.wake_for_vsync();
+        }
+    }
+
     pub(crate) fn wake_vsync(&self) {
         if let Some(worker) = self.state.vsync.borrow().as_ref() {
             worker.wake();
