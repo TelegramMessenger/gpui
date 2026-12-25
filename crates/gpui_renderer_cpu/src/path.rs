@@ -992,7 +992,9 @@ mod tests {
                             );
                             weights.push(blend::weight(c * bg_color[3]));
                         }
-                        blend::blend_mask(ref_canvas.pixels_from(area.left, y), bg_color, &weights);
+                        let pixels = ref_canvas.pixels_from(area.left, y);
+                        let channels = blend::channels(bg_color);
+                        blend::blend_mask(pixels, channels, &weights, |weight| weight);
                     }
 
                     let mut opt_pixels = seed_canvas.clone();

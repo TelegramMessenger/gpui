@@ -40,6 +40,7 @@ pub(crate) fn draw(underline: &Underline, canvas: &mut Canvas<'_>, region: Damag
             (sine * amplitude, 1.0 / (1.0 + slope * slope).sqrt())
         })
         .collect::<Vec<_>>();
+    let channels = blend::channels(color);
     let mut weights = Vec::with_capacity(wave.len());
     for y in area.top..area.bottom {
         let from_middle = (y as f32 + 0.5 - origin.y) / height - 0.5;
@@ -48,6 +49,7 @@ pub(crate) fn draw(underline: &Underline, canvas: &mut Canvas<'_>, region: Damag
             let distance = ((from_middle - middle) * closer * height).abs() - half_thickness;
             blend::weight((0.5 - distance).clamp(0.0, 1.0) * color[3])
         }));
-        blend::blend_mask(canvas.pixels_from(area.left, y), color, &weights);
+        let pixels = canvas.pixels_from(area.left, y);
+        blend::blend_mask(pixels, channels, &weights, |weight| weight);
     }
 }

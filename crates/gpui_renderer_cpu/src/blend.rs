@@ -97,6 +97,14 @@ impl Layer {
             keep: FULL - weight(a),
         }
     }
+
+    /// A layer that looks the same as with [`blend_mask`].
+    pub(crate) fn weighted(channels: Channels, weight: u16) -> Self {
+        Self {
+            source: channels.map(|channel| upper_half(channel, weight) + ROUND),
+            keep: FULL - weight,
+        }
+    }
 }
 
 /// Layers that repeat along a row.
@@ -196,11 +204,7 @@ impl Layers {
         self.source.clear();
         self.keep.clear();
         for strength in strengths {
-            let weight = upper_half(*strength, alpha);
-            self.push(Layer {
-                source: channels.map(|channel| upper_half(channel, weight) + ROUND),
-                keep: FULL - weight,
-            });
+            self.push(Layer::weighted(channels, upper_half(*strength, alpha)));
         }
     }
 
@@ -365,34 +369,48 @@ pub(crate) fn with_four(pixels: &mut [u32], first: usize, draw: impl FnOnce(&mut
     }
 }
 
-/// Blends one color over a row, with a weight for every pixel. `pixels` can go on after them.
-pub(crate) fn blend_mask(pixels: &mut [u32], color: Color, weights: &[u16]) {
-    let pixel = opaque_pixel(color);
-    let channels = channels(color);
-    let colors = [channels; 4];
-    let (weight_blocks, weight_tail) = weights.as_chunks::<4>();
-    let (pixel_blocks, pixel_tail) = pixels[..weights.len()].as_chunks_mut::<4>();
-    for (block, weights) in pixel_blocks.iter_mut().zip(weight_blocks) {
-        if *weights == [0; 4] {
-            continue;
-        }
-        if *weights == [FULL; 4] {
-            *block = [pixel; 4];
-        } else {
-            blend_weighted(block, &colors, &each_channel(*weights));
+/// Blends one color over a row. `weight` turns the strength of each pixel into its weight.
+/// `pixels` can go on after them.
+#[inline(always)]
+pub(crate) fn blend_mask(
+    pixels: &mut [u32],
+    channels: Channels,
+    strengths: &[u16],
+    weight: impl Fn(u16) -> u16 + Copy,
+) {
+    let (blocks, rest) = strengths.as_chunks();
+    for (pixels, strengths) in pixels.as_chunks_mut().0.iter_mut().zip(blocks) {
+        if *strengths != [0; 4] {
+            blend_strengths(pixels, channels, *strengths, weight);
         }
     }
-    for (below, &weight) in pixel_tail.iter_mut().zip(weight_tail) {
-        if weight == FULL {
-            *below = pixel;
-        } else {
-            let mut bytes = below.to_le_bytes();
-            for (byte, color) in bytes.iter_mut().zip(channels) {
-                *byte = mix(color, weight, *byte);
-            }
-            *below = u32::from_le_bytes(bytes);
-        }
+    if !rest.is_empty() {
+        with_four(pixels, strengths.len() - rest.len(), |pixels| {
+            blend_strengths(pixels, channels, four_or_fewer(rest), weight);
+        });
     }
+}
+
+/// Not inlined on ARM for the same reason as [`blend_weighted`].
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
+fn blend_strengths(
+    pixels: &mut [u32; 4],
+    channels: Channels,
+    strengths: [u16; 4],
+    weight: impl Fn(u16) -> u16,
+) {
+    let (colors, strengths) = ([channels; 4], each_channel(strengths));
+    let mut bytes = pixels.map(u32::to_le_bytes);
+    for ((byte, color), strength) in bytes
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(colors.as_flattened())
+        .zip(strengths.as_flattened())
+    {
+        *byte = mix(*color, weight(*strength), *byte);
+    }
+    *pixels = bytes.map(u32::from_le_bytes);
 }
 
 /// Copies up to four values and fills up with zeros.
@@ -452,7 +470,12 @@ mod tests {
             assert_blended(&before, &after, color, alpha);
 
             let mut after = before;
-            blend_mask(&mut after, color, &[weight(alpha); 256]);
+            blend_mask(
+                &mut after,
+                channels(color),
+                &[weight(alpha); 256],
+                |weight| weight,
+            );
             assert_blended(&before, &after, color, alpha);
 
             let mut after = before;
@@ -479,7 +502,12 @@ mod tests {
             let mut washed = before.to_vec();
             Wash::new(color).blend(&mut washed);
             let mut masked = before.to_vec();
-            blend_mask(&mut masked, color, &vec![weight(0.5); length]);
+            blend_mask(
+                &mut masked,
+                channels(color),
+                &vec![weight(0.5); length],
+                |weight| weight,
+            );
             assert_eq!(washed, masked);
             assert_blended(before, &washed, color, 0.5);
         }
@@ -494,8 +522,13 @@ mod tests {
             let length = before.len() - usize::from(strength) % 4;
             for color in [[0.0, 1.0, 0.7371, 1.0], [0.2, 0.4, 0.6, 0.35]] {
                 let [mut masked, mut layered] = [before; 2];
-                let weight = upper_half(strength, weight(color[3]));
-                blend_mask(&mut masked[..length], color, &[weight; 256][..length]);
+                let alpha = weight(color[3]);
+                blend_mask(
+                    &mut masked[..length],
+                    channels(color),
+                    &[strength; 256][..length],
+                    |strength| upper_half(strength, alpha),
+                );
                 layers.replace(color, &[strength; 256][..length]);
                 layers.blend(&mut layered[..length], 0);
                 assert!(
@@ -510,7 +543,12 @@ mod tests {
     fn a_mask_leaves_the_pixels_after_it_alone() {
         let before = pixels();
         let mut after = before;
-        blend_mask(&mut after, [1.0; 4], &[FULL, 0, FULL, 0, FULL]);
+        blend_mask(
+            &mut after,
+            channels([1.0; 4]),
+            &[FULL, 0, FULL, 0, FULL],
+            |weight| weight,
+        );
         assert_eq!(
             after[..5],
             [u32::MAX, before[1], u32::MAX, before[3], u32::MAX]
@@ -535,7 +573,7 @@ mod tests {
                     .map(|i| pattern[(i + len) % pattern.len()])
                     .collect();
                 let mut got = before;
-                blend_mask(&mut got, color, &weights);
+                blend_mask(&mut got, channels(color), &weights, |weight| weight);
                 let mut expected = before;
                 for (dest, &w) in expected[..len].iter_mut().zip(&weights) {
                     if w == 0 {
