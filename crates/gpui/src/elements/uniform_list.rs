@@ -82,13 +82,9 @@ struct MeasuredItem {
     focus: Option<crate::FocusId>,
 }
 
-struct UntrackedListScrollState {
-    y_flipped: bool,
-    max_scroll_offset: PrecisePixels,
-}
-
 /// A handle for controlling the scroll position of a uniform list.
 /// This should be stored in your view and passed to the uniform_list on each frame.
+/// Lists that share a handle need rows of the same height.
 #[derive(Clone, Debug, Default)]
 pub struct UniformListScrollHandle(pub Rc<RefCell<UniformListScrollState>>);
 
@@ -425,39 +421,9 @@ impl Element for UniformList {
         let unscrolled = RefCell::default();
         let shared_scroll_offset = self.interactivity.scroll_offset().cloned();
         let shared_scroll_offset = shared_scroll_offset.as_deref().unwrap_or(&unscrolled);
-        let y_flipped = if let Some(handle) = self.scroll_handle.as_ref() {
-            handle.y_flipped()
-        } else {
-            let y_flipped = self.y_flipped.unwrap_or_default();
-            if self.interactivity.scroll_offset().is_none() {
-                if y_flipped {
-                    unscrolled.borrow_mut().y = -max_scroll_offset;
-                }
-            } else if let Some(global_id) = global_id {
-                window.with_element_state(
-                    global_id,
-                    |previous: Option<UntrackedListScrollState>, _| {
-                        match previous {
-                            Some(previous) if previous.y_flipped != y_flipped => {
-                                let mut offset = shared_scroll_offset.borrow_mut();
-                                offset.y = -previous.max_scroll_offset - offset.y;
-                            }
-                            None if y_flipped => {
-                                shared_scroll_offset.borrow_mut().y = -max_scroll_offset;
-                            }
-                            _ => {}
-                        }
-                        (
-                            (),
-                            UntrackedListScrollState {
-                                y_flipped,
-                                max_scroll_offset,
-                            },
-                        )
-                    },
-                );
-            }
-            y_flipped
+        let y_flipped = match &self.scroll_handle {
+            Some(handle) => handle.y_flipped(),
+            None => self.y_flipped.unwrap_or_default(),
         };
         let children = UniformChildBounds::new(
             Bounds::new(
@@ -468,10 +434,41 @@ impl Element for UniformList {
             padding.top,
             padded_bounds.size.height + padding.bottom,
             y_flipped,
+            max_scroll_offset,
         );
+        let hidden = window.element_is_hidden();
+        let tracked_handle = self.interactivity.tracked_scroll_handle();
+        if self.scroll_handle.is_none() {
+            if self.interactivity.scroll_offset().is_none() {
+                if y_flipped {
+                    unscrolled.borrow_mut().y = -max_scroll_offset;
+                }
+            } else if let Some(global_id) = global_id {
+                window.with_element_state(global_id, |previous: Option<UniformChildBounds>, _| {
+                    let mut offset = shared_scroll_offset.borrow_mut();
+                    match previous {
+                        Some(previous) if hidden => return ((), previous),
+                        Some(previous) => {
+                            if previous.flipped != y_flipped {
+                                offset.y = -previous.max_scroll_offset - offset.y;
+                            }
+                            // A handle remembers the rows for its offset itself.
+                            if tracked_handle.is_none() {
+                                offset.y = children.keep_in_view(previous, offset.y);
+                            }
+                        }
+                        None if y_flipped => offset.y = -max_scroll_offset,
+                        None => {}
+                    }
+                    ((), children)
+                });
+            }
+        }
+        if let Some(handle) = tracked_handle {
+            handle.set_uniform_children(children, hidden);
+        }
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
             let mut handle = handle.0.borrow_mut();
-            handle.base_handle.set_uniform_children(children);
             handle.last_item_size = Some(ItemSize {
                 item: padded_bounds.size,
                 contents: content_size,
@@ -1459,7 +1456,8 @@ mod test {
                             move |bounds, _, _| rows.borrow_mut().push((index, bounds.origin.y)),
                             |_, _, _, _| {},
                         )
-                        .h(px(10.))
+                        // 10 pixels, unless a test changes the rem size.
+                        .h(crate::rems(0.625))
                         .w_full()
                     })
                     .collect()
@@ -1573,6 +1571,139 @@ mod test {
                 assert_eq!(*rows.borrow(), scrolled);
             }
         }
+    }
+
+    #[gpui::test]
+    fn rows_stay_in_view_when_their_height_changes(cx: &mut TestAppContext) {
+        // The rem size, the first row in view and its top. The view starts 10.25 rows down. A
+        // flipped list keeps the row at its bottom edge, 13.25 rows down.
+        let steps = [
+            (16., 10, -2.5),
+            (32., 10, -5.),
+            (48., 10, -7.5),
+            (16., 10, -2.5),
+        ];
+        let flipped = [
+            (16., 89, -2.5),
+            (32., 88, -15.),
+            (48., 87, -7.5),
+            (16., 89, -2.5),
+        ];
+        for (flip, steps) in [(false, steps), (true, flipped)] {
+            for (tracked, hide) in [(false, false), (false, true), (true, false), (true, true)] {
+                let rows = Rc::new(RefCell::new(Vec::new()));
+                let (view, ref mut cx) = cx.add_window_view(|_, _| FlipTestList {
+                    hidden: false,
+                    handle: tracked.then(UniformListScrollHandle::new),
+                    flip,
+                    count: 0,
+                    height: px(30.),
+                    rows: rows.clone(),
+                });
+                let draw = |cx: &mut VisualTestContext, hidden, count| {
+                    view.update(cx, |view, cx| {
+                        (view.hidden, view.count) = (hidden, count);
+                        cx.notify();
+                    });
+                    cx.run_until_parked_with_frame();
+                };
+                draw(cx, false, 100);
+                cx.simulate_event(crate::ScrollEvent {
+                    position: point(px(50.), px(15.)),
+                    delta: crate::ScrollDelta::Pixels(point(px(0.), px(-102.5))),
+                    ..Default::default()
+                });
+                for (rem_size, row, top) in steps {
+                    cx.update(|window, _| window.set_rem_size(px(rem_size)));
+                    if hide {
+                        draw(cx, true, 0);
+                        draw(cx, true, 100);
+                    }
+                    draw(cx, false, 100);
+                    assert_eq!(
+                        rows.borrow()[0],
+                        (row, px(top)),
+                        "flip={flip}, tracked={tracked}, hide={hide}, rem_size={rem_size}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_collapsed_list_stays_at_its_end_when_its_rows_shrink(cx: &mut TestAppContext) {
+        for (flip, tracked) in [(false, false), (false, true), (true, false), (true, true)] {
+            let rows = Rc::new(RefCell::new(Vec::new()));
+            let (view, ref mut cx) = cx.add_window_view(|_, _| FlipTestList {
+                hidden: false,
+                handle: tracked.then(UniformListScrollHandle::new),
+                flip,
+                count: 100,
+                height: px(30.),
+                rows: rows.clone(),
+            });
+            if !flip {
+                cx.simulate_event(crate::ScrollEvent {
+                    position: point(px(50.), px(15.)),
+                    delta: crate::ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+                    ..Default::default()
+                });
+            }
+            for (height, rem_size) in [(0., 16.), (0., 8.), (30., 8.)] {
+                cx.update(|window, _| window.set_rem_size(px(rem_size)));
+                view.update(cx, |view, cx| {
+                    view.height = px(height);
+                    cx.notify();
+                });
+                cx.run_until_parked_with_frame();
+            }
+            let last = if flip { 0 } else { 99 };
+            assert_eq!(
+                rows.borrow().last(),
+                Some(&(last, px(25.))),
+                "flip={flip}, tracked={tracked}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_new_row_height_does_not_change_what_the_app_asked_for(cx: &mut TestAppContext) {
+        let handle = UniformListScrollHandle::new();
+        let rows = Rc::new(RefCell::new(Vec::new()));
+        let (view, ref mut cx) = cx.add_window_view(|_, _| FlipTestList {
+            hidden: false,
+            handle: Some(handle.clone()),
+            flip: false,
+            count: 100,
+            height: px(30.),
+            rows: rows.clone(),
+        });
+        let base_handle = handle.0.borrow().base_handle.clone();
+        let draw = |cx: &mut VisualTestContext, count, row_height: f32| {
+            cx.update(|window, _| window.set_rem_size(px(row_height * 1.6)));
+            view.update(cx, |view, cx| {
+                view.count = count;
+                cx.notify();
+            });
+            cx.run_until_parked_with_frame();
+        };
+
+        base_handle.set_offset(point(px(0.), px(-200.)));
+        draw(cx, 100, 20.);
+        assert_eq!(rows.borrow()[0], (10, px(0.)));
+
+        // The list scrolls to this row once it exists.
+        base_handle.scroll_to_item(150);
+        draw(cx, 100, 20.);
+        draw(cx, 200, 30.);
+        assert_eq!(*rows.borrow(), [(150, px(0.))]);
+
+        draw(cx, 100, 10.);
+        handle.scroll_to_bottom();
+        for row_height in [18., 25., 18.] {
+            draw(cx, 100, row_height);
+        }
+        assert_eq!(handle.is_scrolled_to_end(), Some(true));
     }
 
     #[gpui::test]

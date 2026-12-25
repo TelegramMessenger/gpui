@@ -2818,7 +2818,7 @@ impl Interactivity {
         }
 
         let invisible =
-            style.visibility == Visibility::Hidden && !self.pointer_decides_visibility();
+            style.visibility == Visibility::Hidden && !self.pointer_decides_visibility(cx);
 
         if let Some(element_state) = element_state.as_mut() {
             // До первого нажатия элемент с идентификатором считается неактивным.
@@ -3000,7 +3000,7 @@ impl Interactivity {
     }
 
     /// Whether the visibility depends on what the pointer is over, which is only known in paint.
-    fn pointer_decides_visibility(&self) -> bool {
+    fn pointer_decides_visibility(&self, cx: &App) -> bool {
         let sets_visibility = |style: &StyleRefinement| style.visibility.is_some();
         self.hover_style.as_deref().is_some_and(sets_visibility)
             || self.extra().is_some_and(|extra| {
@@ -3009,9 +3009,16 @@ impl Interactivity {
                     .as_ref()
                     .is_some_and(|group| sets_visibility(&group.style))
             })
-            || self.drag_drop.as_ref().is_some_and(|drag| {
-                !drag.drag_over_styles.is_empty() || !drag.group_drag_over_styles.is_empty()
-            })
+            || self
+                .drag_drop
+                .as_ref()
+                .zip(cx.active_drag_value())
+                .is_some_and(|(drag, dragged)| {
+                    let dragged_type = dragged.as_ref().type_id();
+                    let own = drag.drag_over_styles.iter().map(|(ty, _)| ty);
+                    let groups = drag.group_drag_over_styles.iter().map(|(ty, _)| ty);
+                    own.chain(groups).any(|ty| *ty == dragged_type)
+                })
     }
 
     fn should_insert_hitbox(&self, style: &Style, window: &Window, cx: &App) -> bool {
@@ -5432,6 +5439,8 @@ impl ScrollAnchor {
 #[derive(Default, Debug)]
 struct ScrollHandleState {
     offset: Rc<RefCell<Point<PrecisePixels>>>,
+    /// The rows of the uniform list that was last drawn at `offset`, unless the app has set it.
+    offset_rows: Option<UniformChildBounds>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
     border: Edges<Pixels>,
@@ -5445,6 +5454,10 @@ struct ScrollHandleState {
     active_item: Option<ScrollActiveItem>,
 }
 
+/// How far an item has to reach into a scroll container to be in view. The bounds of the items and
+/// the maximum offset are rounded, so one that ends at the edge can seem to reach past it.
+const MIN_IN_VIEW: Pixels = crate::px(0.05);
+
 #[derive(Debug)]
 enum ChildBounds {
     Explicit(Vec<Bounds<Pixels>>),
@@ -5457,7 +5470,8 @@ pub(super) struct UniformChildBounds {
     count: usize,
     padding_top: Pixels,
     viewport_height: Pixels,
-    flipped: bool,
+    pub(super) flipped: bool,
+    pub(super) max_scroll_offset: PrecisePixels,
 }
 
 impl UniformChildBounds {
@@ -5467,6 +5481,7 @@ impl UniformChildBounds {
         padding_top: Pixels,
         viewport_height: Pixels,
         flipped: bool,
+        max_scroll_offset: PrecisePixels,
     ) -> Self {
         Self {
             first,
@@ -5474,6 +5489,26 @@ impl UniformChildBounds {
             padding_top,
             viewport_height,
             flipped,
+            max_scroll_offset,
+        }
+    }
+
+    /// Returns the scroll offset that shows the same rows as `offset` did in `previous`. The height
+    /// of the rows changes with the text size or the scale factor, for example. The row at the top
+    /// edge stays there, and in a flipped list the one at the bottom edge.
+    pub(super) fn keep_in_view(self, previous: Self, offset: PrecisePixels) -> PrecisePixels {
+        let height = PrecisePixels::from(self.first.size.height);
+        let previous_height = PrecisePixels::from(previous.first.size.height);
+        // Rows that had no height yet have no place to keep.
+        if height == previous_height || previous_height <= PrecisePixels::ZERO {
+            return offset;
+        }
+        // Divide first, so that an offset at the edge of a row stays exactly there.
+        let scale = |distance: PrecisePixels| height.map(|y| distance / previous_height * y);
+        if self.flipped {
+            scale(previous.max_scroll_offset + offset) - self.max_scroll_offset
+        } else {
+            scale(offset)
         }
     }
 
@@ -5482,9 +5517,10 @@ impl UniformChildBounds {
         if height <= PrecisePixels::ZERO {
             return 0..0;
         }
-        let top = -offset;
-        let start = ((top - PrecisePixels::from(self.padding_top)) / height).floor() as usize;
-        let end = ((top + PrecisePixels::from(self.viewport_height)) / height).ceil() as usize;
+        let top = PrecisePixels::from(MIN_IN_VIEW - self.padding_top) - offset;
+        let bottom = PrecisePixels::from(self.viewport_height - MIN_IN_VIEW) - offset;
+        let start = (top / height).floor() as usize;
+        let end = (bottom / height).ceil() as usize;
         start..end.min(self.count)
     }
 
@@ -5566,6 +5602,7 @@ impl ScrollHandleState {
         match &self.child_bounds {
             ChildBounds::Explicit(children) => {
                 let inner = self.inner_bounds().map(PrecisePixels::from) - offset;
+                let inner = inner.dilate((-MIN_IN_VIEW).into());
                 // Hidden and absolutely positioned children can be out of order.
                 let is_visible = |child: &Bounds<Pixels>| {
                     let child = child.map(PrecisePixels::from);
@@ -5649,13 +5686,28 @@ impl ScrollHandle {
             .active_item
             .and_then(|item| layouts.get(item.index))
             .is_some_and(|id| window.layout_is_hidden(*id));
+        state.offset_rows = None;
         state.child_bounds = ChildBounds::Explicit(children);
     }
 
-    pub(super) fn set_uniform_children(&self, children: UniformChildBounds) {
-        let mut state = self.0.borrow_mut();
+    pub(super) fn set_uniform_children(&self, children: UniformChildBounds, hidden: bool) {
+        let state = &mut *self.0.borrow_mut();
         state.active_item_hidden = false;
         state.child_bounds = ChildBounds::Uniform(children);
+        if hidden {
+            return;
+        }
+        if let Some(previous) = state.offset_rows.replace(children) {
+            let keep_in_view = |offset: &mut Point<PrecisePixels>| {
+                offset.y = children.keep_in_view(previous, offset.y);
+            };
+            keep_in_view(&mut state.offset.borrow_mut());
+            // This isn't scrolling, which would drop a request that waits for its item.
+            let request = state.active_item.as_mut();
+            if let Some(waiting_at) = request.and_then(|item| item.waiting_at.as_mut()) {
+                keep_in_view(waiting_at);
+            }
+        }
     }
 
     /// Construct a new scroll handle.
@@ -5676,7 +5728,9 @@ impl ScrollHandle {
     pub(super) fn is_scrolled_to_end(&self) -> Option<bool> {
         let state = self.0.borrow();
         let max = state.max_offset.y;
-        (max > PrecisePixels::ZERO).then(|| -state.offset.borrow().y >= max)
+        // A change of the row height and back can move the offset by a tiny fraction of a pixel.
+        (max > PrecisePixels::ZERO)
+            .then(|| (max + state.offset.borrow().y).round_to_hundredth() <= PrecisePixels::ZERO)
     }
 
     pub(super) fn set_initial_vertical_flip(&self, flipped: bool) {
@@ -5899,6 +5953,7 @@ impl ScrollHandle {
         let mut state = self.0.borrow_mut();
         state.scroll_to_bottom = false;
         state.active_item = None;
+        state.offset_rows = None;
         // `max_offset` rounds to the precision of `Pixels`. Setting the offset it returned
         // has to reach the exact end.
         let precise = |offset: Pixels, max: PrecisePixels| {

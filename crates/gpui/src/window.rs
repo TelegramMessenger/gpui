@@ -8429,6 +8429,13 @@ impl Window {
         self.layout_engine = Some(layout_engine);
     }
 
+    pub(crate) fn element_is_hidden(&self) -> bool {
+        let layout_id = self
+            .prepaint_layout_id
+            .expect("element visibility requires prepaint");
+        self.layout_is_hidden(layout_id)
+    }
+
     pub(crate) fn element_padding(&mut self) -> Edges<Pixels> {
         let layout_id = self
             .prepaint_layout_id

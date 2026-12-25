@@ -2273,9 +2273,16 @@ impl RandomizedRichLayout {
                 scroll_offset,
                 color,
             } => match rng.random_range(0..5) {
-                0 => *item_count = rng.random_range(0..=6),
+                // Both change the offset of the old handle, but not that of a new one.
+                0 => {
+                    *item_count = rng.random_range(0..=6);
+                    self.list_version += 1;
+                }
                 1 => *item_width = rng.random_range(24.0..80.0),
-                2 => *item_height = rng.random_range(10.0..24.0),
+                2 => {
+                    *item_height = rng.random_range(10.0..24.0);
+                    self.list_version += 1;
+                }
                 3 => {
                     *scroll_offset = rng.random_range(0.0..48.0);
                     self.list_version += 1;

@@ -181,3 +181,103 @@ async fn tooltip_goes_away_when_the_element_around_it_turns_invisible(cx: &mut T
         assert!(!set_invisible(false, cx), "{tooltip}");
     }
 }
+
+#[gpui::test]
+fn an_invisible_drop_target_blocks_the_mouse_only_during_its_drag(cx: &mut TestAppContext) {
+    struct DraggedFile;
+    struct DraggedRow;
+
+    struct View {
+        // Whether the overlay has the style of a group, which is itself.
+        group_style: bool,
+        clicks: Rc<Cell<usize>>,
+        row_drops: Rc<Cell<usize>>,
+        file_drops: Rc<Cell<usize>>,
+        file_over_button: Rc<Cell<bool>>,
+    }
+
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (clicks, row_drops) = (self.clicks.clone(), self.row_drops.clone());
+            let (file_drops, file_over_button) =
+                (self.file_drops.clone(), self.file_over_button.clone());
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .id("button")
+                        .size(px(50.))
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                        .on_drop::<DraggedRow>(move |_, _, _| row_drops.set(row_drops.get() + 1))
+                        .drag_over::<DraggedFile>(move |style, _, _, _| {
+                            file_over_button.set(true);
+                            style
+                        }),
+                )
+                .child(
+                    div()
+                        .id("file")
+                        .size(px(50.))
+                        .on_drag(DraggedFile, |_, _, _, cx| cx.new(|_| gpui::Empty)),
+                )
+                .child(
+                    div()
+                        .id("row")
+                        .size(px(50.))
+                        .on_drag(DraggedRow, |_, _, _, cx| cx.new(|_| gpui::Empty)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(50.))
+                        .invisible()
+                        .occlude()
+                        .map(|overlay| {
+                            if self.group_style {
+                                overlay
+                                    .group("overlay")
+                                    .group_drag_over::<DraggedFile>("overlay", |style| {
+                                        style.visible()
+                                    })
+                            } else {
+                                overlay.drag_over::<DraggedFile>(|style, _, _, _| style.visible())
+                            }
+                        })
+                        .on_drop::<DraggedFile>(move |_, _, _| {
+                            file_drops.set(file_drops.get() + 1)
+                        }),
+                )
+        }
+    }
+
+    for group_style in [false, true] {
+        let [clicks, row_drops, file_drops] = [(); 3].map(|_| Rc::new(Cell::new(0)));
+        let file_over_button = Rc::new(Cell::new(false));
+        let (_, cx) = &mut cx.add_window_view(|_, _| View {
+            group_style,
+            clicks: clicks.clone(),
+            row_drops: row_drops.clone(),
+            file_drops: file_drops.clone(),
+            file_over_button: file_over_button.clone(),
+        });
+        let button = point(px(25.), px(25.));
+        let none = Modifiers::none();
+        let mut counts = [0; 3];
+        for _ in 0..2 {
+            for (action, start) in [button, point(px(25.), px(75.)), point(px(25.), px(125.))]
+                .into_iter()
+                .enumerate()
+            {
+                cx.simulate_mouse_down(start, MouseButton::Left, none);
+                cx.simulate_mouse_move(start + point(px(0.), px(10.)), MouseButton::Left, none);
+                cx.simulate_mouse_move(button, MouseButton::Left, none);
+                cx.simulate_mouse_up(button, MouseButton::Left, none);
+                counts[action] += 1;
+                assert_eq!([clicks.get(), file_drops.get(), row_drops.get()], counts);
+            }
+        }
+        assert!(!file_over_button.get());
+    }
+}

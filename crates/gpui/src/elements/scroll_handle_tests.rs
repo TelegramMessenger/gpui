@@ -1,7 +1,8 @@
 use crate::{
     self as gpui, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     ScrollAnchor, ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, TestAppContext, VisualTestContext, Window, div, img, point, px, svg, uniform_list,
+    Styled as _, TestAppContext, UniformListScrollHandle, VisualTestContext, Window, div, img,
+    point, px, svg, uniform_list,
 };
 
 /// Rows of 50 pixels in a viewport of 100 pixels.
@@ -173,4 +174,92 @@ fn scroll_anchor_reaches_images_svgs_and_uniform_lists(cx: &mut TestAppContext) 
         handle.offset().y
     });
     assert_eq!(offsets, [px(-200.), px(-250.), px(-300.)]);
+}
+
+#[gpui::test]
+fn items_that_end_at_the_edge_are_not_in_view(cx: &mut TestAppContext) {
+    enum Container {
+        Column(ScrollHandle),
+        List(UniformListScrollHandle),
+    }
+
+    impl Render for Container {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            // At 1.5x, a row is 43 device pixels tall, and three of them fill the container.
+            let row = || div().flex_none().h(px(28.67));
+            let rows = match self {
+                Self::Column(handle) => div()
+                    .id("rows")
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(handle)
+                    .children((0..20).map(|_| row()))
+                    .into_any_element(),
+                Self::List(handle) => {
+                    uniform_list("rows", 20, move |rows, _, _| rows.map(|_| row()).collect())
+                        .size_full()
+                        .track_scroll(handle)
+                        .into_any_element()
+                }
+            };
+            div()
+                .pt(px(33.))
+                .child(div().w(px(100.)).h(px(86.)).child(rows))
+        }
+    }
+
+    let (column, list) = (ScrollHandle::new(), UniformListScrollHandle::new());
+    let list_handle = list.0.borrow().base_handle.clone();
+    for (container, handle) in [
+        (Container::Column(column.clone()), column),
+        (Container::List(list), list_handle),
+    ] {
+        let (_, ref mut cx) = cx.add_window_view(|_, _| container);
+        cx.simulate_scale_factor_change(1.5);
+        let in_view = (0..=17).map(|item| {
+            handle.scroll_to_top_of_item(item);
+            draw_next_frame(cx);
+            (handle.top_item(), handle.bottom_item())
+        });
+        let expected = (0..=17).map(|item| (item, item + 2));
+        assert_eq!(in_view.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+    }
+}
+
+#[gpui::test]
+fn a_plain_scroll_handle_keeps_the_place_in_a_uniform_list(cx: &mut TestAppContext) {
+    struct List {
+        handle: ScrollHandle,
+        row_height: f32,
+    }
+
+    impl Render for List {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let height = px(self.row_height);
+            uniform_list("rows", 100, move |rows, _, _| {
+                rows.map(|_| div().h(height)).collect()
+            })
+            .size(px(60.))
+            .id("rows")
+            .track_scroll(&self.handle)
+        }
+    }
+
+    let handle = ScrollHandle::new();
+    let (view, ref mut cx) = cx.add_window_view(|_, _| List {
+        handle: handle.clone(),
+        row_height: 10.,
+    });
+    handle.set_offset(point(px(0.), px(-200.)));
+    // The offset that the app set is for the new rows.
+    for (row_height, offset) in [(20., -200.), (30., -300.)] {
+        view.update(cx, |view, cx| {
+            view.row_height = row_height;
+            cx.notify();
+        });
+        cx.run_until_parked_with_frame();
+        assert_eq!((handle.top_item(), handle.offset().y), (10, px(offset)));
+    }
 }
