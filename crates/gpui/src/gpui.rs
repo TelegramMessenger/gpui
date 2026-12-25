@@ -272,6 +272,12 @@ pub use platform::VisualTestPlatform;
 pub use platform::WindowingModes;
 #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 pub use platform::layer_shell;
+#[doc(hidden)]
+pub use platform::{
+    A11yActionHandler, A11yActivationHandler, A11yDeactivationHandler, AtlasBackend,
+    AtlasInvalidationFlag, AtlasState, AtlasTextureList, HeadlessAtlasBackend, PlatformDispatcher,
+    TasksIncluded,
+};
 pub use platform::{
     A11yCallbacks, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry, AtlasKey,
     Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardKind, ClipboardReadError,
@@ -290,11 +296,6 @@ pub use platform::{
     WindowControls, WindowDecorations, WindowInsets, WindowKind, WindowOptions, WindowParams,
     WindowVisibility, WindowingRequest, get_gamma_correction_ratios, popup,
     refresh_interval_from_hz,
-};
-#[doc(hidden)]
-pub use platform::{
-    AtlasBackend, AtlasInvalidationFlag, AtlasState, AtlasTextureList, HeadlessAtlasBackend,
-    PlatformDispatcher, TasksIncluded,
 };
 #[cfg(feature = "bench-support")]
 pub use platform::{GpuStats, GpuStatsUnsupported};

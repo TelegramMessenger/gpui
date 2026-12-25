@@ -1165,3 +1165,26 @@ fn show_cancels_buffer_release_for_a_hidden_window() {
     assert!(window.borrow().buffer_release.is_none());
     assert_eq!(window.0.frame_loop.get(), FrameLoop::Scheduled);
 }
+
+#[test]
+fn a11y_init_and_drop_manage_adapter_lifecycle() {
+    let client = TestClient::connect();
+    let window = client.open_window();
+    window.borrow_mut().active = true;
+    window.a11y_init(gpui::A11yCallbacks {
+        activation: Box::new(|| None),
+        action: Box::new(|_| {}),
+        deactivation: Box::new(|| {}),
+    });
+    assert!(window.borrow().accesskit_adapter.is_some());
+    window.a11y_tree_update(accesskit::TreeUpdate {
+        nodes: Vec::new(),
+        tree: None,
+        tree_id: accesskit::TreeId::ROOT,
+        focus: accesskit::NodeId::from(0u64),
+    });
+
+    let ptr = window.0.clone();
+    drop(window);
+    assert!(ptr.state.borrow().accesskit_adapter.is_none());
+}

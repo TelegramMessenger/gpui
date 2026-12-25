@@ -438,6 +438,15 @@ impl WindowsWindowInner {
                 );
             }
         }
+        self.state.a11y.pending_focus.set(None);
+        let accesskit_adapter = self
+            .state
+            .a11y
+            .adapter
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut adapter| adapter.take());
+        drop(accesskit_adapter);
         self.unregister();
         // SAFETY: WM_DESTROY runs while the HWND is still valid, including when
         // Windows destroys owned windows without going through WindowsWindow::drop.

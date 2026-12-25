@@ -1373,6 +1373,7 @@ impl Drop for X11Window {
         state.buffer_release = None;
         // The window can be dropped during the frame that its window manager waits for.
         state.sync_counter_after_frame.take();
+        let accesskit_adapter = state.accesskit_adapter.take();
 
         maybe!({
             check_reply(
@@ -1397,6 +1398,7 @@ impl Drop for X11Window {
         let client = state.client.clone();
         let executor = state.executor.clone();
         drop(state);
+        drop(accesskit_adapter);
 
         client.drop_window(self.0.x_window);
         let this_ptr = self.0.clone();
@@ -2360,7 +2362,12 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn set_active(&self, focus: bool) {
-        self.state.borrow_mut().focused = focus;
+        let changed = {
+            let mut state = self.state.borrow_mut();
+            let changed = state.focused != focus;
+            state.focused = focus;
+            changed
+        };
         // The urgency hint has no withdrawal signal of its own; ICCCM leaves that to
         // the client, and focus is the conventional means for the user to zero it.
         if focus {
@@ -2374,7 +2381,7 @@ impl X11WindowStatePtr {
                 .active_status_change
                 .get_or_insert(fun);
         }
-        if let Some(adapter) = self.state.borrow_mut().accesskit_adapter.as_mut() {
+        if changed && let Some(adapter) = self.state.borrow_mut().accesskit_adapter.as_mut() {
             adapter.update_window_focus_state(focus);
         }
     }
@@ -3346,18 +3353,12 @@ impl PlatformWindow for X11Window {
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
-        let activation_handler = TrivialActivationHandler {
-            callback: callbacks.activation,
-        };
-        let action_handler = TrivialActionHandler(callbacks.action);
-        let deactivation_handler = TrivialDeactivationHandler {
-            callback: callbacks.deactivation,
-        };
-
-        let adapter =
+        let (activation_handler, action_handler, deactivation_handler) = callbacks.into_handlers();
+        let mut adapter =
             accesskit_unix::Adapter::new(activation_handler, action_handler, deactivation_handler);
-
-        self.0.state.borrow_mut().accesskit_adapter = Some(adapter);
+        let mut state = self.0.state.borrow_mut();
+        adapter.update_window_focus_state(state.focused);
+        state.accesskit_adapter = Some(adapter);
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
@@ -3389,34 +3390,6 @@ impl PlatformWindow for X11Window {
             // are already part of them and must not move the inner rect.
             adapter.set_root_window_bounds(window_rect, window_rect);
         }
-    }
-}
-
-struct TrivialActivationHandler {
-    callback: Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>,
-}
-
-impl accesskit::ActivationHandler for TrivialActivationHandler {
-    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
-        (self.callback)()
-    }
-}
-
-struct TrivialActionHandler(Box<dyn Fn(accesskit::ActionRequest) + Send + 'static>);
-
-impl accesskit::ActionHandler for TrivialActionHandler {
-    fn do_action(&mut self, request: accesskit::ActionRequest) {
-        (self.0)(request);
-    }
-}
-
-struct TrivialDeactivationHandler {
-    callback: Box<dyn Fn() + Send + 'static>,
-}
-
-impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
-    fn deactivate_accessibility(&mut self) {
-        (self.callback)();
     }
 }
 
@@ -4518,5 +4491,27 @@ mod tests {
         assert_eq!(returned_first, Some(first_bounds));
         assert_eq!(returned_second, Some(second_bounds));
         assert_eq!(*events.borrow(), ["first:bounds", "second:bounds"]);
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn isolated_display_a11y_init_and_drop_releases_adapter() {
+        let (window, state) = x11_window();
+        state.state.borrow_mut().focused = true;
+        window.a11y_init(gpui::A11yCallbacks {
+            activation: Box::new(|| None),
+            action: Box::new(|_| {}),
+            deactivation: Box::new(|| {}),
+        });
+        assert!(state.state.borrow().accesskit_adapter.is_some());
+        window.a11y_tree_update(accesskit::TreeUpdate {
+            nodes: Vec::new(),
+            tree: None,
+            tree_id: accesskit::TreeId::ROOT,
+            focus: accesskit::NodeId::from(0u64),
+        });
+
+        drop(window);
+        assert!(state.state.borrow().accesskit_adapter.is_none());
     }
 }

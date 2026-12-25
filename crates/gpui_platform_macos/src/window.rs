@@ -2874,10 +2874,7 @@ impl PlatformWindow for MacWindow {
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
         let mut lock = self.0.lock();
 
-        let activation_handler = A11yActivationHandler {
-            callback: callbacks.activation,
-        };
-        let action_handler = A11yActionHandler(callbacks.action);
+        let (activation_handler, action_handler, _) = callbacks.into_handlers();
 
         let mut adapter = unsafe {
             accesskit_macos::SubclassingAdapter::for_window(
@@ -2946,24 +2943,6 @@ extern "C" fn accessibility_hit_test(this: &AnyObject, _: Sel, point: NSPoint) -
             return element;
         }
         msg_send![super(this, class!(NSView)), accessibilityHitTest: point]
-    }
-}
-
-struct A11yActivationHandler {
-    callback: Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>,
-}
-
-impl accesskit::ActivationHandler for A11yActivationHandler {
-    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
-        (self.callback)()
-    }
-}
-
-struct A11yActionHandler(Box<dyn Fn(accesskit::ActionRequest) + Send + 'static>);
-
-impl accesskit::ActionHandler for A11yActionHandler {
-    fn do_action(&mut self, request: accesskit::ActionRequest) {
-        (self.0)(request);
     }
 }
 

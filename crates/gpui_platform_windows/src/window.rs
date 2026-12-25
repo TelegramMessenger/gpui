@@ -1837,7 +1837,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
-        let action_handler = A11yActionHandler(callbacks.action);
+        let (activation_handler, action_handler, _) = callbacks.into_handlers();
         let is_focused = unsafe { GetForegroundWindow() } == self.inner.hwnd;
 
         let adapter = accesskit_windows::Adapter::new(
@@ -1845,10 +1845,6 @@ impl PlatformWindow for WindowsWindow {
             is_focused,
             action_handler,
         );
-
-        let activation_handler = A11yActivationHandler {
-            callback: callbacks.activation,
-        };
 
         *self.state.a11y.adapter.borrow_mut() = Some(A11yAdapter {
             adapter,
@@ -1919,24 +1915,6 @@ impl A11yState {
 struct A11yAdapter {
     adapter: accesskit_windows::Adapter,
     activation_handler: A11yActivationHandler,
-}
-
-struct A11yActivationHandler {
-    callback: Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>,
-}
-
-impl accesskit::ActivationHandler for A11yActivationHandler {
-    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
-        (self.callback)()
-    }
-}
-
-struct A11yActionHandler(Box<dyn Fn(accesskit::ActionRequest) + Send + 'static>);
-
-impl accesskit::ActionHandler for A11yActionHandler {
-    fn do_action(&mut self, request: accesskit::ActionRequest) {
-        (self.0)(request);
-    }
 }
 
 #[implement(IDropTarget)]
@@ -8159,6 +8137,64 @@ pub(crate) mod tests {
                     close_result.get() == Some(0),
                     "the HWND returned a provider during WM_DESTROY: {:?}",
                     close_result.get()
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn destroying_window_releases_a11y_adapter_while_inner_is_held() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::UI::{
+            Accessibility::UiaRootObjectId, WindowsAndMessaging::WM_GETOBJECT,
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                anyhow::ensure!(
+                    inner.state.a11y.adapter.borrow().is_some(),
+                    "expected accessibility adapter before destroy"
+                );
+
+                cx.update(|window, _| {
+                    window.remove_window();
+                })?;
+                for _ in 0..100 {
+                    if inner.destroyed.get() {
+                        break;
+                    }
+                    cx.foreground_executor().spawn(async {}).await;
+                }
+                anyhow::ensure!(
+                    inner.destroyed.get(),
+                    "window was not destroyed after remove_window"
+                );
+
+                anyhow::ensure!(
+                    inner.state.a11y.adapter.borrow().is_none(),
+                    "accessibility adapter remained alive after WM_DESTROY"
+                );
+                anyhow::ensure!(
+                    inner.state.a11y.with_adapter(|_| Some(())).is_none(),
+                    "with_adapter should no-op after destroy"
+                );
+                anyhow::ensure!(
+                    inner
+                        .handle_msg(
+                            hwnd,
+                            WM_GETOBJECT,
+                            super::WPARAM(0),
+                            super::LPARAM(UiaRootObjectId as isize),
+                        )
+                        .is_none(),
+                    "handle_msg(WM_GETOBJECT) should safely no-op after destroy"
                 );
                 Ok(())
             },

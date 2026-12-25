@@ -1149,6 +1149,50 @@ pub struct A11yCallbacks {
     pub deactivation: Box<dyn Fn() + Send + 'static>,
 }
 
+impl A11yCallbacks {
+    #[expect(missing_docs)]
+    pub fn into_handlers(
+        self,
+    ) -> (
+        A11yActivationHandler,
+        A11yActionHandler,
+        A11yDeactivationHandler,
+    ) {
+        (
+            A11yActivationHandler(self.activation),
+            A11yActionHandler(self.action),
+            A11yDeactivationHandler(self.deactivation),
+        )
+    }
+}
+
+#[expect(missing_docs)]
+pub struct A11yActivationHandler(Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>);
+
+impl accesskit::ActivationHandler for A11yActivationHandler {
+    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+        (self.0)()
+    }
+}
+
+#[expect(missing_docs)]
+pub struct A11yActionHandler(Box<dyn Fn(accesskit::ActionRequest) + Send + 'static>);
+
+impl accesskit::ActionHandler for A11yActionHandler {
+    fn do_action(&mut self, request: accesskit::ActionRequest) {
+        (self.0)(request);
+    }
+}
+
+#[expect(missing_docs)]
+pub struct A11yDeactivationHandler(Box<dyn Fn() + Send + 'static>);
+
+impl accesskit::DeactivationHandler for A11yDeactivationHandler {
+    fn deactivate_accessibility(&mut self) {
+        (self.0)();
+    }
+}
+
 /// The source of a platform frame request's timestamp.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub enum FrameRequestSource {
@@ -4776,5 +4820,55 @@ mod tests {
         let layout = WindowButtonLayout::parse("appmenu:close").unwrap();
         assert_eq!(layout.left, [None, None, None]);
         assert_eq!(layout.right, [Some(WindowButton::Close), None, None]);
+    }
+
+    #[test]
+    fn test_a11y_callbacks_into_handlers() {
+        use accesskit::{Action, ActionHandler, ActivationHandler, DeactivationHandler, NodeId};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let activated = Arc::new(AtomicBool::new(false));
+        let actions = Arc::new(AtomicUsize::new(0));
+        let deactivated = Arc::new(AtomicBool::new(false));
+
+        let (mut activation, mut action, mut deactivation) = A11yCallbacks {
+            activation: Box::new({
+                let activated = activated.clone();
+                move || {
+                    activated.store(true, Ordering::SeqCst);
+                    None
+                }
+            }),
+            action: Box::new({
+                let actions = actions.clone();
+                move |request| {
+                    assert_eq!(request.action, Action::Click);
+                    actions.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+            deactivation: Box::new({
+                let deactivated = deactivated.clone();
+                move || {
+                    deactivated.store(true, Ordering::SeqCst);
+                }
+            }),
+        }
+        .into_handlers();
+
+        assert!(activation.request_initial_tree().is_none());
+        action.do_action(accesskit::ActionRequest {
+            action: Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: NodeId::from(1u64),
+            data: None,
+        });
+        deactivation.deactivate_accessibility();
+
+        assert!(activated.load(Ordering::SeqCst));
+        assert_eq!(actions.load(Ordering::SeqCst), 1);
+        assert!(deactivated.load(Ordering::SeqCst));
     }
 }
