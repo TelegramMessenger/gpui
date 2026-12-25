@@ -179,6 +179,28 @@ async fn check_closed_window(cx: &mut AsyncApp) {
         .unwrap();
 }
 
+// A shortcut can move the focus to another field while the accent waits for its letter.
+async fn check_another_field(cx: &mut AsyncApp) {
+    let (handle, mut edits) = field(cx).await;
+    press_keys(handle, &["dead_acute"], cx).await;
+    assert!(matches!(edits.next().await, Some(Edit::Mark { .. })));
+    handle
+        .update(cx, |field, window, cx| {
+            field.focus = cx.focus_handle();
+            field.client.marked = Rc::default();
+            window.focus(&field.focus, cx);
+            cx.notify();
+        })
+        .unwrap();
+    assert_eq!(edits.next().await, Some(Edit::Unmark));
+
+    press_keys(handle, &["e"], cx).await;
+    assert_eq!(edits.next().await, Some(Edit::Commit(None, "e".into())));
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
 pub(super) async fn check(cx: &mut AsyncApp) {
     let (handle, mut edits) = field(cx).await;
     press_keys(handle, &["dead_acute", "e"], cx).await;
@@ -207,6 +229,7 @@ pub(super) async fn check(cx: &mut AsyncApp) {
 
     if cx.update(|cx| cx.compositor_name() == "X11") {
         check_closed_window(cx).await;
+        check_another_field(cx).await;
         let id = super::x11_window(handle, cx);
         let status = async_process::Command::new("xdotool")
             .args(["mousemove", "--window", &id, "60", "60"])

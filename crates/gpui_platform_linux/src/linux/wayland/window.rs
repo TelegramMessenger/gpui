@@ -36,8 +36,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 use super::cpu_surface::WaylandCpuSurface;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
-    Globals, ImeInput, Output, PendingActivation, Renderer, RendererContext, TitlebarDoubleClick,
-    WaylandClientStatePtr, get_window, platform::PressedButtons, reaches_blocked_window,
+    ComposeField, Globals, ImeInput, Output, PendingActivation, Renderer, RendererContext,
+    TitlebarDoubleClick, WaylandClientStatePtr, get_window, platform::PressedButtons,
+    reaches_blocked_window,
 };
 use gpui::{
     AnyWindowHandle, BackdropEffect, Bounds, Capslock, Corners, Decorations, DevicePixels,
@@ -1686,6 +1687,14 @@ impl WaylandWindowStatePtr {
         self.schedule_frame();
     }
 
+    /// Draws the window without what the GPU had, because it may have lost that.
+    pub(super) fn upload_again(&self) {
+        if let Some(renderer) = &mut self.state.borrow_mut().renderer {
+            renderer.forget_uploads();
+        }
+        self.request_redraw();
+    }
+
     fn update_ime_enabled(&self) {
         let mut state = self.state.borrow_mut();
         if !state.active {
@@ -2208,6 +2217,16 @@ impl WaylandWindowStatePtr {
 
     pub(super) fn content_hint(&self) -> ContentHint {
         self.state.borrow().content_hint
+    }
+
+    pub(crate) fn compose_field(&self) -> ComposeField {
+        with_input_handler(
+            &self.state,
+            &self.callbacks,
+            |state| &mut state.input_handler,
+            ComposeField::new,
+        )
+        .unwrap_or_default()
     }
 
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<Pixels>> {

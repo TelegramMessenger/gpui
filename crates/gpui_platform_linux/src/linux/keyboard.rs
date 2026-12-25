@@ -61,6 +61,30 @@ impl ImeInput {
     }
 }
 
+/// The field with the focus, and whether it shows composed text.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ComposeField {
+    focus: Option<gpui::FocusId>,
+    is_marked: bool,
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+impl ComposeField {
+    pub(crate) fn new(handler: &mut gpui::PlatformInputHandler) -> Self {
+        Self {
+            focus: handler.focus_id(),
+            is_marked: handler.marked_text_range().is_some(),
+        }
+    }
+
+    /// Whether a sequence that waits in this field goes on in the field that has the focus `now`.
+    /// It ends when the app moves the focus or replaces the accent, for example after a shortcut.
+    pub(crate) fn continues_in(self, now: Self) -> bool {
+        self.focus == now.focus && (now.is_marked || !self.is_marked)
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct LinuxKeyboardLayout {
     name: SharedString,

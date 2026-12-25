@@ -828,6 +828,8 @@ pub struct SurfaceRenderer {
     device_errors: Arc<DeviceErrorState>,
     observed_error_generation: u64,
     last_surface_error: Option<String>,
+    /// Only another surface can show the next frame, not another configuration of this one.
+    surface_lost: bool,
     needs_redraw: bool,
     /// What the surface shows, unless it has to be drawn again.
     shown: Option<PaintedFrame>,
@@ -1196,6 +1198,7 @@ impl SurfaceRenderer {
             device_errors: Arc::clone(context.errors()),
             observed_error_generation: 0,
             last_surface_error: None,
+            surface_lost: false,
             needs_redraw: false,
             shown: None,
         })
@@ -2171,6 +2174,13 @@ impl SurfaceRenderer {
             surface.configure(&core.resources.device, &self.surface_config);
             // This one is suboptimal too if the window is larger than a texture can be.
             texture = surface.get_current_texture();
+        }
+        // Vulkan can't restore a lost surface, so `recover` has to make another one.
+        #[cfg(not(target_family = "wasm"))]
+        if matches!(texture, wgpu::CurrentSurfaceTexture::Lost) {
+            log::warn!("The surface of the window was lost");
+            self.surface_lost = true;
+            return false;
         }
         let frame = match texture {
             wgpu::CurrentSurfaceTexture::Success(frame)
@@ -4006,6 +4016,13 @@ impl WgpuRendererCore {
         self.effects.discard_images();
         self.reallocate_instance_data(self.min_instance_data_capacity);
     }
+
+    /// Drops the images and buffers that frames reuse, so that the next one uploads them again.
+    fn forget_uploads(&mut self) {
+        self.atlas.clear();
+        self.discard_allocations();
+        self.gamma_dirty = true;
+    }
 }
 
 #[cfg_attr(
@@ -4102,6 +4119,7 @@ impl SurfaceRenderer {
             surface: surface.into(),
             core,
         };
+        self.surface_lost = false;
 
         Ok(())
     }
@@ -4112,9 +4130,9 @@ impl SurfaceRenderer {
         self.state = RendererState::Released;
     }
 
-    /// Returns true if the GPU device was lost and recovery is needed.
+    /// Returns true if the GPU device or the window's surface was lost and recovery is needed.
     pub fn device_lost(&self) -> bool {
-        self.device_errors.device_lost()
+        self.surface_lost || self.device_errors.device_lost()
     }
 
     /// Returns true if a redraw is needed because GPU state was cleared.
@@ -4123,7 +4141,20 @@ impl SurfaceRenderer {
         std::mem::take(&mut self.needs_redraw)
     }
 
-    /// Recovers from a lost GPU device by recreating the renderer with a new context.
+    /// Makes the next frame upload everything that it draws with.
+    ///
+    /// Call this after the computer slept. NVIDIA's driver for Linux can lose what textures and
+    /// buffers hold in this time, and it doesn't report a lost device.
+    #[doc(hidden)]
+    pub fn forget_uploads(&mut self) {
+        self.shown = None;
+        if let Some(core) = self.core_mut() {
+            core.forget_uploads();
+        }
+    }
+
+    /// Recovers from a lost GPU device by recreating the renderer with a new context, or from a
+    /// lost surface by recreating the renderer with a new surface.
     ///
     /// Call this after detecting `device_lost()` returns true.
     ///
@@ -5693,6 +5724,97 @@ mod tests {
             *tile = insert(&renderer, *image, tile.bounds.size)?;
         }
         check(&mut renderer, &tiles)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn forgotten_uploads_are_uploaded_again() -> anyhow::Result<()> {
+        use gpui::{AtlasKey, AtlasTile, GlyphId, ImageId, PlatformAtlas as _};
+
+        let size = device_size(16, 16);
+        let glyph = AtlasKey::Glyph(gpui::RenderGlyphParams {
+            font_id: gpui::FontId(0),
+            glyph_id: GlyphId(1),
+            font_size: gpui::px(16.),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let image = AtlasKey::Image(gpui::RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        // A window that paints takes the tiles from the atlas again.
+        let paint = |renderer: &mut WgpuHeadlessRenderer| -> anyhow::Result<_> {
+            let mut scene = Scene::default();
+            let mut tiles: Vec<AtlasTile> = Vec::new();
+            for (key, texel) in [(&glyph, &[128][..]), (&image, &[200, 100, 50, 255])] {
+                let tile = renderer
+                    .core
+                    .atlas
+                    .get_or_insert_with(key.clone(), &mut || {
+                        Ok(Some((size, texel.repeat(16 * 16).into())))
+                    })?;
+                tiles.push(tile.context("no tile")?);
+            }
+            let bounds = scaled_bounds(0., 0., 16., 16.);
+            let content_mask = ContentMask { bounds };
+            scene.insert_primitive(MonochromeSprite {
+                order: 0,
+                animation: Default::default(),
+                tile: tiles[0],
+                bounds,
+                content_mask,
+                color: gpui::white(),
+                transformation: gpui::TransformationMatrix::unit(),
+            });
+            let bounds = scaled_bounds(16., 0., 16., 16.);
+            scene.insert_primitive(PolychromeSprite {
+                order: 1,
+                corner_curve: Default::default(),
+                pad: 0,
+                tile: tiles[1],
+                grayscale: false.into(),
+                opacity: 1.0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                corner_radii: Corners::default(),
+            });
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(32, 16))?;
+            Ok((image, tiles))
+        };
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let (before, tiles) = paint(&mut renderer)?;
+        let queue = renderer.context.queue.clone();
+        for tile in tiles {
+            let info = renderer.core.atlas.get_texture_info(tile.texture_id);
+            let texture = info.context("no texture")?.view.texture().clone();
+            let row = texture.width() * texture.format().block_copy_size(None).unwrap_or(4);
+            queue.write_texture(
+                texture.as_image_copy(),
+                &vec![0; (row * texture.height()) as usize],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+                texture.size(),
+            );
+        }
+        let gamma = &renderer.core.resources.globals_buffer;
+        let lost = vec![0; size_of::<GammaParams>()];
+        queue.write_buffer(gamma, renderer.core.gamma_offset, &lost);
+        let (lost, _) = paint(&mut renderer)?;
+        assert_ne!(lost.pixels(), before.pixels());
+
+        renderer.core.forget_uploads();
+        let (after, _) = paint(&mut renderer)?;
+        assert_eq!(after.pixels(), before.pixels());
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

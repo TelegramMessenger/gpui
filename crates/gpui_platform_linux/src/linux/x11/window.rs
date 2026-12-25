@@ -6,7 +6,7 @@ use calloop::{
 use x11rb::connection::RequestConnection;
 
 use crate::linux::{
-    ImeInput, Renderer, RendererContext, TitlebarDoubleClick, X11ClientStatePtr,
+    ComposeField, ImeInput, Renderer, RendererContext, TitlebarDoubleClick, X11ClientStatePtr,
     platform::PressedButtons, reaches_blocked_window,
 };
 use gpui::{
@@ -1974,6 +1974,14 @@ impl X11WindowStatePtr {
         self.schedule_frame();
     }
 
+    /// Draws the window without what the GPU had, because it may have lost that.
+    pub(crate) fn upload_again(&self) {
+        if let Some(renderer) = &mut self.state.borrow_mut().renderer {
+            renderer.forget_uploads();
+        }
+        self.request_redraw();
+    }
+
     /// Refreshes the window at the next tick of its refresh loop, or at once when the loop has
     /// stopped.
     fn schedule_frame(&self) {
@@ -2101,6 +2109,15 @@ impl X11WindowStatePtr {
         .unwrap_or(false)
     }
 
+    pub(crate) fn compose_field(&self) -> ComposeField {
+        with_input_handler(
+            &self.state,
+            |state| &mut state.input_handler,
+            ComposeField::new,
+        )
+        .unwrap_or_default()
+    }
+
     /// Call this when a composition ends without the input method, which can still send its text.
     /// That copy is ignored.
     pub(crate) fn keep_composed_text(&self) {
@@ -2197,9 +2214,11 @@ impl X11WindowStatePtr {
             if did_move || is_resize {
                 let wm_state = Self::read_wm_state(wm_state, &state.atoms)?;
                 let is_normal = wm_state.is_normal();
+                // Fluxbox gives a window the bounds of the display before the fullscreen state.
+                let covers_display = state.bounds == state.display.bounds();
                 // Openbox first moves a window that leaves fullscreen, and gives it another size
                 // or maximizes it again after that.
-                if is_normal && (is_resize || state.has_normal_bounds) {
+                if is_normal && !covers_display && (is_resize || state.has_normal_bounds) {
                     state.restore_bounds = state.bounds;
                 }
                 state.has_normal_bounds = is_normal;

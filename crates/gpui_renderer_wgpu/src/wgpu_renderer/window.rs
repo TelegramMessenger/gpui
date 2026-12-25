@@ -254,6 +254,14 @@ impl WindowRenderer {
         self.ready_mut().is_some_and(SurfaceRenderer::needs_redraw)
     }
 
+    /// Makes the next frame upload everything that it draws with.
+    #[doc(hidden)]
+    pub fn forget_uploads(&mut self) {
+        if let Some(renderer) = self.ready_mut() {
+            renderer.forget_uploads();
+        }
+    }
+
     pub fn sprite_atlas(&self) -> &Rc<WgpuAtlas> {
         match &self.state {
             State::Ready(renderer) => renderer.sprite_atlas(),

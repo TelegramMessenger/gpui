@@ -158,6 +158,8 @@ pub(crate) struct LinuxCommon {
     /// X11 uses this to handle events that a runnable's requests read into xcb's queue, where
     /// they would not wake the event loop.
     pub(crate) after_runnable: Option<Rc<dyn Fn()>>,
+    /// Runs when the computer wakes up, to upload again what the GPU lost while it slept.
+    pub(crate) after_wake: Option<Rc<dyn Fn()>>,
 }
 
 impl LinuxCommon {
@@ -209,6 +211,7 @@ impl LinuxCommon {
             #[cfg(any(feature = "wayland", feature = "x11"))]
             power_mode_listener: None,
             after_runnable: None,
+            after_wake: None,
         };
 
         (common, main_receiver, power_receiver)
@@ -285,6 +288,12 @@ impl LinuxCommon {
                 return;
             }
             common.power_mode = mode;
+        }
+        if event == SystemPowerEvent::Wake {
+            let after_wake = common.borrow().after_wake.clone();
+            if let Some(after_wake) = after_wake {
+                after_wake();
+            }
         }
         fn slot(
             callbacks: &mut PlatformHandlers,

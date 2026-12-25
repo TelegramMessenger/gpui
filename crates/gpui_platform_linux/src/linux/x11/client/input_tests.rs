@@ -34,6 +34,17 @@ impl TestWindow {
         })
     }
 
+    /// The names of the keys that went down and up.
+    fn keys(&self) -> Vec<(&'static str, String)> {
+        let input = self.input.borrow();
+        let keys = input.iter().filter_map(|input| match input {
+            PlatformInput::KeyDown(event) => Some(("down", event.keystroke.key.clone())),
+            PlatformInput::KeyUp(event) => Some(("up", event.keystroke.key.clone())),
+            _ => None,
+        });
+        keys.collect()
+    }
+
     /// Whether Control was held, in each report of the modifiers.
     fn control_reports(&self) -> Vec<bool> {
         let input = self.input.borrow();
@@ -222,23 +233,51 @@ fn isolated_display_first_key_can_be_a_dead_key() {
 fn isolated_display_releases_a_key_by_the_name_of_its_press() {
     let mut display = Display::connect();
     let window = display.open_window(1);
-    let names = || {
-        let input = window.input.borrow();
-        let names = input.iter().filter_map(|input| match input {
-            PlatformInput::KeyDown(event) => Some(("down", event.keystroke.key.clone())),
-            PlatformInput::KeyUp(event) => Some(("up", event.keystroke.key.clone())),
-            _ => None,
-        });
-        names.collect::<Vec<_>>()
-    };
 
     let id = window.id.to_string();
     xdotool(&["windowfocus", &id, "keydown", "shift", "keydown", "1"]);
     xdotool(&["keyup", "shift", "keyup", "1"]);
     display.wait_until("the key is up", || {
-        names().iter().any(|(kind, _)| *kind == "up")
+        window.keys().iter().any(|(kind, _)| *kind == "up")
     });
-    assert_eq!(names(), [("down", "!".to_owned()), ("up", "!".to_owned())]);
+    let keys = [("down", "!".to_owned()), ("up", "!".to_owned())];
+    assert_eq!(window.keys(), keys);
+}
+
+// A volume key takes the keyboard while it is down. A figure in a game must not run on when the
+// user lets another key go meanwhile.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_releases_the_keys_that_went_up_during_a_grab() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let desktop = OtherProgram::open_window(Bounds::new(point(600, 400), size(50, 50)));
+    let (is_down, is_up) = (
+        |key: &str| ("down", key.to_owned()),
+        |key: &str| ("up", key.to_owned()),
+    );
+
+    let id = window.id.to_string();
+    xdotool(&["windowfocus", &id, "keydown", "Right", "keydown", "space"]);
+    display.wait_until("both keys are down", || {
+        window.keys().contains(&is_down("space"))
+    });
+    desktop.grab_keyboard();
+    xdotool(&["keyup", "Right"]);
+    desktop.ungrab_keyboard();
+    display.wait_until("one key is up", || window.keys().contains(&is_up("right")));
+    assert!(!window.keys().contains(&is_up("space")));
+
+    xdotool(&["keyup", "space"]);
+    display.wait_until("the other key is up", || {
+        window.keys().contains(&is_up("space"))
+    });
+    let releases = window
+        .keys()
+        .iter()
+        .filter(|(kind, _)| *kind == "up")
+        .count();
+    assert_eq!(releases, 2);
 }
 
 // An app can show its shortcuts while Control is held.
@@ -495,6 +534,21 @@ impl OtherProgram {
         ungrab.unwrap().check().unwrap();
     }
 
+    /// Grabs the keyboard like a desktop does for its own shortcuts.
+    fn grab_keyboard(&self) {
+        let mode = xproto::GrabMode::ASYNC;
+        let grab =
+            self.connection
+                .grab_keyboard(false, self.window, x11rb::CURRENT_TIME, mode, mode);
+        let status = grab.unwrap().reply().unwrap().status;
+        assert_eq!(status, xproto::GrabStatus::SUCCESS);
+    }
+
+    fn ungrab_keyboard(&self) {
+        let ungrab = self.connection.ungrab_keyboard(x11rb::CURRENT_TIME);
+        ungrab.unwrap().check().unwrap();
+    }
+
     fn move_pointer(&self, x: i16, y: i16) {
         let root = self.connection.setup().roots[0].root;
         let warp = self
@@ -560,6 +614,54 @@ fn isolated_display_ends_the_hover_when_the_pointer_leaves_during_a_grab() {
         _ => None,
     });
     assert_eq!(modifiers, Some(Modifiers::default()));
+}
+
+// The user can leave an overview of all windows with Escape. Then the window keeps the focus, and
+// the pointer is wherever the user moved it.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_ends_the_hover_when_the_pointer_leaves_during_an_overview() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let desktop = OtherProgram::open_window(Bounds::new(point(600, 400), size(50, 50)));
+    desktop.move_pointer(50, 50);
+    desktop.focus(window.id);
+    display.wait_until("the pointer enters", || window.is_hovered.get());
+    let client = display.client.0.clone();
+    let has_focus = || client.0.borrow().keyboard_focused_window == Some(window.id);
+    display.wait_until("the window has the focus", has_focus);
+
+    // The shortcut that opens it is up again when the grab ends.
+    xdotool(&["keydown", "super"]);
+    display.wait_until("super is down", || client.0.borrow().modifiers.platform);
+    desktop.grab_pointer();
+    desktop.grab_keyboard();
+    desktop.move_pointer(610, 410);
+    xdotool(&["keyup", "super"]);
+    desktop.ungrab_pointer();
+    desktop.ungrab_keyboard();
+    display.wait_until("the hover ends", || !window.is_hovered.get());
+    assert!(has_focus());
+    let input = window.input.borrow();
+    let modifiers = input.iter().rev().find_map(|input| match input {
+        PlatformInput::MouseExited(event) => Some(event.modifiers),
+        _ => None,
+    });
+    assert_eq!(modifiers, Some(Modifiers::default()));
+    assert_eq!(client.0.borrow().modifiers, Modifiers::default());
+    drop(input);
+
+    desktop.move_pointer(50, 50);
+    display.wait_until("the pointer enters again", || window.is_hovered.get());
+    desktop.grab_pointer();
+    desktop.grab_keyboard();
+    desktop.ungrab_keyboard();
+    desktop.ungrab_pointer();
+    xdotool(&["key", "a"]);
+    display.wait_until("the key arrives", || {
+        window.keys().contains(&("up", "a".to_owned()))
+    });
+    assert!(window.is_hovered.get());
 }
 
 #[test]

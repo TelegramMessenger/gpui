@@ -265,6 +265,7 @@ fn check_activation_time(common: &crate::linux::LinuxCommon, window: &dyn gpui::
     assert_eq!(activation_time(), x11rb::CURRENT_TIME);
 }
 
+mod wake;
 #[cfg(feature = "x11")]
 mod window_manager;
 
@@ -539,6 +540,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_pointer(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_pointer_grab(handle, &mut received, cx).await;
+        #[cfg(feature = "x11")]
+        check_pointer_in_moved_window(cx).await;
         check_minimize_without_unmapping(cx).await;
         #[cfg(feature = "x11")]
         check_arrow_cursor(cx).await;
@@ -993,6 +996,11 @@ async fn check_keyboard_grab(
         let mut event = events.next().await;
         // Skip the repeats sent before the grab.
         while event == Some(Event::Down("f8".into(), true)) {
+            event = events.next().await;
+        }
+        // A window that kept the focus hears of the release when the grab ends.
+        if !move_focus {
+            assert_eq!(event, Some(Event::Up("f8".into())));
             event = events.next().await;
         }
         assert_eq!(event, Some(Event::Down("f8".into(), false)));
@@ -1900,6 +1908,56 @@ async fn check_pointer_grab(
     assert_eq!(hovered(cx), [true, false]);
 
     other
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+// The server sends no event for the pointer when a window manager moves the window under it.
+#[cfg(feature = "x11")]
+async fn check_pointer_in_moved_window(cx: &mut AsyncApp) {
+    struct Moves(mpsc::UnboundedSender<(Point<Pixels>, Option<MouseButton>)>);
+
+    impl Render for Moves {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let moves = self.0.clone();
+            div().size_full().on_mouse_move(move |event, _, _| {
+                let _ = moves.unbounded_send((event.position, event.pressed_button));
+            })
+        }
+    }
+
+    let (send, moves) = mpsc::unbounded();
+    // The pointer enters the window with a move, and both have its position.
+    let mut last = None;
+    let mut moves = moves
+        .filter(move |position| std::future::ready(last.replace(*position) != Some(*position)));
+    let handle = open_window(cx, point(px(440.), px(40.)), |_| Moves(send)).await;
+    let id = x11_window(handle, cx);
+    let steps: [(String, &[(f32, f32, Option<MouseButton>)]); 3] = [
+        (
+            format!("mousemove --window {id} 100 100"),
+            &[(100., 100., None)],
+        ),
+        (
+            format!("windowmove --relative {id} 40 20 mousemove --window {id} 110 100"),
+            &[(60., 80., None), (110., 100., None)],
+        ),
+        (
+            format!("mousedown 1 windowmove --relative {id} 40 20"),
+            &[(70., 80., Some(MouseButton::Left))],
+        ),
+    ];
+    for (arguments, expected) in steps {
+        let xdotool = Command::new("xdotool").args(arguments.split(' ')).status();
+        assert!(xdotool.await.unwrap().success());
+        for &(x, y, pressed_button) in expected {
+            let expected = (point(px(x), px(y)), pressed_button);
+            assert_eq!(moves.next().await, Some(expected));
+        }
+    }
+    let release = Command::new("xdotool").args(["mouseup", "1"]).status();
+    assert!(release.await.unwrap().success());
+    handle
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
 }

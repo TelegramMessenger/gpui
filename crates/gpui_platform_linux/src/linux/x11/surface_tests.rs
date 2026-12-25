@@ -180,3 +180,26 @@ fn isolated_display_moves_a_window_from_a_lost_gpu_to_a_new_one() {
     assert!(draw(&mut renderer));
     assert_eq!(window.first_pixel(), 0xff00_0000);
 }
+
+#[test]
+#[ignore = "requires a private X server"]
+fn isolated_display_draws_again_after_a_lost_surface() {
+    let window = TestWindow::open(32, 64);
+    let mut renderer =
+        WgpuRenderer::new(GpuContext::default(), &window, config(64, true), None).unwrap();
+    assert!(draw(&mut renderer));
+
+    // The driver loses the surface of a window that is gone.
+    window.xcb.destroy_window(window.id).unwrap();
+    window.xcb.sync().unwrap();
+    let replacement = TestWindow::open(32, 64);
+    let mut presented = false;
+    for _ in 0..20 {
+        // What a window does for each frame.
+        if renderer.device_lost() {
+            renderer.recover(&replacement).unwrap();
+        }
+        presented = renderer.draw(&Scene::default());
+    }
+    assert!(presented);
+}

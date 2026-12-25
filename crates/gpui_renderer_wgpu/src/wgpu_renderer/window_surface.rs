@@ -181,6 +181,7 @@ mod tests {
             device_errors: std::sync::Arc::clone(context.errors()),
             observed_error_generation: 0,
             last_surface_error: None,
+            surface_lost: false,
             needs_redraw: false,
             shown: None,
         };

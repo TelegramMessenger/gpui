@@ -1001,3 +1001,42 @@ fn text_goes_to_the_field_that_an_edit_focused(cx: &mut gpui::TestAppContext) {
         }
     }
 }
+
+// Sway answers a frame of a new size with both at once.
+#[test]
+fn a_frame_has_the_size_that_came_with_its_callback() {
+    let mut client = TestClient::connect();
+    let window = Rc::new(client.open_window());
+    let surface = window.0.surface().id().protocol_id();
+    let xdg_surface = window.0.xdg_surface().expect("an xdg_surface").id();
+    let toplevel = window.0.toplevel().expect("an xdg_toplevel").id();
+    window.0.state.borrow_mut().presentation = PresentationState::Presented;
+    let sizes = Rc::new(RefCell::new(Vec::new()));
+    window.on_request_frame(Box::new({
+        let window = Rc::downgrade(&window);
+        let sizes = sizes.clone();
+        move |_| {
+            let window = window.upgrade().expect("window is alive");
+            sizes.borrow_mut().push(window.content_size());
+            window.schedule_frame();
+        }
+    }));
+
+    window.0.frame(None, FrameRequestSource::NativeCallback);
+    let callback = client.requests(surface, wl_surface::REQ_FRAME_OPCODE)[0][0];
+    client.queue(callback, wl_callback::EVT_DONE_OPCODE, &[0]);
+    let configure = [900, 700, 0];
+    client.queue(
+        toplevel.protocol_id(),
+        xdg_toplevel::EVT_CONFIGURE_OPCODE,
+        &configure,
+    );
+    client.queue(
+        xdg_surface.protocol_id(),
+        xdg_surface::EVT_CONFIGURE_OPCODE,
+        &[1],
+    );
+    client.dispatch();
+    let expected = [size(px(800.), px(600.)), size(px(900.), px(700.))];
+    assert_eq!(*sizes.borrow(), expected);
+}

@@ -62,7 +62,7 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use crate::linux::{
-    ImeInput, LinuxCommon, LinuxKeyboardLayout, RendererContext, X11Window,
+    ComposeField, ImeInput, LinuxCommon, LinuxKeyboardLayout, RendererContext, X11Window,
     modifiers_from_xinput_info,
 };
 
@@ -233,6 +233,15 @@ struct ScrollAxisState {
     scroll_value: Option<i64>,
 }
 
+/// The pointer as of its last event.
+#[derive(Default)]
+struct PointerState {
+    /// The position that the window under it knows.
+    position: Point<Pixels>,
+    root: (xinput::Fp1616, xinput::Fp1616),
+    buttons: u32,
+}
+
 pub(crate) struct X11ClientState {
     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
     this: X11ClientStatePtr,
@@ -274,6 +283,7 @@ pub(crate) struct X11ClientState {
     pub(crate) mouse_focused_window: Option<xproto::Window>,
     /// Set while another program has grabbed the pointer, which was over one of our windows.
     pointer_grabbed: Option<xinput::LeaveEvent>,
+    pointer: PointerState,
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
@@ -292,6 +302,8 @@ pub(crate) struct X11ClientState {
 
     pub(crate) compose_state: Option<xkbc::compose::State>,
     compose_loader: Option<ComposeLoader>,
+    /// Where the compose sequence waits for its next key.
+    compose_field: Option<ComposeField>,
     pub(crate) pre_edit_text: Option<String>,
     pub(crate) composing: bool,
     /// The field that had the focus at the last key.
@@ -495,7 +507,10 @@ impl std::ops::Deref for X11Connection {
 impl Drop for X11Connection {
     fn drop(&mut self) {
         let mut state = self.0.0.borrow_mut();
-        state.common.borrow_mut().after_runnable = None;
+        let mut common = state.common.borrow_mut();
+        common.after_runnable = None;
+        common.after_wake = None;
+        drop(common);
         for token in std::mem::take(&mut state.registrations) {
             state.loop_handle.remove(token);
         }
@@ -757,6 +772,7 @@ impl X11Connection {
                 windows: FxHashMap::default(),
                 mouse_focused_window: None,
                 pointer_grabbed: None,
+                pointer: PointerState::default(),
                 keyboard_focused_window: None,
                 xkb: xkb_state,
                 keyboard_layout,
@@ -767,6 +783,7 @@ impl X11Connection {
 
                 compose_state: None,
                 compose_loader: Some(compose_loader),
+                compose_field: None,
                 pre_edit_text: None,
                 pre_key_char_down: None,
                 monitor_refresh_rates: Vec::new(),
@@ -902,8 +919,19 @@ impl X11Client {
             .map_err(|err| anyhow!("Failed to initialize XDP event source: {err:?}"))?;
         self.0.borrow_mut().registrations.push(token);
 
-        // Runnables' requests can read events into xcb's queue, where they don't wake the loop.
         let common = self.0.borrow().common.clone();
+        common.borrow_mut().after_wake = Some(Rc::new({
+            let this = this.clone();
+            move || {
+                if let Some(client) = this.get_client() {
+                    for window in client.0.borrow().windows.values() {
+                        window.window.upload_again();
+                    }
+                }
+            }
+        }));
+
+        // Runnables' requests can read events into xcb's queue, where they don't wake the loop.
         common.borrow_mut().after_runnable = Some(Rc::new(move || {
             if let Some(client) = this.get_client() {
                 client.process_x11_events(&xcb_connection).log_err();
@@ -1756,6 +1784,7 @@ impl X11Client {
                     .set_bounds(bounds, is_synthetic)
                     .context("X11: Failed to set window bounds")
                     .log_err();
+                self.report_pointer(&window);
                 self.0
                     .borrow_mut()
                     .follow_monitor_refresh_rate(event.window);
@@ -1803,12 +1832,36 @@ impl X11Client {
             // Another client grabbed the keyboard, for example for a global shortcut. The focus
             // stays with the window.
             Event::FocusIn(event) | Event::FocusOut(event)
-                if event.mode == NotifyMode::GRAB || event.mode == NotifyMode::UNGRAB => {}
+                if event.mode == NotifyMode::GRAB || event.mode == NotifyMode::UNGRAB =>
+            {
+                // It often has the pointer too, for example for an overview of all windows.
+                if event.mode == NotifyMode::UNGRAB {
+                    self.leave_grabbed_pointer(event.event);
+                }
+            }
             // Follows each FocusIn. A release during a grab or without the focus never arrives,
-            // but a key that is still down goes on repeating.
+            // but a key that is still down goes on repeating. The window kept the focus during a
+            // grab, so it still waits for the release.
             Event::KeymapNotify(event) => {
                 let mut state = self.0.borrow_mut();
                 state.held_key.take_if(|key| !is_key_down(&event, *key));
+                let released = state
+                    .pressed_keys
+                    .extract_if(|key, _| !is_key_down(&event, *key))
+                    .collect::<Vec<_>>();
+                let focused_window = state.keyboard_focused_window;
+                let modifiers = modifiers_from_xkb(&state.xkb);
+                let releases = released.into_iter().map(|(code, key)| {
+                    let mut keystroke = keystroke_from_xkb(&state.xkb, modifiers, code.into());
+                    keystroke.key = key;
+                    PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke })
+                });
+                let releases = releases.collect::<Vec<_>>();
+                drop(state);
+                let window = self.get_window(focused_window?)?;
+                for release in releases {
+                    window.handle_input(release);
+                }
             }
             Event::FocusIn(event) => {
                 let window = self.get_window(event.event)?;
@@ -1831,6 +1884,7 @@ impl X11Client {
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
                 state.keyboard_focused_window = None;
+                state.pressed_keys.clear();
                 state.reset_compose();
                 state.restore_cursor_after_hide();
                 let composing = state.composing;
@@ -1858,19 +1912,8 @@ impl X11Client {
                     ImeInput::DeleteText
                 });
                 // The user went to another window through the program that grabbed the pointer, for
-                // example through its menu. If the pointer is still over this one, it enters again
-                // when the grab ends.
-                let mut state = self.0.borrow_mut();
-                let scale_factor = state.scale_factor;
-                if let Some(leave) = state
-                    .pointer_grabbed
-                    .take_if(|leave| leave.event == event.event)
-                {
-                    drop(state);
-                    let position =
-                        xinput_event_position(leave.event_x, leave.event_y, scale_factor);
-                    self.handle_pointer_leave(leave.event, position, &leave);
-                }
+                // example through its menu.
+                self.leave_grabbed_pointer(event.event);
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
@@ -1929,18 +1972,30 @@ impl X11Client {
                             &mut state_mut.compose_loader,
                         )
                     {
+                        if let Some(field) = state.compose_field.take() {
+                            drop(state);
+                            let continues = field.continues_in(window.compose_field());
+                            state = self.0.borrow_mut();
+                            if !continues {
+                                compose_state.reset();
+                                state.pre_edit_text = None;
+                            }
+                        }
                         let ime_inputs = compose_key_press(
                             &mut compose_state,
                             &mut state.pre_edit_text,
                             &mut keystroke,
                             keysym,
                         );
+                        let is_waiting = compose_state.status() == xkbc::Status::Composing;
                         state.compose_state = Some(compose_state);
                         drop(state);
                         for input in ime_inputs {
                             window.handle_ime(input);
                         }
+                        let field = is_waiting.then(|| window.compose_field());
                         state = self.0.borrow_mut();
+                        state.compose_field = field;
                     }
                     keystroke
                 };
@@ -1999,6 +2054,11 @@ impl X11Client {
 
                 let position =
                     xinput_event_position(event.event_x, event.event_y, state.scale_factor);
+                state.pointer = PointerState {
+                    position,
+                    root: (event.root_x, event.root_y),
+                    buttons: event.button_mask.first().unwrap_or(&0) | button_bit(event.detail),
+                };
 
                 let button_or_scroll = button_or_scroll_from_event_detail(event.detail);
                 // The wheel presses buttons too, but scrolling leaves a composition in place.
@@ -2062,6 +2122,11 @@ impl X11Client {
 
                 let position =
                     xinput_event_position(event.event_x, event.event_y, state.scale_factor);
+                state.pointer = PointerState {
+                    position,
+                    root: (event.root_x, event.root_y),
+                    buttons: event.button_mask.first().unwrap_or(&0) & !button_bit(event.detail),
+                };
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
                         let click_count = state.click.release_count(button);
@@ -2110,6 +2175,11 @@ impl X11Client {
                 let pressed_button = pressed_button_from_mask(event.button_mask[0]);
                 let position =
                     xinput_event_position(event.event_x, event.event_y, state.scale_factor);
+                state.pointer = PointerState {
+                    position,
+                    root: (event.root_x, event.root_y),
+                    buttons: event.button_mask[0],
+                };
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
@@ -2146,7 +2216,16 @@ impl X11Client {
                 if !is_inside {
                     return None;
                 }
-                let left_by_grab = self.0.borrow_mut().pointer_grabbed.take();
+                let position = xinput_event_position(event.event_x, event.event_y, scale_factor);
+                let left_by_grab = {
+                    let mut state = self.0.borrow_mut();
+                    state.pointer = PointerState {
+                        position,
+                        root: (event.root_x, event.root_y),
+                        buttons: event.buttons[0],
+                    };
+                    state.pointer_grabbed.take()
+                };
                 if previous == Some(event.event) {
                     // The pointer may have stayed where it was during the grab.
                     if left_by_grab.is_some_and(|leave| {
@@ -2157,10 +2236,8 @@ impl X11Client {
                 } else {
                     // The window that had the pointer doesn't hear when it leaves during a grab.
                     if let Some(previous) = previous.and_then(|window| self.get_window(window)) {
-                        let origin = previous.root_bounds().origin;
-                        let position =
-                            xinput_event_position(event.root_x, event.root_y, scale_factor)
-                                - origin.map(|value| px(value as f32 / scale_factor));
+                        let root = (event.root_x, event.root_y);
+                        let position = position_in_window(&previous, root, scale_factor);
                         self.handle_pointer_leave(previous.x_window, position, &event);
                     }
                     window.set_hovered(true);
@@ -2174,7 +2251,7 @@ impl X11Client {
                 state.restore_cursor_after_hide();
                 drop(state);
                 window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                    position: xinput_event_position(event.event_x, event.event_y, scale_factor),
+                    position,
                     pressed_button: pressed_button_from_mask(event.buttons[0]),
                     modifiers,
                 }));
@@ -2312,6 +2389,42 @@ impl X11Client {
         Some(())
     }
 
+    /// Ends the hover if another client grabbed the pointer over this window. If the pointer is
+    /// still there, it enters again when the grab ends.
+    fn leave_grabbed_pointer(&self, x_window: xproto::Window) {
+        let mut state = self.0.borrow_mut();
+        let scale_factor = state.scale_factor;
+        let leave = state
+            .pointer_grabbed
+            .take_if(|leave| leave.event == x_window);
+        drop(state);
+        if let Some(leave) = leave {
+            let position = xinput_event_position(leave.event_x, leave.event_y, scale_factor);
+            self.handle_pointer_leave(x_window, position, &leave);
+        }
+    }
+
+    /// The server tells where the pointer is when it moves, but not when the window moves under it.
+    fn report_pointer(&self, window: &X11WindowStatePtr) {
+        let mut state = self.0.borrow_mut();
+        // The position comes with the end of a grab.
+        if state.mouse_focused_window != Some(window.x_window) || state.pointer_grabbed.is_some() {
+            return;
+        }
+        let position = position_in_window(window, state.pointer.root, state.scale_factor);
+        if position == state.pointer.position {
+            return;
+        }
+        state.pointer.position = position;
+        let input = PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position,
+            pressed_button: pressed_button_from_mask(state.pointer.buttons),
+            modifiers: state.modifiers,
+        });
+        drop(state);
+        window.handle_input(input);
+    }
+
     fn handle_pointer_leave(
         &self,
         x_window: xproto::Window,
@@ -2326,7 +2439,8 @@ impl X11Client {
         let pressed_button = pressed_button_from_mask(event.buttons[0]);
         let focused_window = state.keyboard_focused_window;
         let modifiers = if focused_window == Some(x_window) {
-            modifiers_from_xinput_info(event.mods)
+            // Not those of the event, because they can change during a grab.
+            modifiers_from_xkb(&state.xkb)
         } else {
             // Another window hears when they are released.
             Modifiers::default()
@@ -3714,6 +3828,24 @@ fn has_direct_touch(classes: &[xinput::DeviceClass]) -> bool {
         matches!(&class.data, xinput::DeviceClassData::Touch(touch)
             if touch.mode == xinput::TouchMode::DIRECT)
     })
+}
+
+/// Where a point of the root window is in this window.
+fn position_in_window(
+    window: &X11WindowStatePtr,
+    (root_x, root_y): (xinput::Fp1616, xinput::Fp1616),
+    scale_factor: f32,
+) -> Point<Pixels> {
+    let origin = window.root_bounds().origin.map(|value| value << 16);
+    xinput_event_position(
+        root_x.wrapping_sub(origin.x),
+        root_y.wrapping_sub(origin.y),
+        scale_factor,
+    )
+}
+
+fn button_bit(detail: u32) -> u32 {
+    1_u32.checked_shl(detail).unwrap_or(0)
 }
 
 fn fp3232_to_raw(value: xinput::Fp3232) -> i64 {

@@ -116,9 +116,18 @@ impl TestClient {
 
     /// Runs what is due on the event loop, like a write to a pipe.
     pub(in crate::linux::wayland) fn dispatch(&mut self) {
-        self.event_loop
-            .dispatch(Duration::ZERO, &mut ())
-            .expect("event loop");
+        self.try_dispatch().expect("event loop");
+    }
+
+    /// Like `dispatch`, for a connection that may have failed.
+    pub(super) fn try_dispatch(&mut self) -> calloop::Result<()> {
+        self.event_loop.dispatch(Duration::ZERO, &mut ())
+    }
+
+    /// Calls `send_requests` while the compositor doesn't read what it gets.
+    pub(super) fn with_busy_compositor(&self, send_requests: impl FnOnce()) {
+        let _requests = self.requests.lock().expect("requests");
+        send_requests();
     }
 
     /// Opens a window that is never drawn. It must be dropped before the client.
@@ -245,7 +254,7 @@ impl TestClient {
     }
 
     /// Sends an event over the connection, which the client handles at the next `dispatch`.
-    pub(super) fn queue(&mut self, object: u32, opcode: u16, arguments: &[u32]) {
+    pub(in crate::linux::wayland) fn queue(&mut self, object: u32, opcode: u16, arguments: &[u32]) {
         let arguments = arguments
             .iter()
             .flat_map(|argument| argument.to_ne_bytes())

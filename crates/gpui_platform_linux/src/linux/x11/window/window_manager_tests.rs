@@ -483,6 +483,27 @@ fn isolated_display_restore_bounds_outlast_fullscreen_of_a_maximized_window() {
     });
 }
 
+// Fluxbox changes the bounds of a window that becomes fullscreen, and then its state.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_restore_bounds_outlast_fullscreen_bounds_before_the_state() {
+    let _display = DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+    run(WindowManager::connect(), async |manager, window, _, cx| {
+        let normal = window.update(cx, |_, window, _| window.bounds()).unwrap();
+        let whole = Bounds::new(point(0, 0), size(1024, 768));
+        for states in [&[][..], &["_NET_WM_STATE_FULLSCREEN"]] {
+            manager.change(window, states, whole, cx).await;
+        }
+        wait_until(cx, |cx| {
+            let is_done = window.update(cx, |_, window, _| window.is_fullscreen());
+            is_done.unwrap()
+        })
+        .await;
+        let bounds = window.update(cx, |_, window, _| window.window_bounds());
+        assert_eq!(bounds.unwrap(), WindowBounds::Fullscreen(normal));
+    });
+}
+
 // GNOME reports a window that snaps to a side of the screen as maximized in one direction.
 #[test]
 #[ignore = "requires a private display and input devices"]

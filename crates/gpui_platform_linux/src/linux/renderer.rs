@@ -370,6 +370,14 @@ impl<S: CpuSurface> Renderer<S> {
         }
     }
 
+    /// Makes the next frame upload everything that it draws with.
+    pub(crate) fn forget_uploads(&mut self) {
+        match self {
+            Self::Wgpu(renderer) => renderer.forget_uploads(),
+            Self::Cpu(_) => {}
+        }
+    }
+
     pub(crate) fn device_lost(&self) -> bool {
         match self {
             Self::Wgpu(renderer) => renderer.device_lost(),

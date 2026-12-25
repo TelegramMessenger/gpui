@@ -94,8 +94,8 @@ use super::{
 use super::cpu_surface::BufferAvailability;
 use crate::linux::RendererContext;
 use crate::linux::{
-    ClickState, ComposeLoader, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
-    SCROLL_LINES, TitlebarDoubleClick, apply_composed_text, capslock_from_xkb,
+    ClickState, ComposeField, ComposeLoader, ImeInput, LinuxCommon, LinuxKeyboardLayout,
+    PIPE_READ_TIMEOUT, SCROLL_LINES, TitlebarDoubleClick, apply_composed_text, capslock_from_xkb,
     cursor_style_to_icon_names, keystroke_from_xkb, keystroke_underlying_dead_key,
     modifiers_from_xkb, new_xkb_context, open_uri_internal, paths_from_uri_list, pinch_delta,
     read_fd_with_timeout, reveal_path_internal, take_compose_state,
@@ -509,6 +509,8 @@ pub(crate) struct WaylandClientState {
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
     pre_edit_text: Option<String>,
+    /// Where the compose sequence waits for its next key.
+    compose_field: Option<ComposeField>,
     /// The name that each pressed key had, which its release has too.
     pressed_keys: FxHashMap<Keycode, String>,
     ime_pending: PendingIme,
@@ -547,11 +549,15 @@ pub(crate) struct WaylandClientState {
     mouse_location: Option<Point<Pixels>>,
     /// Whether the focused window has yet to hear that the pointer moved to `mouse_location`.
     mouse_move_pending: bool,
+    /// The windows whose frame callbacks fired in the events that are being handled, and when.
+    due_frames: Vec<(ObjectId, Option<Instant>)>,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
     vertical_modifier: f32,
     horizontal_modifier: f32,
     axis_stopped: bool,
+    /// The surface that fingers on a touchpad are scrolling.
+    scroll_target: Option<ObjectId>,
     enter_token: Option<()>,
     held_buttons: HeldButtons,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
@@ -1043,6 +1049,21 @@ impl WaylandClientStatePtr {
         }
     }
 
+    /// Draws the frames whose callbacks fired. A new size can come together with the callback, and
+    /// a frame of the old size would make Sway send that size again, back and forth without end.
+    fn draw_due_frames(&self) {
+        let Some(client) = self.0.upgrade() else {
+            return;
+        };
+        let due_frames = mem::take(&mut client.borrow_mut().due_frames);
+        for (surface_id, signal_at) in due_frames {
+            let window = get_window(&mut client.borrow_mut(), &surface_id);
+            if let Some(window) = window {
+                window.frame_callback_fired(signal_at);
+            }
+        }
+    }
+
     /// Queue a retry tick for `surface_id` one refresh interval from now. An immediate
     /// retry would spin against the frame-rate throttle that deferred the draw in the
     /// first place.
@@ -1505,6 +1526,7 @@ impl Drop for WaylandConnection {
         }
 
         let mut state = self.0.borrow_mut();
+        state.common.borrow_mut().after_wake = None;
         state.windows.clear();
 
         if let Some(wl_pointer) = &state.wl_pointer {
@@ -1690,6 +1712,7 @@ impl WaylandConnection {
             primary_selection,
             text_input: None,
             pre_edit_text: None,
+            compose_field: None,
             pressed_keys: Default::default(),
             ime_pending: PendingIme::default(),
             ime_commits: 0,
@@ -1733,9 +1756,11 @@ impl WaylandConnection {
             },
             capslock: Capslock { on: false },
             axis_stopped: false,
+            scroll_target: None,
             axis_source: None,
             mouse_location: None,
             mouse_move_pending: false,
+            due_frames: Vec::new(),
             continuous_scroll_delta: None,
             discrete_scroll_delta: None,
             vertical_modifier: -1.0,
@@ -1764,6 +1789,17 @@ impl WaylandConnection {
         // From here on, `Drop` removes whatever was registered if a later step fails.
         let client = Self(state);
         let pointer = WaylandClientStatePtr(Rc::downgrade(&client.0));
+
+        client.0.borrow().common.borrow_mut().after_wake = Some(Rc::new({
+            let client = pointer.clone();
+            move || {
+                if let Some(client) = client.0.upgrade() {
+                    for window in client.borrow().windows.values() {
+                        window.upload_again();
+                    }
+                }
+            }
+        }));
 
         client.register_source(
             handle.insert_source(frame_ping_source, {
@@ -1868,12 +1904,22 @@ impl WaylandConnection {
             .context("failed to receive initial Wayland state")
             .log_err();
 
+        let backend = conn.backend();
         client.register_source(
             handle.insert_source(WaylandSource::new(conn, event_queue), {
                 let mut client = pointer;
                 move |_, queue, _| {
                     let dispatched = queue.dispatch_pending(&mut client);
                     client.send_pending_mouse_move();
+                    client.draw_due_frames();
+                    if matches!(dispatched, Ok(0)) {
+                        // Libwayland before 1.23 gives up the connection when a request doesn't fit
+                        // into the full socket. It calls that `WouldBlock`, on which
+                        // `WaylandSource` only tries again, forever. This call returns that error
+                        // for no other reason.
+                        // https://github.com/zed-industries/gpui/issues/130
+                        return Ok(backend.dispatch_inner_queue()?);
+                    }
                     dispatched
                 }
             }),
@@ -2482,18 +2528,13 @@ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        state.send_pending_mouse_move();
-        let client = state.get_client();
-        let mut state = client.borrow_mut();
-        let Some(window) = get_window(&mut state, surface_id) else {
-            return;
-        };
-        drop(state);
-
         // The callback's timestamp uses a clock the protocol leaves unspecified,
         // so frame timing measures from receipt, as the other platforms do.
         if let wl_callback::Event::Done { .. } = event {
-            window.frame_callback_fired(PlatformFrameSignal::capture(Instant::now));
+            let signal_at = PlatformFrameSignal::capture(Instant::now);
+            let client = state.get_client();
+            let mut state = client.borrow_mut();
+            state.due_frames.push((surface_id.clone(), signal_at));
         }
     }
 }
@@ -3155,6 +3196,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                 &mut state_mut.compose_loader,
                             )
                         {
+                            if let Some(field) = state.compose_field.take() {
+                                drop(state);
+                                let continues = field.continues_in(focused_window.compose_field());
+                                state = client.borrow_mut();
+                                if !continues {
+                                    compose.reset();
+                                    state.pre_edit_text = None;
+                                }
+                            }
                             compose.feed(keysym);
                             compose_status = compose.status();
                             match compose_status {
@@ -3190,6 +3240,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     state = client.borrow_mut();
                                 }
                                 _ => {}
+                            }
+                            if compose.status() == xkb::Status::Composing {
+                                drop(state);
+                                let field = focused_window.compose_field();
+                                state = client.borrow_mut();
+                                state.compose_field = Some(field);
                             }
                             state.compose_state = Some(compose);
                         }
@@ -3665,14 +3721,26 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 {
                     *last_position = position;
                 }
+                let scroll_target = state.scroll_target.take();
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
+                    let position = state.mouse_location.unwrap();
+                    // This window won't hear when the fingers lift.
+                    let scroll_cancel = (scroll_target == Some(surface.id())).then(|| {
+                        PlatformInput::Scroll(ScrollEvent {
+                            position,
+                            delta: ScrollDelta::Pixels(Point::default()),
+                            modifiers: state.modifiers,
+                            touch_phase: TouchPhase::Cancelled,
+                            source: ScrollSource::Pointer,
+                        })
+                    });
                     // Another window hears when they are released.
                     let has_keyboard = state
                         .keyboard_focused_window
                         .as_ref()
                         .is_some_and(|window| window.ptr_eq(&focused_window));
                     let input = PlatformInput::MouseExited(MouseExitEvent {
-                        position: state.mouse_location.unwrap(),
+                        position,
                         pressed_button: state.held_buttons.pressed_button(),
                         modifiers: if has_keyboard {
                             state.modifiers
@@ -3686,6 +3754,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.cursor_hidden_window = None;
 
                     drop(state);
+                    if let Some(scroll_cancel) = scroll_cancel {
+                        focused_window.handle_input(scroll_cancel);
+                    }
                     focused_window.handle_input(input);
                     focused_window.set_hovered(false);
                 }
@@ -3919,6 +3990,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 if let Some((window, position)) =
                     state.mouse_focused_window.clone().zip(state.mouse_location)
                 {
+                    if axis_source == Some(AxisSource::Finger) {
+                        state.scroll_target =
+                            (touch_phase == TouchPhase::Moved).then(|| window.surface().id());
+                    }
                     let input = PlatformInput::Scroll(ScrollEvent {
                         position,
                         delta,
@@ -4663,6 +4738,24 @@ mod tests {
             Some(PointerPressImeAction::ResetTextInput)
         );
         assert_eq!(compose.status(), xkb::compose::Status::Nothing);
+    }
+
+    #[test]
+    fn a_connection_that_libwayland_gave_up_ends_the_event_loop() {
+        let mut client = TestClient::connect();
+        let mut window = client.open_window();
+        client.with_busy_compositor(|| {
+            for _ in 0..2000 {
+                window.set_title(&"title".repeat(200));
+            }
+        });
+
+        let seat = client.state().wl_seat.id().protocol_id();
+        let capabilities = wl_seat::Capability::Keyboard.bits();
+        client.queue(seat, wl_seat::EVT_CAPABILITIES_OPCODE, &[capabilities]);
+        let ended = (0..3).any(|_| client.try_dispatch().is_err());
+        // Since version 1.23, libwayland keeps all requests for later, so the event arrives.
+        assert!(ended || client.state().wl_keyboard.is_some());
     }
 
     #[test]
@@ -7072,6 +7165,56 @@ mod tests {
         assert_eq!(compose.utf8().as_deref(), Some("é"));
     }
 
+    // An app can move the focus or replace the text with a shortcut. That doesn't end the sequence.
+    #[gpui::test]
+    fn an_accent_is_dropped_with_the_text_that_shows_it(cx: &mut TestAppContext) {
+        let client = TestClient::connect();
+        let (mut window, first, _) = text_field(&client, cx);
+        let keyboard = client.state().wl_keyboard.clone().expect("keyboard");
+        let context = xkb::Context::new(xkb::CONTEXT_NO_ENVIRONMENT_NAMES);
+        let flags = xkb::COMPILE_NO_FLAGS;
+        let keymap = xkb::Keymap::new_from_names(&context, "", "pc105", "us", "intl", None, flags)
+            .expect("keymap");
+        let keymap_text = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd: keymap_file(keymap_text.as_bytes()),
+                size: keymap_text.len() as u32,
+            },
+        );
+        let press = |name: &str| {
+            let keycode = keymap.key_by_name(name).expect("key").raw();
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Key {
+                    serial: 2,
+                    time: 0,
+                    key: keycode - MIN_KEYCODE,
+                    state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                },
+            );
+        };
+        let (dead_acute, e) = ("AC11", "AD03");
+
+        press(dead_acute);
+        assert_eq!(first.0.borrow().text, "´");
+        let second = TextField::default();
+        window.set_input_handler(input_handler(&second, cx));
+        press(e);
+        assert_eq!(second.0.borrow().text, "e");
+
+        press(dead_acute);
+        press(e);
+        assert_eq!(second.0.borrow().text, "eé");
+
+        press(dead_acute);
+        *second.0.borrow_mut() = Default::default();
+        press(e);
+        assert_eq!(second.0.borrow().text, "e");
+    }
+
     #[test]
     fn a_new_keymap_keeps_a_dead_key() {
         let client = TestClient::connect();
@@ -7680,6 +7823,74 @@ mod tests {
     }
 
     #[test]
+    fn a_touchpad_scroll_is_cancelled_when_the_pointer_leaves() {
+        use wl_pointer::Event;
+
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let heard = heard.clone();
+            move |input| {
+                match input {
+                    PlatformInput::Scroll(event) => {
+                        heard.borrow_mut().push(Some(event.touch_phase));
+                    }
+                    PlatformInput::MouseExited(_) => heard.borrow_mut().push(None),
+                    _ => {}
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        let scroll = |events: Vec<(AxisSource, Event)>| {
+            client.send(
+                &pointer,
+                Event::Enter {
+                    serial: 1,
+                    surface: window.0.surface(),
+                    surface_x: 20.,
+                    surface_y: 30.,
+                },
+            );
+            for (source, event) in events {
+                let axis_source = WEnum::Value(source);
+                client.send(&pointer, Event::AxisSource { axis_source });
+                client.send(&pointer, event);
+                client.send(&pointer, Event::Frame);
+            }
+            let surface = window.0.surface();
+            client.send(&pointer, Event::Leave { serial: 2, surface });
+            heard.take()
+        };
+        let axis = WEnum::Value(wl_pointer::Axis::VerticalScroll);
+        let motion = || Event::Axis {
+            time: 0,
+            axis,
+            value: 2.,
+        };
+        let stop = Event::AxisStop { time: 0, axis };
+        let [moved, ended, cancelled] =
+            [TouchPhase::Moved, TouchPhase::Ended, TouchPhase::Cancelled].map(Some);
+        let left = None;
+
+        let fingers = scroll(vec![(AxisSource::Finger, motion())]);
+        assert_eq!(fingers, [moved, cancelled, left]);
+        let lifted = scroll(vec![
+            (AxisSource::Finger, motion()),
+            (AxisSource::Finger, stop),
+        ]);
+        assert_eq!(lifted, [moved, ended, left]);
+        let wheel = scroll(vec![(AxisSource::Wheel, motion())]);
+        assert_eq!(wheel, [moved, left]);
+        let both = scroll(vec![
+            (AxisSource::Finger, motion()),
+            (AxisSource::Wheel, motion()),
+        ]);
+        assert_eq!(both, [moved, moved, cancelled, left]);
+    }
+
+    #[test]
     fn wheels_scroll_by_their_steps_or_else_by_the_distance() {
         let source = |source| wl_pointer::Event::AxisSource {
             axis_source: WEnum::Value(source),
@@ -8054,6 +8265,14 @@ mod tests {
         }
     }
 
+    fn input_handler(field: &TextField, cx: &mut TestAppContext) -> PlatformInputHandler {
+        cx.add_window(|_, _| Empty)
+            .update(cx, |_, window, cx| {
+                PlatformInputHandler::new(window.to_async(cx), Box::new(field.clone()))
+            })
+            .expect("an input handler")
+    }
+
     /// A focused window with a text field, and the input method of a compositor.
     fn text_field(
         client: &TestClient,
@@ -8061,13 +8280,7 @@ mod tests {
     ) -> (WaylandWindow, TextField, zwp_text_input_v3::ZwpTextInputV3) {
         let mut window = client.open_window();
         let field = TextField::default();
-        let handler = cx
-            .add_window(|_, _| Empty)
-            .update(cx, |_, window, cx| {
-                PlatformInputHandler::new(window.to_async(cx), Box::new(field.clone()))
-            })
-            .expect("an input handler");
-        window.set_input_handler(handler);
+        window.set_input_handler(input_handler(&field, cx));
         client.send(
             &client.enable_keyboard(),
             wl_keyboard::Event::Enter {
