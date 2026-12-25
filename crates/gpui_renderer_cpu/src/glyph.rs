@@ -71,7 +71,7 @@ impl Glyphs {
             let ink = ink(&mut self.inks, sprite.color, false, &self.correction);
             let stride = canvas.stride();
             let pixels = canvas.pixels_from(area.left, area.top);
-            with_whole_blocks(pixels, stride, &tile, |pixels| {
+            with_whole_blocks(pixels, stride, tile, |pixels, tile| {
                 ink.blend_monochrome(pixels, stride, tile);
             });
         }
@@ -104,7 +104,7 @@ impl Glyphs {
             let ink = ink(&mut self.inks, sprite.color, true, &self.correction);
             let stride = canvas.stride();
             let pixels = canvas.pixels_from(area.left, area.top);
-            with_whole_blocks(pixels, stride, &tile, |pixels| {
+            with_whole_blocks(pixels, stride, tile, |pixels, tile| {
                 ink.blend_subpixel(pixels, stride, tile, is_bgr);
             });
         }
@@ -216,22 +216,67 @@ fn for_each_block<T: Texel>(
     }
 }
 
-/// Calls `blend` with pixels that go on long enough for a tile in whole blocks. In the bottom
-/// right corner of the canvas, that takes a copy.
-fn with_whole_blocks<T>(
-    pixels: &mut [u32],
+/// Calls `blend` with pixels that go on long enough for a tile in whole blocks.
+/// Only incomplete blocks at the end of a canvas need scratch pixels.
+fn with_whole_blocks<'a, T: Texel>(
+    mut pixels: &mut [u32],
     stride: usize,
-    tile: &Tile<'_, T>,
-    blend: impl FnOnce(&mut [u32]),
+    tile: Tile<'a, T>,
+    blend: impl Fn(&mut [u32], Tile<'a, T>),
 ) {
-    let length = (tile.height - 1) * stride + tile.width.next_multiple_of(BLOCK);
+    let width = tile.width.next_multiple_of(BLOCK);
+    let length = (tile.height - 1) * stride + width;
     if length <= pixels.len() {
-        return blend(pixels);
+        return blend(pixels, tile);
     }
-    let mut copy = pixels.to_vec();
-    copy.resize(length, 0);
-    blend(&mut copy);
-    pixels.copy_from_slice(&copy[..pixels.len()]);
+    let full_rows = if pixels.len() >= width {
+        1 + (pixels.len() - width) / stride
+    } else {
+        0
+    };
+    if full_rows != 0 {
+        blend(
+            pixels,
+            Tile {
+                height: full_rows,
+                ..tile
+            },
+        );
+        pixels = pixels.get_mut(full_rows * stride..).unwrap_or_default();
+    }
+    let mut texels = &tile.texels[full_rows * tile.stride..];
+    for _ in full_rows..tile.height {
+        let available = pixels.len().min(width);
+        let full = available / BLOCK * BLOCK;
+        if full != 0 {
+            blend(
+                &mut pixels[..full],
+                Tile {
+                    texels,
+                    width: full,
+                    height: 1,
+                    ..tile
+                },
+            );
+        }
+        let tail = &mut pixels[full..available];
+        if !tail.is_empty() {
+            let mut block = [0; BLOCK];
+            block[..tail.len()].copy_from_slice(tail);
+            blend(
+                &mut block,
+                Tile {
+                    texels: &texels[full..],
+                    width: tail.len(),
+                    height: 1,
+                    ..tile
+                },
+            );
+            tail.copy_from_slice(&block[..tail.len()]);
+        }
+        texels = texels.get(tile.stride..).unwrap_or_default();
+        pixels = pixels.get_mut(stride..).unwrap_or_default();
+    }
 }
 
 /// Whether a sprite can cover a pixel of `region`. Of a frame that changed in a few places, most
@@ -641,6 +686,98 @@ mod tests {
         [0.13, 0.47, 0.89, 1.0],
         [0.9, 0.3, 0.2, 0.55],
     ];
+
+    #[test]
+    fn shortened_canvas_rows_match_the_padded_reference() {
+        let correction = GlyphCorrection::from_env();
+        let mut compared = 0;
+        for color in COLORS {
+            let mono = Ink::new(color, false, &correction);
+            let subpixel = Ink::new(color, true, &correction);
+            for width in 1usize..=17 {
+                for height in [1, 2, 3, 5, 11] {
+                    for leading in [0, BLOCK * 2] {
+                        let mut mono_texels = Vec::new();
+                        let mono_source =
+                            Tile::build(&mut mono_texels, width + leading, height + 2, |y, row| {
+                                for (x, value) in row.iter_mut().enumerate() {
+                                    *value = ((x * 37 + y * 101) % 256) as u8;
+                                }
+                            });
+                        let mut sub_texels = Vec::new();
+                        let sub_source =
+                            Tile::build(&mut sub_texels, width + leading, height + 2, |y, row| {
+                                for (x, value) in row.iter_mut().enumerate() {
+                                    *value =
+                                        (x as u32 + y as u32 * 19 + 1).wrapping_mul(0x9e37_79b9);
+                                }
+                            });
+                        let mut mono_part = Vec::new();
+                        let mut sub_part = Vec::new();
+                        let mono_tile = mono_source.part(
+                            leading..leading + width,
+                            2..height + 2,
+                            &mut mono_part,
+                        );
+                        let sub_tile =
+                            sub_source.part(leading..leading + width, 2..height + 2, &mut sub_part);
+                        assert_eq!(mono_tile.stride, (width + leading).next_multiple_of(BLOCK));
+                        assert_eq!(sub_tile.stride, mono_tile.stride);
+                        for stride in width..=width + 4 {
+                            for extra in 0..BLOCK {
+                                let length = (height - 1) * stride + width + extra;
+                                let padded = (height - 1) * stride + width.next_multiple_of(BLOCK);
+                                let below: Vec<u32> = (0..length)
+                                    .map(|i| {
+                                        (i as u32 + 1).wrapping_mul(0x7f4a_7c15).rotate_left(9)
+                                    })
+                                    .collect();
+                                let mut got = below.clone();
+                                let mut expected = below.clone();
+                                expected.resize(length.max(padded), 0);
+                                with_whole_blocks(&mut got, stride, mono_tile, |pixels, tile| {
+                                    mono.blend_monochrome(pixels, stride, tile);
+                                });
+                                mono.blend_monochrome(&mut expected, stride, mono_tile);
+                                assert_eq!(
+                                    got,
+                                    expected[..length],
+                                    "mono {width}x{height}, stride {stride}, tail {extra}, leading {leading}"
+                                );
+                                compared += length;
+                                for is_bgr in [false, true] {
+                                    let mut got = below.clone();
+                                    let mut expected = below.clone();
+                                    expected.resize(length.max(padded), 0);
+                                    with_whole_blocks(
+                                        &mut got,
+                                        stride,
+                                        sub_tile,
+                                        |pixels, tile| {
+                                            subpixel.blend_subpixel(pixels, stride, tile, is_bgr);
+                                        },
+                                    );
+                                    subpixel.blend_subpixel(
+                                        &mut expected,
+                                        stride,
+                                        sub_tile,
+                                        is_bgr,
+                                    );
+                                    assert_eq!(
+                                        got,
+                                        expected[..length],
+                                        "subpixel {width}x{height}, stride {stride}, tail {extra}, leading {leading}, BGR {is_bgr}"
+                                    );
+                                    compared += length;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(compared, 1_954_320);
+    }
 
     /// One weight for each coverage, for all channels or for those of a pixel.
     fn weights(ink: &Ink, channel: usize) -> [u16; 256] {
