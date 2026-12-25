@@ -14,7 +14,7 @@ use crate::{
     blend::{self, Channels, Color},
     cache::Cache,
     renderer::covered,
-    sample::{BLOCK, Position, Scaler, Texel, Tile},
+    sample::{BLOCK, Columns, Position, Scaler, Texel, Tile},
 };
 
 /// Draws glyphs, and remembers how to correct them for the latest colors.
@@ -303,13 +303,45 @@ fn place<'a, T: Texel>(
     let (left, width) = along(xx, origin.x, size.width);
     let (top, height) = along(yy, origin.y, size.height);
     let (across, down) = (columns.len(), rows.len());
+    if let Some(start) = consecutive_texels(columns.clone(), left, width, tile.width) {
+        let scaled = Tile::build(buffer, across, down, |offset, row| {
+            let pixel = area.top + offset as i32;
+            let y = Position::new((pixel as f32 + 0.5 - top) / height, tile.height);
+            let part = |index: u32| &tile.row(index as usize)[start..start + across];
+            T::mix_rows(row, part(y.first), part(y.second), y.weight);
+        });
+        return Some((area, scaled));
+    }
     let columns = Position::along(columns, left, width, tile.width);
+    if let Some(start) = consecutive_texels(rows.clone(), top, height, tile.height) {
+        let columns = Columns::new(columns, tile.width);
+        let scaled = Tile::build(buffer, across, down, |y, row| {
+            T::mix_columns(row, tile.row(start + y), &columns);
+        });
+        return Some((area, scaled));
+    }
     let mut scaler = Scaler::new(columns, tile.width);
     let rows = Position::along(rows, top, height, tile.height).collect::<Vec<_>>();
     let scaled = Tile::build(buffer, across, down, |y, row| {
         scaler.sample_row(&tile, rows[y], row);
     });
     Some((area, scaled))
+}
+
+fn consecutive_texels(
+    pixels: Range<i32>,
+    origin: f32,
+    length: f32,
+    texels: usize,
+) -> Option<usize> {
+    if length != texels as f32 || origin.fract() != 0.0 {
+        return None;
+    }
+    let start = usize::try_from(pixels.start.checked_sub(origin as i32)?).ok()?;
+    Position::along(pixels, origin, length, texels)
+        .enumerate()
+        .all(|(i, p)| p.weight == 0 && p.first as usize == start + i)
+        .then_some(start)
 }
 
 fn rotate<'a, T: Texel>(
@@ -410,4 +442,60 @@ pub(crate) fn transformed_bounds(
         rest.iter().fold(first, |min, p| min.min(p)),
         rest.iter().fold(first, |max, p| max.max(p)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, size};
+
+    #[test]
+    fn scrolling_clipped_glyphs_matches_sampling_both_axes() {
+        assert_eq!(consecutive_texels(4..9, 2., 8., 8), Some(2));
+        assert_eq!(consecutive_texels(0..11, 0., 11., 11), None);
+        for side in [8, 11, 24] {
+            let mut source = Vec::new();
+            let tile = Tile::build(&mut source, side, side, |y, row| {
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    *pixel = ((x * 53 + y * 137) % 256) as u8;
+                }
+            });
+            let length = side as f32;
+            for (left, top, width, height) in [
+                (-1., 0.25, length, length),
+                (0.25, -1., length, length),
+                (0., -0.75, length, length * 1.5),
+                (-0.75, 0., length * 1.5, length),
+            ] {
+                let bounds = Bounds {
+                    origin: point(ScaledPixels(left), ScaledPixels(top)),
+                    size: size(ScaledPixels(width), ScaledPixels(height)),
+                };
+                let region = DamageRegion {
+                    left: 1,
+                    top: 1,
+                    right: side as i32 - 1,
+                    bottom: side as i32 - 1,
+                };
+                let mut buffer = Vec::new();
+                let (area, result) = place(
+                    tile,
+                    &bounds,
+                    &ContentMask { bounds },
+                    &TransformationMatrix::unit(),
+                    region,
+                    &mut buffer,
+                )
+                .expect("glyph intersects the clip");
+                assert_eq!(area, region);
+                let rows = Position::along(area.top..area.bottom, top, height, side);
+                for (i, y) in rows.enumerate() {
+                    let columns = Position::along(area.left..area.right, left, width, side);
+                    for (j, x) in columns.enumerate() {
+                        assert_eq!(result.row(i)[j], tile.sample(x, y));
+                    }
+                }
+            }
+        }
+    }
 }

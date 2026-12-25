@@ -292,7 +292,7 @@ enum PairLayout {
 
 impl Columns {
     /// `width` is that of the tile.
-    fn new(positions: impl Iterator<Item = Position>, width: usize) -> Self {
+    pub(crate) fn new(positions: impl Iterator<Item = Position>, width: usize) -> Self {
         let (first, weights): (Vec<u32>, Vec<Channels>) = positions
             .map(|position| {
                 let Position {
