@@ -869,6 +869,14 @@ impl A11yNodeBuilder {
         }
     }
 
+    pub(crate) fn set_clips_children_if_current(&mut self, id: NodeId) {
+        if self.ids_stack.last() == Some(&id)
+            && let Some(node) = self.current_node_mut()
+        {
+            node.set_clips_children();
+        }
+    }
+
     /// Pop the current node off the stack and finalize it into the all_nodes
     /// list.
     pub(crate) fn pop(&mut self) {

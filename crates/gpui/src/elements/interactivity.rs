@@ -2517,6 +2517,9 @@ impl Interactivity {
                 && let Some(global_id) = global_id
             {
                 let node_id = global_id.accesskit_node_id();
+                if style.overflow.x != Overflow::Visible && style.overflow.y != Overflow::Visible {
+                    window.a11y.nodes.set_clips_children_if_current(node_id);
+                }
                 if style.display == Display::None {
                     // AccessKit exposes the focused node even when it is marked hidden.
                     window.a11y.nodes.hide_if_current(node_id);
@@ -10517,6 +10520,81 @@ mod tests {
                 assert_eq!(node.is_hidden(), hidden, "{label:?}");
             }
         });
+    }
+
+    #[gpui::test]
+    fn clipping_containers_mark_their_a11y_nodes_without_hiding_children(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy)]
+        enum OverflowCase {
+            Visible,
+            Hidden,
+            Scroll,
+            Mixed,
+            SingleAxis,
+        }
+
+        struct View {
+            overflow: OverflowCase,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let container = div()
+                    .id("container")
+                    .role(accesskit::Role::Group)
+                    .aria_label("container")
+                    .w(px(100.))
+                    .h(px(40.))
+                    .flex()
+                    .flex_col();
+                let container = match self.overflow {
+                    OverflowCase::Visible => container,
+                    OverflowCase::Hidden => container.overflow_hidden(),
+                    OverflowCase::Scroll => container.overflow_scroll(),
+                    OverflowCase::Mixed => container.overflow_x_hidden().overflow_y_scroll(),
+                    OverflowCase::SingleAxis => container.overflow_y_scroll(),
+                };
+
+                container.children((1..=3).map(|index| {
+                    div()
+                        .id(format!("row-{index}"))
+                        .role(accesskit::Role::Button)
+                        .aria_label(format!("row-{index}"))
+                        .w_full()
+                        .h(px(20.))
+                }))
+            }
+        }
+
+        for (case, clips_children) in [
+            (OverflowCase::Visible, false),
+            (OverflowCase::Hidden, true),
+            (OverflowCase::Scroll, true),
+            (OverflowCase::Mixed, true),
+            (OverflowCase::SingleAxis, false),
+        ] {
+            let (_, mut cx) = cx.add_window_view(|_, _| View { overflow: case });
+            cx.simulate_accessibility_activation();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+
+            cx.update(|window, _| {
+                let update = window.last_a11y_tree_update().unwrap();
+                let node = |label| {
+                    update
+                        .nodes
+                        .iter()
+                        .find(|(_, node)| node.label() == Some(label))
+                        .map(|(_, node)| node)
+                        .unwrap()
+                };
+
+                assert_eq!(node("container").clips_children(), clips_children);
+                assert!(
+                    !node("row-3").is_hidden(),
+                    "row after the viewport is hidden"
+                );
+            });
+        }
     }
 
     #[gpui::test]
