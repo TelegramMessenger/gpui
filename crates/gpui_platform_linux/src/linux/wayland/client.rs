@@ -92,6 +92,7 @@ use super::{
 
 use super::cpu_surface::BufferAvailability;
 use crate::linux::RendererContext;
+use crate::linux::finger_scroll::{FingerScroll, PIXELS_PER_UNIT};
 use crate::linux::{
     ClickState, ComposeField, ComposeLoader, ImeInput, LinuxCommon, LinuxKeyboardLayout,
     PIPE_READ_TIMEOUT, SCROLL_LINES, TitlebarDoubleClick, apply_composed_text, capslock_from_xkb,
@@ -563,7 +564,7 @@ pub(crate) struct WaylandClientState {
     horizontal_modifier: f32,
     axis_stopped: bool,
     /// The surface that fingers on a touchpad are scrolling.
-    scroll_target: Option<ObjectId>,
+    finger_scroll: FingerScroll<ObjectId>,
     enter_token: Option<()>,
     held_buttons: HeldButtons,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
@@ -1839,7 +1840,7 @@ impl WaylandConnection {
             },
             capslock: Capslock { on: false },
             axis_stopped: false,
-            scroll_target: None,
+            finger_scroll: FingerScroll::new(),
             axis_source: None,
             mouse_location: None,
             mouse_move_pending: false,
@@ -3834,19 +3835,14 @@ impl WaylandClientStatePtr {
                 {
                     *last_position = position;
                 }
-                let scroll_target = state.scroll_target.take();
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
                     let position = state.mouse_location.unwrap();
                     // This window won't hear when the fingers lift.
-                    let scroll_cancel = (scroll_target == Some(surface.id())).then(|| {
-                        PlatformInput::Scroll(ScrollEvent {
-                            position,
-                            delta: ScrollDelta::Pixels(Point::default()),
-                            modifiers: state.modifiers,
-                            touch_phase: TouchPhase::Cancelled,
-                            source: ScrollSource::Pointer,
-                        })
-                    });
+                    let modifiers = state.modifiers;
+                    let scroll_cancel = state
+                        .finger_scroll
+                        .cancel(position, modifiers)
+                        .filter(|(target, _)| *target == surface.id());
                     // Another window hears when they are released.
                     let has_keyboard = state
                         .keyboard_focused_window
@@ -3890,8 +3886,8 @@ impl WaylandClientStatePtr {
                     state.cursor_hidden_window = None;
 
                     drop(state);
-                    if let Some(scroll_cancel) = scroll_cancel {
-                        focused_window.handle_input(scroll_cancel);
+                    if let Some((_, scroll_cancel)) = scroll_cancel {
+                        focused_window.handle_input(PlatformInput::Scroll(scroll_cancel));
                     }
                     for mouse_up in mouse_ups {
                         focused_window.handle_input(mouse_up);
@@ -4029,7 +4025,7 @@ impl WaylandClientStatePtr {
                 let scroll_delta = state
                     .continuous_scroll_delta
                     .get_or_insert(point(px(0.0), px(0.0)));
-                let modifier = 3.0;
+                let modifier = PIXELS_PER_UNIT;
                 match axis {
                     wl_pointer::Axis::VerticalScroll => {
                         scroll_delta.y += px(value as f32 * modifier * axis_modifier);
@@ -4099,30 +4095,33 @@ impl WaylandClientStatePtr {
             wl_pointer::Event::Frame => {
                 let axis_source = state.axis_source.take();
                 let stopped = std::mem::take(&mut state.axis_stopped);
-                // An axis can stop while the other keeps moving in the same pointer frame.
-                let (delta, touch_phase) = match state.take_scroll_delta(axis_source) {
-                    Some(delta) => (delta, TouchPhase::Moved),
-                    None if stopped && axis_source == Some(AxisSource::Finger) => {
-                        (ScrollDelta::Pixels(Point::default()), TouchPhase::Ended)
-                    }
-                    None => return,
-                };
-                if let Some((window, position)) =
+                let delta = state.take_scroll_delta(axis_source);
+                let Some((window, position)) =
                     state.mouse_focused_window.clone().zip(state.mouse_location)
-                {
-                    if axis_source == Some(AxisSource::Finger) {
-                        state.scroll_target =
-                            (touch_phase == TouchPhase::Moved).then(|| window.surface().id());
-                    }
-                    let input = PlatformInput::Scroll(ScrollEvent {
+                else {
+                    return;
+                };
+                let modifiers = state.modifiers;
+                let scroll = if axis_source == Some(AxisSource::Finger) {
+                    state.finger_scroll.frame(
+                        window.surface().id(),
+                        delta,
+                        stopped,
+                        position,
+                        modifiers,
+                    )
+                } else {
+                    delta.map(|delta| ScrollEvent {
                         position,
                         delta,
-                        modifiers: state.modifiers,
-                        touch_phase,
+                        modifiers,
+                        touch_phase: TouchPhase::Moved,
                         source: ScrollSource::Pointer,
-                    });
-                    drop(state);
-                    window.handle_input(input);
+                    })
+                };
+                drop(state);
+                if let Some(scroll) = scroll {
+                    window.handle_input(PlatformInput::Scroll(scroll));
                 }
             }
             _ => {}
@@ -8379,6 +8378,7 @@ mod tests {
             [moving_x, lift_x, moving_y, lift_y, lift_both],
             [[horizontal], [ended], [vertical], [ended], [ended]]
         );
+        assert!(frame(vec![finger(), stop(y)]).is_empty());
         assert!(frame(vec![source(AxisSource::Wheel), stop(y)]).is_empty());
         assert!(frame(vec![stop(y)]).is_empty());
     }

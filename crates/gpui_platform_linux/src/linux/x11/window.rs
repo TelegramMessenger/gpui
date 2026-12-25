@@ -65,6 +65,7 @@ x11rb::atom_manager! {
         XdndActionCopy,
         XdndProxy,
         TARGETS,
+        LibinputTappingEnabled: b"libinput Tapping Enabled",
         TextUriList: b"text/uri-list",
         UTF8_STRING,
         TEXT,

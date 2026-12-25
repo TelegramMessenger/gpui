@@ -53,6 +53,7 @@ use super::{
 };
 
 use crate::linux::SystemTextRenderingMode;
+use crate::linux::finger_scroll::{FingerScroll, PIXELS_PER_UNIT};
 use crate::linux::{
     ClickState, ComposeLoader, DEFAULT_CURSOR_ICON_NAME, TitlebarDoubleClick, apply_composed_text,
     capslock_from_xkb, cursor_style_to_icon_names, keystroke_from_xkb,
@@ -215,6 +216,8 @@ struct XdndIncremental {
 
 #[derive(Debug)]
 struct PointerDeviceState {
+    /// Whether libinput drives it and repeats the last scroll value when the fingers lift.
+    touchpad: bool,
     horizontal: ScrollAxisState,
     vertical: ScrollAxisState,
 }
@@ -325,6 +328,7 @@ pub(crate) struct X11ClientState {
     pub(crate) cursor_hidden_window: Option<xproto::Window>,
 
     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
+    finger_scroll: FingerScroll<xproto::Window>,
 
     pub(crate) supports_xinput_gestures: bool,
     pub(crate) supports_xinput_touch: bool,
@@ -605,13 +609,14 @@ impl X11Connection {
             supports_xinput_touch,
         );
 
-        let pointer_device_states =
-            current_pointer_device_states(&xcb_connection, &BTreeMap::new()).unwrap_or_default();
-
         let atoms = XcbAtoms::new(&xcb_connection)
             .context("Failed to get XCB atoms")?
             .reply()
             .context("Failed to get XCB atoms")?;
+
+        let pointer_device_states =
+            current_pointer_device_states(&xcb_connection, &atoms, &BTreeMap::new())
+                .unwrap_or_default();
 
         // Sent when a monitor changes its mode, or is plugged in or removed.
         for screen in &xcb_connection.setup().roots {
@@ -820,6 +825,7 @@ impl X11Connection {
                 invisible_cursor_cache: None,
 
                 pointer_device_states,
+                finger_scroll: FingerScroll::new(),
 
                 supports_xinput_gestures,
                 supports_xinput_touch,
@@ -2005,6 +2011,7 @@ impl X11Client {
             }
             Event::FocusOut(event) => {
                 let window = self.get_window(event.event)?;
+                self.cancel_finger_scroll();
                 let mut state = self.0.borrow_mut();
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
@@ -2318,19 +2325,18 @@ impl X11Client {
                 }
 
                 state = self.0.borrow_mut();
-                if let Some(pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
-                    let scroll_delta = get_scroll_delta_and_update_state(pointer, &event);
-                    drop(state);
-                    if let Some(scroll_delta) = scroll_delta {
-                        window.handle_input(PlatformInput::Scroll(make_scroll_wheel_event(
-                            position,
-                            scroll_delta,
-                            modifiers,
-                        )));
-                    }
-                }
+                let X11ClientState {
+                    pointer_device_states,
+                    finger_scroll,
+                    ..
+                } = &mut *state;
+                let pointer = pointer_device_states.get_mut(&event.sourceid)?;
+                let scroll = motion_scroll(pointer, finger_scroll, &event, position, modifiers)?;
+                drop(state);
+                window.handle_input(PlatformInput::Scroll(scroll));
             }
             Event::XinputEnter(event) => {
+                self.cancel_finger_scroll();
                 let is_inside =
                     pointer_entered(event.mode, &mut self.0.borrow_mut().pointer_device_states);
                 let window = self.get_window(event.event)?;
@@ -2389,8 +2395,10 @@ impl X11Client {
             // The server doesn't tell us when the pointer leaves the window during the grab.
             Event::XinputLeave(event) if event.mode == xinput::NotifyMode::GRAB => {
                 self.0.borrow_mut().pointer_grabbed = Some(event);
+                self.cancel_finger_scroll();
             }
             Event::XinputHierarchy(event) => {
+                self.cancel_finger_scroll();
                 let mut state = self.0.borrow_mut();
                 state.touch_devices.clear();
                 // Temporarily use `state.pointer_device_states` to only store pointers that still have valid scroll values.
@@ -2402,12 +2410,16 @@ impl X11Client {
                 }
                 if let Some(pointer_device_states) = current_pointer_device_states(
                     &state.xcb_connection,
+                    &state.atoms,
                     &state.pointer_device_states,
                 ) {
                     state.pointer_device_states = pointer_device_states;
                 }
             }
             Event::XinputDeviceChanged(event) => {
+                if event.reason == xinput::ChangeReason::DEVICE_CHANGE {
+                    self.cancel_finger_scroll();
+                }
                 let mut state = self.0.borrow_mut();
                 device_changed(&event, &mut state.pointer_device_states);
             }
@@ -2550,12 +2562,25 @@ impl X11Client {
         window.handle_input(input);
     }
 
+    /// Without the last scroll values, or during a grab, the lift of the fingers goes unnoticed.
+    fn cancel_finger_scroll(&self) -> Option<()> {
+        let mut state = self.0.borrow_mut();
+        let position = state.pointer.position;
+        let modifiers = state.modifiers;
+        let (x_window, cancel) = state.finger_scroll.cancel(position, modifiers)?;
+        drop(state);
+        self.get_window(x_window)?
+            .handle_input(PlatformInput::Scroll(cancel));
+        Some(())
+    }
+
     fn handle_pointer_leave(
         &self,
         x_window: xproto::Window,
         position: Point<Pixels>,
         event: &xinput::EnterEvent,
     ) -> Option<()> {
+        self.cancel_finger_scroll();
         let mut state = self.0.borrow_mut();
         // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
         reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
@@ -4316,6 +4341,7 @@ fn xdnd_send_status(
 /// When a device is present in `scroll_values_to_preserve`, its value for `ScrollAxisState.scroll_value` is used.
 fn current_pointer_device_states(
     xcb_connection: &XCBConnection,
+    atoms: &XcbAtoms,
     scroll_values_to_preserve: &BTreeMap<xinput::DeviceId, PointerDeviceState>,
 ) -> Option<BTreeMap<xinput::DeviceId, PointerDeviceState>> {
     let devices_query_result = get_reply(
@@ -4333,7 +4359,17 @@ fn current_pointer_device_states(
             .filter_map(|info| {
                 let old_state = scroll_values_to_preserve.get(&info.deviceid);
                 let state = pointer_device_state(&info.classes, old_state)?;
-                Some((info.deviceid, state))
+                let properties = xcb_connection.xinput_xi_list_properties(info.deviceid);
+                Some((info.deviceid, state, properties))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(device, mut state, properties)| {
+                state.touchpad = properties
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .is_some_and(|reply| reply.properties.contains(&atoms.LibinputTappingEnabled));
+                (device, state)
             }),
     );
     if pointer_device_states.is_empty() {
@@ -4372,6 +4408,7 @@ fn pointer_device_state(
         None
     } else {
         Some(PointerDeviceState {
+            touchpad: false,
             horizontal: horizontal.unwrap_or_default(),
             vertical: vertical.unwrap_or_default(),
         })
@@ -4431,7 +4468,10 @@ fn device_changed(
         return;
     }
     match pointer_device_state(&event.classes, None) {
-        Some(pointer) => {
+        Some(mut pointer) => {
+            pointer.touchpad = pointer_device_states
+                .get(&event.sourceid)
+                .is_some_and(|old| old.touchpad);
             pointer_device_states.insert(event.sourceid, pointer);
         }
         None => {
@@ -4484,20 +4524,51 @@ fn get_axis_scroll_delta_and_update_state(
     }
 }
 
-fn make_scroll_wheel_event(
+fn motion_scroll(
+    pointer: &mut PointerDeviceState,
+    fingers: &mut FingerScroll<xproto::Window>,
+    event: &xinput::MotionEvent,
     position: Point<Pixels>,
-    scroll_delta: Point<f32>,
     modifiers: Modifiers,
-) -> gpui::ScrollEvent {
+) -> Option<gpui::ScrollEvent> {
+    let delta = get_scroll_delta_and_update_state(pointer, event)?;
+    if !pointer.touchpad {
+        return Some(make_scroll_wheel_event(position, delta, modifiers));
+    }
+    let moved = delta != Point::default();
+    // An axis without an earlier value may have moved.
+    let stopped =
+        !moved && !pointer.horizontal.scrolls_by_button && !pointer.vertical.scrolls_by_button;
+    let lines = scroll_direction(delta, modifiers);
+    // An increment of the driver is 15 of the units that Wayland reports.
+    let pixels = lines.map(|lines| px(lines * (15.0 * PIXELS_PER_UNIT / SCROLL_LINES)));
+    fingers.frame(
+        event.event,
+        moved.then_some(ScrollDelta::Pixels(pixels)),
+        stopped,
+        position,
+        modifiers,
+    )
+}
+
+fn scroll_direction(scroll_delta: Point<f32>, modifiers: Modifiers) -> Point<f32> {
     // When shift is held down, vertical scrolling turns into horizontal scrolling.
-    let delta = if modifiers.shift {
+    if modifiers.shift {
         Point {
             x: scroll_delta.x + scroll_delta.y,
             y: 0.0,
         }
     } else {
         scroll_delta
-    };
+    }
+}
+
+fn make_scroll_wheel_event(
+    position: Point<Pixels>,
+    scroll_delta: Point<f32>,
+    modifiers: Modifiers,
+) -> gpui::ScrollEvent {
+    let delta = scroll_direction(scroll_delta, modifiers);
     gpui::ScrollEvent {
         position,
         delta: ScrollDelta::Lines(delta),
@@ -5290,6 +5361,7 @@ mod tests {
                 increment: fp3232(1.0),
             };
             let mut pointer = PointerDeviceState {
+                touchpad: false,
                 horizontal: ScrollAxisState::default(),
                 vertical: scroll_data_to_axis_state(&scroll_class, None),
             };
@@ -5324,6 +5396,7 @@ mod tests {
         let mut devices = BTreeMap::from([(
             2,
             PointerDeviceState {
+                touchpad: false,
                 horizontal: ScrollAxisState::default(),
                 vertical: scroll_data_to_axis_state(&scroll_class, None),
             },
@@ -5428,6 +5501,7 @@ mod tests {
     #[test]
     fn fractional_scroll_at_large_valuator_positions() {
         let mut pointer = PointerDeviceState {
+            touchpad: false,
             horizontal: ScrollAxisState::default(),
             vertical: scroll_data_to_axis_state(
                 &xinput::DeviceClassDataScroll {
@@ -5833,6 +5907,7 @@ mod tests {
             scroll_data_to_axis_state(&scroll_class, None)
         };
         PointerDeviceState {
+            touchpad: false,
             horizontal: axis(2),
             vertical: axis(3),
         }
@@ -5898,6 +5973,131 @@ mod tests {
             reason,
             classes: scroll_classes.iter().map(class).collect(),
         }
+    }
+
+    #[test]
+    fn touchpad_scroll_uses_the_wayland_distance_and_ends_once() {
+        let mut pointer = scrolling_pointer();
+        pointer.touchpad = true;
+        let mut devices = BTreeMap::from([(2, pointer)]);
+        let classes = [
+            (2, xinput::ScrollType::HORIZONTAL, 120),
+            (3, xinput::ScrollType::VERTICAL, 120),
+        ];
+        device_changed(
+            &device_changed_event(xinput::ChangeReason::DEVICE_CHANGE, &classes),
+            &mut devices,
+        );
+        let pointer = devices.get_mut(&2).unwrap();
+        let mut fingers = FingerScroll::new();
+        let mut send = |axis, value, shift| {
+            let modifiers = Modifiers {
+                shift,
+                ..Default::default()
+            };
+            motion_scroll(
+                pointer,
+                &mut fingers,
+                &valuator_motion(axis, value),
+                Point::default(),
+                modifiers,
+            )
+        };
+        assert!(send(2, 0, false).is_none());
+        assert!(send(2, 0, false).is_none());
+        assert!(send(3, 0, false).is_none());
+        for (axis, value, shift, expected) in [
+            (2, 120, false, point(px(-45.), px(0.))),
+            (3, -60, false, point(px(0.), px(22.5))),
+            (3, 60, true, point(px(-45.), px(0.))),
+        ] {
+            let event = send(axis, value, shift).unwrap();
+            assert_eq!(event.touch_phase, TouchPhase::Moved);
+            let ScrollDelta::Pixels(delta) = event.delta else {
+                panic!("expected pixels")
+            };
+            assert_eq!(delta, expected);
+        }
+        let lift = send(3, 60, false).unwrap();
+        assert_eq!(lift.touch_phase, TouchPhase::Ended);
+        assert!(matches!(lift.delta, ScrollDelta::Pixels(delta) if delta == Point::default()));
+        assert!(send(3, 60, false).is_none());
+    }
+
+    #[test]
+    fn touchpad_scroll_cancels_once_and_ignores_a_late_lift() {
+        let mut pointer = scrolling_pointer();
+        pointer.touchpad = true;
+        let mut fingers = FingerScroll::new();
+        let position = point(px(10.), px(20.));
+        let modifiers = Modifiers::default();
+        let send = |pointer: &mut PointerDeviceState, fingers: &mut FingerScroll<_>, value| {
+            motion_scroll(
+                pointer,
+                fingers,
+                &valuator_motion(2, value),
+                position,
+                modifiers,
+            )
+        };
+        assert!(send(&mut pointer, &mut fingers, 0).is_none());
+        assert!(send(&mut pointer, &mut fingers, 1).is_some());
+        let lift_elsewhere = fingers.frame(1, None, true, position, modifiers);
+        assert!(lift_elsewhere.is_none());
+        let (target, cancel) = fingers.cancel(position, modifiers).unwrap();
+        assert_eq!(target, 0);
+        assert_eq!(cancel.touch_phase, TouchPhase::Cancelled);
+        assert_eq!(cancel.position, position);
+        assert!(fingers.cancel(position, modifiers).is_none());
+        assert!(send(&mut pointer, &mut fingers, 1).is_none());
+        assert!(send(&mut pointer, &mut fingers, 2).is_some());
+    }
+
+    #[test]
+    fn touchpad_scroll_goes_on_when_the_other_axis_starts() {
+        let mut pointer = scrolling_pointer();
+        pointer.touchpad = true;
+        let mut fingers = FingerScroll::new();
+        let mut phase = |motion: &xinput::MotionEvent| {
+            let position = Point::default();
+            let modifiers = Modifiers::default();
+            motion_scroll(&mut pointer, &mut fingers, motion, position, modifiers)
+                .map(|scroll| scroll.touch_phase)
+        };
+        let both_axes = xinput::MotionEvent {
+            valuator_mask: vec![(1 << 2) | (1 << 3)],
+            axisvalues: [5, 1]
+                .map(|integral| xinput::Fp3232 { integral, frac: 0 })
+                .to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(phase(&valuator_motion(3, 0)), None);
+        assert_eq!(phase(&valuator_motion(3, 1)), Some(TouchPhase::Moved));
+        // The first value of an axis says nothing about its distance.
+        assert_eq!(phase(&both_axes), None);
+        assert_eq!(phase(&valuator_motion(2, 6)), Some(TouchPhase::Moved));
+        assert_eq!(phase(&valuator_motion(2, 6)), Some(TouchPhase::Ended));
+    }
+
+    #[test]
+    fn wheel_scroll_keeps_lines_and_does_not_end_a_swipe() {
+        let mut pointer = scrolling_pointer();
+        let mut fingers = FingerScroll::new();
+        let mut send = |value| {
+            motion_scroll(
+                &mut pointer,
+                &mut fingers,
+                &valuator_motion(3, value),
+                Point::default(),
+                Modifiers::default(),
+            )
+        };
+        assert!(send(0).is_none());
+        let step = send(1).unwrap();
+        assert!(
+            matches!(step.delta, ScrollDelta::Lines(lines) if lines == point(0., -SCROLL_LINES))
+        );
+        assert_eq!(send(1).unwrap().touch_phase, TouchPhase::Moved);
     }
 
     #[test]

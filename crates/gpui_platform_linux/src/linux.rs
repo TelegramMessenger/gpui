@@ -5,6 +5,8 @@ mod copied_files;
 mod dispatcher;
 mod display_connection;
 #[cfg(any(feature = "wayland", feature = "x11"))]
+mod finger_scroll;
+#[cfg(any(feature = "wayland", feature = "x11"))]
 mod input_handler;
 mod keyboard;
 mod platform;

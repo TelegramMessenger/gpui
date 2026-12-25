@@ -408,6 +408,84 @@ fn isolated_display_keeps_the_cursor_hidden_while_scrolling() {
     }
 }
 
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_cancels_a_touchpad_scroll_whose_lift_is_lost() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let device = 2;
+    let scroll_to = |integral| {
+        let motion = xinput::MotionEvent {
+            event: window.id,
+            sourceid: device,
+            button_mask: vec![0],
+            valuator_mask: vec![1 << 3],
+            axisvalues: vec![xinput::Fp3232 { integral, frac: 0 }],
+            ..Default::default()
+        };
+        display.client.handle_event(Event::XinputMotion(motion));
+    };
+    let crossing = |mode| xinput::EnterEvent {
+        event: window.id,
+        mode,
+        buttons: vec![0],
+        ..Default::default()
+    };
+    let interruptions = [
+        Event::FocusOut(xproto::FocusOutEvent {
+            event: window.id,
+            ..Default::default()
+        }),
+        Event::XinputLeave(crossing(xinput::NotifyMode::GRAB)),
+        Event::XinputLeave(crossing(xinput::NotifyMode::NORMAL)),
+        Event::XinputEnter(crossing(xinput::NotifyMode::PASSIVE_UNGRAB)),
+        Event::XinputHierarchy(Default::default()),
+        Event::XinputDeviceChanged(xinput::DeviceChangedEvent {
+            response_type: 0,
+            extension: 0,
+            sequence: 0,
+            length: 0,
+            event_type: xinput::DEVICE_CHANGED_EVENT,
+            deviceid: device,
+            time: 0,
+            sourceid: device,
+            reason: xinput::ChangeReason::DEVICE_CHANGE,
+            classes: Vec::new(),
+        }),
+    ];
+    for interruption in interruptions {
+        let name = format!("{interruption:?}");
+        let axis = |number| ScrollAxisState {
+            valuator_number: Some(number),
+            multiplier: 1.,
+            ..Default::default()
+        };
+        let touchpad = PointerDeviceState {
+            touchpad: true,
+            horizontal: axis(2),
+            vertical: axis(3),
+        };
+        let mut state = display.client.0.0.borrow_mut();
+        state.pointer_device_states.insert(device, touchpad);
+        drop(state);
+        window.input.borrow_mut().clear();
+        scroll_to(0);
+        scroll_to(1);
+        display.client.handle_event(interruption);
+        scroll_to(1);
+        let input = window.input.borrow();
+        let phases = input.iter().filter_map(|input| match input {
+            PlatformInput::Scroll(scroll) => Some(scroll.touch_phase),
+            _ => None,
+        });
+        assert_eq!(
+            phases.collect::<Vec<_>>(),
+            [TouchPhase::Moved, TouchPhase::Cancelled],
+            "{name}"
+        );
+    }
+}
+
 // A container or a minimal desktop can lack a cursor theme. `.github/scripts/linux-window-tests.sh`
 // runs this test on its own, with an `XCURSOR_PATH` that has none.
 #[test]
