@@ -529,7 +529,10 @@ fn linear_gradient_color(
     } else {
         t = saturate(dot(position, gradient_axis.xy) + gradient_axis.z);
     }
-    var color = mix(color0, color1, t);
+    // As in CSS, colors mix premultiplied, so a transparent stop adds no color of its own.
+    let alpha = mix(color0.a, color1.a, t);
+    let color_t = select(t, t * color1.a / max(alpha, 1e-6), alpha > 0.0);
+    var color = vec4<f32>(mix(color0.rgb, color1.rgb, color_t), alpha);
     if ((gradient_flags & ~HARD_STOP_FLAG) == 1u) {
         // Oklab mixes can leave the sRGB gamut.
         color = linear_to_srgba(saturate(oklab_to_linear_srgb(color)));

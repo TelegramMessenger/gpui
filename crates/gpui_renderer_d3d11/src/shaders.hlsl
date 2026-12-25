@@ -413,7 +413,10 @@ float dither_offset(float2 position) {
 float4 linear_gradient_color(PreparedBackground prepared, float2 position) {
     float t = saturate(
         dot(prepared.gradient_axis.xy, position - prepared.gradient_center) + prepared.gradient_axis.z);
-    float4 color = lerp(prepared.color0, prepared.color1, t);
+    // As in CSS, colors mix premultiplied, so a transparent stop adds no color of its own.
+    float alpha = lerp(prepared.color0.a, prepared.color1.a, t);
+    float color_t = alpha > 0.0 ? t * prepared.color1.a / alpha : t;
+    float4 color = float4(lerp(prepared.color0.rgb, prepared.color1.rgb, color_t), alpha);
     [branch] if (prepared.color_space == 1) {
         color = oklab_to_srgb(color);
     }

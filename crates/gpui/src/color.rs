@@ -970,6 +970,8 @@ pub fn solid_background(color: impl Into<Hsla>) -> Background {
 /// the projection of the box onto that line.
 ///
 /// Colors interpolate between the stops and extend unchanged outside them.
+/// As in CSS, they are premultiplied by their alpha for this, so the other
+/// color keeps its hue when it fades out to [`transparent_black`].
 /// If `to` is at or before `from`, the color switches from `from` to `to` at
 /// `from`'s position.
 ///

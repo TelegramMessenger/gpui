@@ -112,7 +112,15 @@ impl<'a> Gradient<'a> {
     /// The color between the stops before dithering.
     fn color(&self, mix: f32) -> Color {
         let [from, to] = self.colors;
-        let mixed = std::array::from_fn(|index| from[index] + (to[index] - from[index]) * mix);
+        let alpha = from[3] + (to[3] - from[3]) * mix;
+        // As in CSS, colors mix premultiplied, so a transparent stop adds no color of its own.
+        let mix = if alpha > 0.0 {
+            mix * to[3] / alpha
+        } else {
+            mix
+        };
+        let mut mixed = std::array::from_fn(|index| from[index] + (to[index] - from[index]) * mix);
+        mixed[3] = alpha;
         match self.color_space {
             ColorSpace::Srgb => mixed,
             ColorSpace::Oklab => oklab_to_srgb(mixed),

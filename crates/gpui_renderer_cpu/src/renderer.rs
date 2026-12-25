@@ -615,6 +615,38 @@ mod tests {
     }
 
     #[test]
+    fn gradients_to_transparent_keep_their_color() {
+        let whole = square(0.0, 0.0, SIDE as f32);
+        for color_space in [ColorSpace::Srgb, ColorSpace::Oklab] {
+            for angle in [0.0, 30.0, 90.0] {
+                let mut fade = Quad {
+                    bounds: whole,
+                    content_mask: ContentMask { bounds: whole },
+                    ..Quad::default()
+                };
+                fade.background = linear_gradient(
+                    angle,
+                    linear_color_stop(gpui::white(), 0.0),
+                    linear_color_stop(gpui::transparent_black(), 1.0),
+                )
+                .color_space(color_space);
+                let mut renderer = CpuRenderer::default();
+                renderer.background = 0xffff_ffff;
+                let mut pixels = vec![0; SIDE * SIDE];
+                let canvas = Canvas::new(&mut pixels, SIDE, SIDE);
+                renderer.draw(&scene([fade.into()]), canvas, 1);
+
+                // CSS mixes premultiplied colors, so white that fades out can't be seen on white.
+                let darkest = pixels.iter().map(|pixel| pixel & 0xff).min();
+                assert!(
+                    darkest >= Some(0xfc),
+                    "{color_space:?} at {angle} degrees: a channel went down to {darkest:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_parts_of_diagonal_gradients_share_their_colors() {
         let whole = square(0.0, 0.0, SIDE as f32);
         let gradients = [

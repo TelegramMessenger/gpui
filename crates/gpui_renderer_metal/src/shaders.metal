@@ -1396,7 +1396,10 @@ float4 background_color(PreparedBackground prepared, Background background,
           t = step(0.0, dot(position - edge, normal));
         }
       }
-      color = mix(prepared.color0, prepared.color1, t);
+      // As in CSS, colors mix premultiplied, so a transparent stop adds no color of its own.
+      float alpha = mix(prepared.color0.a, prepared.color1.a, t);
+      float color_t = alpha > 0.0 ? t * prepared.color1.a / alpha : t;
+      color = float4(mix(prepared.color0.rgb, prepared.color1.rgb, color_t), alpha);
       if (background.color_space == 1u) {
         color = oklab_to_srgb(color);
       }

@@ -169,6 +169,38 @@ fn gradients_interpolate_in_their_color_space() -> Result<()> {
 }
 
 #[test]
+fn gradients_mix_premultiplied_colors() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut fade = |from: Hsla, to: Hsla, color_space| {
+        let mut fade = solid_quad(0., 0., 64., 4., from);
+        fade.background =
+            linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.))
+                .color_space(color_space);
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 4., gpui::white()));
+        scene.insert_primitive(fade);
+        scene.finish();
+        renderer.render_scene_to_image(&scene, device_size(64, 4))
+    };
+    // White that fades out can't be seen on white, whatever color the transparent stop has.
+    for color_space in [ColorSpace::Srgb, ColorSpace::Oklab] {
+        for (from, to) in [
+            (gpui::white(), gpui::transparent_black()),
+            (gpui::transparent_black(), gpui::white()),
+        ] {
+            let image = fade(from, to, color_space)?;
+            for x in 0..64 {
+                assert_pixel(&image, x, 2, WHITE);
+            }
+        }
+    }
+    // Halfway between red and half transparent blue, two thirds of the color are red.
+    let image = fade(gpui::red(), gpui::blue().opacity(0.5), ColorSpace::Srgb)?;
+    assert_pixel(&image, 32, 2, [190, 65, 130, 255]);
+    Ok(())
+}
+
+#[test]
 fn dark_oklab_gradients_use_the_srgb_transfer_function() -> Result<()> {
     let mut renderer = headless_renderer()?;
     // CSS `color-mix(in oklab, #000, #333)`. A plain 2.2 gamma gives 20.
