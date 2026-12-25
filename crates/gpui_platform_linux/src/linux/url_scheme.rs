@@ -32,7 +32,7 @@ pub(super) fn register(
     Ok(())
 }
 
-fn xdg_dir(var: &str, fallback_suffix: &str) -> Result<PathBuf> {
+pub(super) fn xdg_dir(var: &str, fallback_suffix: &str) -> Result<PathBuf> {
     resolve_xdg_dir(
         var,
         env::var_os(var).as_deref(),
@@ -41,7 +41,7 @@ fn xdg_dir(var: &str, fallback_suffix: &str) -> Result<PathBuf> {
     )
 }
 
-fn resolve_xdg_dir(
+pub(super) fn resolve_xdg_dir(
     var: &str,
     var_value: Option<&OsStr>,
     home: Option<&OsStr>,

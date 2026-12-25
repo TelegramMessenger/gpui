@@ -14,6 +14,7 @@ mod platform_open_tests;
 mod platform_restart_tests;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod power;
+mod recent_documents;
 #[cfg(any(feature = "x11", feature = "wayland"))]
 mod renderer;
 #[cfg(any(feature = "x11", feature = "wayland"))]

@@ -1320,7 +1320,32 @@ impl Platform for LinuxPlatform {
             .map(normalize_clipboard_text)
     }
 
-    fn add_recent_document(&self, _path: &Path) {}
+    fn add_recent_document(&self, path: &Path) {
+        if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
+            return;
+        }
+        let path = path.to_owned();
+        let (executor, app_name) = self.with_common(|common| {
+            (
+                common.foreground_executor.background_executor(),
+                common
+                    .app_identity
+                    .as_ref()
+                    .map(|identity| identity.name.clone()),
+            )
+        });
+        let app_path = self.app_path().ok();
+        executor
+            .spawn_blocking(move || {
+                crate::linux::recent_documents::record(
+                    &path,
+                    app_name.as_deref(),
+                    app_path.as_deref(),
+                )
+                .log_err();
+            })
+            .detach();
+    }
 }
 
 async fn write_keyring_credentials(
