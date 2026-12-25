@@ -4,9 +4,10 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DamageRect, DevicePixels, PaintSurface, PaintedPath,
-    PrimitiveBatch, ScaledPixels, Scene, Size, clamp_scissor_bounds, damage_intersects_clipped,
-    for_each_visible_run, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, DamageRect, DevicePixels, INITIAL_INSTANCE_BUFFER_SIZE,
+    InstanceBufferRetention, MAX_INSTANCE_BUFFER_SIZE, PaintSurface, PathScratch, PrimitiveBatch,
+    ScaledPixels, Scene, Size, clamp_scissor_bounds, damage_intersects_clipped,
+    for_each_visible_path_tile_run, for_each_visible_run, quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CFType, CGSize};
@@ -55,10 +56,6 @@ const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader
 const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitched_shaders.metal"));
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
-const INITIAL_INSTANCE_BUFFER_SIZE: usize = 64 * 1024;
-const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
-const INSTANCE_BUFFER_SHRINK_DIVISOR: usize = 4;
-const INSTANCE_BUFFER_SHRINK_FRAMES: u32 = 64;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -74,8 +71,7 @@ pub fn new_renderer(
 pub struct InstanceBufferPool {
     buffer_size: usize,
     buffers: Vec<InstanceBuffer>,
-    low_usage_frames: u32,
-    peak_low_usage: usize,
+    retention: InstanceBufferRetention,
 }
 
 impl Default for InstanceBufferPool {
@@ -83,8 +79,10 @@ impl Default for InstanceBufferPool {
         Self {
             buffer_size: INITIAL_INSTANCE_BUFFER_SIZE,
             buffers: Vec::new(),
-            low_usage_frames: 0,
-            peak_low_usage: 0,
+            retention: InstanceBufferRetention::new(
+                INITIAL_INSTANCE_BUFFER_SIZE as u64,
+                MAX_INSTANCE_BUFFER_SIZE as u64,
+            ),
         }
     }
 }
@@ -103,8 +101,7 @@ impl InstanceBufferPool {
     pub(crate) fn reset(&mut self, buffer_size: usize) {
         self.buffer_size = buffer_size;
         self.buffers.clear();
-        self.low_usage_frames = 0;
-        self.peak_low_usage = 0;
+        self.retention.reset();
     }
 
     fn acquire(
@@ -137,21 +134,12 @@ impl InstanceBufferPool {
         if buffer.size != self.buffer_size {
             return;
         }
-        if self.buffer_size > INITIAL_INSTANCE_BUFFER_SIZE
-            && buffer.used <= self.buffer_size / INSTANCE_BUFFER_SHRINK_DIVISOR
+        if let Some(buffer_size) = self
+            .retention
+            .shrink_power_of_two(buffer.used as u64, self.buffer_size as u64)
         {
-            self.peak_low_usage = self.peak_low_usage.max(buffer.used);
-            self.low_usage_frames += 1;
-            if self.low_usage_frames >= INSTANCE_BUFFER_SHRINK_FRAMES {
-                let buffer_size = (self.peak_low_usage * 2)
-                    .next_power_of_two()
-                    .max(INITIAL_INSTANCE_BUFFER_SIZE);
-                self.reset(buffer_size);
-                return;
-            }
-        } else {
-            self.low_usage_frames = 0;
-            self.peak_low_usage = 0;
+            self.reset(buffer_size as usize);
+            return;
         }
         self.buffers.push(buffer)
     }
@@ -1237,18 +1225,7 @@ impl MetalRenderer {
         self.pipelines.prepare(scene, scissor.is_some())?;
         let (instance_bindings, prepared) =
             write_instances(scene, writer, scratch, &mut self.path_scratch, damage_rect)
-            .with_context(|| {
-                format!(
-                    "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
-                    scene.paths.len(),
-                    scene.shadows.len(),
-                    scene.quads.len(),
-                    scene.underlines.len(),
-                    scene.monochrome_sprites.len(),
-                    scene.polychrome_sprites.len(),
-                    scene.surfaces.len(),
-                )
-            })?;
+                .with_context(|| format!("writing instance data: {}", scene.summary()))?;
         let depth_texture = self.depth_texture_matching(texture)?;
 
         let mut command_encoder = new_command_encoder_for_texture(
@@ -1331,15 +1308,13 @@ impl MetalRenderer {
                     self.draw_quads(range, &instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += visible_paths(&scene.paths[range], damage_rect)
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_path_tiles(
-                        tiles_start..path_tile_cursor,
-                        &instance_bindings,
-                        &command_encoder,
-                    )
+                    path_tile_cursor = for_each_visible_path_tile_run(
+                        &scene.paths[range],
+                        path_tile_cursor,
+                        damage_rect,
+                        None,
+                        |tiles| self.draw_path_tiles(tiles, &instance_bindings, &command_encoder),
+                    );
                 }
                 PrimitiveBatch::Underlines(range) => self.draw_underlines(
                     prepared.underlines.compact_range(range),
@@ -1990,15 +1965,6 @@ fn ycbcr_to_rgb(image_buffer: &CVImageBuffer) -> [[f32; 4]; 4] {
     }
 }
 
-fn visible_paths(
-    paths: &[PaintedPath],
-    damage: Option<DamageRect>,
-) -> impl Iterator<Item = &PaintedPath> {
-    paths
-        .iter()
-        .filter(move |path| damage_intersects_clipped(damage, path.bounds(), path.content_mask()))
-}
-
 fn union_device_bounds(a: Bounds<DevicePixels>, b: Bounds<DevicePixels>) -> Bounds<DevicePixels> {
     if a.size.width.0 <= 0 || a.size.height.0 <= 0 {
         return b;
@@ -2282,21 +2248,6 @@ impl<T> PreparedSlice<'_, T> {
 }
 
 #[derive(Default)]
-struct PathScratch {
-    paints: Vec<gpui::PathPaint>,
-    curves: Vec<gpui::PathCurve>,
-    tiles: Vec<gpui::PathTile>,
-}
-
-impl PathScratch {
-    fn release(&mut self) {
-        self.paints = Vec::new();
-        self.curves = Vec::new();
-        self.tiles = Vec::new();
-    }
-}
-
-#[derive(Default)]
 struct PartialInstanceScratch {
     quad_offsets: Vec<usize>,
     shadow_offsets: Vec<usize>,
@@ -2414,12 +2365,7 @@ fn write_instances<'a>(
             polychrome_sprites: PreparedSlice::Original(&scene.polychrome_sprites),
         }
     };
-    paths.paints.clear();
-    paths.curves.clear();
-    paths.tiles.clear();
-    for path in visible_paths(&scene.paths, damage) {
-        path.append_to(&mut paths.paints, &mut paths.curves, &mut paths.tiles);
-    }
+    paths.prepare(&scene.paths, damage.as_slice());
     let bindings = InstanceBindings {
         quads: prepared.quads.upload(writer)?,
         path_tiles: writer.write(&paths.tiles)?,
@@ -2440,6 +2386,7 @@ fn write_instances<'a>(
             }
         }))?,
     };
+    paths.finish_frame();
     Ok((bindings, prepared))
 }
 
@@ -2537,17 +2484,11 @@ impl InstanceBufferWriter {
 
     fn grow(&mut self, required: usize) -> Result<()> {
         let mut pool = self.pool.lock();
-        let buffer_size = (pool.buffer_size * 2)
-            .max(required.next_power_of_two())
-            .min(MAX_INSTANCE_BUFFER_SIZE);
-        anyhow::ensure!(
-            buffer_size >= required,
-            "instance buffer needs {required} bytes, above the maximum of {MAX_INSTANCE_BUFFER_SIZE}"
-        );
-        anyhow::ensure!(
-            buffer_size > self.current.size,
-            "frame instance data exceeds the {MAX_INSTANCE_BUFFER_SIZE}-byte maximum"
-        );
+        let buffer_size = pool.retention.grow_power_of_two(
+            pool.buffer_size as u64,
+            self.current.size as u64,
+            required as u64,
+        )? as usize;
         if buffer_size != pool.buffer_size {
             log::info!("increased instance buffer size to {buffer_size}");
             pool.reset(buffer_size);
@@ -2794,7 +2735,7 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{PlatformAtlas as _, Point};
+    use gpui::{PaintedPath, PlatformAtlas as _, Point};
     use objc2_core_foundation::{CFBoolean, CFDictionary, CFType};
     use objc2_core_video::{
         CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,

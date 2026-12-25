@@ -350,6 +350,12 @@ pub use scene::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use scene::{CompositeImage, max_channel_delta};
+#[doc(hidden)]
+pub use scene::{
+    INITIAL_INSTANCE_BUFFER_SIZE, INSTANCE_BUFFER_SHRINK_FRAMES, InstanceBufferRetention,
+    MAX_IDLE_SCRATCH_BYTES, MAX_INSTANCE_BUFFER_SIZE, PathScratch, ScratchRetention,
+    can_use_depth16, for_each_visible_path_tile_run,
+};
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use seeds::calculate_seeds;
 pub use shared_uri::SharedUri;

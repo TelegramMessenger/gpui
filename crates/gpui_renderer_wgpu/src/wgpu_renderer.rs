@@ -2,10 +2,12 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DamageRect, DevicePixels, FrameDamage, GpuSpecs, MAX_DAMAGE_REGIONS,
-    PaintedFrame, PaintedPath, PathCurve, PathPaint, PathTile, PrimitiveBatch, ScaledPixels, Scene,
-    Size, clamp_scissor_bounds, damage_intersects_clipped, for_each_visible_run,
-    get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DamageRect, DevicePixels, FrameDamage, GpuSpecs,
+    INITIAL_INSTANCE_BUFFER_SIZE, InstanceBufferRetention, MAX_DAMAGE_REGIONS,
+    MAX_INSTANCE_BUFFER_SIZE, PaintedFrame, PathScratch, PrimitiveBatch, ScaledPixels, Scene,
+    ScratchRetention, Size, can_use_depth16, clamp_scissor_bounds, damage_intersects_clipped,
+    for_each_visible_path_tile_run, for_each_visible_run, get_gamma_correction_ratios, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use log::warn;
@@ -19,12 +21,6 @@ use std::ops::{Deref, Range};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-
-const INITIAL_INSTANCE_DATA_CAPACITY: u64 = 64 * 1024;
-const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
-const INSTANCE_DATA_SHRINK_DIVISOR: u64 = 4;
-const INSTANCE_DATA_SHRINK_FRAMES: u32 = 64;
-const MAX_IDLE_SCRATCH_BYTES: usize = 64 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
@@ -83,15 +79,11 @@ struct GlobalParams {
 
 const DEPTH32_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const DEPTH16_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm;
-const MIN_DEPTH16_QUAD_DEPTH_STEP: f32 = 1.0 / 32_768.0;
 
 fn scene_depth_format(scene: &Scene, depth_scale: f32) -> wgpu::TextureFormat {
-    // A unorm16 depth step is 1/65,535, so single-step power-of-two depths can
-    // quantize together. Keep adjacent ordering depths at least two steps apart.
     // Custom passes are compiled before their scene is complete and use depth32;
     // backdrop effects run outside the main depth pass and do not need depth32.
-    if scene.customs.iter().all(|custom| custom.effect().is_some())
-        && depth_scale >= MIN_DEPTH16_QUAD_DEPTH_STEP
+    if scene.customs.iter().all(|custom| custom.effect().is_some()) && can_use_depth16(depth_scale)
     {
         DEPTH16_FORMAT
     } else {
@@ -350,9 +342,7 @@ struct CompactedInstances<T> {
     blocks: Vec<InstanceBlock>,
     first: Range<usize>,
     tail_start: usize,
-    low_usage_frames: u32,
-    peak_low_items: usize,
-    peak_low_blocks: usize,
+    retention: ScratchRetention<2>,
 }
 
 impl<T> Default for CompactedInstances<T> {
@@ -362,9 +352,7 @@ impl<T> Default for CompactedInstances<T> {
             blocks: Vec::new(),
             first: 0..0,
             tail_start: 0,
-            low_usage_frames: 0,
-            peak_low_items: 0,
-            peak_low_blocks: 0,
+            retention: ScratchRetention::default(),
         }
     }
 }
@@ -439,22 +427,13 @@ impl<T: Copy> CompactedInstances<T> {
             + self.blocks.capacity() * size_of::<InstanceBlock>();
         let used =
             self.items.len() * size_of::<T>() + self.blocks.len() * size_of::<InstanceBlock>();
-        if allocated > MAX_IDLE_SCRATCH_BYTES
-            && used <= allocated / INSTANCE_DATA_SHRINK_DIVISOR as usize
+        if let Some([items, blocks]) =
+            self.retention
+                .finish_frame(allocated, used, [self.items.len(), self.blocks.len()])
         {
-            self.peak_low_items = self.peak_low_items.max(self.items.len());
-            self.peak_low_blocks = self.peak_low_blocks.max(self.blocks.len());
-            self.low_usage_frames += 1;
-            if self.low_usage_frames < INSTANCE_DATA_SHRINK_FRAMES {
-                return;
-            }
-            self.items.shrink_to(self.peak_low_items.saturating_mul(2));
-            self.blocks
-                .shrink_to(self.peak_low_blocks.saturating_mul(2));
+            self.items.shrink_to(items);
+            self.blocks.shrink_to(blocks);
         }
-        self.low_usage_frames = 0;
-        self.peak_low_items = 0;
-        self.peak_low_blocks = 0;
     }
 
     fn items_or<'a>(&'a self, source: &'a [T]) -> &'a [T] {
@@ -638,136 +617,6 @@ struct CachedTextureBindGroup {
     used: bool,
 }
 
-#[derive(Default)]
-struct PathScratch {
-    paints: Vec<PathPaint>,
-    curves: Vec<PathCurve>,
-    tiles: Vec<PathTile>,
-    low_usage_frames: u32,
-    peak_low_paints: usize,
-    peak_low_curves: usize,
-    peak_low_tiles: usize,
-}
-
-impl PathScratch {
-    fn prepare(
-        &mut self,
-        paths: &[PaintedPath],
-        scissors: &[Option<Scissor>],
-    ) -> Option<Vec<bool>> {
-        self.paints.clear();
-        self.curves.clear();
-        self.tiles.clear();
-        if paths.is_empty() || scissors.is_empty() {
-            return None;
-        }
-        if matches!(scissors, [None]) {
-            self.paints.reserve(paths.len());
-            for path in paths {
-                path.append_to(&mut self.paints, &mut self.curves, &mut self.tiles);
-            }
-            return None;
-        }
-
-        let regions = scissors
-            .iter()
-            .flatten()
-            .copied()
-            .map(DamageRect::from_scissor)
-            .collect::<SmallVec<[_; MAX_DAMAGE_REGIONS]>>();
-        let mut shared = (regions.len() > 1).then(|| Vec::with_capacity(paths.len()));
-        for path in paths {
-            let visible = regions
-                .iter()
-                .any(|rect| rect.intersects_clipped(path.bounds(), path.content_mask()));
-            if let Some(shared) = &mut shared {
-                shared.push(visible);
-            }
-            if visible {
-                path.append_to(&mut self.paints, &mut self.curves, &mut self.tiles);
-            }
-        }
-        shared
-    }
-
-    fn allocated_bytes(&self) -> usize {
-        self.paints
-            .capacity()
-            .saturating_mul(std::mem::size_of::<PathPaint>())
-            .saturating_add(
-                self.curves
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<PathCurve>()),
-            )
-            .saturating_add(
-                self.tiles
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<PathTile>()),
-            )
-    }
-
-    fn used_bytes(&self) -> usize {
-        self.paints
-            .len()
-            .saturating_mul(std::mem::size_of::<PathPaint>())
-            .saturating_add(
-                self.curves
-                    .len()
-                    .saturating_mul(std::mem::size_of::<PathCurve>()),
-            )
-            .saturating_add(
-                self.tiles
-                    .len()
-                    .saturating_mul(std::mem::size_of::<PathTile>()),
-            )
-    }
-
-    fn finish_frame(&mut self) {
-        let allocated = self.allocated_bytes();
-        let used = self.used_bytes();
-        self.paints.clear();
-        self.curves.clear();
-        self.tiles.clear();
-        if allocated > MAX_IDLE_SCRATCH_BYTES
-            && used <= allocated / (INSTANCE_DATA_SHRINK_DIVISOR as usize)
-        {
-            self.low_usage_frames += 1;
-            if self.low_usage_frames >= INSTANCE_DATA_SHRINK_FRAMES {
-                self.paints
-                    .shrink_to(self.peak_low_paints.saturating_mul(2));
-                self.curves
-                    .shrink_to(self.peak_low_curves.saturating_mul(2));
-                self.tiles.shrink_to(self.peak_low_tiles.saturating_mul(2));
-                self.low_usage_frames = 0;
-                self.peak_low_paints = 0;
-                self.peak_low_curves = 0;
-                self.peak_low_tiles = 0;
-            }
-        } else {
-            self.low_usage_frames = 0;
-            self.peak_low_paints = 0;
-            self.peak_low_curves = 0;
-            self.peak_low_tiles = 0;
-        }
-    }
-
-    fn record_frame_usage(&mut self) {
-        let allocated = self.allocated_bytes();
-        let used = self.used_bytes();
-        if allocated > MAX_IDLE_SCRATCH_BYTES
-            && used <= allocated / (INSTANCE_DATA_SHRINK_DIVISOR as usize)
-        {
-            self.peak_low_paints = self.peak_low_paints.max(self.paints.len());
-            self.peak_low_curves = self.peak_low_curves.max(self.curves.len());
-            self.peak_low_tiles = self.peak_low_tiles.max(self.tiles.len());
-        }
-    }
-
-    fn release(&mut self) {
-        *self = Self::default();
-    }
-}
-
 mod custom;
 mod effect;
 mod group_targets;
@@ -781,11 +630,8 @@ struct WgpuRendererCore {
     atlas: Rc<WgpuAtlas>,
     gamma_offset: u64,
     instance_data_capacity: u64,
-    min_instance_data_capacity: u64,
-    max_instance_data_size: u64,
     instance_data_alignment: u64,
-    low_instance_usage_frames: u32,
-    peak_low_instance_bytes: u64,
+    instance_retention: InstanceBufferRetention,
     #[cfg(test)]
     instance_data_reallocations: u64,
     #[cfg(test)]
@@ -2398,8 +2244,9 @@ impl WgpuRendererCore {
             let max_texture_dimension = device.limits().max_texture_dimension_2d;
             let max_instance_data_size = (u64::from(max_texture_dimension).pow(2)
                 * INSTANCE_TEXTURE_TEXEL_SIZE)
-                .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = INITIAL_INSTANCE_DATA_CAPACITY.min(max_instance_data_size);
+                .min(MAX_INSTANCE_BUFFER_SIZE as u64);
+            let initial_capacity =
+                (INITIAL_INSTANCE_BUFFER_SIZE as u64).min(max_instance_data_size);
             let (instance_data, capacity) =
                 Self::create_instance_texture(&device, initial_capacity, max_texture_dimension);
             (
@@ -2413,8 +2260,8 @@ impl WgpuRendererCore {
                 .limits()
                 .max_buffer_size
                 .min(device.limits().max_storage_buffer_binding_size)
-                .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = INITIAL_INSTANCE_DATA_CAPACITY.min(max_buffer_size);
+                .min(MAX_INSTANCE_BUFFER_SIZE as u64);
+            let initial_capacity = (INITIAL_INSTANCE_BUFFER_SIZE as u64).min(max_buffer_size);
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("instance_buffer"),
                 size: initial_capacity,
@@ -2475,11 +2322,11 @@ impl WgpuRendererCore {
             atlas,
             gamma_offset,
             instance_data_capacity,
-            min_instance_data_capacity: instance_data_capacity,
-            max_instance_data_size,
             instance_data_alignment,
-            low_instance_usage_frames: 0,
-            peak_low_instance_bytes: 0,
+            instance_retention: InstanceBufferRetention::new(
+                instance_data_capacity,
+                max_instance_data_size,
+            ),
             #[cfg(test)]
             instance_data_reallocations: 0,
             #[cfg(test)]
@@ -2738,18 +2585,7 @@ impl WgpuRendererCore {
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances_for_scissors(scene, &mut instance_offset, &scissors)
-            .with_context(|| {
-                format!(
-                    "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
-                    scene.paths.len(),
-                    scene.shadows.len(),
-                    scene.quads.len(),
-                    scene.underlines.len(),
-                    scene.monochrome_sprites.len(),
-                    scene.subpixel_sprites.len(),
-                    scene.polychrome_sprites.len(),
-                )
-            })?;
+            .with_context(|| format!("scene too large: {}", scene.summary()))?;
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
             path_paint_base: instance_bindings.path_tiles.paint_base,
@@ -3407,8 +3243,7 @@ impl WgpuRendererCore {
         scissors: &[Option<Scissor>],
     ) -> Result<InstanceBindings> {
         let mut path_scratch = std::mem::take(&mut self.path_scratch);
-        let shared_paths = path_scratch.prepare(&scene.paths, scissors);
-        path_scratch.record_frame_usage();
+        let shared_paths = path_scratch.prepare_scissors(&scene.paths, scissors);
         let partial = scissors.iter().all(Option::is_some);
         let result = if partial {
             let regions = scissors
@@ -3690,52 +3525,36 @@ impl WgpuRendererCore {
 
     fn prepare_instance_data_for_frame(&mut self, frame_bytes: Option<u64>) -> Result<()> {
         let Some(required_bytes) = frame_bytes else {
-            self.low_instance_usage_frames = 0;
-            self.peak_low_instance_bytes = 0;
+            self.instance_retention.reset();
             return Ok(());
         };
 
         if required_bytes > self.instance_data_capacity {
-            self.low_instance_usage_frames = 0;
-            self.peak_low_instance_bytes = 0;
-            if self.instance_data_capacity < self.max_instance_data_size {
-                let target = required_bytes.min(self.max_instance_data_size);
-                self.grow_instance_data(target)?;
+            self.instance_retention.reset();
+            let max_size = self.instance_retention.max_capacity;
+            if self.instance_data_capacity < max_size {
+                self.grow_instance_data(required_bytes.min(max_size))?;
             }
             return Ok(());
         }
 
-        if self.instance_data_capacity > self.min_instance_data_capacity
-            && required_bytes <= self.instance_data_capacity / INSTANCE_DATA_SHRINK_DIVISOR
+        if let Some(target) = self
+            .instance_retention
+            .shrink_power_of_two(required_bytes, self.instance_data_capacity)
         {
-            self.peak_low_instance_bytes = self.peak_low_instance_bytes.max(required_bytes);
-            self.low_instance_usage_frames += 1;
-            if self.low_instance_usage_frames >= INSTANCE_DATA_SHRINK_FRAMES {
-                let target = self
-                    .peak_low_instance_bytes
-                    .saturating_mul(2)
-                    .checked_next_power_of_two()
-                    .unwrap_or(self.max_instance_data_size)
-                    .clamp(self.min_instance_data_capacity, self.max_instance_data_size);
-                self.low_instance_usage_frames = 0;
-                self.peak_low_instance_bytes = 0;
-                let resulting_capacity = if self.uses_texture_instance_data {
-                    let max_dim = self.resources.device.limits().max_texture_dimension_2d;
-                    Self::instance_texture_dimensions(target, max_dim).2
-                } else {
-                    target
-                };
-                if resulting_capacity < self.instance_data_capacity {
-                    log::debug!(
-                        "instance data shrunk from {} to {resulting_capacity}",
-                        self.instance_data_capacity
-                    );
-                    self.reallocate_instance_data(target);
-                }
+            let resulting_capacity = if self.uses_texture_instance_data {
+                let max_dim = self.resources.device.limits().max_texture_dimension_2d;
+                Self::instance_texture_dimensions(target, max_dim).2
+            } else {
+                target
+            };
+            if resulting_capacity < self.instance_data_capacity {
+                log::debug!(
+                    "instance data shrunk from {} to {resulting_capacity}",
+                    self.instance_data_capacity
+                );
+                self.reallocate_instance_data(target);
             }
-        } else {
-            self.low_instance_usage_frames = 0;
-            self.peak_low_instance_bytes = 0;
         }
         Ok(())
     }
@@ -4061,24 +3880,11 @@ impl WgpuRendererCore {
     }
 
     fn grow_instance_data(&mut self, required: u64) -> Result<()> {
-        let next_pow2 = required
-            .checked_next_power_of_two()
-            .unwrap_or(self.max_instance_data_size);
-        let capacity = self
-            .instance_data_capacity
-            .saturating_mul(2)
-            .max(next_pow2)
-            .min(self.max_instance_data_size);
-        anyhow::ensure!(
-            capacity >= required,
-            "instance data needs {required} bytes, above the maximum of {}",
-            self.max_instance_data_size
-        );
-        anyhow::ensure!(
-            capacity > self.instance_data_capacity,
-            "frame instance data exceeds the {}-byte maximum",
-            self.max_instance_data_size
-        );
+        let capacity = self.instance_retention.grow_power_of_two(
+            self.instance_data_capacity,
+            self.instance_data_capacity,
+            required,
+        )?;
         log::debug!(
             "instance data grown from {} to {capacity}",
             self.instance_data_capacity
@@ -4105,7 +3911,7 @@ impl WgpuRendererCore {
     fn discard_allocations(&mut self) {
         self.release_surface_attachments();
         self.effects.discard_images();
-        self.reallocate_instance_data(self.min_instance_data_capacity);
+        self.reallocate_instance_data(self.instance_retention.min_capacity);
     }
 
     /// Drops the images and buffers that frames reuse, so that the next one uploads them again.
@@ -5098,7 +4904,8 @@ impl RenderingParameters {
 mod tests {
     use super::*;
     use gpui::{
-        BorderStyle, ColorSpace, ContentMask, Corners, CustomPass, Edges, Hsla, MonochromeSprite,
+        BorderStyle, ColorSpace, ContentMask, Corners, CustomPass, Edges, Hsla,
+        INSTANCE_BUFFER_SHRINK_FRAMES, MAX_IDLE_SCRATCH_BYTES, MonochromeSprite, PaintedPath,
         PathCurve, PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size,
         SubpixelSprite, Underline, linear_color_stop, linear_gradient,
     };
@@ -5306,13 +5113,13 @@ mod tests {
         renderer.render_scene_damaged(&text, viewport, column)?;
         let peak = capacity(&renderer);
         assert!(peak.0 >= 2048 && peak.1 > 0);
-        for _ in 1..INSTANCE_DATA_SHRINK_FRAMES {
+        for _ in 1..INSTANCE_BUFFER_SHRINK_FRAMES {
             renderer.render_scene_damaged(&text, viewport, row)?;
         }
         assert_eq!(capacity(&renderer), peak);
         renderer.render_scene_damaged(&text, viewport, column)?;
         assert!(renderer.read_image()? == reference);
-        for _ in 1..INSTANCE_DATA_SHRINK_FRAMES {
+        for _ in 1..INSTANCE_BUFFER_SHRINK_FRAMES {
             renderer.render_scene_damaged(&empty, viewport, None)?;
         }
         assert_eq!(capacity(&renderer), peak);
@@ -5325,7 +5132,7 @@ mod tests {
             gpui::point(DevicePixels(0), DevicePixels(0)),
             device_size(16, 16),
         ));
-        for _ in 0..INSTANCE_DATA_SHRINK_FRAMES {
+        for _ in 0..INSTANCE_BUFFER_SHRINK_FRAMES {
             renderer.render_scene_damaged(&text, viewport, patch)?;
         }
         assert!(renderer.read_image()? == reference);
@@ -6584,12 +6391,12 @@ mod tests {
         scene.finish();
 
         let capacity = renderer.core.instance_data_capacity;
-        let limit = renderer.core.max_instance_data_size;
+        let limit = renderer.core.instance_retention.max_capacity;
         renderer.core.instance_data_capacity = 16;
-        renderer.core.max_instance_data_size = 16;
+        renderer.core.instance_retention.max_capacity = 16;
         assert!(renderer.render_scene(&scene, viewport).is_err());
         renderer.core.instance_data_capacity = capacity;
-        renderer.core.max_instance_data_size = limit;
+        renderer.core.instance_retention.max_capacity = limit;
 
         let damage = Bounds::new(Point::default(), device_size(1, 1));
         renderer.render_scene_damaged(&scene, viewport, Some(damage))?;
@@ -6967,7 +6774,7 @@ mod tests {
             (quad_damage.as_slice(), 0),
         ] {
             let scissors = redraw_scissors(Some(regions), viewport);
-            scratch.prepare(&initial.paths, &scissors);
+            scratch.prepare_scissors(&initial.paths, &scissors);
             assert_eq!(scratch.paints.len(), expected);
         }
         let mut previous = renderer.render_scene_to_image(&initial, viewport)?;
@@ -7343,7 +7150,7 @@ mod tests {
         };
         let path = PaintedPath::new(builder.build()?, 1., mask, gpui::blue().into());
         let mut paths = PathScratch::default();
-        paths.prepare(&[path], &[None]);
+        paths.prepare_scissors(&[path], &[None]);
         for uses_texture in [false, true] {
             let mut renderer =
                 WgpuHeadlessRenderer::new_for_test(uses_texture, wgpu::CompositeAlphaMode::Opaque)?;
@@ -7983,7 +7790,7 @@ mod tests {
         renderer.render_scene(&medium_scene, viewport)?;
         assert_eq!(renderer.instance_data_capacity(), 1024 * 1024);
 
-        for _ in 0..(INSTANCE_DATA_SHRINK_FRAMES - 1) {
+        for _ in 0..(INSTANCE_BUFFER_SHRINK_FRAMES - 1) {
             renderer.render_scene(&small_scene, viewport)?;
         }
         assert_eq!(renderer.instance_data_capacity(), 1024 * 1024);
@@ -9671,43 +9478,6 @@ fn fs_main() -> @location(0) vec4<f32> {
         }
         Ok(())
     }
-}
-
-fn for_each_visible_path_tile_run(
-    paths: &[PaintedPath],
-    tiles_start: usize,
-    damage: Option<DamageRect>,
-    shared: Option<&[bool]>,
-    mut draw: impl FnMut(Range<usize>),
-) -> usize {
-    let Some(rect) = damage else {
-        let total: usize = paths.iter().map(PaintedPath::tile_count).sum();
-        if total > 0 {
-            draw(tiles_start..tiles_start + total);
-        }
-        return tiles_start + total;
-    };
-    let mut cursor = tiles_start;
-    let mut run_start: Option<usize> = None;
-    for (index, path) in paths.iter().enumerate() {
-        let count = path.tile_count();
-        if count == 0 {
-            continue;
-        }
-        if rect.intersects_clipped(path.bounds(), path.content_mask()) {
-            run_start.get_or_insert(cursor);
-        } else if !shared.is_some_and(|uploaded| uploaded[index]) {
-            // Пропущенный при загрузке путь не занимает тайлов и не разрывает диапазон.
-            continue;
-        } else if let Some(start) = run_start.take() {
-            draw(start..cursor);
-        }
-        cursor += count;
-    }
-    if let Some(start) = run_start {
-        draw(start..cursor);
-    }
-    cursor
 }
 
 /// A rectangle of the render target: its left and top edges, width and height.

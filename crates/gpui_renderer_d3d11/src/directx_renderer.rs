@@ -16,10 +16,12 @@ use std::{
 use anyhow::{Context, Result};
 use gpui::{
     AtlasTextureId, CornerCurve, Corners, Damage, DamageRegion, DevicePixels, Edges,
-    EffectEntryPoints, EffectShader, FrameDamage, FrameTarget, GpuSpecs, Hsla, MAX_DAMAGE_REGIONS,
-    MonochromeSprite, PaintSurface, PaintedFrame, PaintedPath, PathCurve, PathPaint, PathTile,
-    PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Rgba, Scene, Shadow, Size,
-    SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    EffectEntryPoints, EffectShader, FrameDamage, FrameTarget, GpuSpecs, Hsla,
+    InstanceBufferRetention, MAX_DAMAGE_REGIONS, MAX_INSTANCE_BUFFER_SIZE, MonochromeSprite,
+    PaintSurface, PaintedFrame, PathCurve, PathPaint, PathScratch, PathTile, PlatformAtlas,
+    PolychromeSprite, PrimitiveBatch, Quad, Rgba, Scene, Shadow, Size, SubpixelSprite, Underline,
+    WindowBackgroundAppearance, can_use_depth16, for_each_visible_path_tile_run, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -83,15 +85,9 @@ use crate::directx_devices::{
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
-const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
-const INSTANCE_BUFFER_SHRINK_DIVISOR: usize = 4;
-const INSTANCE_BUFFER_SHRINK_FRAMES: u32 = 64;
-const MIN_DEPTH16_QUAD_DEPTH_STEP: f32 = 1.0 / 32_768.0;
 
 fn scene_depth_format(depth_scale: f32) -> DXGI_FORMAT {
-    // A unorm16 depth step is 1/65,535, so single-step power-of-two depths can
-    // quantize together. Keep adjacent quads at least two steps apart.
-    if depth_scale >= MIN_DEPTH16_QUAD_DEPTH_STEP {
+    if can_use_depth16(depth_scale) {
         DXGI_FORMAT_D16_UNORM
     } else {
         DXGI_FORMAT_D32_FLOAT
@@ -152,6 +148,8 @@ pub struct D3D11Renderer {
     skip_draws: bool,
 
     damage: FrameDamage,
+
+    path_scratch: PathScratch,
 
     effects: effect::Effects,
 
@@ -464,6 +462,7 @@ impl D3D11Renderer {
             height: 1,
             skip_draws: false,
             damage: FrameDamage::default(),
+            path_scratch: PathScratch::default(),
             presented: None,
         })
     }
@@ -1022,12 +1021,15 @@ impl D3D11Renderer {
                     self.draw_quads(range.start, range.len())
                 }
                 PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
+                    let mut result = Ok(());
+                    path_tile_cursor = for_each_visible_path_tile_run(
+                        &scene.paths[range],
+                        path_tile_cursor,
+                        None,
+                        None,
+                        |tiles| result = self.draw_paths(tiles),
+                    );
+                    result
                 }
                 PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
@@ -1071,20 +1073,7 @@ impl D3D11Renderer {
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
-            .with_context(|| {
-                format!(
-                    "scene too large:\
-                    {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
-                    scene.paths.len(),
-                    scene.shadows.len(),
-                    scene.quads.len(),
-                    scene.underlines.len(),
-                    scene.monochrome_sprites.len(),
-                    scene.subpixel_sprites.len(),
-                    scene.polychrome_sprites.len(),
-                    scene.surfaces.len(),
-                )
-            })?;
+            .with_context(|| format!("scene too large: {}", scene.summary()))?;
         }
         self.discard_depth_buffer();
         Ok(())
@@ -1326,6 +1315,7 @@ impl D3D11Renderer {
             // SAFETY: The context remains alive after releasing the window buffers.
             unsafe { devices.device_context.Flush() };
         }
+        self.path_scratch.release();
         self.window_buffers_released = true;
         Ok(())
     }
@@ -1436,44 +1426,23 @@ impl D3D11Renderer {
             &scene.quads,
         )?;
 
-        if !scene.paths.is_empty() {
-            let mut paints = Vec::with_capacity(scene.paths.len());
-            let mut curves = Vec::new();
-            let mut tiles = Vec::new();
-            for path in &scene.paths {
-                path.append_to(&mut paints, &mut curves, &mut tiles);
-            }
-
-            shrunk |= self.pipelines.path_tile_pipeline.update_buffer(
-                &devices.device,
-                &devices.device_context,
-                &tiles,
-            )?;
-            shrunk |= self.pipelines.path_curves.write(
-                &devices.device,
-                &devices.device_context,
-                &curves,
-            )?;
-            shrunk |= self.pipelines.path_paints.write(
-                &devices.device,
-                &devices.device_context,
-                &paints,
-            )?;
-        } else {
-            shrunk |= self.pipelines.path_tile_pipeline.update_buffer(
-                &devices.device,
-                &devices.device_context,
-                &[],
-            )?;
-            shrunk |=
-                self.pipelines
-                    .path_curves
-                    .write(&devices.device, &devices.device_context, &[])?;
-            shrunk |=
-                self.pipelines
-                    .path_paints
-                    .write(&devices.device, &devices.device_context, &[])?;
-        }
+        self.path_scratch.prepare(&scene.paths, &[]);
+        shrunk |= self.pipelines.path_tile_pipeline.update_buffer(
+            &devices.device,
+            &devices.device_context,
+            &self.path_scratch.tiles,
+        )?;
+        shrunk |= self.pipelines.path_curves.write(
+            &devices.device,
+            &devices.device_context,
+            &self.path_scratch.curves,
+        )?;
+        shrunk |= self.pipelines.path_paints.write(
+            &devices.device,
+            &devices.device_context,
+            &self.path_scratch.paints,
+        )?;
+        self.path_scratch.finish_frame();
 
         shrunk |= self.pipelines.underline_pipeline.update_buffer(
             &devices.device,
@@ -1972,24 +1941,22 @@ struct StructuredBuffer<T> {
     label: &'static str,
     buffer: ID3D11Buffer,
     capacity: usize,
-    initial_capacity: usize,
-    low_usage_frames: u32,
-    peak_low_len: usize,
+    retention: InstanceBufferRetention,
     view: Option<ID3D11ShaderResourceView>,
     _marker: std::marker::PhantomData<T>,
 }
 
 impl<T> StructuredBuffer<T> {
     fn new(device: &ID3D11Device, label: &'static str, initial_capacity: usize) -> Result<Self> {
+        let element_size = std::mem::size_of::<T>().max(1);
+        let max_capacity = MAX_INSTANCE_BUFFER_SIZE / element_size;
         let buffer = create_buffer(device, std::mem::size_of::<T>(), initial_capacity)?;
         let view = create_buffer_view(device, &buffer)?;
         Ok(StructuredBuffer {
             label,
             buffer,
             capacity: initial_capacity,
-            initial_capacity,
-            low_usage_frames: 0,
-            peak_low_len: 0,
+            retention: InstanceBufferRetention::new(initial_capacity as u64, max_capacity as u64),
             view,
             _marker: std::marker::PhantomData,
         })
@@ -2010,20 +1977,11 @@ impl<T> StructuredBuffer<T> {
 
     fn prepare_capacity(&mut self, device: &ID3D11Device, len: usize) -> Result<bool> {
         if self.capacity < len {
-            self.low_usage_frames = 0;
-            self.peak_low_len = 0;
-            let element_size = std::mem::size_of::<T>().max(1);
-            let max_capacity = MAX_INSTANCE_BUFFER_SIZE / element_size;
-            let required_size = len.checked_mul(element_size);
-            anyhow::ensure!(
-                required_size.is_some_and(|size| size <= MAX_INSTANCE_BUFFER_SIZE),
-                "{} buffer needs {len} elements of {element_size} bytes, above the maximum of {MAX_INSTANCE_BUFFER_SIZE} bytes",
-                self.label
-            );
-            let new_capacity = len
-                .checked_next_power_of_two()
-                .unwrap_or(max_capacity)
-                .min(max_capacity);
+            self.retention.reset();
+            let new_capacity =
+                self.retention
+                    .grow_power_of_two(self.capacity as u64, self.capacity as u64, len as u64)
+                    .with_context(|| format!("{} buffer", self.label))? as usize;
             log::debug!(
                 "Updating {} buffer size from {} to {}",
                 self.label,
@@ -2034,7 +1992,11 @@ impl<T> StructuredBuffer<T> {
             return Ok(false);
         }
 
-        if let Some(target) = self.shrink_target(len) {
+        if let Some(target) = self
+            .retention
+            .shrink_power_of_two(len as u64, self.capacity as u64)
+        {
+            let target = target as usize;
             log::debug!(
                 "Shrinking {} buffer size from {} to {}",
                 self.label,
@@ -2046,34 +2008,6 @@ impl<T> StructuredBuffer<T> {
         }
 
         Ok(false)
-    }
-
-    fn shrink_target(&mut self, len: usize) -> Option<usize> {
-        if self.capacity > self.initial_capacity
-            && len <= self.capacity / INSTANCE_BUFFER_SHRINK_DIVISOR
-        {
-            self.peak_low_len = self.peak_low_len.max(len);
-            self.low_usage_frames += 1;
-            if self.low_usage_frames >= INSTANCE_BUFFER_SHRINK_FRAMES {
-                let element_size = std::mem::size_of::<T>().max(1);
-                let max_capacity = MAX_INSTANCE_BUFFER_SIZE / element_size;
-                let target = self
-                    .peak_low_len
-                    .saturating_mul(2)
-                    .checked_next_power_of_two()
-                    .unwrap_or(max_capacity)
-                    .clamp(self.initial_capacity, max_capacity);
-                self.low_usage_frames = 0;
-                self.peak_low_len = 0;
-                if target < self.capacity {
-                    return Some(target);
-                }
-            }
-        } else {
-            self.low_usage_frames = 0;
-            self.peak_low_len = 0;
-        }
-        None
     }
 
     fn reallocate(&mut self, device: &ID3D11Device, new_capacity: usize) -> Result<()> {
@@ -2812,7 +2746,8 @@ pub(crate) mod shader_resources {
 mod tests {
     use super::*;
     use gpui::{
-        BorderStyle, Bounds, ContentMask, Corners, Edges, PathBuilder, Point, ScaledPixels,
+        BorderStyle, Bounds, ContentMask, Corners, Edges, INSTANCE_BUFFER_SHRINK_FRAMES,
+        PaintedPath, PathBuilder, Point, ScaledPixels,
     };
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     use windows::core::{GUID, IUnknown, Interface};

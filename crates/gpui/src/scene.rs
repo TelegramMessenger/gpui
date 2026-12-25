@@ -7,6 +7,7 @@ mod changing_scene;
 mod composite;
 mod damage;
 mod group_targets;
+mod instance_buffer;
 mod painted_frame;
 
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -20,6 +21,11 @@ pub use damage::{
     clamp_scissor_bounds, damage_intersects_clipped, for_each_visible_run,
 };
 pub use group_targets::{GroupTarget, GroupTargetFrame, GroupTargetPool, group_target_extent};
+pub use instance_buffer::{
+    INITIAL_INSTANCE_BUFFER_SIZE, INSTANCE_BUFFER_SHRINK_FRAMES, InstanceBufferRetention,
+    MAX_IDLE_SCRATCH_BYTES, MAX_INSTANCE_BUFFER_SIZE, PathScratch, ScratchRetention,
+    for_each_visible_path_tile_run,
+};
 pub use painted_frame::PaintedFrame;
 
 use bounds_tree::{BoundsTree, TargetReadIndex};
@@ -504,6 +510,21 @@ impl Scene {
             + self.customs.len()
             + self.surfaces.len()
             + self.native_views.len()
+    }
+
+    /// Formats a compact count of scene primitives for renderer error messages.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
+            self.paths.len(),
+            self.shadows.len(),
+            self.quads.len(),
+            self.underlines.len(),
+            self.monochrome_sprites.len(),
+            self.subpixel_sprites.len(),
+            self.polychrome_sprites.len(),
+            self.surfaces.len(),
+        )
     }
 
     #[inline]
@@ -1798,6 +1819,13 @@ fn apply_permutation<T: Copy>(primitives: &mut [T], perm: &mut [u32]) {
 pub fn quad_depth_scale(quad_count: usize) -> f32 {
     let denominator = (quad_count.min((1 << 24) - 1) + 1).next_power_of_two();
     1.0 / denominator as f32
+}
+
+/// Returns whether a 16-bit unorm depth buffer keeps adjacent quad depths distinct at `depth_scale`
+/// (one unorm16 step is `1 / 65_535`, so power-of-two steps below `1 / 32_768` can quantize together).
+pub fn can_use_depth16(depth_scale: f32) -> bool {
+    const MIN_DEPTH16_QUAD_DEPTH_STEP: f32 = 1.0 / 32_768.0;
+    depth_scale >= MIN_DEPTH16_QUAD_DEPTH_STEP
 }
 
 /// Maps a quad's index in [`Scene::quads`] to depth, with greater values closer.
