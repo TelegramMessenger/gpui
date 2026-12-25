@@ -625,7 +625,12 @@ impl Painter {
                 Primitives::Quads(quads) => {
                     let first = std::mem::take(&mut first);
                     for (index, quad) in quads.iter().enumerate().skip(first) {
-                        if quad.background.as_solid().is_none() {
+                        if quad.background.as_solid().is_none_or(|color| {
+                            let size = quad.bounds.size;
+                            color.a > 0.0
+                                && color.a < 1.0
+                                && size.width.as_f32() * size.height.as_f32() >= COSTLY as f32
+                        }) {
                             let area = covered(&quad.bounds, &quad.content_mask, part);
                             let place = (number, index);
                             for area in self.visible(frame, &mut covers, place, area, part) {

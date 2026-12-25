@@ -963,6 +963,43 @@ mod tests {
     }
 
     #[test]
+    fn dimming_behind_a_panel_matches_narrow_bands() {
+        const SIDE: usize = 400;
+        let full = square(0.0, 0.0, SIDE as f32);
+        let whole = DamageRegion {
+            left: 0,
+            top: 0,
+            right: SIDE as i32,
+            bottom: SIDE as i32,
+        };
+        let mut renderer = CpuRenderer::default();
+        for opacity in [1.0, 0.75] {
+            let mut panel = quad(square(40.25, 30.75, 320.0), gpui::blue().opacity(opacity));
+            if let Primitive::Quad(panel) = &mut panel {
+                panel.corner_radii = gpui::Corners::all(16.0.into());
+                panel.content_mask.bounds = square(50.0, 15.0, 300.0);
+            }
+            let scene = scene([
+                quad(full, gpui::red()),
+                quad(full, gpui::black().opacity(0.45)),
+                panel,
+                quad(square(90.0, 80.0, 250.0), gpui::green().opacity(0.25)),
+            ]);
+            let mut shown = vec![0; SIDE * SIDE];
+            let mut expected = vec![0; SIDE * SIDE];
+            for (pixels, rows) in [(&mut shown, SIDE), (&mut expected, 16)] {
+                renderer.draw_regions(
+                    &scene,
+                    Canvas::new(pixels, SIDE, SIDE),
+                    &[whole],
+                    Plan { threads: 1, rows },
+                );
+            }
+            assert!(shown == expected, "opacity {opacity}");
+        }
+    }
+
+    #[test]
     fn what_a_new_frame_of_a_video_hides_is_not_drawn() -> Result<()> {
         const SIDE: usize = 400;
         let whole = DamageRegion {
