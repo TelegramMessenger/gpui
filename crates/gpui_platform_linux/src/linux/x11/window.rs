@@ -7,15 +7,16 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::{
     ComposeField, ImeInput, Renderer, RendererContext, TitlebarDoubleClick, X11ClientStatePtr,
-    platform::PressedButtons, reaches_blocked_window,
+    platform::{PressedButtons, file_uri_list},
+    reaches_blocked_window,
 };
 use gpui::{
     AnyWindowHandle, BackdropEffect, Bounds, Decorations, DevicePixels, DisplayId, EffectBuild,
-    EffectState, FileDropEvent, ForegroundExecutor, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size, Task, Tiling,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility, popup::PopupNotSupportedError, px,
+    EffectState, ExternalDragPayload, FileDropEvent, ForegroundExecutor, GpuSpecs, Modifiers,
+    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size,
+    Task, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig};
 
@@ -50,7 +51,6 @@ use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, cpu_surfac
 x11rb::atom_manager! {
     #[cfg_attr(test, derive(Default))]
     pub XcbAtoms: AtomsCookie {
-        XA_ATOM,
         XdndAware,
         XdndStatus,
         XdndEnter,
@@ -61,6 +61,8 @@ x11rb::atom_manager! {
         XdndFinished,
         XdndTypeList,
         XdndActionCopy,
+        XdndProxy,
+        TARGETS,
         TextUriList: b"text/uri-list",
         UTF8_STRING,
         TEXT,
@@ -3198,6 +3200,17 @@ impl PlatformWindow for X11Window {
         if self.0.state.borrow().is_movable {
             self.send_moveresize(MOVERESIZE_MOVE).log_err();
         }
+    }
+
+    fn can_start_external_drag(&self) -> bool {
+        true
+    }
+
+    fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
+        let ExternalDragPayload::Files(paths) = payload;
+        let uri_list = file_uri_list(paths);
+        let client = self.0.state.borrow().client.clone();
+        !uri_list.is_empty() && client.start_file_drag(self.0.x_window, uri_list)
     }
 
     fn start_window_resize(&self, edge: ResizeEdge) {

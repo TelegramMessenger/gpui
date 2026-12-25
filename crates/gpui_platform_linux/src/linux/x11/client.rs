@@ -46,6 +46,7 @@ use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
+    file_drag::FileDrag,
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
     pressed_button_from_mask, rewrite_message, xcb_flush,
 };
@@ -336,6 +337,10 @@ pub(crate) struct X11ClientState {
     pub(crate) clipboard_item: Option<ClipboardItem>,
     primary_item: Option<ClipboardItem>,
     xdnd_state: Option<Xdnd>,
+    /// The drag of files out of one of our windows.
+    file_drag: Option<FileDrag>,
+    file_drag_timer: Option<RegistrationToken>,
+    dragged_files: Option<file_drag_out::DraggedFiles>,
     /// The window that is handling a drop.
     drop_target: Option<xproto::Window>,
     /// Whether the event loop is about to handle the events that didn't fit in a time slice.
@@ -438,6 +443,7 @@ impl X11ClientStatePtr {
         if cancel_drag {
             client.end_xdnd(false);
         }
+        client.forget_file_drag(x_window);
     }
 
     pub(super) fn update_ime_position(
@@ -809,6 +815,9 @@ impl X11Connection {
                 clipboard_item: None,
                 primary_item: None,
                 xdnd_state: None,
+                file_drag: None,
+                file_drag_timer: None,
+                dragged_files: None,
                 drop_target: None,
                 resumes_events: false,
             })
@@ -1089,6 +1098,9 @@ impl X11Client {
             }
 
             for mut event in events.into_iter() {
+                if self.handle_file_drag_out(&event) {
+                    continue;
+                }
                 let mut state = self.0.borrow_mut();
                 if !state.has_xim() {
                     drop(state);
@@ -2909,7 +2921,7 @@ impl X11Client {
                 xproto::PropMode::REPLACE,
                 x_window,
                 state.atoms.XdndAware,
-                state.atoms.XA_ATOM,
+                AtomEnum::ATOM,
                 &[5],
             ),
         )
@@ -4953,6 +4965,9 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
     key_event_state
 }
 
+mod file_drag_out;
+#[cfg(test)]
+mod file_drag_tests;
 #[cfg(test)]
 mod input_tests;
 #[cfg(test)]

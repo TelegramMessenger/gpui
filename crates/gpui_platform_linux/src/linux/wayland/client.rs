@@ -24,7 +24,6 @@ use calloop_wayland_source::WaylandSource;
 use filedescriptor::Pipe;
 use futures::{FutureExt as _, channel::oneshot, future::Shared};
 use gpui_util::{ResultExt as _, collections::FxHashMap};
-use http_client::Url;
 use smallvec::SmallVec;
 use wayland_backend::client::ObjectId;
 use wayland_backend::protocol::WEnum;
@@ -96,7 +95,7 @@ use crate::linux::RendererContext;
 use crate::linux::{
     ClickState, ComposeField, ComposeLoader, ImeInput, LinuxCommon, LinuxKeyboardLayout,
     PIPE_READ_TIMEOUT, SCROLL_LINES, TitlebarDoubleClick, apply_composed_text, capslock_from_xkb,
-    cursor_style_to_icon_names, keystroke_from_xkb, keystroke_underlying_dead_key,
+    cursor_style_to_icon_names, file_uri_list, keystroke_from_xkb, keystroke_underlying_dead_key,
     modifiers_from_xkb, new_xkb_context, open_uri_internal, paths_from_uri_list, pinch_delta,
     read_fd_with_timeout, reveal_path_internal, take_compose_state,
     touch::Touches,
@@ -113,12 +112,12 @@ use crate::linux::{
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
-    FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
-    KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowAppearance,
-    WindowButtonLayout, WindowKind, WindowParams, point, popup::PopupOptions, px, size,
+    FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent, KeyUpEvent, Keystroke,
+    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformFrameSignal, PlatformInput,
+    PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta, ScrollEvent, ScrollSource,
+    SharedString, Size, TouchPhase, WindowAppearance, WindowButtonLayout, WindowKind, WindowParams,
+    point, popup::PopupOptions, px, size,
 };
 use gpui_renderer_wgpu::CompositorGpuHint;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -839,18 +838,6 @@ pub(crate) struct ExternalDrag {
     /// Whether the pointer has left the window since, as it does when the compositor takes it for
     /// the drag.
     pointer_left: bool,
-}
-
-fn file_uri_list(paths: &FileDragPaths) -> String {
-    paths
-        .entries()
-        .iter()
-        .filter_map(|(path, _)| Url::from_file_path(path).ok())
-        .fold(String::new(), |mut list, url| {
-            list.push_str(url.as_str());
-            list.push_str("\r\n");
-            list
-        })
 }
 
 /// The mouse buttons held down, in the order they were pressed.
@@ -4592,8 +4579,8 @@ pub(super) mod test_client;
 #[cfg(test)]
 mod tests {
     use gpui::{
-        App, Empty, FrameRequestSource, InputHandler, PlatformInputHandler, TestAppContext,
-        UTF16Selection, Window,
+        App, Empty, FileDragPaths, FrameRequestSource, InputHandler, PlatformInputHandler,
+        TestAppContext, UTF16Selection, Window,
     };
     use std::{
         cell::Cell,

@@ -6,13 +6,15 @@ use futures::{
     channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
 };
 use gpui::{
-    App, AppContext as _, Application, AsyncApp, Bounds, Context, Decorations, DevicePixels,
-    InteractiveElement as _, IntoElement, MouseButton, Render, Styled as _, Tiling, Window,
+    App, AppContext as _, Application, AsyncApp, Bounds, Context, Decorations, DevicePixels, Empty,
+    ExternalDragPayload, ExternalPaths, FileDragPaths, InteractiveElement as _, IntoElement,
+    MouseButton, Render, StatefulInteractiveElement as _, Styled as _, Tiling, Window,
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
     WindowOptions, div, point, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
+    path::PathBuf,
     sync::{Mutex, PoisonError, mpsc},
     time::Duration,
 };
@@ -311,6 +313,92 @@ fn isolated_display_drags_windows_only_while_a_button_is_pressed() {
             assert_eq!(drag(cx), 0);
         },
     );
+}
+
+/// A window full of one file to drag, which also takes files.
+struct FileShelf {
+    file: PathBuf,
+    dropped: UnboundedSender<(&'static str, PathBuf)>,
+}
+
+impl Render for FileShelf {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (files, values) = (self.dropped.clone(), self.dropped.clone());
+        div()
+            .id("file")
+            .size_full()
+            .on_drag(self.file.clone(), |_, _, _, cx| cx.new(|_| Empty))
+            .external_drag_payload(|file: &PathBuf, _, _| {
+                let files = FileDragPaths::new([(file.clone(), false)]);
+                Some(ExternalDragPayload::Files(files))
+            })
+            .on_drop(move |file: &PathBuf, _, _| {
+                values.unbounded_send(("value", file.clone())).unwrap();
+            })
+            .on_drop(move |paths: &ExternalPaths, _, _| {
+                let file = paths.paths()[0].clone();
+                files.unbounded_send(("file", file)).unwrap();
+            })
+    }
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_an_element_is_dragged_out_as_a_file() {
+    let _display = DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+    async fn pointer(arguments: &[&str]) {
+        let status = Command::new("xdotool").args(arguments).status().await;
+        assert!(status.unwrap().success());
+    }
+
+    run(WindowManager::connect(), async |_, _, _, cx| {
+        let (dropped, mut drops) = unbounded();
+        let mut shelves = Vec::new();
+        for left in [500., 700.] {
+            let bounds = Bounds::new(point(px(left), px(400.)), size(px(100.), px(100.)));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                kind: WindowKind::PopUp,
+                ..Default::default()
+            };
+            let (file, dropped) = (PathBuf::from("/tmp/a b.txt"), dropped.clone());
+            let shelf = cx
+                .open_window(options, |_, cx| cx.new(|_| FileShelf { file, dropped }))
+                .await
+                .unwrap();
+            shelves.push(shelf);
+        }
+        let file = PathBuf::from("/tmp/a b.txt");
+        let is_dragged = |cx: &mut AsyncApp| cx.update(|cx| cx.has_active_drag());
+
+        // The second window gets the file, and the first one its own value, also after a detour.
+        for (path, drop) in [
+            (&["650", "750"][..], "file"),
+            (&["650", "750", "650", "550"], "value"),
+        ] {
+            pointer(&["mousemove", "550", "450", "mousedown", "1"]).await;
+            // The element can be drawn anew only after the last drag, and a move before that
+            // starts nothing. A person keeps moving, so does the test.
+            for x in ["560", "561"].into_iter().cycle() {
+                pointer(&["mousemove", x, "460"]).await;
+                if is_dragged(cx) {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+            }
+            for x in path {
+                let is_over_window = *x != "650";
+                pointer(&["mousemove", x, "450"]).await;
+                wait_until(cx, |cx| is_dragged(cx) == is_over_window).await;
+            }
+            pointer(&["mouseup", "1"]).await;
+            assert_eq!(drops.next().await, Some((drop, file.clone())));
+            wait_until(cx, |cx| !is_dragged(cx)).await;
+        }
+        assert!(drops.try_recv().is_err());
+    });
 }
 
 #[test]

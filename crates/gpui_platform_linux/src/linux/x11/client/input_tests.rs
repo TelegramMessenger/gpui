@@ -8,18 +8,18 @@ use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use std::{any::Any, cell::Cell, process::Command};
 
 /// A client without an app, so a test decides when it handles its events.
-struct Display {
+pub(super) struct Display {
     event_loop: calloop::EventLoop<'static, ()>,
-    client: X11Connection,
+    pub(super) client: X11Connection,
     _receivers: Box<dyn Any>,
 }
 
-struct TestWindow {
-    window: Box<dyn PlatformWindow>,
-    id: xproto::Window,
+pub(super) struct TestWindow {
+    pub(super) window: Box<dyn PlatformWindow>,
+    pub(super) id: xproto::Window,
     is_hovered: Rc<Cell<bool>>,
     /// The input that the window got, oldest first.
-    input: Rc<RefCell<Vec<PlatformInput>>>,
+    pub(super) input: Rc<RefCell<Vec<PlatformInput>>>,
 }
 
 impl TestWindow {
@@ -57,7 +57,7 @@ impl TestWindow {
 }
 
 impl Display {
-    fn connect() -> Self {
+    pub(super) fn connect() -> Self {
         assert_eq!(
             std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap(),
             std::env::var("DISPLAY").unwrap()
@@ -78,7 +78,7 @@ impl Display {
     }
 
     /// Shows a window at the top left of the screen.
-    fn open_window(&mut self, id: u64) -> TestWindow {
+    pub(super) fn open_window(&mut self, id: u64) -> TestWindow {
         self.open_window_of_kind(id, WindowKind::Normal)
     }
 
@@ -132,7 +132,7 @@ impl Display {
     }
 
     /// Handles events until `done`, for five seconds at most.
-    fn wait_until(&mut self, what: &str, done: impl Fn() -> bool) {
+    pub(super) fn wait_until(&mut self, what: &str, done: impl Fn() -> bool) {
         let xcb_connection = self.client.0.0.borrow().xcb_connection.clone();
         for _ in 0..500 {
             // Events that were read along with a reply don't wake the event loop.
@@ -146,13 +146,22 @@ impl Display {
         }
         panic!("timed out waiting until {what}");
     }
+
+    /// Handles the events that are there, and waits a moment for more.
+    pub(super) fn handle_events(&mut self) {
+        let xcb_connection = self.client.0.0.borrow().xcb_connection.clone();
+        self.client.process_x11_events(&xcb_connection).unwrap();
+        self.event_loop
+            .dispatch(Some(Duration::from_millis(10)), &mut ())
+            .unwrap();
+    }
 }
 
 #[expect(
     clippy::disallowed_methods,
     reason = "the test has nothing else to do while xdotool runs"
 )]
-fn xdotool(args: &[&str]) {
+pub(super) fn xdotool(args: &[&str]) {
     let status = Command::new("xdotool").args(args).status().unwrap();
     assert!(status.success());
 }

@@ -44,8 +44,8 @@ use gpui::{
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{
-    BackgroundExecutor, Modifiers, MouseButton, Pixels, PlatformInput, Point, TouchPhase, WindowId,
-    px,
+    BackgroundExecutor, FileDropEvent, Modifiers, MouseButton, Pixels, PlatformInput, Point,
+    TouchPhase, WindowId, px,
 };
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -1629,6 +1629,11 @@ impl PressedButtons {
                 self.0.retain(|button| *button != event.button);
                 self.0.len() < pressed
             }
+            // The release of a button that drags files out of the window doesn't reach it.
+            PlatformInput::FileDrop(FileDropEvent::Ended) => {
+                self.0.retain(|button| *button != MouseButton::Left);
+                false
+            }
             _ => false,
         }
     }
@@ -1931,6 +1936,20 @@ pub(super) fn read_fd_with_timeout(
             Err(err) => return Err(err.into()),
         }
     }
+}
+
+/// The `text/uri-list` of files that are dragged out of a window.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn file_uri_list(paths: &gpui::FileDragPaths) -> String {
+    paths
+        .entries()
+        .iter()
+        .filter_map(|(path, _)| Url::from_file_path(path).ok())
+        .fold(String::new(), |mut list, url| {
+            list.push_str(url.as_str());
+            list.push_str("\r\n");
+            list
+        })
 }
 
 /// The paths of the local files that a `text/uri-list` names.
@@ -2561,6 +2580,31 @@ mod tests {
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
     use gpui::{Point, px};
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn a_drag_of_files_takes_the_release_of_its_button() {
+        let [left, right] = [MouseButton::Left, MouseButton::Right];
+        let mut pressed = PressedButtons::default();
+        for button in [left, right] {
+            let down = gpui::MouseDownEvent {
+                button,
+                ..Default::default()
+            };
+            pressed.follow(&PlatformInput::MouseDown(down), false);
+        }
+        pressed.follow(&PlatformInput::FileDrop(FileDropEvent::Ended), false);
+        // A dialog blocks the window now, and only the right button went down in it.
+        let mut is_released = |button| {
+            let up = gpui::MouseUpEvent {
+                button,
+                ..Default::default()
+            };
+            pressed.follow(&PlatformInput::MouseUp(up), true)
+        };
+        assert!(!is_released(left));
+        assert!(is_released(right));
+    }
 
     #[test]
     fn an_appimage_restarts_as_the_image() {
