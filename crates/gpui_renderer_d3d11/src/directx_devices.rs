@@ -22,6 +22,9 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 
+#[cfg(test)]
+mod minimized_window_tests;
+
 pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
     (0..5)
         .map(|i| {

@@ -135,6 +135,7 @@ pub struct D3D11Renderer {
     target: RenderTargetKind,
     pub(super) atlas: Rc<DirectXAtlas>,
     resources: Option<DirectXResources>,
+    window_buffers_released: bool,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
@@ -453,6 +454,7 @@ impl D3D11Renderer {
             holds_frame: false,
             devices: Some(devices),
             resources: Some(resources),
+            window_buffers_released: false,
             globals,
             pipelines,
             direct_composition,
@@ -752,27 +754,40 @@ impl D3D11Renderer {
         let max_dimension = max_texture_dimension(&devices.device);
         self.width = self.width.min(max_dimension);
         self.height = self.height.min(max_dimension);
-        let resources = DirectXResources::new(&devices, self.width, self.height, target)
-            .context("Creating DirectX resources")?;
+        let resources = if self.window_buffers_released {
+            None
+        } else {
+            Some(
+                DirectXResources::new(&devices, self.width, self.height, target)
+                    .context("Creating DirectX resources")?,
+            )
+        };
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectXRenderPipelines")?;
 
-        let direct_composition = create_direct_composition(&devices, &resources, target)?;
+        let direct_composition = if let Some(resources) = &resources {
+            create_direct_composition(&devices, resources, target)?
+        } else {
+            None
+        };
 
         self.atlas
             .handle_device_lost(&devices.device, &devices.device_context);
 
-        unsafe {
-            devices.device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
-                resources.depth_stencil_view.as_ref(),
-            );
+        if let Some(resources) = &resources {
+            // SAFETY: The immediate context and both views use the recovered device.
+            unsafe {
+                devices.device_context.OMSetRenderTargets(
+                    Some(slice::from_ref(&resources.render_target_view)),
+                    resources.depth_stencil_view.as_ref(),
+                );
+            }
         }
         self.effects.recreate(&devices.device);
         self.devices = Some(devices);
-        self.resources = Some(resources);
+        self.resources = resources;
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
@@ -788,7 +803,7 @@ impl D3D11Renderer {
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
         self.holds_frame = false;
-        if self.skip_draws {
+        if self.skip_draws || self.resources.is_none() {
             // skip drawing this frame, we just recovered from a device lost event
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
@@ -1295,6 +1310,33 @@ impl D3D11Renderer {
         )
     }
 
+    /// Returns the swap chain and depth buffer of a minimized window to the GPU.
+    pub fn release_window_buffers(&mut self) -> Result<()> {
+        if self.window_buffers_released || !matches!(self.target, RenderTargetKind::Window { .. }) {
+            return Ok(());
+        }
+        if let Some(composition) = &self.direct_composition {
+            composition.clear_swap_chain()?;
+        }
+        if let Some(devices) = &self.devices {
+            // SAFETY: The immediate context is alive. Unbind the views and flush
+            // their deferred destruction even when no window presents.
+            unsafe { devices.device_context.OMSetRenderTargets(None, None) };
+            self.resources.take();
+            // SAFETY: The context remains alive after releasing the window buffers.
+            unsafe { devices.device_context.Flush() };
+        }
+        self.window_buffers_released = true;
+        Ok(())
+    }
+
+    /// Recreates the buffers if a minimized window gave them back.
+    pub fn restore_window_buffers(&mut self, new_size: Size<DevicePixels>) {
+        if self.window_buffers_released {
+            self.resize(new_size);
+        }
+    }
+
     /// Resizes the render target, requesting device recovery if the resize fails.
     pub fn resize(&mut self, new_size: Size<DevicePixels>) {
         if let Err(error) = self.try_resize(new_size) {
@@ -1309,7 +1351,7 @@ impl D3D11Renderer {
         let max_dimension = self.atlas.max_texture_dimension().0;
         let width = new_size.width.0.clamp(1, max_dimension) as u32;
         let height = new_size.height.0.clamp(1, max_dimension) as u32;
-        if self.width == width && self.height == height {
+        if self.width == width && self.height == height && !self.window_buffers_released {
             return Ok(());
         }
         self.width = width;
@@ -1318,7 +1360,31 @@ impl D3D11Renderer {
         self.presented = None;
 
         // Clear the render target before resizing
+        // If recreation fails, device recovery should allocate the restored size.
+        let recreate_window_buffers = std::mem::take(&mut self.window_buffers_released);
         let devices = self.devices.as_ref().context("devices missing")?;
+        if recreate_window_buffers {
+            let resources = DirectXResources::new(devices, width, height, self.target)?;
+            if let Some(composition) = &self.direct_composition {
+                let swap_chain = resources
+                    .swap_chain
+                    .as_ref()
+                    .context("Window swap chain missing")?;
+                composition.set_swap_chain(swap_chain)?;
+            } else {
+                self.direct_composition =
+                    create_direct_composition(devices, &resources, self.target)?;
+            }
+            // SAFETY: The views and immediate context belong to the same device.
+            unsafe {
+                devices.device_context.OMSetRenderTargets(
+                    Some(slice::from_ref(&resources.render_target_view)),
+                    resources.depth_stencil_view.as_ref(),
+                );
+            }
+            self.resources = Some(resources);
+            return Ok(());
+        }
         unsafe { devices.device_context.OMSetRenderTargets(None, None) };
         let resources = self.resources.as_mut().context("resources missing")?;
         resources.render_target.take();
@@ -1818,6 +1884,15 @@ impl DirectXRenderPipelines {
 }
 
 impl DirectComposition {
+    fn clear_swap_chain(&self) -> Result<()> {
+        // SAFETY: Both COM objects are live. Null content detaches the swap chain.
+        unsafe {
+            self.comp_visual.SetContent(None::<&windows::core::IUnknown>)?;
+            self.comp_device.Commit()?;
+        }
+        Ok(())
+    }
+
     fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;

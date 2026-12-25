@@ -38,6 +38,7 @@ use crate::window::{
 use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+const MINIMIZED_WINDOW_KEEPS_BUFFERS: std::time::Duration = std::time::Duration::from_secs(30);
 
 // Unlike WM_MOUSEMOVE, non-client moves and both leave messages carry no button
 // flags. Read the thread's button state in the same order as WM_MOUSEMOVE.
@@ -296,6 +297,7 @@ impl WindowsWindowInner {
         // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
+        self.update_minimized_buffer_release(wparam.0 == SIZE_MINIMIZED as usize);
 
         if wparam.0 == SIZE_MINIMIZED as usize {
             if let Some(request_frame) = self.state.callbacks.request_frame.take() {
@@ -327,6 +329,37 @@ impl WindowsWindowInner {
             callback(self.state.content_size(), self.state.scale_factor.get());
             self.state.callbacks.resize.set(Some(callback));
         }
+    }
+
+    fn update_minimized_buffer_release(self: &Rc<Self>, minimized: bool) {
+        let mut pending = self.state.minimized_buffer_release.borrow_mut();
+        if !minimized {
+            pending.take();
+            return;
+        }
+        if pending.is_some() {
+            return;
+        }
+        let weak_window = Rc::downgrade(self);
+        let background = self.resources.executor.background_executor();
+        *pending = Some(self.resources.executor.spawn(async move {
+            background.timer(MINIMIZED_WINDOW_KEEPS_BUFFERS).await;
+            while let Some(window) = weak_window.upgrade() {
+                // SAFETY: This window owns its HWND until it handles WM_DESTROY.
+                if window.destroyed.get() || !unsafe { IsIconic(window.hwnd) }.as_bool() {
+                    return;
+                }
+                if let Some(_draw) = window.resources.draw_coordinator.try_begin_draw()
+                    && let Ok(mut renderer) = window.state.renderer.try_borrow_mut()
+                {
+                    renderer.release_window_buffers().log_err();
+                    return;
+                }
+                // Let a draw on the shared D3D11 context finish first.
+                drop(window);
+                background.timer(std::time::Duration::from_secs(1)).await;
+            }
+        }));
     }
 
     fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {

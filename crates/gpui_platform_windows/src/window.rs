@@ -167,6 +167,7 @@ struct WindowsWindowState {
     background_appearance: Cell<WindowBackgroundAppearance>,
     scale_factor: Cell<f32>,
     restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
+    minimized_buffer_release: RefCell<Option<Task<()>>>,
 
     callbacks: Callbacks,
     frame_signal: Arc<PlatformFrameSignal>,
@@ -293,6 +294,7 @@ impl WindowsWindowState {
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
+            minimized_buffer_release: RefCell::new(None),
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
@@ -416,6 +418,7 @@ impl WindowsWindowState {
         unsafe { GetClientRect(self.hwnd, &mut client) }.log_err()?;
         let size = size(DevicePixels(client.right), DevicePixels(client.bottom));
         self.client_size.set(size);
+        self.renderer.borrow_mut().restore_window_buffers(size);
         Some(size)
     }
 
@@ -604,6 +607,7 @@ impl WindowsWindowInner {
     fn unregister(&self) {
         self.state.pending_external_drag.take();
         self.resources.registry.remove(self.hwnd);
+        self.state.minimized_buffer_release.borrow_mut().take();
     }
 
     /// Whether the window is being presented: shown and not minimized, on a

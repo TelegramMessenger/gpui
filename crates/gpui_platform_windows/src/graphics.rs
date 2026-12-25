@@ -123,6 +123,24 @@ impl GraphicsRenderer {
         }
     }
 
+    pub(crate) fn release_window_buffers(&mut self) -> Result<()> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.release_window_buffers(),
+            #[cfg(test)]
+            Self::Unrendered => Ok(()),
+        }
+    }
+
+    pub(crate) fn restore_window_buffers(&mut self, _size: Size<DevicePixels>) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.restore_window_buffers(_size),
+            #[cfg(test)]
+            Self::Unrendered => {}
+        }
+    }
+
     pub(crate) fn resize(&mut self, _size: Size<DevicePixels>) {
         match *self {
             #[cfg(feature = "d3d11")]
