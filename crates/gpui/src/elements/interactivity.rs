@@ -839,11 +839,7 @@ impl Interactivity {
     ) {
         self.keyboard_mut()
             .key_down_listeners
-            .push(Box::new(move |event, phase, window, cx| {
-                if phase == DispatchPhase::Bubble {
-                    (listener)(event, window, cx)
-                }
-            }));
+            .push(key_listener(DispatchPhase::Bubble, listener));
     }
 
     /// Bind the given callback to key down events during the capture phase.
@@ -856,11 +852,7 @@ impl Interactivity {
     ) {
         self.keyboard_mut()
             .key_down_listeners
-            .push(Box::new(move |event, phase, window, cx| {
-                if phase == DispatchPhase::Capture {
-                    listener(event, window, cx)
-                }
-            }));
+            .push(key_listener(DispatchPhase::Capture, listener));
     }
 
     /// Bind the given callback to key up events during the bubble phase.
@@ -870,11 +862,7 @@ impl Interactivity {
     pub fn on_key_up(&mut self, listener: impl Fn(&KeyUpEvent, &mut Window, &mut App) + 'static) {
         self.keyboard_mut()
             .key_up_listeners
-            .push(Box::new(move |event, phase, window, cx| {
-                if phase == DispatchPhase::Bubble {
-                    listener(event, window, cx)
-                }
-            }));
+            .push(key_listener(DispatchPhase::Bubble, listener));
     }
 
     /// Bind the given callback to key up events during the capture phase.
@@ -887,11 +875,7 @@ impl Interactivity {
     ) {
         self.keyboard_mut()
             .key_up_listeners
-            .push(Box::new(move |event, phase, window, cx| {
-                if phase == DispatchPhase::Capture {
-                    listener(event, window, cx)
-                }
-            }));
+            .push(key_listener(DispatchPhase::Capture, listener));
     }
 
     /// Bind the given callback to modifiers changing events.
@@ -2180,11 +2164,18 @@ pub(crate) struct TooltipBuilder {
     hoverable: bool,
 }
 
-pub(crate) type KeyDownListener =
-    Box<dyn Fn(&KeyDownEvent, DispatchPhase, &mut Window, &mut App) + 'static>;
+type PhasedKeyListener<E> = Box<dyn Fn(&E, DispatchPhase, &mut Window, &mut App) + 'static>;
 
-pub(crate) type KeyUpListener =
-    Box<dyn Fn(&KeyUpEvent, DispatchPhase, &mut Window, &mut App) + 'static>;
+fn key_listener<E>(
+    wanted: DispatchPhase,
+    listener: impl Fn(&E, &mut Window, &mut App) + 'static,
+) -> PhasedKeyListener<E> {
+    Box::new(move |event, phase, window, cx| {
+        if phase == wanted {
+            listener(event, window, cx)
+        }
+    })
+}
 
 pub(crate) type ModifiersChangedListener =
     Box<dyn Fn(&ModifiersChangedEvent, &mut Window, &mut App) + 'static>;
@@ -2239,8 +2230,8 @@ pub(crate) struct AriaProperties {
 #[derive(Default)]
 struct KeyboardInteractivity {
     key_context: Option<KeyContext>,
-    key_down_listeners: Vec<KeyDownListener>,
-    key_up_listeners: Vec<KeyUpListener>,
+    key_down_listeners: Vec<PhasedKeyListener<KeyDownEvent>>,
+    key_up_listeners: Vec<PhasedKeyListener<KeyUpEvent>>,
     modifiers_changed_listeners: Vec<ModifiersChangedListener>,
     action_listeners: Vec<(TypeId, ActionListener)>,
 }
