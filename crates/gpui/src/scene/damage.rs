@@ -724,6 +724,20 @@ fn changed_primitives(
         return;
     }
 
+    if before.len() != after.len()
+        && let Some((removed, inserted)) = shifted_edits(before, after)
+    {
+        for i in removed {
+            add(before[i].region);
+        }
+        for i in inserted {
+            let region = measure(prefix + i);
+            after[i].region = region;
+            add(region);
+        }
+        return;
+    }
+
     // После отсечения одинаковых краёв два одиночных элемента заведомо различаются.
     let mut pairs =
         if before.is_empty() || after.is_empty() || (before.len() == 1 && after.len() == 1) {
@@ -770,6 +784,50 @@ fn replacements(before: &[Painted], after: &mut [Painted]) -> Option<SmallVec<[u
         }
     }
     Some(changes)
+}
+
+type Edits = SmallVec<[usize; 32]>;
+
+fn shifted_edits(before: &[Painted], after: &mut [Painted]) -> Option<(Edits, Edits)> {
+    let count = before.len().min(after.len());
+    let extra = before.len().abs_diff(after.len());
+    let limit = 32.min(count / 16);
+    if count < 32 || extra > limit {
+        return None;
+    }
+    let mut remaining = limit - extra;
+    let mut removed = Edits::new();
+    let mut inserted = Edits::new();
+    let (mut old, mut new) = (0, 0);
+    for i in 0..count {
+        if old == new && before[i].key != after[i].key {
+            let (left, right) = (before.len() - count, after.len() - count);
+            if before[i + left].key == after[i + right].key {
+                removed.extend(i..i + left);
+                inserted.extend(i..i + right);
+                (old, new) = (left, right);
+            }
+        }
+        let last = &before[i + old];
+        let item = &mut after[i + new];
+        if last.key == item.key {
+            item.region = last.region;
+        } else if remaining == 0 {
+            return None;
+        } else {
+            remaining -= 1;
+            removed.push(old + i);
+            inserted.push(new + i);
+        }
+    }
+    removed.extend(old + count..before.len());
+    inserted.extend(new + count..after.len());
+    for &i in &removed {
+        if inserted.iter().any(|&j| before[i].key == after[j].key) {
+            return None;
+        }
+    }
+    Some((removed, inserted))
 }
 
 /// The indices below `count` that aren't in `kept`, which grows.
@@ -1994,6 +2052,47 @@ mod tests {
             let image = test_effects::green_image();
             assert!(!advance(over(&image, 32.0)).is_empty(), "replaced");
         }
+    }
+
+    #[test]
+    fn adding_or_removing_a_glyph_keeps_the_rows_after_it() {
+        let painted = |key| Painted {
+            key,
+            region: region(key as i32, 0, key as i32 + 1, 1),
+        };
+        let row = (0..256).map(painted).collect::<Vec<_>>();
+        let mut longer = row.clone();
+        longer.insert(7, painted(400));
+        longer[231] = painted(401);
+        let check = |before: &[Painted], after: &[Painted], expected: &[i32], indices: &[usize]| {
+            let mut next = after.to_vec();
+            for item in &mut next {
+                item.region = DamageRegion::default();
+            }
+            let mut damaged = Vec::new();
+            let mut measured = Vec::new();
+            changed_primitives(
+                before,
+                &mut next,
+                |i| {
+                    measured.push(i);
+                    after[i].region
+                },
+                |area| damaged.push(area.left),
+            );
+            assert_eq!(damaged, expected);
+            assert_eq!(measured, indices);
+            for (item, expected) in next.iter().zip(after) {
+                assert_eq!(item.region, expected.region);
+            }
+        };
+        check(&row, &longer, &[230, 400, 401], &[7, 231]);
+        check(&longer, &row, &[400, 401, 230], &[230]);
+        longer[3] = painted(402);
+        check(&row, &longer, &[3, 230, 402, 400, 401], &[3, 7, 231]);
+        check(&longer, &row, &[402, 400, 401, 3, 230], &[3, 230]);
+        longer[7] = row[230];
+        assert!(shifted_edits(&row[7..231], &mut longer[7..232]).is_none());
     }
 
     #[test]
