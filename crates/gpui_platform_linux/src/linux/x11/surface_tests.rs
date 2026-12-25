@@ -190,6 +190,31 @@ fn isolated_display_moves_a_window_from_a_lost_gpu_to_a_new_one() {
     assert_eq!(window.first_pixel(), 0xff00_0000);
 }
 
+// On a machine without a GPU, only a software renderer can take over.
+#[test]
+#[ignore = "requires a private X server"]
+fn isolated_display_draws_again_if_no_gpu_comes_back() {
+    let context = GpuContext::default();
+    let window = TestWindow::open(32, 64);
+    let mut renderer =
+        WgpuRenderer::new(context.clone(), &window, config(64, false), None).unwrap();
+    assert!(draw(&mut renderer));
+    let atlas = renderer.sprite_atlas().clone();
+    let errors = context.borrow().as_ref().unwrap().errors().clone();
+    errors.simulate_device_loss();
+
+    let started = Instant::now();
+    while renderer.device_lost() && started.elapsed() < Duration::from_secs(30) {
+        // The error says that it is too early for another attempt, or that there is no GPU.
+        _ = renderer.recover(&window);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!renderer.device_lost());
+    assert!(Rc::ptr_eq(renderer.sprite_atlas(), &atlas));
+    assert!(draw(&mut renderer));
+    assert_eq!(window.first_pixel(), 0xff00_0000);
+}
+
 #[test]
 #[ignore = "requires a private X server"]
 fn isolated_display_draws_again_after_a_lost_surface() {

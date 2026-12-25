@@ -74,14 +74,20 @@ impl Deferred {
             Some(context) => context.errors(),
             None => &self.errors,
         };
-        if !errors.begin_recovery_attempt(Instant::now()) {
+        let now = Instant::now();
+        if !errors.begin_recovery_attempt(now) {
             return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
         }
 
         // A replacement remains private until its surface and renderer are ready.
         // Another window's healthy adapter may not support this display.
         let replacement = GpuContext::default();
-        let mut renderer = WindowRenderer::new_rejecting_software(
+        let create = if errors.recovery_accepts_software(now) {
+            WindowRenderer::new
+        } else {
+            WindowRenderer::new_rejecting_software
+        };
+        let mut renderer = create(
             replacement.clone(),
             window,
             self.surface_config(),

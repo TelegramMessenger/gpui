@@ -1,4 +1,5 @@
 use gpui::{Empty, InputHandler, TextInputStateChange, UTF16Selection, WindowHandle, WindowId};
+use gpui_renderer_wgpu::{GpuContext, WgpuContext, WgpuRenderer};
 
 use super::*;
 use crate::linux::wayland::client::test_client::{RegistryEvent, TestClient};
@@ -732,6 +733,48 @@ fn the_compositor_paces_frames_that_draw_nothing() {
         client.emit(requested[frame - 1][0], wl_callback::EVT_DONE_OPCODE, &[0]);
     }
     assert_eq!(frames.get(), 4);
+}
+
+// Such a frame isn't committed, so the compositor doesn't answer its request for a callback.
+#[test]
+fn a_window_draws_again_after_a_frame_that_lost_the_gpu() {
+    let mut client = TestClient::connect();
+    let window = Rc::new(client.open_window());
+    window.0.state.borrow_mut().presentation = PresentationState::Presented;
+    let frames = Rc::new(Cell::new(0));
+    window.on_request_frame(Box::new({
+        let window = Rc::downgrade(&window);
+        let frames = frames.clone();
+        move |_| {
+            frames.set(frames.get() + 1);
+            let window = window.upgrade().expect("window is alive");
+            window.0.frame_loop.set(FrameLoop::AwaitingCallback);
+            let (gpu, _) = WgpuContext::new_headless().unwrap();
+            gpu.errors().simulate_device_loss();
+            let context = GpuContext::default();
+            context.replace(Some(gpu));
+            let config = WgpuSurfaceConfig {
+                size: size(DevicePixels(800), DevicePixels(600)),
+                transparent: false,
+                preferred_present_mode: None,
+            };
+            let handle = RawWindow {
+                window: std::ptr::null_mut(),
+                display: std::ptr::null_mut(),
+            };
+            let renderer = WgpuRenderer::new(context, &handle, config, None).unwrap();
+            window.borrow_mut().renderer = Some(Renderer::Wgpu(renderer));
+        }
+    }));
+
+    window.0.frame(None, FrameRequestSource::NativeCallback);
+    assert_eq!(frames.get(), 1);
+    let started = Instant::now();
+    while frames.get() == 1 && started.elapsed() < Duration::from_secs(10) {
+        client.dispatch();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(frames.get(), 2);
 }
 
 /// Opens a window whose compositor supports viewports and fractional scales, and returns the

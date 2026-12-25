@@ -52,12 +52,16 @@ impl std::error::Error for IncompatibleSurface {}
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[derive(Default)]
-struct RecoveryDeadline(Option<std::time::Instant>);
+struct RecoveryDeadline {
+    lost_at: Option<std::time::Instant>,
+    next_attempt: Option<std::time::Instant>,
+}
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl RecoveryDeadline {
     fn observe_loss(&mut self, now: std::time::Instant) -> std::time::Instant {
-        *self.0.get_or_insert_with(|| now + Self::DELAY)
+        self.lost_at.get_or_insert(now);
+        *self.next_attempt.get_or_insert_with(|| now + Self::DELAY)
     }
 
     fn begin_attempt(&mut self, now: std::time::Instant) -> bool {
@@ -69,10 +73,18 @@ impl RecoveryDeadline {
     }
 
     fn defer(&mut self, now: std::time::Instant) {
-        self.0 = Some(now + Self::DELAY);
+        self.next_attempt = Some(now + Self::DELAY);
+    }
+
+    fn accepts_software(&self, now: std::time::Instant) -> bool {
+        self.lost_at
+            .is_some_and(|lost_at| now.duration_since(lost_at) >= Self::PATIENCE)
     }
 
     const DELAY: std::time::Duration = std::time::Duration::from_millis(350);
+
+    /// A window stays with the renderer that it recovers with, so a reset GPU gets time to return.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 }
 
 impl DeviceErrorState {
@@ -84,6 +96,12 @@ impl DeviceErrorState {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub(crate) fn defer_recovery(&self, now: std::time::Instant) {
         self.recovery.lock().defer(now);
+    }
+
+    /// Whether the GPU had enough time to come back, so that a software renderer may replace it.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn recovery_accepts_software(&self, now: std::time::Instant) -> bool {
+        self.recovery.lock().accepts_software(now)
     }
 
     fn install(device: &wgpu::Device) -> Arc<Self> {
@@ -245,7 +263,7 @@ impl WgpuContext {
     }
 
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
-    pub(crate) fn new_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+    pub fn new_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         // Creating a device takes tens of milliseconds, and benchmarks create a headless
         // renderer for every window they open, so the process shares one device until it
         // is lost. A static rather than a thread-local: the cached device is never dropped,
@@ -1633,6 +1651,22 @@ mod tests {
         assert!(!second.begin_recovery_attempt(failed + just_before));
         assert!(first.begin_recovery_attempt(failed + delay));
         assert!(!second.begin_recovery_attempt(failed + delay));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn a_software_renderer_only_replaces_a_gpu_that_stays_away() {
+        use std::time::{Duration, Instant};
+
+        let errors = DeviceErrorState::default();
+        let lost = Instant::now();
+        assert!(!errors.recovery_accepts_software(lost));
+        errors.recovery.lock().observe_loss(lost);
+        // Attempts that fail don't start the wait again.
+        errors.defer_recovery(lost + Duration::from_secs(4));
+        let patience = Duration::from_secs(5);
+        assert!(!errors.recovery_accepts_software(lost + patience - Duration::from_nanos(1)));
+        assert!(errors.recovery_accepts_software(lost + patience));
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
