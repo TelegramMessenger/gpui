@@ -2837,71 +2837,77 @@ impl Div for PrecisePixels {
     }
 }
 
-impl Div for Pixels {
-    type Output = f32;
+macro_rules! impl_pixel_arithmetic {
+    ($unit:ty) => {
+        impl Div for $unit {
+            type Output = f32;
 
-    fn div(self, rhs: Self) -> Self::Output {
-        self.0 / rhs.0
-    }
+            fn div(self, rhs: Self) -> Self::Output {
+                self.0 / rhs.0
+            }
+        }
+
+        impl std::ops::DivAssign for $unit {
+            fn div_assign(&mut self, rhs: Self) {
+                *self = Self(self.0 / rhs.0);
+            }
+        }
+
+        impl std::ops::RemAssign for $unit {
+            fn rem_assign(&mut self, rhs: Self) {
+                self.0 %= rhs.0;
+            }
+        }
+
+        impl std::ops::Rem for $unit {
+            type Output = Self;
+
+            fn rem(self, rhs: Self) -> Self {
+                Self(self.0 % rhs.0)
+            }
+        }
+
+        impl Mul<f32> for $unit {
+            type Output = Self;
+
+            fn mul(self, rhs: f32) -> Self {
+                Self(self.0 * rhs)
+            }
+        }
+
+        impl Mul<$unit> for f32 {
+            type Output = $unit;
+
+            fn mul(self, rhs: $unit) -> Self::Output {
+                rhs * self
+            }
+        }
+
+        impl Mul<usize> for $unit {
+            type Output = Self;
+
+            fn mul(self, rhs: usize) -> Self {
+                self * (rhs as f32)
+            }
+        }
+
+        impl Mul<$unit> for usize {
+            type Output = $unit;
+
+            fn mul(self, rhs: $unit) -> $unit {
+                rhs * self
+            }
+        }
+
+        impl MulAssign<f32> for $unit {
+            fn mul_assign(&mut self, rhs: f32) {
+                self.0 *= rhs;
+            }
+        }
+    };
 }
 
-impl std::ops::DivAssign for Pixels {
-    fn div_assign(&mut self, rhs: Self) {
-        *self = Self(self.0 / rhs.0);
-    }
-}
-
-impl std::ops::RemAssign for Pixels {
-    fn rem_assign(&mut self, rhs: Self) {
-        self.0 %= rhs.0;
-    }
-}
-
-impl std::ops::Rem for Pixels {
-    type Output = Self;
-
-    fn rem(self, rhs: Self) -> Self {
-        Self(self.0 % rhs.0)
-    }
-}
-
-impl Mul<f32> for Pixels {
-    type Output = Self;
-
-    fn mul(self, rhs: f32) -> Self {
-        Self(self.0 * rhs)
-    }
-}
-
-impl Mul<Pixels> for f32 {
-    type Output = Pixels;
-
-    fn mul(self, rhs: Pixels) -> Self::Output {
-        rhs * self
-    }
-}
-
-impl Mul<usize> for Pixels {
-    type Output = Self;
-
-    fn mul(self, rhs: usize) -> Self {
-        self * (rhs as f32)
-    }
-}
-
-impl Mul<Pixels> for usize {
-    type Output = Pixels;
-
-    fn mul(self, rhs: Pixels) -> Pixels {
-        rhs * self
-    }
-}
-
-impl MulAssign<f32> for Pixels {
-    fn mul_assign(&mut self, rhs: f32) {
-        self.0 *= rhs;
-    }
-}
+impl_pixel_arithmetic!(Pixels);
 
 impl Display for Pixels {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -3393,71 +3399,7 @@ impl From<f32> for ScaledPixels {
     }
 }
 
-impl Div for ScaledPixels {
-    type Output = f32;
-
-    fn div(self, rhs: Self) -> Self::Output {
-        self.0 / rhs.0
-    }
-}
-
-impl std::ops::DivAssign for ScaledPixels {
-    fn div_assign(&mut self, rhs: Self) {
-        *self = Self(self.0 / rhs.0);
-    }
-}
-
-impl std::ops::RemAssign for ScaledPixels {
-    fn rem_assign(&mut self, rhs: Self) {
-        self.0 %= rhs.0;
-    }
-}
-
-impl std::ops::Rem for ScaledPixels {
-    type Output = Self;
-
-    fn rem(self, rhs: Self) -> Self {
-        Self(self.0 % rhs.0)
-    }
-}
-
-impl Mul<f32> for ScaledPixels {
-    type Output = Self;
-
-    fn mul(self, rhs: f32) -> Self {
-        Self(self.0 * rhs)
-    }
-}
-
-impl Mul<ScaledPixels> for f32 {
-    type Output = ScaledPixels;
-
-    fn mul(self, rhs: ScaledPixels) -> Self::Output {
-        rhs * self
-    }
-}
-
-impl Mul<usize> for ScaledPixels {
-    type Output = Self;
-
-    fn mul(self, rhs: usize) -> Self {
-        self * (rhs as f32)
-    }
-}
-
-impl Mul<ScaledPixels> for usize {
-    type Output = ScaledPixels;
-
-    fn mul(self, rhs: ScaledPixels) -> ScaledPixels {
-        rhs * self
-    }
-}
-
-impl MulAssign<f32> for ScaledPixels {
-    fn mul_assign(&mut self, rhs: f32) {
-        self.0 *= rhs;
-    }
-}
+impl_pixel_arithmetic!(ScaledPixels);
 
 impl std::iter::Sum for ScaledPixels {
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
