@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use objc2::{class, msg_send, rc::Retained};
@@ -9,28 +8,18 @@ use objc2::{class, msg_send, rc::Retained};
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{NSPasteboard, NSPasteboardNameFind, NSPasteboardTypeString};
 use objc2_foundation::{NSArray, NSData, NSString, NSUTF8StringEncoding};
-use objc2_uniform_type_identifiers::UTType;
 use smallvec::SmallVec;
 
 use gpui::{
     ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalContent,
-    ExternalContentKinds, ExternalPaths, Image, ImageFormat,
+    ExternalContentKinds, ExternalPaths, Image, ImageFormat, clipboard_string_from_native,
+    clipboard_text_or_image, first_clipboard_image, joined_clipboard_string,
+    read_preferred_clipboard_image,
 };
-
-const BUILTIN_IMAGE_TYPES: [(ImageFormat, &str); 9] = [
-    (ImageFormat::PNG, "public.png"),
-    (ImageFormat::JPEG, "public.jpeg"),
-    (ImageFormat::WEBP, "org.webmproject.webp"),
-    (ImageFormat::GIF, "com.compuserve.gif"),
-    (ImageFormat::SVG, "public.svg-image"),
-    (ImageFormat::BMP, "com.microsoft.bmp"),
-    (ImageFormat::TIFF, "public.tiff"),
-    (ImageFormat::ICO, "com.microsoft.ico"),
-    (ImageFormat::PNM, "public.pbm"),
-];
-
-const PRIVATE_IMAGE_TYPE_PREFIX: &str = "dev.gpui.image.";
-const TEXT_TYPE: &str = "public.utf8-plain-text";
+use gpui_platform_apple::pasteboard::{
+    BUILTIN_IMAGE_TYPES, METADATA_TYPE, TEXT_HASH_TYPE, TEXT_TYPE, image_format_for_type,
+    pasteboard_type_for_image, verify_metadata,
+};
 
 /// The types of the images and texts that other applications can drag over a window.
 pub(crate) fn dragged_content_types(accepted: ExternalContentKinds) -> Vec<Retained<NSString>> {
@@ -64,8 +53,8 @@ impl Pasteboard {
         // outlive the autorelease pool in which it was created.
         Self {
             inner,
-            text_hash_type: NSString::from_str("dev.gpui.text-hash"),
-            metadata_type: NSString::from_str("dev.gpui.metadata"),
+            text_hash_type: NSString::from_str(TEXT_HASH_TYPE),
+            metadata_type: NSString::from_str(METADATA_TYPE),
         }
     }
 
@@ -131,30 +120,20 @@ impl Pasteboard {
         }
 
         // Next, check for a plain string. An empty one gives way to an image.
-        let text = self.read_string_from_pasteboard();
-        if !matches!(&text, Some(ClipboardEntry::String(text)) if !text.text.is_empty())
-            && let Some(image) = self.read_image(image_preferences)
-        {
-            return Some(image.into());
-        }
-        text.map(|text| ClipboardItem {
-            entries: vec![text],
+        clipboard_text_or_image(self.read_string_from_pasteboard(), || {
+            self.read_image(image_preferences)
         })
     }
 
     fn read_image(&self, preferences: &ClipboardImagePreferences) -> Option<Image> {
         let types = self.inner.types()?;
-        let mut candidates = types
-            .iter()
-            .filter_map(|kind| Some((image_format_for_type(&kind)?, kind)))
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|(format, _kind)| preferences.rank(format));
-        candidates.into_iter().find_map(|(format, kind)| {
-            let bytes = self
-                .data_for_type(&kind)
-                .filter(|bytes| !bytes.is_empty())?;
-            Some(Image::from_bytes(format, bytes))
-        })
+        read_preferred_clipboard_image(
+            types
+                .iter()
+                .filter_map(|kind| Some((image_format_for_type(&kind)?, kind))),
+            preferences,
+            |kind| self.data_for_type(&kind),
+        )
     }
 
     /// The kinds of dragged content that a window accepts.
@@ -250,31 +229,14 @@ impl Pasteboard {
         } else {
             String::from_utf8_lossy_owned(text_bytes)
         };
-        let metadata = self
-            .data_for_type(&self.text_hash_type)
-            .and_then(|hash_bytes| {
-                let hash_bytes = hash_bytes.as_slice().try_into().ok()?;
-                let hash = u64::from_be_bytes(hash_bytes);
-                let metadata = self.data_for_type(&self.metadata_type)?;
-
-                if hash == ClipboardString::text_hash(&text) {
-                    String::from_utf8(metadata).ok()
-                } else {
-                    None
-                }
-            });
-
-        let mut text = text;
-        // The metadata can describe places in the text, so the app gets its own text unchanged.
-        if metadata.is_none() {
-            if text.starts_with('\u{feff}') {
-                text.remove(0);
-            }
-            if text.contains("\r\n") {
-                text = text.replace("\r\n", "\n");
-            }
-        }
-        Some(ClipboardEntry::String(ClipboardString { text, metadata }))
+        let string = clipboard_string_from_native(text, |text| {
+            verify_metadata(
+                text,
+                || self.data_for_type(&self.text_hash_type),
+                || self.data_for_type(&self.metadata_type),
+            )
+        });
+        Some(ClipboardEntry::String(string))
     }
 
     fn data_for_type(&self, kind: &NSString) -> Option<Vec<u8>> {
@@ -283,43 +245,28 @@ impl Pasteboard {
 
     pub(crate) fn write(&self, item: ClipboardItem) {
         let mut filenames = Vec::new();
-        let mut text: Option<ClipboardString> = None;
-        let mut image = None;
-        for entry in item.entries {
-            match entry {
-                ClipboardEntry::ExternalPaths(paths) => {
-                    for path in paths.paths() {
-                        // Never replace the clipboard with a partial list or a different filename.
-                        let Some(path) = path.to_str().filter(|path| valid_filename(path)) else {
-                            return;
-                        };
-                        // Other applications have another current directory.
-                        let Ok(path) = std::path::absolute(path) else {
-                            return;
-                        };
-                        filenames.push(NSString::from_str(&path.to_string_lossy()));
-                    }
-                }
-                ClipboardEntry::String(string) => {
-                    if let Some(combined) = &mut text {
-                        combined.text.push_str(&string.text);
-                        combined.metadata = None;
-                    } else {
-                        text = Some(string);
-                    }
-                }
-                // Images are only supported as standalone clipboard items.
-                ClipboardEntry::Image(entry) => {
-                    image.get_or_insert(entry);
+        for entry in item.entries() {
+            if let ClipboardEntry::ExternalPaths(paths) = entry {
+                for path in paths.paths() {
+                    // Never replace the clipboard with a partial list or a different filename.
+                    let Some(path) = path.to_str().filter(|path| valid_filename(path)) else {
+                        return;
+                    };
+                    // Other applications have another current directory.
+                    let Ok(path) = std::path::absolute(path) else {
+                        return;
+                    };
+                    filenames.push(NSString::from_str(&path.to_string_lossy()));
                 }
             }
         }
+        let text = joined_clipboard_string(&item);
 
         if filenames.is_empty()
             && text.is_none()
-            && let Some(image) = image
+            && let Some(image) = first_clipboard_image(&item)
         {
-            self.write_image(&image);
+            self.write_image(image);
             return;
         }
 
@@ -380,61 +327,15 @@ fn valid_filename(path: &str) -> bool {
     !path.is_empty() && !path.contains('\0')
 }
 
-fn image_format_for_type(kind: &NSString) -> Option<ImageFormat> {
-    let identifier = kind.to_string();
-    for (format, builtin_identifier) in BUILTIN_IMAGE_TYPES {
-        if identifier == builtin_identifier {
-            return Some(format);
-        }
-    }
-
-    if let Some(encoded) = identifier.strip_prefix(PRIVATE_IMAGE_TYPE_PREFIX) {
-        if !encoded.len().is_multiple_of(2) {
-            return None;
-        }
-        let mime = (0..encoded.len())
-            .step_by(2)
-            .map(|index| u8::from_str_radix(encoded.get(index..index + 2)?, 16).ok())
-            .collect::<Option<Vec<_>>>()?;
-        return ImageFormat::from_mime_type(std::str::from_utf8(&mime).ok()?);
-    }
-
-    let kind = UTType::typeWithIdentifier(kind)?;
-    let mime = kind.preferredMIMEType()?.to_string();
-    ImageFormat::from_mime_type(&mime)
-}
-
 fn is_local_file(url: &objc2_foundation::NSURL) -> bool {
     url.host()
         .is_none_or(|host| host.is_empty() || host.to_string().eq_ignore_ascii_case("localhost"))
 }
 
-fn pasteboard_type_for_image(format: &ImageFormat) -> Retained<NSString> {
-    for (builtin_format, identifier) in BUILTIN_IMAGE_TYPES {
-        if format == &builtin_format {
-            return NSString::from_str(identifier);
-        }
-    }
-
-    let mime = format.mime_type();
-    if let Some(kind) = UTType::typeWithMIMEType(&NSString::from_str(mime))
-        && !kind.isDynamic()
-    {
-        let identifier = kind.identifier();
-        if image_format_for_type(&identifier).as_ref() == Some(format) {
-            return identifier;
-        }
-    }
-
-    let mut identifier = String::from(PRIVATE_IMAGE_TYPE_PREFIX);
-    for byte in mime.bytes() {
-        write!(&mut identifier, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    NSString::from_str(&identifier)
-}
-
 #[cfg(test)]
 mod tests {
+    use gpui::ImageFormat;
+    use gpui_platform_apple::pasteboard::PRIVATE_IMAGE_TYPE_PREFIX;
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::NSPasteboardTypePNG;
     use uuid::Uuid;

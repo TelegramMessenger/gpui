@@ -5,12 +5,12 @@ use gpui::{
     Image, ImageFormat, Instant, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollEvent, ScrollSource,
-    TouchEvent, TouchPhase, point, px,
+    TouchEvent, TouchPhase, normalize_clipboard_text, point, px,
 };
 use wasm_bindgen::prelude::*;
 
 use crate::event_translation::{
-    clipboard_text, input_element_repeats_key, input_method_handles_key, is_modifier_only_key,
+    input_element_repeats_key, input_method_handles_key, is_modifier_only_key,
     keystroke_inserts_text, keystroke_modifiers, modifiers_allow_key_char,
     should_defer_keydown_to_ime_mirror, wheel_delta,
 };
@@ -1089,8 +1089,8 @@ impl WebWindowInner {
             let text = clipboard_data
                 .get_data("text/plain")
                 .ok()
-                .filter(|text| !text.is_empty())
-                .map(clipboard_text);
+                .map(normalize_clipboard_text)
+                .filter(|text| !text.is_empty());
 
             // File handles must be collected synchronously: the browser
             // clears `clipboardData`'s item list once this handler returns,

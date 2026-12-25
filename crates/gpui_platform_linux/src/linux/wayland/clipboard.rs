@@ -11,10 +11,12 @@ use uuid::Uuid;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
-use crate::linux::platform::{
-    PIPE_READ_TIMEOUT, clipboard_image, is_utf8_plain_text, read_fd_with_timeout,
+use crate::linux::platform::{PIPE_READ_TIMEOUT, is_utf8_plain_text, read_fd_with_timeout};
+use gpui::{
+    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, Image, ImageFormat,
+    clipboard_text_or_image, first_clipboard_image, normalize_clipboard_line_endings,
+    read_preferred_clipboard_image,
 };
-use gpui::{ClipboardEntry, ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 use gpui_util::ResultExt as _;
 
 /// Text mime types that we'll offer to other programs.
@@ -142,7 +144,7 @@ impl<T: ReceiveData> DataOffer<T> {
 
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
         let bytes = self.read_text_bytes(connection)?;
-        Some(text_item(String::from_utf8(bytes).ok()?))
+        Some(text_entry(String::from_utf8(bytes).ok()?).into())
     }
 
     /// The bytes of the offered text. They are only damaged if no UTF-8 type has better ones.
@@ -180,24 +182,23 @@ impl<T: ReceiveData> DataOffer<T> {
         &self,
         connection: &Connection,
         preferences: &ClipboardImagePreferences,
-    ) -> Option<ClipboardItem> {
-        let mut candidates = self
-            .mime_types
-            .iter()
-            .filter_map(|mime| Some((ImageFormat::from_mime_type(mime)?, mime)))
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|(format, _)| preferences.rank(format));
-        let mut attempted = gpui_util::collections::FxHashSet::default();
-        candidates
-            .into_iter()
-            .filter(|(_, mime)| attempted.insert(*mime))
-            .take(MAX_IMAGE_READ_ATTEMPTS)
-            .find_map(|(format, mime)| {
-                let bytes = self
-                    .read_bytes(connection, mime)
-                    .filter(|bytes| !bytes.is_empty())?;
-                Some(Image::from_bytes(format, bytes).into())
-            })
+    ) -> Option<Image> {
+        let mut seen = gpui_util::collections::FxHashSet::default();
+        let mut attempts = 0;
+        read_preferred_clipboard_image(
+            self.mime_types
+                .iter()
+                .filter(|mime| seen.insert(mime.as_str()))
+                .filter_map(|mime| Some((ImageFormat::from_mime_type(mime)?, mime.as_str()))),
+            preferences,
+            |mime| {
+                if attempts >= MAX_IMAGE_READ_ATTEMPTS {
+                    return None;
+                }
+                attempts += 1;
+                self.read_bytes(connection, mime)
+            },
+        )
     }
 
     /// Reads the text, or an image if there is no text or an empty one. A source that can't
@@ -208,33 +209,31 @@ impl<T: ReceiveData> DataOffer<T> {
         preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
         let (text, damaged_text) = match self.read_text_bytes(connection).map(String::from_utf8) {
-            Some(Ok(text)) => (Some(text_item(text)), None),
+            Some(Ok(text)) => (Some(text_entry(text)), None),
             // A terminal can copy bytes of another encoding. They don't spoil the rest.
             Some(Err(error)) => (
                 None,
-                Some(String::from_utf8_lossy(error.as_bytes()).into_owned()),
+                Some(text_entry(
+                    String::from_utf8_lossy(error.as_bytes()).into_owned(),
+                )),
             ),
             None => (None, None),
         };
-        let has_text = text
-            .iter()
-            .flat_map(ClipboardItem::entries)
-            .any(|entry| matches!(entry, ClipboardEntry::String(text) if !text.text().is_empty()));
-        if has_text {
-            return text;
-        }
         // The caller keeps the result for the next paste, which has to ask a stalled source again.
-        self.read_image(connection, preferences).or_else(|| {
-            text.or_else(|| damaged_text.map(text_item))
-                .filter(|_| !self.stalled.get())
+        let not_stalled = !self.stalled.get();
+        let text = text.filter(|_| not_stalled);
+        clipboard_text_or_image(text, || self.read_image(connection, preferences)).or_else(|| {
+            damaged_text
+                .filter(|_| not_stalled)
+                .map(ClipboardItem::from)
         })
     }
 }
 
 /// Normalizes the text to unix line endings, otherwise copying from eg: firefox inserts a lot of
 /// blank lines, and that is super annoying.
-fn text_item(text: String) -> ClipboardItem {
-    ClipboardItem::new_string(text.replace("\r\n", "\n"))
+fn text_entry(text: String) -> ClipboardEntry {
+    ClipboardEntry::String(ClipboardString::new(normalize_clipboard_line_endings(text)))
 }
 
 /// Tracks a newly announced offer. Returns the oldest one when there are more than two,
@@ -350,7 +349,7 @@ impl Clipboard {
 
     /// The mime types to offer for `item`: its image's, then text.
     pub(super) fn mime_types(item: &ClipboardItem) -> impl Iterator<Item = String> + use<> {
-        let image = clipboard_image(item).map(|image| image.format.mime_type().to_owned());
+        let image = first_clipboard_image(item).map(|image| image.format.mime_type().to_owned());
         // ClipboardItem::text joins all strings and paths. Until a client asks
         // for the data, it is enough to know that some text is not empty.
         let has_text = item.entries().iter().any(|entry| match entry {
@@ -465,7 +464,7 @@ impl Clipboard {
         let Some(contents) = self.source_contents(source) else {
             return;
         };
-        if let Some(image) = clipboard_image(contents)
+        if let Some(image) = first_clipboard_image(contents)
             && image.format.mime_type() == mime_type
         {
             self.send_bytes(fd, image.bytes.clone());
@@ -938,7 +937,7 @@ mod tests {
         let preferences = ClipboardImagePreferences::new(&[jxl]);
         assert_eq!(
             offer.read_image(&connection, &preferences),
-            Some(Image::from_bytes(ImageFormat::PNG, b"png".to_vec()).into())
+            Some(Image::from_bytes(ImageFormat::PNG, b"png".to_vec()))
         );
     }
 

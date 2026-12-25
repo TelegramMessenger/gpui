@@ -40,6 +40,7 @@ mod asset_cache;
 mod assets;
 mod atlas;
 mod buffer_retention;
+mod clipboard;
 mod color;
 mod easing;
 mod effect;
@@ -186,6 +187,12 @@ pub use atlas::{
 };
 #[doc(hidden)]
 pub use buffer_retention::{BufferRetention, MAX_IDLE_BUFFER_BYTES, SHRINK_FRAMES};
+#[doc(hidden)]
+pub use clipboard::{
+    clipboard_string_from_native, clipboard_text_or_image, first_clipboard_image,
+    joined_clipboard_string, normalize_clipboard_line_endings, normalize_clipboard_text,
+    read_preferred_clipboard_image,
+};
 pub use color::{
     Background, BackgroundKind, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard,
     green, hsla, linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,

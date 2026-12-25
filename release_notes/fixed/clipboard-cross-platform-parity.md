@@ -1,0 +1,1 @@
+gpui_platform_ios, gpui_platform_linux, gpui_platform_web: Pasting plain text on iOS and the web strips a leading UTF-8 byte order mark and converts CRLF line endings as on desktop platforms, X11 normalizes text copied alongside files, and iOS now honors `ClipboardImagePreferences`, custom image formats, empty-text image fallback, and empty or multi-entry string writes.

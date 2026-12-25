@@ -25,7 +25,8 @@ use windows::core::{Owned, PCWSTR};
 
 use gpui::{
     ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalPaths,
-    Image, ImageDecodeLimits, ImageFormat,
+    Image, ImageDecodeLimits, ImageFormat, clipboard_string_from_native, joined_clipboard_string,
+    normalize_clipboard_line_endings,
 };
 
 use crate::platform::shell_path;
@@ -192,7 +193,7 @@ fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
     let mut formats = Vec::new();
     let mut paths = DropFiles::default();
     let mut file_index = None;
-    let mut text = joined_string(item);
+    let mut text = joined_clipboard_string(item);
     for entry in item.entries() {
         match entry {
             ClipboardEntry::String(_) => {
@@ -222,22 +223,6 @@ fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
         formats.push((format, global_bytes(&bytes)?));
     }
     Ok(formats)
-}
-
-/// The clipboard holds one `CF_UNICODETEXT`, so join the strings as macOS does.
-fn joined_string(item: &ClipboardItem) -> Option<ClipboardString> {
-    item.entries()
-        .iter()
-        .filter_map(|entry| match entry {
-            ClipboardEntry::String(string) => Some(string.clone()),
-            ClipboardEntry::Image(_) | ClipboardEntry::ExternalPaths(_) => None,
-        })
-        .reduce(|mut joined, string| {
-            joined.text.push_str(&string.text);
-            // It describes one of the strings, not the whole text.
-            joined.metadata = None;
-            joined
-        })
 }
 
 pub(crate) fn read_from_clipboard(
@@ -413,7 +398,7 @@ pub(crate) fn utf16_text(bytes: &[u8]) -> String {
 
 fn prepare_string(item: &ClipboardString, formats: &mut Vec<(u32, Owned<HGLOBAL>)>) -> Result<()> {
     // CF_UNICODETEXT is null-terminated, so replace embedded NUL characters with spaces.
-    let text = item.text.replace('\0', " ").replace("\r\n", "\n");
+    let text = normalize_clipboard_line_endings(item.text.replace('\0', " "));
     // Windows applications expect CRLF line endings in CF_UNICODETEXT.
     let wide: Vec<u16> = text
         .replace('\n', "\r\n")
@@ -433,13 +418,12 @@ fn prepare_string(item: &ClipboardString, formats: &mut Vec<(u32, Owned<HGLOBAL>
 }
 
 fn read_string() -> Option<ClipboardEntry> {
-    // Normalize to LF so that apps the same line endings on every platform.
-    let mut text = get_clipboard_string(CF_UNICODETEXT.0 as u32)?.replace("\r\n", "\n");
-    let metadata = read_clipboard_metadata(&text);
-    if metadata.is_none() && text.starts_with('\u{feff}') {
-        text.remove(0);
-    }
-    Some(ClipboardEntry::String(ClipboardString { text, metadata }))
+    // Normalize to LF before hashing because Windows stores CF_UNICODETEXT with CRLF.
+    let text = normalize_clipboard_line_endings(get_clipboard_string(CF_UNICODETEXT.0 as u32)?);
+    Some(ClipboardEntry::String(clipboard_string_from_native(
+        text,
+        read_clipboard_metadata,
+    )))
 }
 
 fn read_clipboard_metadata(text: &str) -> Option<String> {

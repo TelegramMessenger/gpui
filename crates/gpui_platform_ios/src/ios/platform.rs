@@ -16,10 +16,10 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor,
-    PathPromptOptions, Platform, PlatformCallbacks, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
-    WindowParams,
+    AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind, CursorStyle,
+    ForegroundExecutor, PathPromptOptions, Platform, PlatformCallbacks, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, Task,
+    ThermalState, WindowAppearance, WindowParams,
 };
 use gpui_platform_apple::{
     AppleActivity, AppleDispatcher, keychain, main_thread_marker,
@@ -53,6 +53,7 @@ pub(crate) struct IosPlatformState {
     power_mode_observer: RefCell<Option<ProcessInfoObserver>>,
     display_observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     display_task: RefCell<Option<Task<()>>>,
+    clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
 }
 
 impl Default for IosPlatform {
@@ -76,6 +77,7 @@ impl IosPlatform {
             power_mode_observer: RefCell::new(None),
             display_observers: RefCell::new(Vec::new()),
             display_task: RefCell::new(None),
+            clipboard_image_preferences: RefCell::default(),
         });
         let (sender, mut receiver) = mpsc::unbounded();
         let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
@@ -375,9 +377,16 @@ impl Platform for IosPlatform {
         pasteboard::write(&UIPasteboard::generalPasteboard(), &item);
     }
 
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        self.0.clipboard_image_preferences.replace(preferences);
+    }
+
     fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         let ClipboardKind::Standard = kind;
-        pasteboard::read(&UIPasteboard::generalPasteboard())
+        pasteboard::read(
+            &UIPasteboard::generalPasteboard(),
+            &self.0.clipboard_image_preferences.borrow(),
+        )
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {

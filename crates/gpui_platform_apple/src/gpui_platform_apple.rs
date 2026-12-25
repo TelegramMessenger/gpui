@@ -4,6 +4,7 @@
 mod dispatcher;
 pub mod display_link;
 pub mod keychain;
+pub mod pasteboard;
 pub mod process_info;
 
 #[cfg(feature = "font-kit")]

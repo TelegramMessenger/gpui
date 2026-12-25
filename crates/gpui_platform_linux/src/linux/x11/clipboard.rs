@@ -50,9 +50,12 @@ use x11rb::{
 };
 
 use crate::linux::platform::{
-    CLIPBOARD_MAX_BYTES, TRANSFER_TIME, clipboard_files, clipboard_image, is_utf8_plain_text,
+    CLIPBOARD_MAX_BYTES, TRANSFER_TIME, clipboard_files, is_utf8_plain_text,
 };
-use gpui::{ClipboardImagePreferences, ClipboardItem, ClipboardKind, Image, ImageFormat};
+use gpui::{
+    ClipboardImagePreferences, ClipboardItem, ClipboardKind, Image, ImageFormat,
+    first_clipboard_image, normalize_clipboard_line_endings,
+};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -403,7 +406,7 @@ impl ClipboardData {
         } else {
             String::from_utf8(self.bytes).map_err(|_| Error::ConversionFailure)?
         };
-        Ok(text.replace("\r\n", "\n"))
+        Ok(normalize_clipboard_line_endings(text))
     }
 }
 
@@ -1553,7 +1556,7 @@ impl Clipboard {
             Ok(atom.map_err(into_unknown)?.atom)
         };
         if let ClipboardKind::Standard = selection
-            && let Some(image) = clipboard_image(item)
+            && let Some(image) = first_clipboard_image(item)
         {
             data.push(Arc::new(ClipboardData {
                 bytes: image.bytes.clone(),

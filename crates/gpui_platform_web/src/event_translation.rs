@@ -224,12 +224,6 @@ pub(crate) fn input_element_repeats_key(key: &str) -> bool {
     key == "enter"
 }
 
-/// Text read from the browser's clipboard, with the line endings that GPUI text uses.
-pub(crate) fn clipboard_text(text: String) -> String {
-    // Browsers can hand over the CRLF of the Windows clipboard.
-    text.replace("\r\n", "\n")
-}
-
 /// The CSS `cursor` value for a GPUI cursor style.
 pub(crate) fn css_cursor(style: CursorStyle) -> &'static str {
     match style {
@@ -437,13 +431,6 @@ mod tests {
         assert_eq!(key_char_from_dom_key(key, 68).as_deref(), Some(key));
         assert_eq!(key_char_from_dom_key(key, 229), None);
         assert_eq!(key_char_from_dom_key("Dead", 0), None);
-    }
-
-    #[test]
-    fn clipboard_line_endings_become_line_feeds() {
-        // Windows separates lines with CRLF. A lone CR is part of the text.
-        let text = clipboard_text("first\r\nsecond\nthird\rfourth\r\n".to_string());
-        assert_eq!(text, "first\nsecond\nthird\rfourth\n");
     }
 
     #[test]

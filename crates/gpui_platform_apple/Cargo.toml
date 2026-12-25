@@ -46,6 +46,7 @@ objc2-core-text = { workspace = true, optional = true, features = ["CTParagraphS
 objc2-foundation = { workspace = true, features = ["NSThread", "NSNotification", "NSOperation", "NSProcessInfo", "block2"] }
 objc2-quartz-core = { workspace = true, features = ["CADisplayLink", "objc2-core-foundation"] }
 objc2-security.workspace = true
+objc2-uniform-type-identifiers.workspace = true
 parking_lot.workspace = true
 pathfinder_geometry = { workspace = true, optional = true }
 smallvec.workspace = true

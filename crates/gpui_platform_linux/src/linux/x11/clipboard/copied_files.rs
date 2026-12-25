@@ -41,6 +41,7 @@ impl Inner {
         let paths = paths_from_uri_list(&read(self.atoms.URI_LIST)?)?;
         let text = read(self.atoms.UTF8_STRING)
             .and_then(|text| String::from_utf8(text).ok())
+            .map(normalize_clipboard_line_endings)
             .map(ClipboardItem::new_string);
         Some(copied_files(paths, text))
     }

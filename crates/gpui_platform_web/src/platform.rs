@@ -2,7 +2,7 @@ use crate::CanvasFontFallback;
 use crate::clipboard_image::{ClipboardImageType, read_preferred_image};
 use crate::dispatcher::WebDispatcher;
 use crate::display::WebDisplay;
-use crate::event_translation::{clipboard_text, css_cursor};
+use crate::event_translation::css_cursor;
 use crate::events::EventListenerHandle;
 use crate::http_client::FetchHttpClient;
 use crate::keyboard::WebKeyboardLayout;
@@ -15,7 +15,8 @@ use gpui::{
     ClipboardKind, ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor,
     GestureTuning, PathPromptOptions, Platform, PlatformCallbacks, PlatformDisplay,
     PlatformGestures, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, ScrollPhysics,
-    Task, WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
+    Task, WindowAppearance, WindowKind, WindowParams, normalize_clipboard_text,
+    popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -698,7 +699,7 @@ async fn read_clipboard_item_text(
     let blob = read_clipboard_item_blob(item, type_key).await?;
     let text = wasm_bindgen_futures::JsFuture::from(blob.text()).await?;
     text.as_string()
-        .map(clipboard_text)
+        .map(normalize_clipboard_text)
         .ok_or_else(|| JsValue::from_str("blob text is not a string"))
 }
 
