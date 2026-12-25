@@ -25,7 +25,7 @@ pub(super) struct Thumbnails {
 struct Entry {
     index: usize,
     size: [usize; 2],
-    first_frame: u64,
+    last_frame: u64,
     pixels: Option<Arc<Vec<u32>>>,
 }
 
@@ -101,11 +101,12 @@ impl Tiles<'_> {
             && entry.size == size
         {
             if let Some(pixels) = &entry.pixels {
+                entry.last_frame = thumbnails.frame;
                 return Some(pixels.clone());
             }
             // Several bands of one frame can ask for the same picture during a zoom.
-            if thumbnails.frame.wrapping_sub(entry.first_frame) != 1 {
-                entry.first_frame = thumbnails.frame;
+            if thumbnails.frame.wrapping_sub(entry.last_frame) != 1 {
+                entry.last_frame = thumbnails.frame;
                 return None;
             }
             // Don't scale a whole picture to repair a small part of a frame.
@@ -126,14 +127,21 @@ impl Tiles<'_> {
             thumbnails
                 .retained_bytes
                 .fetch_add(size_of_val(pixels.as_slice()), Ordering::Relaxed);
+            entry.last_frame = thumbnails.frame;
             entry.pixels = Some(pixels.clone());
             return Some(pixels);
+        }
+        if slot
+            .as_ref()
+            .is_some_and(|entry| entry.last_frame == thumbnails.frame)
+        {
+            return None;
         }
         // Wait for a second use. A single video frame or a changing zoom need no copy.
         if let Some(previous) = slot.replace(Entry {
             index,
             size,
-            first_frame: thumbnails.frame,
+            last_frame: thumbnails.frame,
             pixels: None,
         }) && let Some(pixels) = previous.pixels
         {
@@ -205,6 +213,17 @@ mod tests {
             })
         };
 
+        let competing = &[(0, 20), (SLOTS, 40), (1, 30), (1, 25)];
+        frame(competing, &[false, false, false, false])?;
+        assert_eq!(atlas.texture_bytes(texture), source_bytes);
+        for _ in 0..2 {
+            frame(competing, &[true, false, true, false])?;
+            assert_eq!(
+                atlas.texture_bytes(texture),
+                source_bytes + (20 * 20 + 30 * 30) * 4
+            );
+        }
+        frame(&[(0, 25), (1, 25)], &[false, false])?;
         frame(&[(0, 20), (1, 30)], &[false, false])?;
         assert_eq!(atlas.texture_bytes(texture), source_bytes);
         frame(&[(0, 20), (1, 30)], &[true, true])?;
