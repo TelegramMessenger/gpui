@@ -27,6 +27,7 @@ headless-renderer = ["gpui/headless-renderer"]
 
 [dependencies]
 anyhow.workspace = true
+bytemuck.workspace = true
 gpui.workspace = true
 log.workspace = true
 smallvec.workspace = true

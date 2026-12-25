@@ -671,32 +671,33 @@ impl Window {
                     image_id: image.id,
                     frame_index,
                 };
+                let premultiplied = image.is_premultiplied(frame_index);
+                let mut tile = None;
                 if let Some(pixels) = image.shared_pixels(frame_index) {
-                    // The atlas has the tile afterwards, unless it needs a copy of the pixels.
-                    self.sprite_atlas.share_opaque_image(
-                        params,
-                        image.size(frame_index),
-                        pixels,
-                    )?;
+                    let size = image.size(frame_index);
+                    tile = self
+                        .sprite_atlas
+                        .share_image(params, size, pixels, premultiplied)?;
                 }
-                let max_dimension = self.sprite_atlas.max_texture_dimension();
-                let tile = self
-                    .sprite_atlas
-                    .get_or_insert_with(params.into(), &mut || {
-                        let bytes = image
-                            .as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index");
-                        let size = image.size(frame_index);
-                        let premultiplied = image.is_premultiplied(frame_index);
-                        let (size, bytes) =
-                            shrink_to_fit(size, bytes, premultiplied, max_dimension);
-                        let bytes = if premultiplied {
-                            bytes
-                        } else {
-                            premultiply(bytes)
-                        };
-                        Ok(Some((size, bytes)))
-                    })?;
+                if tile.is_none() {
+                    let max_dimension = self.sprite_atlas.max_texture_dimension();
+                    tile = self
+                        .sprite_atlas
+                        .get_or_insert_with(params.into(), &mut || {
+                            let bytes = image
+                                .as_bytes(frame_index)
+                                .expect("It's the caller's job to pass a valid frame index");
+                            let size = image.size(frame_index);
+                            let (size, bytes) =
+                                shrink_to_fit(size, bytes, premultiplied, max_dimension);
+                            let bytes = if premultiplied {
+                                bytes
+                            } else {
+                                premultiply(bytes)
+                            };
+                            Ok(Some((size, bytes)))
+                        })?;
+                }
                 let Some(tile) = tile else {
                     return Ok(None);
                 };
@@ -3188,20 +3189,22 @@ mod tests {
             self.tiles.get_or_insert_with(key, build)
         }
 
-        fn share_opaque_image(
+        fn share_image(
             &self,
             key: crate::RenderImageParams,
             size: crate::Size<DevicePixels>,
             pixels: &Arc<Vec<u8>>,
-        ) -> anyhow::Result<()> {
+            _is_premultiplied: bool,
+        ) -> anyhow::Result<Option<crate::AtlasTile>> {
+            if size.width.0 < 512 {
+                return Ok(None);
+            }
             let key = AtlasKey::from(key);
             if !self.tiles.contains(&key) {
-                self.tiles.get_or_insert_with(key.clone(), &mut || {
-                    Ok(Some((size, Cow::Borrowed(&[]))))
-                })?;
-                self.shared.borrow_mut().push((key, pixels.clone()));
+                self.shared.borrow_mut().push((key.clone(), pixels.clone()));
             }
-            Ok(())
+            self.tiles
+                .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&[])))))
         }
 
         fn remove(&self, key: &AtlasKey) {

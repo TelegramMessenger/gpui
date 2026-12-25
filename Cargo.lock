@@ -2511,6 +2511,7 @@ name = "gpui_renderer_cpu"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "criterion",
  "gpui",
  "gpui_renderer_wgpu",

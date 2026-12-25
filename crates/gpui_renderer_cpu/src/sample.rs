@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::blend::Channels;
 
 /// What a texture is made of.
-pub(crate) trait Texel: Copy + Default {
+pub(crate) trait Texel: Default + bytemuck::Pod {
     /// Mixes two texels. `weight` is that of `other`, out of 256.
     fn mix(self, other: Self, weight: u16) -> Self;
 

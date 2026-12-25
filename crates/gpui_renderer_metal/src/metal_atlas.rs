@@ -204,12 +204,19 @@ impl PlatformAtlas for MetalAtlas {
         self.state.borrow_mut().get_or_insert_with(key, build)
     }
 
-    fn share_opaque_image(
+    fn share_image(
         &self,
         key: RenderImageParams,
         size: Size<DevicePixels>,
         pixels: &Arc<Vec<u8>>,
-    ) -> Result<()> {
+        _is_premultiplied: bool,
+    ) -> Result<Option<AtlasTile>> {
+        /// Smaller images aren't worth a memory mapping of their own.
+        const MIN_SHARED_BYTES: usize = 1024 * 1024;
+
+        if pixels.len() < MIN_SHARED_BYTES {
+            return Ok(None);
+        }
         self.state
             .borrow_mut()
             .insert_image_with(key, |textures| textures.share_opaque_image(size, pixels))
@@ -1537,10 +1544,7 @@ mod tests {
         let AtlasKey::Image(key) = make_image_key(1, 0) else {
             unreachable!()
         };
-        atlas.share_opaque_image(key, size, pixels).unwrap();
-        let tile = atlas
-            .get_or_insert_with(key.into(), &mut || Ok(None))
-            .unwrap()?;
+        let tile = atlas.share_image(key, size, pixels, false).unwrap()?;
         assert_eq!(tile.bounds.size, size);
         atlas.metal_texture(tile.texture_id)
     }
@@ -1630,6 +1634,8 @@ mod tests {
         assert!(share(&create_atlas(), aligned, &Arc::new(translucent)).is_none());
         let small = size(DevicePixels(512), DevicePixels(512));
         assert!(share(&create_atlas(), small, &opaque_pixels(small)).is_none());
+        let below_limit = size(DevicePixels(1024), DevicePixels(255));
+        assert!(share(&create_atlas(), below_limit, &opaque_pixels(below_limit)).is_none());
 
         // GPUs with memory of their own.
         let device = MTLCreateSystemDefaultDevice().unwrap();

@@ -4,7 +4,7 @@
 //! of edges and texture positions this crate follows. Other drivers round in their own way, so
 //! nothing is compared with them.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use anyhow::{Context as _, Result};
 #[cfg(gpui_corner_curve)]
@@ -665,6 +665,55 @@ fn primitives_of_all_kinds_look_the_same_in_bands() -> Result<()> {
             pixels
         });
         assert!(whole == bands, "scene {seed} has other pixels in bands");
+    }
+    Ok(())
+}
+
+/// Images that are cropped, resized, rounded, gray or translucent. The app has dropped the shared
+/// ones before they are drawn.
+#[test]
+fn images_look_the_same_when_they_are_drawn_from_their_own_pixels() -> Result<()> {
+    let [mut copied, mut shared] = [CpuRenderer::default(), CpuRenderer::default()];
+    let copies = insert_tiles(&**copied.sprite_atlas())?;
+    let atlas = shared.sprite_atlas().clone();
+    let mut owners = Vec::new();
+    for (id, &(kind, width, height)) in TILES.iter().enumerate() {
+        if matches!(kind, TileKind::Opaque | TileKind::Translucent) {
+            let params = RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            };
+            let size = size(DevicePixels(width), DevicePixels(height));
+            let pixels = Arc::new(texels(kind, width, height));
+            let is_premultiplied = kind == TileKind::Translucent;
+            atlas
+                .share_image(params, size, &pixels, is_premultiplied)?
+                .context("the pixels were not shared")?;
+            owners.push(Arc::downgrade(&pixels));
+        }
+    }
+    let originals = insert_tiles(&*atlas)?;
+    assert!(owners.iter().all(|pixels| pixels.strong_count() == 1));
+
+    for seed in 1..=SCENES {
+        let draw = |renderer: &mut CpuRenderer, tiles: &[AtlasTile]| {
+            let mut random = Random::new(seed);
+            let scale = random.pick(&[1.0, 1.25, 2.0]);
+            let mut scene = Scene::default();
+            for _ in 0..20 {
+                scene.insert_primitive(image(&mut random, scale, tiles));
+            }
+            scene.finish();
+            let mut pixels = vec![0xff80_8080; (SIDE * SIDE) as usize];
+            renderer.draw(
+                &scene,
+                Canvas::new(&mut pixels, SIDE as usize, SIDE as usize),
+                1,
+            );
+            pixels
+        };
+        let expected = draw(&mut copied, &copies);
+        assert!(draw(&mut shared, &originals) == expected, "scene {seed}");
     }
     Ok(())
 }

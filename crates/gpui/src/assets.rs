@@ -382,16 +382,12 @@ impl RenderImage {
         }
     }
 
-    /// The pixels of a large frame, which an atlas may be able to draw from without a copy.
+    /// The pixels of a frame, which an atlas may be able to draw from without a copy.
     pub(crate) fn shared_pixels(&self, frame_index: usize) -> Option<&Arc<Vec<u8>>> {
-        /// Smaller images aren't worth a memory mapping of their own.
-        const MIN_SHARED_BYTES: usize = 1024 * 1024;
-
-        let ImageData::Frames(frames) = &self.data else {
-            return None;
-        };
-        let pixels = &frames.get(frame_index)?.image.pixels;
-        (pixels.len() >= MIN_SHARED_BYTES).then_some(pixels)
+        match &self.data {
+            ImageData::Frames(frames) => Some(&frames.get(frame_index)?.image.pixels),
+            ImageData::Svg { .. } => None,
+        }
     }
 
     fn frame_size(&self, frame_index: usize) -> Option<Size<DevicePixels>> {
@@ -480,20 +476,17 @@ mod tests {
     }
 
     #[test]
-    fn only_large_frames_are_shared_and_taking_them_leaves_the_shared_pixels() -> Result<()> {
-        let small = RenderImage::for_test(1, 511, 512);
-        assert!(small.shared_pixels(0).is_none());
-
+    fn taking_the_pixels_of_a_frame_leaves_the_shared_ones() -> Result<()> {
         let image = BgraImage::from_bgra(512, 512, vec![7; 512 * 512 * 4])?;
-        let large = RenderImage::from_frames([ImageFrame {
+        let render_image = RenderImage::from_frames([ImageFrame {
             image: image.clone(),
             delay: Duration::ZERO,
         }]);
-        assert!(large.shared_pixels(1).is_none());
-        let shared = large.shared_pixels(0).context("not shared")?.clone();
+        assert!(render_image.shared_pixels(1).is_none());
+        let shared = render_image.shared_pixels(0).context("not shared")?.clone();
         assert_eq!(
             shared.as_ptr(),
-            large.as_bytes(0).context("no frame")?.as_ptr()
+            render_image.as_bytes(0).context("no frame")?.as_ptr()
         );
 
         let mut taken = image.into_bytes();

@@ -1,16 +1,16 @@
-use std::{borrow::Cow, cell::RefCell, mem};
+use std::{borrow::Cow, cell::RefCell, mem, ops::Deref, sync::Arc};
 
 use anyhow::{Result, ensure};
 use gpui::{
     AtlasBackend, AtlasEntry, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId,
-    AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, RenderSvgParams, Size,
-    SvgAlphaMask, TileId, point,
+    AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, RenderImageParams,
+    RenderSvgParams, Size, SvgAlphaMask, TileId, point,
 };
 
 #[cfg(gpui_frame_damage)]
 use gpui::AtlasChanges;
 
-use crate::sample::{Texel, Tile};
+use crate::sample::{BLOCK, Texel, Tile};
 
 mod thumbnails;
 
@@ -31,6 +31,9 @@ fn is_large_image(kind: AtlasTextureKind, is_image: bool, size: Size<DevicePixel
 }
 
 /// Glyphs and images in ordinary memory, each in an allocation of its own.
+///
+/// Images are drawn from the pixels that the app decoded, unless their colors have to be multiplied
+/// by their alpha first.
 ///
 /// Sprites are drawn one after another, so nothing is gained by packing them into pages. To the
 /// outside, all tiles of a kind are in the same texture, as if that were endless. Scenes sort the
@@ -78,15 +81,19 @@ impl SpareTile {
 
 impl Textures {
     fn spare_polychrome(&mut self, tile: StoredTile<u32>) {
+        // Shared pixels belong to an image, so nothing can be written over them.
+        let Texels::Owned(texels) = tile.texels else {
+            return;
+        };
         let spare_bytes: usize = self.spare_polychrome.iter().map(SpareTile::byte_size).sum();
-        let bytes = size_of_val(tile.texels.as_slice());
+        let bytes = size_of_val(texels.as_slice());
         if self.spare_polychrome.len() < MAX_SPARE_TEXTURES
             && spare_bytes.saturating_add(bytes) <= MAX_SPARE_TEXTURE_BYTES
         {
             self.spare_polychrome.push(SpareTile {
                 width: tile.width,
                 height: tile.height,
-                texels: tile.texels,
+                texels,
             });
         }
     }
@@ -117,9 +124,27 @@ struct TileList<T> {
     bytes: usize,
 }
 
-struct StoredTile<T> {
+enum Texels<T> {
     /// Padded like those of a [`Tile`].
-    texels: Vec<T>,
+    Owned(Vec<T>),
+    /// The pixels of an image itself, without padding. They were checked to be readable as texels,
+    /// and stay where they are and as they are while they are shared.
+    Shared(Arc<Vec<u8>>),
+}
+
+impl<T: Texel> Deref for Texels<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::Owned(texels) => texels,
+            Self::Shared(pixels) => bytemuck::cast_slice(pixels),
+        }
+    }
+}
+
+struct StoredTile<T> {
+    texels: Texels<T>,
     stride: usize,
     width: usize,
     height: usize,
@@ -150,7 +175,7 @@ impl<T: Texel> StoredTile<T> {
         });
         Self {
             stride: tile.stride,
-            texels,
+            texels: Texels::Owned(texels),
             width,
             height,
             is_opaque: false,
@@ -175,12 +200,30 @@ impl StoredTile<u32> {
         });
         Self {
             stride: tile.stride,
-            texels,
+            texels: Texels::Owned(texels),
             width,
             height,
             is_opaque: false,
             is_large_image: false,
         }
+    }
+
+    /// Draws an image from `pixels` themselves, if they can be read as texels where they are.
+    fn share(width: usize, height: usize, pixels: &Arc<Vec<u8>>) -> Option<Self> {
+        let texels = bytemuck::try_cast_slice::<u8, u32>(pixels).ok()?;
+        if cfg!(target_endian = "big") || texels.len() != width.checked_mul(height)? {
+            return None;
+        }
+        let mut tile = Self {
+            texels: Texels::Shared(pixels.clone()),
+            stride: width,
+            width,
+            height,
+            is_opaque: false,
+            is_large_image: false,
+        };
+        tile.is_opaque = tile.has_only_opaque_colors();
+        Some(tile)
     }
 
     /// Joins a whole row before it looks, which the compiler turns into a few wide instructions.
@@ -218,9 +261,9 @@ fn index_of(origin: Point<DevicePixels>) -> usize {
     cell(origin.y) * CELLS_PER_ROW + cell(origin.x)
 }
 
-impl<T> TileList<T> {
+impl<T: Texel> TileList<T> {
     fn insert(&mut self, tile: StoredTile<T>) -> Point<DevicePixels> {
-        self.bytes += size_of_val(tile.texels.as_slice());
+        self.bytes += size_of_val(&*tile.texels);
         let index = match self.free.pop() {
             Some(index) => {
                 self.tiles[index] = Some(tile);
@@ -237,7 +280,7 @@ impl<T> TileList<T> {
     fn remove(&mut self, origin: Point<DevicePixels>) -> Option<StoredTile<T>> {
         let index = index_of(origin);
         let tile = self.tiles.get_mut(index)?.take()?;
-        self.bytes -= size_of_val(tile.texels.as_slice());
+        self.bytes -= size_of_val(&*tile.texels);
         self.free.push(index);
         Some(tile)
     }
@@ -274,7 +317,9 @@ impl<T> TileList<T> {
                 stride: stored.stride,
                 width,
                 height,
-                is_padded: left == 0 && width == stored.width,
+                is_padded: left == 0
+                    && width == stored.width
+                    && stored.stride.is_multiple_of(BLOCK),
             };
             (tile, stored.is_opaque)
         })
@@ -344,6 +389,18 @@ impl PlatformAtlas for CpuAtlas {
         self.state.borrow_mut().get_or_insert_with(key, build)
     }
 
+    fn share_image(
+        &self,
+        key: RenderImageParams,
+        size: Size<DevicePixels>,
+        pixels: &Arc<Vec<u8>>,
+        is_premultiplied: bool,
+    ) -> Result<Option<AtlasTile>> {
+        self.state.borrow_mut().insert_image_with(key, |textures| {
+            Ok(textures.share_image(size, pixels, is_premultiplied))
+        })
+    }
+
     fn get_or_insert_svg_with(
         &self,
         key: RenderSvgParams,
@@ -380,6 +437,46 @@ impl PlatformAtlas for CpuAtlas {
 
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
+    }
+}
+
+impl Textures {
+    fn share_image(
+        &mut self,
+        size: Size<DevicePixels>,
+        pixels: &Arc<Vec<u8>>,
+        is_premultiplied: bool,
+    ) -> Option<AtlasTile> {
+        let (width, height) = (size.width.0, size.height.0);
+        if !(1..=MAX_TEXTURE_SIZE.0).contains(&width) || !(1..=MAX_TEXTURE_SIZE.0).contains(&height)
+        {
+            return None;
+        }
+        let tile = StoredTile::share(width as usize, height as usize, pixels)?;
+        if !tile.is_opaque && !is_premultiplied {
+            return None;
+        }
+        let origin = self.polychrome.insert(tile);
+        Some(self.inserted(AtlasTextureKind::Polychrome, origin, size))
+    }
+
+    /// The tile that was just stored at `origin`.
+    fn inserted(
+        &mut self,
+        kind: AtlasTextureKind,
+        origin: Point<DevicePixels>,
+        size: Size<DevicePixels>,
+    ) -> AtlasTile {
+        let texture_id = AtlasTextureId { index: 0, kind };
+        let bounds = Bounds { origin, size };
+        #[cfg(gpui_frame_damage)]
+        self.changes.add(texture_id, bounds);
+        AtlasTile {
+            texture_id,
+            tile_id: TileId(index_of(origin) as u32),
+            padding: 0,
+            bounds,
+        }
     }
 }
 
@@ -437,16 +534,7 @@ impl AtlasBackend for Textures {
                     }))
             }
         };
-        let texture_id = AtlasTextureId { index: 0, kind };
-        let bounds = Bounds { origin, size };
-        #[cfg(gpui_frame_damage)]
-        self.changes.add(texture_id, bounds);
-        Ok(AtlasTile {
-            texture_id,
-            tile_id: TileId(index_of(origin) as u32),
-            padding: 0,
-            bounds,
-        })
+        Ok(self.inserted(kind, origin, size))
     }
 
     fn remove(&mut self, tile: AtlasTile) {
@@ -486,7 +574,7 @@ impl AtlasBackend for Textures {
 mod tests {
     use super::*;
     use anyhow::Context as _;
-    use gpui::{ImageId, RenderImageParams, size};
+    use gpui::{ImageId, size};
 
     #[test]
     fn a_closed_gallery_leaves_no_places_for_its_images() -> Result<()> {
@@ -538,11 +626,15 @@ mod tests {
         Ok(())
     }
 
-    fn image_key(id: usize) -> AtlasKey {
-        AtlasKey::Image(RenderImageParams {
+    fn image_params(id: usize) -> RenderImageParams {
+        RenderImageParams {
             image_id: ImageId(id),
             frame_index: 0,
-        })
+        }
+    }
+
+    fn image_key(id: usize) -> AtlasKey {
+        AtlasKey::Image(image_params(id))
     }
 
     fn picture(width: usize, height: usize, seed: u8) -> Vec<u8> {
@@ -584,7 +676,7 @@ mod tests {
                     }
                 }
                 let tile = StoredTile {
-                    texels,
+                    texels: Texels::Owned(texels.clone()),
                     stride,
                     width,
                     height,
@@ -601,15 +693,16 @@ mod tests {
                     (width / 2, height / 2),
                 ];
                 for (x, y) in positions {
-                    let mut tile = StoredTile {
-                        texels: tile.texels.clone(),
+                    let mut texels = texels.clone();
+                    texels[y * stride + x] = u32::from_le_bytes([1, 2, 3, 0xfe]);
+                    let tile = StoredTile {
+                        texels: Texels::Owned(texels),
                         stride,
                         width,
                         height,
                         is_opaque: false,
                         is_large_image: false,
                     };
-                    tile.texels[y * stride + x] = u32::from_le_bytes([1, 2, 3, 0xfe]);
                     assert!(
                         !tile.has_only_opaque_colors(),
                         "width {width}, pixel {x},{y}"
@@ -663,7 +756,7 @@ mod tests {
         let stored = state.backend.polychrome.tiles[index]
             .as_ref()
             .expect("the tile is stored");
-        (stored.texels.clone(), stored.stride, stored.is_opaque)
+        (stored.texels.to_vec(), stored.stride, stored.is_opaque)
     }
 
     fn stored_texels_ptr(atlas: &CpuAtlas, tile: &AtlasTile) -> *const u32 {
@@ -674,6 +767,69 @@ mod tests {
             .expect("the tile is stored")
             .texels
             .as_ptr()
+    }
+
+    #[test]
+    fn an_image_is_drawn_from_its_own_pixels() -> Result<()> {
+        for (width, height) in [(1, 1), (7, 5), (64, 48), (513, 3), (800, 600)] {
+            for is_premultiplied in [false, true] {
+                let atlas = CpuAtlas::default();
+                let params = image_params(0);
+                let extent = size(DevicePixels(width as i32), DevicePixels(height as i32));
+                let mut pixels = picture(width, height, 1);
+                if is_premultiplied {
+                    pixels[..4].fill(0x40);
+                }
+                let pixels = Arc::new(pixels);
+                let share = || atlas.share_image(params, extent, &pixels, is_premultiplied);
+                let tile = share()?.context("the pixels were not shared")?;
+                assert_eq!(
+                    stored_texels_ptr(&atlas, &tile).addr(),
+                    pixels.as_ptr().addr()
+                );
+                let (texels, _, is_opaque) = stored_tile(&atlas, &tile);
+                assert_eq!(bytemuck::cast_slice::<u32, u8>(&texels), &pixels[..]);
+                assert_eq!(is_opaque, !is_premultiplied);
+                assert_eq!(share()?, Some(tile));
+                assert_eq!(Arc::strong_count(&pixels), 2);
+
+                // Nothing is written into the pixels of an image, not even once it is gone.
+                atlas.remove(&AtlasKey::Image(params));
+                assert_eq!(Arc::strong_count(&pixels), 1);
+                assert_eq!(spare_count(&atlas), 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_image_whose_colors_have_to_change_is_copied() -> Result<()> {
+        let atlas = CpuAtlas::default();
+        let extent = size(DevicePixels(8), DevicePixels(2));
+        let mut pixels = picture(8, 2, 1);
+        pixels[3] = 0xfe;
+        let pixels = Arc::new(pixels);
+        assert_eq!(
+            atlas.share_image(image_params(0), extent, &pixels, false)?,
+            None
+        );
+        for (width, height) in [(0, 0), (8, 3), (MAX_TEXTURE_SIZE.0 + 1, 1)] {
+            let extent = size(DevicePixels(width), DevicePixels(height));
+            assert_eq!(
+                atlas.share_image(image_params(0), extent, &pixels, true)?,
+                None
+            );
+        }
+        assert_eq!(Arc::strong_count(&pixels), 1);
+
+        // The tile of the copy is found as well.
+        let copy = insert_picture(&atlas, 0, 8, 2, &pixels)?;
+        assert_eq!(
+            atlas.share_image(image_params(0), extent, &pixels, false)?,
+            Some(copy)
+        );
+        assert_eq!(Arc::strong_count(&pixels), 1);
+        Ok(())
     }
 
     #[test]
@@ -702,7 +858,7 @@ mod tests {
         let fresh = StoredTile::new(width, height, second_bytes.as_chunks().0, |bytes| {
             u32::from_le_bytes(*bytes)
         });
-        assert_eq!(second_texels, fresh.texels);
+        assert_eq!(second_texels, *fresh.texels);
         for row in second_texels.chunks_exact(stride) {
             assert!(row[width..].iter().all(|&texel| texel == 0));
         }

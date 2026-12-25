@@ -1251,7 +1251,7 @@ fn replacing_images_before_the_first_draw_preserves_neighbors() -> Result<()> {
     Ok(())
 }
 
-/// Some atlases draw large opaque images from the pixels of the image, without a copy.
+/// Some atlases draw opaque images from the pixels of the image, without a copy.
 #[test]
 fn a_shared_opaque_image_draws_like_a_copy() -> Result<()> {
     let mut renderer = headless_renderer()?;
@@ -1272,10 +1272,15 @@ fn a_shared_opaque_image_draws_like_a_copy() -> Result<()> {
                 image_id: ImageId(id),
                 frame_index: 0,
             };
-            if share {
-                atlas.share_opaque_image(key, size, &pixels)?;
-            }
-            let tile = insert_image(&*atlas, id, size, &pixels)?;
+            let shared = if share {
+                atlas.share_image(key, size, &pixels, false)?
+            } else {
+                None
+            };
+            let tile = match shared {
+                Some(tile) => tile,
+                None => insert_image(&*atlas, id, size, &pixels)?,
+            };
             assert_eq!(tile.bounds.size, size);
             renderer.render_scene_to_image(&sprite_scene(tile, side), device_size(400, 400))
         };
