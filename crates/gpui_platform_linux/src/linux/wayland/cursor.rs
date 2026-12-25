@@ -118,6 +118,19 @@ impl Cursor {
         cursor_icon_names: &[&str],
         scale: i32,
     ) {
+        let surface = self.surface.clone();
+        self.draw_icon(&surface, cursor_icon_names, scale, |x, y| {
+            wl_pointer.set_cursor(serial_id, Some(&surface), x, y)
+        });
+    }
+
+    pub(super) fn draw_icon(
+        &mut self,
+        surface: &WlSurface,
+        cursor_icon_names: &[&str],
+        scale: i32,
+        set_cursor: impl FnOnce(i32, i32),
+    ) {
         self.scale = scale.max(1) as u32;
         self.update_theme_size();
 
@@ -183,18 +196,12 @@ impl Cursor {
             })
             .unwrap_or(1);
 
-        self.surface.set_buffer_scale(scale);
+        surface.set_buffer_scale(scale);
 
-        wl_pointer.set_cursor(
-            serial_id,
-            Some(&self.surface),
-            hot_x as i32 / scale,
-            hot_y as i32 / scale,
-        );
-
-        self.surface.attach(Some(buffer), 0, 0);
-        self.surface.damage(0, 0, width as i32, height as i32);
-        self.surface.commit();
+        set_cursor(hot_x as i32 / scale, hot_y as i32 / scale);
+        surface.attach(Some(buffer), 0, 0);
+        surface.damage(0, 0, width as i32, height as i32);
+        surface.commit();
     }
 }
 

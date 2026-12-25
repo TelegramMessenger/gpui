@@ -133,6 +133,9 @@ const MIN_KEYCODE: u32 = 8;
 const UNKNOWN_KEYBOARD_LAYOUT_NAME: SharedString = SharedString::new_static("unknown");
 const XDG_ACTIVATION_TOKEN_ENV_VAR: &str = "XDG_ACTIVATION_TOKEN";
 
+mod tablet;
+#[cfg(test)]
+mod tablet_tests;
 #[cfg(test)]
 mod touch_tests;
 #[cfg(test)]
@@ -261,6 +264,9 @@ pub(crate) struct Globals {
     pub(super) qh: QueueHandle<WaylandClientStatePtr>,
     pub(super) activation: Option<xdg_activation_v1::XdgActivationV1>,
     pub(super) compositor: wl_compositor::WlCompositor,
+    tablet_manager: Option<
+        wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2,
+    >,
     cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     primary_selection_manager:
@@ -329,6 +335,7 @@ impl Globals {
                     (),
                 )
                 .context("Wayland compositor does not provide a compatible wl_compositor")?,
+            tablet_manager: globals.bind(&qh, 1..=1, ()).ok(),
             cursor_shape_manager: globals.bind(&qh, 1..=1, ()).ok(),
             data_device_manager: globals
                 .bind(
@@ -494,6 +501,7 @@ pub(crate) struct WaylandClientState {
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     // Registry global name of `wl_seat`, until the compositor removes it.
     wl_seat_global: Option<u32>,
+    tablets: tablet::Tablets,
     wl_pointer: Option<wl_pointer::WlPointer>,
     hold_gesture: Option<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
@@ -1465,6 +1473,7 @@ impl WaylandClientState {
         }
         self.wl_seat.release();
         self.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+        self.tablets = tablet::Tablets::new(&self.globals, &self.wl_seat);
         self.wl_seat_global = Some(name);
         (self.data_device, self.primary_selection) =
             self.globals.get_selection_devices(&self.wl_seat);
@@ -1478,19 +1487,21 @@ impl WaylandClientState {
             // No surface to apply the hidden cursor to.
             return;
         };
-        let Some(wl_pointer) = self.wl_pointer.clone() else {
-            // Seat lost its pointer capability; nothing to hide.
+        let serial = self.serial_tracker.get(SerialKind::MouseEnter).as_raw();
+        if let Some(tool) = &self.tablets.active {
+            tool.set_cursor(serial, None, 0, 0);
+        } else if let Some(pointer) = &self.wl_pointer {
+            pointer.set_cursor(serial, None, 0, 0);
+        } else {
             return;
-        };
-        let serial = self.serial_tracker.get(SerialKind::MouseEnter);
-        wl_pointer.set_cursor(serial.as_raw(), None, 0, 0);
+        }
         self.cursor_hidden_window = Some(focused_window);
     }
 
     fn refresh_cursor_after_settings_change(&mut self) {
         if self.cursor_shape_device.is_some()
             || self.cursor_hidden_window.is_some()
-            || self.wl_pointer.is_none()
+            || (self.wl_pointer.is_none() && self.tablets.active.is_none())
         {
             return;
         }
@@ -1510,27 +1521,14 @@ impl WaylandClientState {
             return;
         }
         let style = self.cursor_style.unwrap_or(CursorStyle::Arrow);
-        let Some(focused_window) = self.mouse_focused_window.as_ref() else {
+        if self.mouse_focused_window.is_none() {
             log::warn!(
                 "wayland: no focused surface to restore cursor style {:?} after hide; cursor may stay invisible",
                 style
             );
             return;
         };
-        let serial = self.serial_tracker.get(SerialKind::MouseEnter);
-        if let Some(cursor_shape_device) = &self.cursor_shape_device {
-            cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
-            return;
-        }
-        let Some(wl_pointer) = self.wl_pointer.clone() else {
-            log::warn!(
-                "wayland: no wl_pointer to restore cursor style {:?} after hide; cursor may stay invisible",
-                style
-            );
-            return;
-        };
-        let scale = focused_window.primary_output_scale();
-        self.set_raster_cursor(&wl_pointer, serial.as_raw(), style, scale);
+        WaylandConnection::apply_cursor_style(self, style);
     }
 
     fn set_raster_cursor(
@@ -1558,11 +1556,8 @@ impl WaylandClientState {
             return;
         }
         let scale = window.primary_output_scale();
-        if scale != previous_scale
-            && let Some(pointer) = self.wl_pointer.clone()
-        {
-            let serial = self.serial_tracker.get(SerialKind::MouseEnter);
-            self.set_raster_cursor(&pointer, serial.as_raw(), style, scale);
+        if scale != previous_scale {
+            WaylandConnection::apply_cursor_style(self, style);
         }
     }
 }
@@ -1776,6 +1771,7 @@ impl WaylandConnection {
 
         let state = Rc::new(RefCell::new(WaylandClientState {
             serial_tracker: SerialTracker::new(),
+            tablets: tablet::Tablets::new(&globals, &seat),
             globals,
             renderer_context: RendererContext::new(gpu_context),
             compositor_gpu,
@@ -2210,16 +2206,32 @@ impl WaylandConnection {
         }
 
         let serial = state.serial_tracker.get(SerialKind::MouseEnter);
-        if let Some(cursor_shape_device) = &state.cursor_shape_device {
-            cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
-        } else if let Some(focused_window) = &state.mouse_focused_window {
-            // cursor-shape-v1 isn't supported, set the cursor using a surface.
-            let wl_pointer = state
-                .wl_pointer
-                .clone()
-                .expect("window is focused by pointer");
-            let scale = focused_window.primary_output_scale();
-            state.set_raster_cursor(&wl_pointer, serial.as_raw(), style, scale);
+        if let Some(tool) = state.tablets.active.as_ref() {
+            if let Some(shape) = &state.tablets.shape {
+                shape.set_shape(serial.as_raw(), to_shape(style));
+            } else if let Some(window) = &state.mouse_focused_window {
+                let scale = window.primary_output_scale();
+                state.raster_cursor = Some((style, scale));
+                let surface = state.tablets.surface.get_or_insert_with(|| {
+                    state
+                        .globals
+                        .compositor
+                        .create_surface(&state.globals.qh, ())
+                });
+                state.cursor.draw_icon(
+                    surface,
+                    cursor_style_to_icon_names(style),
+                    scale,
+                    |x, y| tool.set_cursor(serial.as_raw(), Some(surface), x, y),
+                );
+            }
+        } else if let Some(device) = &state.cursor_shape_device {
+            device.set_shape(serial.as_raw(), to_shape(style));
+        } else if let Some(window) = &state.mouse_focused_window
+            && let Some(pointer) = state.wl_pointer.clone()
+        {
+            let scale = window.primary_output_scale();
+            state.set_raster_cursor(&pointer, serial.as_raw(), style, scale);
         }
     }
 
@@ -2527,6 +2539,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 });
                 let seat = state.wl_seat.clone();
                 drop(state);
+                this.remove_tablet_seat();
                 // The compositor sends nothing more to the devices of this seat.
                 let no_devices = wl_seat::Event::Capabilities {
                     capabilities: WEnum::Value(wl_seat::Capability::empty()),
@@ -3743,19 +3756,25 @@ impl WaylandClientStatePtr {
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
-        wl_pointer: &wl_pointer::WlPointer,
+        _: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        this.mouse_event(event);
+    }
+}
+
+impl WaylandClientStatePtr {
+    fn pointer_event(&mut self, event: wl_pointer::Event) {
         if !matches!(
             event,
             wl_pointer::Event::Motion { .. } | wl_pointer::Event::Frame
         ) {
-            this.send_pending_mouse_move();
+            self.send_pending_mouse_move();
         }
-        let client = this.get_client();
+        let client = self.get_client();
         let mut state = client.borrow_mut();
 
         match event {
@@ -3780,13 +3799,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         state.cursor_style = Some(CursorStyle::Arrow);
                     }
                     state.restore_cursor_after_hide();
-                    if let Some(style) = state.cursor_style {
-                        if let Some(cursor_shape_device) = &state.cursor_shape_device {
-                            cursor_shape_device.set_shape(serial, to_shape(style));
-                        } else {
-                            let scale = window.primary_output_scale();
-                            state.set_raster_cursor(wl_pointer, serial, style, scale);
-                        }
+                    if let Some(style) = state
+                        .cursor_style
+                        .or_else(|| state.tablets.active.as_ref().map(|_| CursorStyle::Arrow))
+                    {
+                        WaylandConnection::apply_cursor_style(&mut state, style);
                     }
                     let modifiers = state.modifiers;
                     drop(state);
@@ -3866,26 +3883,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     if window.is_blocked() {
                         let default_style = CursorStyle::Arrow;
                         if state.cursor_style != Some(default_style) {
-                            let serial = state.serial_tracker.get(SerialKind::MouseEnter);
-                            state.cursor_style = Some(default_style);
-
-                            if let Some(cursor_shape_device) = &state.cursor_shape_device {
-                                cursor_shape_device
-                                    .set_shape(serial.as_raw(), to_shape(default_style));
-                            } else {
-                                // cursor-shape-v1 isn't supported, set the cursor using a surface.
-                                let wl_pointer = state
-                                    .wl_pointer
-                                    .clone()
-                                    .expect("window is focused by pointer");
-                                let scale = window.primary_output_scale();
-                                state.set_raster_cursor(
-                                    &wl_pointer,
-                                    serial.as_raw(),
-                                    default_style,
-                                    scale,
-                                );
-                            }
+                            WaylandConnection::apply_cursor_style(&mut state, default_style);
                         }
                     }
                     if state
@@ -3925,7 +3923,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 match button_state {
                     wl_pointer::ButtonState::Pressed => {
                         drop(state);
-                        this.end_composition_on_press();
+                        self.end_composition_on_press();
                         state = client.borrow_mut();
                         state.held_buttons.press(button);
 
