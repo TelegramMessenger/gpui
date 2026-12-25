@@ -15,11 +15,12 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, CornerCurve, Corners, Damage, DamageRegion, DevicePixels, Edges,
-    EffectEntryPoints, EffectShader, FrameDamage, FrameTarget, GpuSpecs, Hsla, MAX_DAMAGE_REGIONS,
-    MonochromeSprite, PaintSurface, PaintedFrame, PaintedPath, PathCurve, PathPaint, PathTile,
-    PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Rgba, Scene, Shadow, Size,
-    SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, BackgroundKind, CornerCurve, Corners, Damage, DamageRegion, DevicePixels,
+    Edges, EffectEntryPoints, EffectShader, FrameDamage, FrameTarget, GpuSpecs, Hsla,
+    MAX_DAMAGE_REGIONS, MonochromeSprite, PaintSurface, PaintedFrame, PaintedPath, PathCurve,
+    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Rgba, Scene,
+    Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -200,10 +201,162 @@ struct DirectXRenderPipelines {
     path_tile_pipeline: PipelineState<PathTile>,
     path_curves: StructuredBuffer<PathCurve>,
     path_paints: StructuredBuffer<PathPaint>,
+    path_paint_scratch: Vec<PathPaint>,
+    path_curve_scratch: Vec<PathCurve>,
+    path_tile_scratch: Vec<PathTile>,
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BoundPipeline {
+    Shadow,
+    Quad,
+    OpaqueQuad,
+    OpaqueGradient,
+    PathTile,
+    Underline,
+    MonochromeSprite,
+    SubpixelSprite,
+    PolychromeSprite,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BoundBuffer {
+    Shadow,
+    Quad,
+    PathTile,
+    Underline,
+    MonochromeSprite,
+    SubpixelSprite,
+    PolychromeSprite,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BlendKind {
+    Alpha,
+    Opaque,
+    Subpixel,
+}
+
+#[derive(Default)]
+struct PassState {
+    pipeline: Option<BoundPipeline>,
+    slot1: Option<BoundBuffer>,
+    blend: Option<BlendKind>,
+    depth_write: Option<bool>,
+    topology_set: bool,
+    viewport_depth: Option<(u32, u32)>,
+    batch_start: Option<u32>,
+    sampler_bound: bool,
+    texture_id: Option<AtlasTextureId>,
+}
+
+impl PassState {
+    fn after_bind_frame() -> Self {
+        Self {
+            viewport_depth: Some((0.0f32.to_bits(), 1.0f32.to_bits())),
+            ..Self::default()
+        }
+    }
+
+    fn set_batch_start(
+        &mut self,
+        device_context: &ID3D11DeviceContext,
+        buffer: &ID3D11Buffer,
+        first_instance: u32,
+    ) -> Result<()> {
+        if self.batch_start != Some(first_instance) {
+            update_batch_start(device_context, buffer, first_instance)?;
+            self.batch_start = Some(first_instance);
+        }
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn bind_pipeline(
+        &mut self,
+        device_context: &ID3D11DeviceContext,
+        pipeline: BoundPipeline,
+        slot1: BoundBuffer,
+        buffer_view: &[Option<ID3D11ShaderResourceView>],
+        topology: D3D_PRIMITIVE_TOPOLOGY,
+        vertex_shader: &ID3D11VertexShader,
+        fragment_shader: &ID3D11PixelShader,
+        blend: BlendKind,
+        blend_state: &ID3D11BlendState,
+        depth_write: bool,
+        depth_stencil_state: &ID3D11DepthStencilState,
+    ) {
+        if self.pipeline == Some(pipeline) {
+            return;
+        }
+        unsafe {
+            if self.slot1 != Some(slot1) {
+                device_context.VSSetShaderResources(1, Some(buffer_view));
+                device_context.PSSetShaderResources(1, Some(buffer_view));
+                self.slot1 = Some(slot1);
+            }
+            if !self.topology_set {
+                device_context.IASetPrimitiveTopology(topology);
+                self.topology_set = true;
+            }
+            device_context.VSSetShader(vertex_shader, None);
+            device_context.PSSetShader(fragment_shader, None);
+            if self.blend != Some(blend) {
+                device_context.OMSetBlendState(blend_state, None, 0xFFFFFFFF);
+                self.blend = Some(blend);
+            }
+            if self.depth_write != Some(depth_write) {
+                device_context.OMSetDepthStencilState(depth_stencil_state, 0);
+                self.depth_write = Some(depth_write);
+            }
+        }
+        self.pipeline = Some(pipeline);
+    }
+
+    fn bind_texture_and_sampler(
+        &mut self,
+        device_context: &ID3D11DeviceContext,
+        texture_id: AtlasTextureId,
+        texture: &[Option<ID3D11ShaderResourceView>],
+        sampler: &[Option<ID3D11SamplerState>],
+    ) {
+        unsafe {
+            if !self.sampler_bound {
+                device_context.PSSetSamplers(0, Some(sampler));
+                self.sampler_bound = true;
+            }
+            if self.texture_id != Some(texture_id) {
+                device_context.VSSetShaderResources(0, Some(texture));
+                device_context.PSSetShaderResources(0, Some(texture));
+                self.texture_id = Some(texture_id);
+            }
+        }
+    }
+
+    fn unbind_texture(&mut self, device_context: &ID3D11DeviceContext) {
+        if self.texture_id.take().is_some() {
+            let unbound = [None];
+            unsafe {
+                device_context.VSSetShaderResources(0, Some(&unbound));
+                device_context.PSSetShaderResources(0, Some(&unbound));
+            }
+        }
+    }
+}
+
+struct PassGuard<'a> {
+    device_context: &'a ID3D11DeviceContext,
+    state: PassState,
+}
+
+impl Drop for PassGuard<'_> {
+    fn drop(&mut self) {
+        self.state.unbind_texture(self.device_context);
+    }
 }
 
 struct DirectXGlobalElements {
@@ -513,10 +666,12 @@ impl D3D11Renderer {
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.upload_scene_buffers(scene)?;
-        self.draw_opaque_quads(&scene.quads, 0..scene.quads.len(), true)?;
+        let mut pass_state = PassState::after_bind_frame();
+        self.draw_opaque_quads(&scene.quads, 0..scene.quads.len(), true, &mut pass_state)?;
         let opaque = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
-        self.draw_quads(0, count)?;
+        let mut pass_state = PassState::after_bind_frame();
+        self.draw_quads(0, count, &mut pass_state)?;
         Ok((opaque, self.read_render_target(raw)?))
     }
 
@@ -531,12 +686,14 @@ impl D3D11Renderer {
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.upload_scene_buffers(scene)?;
-        self.clear_opaque_quads(&scene.quads, 0..count, scale, None)?;
-        self.draw_quads(0, count)?;
+        let mut pass_state = PassState::after_bind_frame();
+        self.clear_opaque_quads(&scene.quads, 0..count, scale, None, &mut pass_state)?;
+        self.draw_quads(0, count, &mut pass_state)?;
         let cleared = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
-        self.draw_opaque_quads(&scene.quads, 0..scene.quads.len(), true)?;
-        self.draw_quads(0, count)?;
+        let mut pass_state = PassState::after_bind_frame();
+        self.draw_opaque_quads(&scene.quads, 0..scene.quads.len(), true, &mut pass_state)?;
+        self.draw_quads(0, count, &mut pass_state)?;
         Ok((cleared, self.read_render_target(raw)?))
     }
 
@@ -974,6 +1131,11 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
+        let mut pass = PassGuard {
+            device_context: &context,
+            state: PassState::after_bind_frame(),
+        };
+
         if !scene.quads.is_empty() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
@@ -981,7 +1143,7 @@ impl D3D11Renderer {
                     HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
                 )
             });
-            self.paint_opaque_quads(&scene.quads, 0..painted, depth_scale, damage)?;
+            self.paint_opaque_quads(&scene.quads, 0..painted, depth_scale, damage, &mut pass.state)?;
         }
 
         let mut quad_cursor: u32 = 0;
@@ -994,17 +1156,19 @@ impl D3D11Renderer {
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_viewport_depth_range(0.0, 1.0)?;
+                self.set_viewport_depth_range(0.0, 1.0, &mut pass.state)?;
             } else {
                 let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_viewport_depth_range(depth, depth)?;
+                self.set_viewport_depth_range(depth, depth, &mut pass.state)?;
             }
 
             match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+                PrimitiveBatch::Shadows(range) => {
+                    self.draw_shadows(range.start, range.len(), &mut pass.state)
+                }
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
+                    self.draw_quads(range.start, range.len(), &mut pass.state)
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -1012,23 +1176,26 @@ impl D3D11Renderer {
                         .iter()
                         .map(PaintedPath::tile_count)
                         .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
+                    self.draw_paths(tiles_start..path_tile_cursor, &mut pass.state)
                 }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
+                PrimitiveBatch::Underlines(range) => {
+                    self.draw_underlines(range.start, range.len(), &mut pass.state)
+                }
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
+                    self.draw_monochrome_sprites(texture_id, range.start, range.len(), &mut pass.state)
                 }
                 PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
+                    self.draw_subpixel_sprites(texture_id, range.start, range.len(), &mut pass.state)
                 }
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
+                    self.draw_polychrome_sprites(texture_id, range.start, range.len(), &mut pass.state)
                 }
                 // Custom passes other than effects have no D3D11 renderer yet.
                 PrimitiveBatch::Customs(range) => {
                     let mut frame_is_bound = true;
                     for index in range.filter(|index| runs_effect(*index)) {
                         if let Some(placed) = scene.customs[index].effect() {
+                            pass.state.unbind_texture(&context);
                             self.effects.run(&device, &context, &frame, placed);
                             frame_is_bound = false;
                         }
@@ -1037,18 +1204,21 @@ impl D3D11Renderer {
                         if start < painted {
                             self.bind_frame(&rect(frame.region))?;
                             self.bind_paths(scene)?;
+                            pass.state = PassState::after_bind_frame();
                             frame_is_bound = true;
                             self.paint_opaque_quads(
                                 &scene.quads,
                                 start..painted,
                                 depth_scale,
                                 damage,
+                                &mut pass.state,
                             )?;
                         }
                     }
                     if !frame_is_bound {
                         self.bind_frame(&rect(frame.region))?;
                         self.bind_paths(scene)?;
+                        pass.state = PassState::after_bind_frame();
                     }
                     Ok(())
                 }
@@ -1167,7 +1337,16 @@ impl D3D11Renderer {
         }
     }
 
-    fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
+    fn set_viewport_depth_range(
+        &self,
+        minimum_depth: f32,
+        maximum_depth: f32,
+        pass_state: &mut PassState,
+    ) -> Result<()> {
+        let key = (minimum_depth.to_bits(), maximum_depth.to_bits());
+        if pass_state.viewport_depth == Some(key) {
+            return Ok(());
+        }
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
         // Equal endpoints collapse every shader depth to the same value.
@@ -1181,6 +1360,7 @@ impl D3D11Renderer {
                 .device_context
                 .RSSetViewports(Some(slice::from_ref(&viewport)))
         };
+        pass_state.viewport_depth = Some(key);
         Ok(())
     }
 
@@ -1191,11 +1371,12 @@ impl D3D11Renderer {
         range: Range<usize>,
         depth_scale: f32,
         damage: Option<&Damage>,
+        pass_state: &mut PassState,
     ) -> Result<()> {
         if self.supports_sparse_damage() {
-            self.clear_opaque_quads(quads, range, depth_scale, damage)
+            self.clear_opaque_quads(quads, range, depth_scale, damage, pass_state)
         } else {
-            self.draw_opaque_quads(quads, range, true)
+            self.draw_opaque_quads(quads, range, true, pass_state)
         }
     }
 
@@ -1207,6 +1388,7 @@ impl D3D11Renderer {
         range: Range<usize>,
         depth_scale: f32,
         damage: Option<&Damage>,
+        pass_state: &mut PassState,
     ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
@@ -1228,6 +1410,7 @@ impl D3D11Renderer {
             right: self.width as i32,
             bottom: self.height as i32,
         };
+        let skip_shaped_gradients = damage.is_some_and(|damage| damage.sparse_regions().is_some());
         let regions = match damage {
             Some(damage) => damage
                 .sparse_regions()
@@ -1235,12 +1418,17 @@ impl D3D11Renderer {
             None => slice::from_ref(&whole_target),
         };
 
-        let mut draw_solid = false;
-        for (quad_id, quad) in range.clone().zip(&quads[range.clone()]) {
+        let mut solid_range: Option<Range<usize>> = None;
+        let mut gradient_range: Option<Range<usize>> = None;
+        for (quad_id, quad) in range.clone().zip(&quads[range]) {
+            if is_opaque_gradient(quad, skip_shaped_gradients) {
+                extend_range(&mut gradient_range, quad_id);
+                continue;
+            }
             let (region, color) = match solid_fill(quad) {
                 SolidFill::None => continue,
                 SolidFill::Uncertain => {
-                    draw_solid = true;
+                    extend_range(&mut solid_range, quad_id);
                     continue;
                 }
                 SolidFill::Pixels(region, color) => (region, color),
@@ -1271,8 +1459,7 @@ impl D3D11Renderer {
                 context.ClearView(depth_view, &[depth; 4], Some(rects));
             }
         }
-        // The depth test skips the pixels that were cleared.
-        self.draw_opaque_quads(quads, range, draw_solid)
+        self.draw_opaque_ranges(solid_range, gradient_range, pass_state)
     }
 
     fn draw_opaque_quads(
@@ -1280,6 +1467,17 @@ impl D3D11Renderer {
         quads: &[Quad],
         range: Range<usize>,
         draw_solid: bool,
+        pass_state: &mut PassState,
+    ) -> Result<()> {
+        let (solid_range, gradient_range) = opaque_quad_ranges(quads, range, draw_solid);
+        self.draw_opaque_ranges(solid_range, gradient_range, pass_state)
+    }
+
+    fn draw_opaque_ranges(
+        &self,
+        solid_range: Option<Range<usize>>,
+        gradient_range: Option<Range<usize>>,
+        pass_state: &mut PassState,
     ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
@@ -1289,9 +1487,9 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quads,
-            range,
-            draw_solid,
+            solid_range,
+            gradient_range,
+            pass_state,
         )
     }
 
@@ -1371,27 +1569,31 @@ impl D3D11Renderer {
         )?;
 
         if !scene.paths.is_empty() {
-            let mut paints = Vec::with_capacity(scene.paths.len());
-            let mut curves = Vec::new();
-            let mut tiles = Vec::new();
+            self.pipelines.path_paint_scratch.clear();
+            self.pipelines.path_curve_scratch.clear();
+            self.pipelines.path_tile_scratch.clear();
             for path in &scene.paths {
-                path.append_to(&mut paints, &mut curves, &mut tiles);
+                path.append_to(
+                    &mut self.pipelines.path_paint_scratch,
+                    &mut self.pipelines.path_curve_scratch,
+                    &mut self.pipelines.path_tile_scratch,
+                );
             }
 
             shrunk |= self.pipelines.path_tile_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
-                &tiles,
+                &self.pipelines.path_tile_scratch,
             )?;
             shrunk |= self.pipelines.path_curves.write(
                 &devices.device,
                 &devices.device_context,
-                &curves,
+                &self.pipelines.path_curve_scratch,
             )?;
             shrunk |= self.pipelines.path_paints.write(
                 &devices.device,
                 &devices.device_context,
-                &paints,
+                &self.pipelines.path_paint_scratch,
             )?;
         } else {
             shrunk |= self.pipelines.path_tile_pipeline.update_buffer(
@@ -1473,7 +1675,7 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_shadows(&mut self, start: usize, len: usize) -> Result<()> {
+    fn draw_shadows(&mut self, start: usize, len: usize, pass_state: &mut PassState) -> Result<()> {
         if len == 0 {
             return Ok(());
         }
@@ -1486,10 +1688,11 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             start as u32,
             len as u32,
+            pass_state,
         )
     }
 
-    fn draw_quads(&mut self, start: usize, len: usize) -> Result<()> {
+    fn draw_quads(&mut self, start: usize, len: usize, pass_state: &mut PassState) -> Result<()> {
         if len == 0 {
             return Ok(());
         }
@@ -1502,10 +1705,11 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             start as u32,
             len as u32,
+            pass_state,
         )
     }
 
-    fn draw_paths(&mut self, tile_range: Range<usize>) -> Result<()> {
+    fn draw_paths(&mut self, tile_range: Range<usize>, pass_state: &mut PassState) -> Result<()> {
         if tile_range.is_empty() {
             return Ok(());
         }
@@ -1518,10 +1722,16 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             tile_range.start as u32,
             tile_range.len() as u32,
+            pass_state,
         )
     }
 
-    fn draw_underlines(&mut self, start: usize, len: usize) -> Result<()> {
+    fn draw_underlines(
+        &mut self,
+        start: usize,
+        len: usize,
+        pass_state: &mut PassState,
+    ) -> Result<()> {
         if len == 0 {
             return Ok(());
         }
@@ -1534,6 +1744,7 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             start as u32,
             len as u32,
+            pass_state,
         )
     }
 
@@ -1542,6 +1753,7 @@ impl D3D11Renderer {
         texture_id: AtlasTextureId,
         start: usize,
         len: usize,
+        pass_state: &mut PassState,
     ) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -1552,6 +1764,7 @@ impl D3D11Renderer {
         };
         self.pipelines.mono_sprites.draw_range_with_texture(
             &devices.device_context,
+            texture_id,
             &texture_view,
             self.globals
                 .batch_params_buffer
@@ -1560,6 +1773,7 @@ impl D3D11Renderer {
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
+            pass_state,
         )
     }
 
@@ -1568,6 +1782,7 @@ impl D3D11Renderer {
         texture_id: AtlasTextureId,
         start: usize,
         len: usize,
+        pass_state: &mut PassState,
     ) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -1578,6 +1793,7 @@ impl D3D11Renderer {
         };
         self.pipelines.subpixel_sprites.draw_range_with_texture(
             &devices.device_context,
+            texture_id,
             &texture_view,
             self.globals
                 .batch_params_buffer
@@ -1586,6 +1802,7 @@ impl D3D11Renderer {
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
+            pass_state,
         )
     }
 
@@ -1594,6 +1811,7 @@ impl D3D11Renderer {
         texture_id: AtlasTextureId,
         start: usize,
         len: usize,
+        pass_state: &mut PassState,
     ) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -1604,6 +1822,7 @@ impl D3D11Renderer {
         };
         self.pipelines.poly_sprites.draw_range_with_texture(
             &devices.device_context,
+            texture_id,
             &texture_view,
             self.globals
                 .batch_params_buffer
@@ -1612,6 +1831,7 @@ impl D3D11Renderer {
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
+            pass_state,
         )
     }
 
@@ -1752,22 +1972,31 @@ impl DirectXRenderPipelines {
         let shadow_pipeline = PipelineState::new(
             device,
             "shadow_pipeline",
+            BoundPipeline::Shadow,
+            BoundBuffer::Shadow,
             ShaderModule::Shadow,
             4,
+            BlendKind::Alpha,
             create_blend_state(device)?,
         )?;
         let quad_pipeline = PipelineState::new(
             device,
             "quad_pipeline",
+            BoundPipeline::Quad,
+            BoundBuffer::Quad,
             ShaderModule::Quad,
             64,
+            BlendKind::Alpha,
             create_blend_state(device)?,
         )?;
         let path_tile_pipeline = PipelineState::new(
             device,
             "path_tile_pipeline",
+            BoundPipeline::PathTile,
+            BoundBuffer::PathTile,
             ShaderModule::PathTile,
             64,
+            BlendKind::Alpha,
             create_blend_state(device)?,
         )?;
         let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
@@ -1775,29 +2004,41 @@ impl DirectXRenderPipelines {
         let underline_pipeline = PipelineState::new(
             device,
             "underline_pipeline",
+            BoundPipeline::Underline,
+            BoundBuffer::Underline,
             ShaderModule::Underline,
             4,
+            BlendKind::Alpha,
             create_blend_state(device)?,
         )?;
         let mono_sprites = PipelineState::new(
             device,
             "monochrome_sprite_pipeline",
+            BoundPipeline::MonochromeSprite,
+            BoundBuffer::MonochromeSprite,
             ShaderModule::MonochromeSprite,
             512,
+            BlendKind::Alpha,
             create_blend_state(device)?,
         )?;
         let subpixel_sprites = PipelineState::new(
             device,
             "subpixel_sprite_pipeline",
+            BoundPipeline::SubpixelSprite,
+            BoundBuffer::SubpixelSprite,
             ShaderModule::SubpixelSprite,
             512,
+            BlendKind::Subpixel,
             create_blend_state_for_subpixel_rendering(device)?,
         )?;
         let poly_sprites = PipelineState::new(
             device,
             "polychrome_sprite_pipeline",
+            BoundPipeline::PolychromeSprite,
+            BoundBuffer::PolychromeSprite,
             ShaderModule::PolychromeSprite,
             16,
+            BlendKind::Alpha,
             create_blend_state(device)?,
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
@@ -1809,6 +2050,9 @@ impl DirectXRenderPipelines {
             path_tile_pipeline,
             path_curves,
             path_paints,
+            path_paint_scratch: Vec::new(),
+            path_curve_scratch: Vec::new(),
+            path_tile_scratch: Vec::new(),
             underline_pipeline,
             mono_sprites,
             subpixel_sprites,
@@ -2011,19 +2255,26 @@ impl<T> StructuredBuffer<T> {
 }
 
 struct PipelineState<T> {
+    kind: BoundPipeline,
+    buffer_kind: BoundBuffer,
     vertex: ID3D11VertexShader,
     fragment: ID3D11PixelShader,
     instances: StructuredBuffer<T>,
+    blend_kind: BlendKind,
     blend_state: ID3D11BlendState,
     depth_stencil_state: ID3D11DepthStencilState,
 }
 
 impl<T> PipelineState<T> {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         device: &ID3D11Device,
         label: &'static str,
+        kind: BoundPipeline,
+        buffer_kind: BoundBuffer,
         shader_module: ShaderModule,
         buffer_size: usize,
+        blend_kind: BlendKind,
         blend_state: ID3D11BlendState,
     ) -> Result<Self> {
         let vertex =
@@ -2032,9 +2283,12 @@ impl<T> PipelineState<T> {
             create_fragment_shader(device, shader_bytes(shader_module, ShaderStage::Fragment)?)?;
 
         Ok(PipelineState {
+            kind,
+            buffer_kind,
             vertex,
             fragment,
             instances: StructuredBuffer::new(device, label, buffer_size)?,
+            blend_kind,
             blend_state,
             depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
         })
@@ -2055,16 +2309,21 @@ impl<T> PipelineState<T> {
         batch_params_buffer: &ID3D11Buffer,
         first_instance: u32,
         instance_count: u32,
+        pass_state: &mut PassState,
     ) -> Result<()> {
         self.ensure_range(first_instance, instance_count)?;
-        update_batch_start(device_context, batch_params_buffer, first_instance)?;
-        set_pipeline_state(
+        pass_state.set_batch_start(device_context, batch_params_buffer, first_instance)?;
+        pass_state.bind_pipeline(
             device_context,
+            self.kind,
+            self.buffer_kind,
             slice::from_ref(&self.instances.view),
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
             &self.fragment,
+            self.blend_kind,
             &self.blend_state,
+            false,
             &self.depth_stencil_state,
         );
         unsafe {
@@ -2073,34 +2332,36 @@ impl<T> PipelineState<T> {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn draw_range_with_texture(
         &self,
         device_context: &ID3D11DeviceContext,
+        texture_id: AtlasTextureId,
         texture: &[Option<ID3D11ShaderResourceView>],
         batch_params_buffer: &ID3D11Buffer,
         sampler: &[Option<ID3D11SamplerState>],
         first_instance: u32,
         instance_count: u32,
+        pass_state: &mut PassState,
     ) -> Result<()> {
         self.ensure_range(first_instance, instance_count)?;
-        update_batch_start(device_context, batch_params_buffer, first_instance)?;
-        set_pipeline_state(
+        pass_state.set_batch_start(device_context, batch_params_buffer, first_instance)?;
+        pass_state.bind_pipeline(
             device_context,
+            self.kind,
+            self.buffer_kind,
             slice::from_ref(&self.instances.view),
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
             &self.fragment,
+            self.blend_kind,
             &self.blend_state,
+            false,
             &self.depth_stencil_state,
         );
+        pass_state.bind_texture_and_sampler(device_context, texture_id, texture, sampler);
         unsafe {
-            device_context.PSSetSamplers(0, Some(sampler));
-            device_context.VSSetShaderResources(0, Some(texture));
-            device_context.PSSetShaderResources(0, Some(texture));
             device_context.DrawInstanced(4, instance_count, 0, 0);
-            let unbound = [None];
-            device_context.VSSetShaderResources(0, Some(&unbound));
-            device_context.PSSetShaderResources(0, Some(&unbound));
         }
         Ok(())
     }
@@ -2113,6 +2374,52 @@ impl<T> PipelineState<T> {
         );
         Ok(())
     }
+}
+
+fn extend_range(range: &mut Option<Range<usize>>, index: usize) {
+    match range {
+        Some(existing) => existing.end = index + 1,
+        None => *range = Some(index..index + 1),
+    }
+}
+
+fn is_opaque_gradient(quad: &Quad, skip_shaped: bool) -> bool {
+    if quad.background.as_solid().is_some() {
+        return false;
+    }
+    if skip_shaped
+        && (quad.corner_radii != Corners::default() || quad.border_widths != Edges::default())
+    {
+        return false;
+    }
+    matches!(
+        quad.background.kind(),
+        BackgroundKind::LinearGradient { stops, .. }
+            if stops[0].color.a >= 1.0 && stops[1].color.a >= 1.0
+    )
+}
+
+fn opaque_quad_ranges(
+    quads: &[Quad],
+    range: Range<usize>,
+    draw_solid: bool,
+) -> (Option<Range<usize>>, Option<Range<usize>>) {
+    let mut solid_range: Option<Range<usize>> = None;
+    let mut gradient_range: Option<Range<usize>> = None;
+    for (quad_id, quad) in range.clone().zip(&quads[range]) {
+        if let Some(color) = quad.background.as_solid() {
+            if draw_solid && color.a >= 1.0 {
+                extend_range(&mut solid_range, quad_id);
+            }
+        } else if matches!(
+            quad.background.kind(),
+            BackgroundKind::LinearGradient { stops, .. }
+                if stops[0].color.a >= 1.0 && stops[1].color.a >= 1.0
+        ) {
+            extend_range(&mut gradient_range, quad_id);
+        }
+    }
+    (solid_range, gradient_range)
 }
 
 /// Draws opaque rectangles ahead of everything else, writing depth so that
@@ -2154,51 +2461,65 @@ impl OpaqueQuadPipeline {
         })
     }
 
-    /// Draws every quad of `quads[range]`, last first. The vertex shader keeps only opaque
-    /// interiors, leaving borders and rounded corners to the quad pass.
     fn draw(
         &self,
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
-        quads: &[Quad],
-        range: Range<usize>,
-        draw_solid: bool,
+        solid_range: Option<Range<usize>>,
+        gradient_range: Option<Range<usize>>,
+        pass_state: &mut PassState,
     ) -> Result<()> {
-        let first_quad = range.start as u32;
-        let quads = &quads[range];
-        let draw_gradients = quads
-            .iter()
-            .any(|quad| quad.background.as_solid().is_none());
-        if quads.is_empty() || !(draw_solid || draw_gradients) {
-            return Ok(());
+        if let Some(range) = solid_range {
+            let count = range.len() as u32;
+            if count > 0 {
+                let first = range.start as u32;
+                quad_pipeline.ensure_range(first, count)?;
+                pass_state.set_batch_start(
+                    device_context,
+                    batch_params_buffer,
+                    first + count - 1,
+                )?;
+                pass_state.bind_pipeline(
+                    device_context,
+                    BoundPipeline::OpaqueQuad,
+                    BoundBuffer::Quad,
+                    slice::from_ref(&quad_pipeline.instances.view),
+                    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                    &self.vertex,
+                    &self.fragment,
+                    BlendKind::Opaque,
+                    &self.blend_state,
+                    true,
+                    &self.depth_stencil_state,
+                );
+                unsafe { device_context.DrawInstanced(4, count, 0, 0) };
+            }
         }
-        let quad_count = quads.len() as u32;
-        quad_pipeline.ensure_range(first_quad, quad_count)?;
-        // Drawing front to back lets the depth test skip pixels that a later
-        // quad already covers.
-        update_batch_start(
-            device_context,
-            batch_params_buffer,
-            first_quad + quad_count - 1,
-        )?;
-        set_pipeline_state(
-            device_context,
-            slice::from_ref(&quad_pipeline.instances.view),
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            &self.vertex,
-            &self.fragment,
-            &self.blend_state,
-            &self.depth_stencil_state,
-        );
-        if draw_solid {
-            unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
-        }
-        if draw_gradients {
-            unsafe {
-                device_context.VSSetShader(&self.gradient_vertex, None);
-                device_context.PSSetShader(&self.gradient_fragment, None);
-                device_context.DrawInstanced(4, quad_count, 0, 0);
+        if let Some(range) = gradient_range {
+            let count = range.len() as u32;
+            if count > 0 {
+                let first = range.start as u32;
+                quad_pipeline.ensure_range(first, count)?;
+                pass_state.set_batch_start(
+                    device_context,
+                    batch_params_buffer,
+                    first + count - 1,
+                )?;
+                pass_state.bind_pipeline(
+                    device_context,
+                    BoundPipeline::OpaqueGradient,
+                    BoundBuffer::Quad,
+                    slice::from_ref(&quad_pipeline.instances.view),
+                    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                    &self.gradient_vertex,
+                    &self.gradient_fragment,
+                    BlendKind::Opaque,
+                    &self.blend_state,
+                    true,
+                    &self.depth_stencil_state,
+                );
+                unsafe { device_context.DrawInstanced(4, count, 0, 0) };
             }
         }
         Ok(())
@@ -2628,27 +2949,6 @@ fn update_batch_start(
     )
 }
 
-#[inline]
-fn set_pipeline_state(
-    device_context: &ID3D11DeviceContext,
-    buffer_view: &[Option<ID3D11ShaderResourceView>],
-    topology: D3D_PRIMITIVE_TOPOLOGY,
-    vertex_shader: &ID3D11VertexShader,
-    fragment_shader: &ID3D11PixelShader,
-    blend_state: &ID3D11BlendState,
-    depth_stencil_state: &ID3D11DepthStencilState,
-) {
-    unsafe {
-        device_context.VSSetShaderResources(1, Some(buffer_view));
-        device_context.PSSetShaderResources(1, Some(buffer_view));
-        device_context.IASetPrimitiveTopology(topology);
-        device_context.VSSetShader(vertex_shader, None);
-        device_context.PSSetShader(fragment_shader, None);
-        device_context.OMSetBlendState(blend_state, None, 0xFFFFFFFF);
-        device_context.OMSetDepthStencilState(depth_stencil_state, 0);
-    }
-}
-
 #[cfg(debug_assertions)]
 fn report_live_objects(device: &ID3D11Device) -> Result<()> {
     let debug_device: ID3D11Debug = device.cast()?;
@@ -3038,6 +3338,211 @@ mod tests {
 
         renderer.flush();
         assert_eq!(reference_count(), unmarked);
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_quad_ranges_narrow_to_active_solids_and_gradients() {
+        let transparent = gpui::red().opacity(0.5);
+        let gradient = gpui::linear_gradient(
+            45.0,
+            gpui::linear_color_stop(gpui::red(), 0.0),
+            gpui::linear_color_stop(gpui::blue(), 1.0),
+        );
+        let transparent_gradient = gpui::linear_gradient(
+            45.0,
+            gpui::linear_color_stop(gpui::red().opacity(0.5), 0.0),
+            gpui::linear_color_stop(gpui::blue(), 1.0),
+        );
+        let pattern = gpui::pattern_slash(gpui::red(), 2.0, 4.0);
+        let checkerboard = gpui::checkerboard(gpui::blue(), 4.0);
+        let with_bg = |background| {
+            let mut quad = solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red());
+            quad.background = background;
+            quad
+        };
+
+        let quads = vec![
+            with_bg(transparent.into()),
+            with_bg(pattern),
+            with_bg(gpui::red().into()),
+            with_bg(checkerboard),
+            with_bg(gradient),
+            with_bg(transparent_gradient),
+            with_bg(gpui::green().into()),
+            with_bg(gradient),
+            with_bg(transparent.into()),
+        ];
+
+        assert_eq!(
+            opaque_quad_ranges(&quads, 0..quads.len(), true),
+            (Some(2..7), Some(4..8))
+        );
+        assert_eq!(
+            opaque_quad_ranges(&quads, 0..quads.len(), false),
+            (None, Some(4..8))
+        );
+        assert_eq!(opaque_quad_ranges(&quads, 4..8, true), (Some(6..7), Some(4..8)));
+        assert_eq!(opaque_quad_ranges(&quads, 0..2, true), (None, None));
+        assert_eq!(opaque_quad_ranges(&quads, 5..6, true), (None, None));
+
+        let mut shaped_gradient = with_bg(gradient);
+        shaped_gradient.corner_radii = Corners::all(4.0.into());
+        assert!(is_opaque_gradient(&shaped_gradient, false));
+        assert!(!is_opaque_gradient(&shaped_gradient, true));
+        assert!(is_opaque_gradient(&quads[4], true));
+        assert!(!is_opaque_gradient(&quads[5], false));
+        assert!(!is_opaque_gradient(&quads[1], false));
+    }
+
+    #[test]
+    fn path_scratch_buffers_are_reused_across_frames() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let path_mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(64.0), gpui::px(64.0)),
+            },
+        };
+        let mut scene = Scene::default();
+        for i in 0..8u32 {
+            scene.insert_primitive(triangle_path((i * 4) as f32, path_mask)?);
+        }
+        scene.finish();
+
+        renderer.render(&scene, TEST_CLEAR_COLOR)?;
+        let first_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        let paints_ptr = renderer.pipelines.path_paint_scratch.as_ptr();
+        let curves_ptr = renderer.pipelines.path_curve_scratch.as_ptr();
+        let tiles_ptr = renderer.pipelines.path_tile_scratch.as_ptr();
+        let paints_cap = renderer.pipelines.path_paint_scratch.capacity();
+        let curves_cap = renderer.pipelines.path_curve_scratch.capacity();
+        let tiles_cap = renderer.pipelines.path_tile_scratch.capacity();
+        assert!(paints_cap > 0 && curves_cap > 0 && tiles_cap > 0);
+
+        let empty_scene = Scene::default();
+        renderer.render(&empty_scene, TEST_CLEAR_COLOR)?;
+        renderer.render(&scene, TEST_CLEAR_COLOR)?;
+        let second_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+
+        assert_eq!(renderer.pipelines.path_paint_scratch.as_ptr(), paints_ptr);
+        assert_eq!(renderer.pipelines.path_curve_scratch.as_ptr(), curves_ptr);
+        assert_eq!(renderer.pipelines.path_tile_scratch.as_ptr(), tiles_ptr);
+        assert_eq!(renderer.pipelines.path_paint_scratch.capacity(), paints_cap);
+        assert_eq!(renderer.pipelines.path_curve_scratch.capacity(), curves_cap);
+        assert_eq!(renderer.pipelines.path_tile_scratch.capacity(), tiles_cap);
+        assert!(first_image == second_image);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_batches_and_narrowed_opaque_quads_unbind_texture_and_match_reference() -> Result<()> {
+        let mut renderer = test_renderer(128, 128)?;
+        let path_mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(128.0), gpui::px(128.0)),
+            },
+        };
+        let mono_tile = renderer
+            .atlas
+            .get_or_insert_with(
+                gpui::AtlasKey::Image(gpui::RenderImageParams {
+                    image_id: gpui::ImageId(1),
+                    frame_index: 0,
+                }),
+                &mut || {
+                    Ok(Some((
+                        Size {
+                            width: DevicePixels(4),
+                            height: DevicePixels(4),
+                        },
+                        std::borrow::Cow::Owned(vec![255u8; 4 * 4 * 4]),
+                    )))
+                },
+            )?
+            .expect("poly tile inserted");
+
+        let mut scene = Scene::default();
+        let mut bg = solid_quad(0.0, 0.0, 128.0, 128.0, gpui::black());
+        bg.order = 0;
+        scene.insert_primitive(bg);
+        let mut uncertain = solid_quad(10.5, 10.5, 20.0, 20.0, gpui::red());
+        uncertain.order = 1;
+        scene.insert_primitive(uncertain);
+        let mut grad = solid_quad(40.0, 10.0, 40.0, 40.0, gpui::blue());
+        grad.background = gpui::linear_gradient(
+            90.0,
+            gpui::linear_color_stop(gpui::red(), 0.0),
+            gpui::linear_color_stop(gpui::blue(), 1.0),
+        );
+        grad.order = 2;
+        scene.insert_primitive(grad);
+        let mut slash = solid_quad(90.0, 10.0, 30.0, 30.0, gpui::green());
+        slash.background = gpui::pattern_slash(gpui::green(), 2.0, 4.0);
+        slash.order = 3;
+        scene.insert_primitive(slash);
+        let mut shadow = test_shadow(16.0, 60.0);
+        shadow.order = 4;
+        scene.insert_primitive(shadow);
+        let underline = Underline {
+            order: 5,
+            wave_thickness: 0.0.into(),
+            bounds: scaled_bounds(10.0, 100.0, 80.0, 2.0),
+            content_mask: ContentMask {
+                bounds: scaled_bounds(0.0, 0.0, 128.0, 128.0),
+            },
+            color: gpui::yellow(),
+            thickness: 2.0.into(),
+            wavy: false.into(),
+        };
+        scene.insert_primitive(underline);
+        scene.insert_primitive(PolychromeSprite {
+            order: 6,
+            pad: 0,
+            grayscale: false.into(),
+            bounds: scaled_bounds(16.0, 16.0, 16.0, 16.0),
+            content_mask: ContentMask {
+                bounds: scaled_bounds(0.0, 0.0, 128.0, 128.0),
+            },
+            corner_radii: Corners::default(),
+            corner_curve: Default::default(),
+            tile: mono_tile.clone(),
+            opacity: 1.0,
+        });
+        scene.insert_primitive(PolychromeSprite {
+            order: 7,
+            pad: 0,
+            grayscale: false.into(),
+            bounds: scaled_bounds(48.0, 16.0, 16.0, 16.0),
+            content_mask: ContentMask {
+                bounds: scaled_bounds(0.0, 0.0, 128.0, 128.0),
+            },
+            corner_radii: Corners::default(),
+            corner_curve: Default::default(),
+            tile: mono_tile,
+            opacity: 0.75,
+        });
+        scene.insert_primitive(triangle_path(64.0, path_mask)?);
+        scene.finish();
+
+        renderer.render(&scene, TEST_CLEAR_COLOR)?;
+        let context = &renderer
+            .devices
+            .as_ref()
+            .expect("devices missing")
+            .device_context;
+        let mut vs_t0 = [None];
+        let mut ps_t0 = [None];
+        unsafe {
+            context.VSGetShaderResources(0, Some(&mut vs_t0));
+            context.PSGetShaderResources(0, Some(&mut ps_t0));
+        }
+        assert!(vs_t0[0].is_none());
+        assert!(ps_t0[0].is_none());
+
+        let (cleared, drawn) = renderer.cleared_and_drawn_quads(&scene)?;
+        assert!(cleared == drawn);
         Ok(())
     }
 }
