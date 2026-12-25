@@ -1170,6 +1170,68 @@ fn cached_layouts_depend_on_fonts_features_fallbacks_sizes_and_rows() -> Result<
     Ok(())
 }
 
+/// Marks can be glyphs of their own. They stay at the same place next to their letter when a line
+/// with numbers is put in rows.
+#[test]
+fn glyphs_of_a_cluster_keep_their_places_in_rows() -> Result<()> {
+    let system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
+    system.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC), Cow::Borrowed(NOTO_HEBREW)])?;
+    let clusters = |line: &LineLayout| {
+        let glyphs = line
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(move |glyph| (run.font_id, glyph)));
+        let mut clusters: Vec<(usize, Vec<_>)> = Vec::new();
+        let mut left = px(0.);
+        for (font_id, glyph) in glyphs {
+            if clusters.last().is_none_or(|(ix, _)| *ix != glyph.index) {
+                left = glyph.position.x;
+                clusters.push((glyph.index, Vec::new()));
+            }
+            let x = (f32::from(glyph.position.x - left) * 64.).round();
+            let parts = &mut clusters.last_mut().unwrap().1;
+            parts.push((font_id, glyph.id, x as i32, glyph.position.y));
+        }
+        clusters.sort_by_key(|(index, _)| *index);
+        clusters
+    };
+    let mut rows = 0;
+    let mut shared = 0;
+    for family in ["Noto Sans Arabic", "Noto Sans Hebrew"] {
+        for text in [
+            "وصلت إلى البيت 1234 في الساعة 56 وانتظرت قليلا",
+            "مُحَمَّدٌ 12 بِسْمِ ٱلرَّحْمَٰنِ 7 ثُمَّ",
+            "می\u{200c}خواهم ۴۵ پژوهش 100 ٹھیک ہے",
+            "one שָׁלוֹם 56, עוֹלָם two",
+        ] {
+            let window = WindowTextSystem::new(system.clone());
+            let runs = [TextRun {
+                len: text.len(),
+                font: font(family),
+                ..Default::default()
+            }];
+            for width in (30..200).step_by(10) {
+                let width = Some(px(width as f32));
+                let lines = window.shape_text(text.into(), px(16.), &runs, width, None)?;
+                let line = window.layout_line(text, px(16.), &runs, None);
+                let expected = clusters(&line);
+                assert_eq!(
+                    clusters(&lines[0].unwrapped_layout),
+                    expected,
+                    "{text:?} in {family} at {width:?}"
+                );
+                rows += lines[0].row_count();
+                shared += expected
+                    .iter()
+                    .filter(|(_, glyphs)| glyphs.len() > 1)
+                    .count();
+            }
+        }
+    }
+    assert!(rows > 400 && shared > 400, "{rows} rows, {shared} clusters");
+    Ok(())
+}
+
 // Only a window can end a frame outside `gpui`, and `TestAppContext` needs
 // `test-support`. Dev-dependencies leave it off because benchmarks share them.
 #[cfg(feature = "test-support")]

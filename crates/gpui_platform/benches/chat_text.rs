@@ -1,4 +1,5 @@
-//! Whole frames of a chat with messages that no frame before has shown.
+//! Whole frames of a chat: with messages that no frame before has shown, and with the same messages
+//! while its width changes.
 use std::iter;
 
 use gpui::{
@@ -95,5 +96,84 @@ fn chat(case: &&str, cx: &mut BenchAppContext) {
     });
 }
 
-gpui::bench_group!(benches, chat);
+const ARABIC: &str = "مرحبا كيف حالك اليوم أنا بخير شكرا لك هل وصلت إلى المكتب نعم لا ربما غدا في الساعة سوف أتصل بك \
+    قبل الاجتماع لدينا وقت كاف حتى المساء من فضلك أرسل لي العنوان الجديد وصورة الفاتورة هذا جيد جدا أين نلتقي \
+    عند المحطة أم في المقهى القريب، حسنا. رائع! متى؟ اشتريت الخبز والحليب والقهوة كل شيء على ما يرام تصبح على خير";
+const HEBREW: &str = "שלום מה שלומך היום אני בסדר תודה רבה האם הגעת למשרד כן לא אולי מחר בשעה אני אתקשר אליך \
+    לפני הפגישה יש לנו מספיק זמן עד הערב בבקשה שלח לי את הכתובת החדשה ותמונה של החשבונית זה טוב מאוד איפה ניפגש \
+    ליד התחנה או בבית הקפה הקרוב, בסדר. נהדר! מתי? קניתי לחם וחלב וקפה הכל יהיה בסדר לילה טוב";
+
+/// A chat whose messages stay the same while its width changes.
+struct ResizedChat {
+    messages: Vec<gpui::SharedString>,
+    width: f32,
+    step: f32,
+}
+
+impl Render for ResizedChat {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let message = |text: &gpui::SharedString| div().child(text.clone());
+        div()
+            .w(px(self.width))
+            .font_family(".SystemUIFont")
+            .text_size(px(14.))
+            .children(self.messages.iter().map(message))
+    }
+}
+
+/// Whole frames while the width of a chat changes. Long messages all have numbers in them.
+#[gpui::bench(
+    inputs = ["arabic", "arabic, short and long", "hebrew", "english"],
+    input_name = "resized"
+)]
+fn resized_chat(case: &&str, cx: &mut BenchAppContext) {
+    let words: Vec<_> = match *case {
+        "arabic" | "arabic, short and long" => ARABIC,
+        "hebrew" => HEBREW,
+        "english" => ENGLISH,
+        _ => unreachable!(),
+    }
+    .split_whitespace()
+    .collect();
+    let messages = (0..MESSAGES)
+        .map(|message| {
+            let count = match *case {
+                "arabic, short and long" => [2, 5, 12, 1, 24, 3, 8, 16][message % 8],
+                _ => WORDS_IN_MESSAGE,
+            };
+            let text = (0..count).map(|position| {
+                let place = message * WORDS_IN_MESSAGE + position;
+                match position % 8 {
+                    5 => (place * 7).to_string(),
+                    _ => words[(place.wrapping_mul(0x9E37_79B9) >> 7) % words.len()].to_owned(),
+                }
+            });
+            text.collect::<Vec<_>>().join(" ").into()
+        })
+        .collect();
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(size(px(640.), px(1200.)));
+    let chat = window.update(|window, cx| {
+        window.replace_root(cx, |_, _| ResizedChat {
+            messages,
+            width: 400.,
+            step: 3.,
+        })
+    });
+    cx.run_until_idle();
+    let glyphs = window.update(|window, _| {
+        let counts = window.rendered_scene().primitive_counts();
+        counts.monochrome_sprites + counts.subpixel_sprites
+    });
+    assert!(glyphs > MESSAGES * 20, "only {glyphs} glyphs were drawn");
+    cx.bench_renderer(chat, |chat, _, cx| {
+        if !(280. ..=520.).contains(&(chat.width + chat.step)) {
+            chat.step = -chat.step;
+        }
+        chat.width += chat.step;
+        cx.notify();
+    });
+}
+
+gpui::bench_group!(benches, chat, resized_chat);
 gpui::bench_main!(benches);

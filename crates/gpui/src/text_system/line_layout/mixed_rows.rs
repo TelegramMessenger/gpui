@@ -3,10 +3,12 @@ use super::{
     WrapBoundary, WrapPlan, WritingDirection, direction_between,
 };
 use crate::{FontId, Pixels};
+use itertools::Itertools;
 use smallvec::SmallVec;
 use std::ops::Range;
 
-/// Neighboring glyphs with one font and one writing direction, each a cluster of its own.
+/// Neighboring glyphs with one font and one writing direction. Glyphs that share a cluster, such
+/// as a letter and its dots, are always in the same span.
 #[derive(Clone, Copy)]
 struct Span<'a> {
     /// In paint order.
@@ -15,6 +17,8 @@ struct Span<'a> {
     direction: WritingDirection,
     /// Where the last glyph ends.
     right: Pixels,
+    /// Whether some of the glyphs belong to one cluster.
+    shares_clusters: bool,
     /// How many glyphs of the line come before these in the text.
     text_start: usize,
 }
@@ -44,24 +48,54 @@ impl<'a> Span<'a> {
         &self.glyphs[self.flip(offset)]
     }
 
-    /// Writes how far each glyph moves the next one, in the order of the text.
-    fn write_advances(&self, advances: &mut [Pixels]) {
-        match self.direction {
-            WritingDirection::LeftToRight => {
-                let rights = self.glyphs[1..].iter().map(|next| next.position.x);
-                let glyphs = self.glyphs.iter().zip(rights.chain([self.right]));
-                for (advance, (glyph, right)) in advances.iter_mut().zip(glyphs) {
-                    *advance = right - glyph.position.x;
+    /// Writes how far each cluster moves the next one, in the order of the text, and returns how
+    /// many clusters there are.
+    fn write_advances(&self, advances: &mut [Pixels]) -> usize {
+        if !self.shares_clusters {
+            match self.direction {
+                WritingDirection::LeftToRight => {
+                    let rights = self.glyphs[1..].iter().map(|next| next.position.x);
+                    let glyphs = self.glyphs.iter().zip(rights.chain([self.right]));
+                    for (advance, (glyph, right)) in advances.iter_mut().zip(glyphs) {
+                        *advance = right - glyph.position.x;
+                    }
+                }
+                WritingDirection::RightToLeft => {
+                    let mut right = self.right;
+                    for (advance, glyph) in advances.iter_mut().zip(self.glyphs.iter().rev()) {
+                        *advance = right - glyph.position.x;
+                        right = glyph.position.x;
+                    }
                 }
             }
-            WritingDirection::RightToLeft => {
-                let mut right = self.right;
-                for (advance, glyph) in advances.iter_mut().zip(self.glyphs.iter().rev()) {
-                    *advance = right - glyph.position.x;
-                    right = glyph.position.x;
-                }
-            }
+            return self.glyphs.len();
         }
+        let mut right = self.right;
+        let mut count = 0;
+        for cluster in self.glyphs.chunk_by(shares_cluster).rev() {
+            let left = cluster[0].position.x;
+            advances[count] = right - left;
+            right = left;
+            count += 1;
+        }
+        if self.direction == WritingDirection::LeftToRight {
+            advances[..count].reverse();
+        }
+        count
+    }
+
+    /// The last cluster of the span in the order of the text.
+    fn last_cluster(&self) -> Self {
+        let glyph_at = |at: usize| self.glyph_in_text(at - self.text_start);
+        let end = self.text_end();
+        let mut start = end - 1;
+        while self.shares_clusters
+            && start > self.text_start
+            && shares_cluster(glyph_at(start - 1), glyph_at(start))
+        {
+            start -= 1;
+        }
+        self.part(&(start..end))
     }
 
     /// The part of the span within a range of the line's glyphs in the order of the text.
@@ -86,8 +120,42 @@ impl<'a> Span<'a> {
     }
 }
 
-/// A line with parts in both directions whose glyphs are clusters of their own, which is what
-/// letters without separate marks are shaped to.
+/// Whether neighboring glyphs belong to one cluster, which is never divided.
+fn shares_cluster(first: &ShapedGlyph, second: &ShapedGlyph) -> bool {
+    first.index == second.index
+}
+
+/// The direction of the first glyph, and how many glyphs from there on read in it. There has to be
+/// a glyph. `previous` and `next` are the text indices of the glyphs painted around these.
+fn leading_direction(
+    previous: Option<usize>,
+    glyphs: &[ShapedGlyph],
+    next: Option<usize>,
+) -> (WritingDirection, usize) {
+    let index_at = |ix: usize| glyphs.get(ix).map(|glyph| glyph.index).or(next);
+    let mut clusters = glyphs.chunk_by(shares_cluster);
+    let first_len = clusters.next().map_or(0, <[_]>::len);
+    let direction = direction_between(previous, glyphs[0].index, index_at(first_len));
+    let is_ltr = direction == WritingDirection::LeftToRight;
+    let reads_on = |pair: &&[ShapedGlyph]| {
+        shares_cluster(&pair[0], &pair[1]) || (pair[0].index < pair[1].index) == is_ltr
+    };
+    let end = 1 + glyphs.windows(2).take_while(reads_on).count();
+
+    // The cluster where the order turns can belong to the text after it.
+    let mut clusters = glyphs[..end].chunk_by(shares_cluster);
+    let last_start = end - clusters.next_back().map_or(0, <[_]>::len);
+    if last_start > 0 {
+        let before = Some(glyphs[last_start - 1].index);
+        if direction != direction_between(before, glyphs[last_start].index, index_at(end)) {
+            return (direction, last_start);
+        }
+    }
+    (direction, end)
+}
+
+/// A line with parts in both directions, each cluster of which has the glyphs of one font next to
+/// each other.
 pub(super) struct MixedLine<'a> {
     layout: &'a LineLayout,
     /// In paint order.
@@ -95,49 +163,45 @@ pub(super) struct MixedLine<'a> {
     /// Places in `spans`, in the order of the text.
     text_order: SmallVec<[u32; 16]>,
     glyph_count: usize,
+    cluster_count: usize,
     from_the_right: bool,
 }
 
 impl<'a> MixedLine<'a> {
-    /// Returns `None` if several glyphs share a cluster.
+    /// Returns `None` if a cluster has glyphs in several places or fonts.
     pub(super) fn new(layout: &'a LineLayout) -> Option<Self> {
         let mut spans: SmallVec<[Span<'a>; 16]> = SmallVec::new();
         let mut runs = layout.runs.iter().filter(|run| !run.glyphs.is_empty());
         let mut next_run = runs.next();
         let mut previous = None;
+        let mut shared_glyph_count = 0;
         while let Some(run) = next_run {
             next_run = runs.next();
             let next_glyph = next_run.and_then(|run| run.glyphs.first());
             let mut glyphs = &run.glyphs[..];
-            while let Some(first) = glyphs.first() {
-                let after = |count: usize| glyphs.get(count).or(next_glyph);
-                let next = after(1).map(|glyph| glyph.index);
+            while !glyphs.is_empty() {
                 let (direction, count) = match run.glyphs.order {
                     GlyphIndexOrder::Ascending => (WritingDirection::LeftToRight, glyphs.len()),
                     GlyphIndexOrder::Descending => (WritingDirection::RightToLeft, glyphs.len()),
                     GlyphIndexOrder::Constant | GlyphIndexOrder::Unordered => {
-                        let direction = direction_between(previous, first.index, next);
-                        let reads_on = |ix: &usize| {
-                            let (last, index) = (glyphs[ix - 1].index, glyphs[*ix].index);
-                            let next = after(ix + 1).map(|glyph| glyph.index);
-                            (last < index) == (direction == WritingDirection::LeftToRight)
-                                && direction == direction_between(Some(last), index, next)
-                        };
-                        (
-                            direction,
-                            1 + (1..glyphs.len()).take_while(reads_on).count(),
-                        )
+                        leading_direction(previous, glyphs, next_glyph.map(|glyph| glyph.index))
                     }
                 };
-                let shares_cluster = |pair: &[ShapedGlyph]| pair[0].index == pair[1].index;
-                if glyphs[..count].windows(2).any(shares_cluster) {
-                    return None;
+                let mut pairs = glyphs[..count].windows(2);
+                let is_shared = |pair: &[ShapedGlyph]| shares_cluster(&pair[0], &pair[1]);
+                let shares_clusters = run.glyphs.has_shared_cluster && pairs.any(is_shared);
+                if shares_clusters {
+                    shared_glyph_count += 1 + pairs.filter(|pair| is_shared(pair)).count();
                 }
                 spans.push(Span {
                     glyphs: &glyphs[..count],
                     font_id: run.font_id,
                     direction,
-                    right: after(count).map_or(layout.width, |next| next.position.x),
+                    right: glyphs
+                        .get(count)
+                        .or(next_glyph)
+                        .map_or(layout.width, |next| next.position.x),
+                    shares_clusters,
                     text_start: 0,
                 });
                 previous = Some(glyphs[count - 1].index);
@@ -172,18 +236,20 @@ impl<'a> MixedLine<'a> {
             spans,
             text_order,
             glyph_count,
+            cluster_count: glyph_count - shared_glyph_count,
             from_the_right,
         })
     }
 
-    pub(super) fn glyph_count(&self) -> usize {
-        self.glyph_count
+    pub(super) fn cluster_count(&self) -> usize {
+        self.cluster_count
     }
 
-    /// The byte index of each glyph in the order of the text.
+    /// The byte index of each cluster in the order of the text.
     pub(super) fn text_indices(&self) -> impl Iterator<Item = usize> {
         self.spans_in_text()
             .flat_map(|span| (0..span.glyphs.len()).map(|ix| span.glyph_in_text(ix).index))
+            .dedup()
     }
 
     fn spans_in_text(&self) -> impl Iterator<Item = &Span<'a>> {
@@ -198,11 +264,37 @@ impl<'a> MixedLine<'a> {
         max_lines: Option<usize>,
     ) -> SmallVec<[usize; 8]> {
         let mut advances: SmallVec<[Pixels; 128]> =
-            SmallVec::from_elem(Pixels::ZERO, self.glyph_count);
-        for span in &self.spans {
-            span.write_advances(&mut advances[span.text_start..]);
+            SmallVec::from_elem(Pixels::ZERO, self.cluster_count);
+        let mut written = 0;
+        for span in self.spans_in_text() {
+            written += span.write_advances(&mut advances[written..]);
         }
-        plan.row_starts(&advances, width, max_lines)
+        let mut starts = plan.row_starts(&advances, width, max_lines);
+        if self.cluster_count < self.glyph_count {
+            self.count_glyphs_before(&mut starts);
+        }
+        starts
+    }
+
+    /// Turns ascending numbers of clusters into the numbers of their glyphs.
+    fn count_glyphs_before(&self, starts: &mut [usize]) {
+        let mut starts = starts.iter_mut().peekable();
+        let mut cluster_count = 0;
+        for span in self.spans_in_text() {
+            let mut glyph_count = span.text_start;
+            let mut count_cluster = |len: usize| {
+                if let Some(start) = starts.next_if(|start| **start == cluster_count) {
+                    *start = glyph_count;
+                }
+                cluster_count += 1;
+                glyph_count += len;
+            };
+            let clusters = span.glyphs.chunk_by(shares_cluster).map(<[_]>::len);
+            match span.direction {
+                WritingDirection::LeftToRight => clusters.for_each(&mut count_cluster),
+                WritingDirection::RightToLeft => clusters.rev().for_each(&mut count_cluster),
+            }
+        }
     }
 
     /// The same line as [`LineLayout::in_rows`] makes.
@@ -252,7 +344,7 @@ impl<'a> MixedLine<'a> {
                 let text_end = text[..next].trim_end_matches(' ').len();
                 self.trailing_spaces(text_end, &row, start..end)
             });
-            let text = start..end - spaces.len();
+            let text = start..spaces.last().map_or(end, |space| space.text_start);
 
             if self.from_the_right {
                 for space in &spaces {
@@ -304,15 +396,21 @@ impl<'a> MixedLine<'a> {
         } else {
             WritingDirection::LeftToRight
         };
-        let glyphs = spans.iter().rev().flat_map(|&ix| {
+        let mut spaces = SmallVec::new();
+        let mut end = row.end;
+        for &ix in spans.iter().rev() {
             let span = &self.spans[ix as usize];
-            let part = row.start.max(span.text_start)..row.end.min(span.text_end());
-            part.rev().map(move |at| span.part(&(at..at + 1)))
-        });
-        glyphs
-            .take_while(|glyph| glyph.glyphs[0].index >= text_end)
-            .map(|space| Span { direction, ..space })
-            .collect()
+            while end > row.start.max(span.text_start) {
+                let last = span.part(&(row.start..end));
+                if last.last_index() < text_end {
+                    return spaces;
+                }
+                let space = last.last_cluster();
+                end = space.text_start;
+                spaces.push(Span { direction, ..space });
+            }
+        }
+        spaces
     }
 }
 
@@ -352,26 +450,64 @@ impl RowPainter {
             .last()
             .map_or(f32::NEG_INFINITY, |last| last.position.x.0);
         let mut is_ordered = true;
-        let mut place = |glyph: &ShapedGlyph, right: Pixels| {
-            let left = glyph.position.x;
+        let mut place = |glyph: &ShapedGlyph, left: Pixels, advance: Pixels| {
             let mut glyph = glyph.clone();
             glyph.position.x -= left;
             glyph.position.x += self.width;
             let x = glyph.position.x.0;
             is_ordered &= x.is_finite() && last_x <= x;
             last_x = x;
-            self.width += right - left;
+            self.width += advance;
             glyph
         };
+        let mut left = span.glyphs[0].position.x;
         let pairs = span.glyphs.windows(2);
-        glyphs
-            .glyphs
-            .extend(pairs.map(|pair| place(&pair[0], pair[1].position.x)));
+        glyphs.glyphs.extend(pairs.map(|pair| {
+            let right = if span.shares_clusters && shares_cluster(&pair[0], &pair[1]) {
+                glyphs.has_shared_cluster = true;
+                left
+            } else {
+                pair[1].position.x
+            };
+            let glyph = place(&pair[0], left, right - left);
+            left = right;
+            glyph
+        }));
         if let Some(last) = span.glyphs.last() {
-            glyphs.glyphs.push(place(last, span.right));
+            glyphs.glyphs.push(place(last, left, span.right - left));
         }
         if !is_ordered {
             glyphs.position_order = GlyphPositionOrder::Unordered;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GlyphId, point};
+
+    fn glyphs(indices: &[usize]) -> Vec<ShapedGlyph> {
+        let glyph = |&index: &usize| ShapedGlyph {
+            id: GlyphId(1),
+            position: point(Pixels::ZERO, Pixels::ZERO),
+            index,
+            is_emoji: false,
+        };
+        indices.iter().map(glyph).collect()
+    }
+
+    #[test]
+    fn marks_do_not_change_the_direction() {
+        for (indices, direction) in [
+            ([9, 7, 7, 5], WritingDirection::RightToLeft),
+            ([5, 7, 7, 9], WritingDirection::LeftToRight),
+        ] {
+            // Reading the marks again for each of them would take minutes.
+            let mut indices = indices.to_vec();
+            indices.splice(1..1, std::iter::repeat_n(7, 300_000));
+            let leading = leading_direction(None, &glyphs(&indices), None);
+            assert_eq!(leading, (direction, indices.len()));
         }
     }
 }

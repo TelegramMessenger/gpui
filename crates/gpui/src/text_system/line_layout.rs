@@ -4908,8 +4908,9 @@ struct CachedLine {
     has_mixed_order: bool,
     /// Whether no glyph starts beyond the width of the line.
     is_within_width: bool,
-    /// Set once wrapping has found several glyphs in a cluster of a line with both directions.
-    shares_clusters: std::cell::Cell<bool>,
+    /// Set once wrapping has found a cluster of a line with both directions with glyphs in several
+    /// places or fonts.
+    has_split_clusters: std::cell::Cell<bool>,
 }
 
 const _: () = {
@@ -4929,7 +4930,7 @@ impl CachedLine {
         Self {
             has_mixed_order: layout.has_mixed_order(),
             is_within_width: layout.positions_fit(layout.width),
-            shares_clusters: std::cell::Cell::new(false),
+            has_split_clusters: std::cell::Cell::new(false),
             layout,
             plan: plan.map(Into::into).unwrap_or_default(),
         }
@@ -4971,11 +4972,11 @@ impl CachedLine {
 
         // Each row holds consecutive text, which a line with parts in both directions doesn't
         // paint side by side. Find the rows in the order of the text first.
-        if !self.shares_clusters.get()
+        if !self.has_split_clusters.get()
             && let Some(mixed) = MixedLine::new(line)
         {
             let plan = self.plan.get_or_init(|| {
-                LineLayout::ordered_wrap_plan(text, mixed.glyph_count(), mixed.text_indices())
+                LineLayout::ordered_wrap_plan(text, mixed.cluster_count(), mixed.text_indices())
             });
             let row_starts = mixed.row_starts(plan, width, max_lines);
             if row_starts.is_empty() {
@@ -4984,7 +4985,7 @@ impl CachedLine {
             let (line, boundaries) = mixed.in_rows(text, &row_starts);
             return (Arc::new(line), boundaries);
         }
-        self.shares_clusters.set(true);
+        self.has_split_clusters.set(true);
         self.wrap_clusters(text, width, max_lines)
     }
 
@@ -7791,8 +7792,10 @@ mod tests {
             (seed >> 11) as usize % limit
         };
         let mut compared = 0;
-        let mut shared = 0;
+        let mut split = 0;
         let mut in_spans = 0;
+        let mut shared_in_spans = 0;
+        let mut plain_in_spans = 0;
         for _ in 0..20_000 {
             let mut text = String::new();
             let mut words: Vec<(bool, Vec<usize>)> = Vec::new();
@@ -7823,6 +7826,8 @@ mod tests {
             let fonts = 1 + random(3);
             let mut x = 0.;
             let mut runs: Vec<ShapedRun> = Vec::new();
+            let has_dots = random(3) > 0;
+            let mut has_split_cluster = false;
             let mut shares_cluster = false;
             for (right_to_left, mut indices) in words {
                 if right_to_left {
@@ -7835,13 +7840,25 @@ mod tests {
                         glyphs: ShapedGlyphs::default(),
                     });
                 }
-                // A mark can be drawn by a glyph of its own, next to its letter or behind the word.
-                match random(40) {
-                    0 => indices.insert(0, indices[0]),
-                    1 => indices.push(indices[0]),
-                    _ => {}
+                // Dots and marks can be drawn by glyphs of their own, next to their letter or behind
+                // the word.
+                let dotted = [1, 2, 8][random(3)];
+                indices = indices
+                    .into_iter()
+                    .flat_map(|index| {
+                        let count = if has_dots && random(dotted) == 0 {
+                            1 + random(3)
+                        } else {
+                            1
+                        };
+                        std::iter::repeat_n(index, count)
+                    })
+                    .collect();
+                if random(40) == 0 {
+                    indices.push(indices[0]);
                 }
                 shares_cluster |= !indices.iter().all_unique();
+                has_split_cluster |= !indices.iter().dedup().all_unique();
                 let glyphs = &mut runs.last_mut().unwrap().glyphs;
                 for index in indices {
                     let is_space = text.as_bytes()[index] == b' ';
@@ -7870,9 +7887,11 @@ mod tests {
                 continue;
             }
             let has_spans = MixedLine::new(&line.layout).is_some();
-            assert!(!has_spans || !shares_cluster, "{text:?}");
-            shared += usize::from(shares_cluster);
+            assert!(!has_spans || !has_split_cluster, "{text:?}");
+            split += usize::from(has_split_cluster);
             in_spans += usize::from(has_spans);
+            shared_in_spans += usize::from(has_spans && shares_cluster);
+            plain_in_spans += usize::from(has_spans && !shares_cluster);
             let width = px(5. + random(120) as f32);
             if line.layout.width <= width {
                 continue;
@@ -7883,8 +7902,24 @@ mod tests {
             let clusters = clusters.wrap_clusters(&text, width, max_lines);
             assert_eq!(format!("{spans:?}"), format!("{clusters:?}"), "{text:?}");
             compared += usize::from(!spans.1.is_empty());
+
+            let wrapped = WrappedLineLayout {
+                unwrapped_layout: spans.0,
+                wrap_boundaries: spans.1,
+                wrap_width: Some(width),
+            };
+            let (index, count) = (random(text.len() + 1), random(8));
+            for direction in [VisualCaretDirection::Left, VisualCaretDirection::Right] {
+                let affinity = WrapAffinity::Downstream;
+                assert_eq!(
+                    wrapped.visual_index_from(index, direction, count, affinity),
+                    wrapped.visual_index_from_general(index, direction, count, affinity),
+                    "{text:?}"
+                );
+            }
         }
-        assert!(compared > 5_000 && shared > 1_000 && in_spans > 10_000);
+        assert!(compared > 5_000 && split > 1_000 && in_spans > 10_000);
+        assert!(shared_in_spans > 5_000 && plain_in_spans > 3_000);
     }
 
     /// Only spaces that end the text of a row follow the paragraph.
