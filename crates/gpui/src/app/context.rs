@@ -421,28 +421,18 @@ impl<'a, T: 'static> Context<'a, T> {
     pub fn observe_window_bounds(
         &self,
         window: &mut Window,
-        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
-        let view = self.weak_entity();
-        window.bounds_observers.insert(Box::new(move |window, cx| {
-            view.update(cx, |view, cx| callback(view, window, cx))
-                .is_ok()
-        }))
+        window.bounds_observers.observe_view(self, callback)
     }
 
     /// Register a callback to be invoked when the window is activated or deactivated.
     pub fn observe_window_activation(
         &self,
         window: &mut Window,
-        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
-        let view = self.weak_entity();
-        window
-            .activation_observers
-            .insert(Box::new(move |window, cx| {
-                view.update(cx, |view, cx| callback(view, window, cx))
-                    .is_ok()
-            }))
+        window.activation_observers.observe_view(self, callback)
     }
 
     /// Registers a callback to be invoked when the window's visibility changes
@@ -465,15 +455,9 @@ impl<'a, T: 'static> Context<'a, T> {
     pub fn observe_window_appearance(
         &self,
         window: &mut Window,
-        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
-        let view = self.weak_entity();
-        window
-            .appearance_observers
-            .insert(Box::new(move |window, cx| {
-                view.update(cx, |view, cx| callback(view, window, cx))
-                    .is_ok()
-            }))
+        window.appearance_observers.observe_view(self, callback)
     }
 
     /// Registers a callback invoked when the window moves to another display
@@ -482,28 +466,18 @@ impl<'a, T: 'static> Context<'a, T> {
     pub fn observe_window_display(
         &self,
         window: &mut Window,
-        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
-        let view = self.weak_entity();
-        window.display_observers.insert(Box::new(move |window, cx| {
-            view.update(cx, |view, cx| callback(view, window, cx))
-                .is_ok()
-        }))
+        window.display_observers.observe_view(self, callback)
     }
 
     /// Registers a callback to be invoked when the window button layout changes.
     pub fn observe_button_layout_changed(
         &self,
         window: &mut Window,
-        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
-        let view = self.weak_entity();
-        window
-            .button_layout_observers
-            .insert(Box::new(move |window, cx| {
-                view.update(cx, |view, cx| callback(view, window, cx))
-                    .is_ok()
-            }))
+        window.button_layout_observers.observe_view(self, callback)
     }
 
     /// Registers a callback for [`App::observe_keystrokes`] that updates this entity.

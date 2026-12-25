@@ -378,6 +378,20 @@ pub(crate) type LaidOutViews = SmallVec<[EntityId; 2]>;
 
 type AnyObserver = Box<dyn FnMut(&mut Window, &mut App) -> bool + 'static>;
 
+impl SingleSubscriberSet<AnyObserver> {
+    pub(crate) fn observe_view<T: 'static>(
+        &self,
+        cx: &Context<T>,
+        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+    ) -> Subscription {
+        let view = cx.weak_entity();
+        self.insert(Box::new(move |window, cx| {
+            view.update(cx, |view, cx| callback(view, window, cx))
+                .is_ok()
+        }))
+    }
+}
+
 thread_local! {
     /// Fallback arena used when no app-specific arena is active.
     /// In production, each window draw sets CURRENT_ELEMENT_ARENA to the app's arena.
@@ -12590,6 +12604,17 @@ mod tests {
             .update(cx, |_, window, _| assert!(window.is_visible()))
             .unwrap();
         assert_eq!(test_window.frame_wake_count(), frame_wake_count);
+    }
+
+    #[gpui::test]
+    fn bounds_observer_does_not_keep_its_view_alive(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        let view =
+            cx.update(|window, cx| cx.new(|cx| cx.observe_window_bounds(window, |_, _, _| {})));
+        let weak = view.downgrade();
+        drop(view);
+        cx.update(|_, _| {});
+        weak.assert_released();
     }
 
     /// App learns display state from the platform's display notifications,
