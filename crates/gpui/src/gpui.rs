@@ -180,9 +180,9 @@ pub use atlas::{
     AtlasPage, DEDICATED_TEXTURE_THRESHOLD, DEFAULT_ATLAS_SIZE, HALF_WIDTH_ATLAS_SIZE,
     INITIAL_NON_IMAGE_ATLAS_SIZE, ITEM_SPLIT_THRESHOLD, MAX_PACKED_TILES_PER_TEXTURE,
     MAX_SPARE_TEXTURE_BYTES, MAX_SPARE_TEXTURES, SpareAtlasPool, atlas_texture_byte_size,
-    device_size_to_etagere, etagere_allocator_options, etagere_point_to_device,
-    is_dedicated_atlas_size, is_large_atlas_image, is_valid_atlas_tile_size, page_of_whole_tiles,
-    validate_atlas_tile_upload,
+    bgra_pixels_are_opaque, device_size_to_etagere, etagere_allocator_options,
+    etagere_point_to_device, is_dedicated_atlas_size, is_large_atlas_image,
+    is_valid_atlas_tile_size, page_of_whole_tiles, validate_atlas_tile_upload,
 };
 #[doc(hidden)]
 pub use buffer_retention::{BufferRetention, MAX_IDLE_BUFFER_BYTES, SHRINK_FRAMES};
@@ -292,9 +292,9 @@ pub use platform::WindowingModes;
 pub use platform::layer_shell;
 #[doc(hidden)]
 pub use platform::{
-    A11yActionHandler, A11yActivationHandler, A11yDeactivationHandler, AtlasBackend,
-    AtlasInvalidationFlag, AtlasState, AtlasTextureList, AtlasTextureStorage, HeadlessAtlasBackend,
-    InputRegion, PlatformDispatcher, SystemNotificationResponses, TasksIncluded, TimerQueue,
+    A11yActionHandler, A11yActivationHandler, A11yDeactivationHandler, AtlasBackend, AtlasState,
+    AtlasTextureList, AtlasTextureStorage, HeadlessAtlasBackend, InputRegion, PlatformDispatcher,
+    SharedAtlas, SystemNotificationResponses, TasksIncluded, TimerQueue,
 };
 pub use platform::{
     A11yCallbacks, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry, AtlasKey,

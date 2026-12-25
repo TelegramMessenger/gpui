@@ -399,6 +399,35 @@ pub fn validate_atlas_tile_upload(
     Ok(byte_count)
 }
 
+/// Returns whether every complete 4-byte BGRA/RGBA pixel in `pixels` has alpha `255`.
+pub fn bgra_pixels_are_opaque(pixels: &[u8]) -> bool {
+    const ALPHA_MASK: u32 = u32::from_ne_bytes([0, 0, 0, u8::MAX]);
+    let (blocks, tail) = pixels.as_chunks::<128>();
+    // Accumulating 128-byte blocks with contiguous bitwise AND avoids stride-4 lane gathers so the
+    // loop vectorizes to wide SIMD loads/ANDs, while checking each 2 KiB group keeps early exit on
+    // translucent images.
+    let opaque_blocks = blocks.chunks(16).all(|group| {
+        let mut acc = [u8::MAX; 128];
+        for block in group {
+            for (dst, &src) in acc.iter_mut().zip(block) {
+                *dst &= src;
+            }
+        }
+        acc.as_chunks::<4>()
+            .0
+            .iter()
+            .fold(u32::MAX, |alpha, &pixel| alpha & u32::from_ne_bytes(pixel))
+            & ALPHA_MASK
+            == ALPHA_MASK
+    });
+    opaque_blocks
+        && tail
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[3] == u8::MAX)
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
@@ -1112,5 +1141,92 @@ mod tests {
         assert!(capped.allocate(px(1, 1)).is_none());
         capped.deallocate_tile(first_capped.tile_id);
         assert!(capped.allocate(px(1, 1)).is_some());
+    }
+
+    #[test]
+    fn bgra_pixels_are_opaque_matches_pixel_scan_across_lengths_alignments_and_bits() {
+        let reference = |pixels: &[u8]| {
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == u8::MAX)
+        };
+        let make_opaque_bytes = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|index| {
+                    if index % 4 == 3 {
+                        u8::MAX
+                    } else {
+                        ((index.wrapping_mul(37)) & 0xfe) as u8
+                    }
+                })
+                .collect()
+        };
+
+        for len in [
+            0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 63, 64, 65, 124, 127, 128, 129, 132, 255, 256, 2044,
+            2048, 2052, 2176, 4096, 4227,
+        ] {
+            let mut bytes = make_opaque_bytes(len);
+            assert!(bgra_pixels_are_opaque(&bytes), "opaque len={len}");
+            assert_eq!(bgra_pixels_are_opaque(&bytes), reference(&bytes));
+
+            let rem = len % 4;
+            if rem != 0 {
+                for slot in &mut bytes[len - rem..] {
+                    *slot = 0;
+                }
+                assert!(bgra_pixels_are_opaque(&bytes), "trailing bytes len={len}");
+            }
+        }
+
+        for len in [4, 128, 132, 2048, 2052, 4227] {
+            let pixel_count = len / 4;
+            let mut positions = vec![0, pixel_count - 1];
+            for candidate in [1, 15, 31, 32, 63, 64, 511, 512, 543, 544, 1023, 1024] {
+                if candidate < pixel_count {
+                    positions.push(candidate);
+                }
+            }
+            for pos in positions {
+                for bit in 0..8 {
+                    let mut bytes = make_opaque_bytes(len);
+                    bytes[pos * 4 + 3] = !(1u8 << bit);
+                    assert!(
+                        !bgra_pixels_are_opaque(&bytes),
+                        "expected false for len={len} pos={pos} bit={bit}"
+                    );
+                }
+            }
+        }
+
+        for offset in 1..4 {
+            let mut buf = vec![0u8; offset + 4227];
+            buf[offset..].copy_from_slice(&make_opaque_bytes(4227));
+            assert!(bgra_pixels_are_opaque(&buf[offset..]));
+            for pos in [0, 31, 511, 512, 4227 / 4 - 1] {
+                let mut translucent = buf.clone();
+                translucent[offset + pos * 4 + 3] = 254;
+                assert!(!bgra_pixels_are_opaque(&translucent[offset..]));
+            }
+        }
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..200 {
+            let len = (next() % 5000) as usize;
+            let mut bytes = make_opaque_bytes(len);
+            if len >= 4 && next() % 2 == 0 {
+                let pos = (next() as usize) % (len / 4);
+                bytes[pos * 4 + 3] = (next() % 255) as u8;
+            }
+            assert_eq!(bgra_pixels_are_opaque(&bytes), reference(&bytes));
+        }
     }
 }

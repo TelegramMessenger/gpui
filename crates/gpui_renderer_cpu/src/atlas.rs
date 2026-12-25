@@ -1,11 +1,10 @@
-use std::{borrow::Cow, cell::RefCell, ops::Deref, sync::Arc};
+use std::{ops::Deref, sync::Arc};
 
 use anyhow::{Result, ensure};
 use gpui::{
-    AtlasBackend, AtlasEntry, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId,
-    AtlasTextureKind, AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point,
-    RenderImageParams, RenderSvgParams, Size, SpareAtlasPool, SvgAlphaMask, TileId,
-    atlas_texture_byte_size, is_large_atlas_image, is_valid_atlas_tile_size, point,
+    AtlasBackend, AtlasTextureId, AtlasTextureKind, AtlasTextureList, AtlasTile, Bounds,
+    DevicePixels, Point, SharedAtlas, Size, SpareAtlasPool, TileId, atlas_texture_byte_size,
+    bgra_pixels_are_opaque, is_large_atlas_image, is_valid_atlas_tile_size, point,
 };
 
 #[cfg(gpui_frame_damage)]
@@ -33,9 +32,9 @@ const MAX_TEXTURE_EXTENT: Size<DevicePixels> = Size {
 /// outside, all tiles of a kind are in the same texture, as if that were endless. Scenes sort the
 /// sprites of a layer by their texture, so with a single one they keep the order they were painted
 /// in, and a paragraph is one batch.
+#[derive(Default)]
 pub struct CpuAtlas {
-    state: RefCell<AtlasState<Textures>>,
-    glyphs_invalidated: AtlasInvalidationFlag,
+    state: SharedAtlas<Textures>,
 }
 
 #[derive(Default)]
@@ -169,33 +168,21 @@ impl StoredTile<u32> {
         if cfg!(target_endian = "big") || texels.len() != width.checked_mul(height)? {
             return None;
         }
-        let mut tile = Self {
+        Some(Self {
             texels: Texels::Shared(pixels.clone()),
             stride: width,
             width,
             height,
-            is_opaque: false,
+            is_opaque: bgra_pixels_are_opaque(pixels),
             is_large_image: false,
-        };
-        tile.is_opaque = tile.has_only_opaque_colors();
-        Some(tile)
+        })
     }
 
-    /// Joins a whole row before it looks, which the compiler turns into a few wide instructions.
+    #[cfg(test)]
     fn has_only_opaque_colors(&self) -> bool {
-        self.texels.chunks_exact(self.stride).all(|row| {
-            let (blocks, rest) = row[..self.width].as_chunks::<16>();
-            let mut joined = u32::MAX;
-            for block in blocks {
-                for &texel in block {
-                    joined &= texel;
-                }
-            }
-            for &texel in rest {
-                joined &= texel;
-            }
-            joined >> 24 == 0xff
-        })
+        self.texels
+            .chunks_exact(self.stride)
+            .all(|row| bgra_pixels_are_opaque(bytemuck::cast_slice(&row[..self.width])))
     }
 }
 
@@ -321,17 +308,6 @@ impl<'a> Tiles<'a> {
     }
 }
 
-impl Default for CpuAtlas {
-    fn default() -> Self {
-        let state = AtlasState::new(Textures::default());
-        let glyphs_invalidated = state.glyphs_invalidated_flag();
-        Self {
-            state: RefCell::new(state),
-            glyphs_invalidated,
-        }
-    }
-}
-
 impl CpuAtlas {
     #[cfg(gpui_frame_damage)]
     /// Takes the tiles that were written or removed since the last frame.
@@ -353,92 +329,9 @@ impl CpuAtlas {
     }
 }
 
-impl PlatformAtlas for CpuAtlas {
-    fn get_or_insert_with<'a>(
-        &self,
-        key: AtlasKey,
-        build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
-    ) -> Result<Option<AtlasTile>> {
-        self.state.borrow_mut().get_or_insert_with(key, build)
-    }
-
-    fn share_image(
-        &self,
-        key: RenderImageParams,
-        size: Size<DevicePixels>,
-        pixels: &Arc<Vec<u8>>,
-        is_premultiplied: bool,
-    ) -> Result<Option<AtlasTile>> {
-        self.state.borrow_mut().insert_image_with(key, |textures| {
-            Ok(textures.share_image(size, pixels, is_premultiplied))
-        })
-    }
-
-    fn get_or_insert_svg_with(
-        &self,
-        key: RenderSvgParams,
-        build: &mut dyn FnMut() -> Result<Option<SvgAlphaMask>>,
-    ) -> Result<Option<AtlasEntry>> {
-        self.state.borrow_mut().get_or_insert_svg_with(key, build)
-    }
-
-    fn max_texture_dimension(&self) -> DevicePixels {
-        MAX_TEXTURE_SIZE
-    }
-
-    fn remove(&self, key: &AtlasKey) {
-        self.state.borrow_mut().remove(key);
-    }
-
-    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.state.borrow_mut().remove_where(predicate);
-    }
-
-    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.borrow().texture_bytes(texture_id)
-    }
-
-    fn trim_tile_index(&self) {
-        let mut state = self.state.borrow_mut();
-        state.trim_tile_index();
-        let textures = &mut state.backend;
-        textures.spare_polychrome.trim();
-        textures.monochrome.trim();
-        textures.polychrome.trim();
-        textures.subpixel.trim();
-    }
-
-    fn release_spare_textures(&self) {
-        self.state
-            .borrow_mut()
-            .backend
-            .spare_polychrome
-            .clear_and_shrink();
-    }
-
-    fn take_glyphs_invalidated(&self) -> bool {
-        self.glyphs_invalidated.take()
-    }
-}
+gpui::delegate_platform_atlas!(CpuAtlas, state);
 
 impl Textures {
-    fn share_image(
-        &mut self,
-        size: Size<DevicePixels>,
-        pixels: &Arc<Vec<u8>>,
-        is_premultiplied: bool,
-    ) -> Option<AtlasTile> {
-        if !is_valid_atlas_tile_size(size, MAX_TEXTURE_EXTENT) {
-            return None;
-        }
-        let tile = StoredTile::share(size.width.0 as usize, size.height.0 as usize, pixels)?;
-        if !tile.is_opaque && !is_premultiplied {
-            return None;
-        }
-        let origin = self.polychrome.insert(tile);
-        Some(self.inserted(AtlasTextureKind::Polychrome, origin, size))
-    }
-
     /// The tile that was just stored at `origin`.
     fn inserted(
         &mut self,
@@ -460,6 +353,38 @@ impl Textures {
 }
 
 impl AtlasBackend for Textures {
+    fn max_texture_dimension(&self) -> DevicePixels {
+        MAX_TEXTURE_SIZE
+    }
+
+    fn can_share_image(&self, _pixels: &[u8]) -> bool {
+        true
+    }
+
+    fn share_image(
+        &mut self,
+        size: Size<DevicePixels>,
+        pixels: &Arc<Vec<u8>>,
+        is_premultiplied: bool,
+    ) -> Result<Option<AtlasTile>> {
+        if !is_valid_atlas_tile_size(size, MAX_TEXTURE_EXTENT) {
+            return Ok(None);
+        }
+        let Some(tile) = StoredTile::share(size.width.0 as usize, size.height.0 as usize, pixels)
+        else {
+            return Ok(None);
+        };
+        if !tile.is_opaque && !is_premultiplied {
+            return Ok(None);
+        }
+        let origin = self.polychrome.insert(tile);
+        Ok(Some(self.inserted(
+            AtlasTextureKind::Polychrome,
+            origin,
+            size,
+        )))
+    }
+
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
@@ -536,13 +461,25 @@ impl AtlasBackend for Textures {
             AtlasTextureKind::Subpixel => self.subpixel.bytes,
         }
     }
+
+    fn trim(&mut self) {
+        self.spare_polychrome.trim();
+        self.monochrome.trim();
+        self.polychrome.trim();
+        self.subpixel.trim();
+    }
+
+    fn release_spare_textures(&mut self) {
+        self.spare_polychrome.clear_and_shrink();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use anyhow::Context as _;
-    use gpui::{ImageId, size};
+    use gpui::{AtlasKey, ImageId, PlatformAtlas, RenderImageParams, size};
+    use std::borrow::Cow;
 
     #[test]
     fn a_closed_gallery_leaves_no_places_for_its_images() -> Result<()> {

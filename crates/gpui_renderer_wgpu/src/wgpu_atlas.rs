@@ -1,15 +1,14 @@
 use anyhow::{Context as _, Result};
 use gpui::{
-    AtlasBackend, AtlasChanges, AtlasInvalidationFlag, AtlasKey, AtlasPage, AtlasState,
-    AtlasTextureId, AtlasTextureKind, AtlasTextureStorage, AtlasTile, Bounds, BufferRetention,
-    DEFAULT_ATLAS_SIZE, DevicePixels, HALF_WIDTH_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE,
-    MAX_IDLE_BUFFER_BYTES, PlatformAtlas, Point, Size, SpareAtlasPool, atlas_texture_byte_size,
-    is_dedicated_atlas_size, is_large_atlas_image, is_valid_atlas_tile_size, page_of_whole_tiles,
-    validate_atlas_tile_upload,
+    AtlasBackend, AtlasChanges, AtlasPage, AtlasState, AtlasTextureId, AtlasTextureKind,
+    AtlasTextureStorage, AtlasTile, Bounds, BufferRetention, DEFAULT_ATLAS_SIZE, DevicePixels,
+    HALF_WIDTH_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE, MAX_IDLE_BUFFER_BYTES, Point, SharedAtlas,
+    Size, SpareAtlasPool, atlas_texture_byte_size, is_dedicated_atlas_size, is_large_atlas_image,
+    is_valid_atlas_tile_size, page_of_whole_tiles, validate_atlas_tile_upload,
 };
 #[cfg(not(target_family = "wasm"))]
 use parking_lot::Mutex;
-use std::{borrow::Cow, cell::RefCell, sync::Arc};
+use std::sync::Arc;
 #[cfg(not(target_family = "wasm"))]
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -44,8 +43,7 @@ struct ReclaimPollState {
 }
 
 pub struct WgpuAtlas {
-    state: RefCell<AtlasState<WgpuAtlasTextures>>,
-    glyphs_invalidated: AtlasInvalidationFlag,
+    state: SharedAtlas<WgpuAtlasTextures>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -124,35 +122,32 @@ impl WgpuAtlas {
         color_texture_format: wgpu::TextureFormat,
     ) -> Self {
         let max_texture_size = device.limits().max_texture_dimension_2d;
-        let state = AtlasState::new(WgpuAtlasTextures {
-            device_errors,
-            device,
-            queue,
-            max_texture_size,
-            color_texture_format,
-            storage: WgpuAtlasStorage::default(),
-            spare_textures: SpareAtlasPool::new(None),
-            frame: 0,
-            image_strip: ImageUploadStrip::default(),
-            shelf_strips: ShelfUploadStaging::default(),
-            pending_upload_bytes: 0,
-            pending_upload_padding_bytes: 0,
-            released_texture_bytes: 0,
-            live_packed_bytes: 0,
-            live_dedicated_bytes: 0,
-            live_image_bytes: 0,
-            live_textures: 0,
-            peak_bytes: 0,
-            dropped_textures: false,
-            changes: AtlasChanges::default(),
-            dropped_texture_count: 0,
-            #[cfg(not(target_family = "wasm"))]
-            reclaim_poll: Arc::new(Mutex::new(ReclaimPollState::default())),
-        });
-        let glyphs_invalidated = state.glyphs_invalidated_flag();
         WgpuAtlas {
-            state: RefCell::new(state),
-            glyphs_invalidated,
+            state: SharedAtlas::new(WgpuAtlasTextures {
+                device_errors,
+                device,
+                queue,
+                max_texture_size,
+                color_texture_format,
+                storage: WgpuAtlasStorage::default(),
+                spare_textures: SpareAtlasPool::new(None),
+                frame: 0,
+                image_strip: ImageUploadStrip::default(),
+                shelf_strips: ShelfUploadStaging::default(),
+                pending_upload_bytes: 0,
+                pending_upload_padding_bytes: 0,
+                released_texture_bytes: 0,
+                live_packed_bytes: 0,
+                live_dedicated_bytes: 0,
+                live_image_bytes: 0,
+                live_textures: 0,
+                peak_bytes: 0,
+                dropped_textures: false,
+                changes: AtlasChanges::default(),
+                dropped_texture_count: 0,
+                #[cfg(not(target_family = "wasm"))]
+                reclaim_poll: Arc::new(Mutex::new(ReclaimPollState::default())),
+            }),
         }
     }
 
@@ -355,7 +350,7 @@ impl WgpuAtlas {
     }
 
     fn remove_tiles(&self, label: &str, remove: impl FnOnce(&mut AtlasState<WgpuAtlasTextures>)) {
-        if self.device_lost() {
+        if self.state.borrow().backend.device_lost() {
             return;
         }
         #[cfg(not(target_family = "wasm"))]
@@ -385,70 +380,24 @@ impl WgpuAtlas {
             }
         }
     }
-
-    fn device_lost(&self) -> bool {
-        self.state
-            .borrow()
-            .backend
-            .device_errors
-            .as_ref()
-            .is_some_and(|errors| errors.device_lost())
-    }
 }
 
-impl PlatformAtlas for WgpuAtlas {
-    fn get_or_insert_svg_with(
-        &self,
-        key: gpui::RenderSvgParams,
-        build: &mut dyn FnMut() -> Result<Option<gpui::SvgAlphaMask>>,
-    ) -> Result<Option<gpui::AtlasEntry>> {
-        if self.device_lost() {
-            return Ok(None);
-        }
-        self.state.borrow_mut().get_or_insert_svg_with(key, build)
-    }
-
-    fn max_texture_dimension(&self) -> DevicePixels {
-        DevicePixels(self.state.borrow().backend.max_texture_size as i32)
-    }
-
-    fn get_or_insert_with<'a>(
-        &self,
-        key: AtlasKey,
-        build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
-    ) -> Result<Option<AtlasTile>> {
-        if self.device_lost() {
-            return Ok(None);
-        }
-        self.state.borrow_mut().get_or_insert_with(key, build)
-    }
-
-    fn remove(&self, key: &AtlasKey) {
-        self.remove_tiles("remove", |state| state.remove(key));
-    }
-
-    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.remove_tiles("remove_where", |state| state.remove_where(predicate));
-    }
-
-    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.borrow().texture_bytes(texture_id)
-    }
-
-    fn trim_tile_index(&self) {
-        self.state.borrow_mut().trim_tile_index();
-    }
-
-    fn release_spare_textures(&self) {
-        self.state.borrow_mut().backend.spare_textures.clear();
-    }
-
-    fn take_glyphs_invalidated(&self) -> bool {
-        self.glyphs_invalidated.take()
-    }
-}
+gpui::delegate_platform_atlas!(
+    WgpuAtlas,
+    state,
+    remove: |this, key| this.remove_tiles("remove", |state| state.remove(key)),
+    remove_where: |this, predicate| this.remove_tiles("remove_where", |state| state.remove_where(predicate)),
+);
 
 impl AtlasBackend for WgpuAtlasTextures {
+    fn max_texture_dimension(&self) -> DevicePixels {
+        DevicePixels(self.max_texture_size as i32)
+    }
+
+    fn is_available(&self) -> bool {
+        !self.device_lost()
+    }
+
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
@@ -538,9 +487,19 @@ impl AtlasBackend for WgpuAtlasTextures {
             .get(texture_id)
             .map_or(0, |texture| texture.byte_size)
     }
+
+    fn release_spare_textures(&mut self) {
+        self.spare_textures.clear();
+    }
 }
 
 impl WgpuAtlasTextures {
+    fn device_lost(&self) -> bool {
+        self.device_errors
+            .as_ref()
+            .is_some_and(|errors| errors.device_lost())
+    }
+
     fn reset_storage(&mut self) {
         self.storage.clear();
         self.spare_textures.clear();
@@ -1478,9 +1437,8 @@ fn swizzle_upload_data<'a>(
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
-    use gpui::block_on;
-    use gpui::{ImageId, RenderImageParams};
-    use std::sync::Arc;
+    use gpui::{AtlasKey, ImageId, PlatformAtlas, RenderImageParams, block_on};
+    use std::{borrow::Cow, sync::Arc};
 
     fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
         let (_, _, device, queue) = test_device(None)?;

@@ -2,12 +2,11 @@ mod shared_texture;
 
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
-    AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasPage, AtlasState, AtlasTextureId,
-    AtlasTextureKind, AtlasTextureStorage, AtlasTile, DEDICATED_TEXTURE_THRESHOLD,
-    DEFAULT_ATLAS_SIZE, DevicePixels, HALF_WIDTH_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE,
-    ITEM_SPLIT_THRESHOLD, PlatformAtlas, Point, RenderImageParams, Size, SpareAtlasPool, TileId,
-    atlas_texture_byte_size, is_dedicated_atlas_size, is_large_atlas_image,
-    is_valid_atlas_tile_size, validate_atlas_tile_upload,
+    AtlasBackend, AtlasPage, AtlasTextureId, AtlasTextureKind, AtlasTextureStorage, AtlasTile,
+    DEDICATED_TEXTURE_THRESHOLD, DEFAULT_ATLAS_SIZE, DevicePixels, HALF_WIDTH_ATLAS_SIZE,
+    INITIAL_NON_IMAGE_ATLAS_SIZE, ITEM_SPLIT_THRESHOLD, Point, SharedAtlas, Size, SpareAtlasPool,
+    TileId, atlas_texture_byte_size, bgra_pixels_are_opaque, is_dedicated_atlas_size,
+    is_large_atlas_image, is_valid_atlas_tile_size, validate_atlas_tile_upload,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
@@ -15,10 +14,9 @@ use objc2_metal::{
     MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use parking_lot::Mutex;
-use shared_texture::{is_opaque, shared_texture};
+use shared_texture::shared_texture;
 use std::{
-    borrow::Cow,
-    cell::{Cell, RefCell},
+    cell::Cell,
     ptr::{self, NonNull},
     sync::Arc,
 };
@@ -45,8 +43,7 @@ impl Drop for MetalAtlasFrameGuard {
 }
 
 pub struct MetalAtlas {
-    state: RefCell<AtlasState<MetalAtlasTextures>>,
-    glyphs_invalidated: AtlasInvalidationFlag,
+    state: SharedAtlas<MetalAtlasTextures>,
 }
 
 impl MetalAtlas {
@@ -54,20 +51,17 @@ impl MetalAtlas {
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         supports_shared_storage: bool,
     ) -> Self {
-        let state = AtlasState::new(MetalAtlasTextures {
-            device,
-            supports_shared_storage,
-            storage: AtlasTextureStorage::default(),
-            next_frame_id: 0,
-            in_flight_frames: Arc::default(),
-            oldest_at_last_reclaim: None,
-            pending_deallocations: Vec::new(),
-            spare_textures: SpareAtlasPool::default(),
-        });
-        let glyphs_invalidated = state.glyphs_invalidated_flag();
         MetalAtlas {
-            state: RefCell::new(state),
-            glyphs_invalidated,
+            state: SharedAtlas::new(MetalAtlasTextures {
+                device,
+                supports_shared_storage,
+                storage: AtlasTextureStorage::default(),
+                next_frame_id: 0,
+                in_flight_frames: Arc::default(),
+                oldest_at_last_reclaim: None,
+                pending_deallocations: Vec::new(),
+                spare_textures: SpareAtlasPool::default(),
+            }),
         }
     }
 
@@ -158,71 +152,48 @@ struct MetalAtlasTextures {
     spare_textures: SpareAtlasPool<SpareTexture>,
 }
 
-impl PlatformAtlas for MetalAtlas {
-    fn get_or_insert_svg_with(
-        &self,
-        key: gpui::RenderSvgParams,
-        build: &mut dyn FnMut() -> Result<Option<gpui::SvgAlphaMask>>,
-    ) -> Result<Option<gpui::AtlasEntry>> {
-        self.state.borrow_mut().get_or_insert_svg_with(key, build)
-    }
+gpui::delegate_platform_atlas!(MetalAtlas, state);
 
+impl AtlasBackend for MetalAtlasTextures {
     fn max_texture_dimension(&self) -> DevicePixels {
         MAX_TEXTURE_SIZE.width
     }
 
-    fn get_or_insert_with<'a>(
-        &self,
-        key: AtlasKey,
-        build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
-    ) -> Result<Option<AtlasTile>> {
-        self.state.borrow_mut().get_or_insert_with(key, build)
+    fn can_share_image(&self, pixels: &[u8]) -> bool {
+        /// Smaller images aren't worth a memory mapping of their own.
+        const MIN_SHARED_BYTES: usize = 1024 * 1024;
+        pixels.len() >= MIN_SHARED_BYTES
     }
 
     fn share_image(
-        &self,
-        key: RenderImageParams,
+        &mut self,
         size: Size<DevicePixels>,
         pixels: &Arc<Vec<u8>>,
         is_premultiplied: bool,
     ) -> Result<Option<AtlasTile>> {
-        /// Smaller images aren't worth a memory mapping of their own.
-        const MIN_SHARED_BYTES: usize = 1024 * 1024;
-
-        if pixels.len() < MIN_SHARED_BYTES {
+        let kind = AtlasTextureKind::Polychrome;
+        // Other GPUs have memory of their own, or keep a second copy of managed textures.
+        if !self.supports_shared_storage
+            || !is_dedicated_atlas_size(size)
+            || !is_valid_atlas_tile_size(size, MAX_TEXTURE_SIZE)
+        {
             return Ok(None);
         }
-        self.state.borrow_mut().insert_image_with(key, |textures| {
-            textures.share_image(size, pixels, is_premultiplied)
-        })
+        let upload = AtlasUpload::new(kind, size, pixels)?;
+        if !is_premultiplied && !bgra_pixels_are_opaque(&pixels[..upload.byte_count()]) {
+            return Ok(None);
+        }
+        let texture = self.push_texture(size, kind, true, true, Some(pixels))?;
+        let tile = texture
+            .page
+            .allocate(size)
+            .context("allocating atlas tile")?;
+        if !texture.shares_pixels {
+            texture.upload(tile.bounds.origin, &upload)?;
+        }
+        Ok(Some(tile))
     }
 
-    fn remove(&self, key: &AtlasKey) {
-        self.state.borrow_mut().remove(key);
-    }
-
-    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.state.borrow_mut().remove_where(predicate);
-    }
-
-    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.borrow().texture_bytes(texture_id)
-    }
-
-    fn trim_tile_index(&self) {
-        self.state.borrow_mut().trim_tile_index();
-    }
-
-    fn release_spare_textures(&self) {
-        self.state.borrow_mut().backend.spare_textures.clear();
-    }
-
-    fn take_glyphs_invalidated(&self) -> bool {
-        self.glyphs_invalidated.take()
-    }
-}
-
-impl AtlasBackend for MetalAtlasTextures {
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
@@ -285,38 +256,13 @@ impl AtlasBackend for MetalAtlasTextures {
         self.texture(texture_id)
             .map_or(0, |texture| texture.byte_size)
     }
+
+    fn release_spare_textures(&mut self) {
+        self.spare_textures.clear();
+    }
 }
 
 impl MetalAtlasTextures {
-    fn share_image(
-        &mut self,
-        size: Size<DevicePixels>,
-        pixels: &Arc<Vec<u8>>,
-        is_premultiplied: bool,
-    ) -> Result<Option<AtlasTile>> {
-        let kind = AtlasTextureKind::Polychrome;
-        // Other GPUs have memory of their own, or keep a second copy of managed textures.
-        if !self.supports_shared_storage
-            || !is_dedicated_atlas_size(size)
-            || !is_valid_atlas_tile_size(size, MAX_TEXTURE_SIZE)
-        {
-            return Ok(None);
-        }
-        let upload = AtlasUpload::new(kind, size, pixels)?;
-        if !is_premultiplied && !is_opaque(&pixels[..upload.byte_count()]) {
-            return Ok(None);
-        }
-        let texture = self.push_texture(size, kind, true, true, Some(pixels))?;
-        let tile = texture
-            .page
-            .allocate(size)
-            .context("allocating atlas tile")?;
-        if !texture.shares_pixels {
-            texture.upload(tile.bounds.origin, &upload)?;
-        }
-        Ok(Some(tile))
-    }
-
     /// Keeps the texture of a released image for the next one of its size.
     fn spare(&mut self, texture: MetalAtlasTexture) {
         if self.supports_shared_storage
@@ -688,7 +634,7 @@ impl<'a> AtlasUpload<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Bounds, PlatformAtlas, point, size};
+    use gpui::{AtlasKey, Bounds, PlatformAtlas, point, size};
     use objc2::rc::autoreleasepool;
     use objc2_metal::{
         MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,

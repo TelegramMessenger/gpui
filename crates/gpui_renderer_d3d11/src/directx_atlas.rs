@@ -1,5 +1,4 @@
 use anyhow::Context as _;
-use std::cell::RefCell;
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -12,9 +11,9 @@ use windows::Win32::Graphics::{
 };
 
 use gpui::{
-    AtlasBackend, AtlasChanges, AtlasInvalidationFlag, AtlasKey, AtlasPage, AtlasState,
-    AtlasTextureId, AtlasTextureKind, AtlasTextureStorage, AtlasTile, Bounds, DEFAULT_ATLAS_SIZE,
-    DevicePixels, HALF_WIDTH_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE, PlatformAtlas, Size,
+    AtlasBackend, AtlasChanges, AtlasPage, AtlasState, AtlasTextureId, AtlasTextureKind,
+    AtlasTextureStorage, AtlasTile, Bounds, DEFAULT_ATLAS_SIZE, DevicePixels,
+    HALF_WIDTH_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE, SharedAtlas, Size,
     atlas_texture_byte_size, is_dedicated_atlas_size, is_valid_atlas_tile_size,
     validate_atlas_tile_upload,
 };
@@ -33,8 +32,7 @@ fn texture_format(kind: AtlasTextureKind) -> DXGI_FORMAT {
 }
 
 pub(crate) struct DirectXAtlas {
-    state: RefCell<AtlasState<DirectXAtlasTextures>>,
-    glyphs_invalidated: AtlasInvalidationFlag,
+    state: SharedAtlas<DirectXAtlasTextures>,
 }
 
 struct DirectXAtlasTextures {
@@ -61,20 +59,17 @@ struct AtlasBacking {
 
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
-        let state = AtlasState::new(DirectXAtlasTextures {
-            device: device.clone(),
-            device_context: device_context.clone(),
-            storage: AtlasTextureStorage::default(),
-            max_size: max_texture_size(device),
-            changes: AtlasChanges::default(),
-            image_strip: None,
-            strip_bytes: Vec::new(),
-            last_image: None,
-        });
-        let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
-            state: RefCell::new(state),
-            glyphs_invalidated,
+            state: SharedAtlas::new(DirectXAtlasTextures {
+                device: device.clone(),
+                device_context: device_context.clone(),
+                storage: AtlasTextureStorage::default(),
+                max_size: max_texture_size(device),
+                changes: AtlasChanges::default(),
+                image_strip: None,
+                strip_bytes: Vec::new(),
+                last_image: None,
+            }),
         }
     }
 
@@ -139,51 +134,18 @@ impl DirectXAtlas {
     }
 }
 
-impl PlatformAtlas for DirectXAtlas {
-    fn get_or_insert_svg_with(
-        &self,
-        key: gpui::RenderSvgParams,
-        build: &mut dyn FnMut() -> anyhow::Result<Option<gpui::SvgAlphaMask>>,
-    ) -> anyhow::Result<Option<gpui::AtlasEntry>> {
-        self.state.borrow_mut().get_or_insert_svg_with(key, build)
-    }
-
-    fn max_texture_dimension(&self) -> DevicePixels {
-        self.state.borrow().backend.max_size.width
-    }
-
-    fn get_or_insert_with<'a>(
-        &self,
-        key: AtlasKey,
-        build: &mut dyn FnMut() -> anyhow::Result<
-            Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
-        >,
-    ) -> anyhow::Result<Option<AtlasTile>> {
-        self.state.borrow_mut().get_or_insert_with(key, build)
-    }
-
-    fn remove(&self, key: &AtlasKey) {
-        self.remove_tiles(|state| state.remove(key));
-    }
-
-    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.remove_tiles(|state| state.remove_where(predicate));
-    }
-
-    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.borrow().texture_bytes(texture_id)
-    }
-
-    fn trim_tile_index(&self) {
-        self.state.borrow_mut().trim_tile_index();
-    }
-
-    fn take_glyphs_invalidated(&self) -> bool {
-        self.glyphs_invalidated.take()
-    }
-}
+gpui::delegate_platform_atlas!(
+    DirectXAtlas,
+    state,
+    remove: |this, key| this.remove_tiles(|state| state.remove(key)),
+    remove_where: |this, predicate| this.remove_tiles(|state| state.remove_where(predicate)),
+);
 
 impl AtlasBackend for DirectXAtlasTextures {
+    fn max_texture_dimension(&self) -> DevicePixels {
+        self.max_size.width
+    }
+
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
@@ -511,7 +473,7 @@ fn max_texture_size(device: &ID3D11Device) -> Size<DevicePixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{ImageId, Point, RenderImageParams};
+    use gpui::{AtlasKey, ImageId, PlatformAtlas, Point, RenderImageParams};
     use std::borrow::Cow;
     use windows::Win32::{
         Foundation::HMODULE,

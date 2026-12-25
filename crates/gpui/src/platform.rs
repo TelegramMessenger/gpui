@@ -2578,6 +2578,14 @@ pub trait PlatformAtlas {
 
 #[doc(hidden)]
 pub trait AtlasBackend {
+    fn max_texture_dimension(&self) -> DevicePixels {
+        DevicePixels(i32::MAX)
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
@@ -2586,30 +2594,33 @@ pub trait AtlasBackend {
         bytes: &[u8],
     ) -> Result<AtlasTile>;
 
+    fn can_share_image(&self, _pixels: &[u8]) -> bool {
+        false
+    }
+
+    fn share_image(
+        &mut self,
+        _size: Size<DevicePixels>,
+        _pixels: &Arc<Vec<u8>>,
+        _is_premultiplied: bool,
+    ) -> Result<Option<AtlasTile>> {
+        Ok(None)
+    }
+
     fn remove(&mut self, tile: AtlasTile);
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
-}
 
-#[doc(hidden)]
-#[derive(Clone, Default)]
-pub struct AtlasInvalidationFlag(Rc<Cell<bool>>);
+    fn trim(&mut self) {}
 
-impl AtlasInvalidationFlag {
-    pub fn mark(&self) {
-        self.0.set(true);
-    }
-
-    pub fn take(&self) -> bool {
-        self.0.take()
-    }
+    fn release_spare_textures(&mut self) {}
 }
 
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasEntry>,
     tile_index_retention: crate::buffer_retention::BufferRetention,
-    glyphs_invalidated: AtlasInvalidationFlag,
+    glyphs_invalidated: Rc<Cell<bool>>,
     pub backend: Backend,
 }
 
@@ -2618,12 +2629,12 @@ impl<Backend> AtlasState<Backend> {
         Self {
             tiles_by_key: FxHashMap::default(),
             tile_index_retention: crate::buffer_retention::BufferRetention::default(),
-            glyphs_invalidated: AtlasInvalidationFlag::default(),
+            glyphs_invalidated: Rc::default(),
             backend,
         }
     }
 
-    pub fn glyphs_invalidated_flag(&self) -> AtlasInvalidationFlag {
+    fn glyphs_invalidated_flag(&self) -> Rc<Cell<bool>> {
         self.glyphs_invalidated.clone()
     }
 
@@ -2631,21 +2642,10 @@ impl<Backend> AtlasState<Backend> {
         self.tiles_by_key.contains_key(key)
     }
 
-    /// Keep room for scrolling through full pages, but release a gallery's
-    /// high-water allocation once the smaller working set has settled.
-    pub fn trim_tile_index(&mut self) {
-        let used = self.tiles_by_key.len();
-        crate::buffer_retention::shrink_map(
-            &mut self.tiles_by_key,
-            &mut self.tile_index_retention,
-            used,
-        );
-    }
-
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
         reset_backend(&mut self.backend);
-        self.glyphs_invalidated.mark();
+        self.glyphs_invalidated.set(true);
     }
 }
 
@@ -2661,6 +2661,9 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
+        if !self.backend.is_available() {
+            return Ok(None);
+        }
         let entry =
             self.get_or_insert_entry(
                 key,
@@ -2669,19 +2672,25 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         Ok(entry.map(|entry| entry.tile))
     }
 
-    /// The tile of an image. If it isn't cached yet, that is the one that `insert` returns.
-    pub fn insert_image_with(
+    pub fn share_image(
         &mut self,
         key: RenderImageParams,
-        insert: impl FnOnce(&mut Backend) -> Result<Option<AtlasTile>>,
+        size: Size<DevicePixels>,
+        pixels: &Arc<Vec<u8>>,
+        is_premultiplied: bool,
     ) -> Result<Option<AtlasTile>> {
+        if !self.backend.is_available() || !self.backend.can_share_image(pixels) {
+            return Ok(None);
+        }
         match self.tiles_by_key.entry(key.into()) {
             Entry::Occupied(entry) => Ok(Some(entry.get().tile)),
             Entry::Vacant(entry) => {
-                let tile = insert(&mut self.backend)?;
+                let tile = self.backend.share_image(size, pixels, is_premultiplied)?;
                 if let Some(tile) = tile {
-                    let svg_size = None;
-                    entry.insert(AtlasEntry { tile, svg_size });
+                    entry.insert(AtlasEntry {
+                        tile,
+                        svg_size: None,
+                    });
                 }
                 Ok(tile)
             }
@@ -2693,6 +2702,9 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: RenderSvgParams,
         build: &mut dyn FnMut() -> Result<Option<crate::SvgAlphaMask>>,
     ) -> Result<Option<AtlasEntry>> {
+        if !self.backend.is_available() {
+            return Ok(None);
+        }
         self.get_or_insert_entry(key.into(), || {
             Ok(build()?.map(|mask| (mask.size, Cow::Owned(mask.bytes), Some(mask.intrinsic_size))))
         })
@@ -2724,7 +2736,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         if let Some(entry) = self.tiles_by_key.remove(key) {
             self.backend.remove(entry.tile);
             if matches!(key, AtlasKey::Glyph(_)) {
-                self.glyphs_invalidated.mark();
+                self.glyphs_invalidated.set(true);
             }
         }
     }
@@ -2742,32 +2754,166 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             }
         });
         if removed_glyph {
-            self.glyphs_invalidated.mark();
+            self.glyphs_invalidated.set(true);
         }
     }
 
     pub fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
         self.backend.texture_bytes(texture_id)
     }
+
+    /// Keep room for scrolling through full pages, but release a gallery's
+    /// high-water allocation once the smaller working set has settled.
+    pub fn trim_tile_index(&mut self) {
+        let used = self.tiles_by_key.len();
+        crate::buffer_retention::shrink_map(
+            &mut self.tiles_by_key,
+            &mut self.tile_index_retention,
+            used,
+        );
+        self.backend.trim();
+    }
+
+    pub fn release_spare_textures(&mut self) {
+        self.backend.release_spare_textures();
+    }
 }
 
-/// A sprite atlas for windows without a GPU. It hands out uniquely identified
-/// tiles without uploading any pixels, so glyph, SVG, and image painting can
-/// run to completion in tests and headless platforms.
-pub struct HeadlessAtlas {
-    state: RefCell<AtlasState<HeadlessAtlasBackend>>,
-    glyphs_invalidated: AtlasInvalidationFlag,
+/// Shared cell and glyph-invalidation tracking backing a [`PlatformAtlas`] implementation.
+#[doc(hidden)]
+pub struct SharedAtlas<Backend> {
+    state: RefCell<AtlasState<Backend>>,
+    glyphs_invalidated: Rc<Cell<bool>>,
 }
 
-impl Default for HeadlessAtlas {
-    fn default() -> Self {
-        let state = AtlasState::default();
+impl<Backend> SharedAtlas<Backend> {
+    pub fn new(backend: Backend) -> Self {
+        let state = AtlasState::new(backend);
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         Self {
             state: RefCell::new(state),
             glyphs_invalidated,
         }
     }
+
+    pub fn borrow(&self) -> std::cell::Ref<'_, AtlasState<Backend>> {
+        self.state.borrow()
+    }
+
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, AtlasState<Backend>> {
+        self.state.borrow_mut()
+    }
+
+    pub fn get_mut(&mut self) -> &mut AtlasState<Backend> {
+        self.state.get_mut()
+    }
+
+    pub fn take_glyphs_invalidated(&self) -> bool {
+        self.glyphs_invalidated.take()
+    }
+}
+
+impl<Backend: Default> Default for SharedAtlas<Backend> {
+    fn default() -> Self {
+        Self::new(Backend::default())
+    }
+}
+
+/// Implements [`PlatformAtlas`] for a wrapper type whose `$field` is a [`SharedAtlas`].
+#[doc(hidden)]
+#[macro_export]
+macro_rules! delegate_platform_atlas {
+    (
+        $type:ty,
+        $field:ident,
+        remove: |$remove_this:ident, $key:ident| $remove_body:expr,
+        remove_where: |$where_this:ident, $predicate:ident| $where_body:expr,
+        $($extra:item)*
+    ) => {
+        impl $crate::PlatformAtlas for $type {
+            fn max_texture_dimension(&self) -> $crate::DevicePixels {
+                $crate::AtlasBackend::max_texture_dimension(&self.$field.borrow().backend)
+            }
+
+            fn get_or_insert_with<'a>(
+                &self,
+                key: $crate::AtlasKey,
+                build: &mut dyn FnMut() -> $crate::Result<
+                    Option<(
+                        $crate::Size<$crate::DevicePixels>,
+                        std::borrow::Cow<'a, [u8]>,
+                    )>,
+                >,
+            ) -> $crate::Result<Option<$crate::AtlasTile>> {
+                self.$field.borrow_mut().get_or_insert_with(key, build)
+            }
+
+            fn get_or_insert_svg_with(
+                &self,
+                key: $crate::RenderSvgParams,
+                build: &mut dyn FnMut() -> $crate::Result<Option<$crate::SvgAlphaMask>>,
+            ) -> $crate::Result<Option<$crate::AtlasEntry>> {
+                self.$field.borrow_mut().get_or_insert_svg_with(key, build)
+            }
+
+            fn share_image(
+                &self,
+                key: $crate::RenderImageParams,
+                size: $crate::Size<$crate::DevicePixels>,
+                pixels: &std::sync::Arc<Vec<u8>>,
+                is_premultiplied: bool,
+            ) -> $crate::Result<Option<$crate::AtlasTile>> {
+                self.$field
+                    .borrow_mut()
+                    .share_image(key, size, pixels, is_premultiplied)
+            }
+
+            fn remove(&self, $key: &$crate::AtlasKey) {
+                let $remove_this = self;
+                $remove_body;
+            }
+
+            fn remove_where(&self, $predicate: &mut dyn FnMut(&$crate::AtlasKey) -> bool) {
+                let $where_this = self;
+                $where_body;
+            }
+
+            fn texture_bytes(&self, texture_id: $crate::AtlasTextureId) -> usize {
+                self.$field.borrow().texture_bytes(texture_id)
+            }
+
+            fn trim_tile_index(&self) {
+                self.$field.borrow_mut().trim_tile_index();
+            }
+
+            fn release_spare_textures(&self) {
+                self.$field.borrow_mut().release_spare_textures();
+            }
+
+            fn take_glyphs_invalidated(&self) -> bool {
+                self.$field.take_glyphs_invalidated()
+            }
+
+            $($extra)*
+        }
+    };
+    ($type:ty, $field:ident $(, $($extra:item)*)?) => {
+        $crate::delegate_platform_atlas!(
+            $type,
+            $field,
+            remove: |this, key| this.$field.borrow_mut().remove(key),
+            remove_where: |this, predicate| this.$field.borrow_mut().remove_where(predicate),
+            $( $($extra)* )?
+        );
+    };
+}
+
+/// A sprite atlas for windows without a GPU. It hands out uniquely identified
+/// tiles without uploading any pixels, so glyph, SVG, and image painting can
+/// run to completion in tests and headless platforms.
+#[derive(Default)]
+pub struct HeadlessAtlas {
+    state: SharedAtlas<HeadlessAtlasBackend>,
 }
 
 #[doc(hidden)]
@@ -2814,48 +2960,14 @@ impl AtlasBackend for HeadlessAtlasBackend {
     }
 }
 
-impl PlatformAtlas for HeadlessAtlas {
-    fn get_or_insert_svg_with(
-        &self,
-        key: RenderSvgParams,
-        build: &mut dyn FnMut() -> Result<Option<crate::SvgAlphaMask>>,
-    ) -> Result<Option<AtlasEntry>> {
-        self.state.borrow_mut().get_or_insert_svg_with(key, build)
-    }
-
-    fn get_or_insert_with<'a>(
-        &self,
-        key: AtlasKey,
-        build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
-    ) -> Result<Option<AtlasTile>> {
-        self.state.borrow_mut().get_or_insert_with(key, build)
-    }
-
-    fn remove(&self, key: &AtlasKey) {
-        self.state.borrow_mut().remove(key);
-    }
-
-    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.state.borrow_mut().remove_where(predicate);
-    }
-
-    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.borrow().texture_bytes(texture_id)
-    }
-
-    fn trim_tile_index(&self) {
-        self.state.borrow_mut().trim_tile_index();
-    }
-
-    fn take_glyphs_invalidated(&self) -> bool {
-        self.glyphs_invalidated.take()
-    }
-
+crate::delegate_platform_atlas!(
+    HeadlessAtlas,
+    state,
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, key: &AtlasKey) -> bool {
         self.state.borrow().contains(key)
     }
-}
+);
 
 #[doc(hidden)]
 pub struct AtlasTextureList<T> {
@@ -4914,6 +5026,236 @@ mod atlas_tests {
         state.clear(|_| {});
         assert!(invalidated.take());
         assert!(!invalidated.take());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_atlas_delegates_hooks_availability_and_sharing() -> Result<()> {
+        #[derive(Default)]
+        struct HookBackend {
+            max_dim: i32,
+            available: bool,
+            allow_share: bool,
+            share_returns_tile: bool,
+            share_calls: usize,
+            trim_calls: usize,
+            release_calls: usize,
+            next_id: u32,
+            bytes: FxHashMap<AtlasTextureId, usize>,
+        }
+
+        impl AtlasBackend for HookBackend {
+            fn max_texture_dimension(&self) -> DevicePixels {
+                DevicePixels(self.max_dim)
+            }
+
+            fn is_available(&self) -> bool {
+                self.available
+            }
+
+            fn insert(
+                &mut self,
+                kind: AtlasTextureKind,
+                _is_image: bool,
+                size: Size<DevicePixels>,
+                bytes: &[u8],
+            ) -> Result<AtlasTile> {
+                self.next_id += 1;
+                let texture_id = AtlasTextureId {
+                    index: self.next_id,
+                    kind,
+                };
+                self.bytes.insert(texture_id, bytes.len());
+                Ok(AtlasTile {
+                    texture_id,
+                    tile_id: TileId(self.next_id),
+                    padding: 0,
+                    bounds: Bounds {
+                        origin: Point::default(),
+                        size,
+                    },
+                })
+            }
+
+            fn can_share_image(&self, pixels: &[u8]) -> bool {
+                self.allow_share && pixels.len() >= 16
+            }
+
+            fn share_image(
+                &mut self,
+                size: Size<DevicePixels>,
+                pixels: &Arc<Vec<u8>>,
+                _is_premultiplied: bool,
+            ) -> Result<Option<AtlasTile>> {
+                self.share_calls += 1;
+                if !self.share_returns_tile {
+                    return Ok(None);
+                }
+                Ok(Some(self.insert(
+                    AtlasTextureKind::Polychrome,
+                    true,
+                    size,
+                    pixels,
+                )?))
+            }
+
+            fn remove(&mut self, tile: AtlasTile) {
+                self.bytes.remove(&tile.texture_id);
+            }
+
+            fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
+                self.bytes.get(&texture_id).copied().unwrap_or(0)
+            }
+
+            fn trim(&mut self) {
+                self.trim_calls += 1;
+            }
+
+            fn release_spare_textures(&mut self) {
+                self.release_calls += 1;
+            }
+        }
+
+        struct CustomRemoveAtlas {
+            state: SharedAtlas<HookBackend>,
+            remove_hooks: Cell<usize>,
+            remove_where_hooks: Cell<usize>,
+        }
+
+        crate::delegate_platform_atlas!(
+            CustomRemoveAtlas,
+            state,
+            remove: |this, key| {
+                this.remove_hooks.set(this.remove_hooks.get() + 1);
+                this.state.borrow_mut().remove(key);
+            },
+            remove_where: |this, predicate| {
+                this.remove_where_hooks.set(this.remove_where_hooks.get() + 1);
+                this.state.borrow_mut().remove_where(predicate);
+            },
+        );
+
+        let atlas = CustomRemoveAtlas {
+            state: SharedAtlas::new(HookBackend {
+                max_dim: 4096,
+                available: false,
+                allow_share: true,
+                share_returns_tile: true,
+                ..Default::default()
+            }),
+            remove_hooks: Cell::new(0),
+            remove_where_hooks: Cell::new(0),
+        };
+        assert_eq!(atlas.max_texture_dimension(), DevicePixels(4096));
+
+        let params = RenderImageParams {
+            image_id: crate::ImageId(7),
+            frame_index: 0,
+        };
+        let svg_params = RenderSvgParams {
+            path: "icon.svg".into(),
+            size: TILE_SIZE,
+        };
+        let large_pixels = Arc::new(vec![0xff; 16]);
+        let small_pixels = Arc::new(vec![0xff; 4]);
+
+        // Unavailable backends short-circuit inserts, SVGs, and shared images without calling builders.
+        assert_eq!(
+            atlas.get_or_insert_with(params.into(), &mut || anyhow::bail!("must not run"))?,
+            None
+        );
+        assert!(
+            atlas
+                .get_or_insert_svg_with(svg_params.clone(), &mut || anyhow::bail!("must not run"))?
+                .is_none()
+        );
+        assert_eq!(
+            atlas.share_image(params, TILE_SIZE, &large_pixels, true)?,
+            None
+        );
+        assert_eq!(atlas.state.borrow().backend.share_calls, 0);
+
+        atlas.state.borrow_mut().backend.available = true;
+
+        // `can_share_image` filters before hitting the backend; `Ok(None)` does not cache.
+        assert_eq!(
+            atlas.share_image(params, TILE_SIZE, &small_pixels, true)?,
+            None
+        );
+        assert_eq!(atlas.state.borrow().backend.share_calls, 0);
+        atlas.state.borrow_mut().backend.share_returns_tile = false;
+        assert_eq!(
+            atlas.share_image(params, TILE_SIZE, &large_pixels, true)?,
+            None
+        );
+        assert_eq!(atlas.state.borrow().backend.share_calls, 1);
+
+        // Successful share caches the tile and serves repeat requests without calling backend again.
+        atlas.state.borrow_mut().backend.share_returns_tile = true;
+        let shared = atlas
+            .share_image(params, TILE_SIZE, &large_pixels, true)?
+            .context("shared image tile")?;
+        assert_eq!(atlas.texture_bytes(shared.texture_id), 16);
+        assert_eq!(
+            atlas.share_image(params, TILE_SIZE, &large_pixels, true)?,
+            Some(shared)
+        );
+        assert_eq!(atlas.state.borrow().backend.share_calls, 2);
+
+        let svg = atlas
+            .get_or_insert_svg_with(svg_params.clone(), &mut || {
+                Ok(Some(crate::SvgAlphaMask {
+                    size: TILE_SIZE,
+                    bytes: vec![255],
+                    intrinsic_size: size(12.0, 8.0),
+                }))
+            })?
+            .context("svg entry")?;
+        assert_eq!(svg.svg_size, Some(size(12.0, 8.0)));
+        let svg_hit = atlas
+            .get_or_insert_svg_with(svg_params, &mut || anyhow::bail!("svg hit must not build"))?
+            .context("cached svg entry")?;
+        assert_eq!(svg_hit.tile, svg.tile);
+        assert_eq!(svg_hit.svg_size, svg.svg_size);
+
+        // `can_share_image` filters before hitting the cache even when the key is already resident.
+        let cached_small_params = RenderImageParams {
+            image_id: crate::ImageId(8),
+            frame_index: 0,
+        };
+        atlas.get_or_insert_with(cached_small_params.into(), &mut build_tile)?;
+        assert_eq!(
+            atlas.share_image(cached_small_params, TILE_SIZE, &small_pixels, true)?,
+            None
+        );
+
+        let glyph = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(9),
+            font_size: px(12.),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        atlas.get_or_insert_with(glyph.clone(), &mut build_tile)?;
+        assert!(!atlas.take_glyphs_invalidated());
+
+        atlas.trim_tile_index();
+        atlas.release_spare_textures();
+        assert_eq!(atlas.state.borrow().backend.trim_calls, 1);
+        assert_eq!(atlas.state.borrow().backend.release_calls, 1);
+
+        atlas.remove(&params.into());
+        assert_eq!(atlas.remove_hooks.get(), 1);
+        assert_eq!(atlas.texture_bytes(shared.texture_id), 0);
+        assert!(!atlas.take_glyphs_invalidated());
+
+        atlas.remove_where(&mut |key| *key == glyph);
+        assert_eq!(atlas.remove_where_hooks.get(), 1);
+        assert!(atlas.take_glyphs_invalidated());
+        assert!(!atlas.take_glyphs_invalidated());
         Ok(())
     }
 }
