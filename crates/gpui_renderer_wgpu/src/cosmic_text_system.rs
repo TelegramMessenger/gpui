@@ -328,10 +328,10 @@ impl Rasterizer {
             self.scratch_image = image;
             return Ok(true);
         }
-        // Swash would draw the same bitmap below, but takes much longer to scale it.
+        // Swash would draw the same bitmap below, but takes much longer to decode and scale it.
         if self.color_bitmaps.render_into(
-            &mut self.scale_context,
-            font_ref,
+            raster_font.font.data(),
+            raster_font.font.as_peniko().index,
             glyph_id,
             pixel_size * params.scale_factor,
             &mut self.scratch_image,

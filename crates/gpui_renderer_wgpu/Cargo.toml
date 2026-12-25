@@ -36,6 +36,7 @@ etagere.workspace = true
 itertools.workspace = true
 log.workspace = true
 parking_lot.workspace = true
+png.workspace = true
 profiling.workspace = true
 raw-window-handle.workspace = true
 skrifa.workspace = true

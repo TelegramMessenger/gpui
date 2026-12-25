@@ -129,6 +129,7 @@ oo7 = { version = "0.7.3", default-features = false }
 parking_lot = "0.13.0"
 pathfinder_geometry = "0.5"
 perf-event = { package = "perf-event2", version = "0.7.4" }
+png = "0.18.1"
 pollster = "1.0.3"
 postage = { version = "0.5", default-features = false }
 proc-macro2 = "1.0.93"

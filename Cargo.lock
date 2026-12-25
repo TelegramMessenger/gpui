@@ -2574,6 +2574,7 @@ dependencies = [
  "log",
  "naga",
  "parking_lot 0.13.0",
+ "png",
  "profiling",
  "raw-window-handle",
  "skrifa 0.50.0",
