@@ -23,9 +23,12 @@ const RAMP: usize = 1024;
 /// How many pixels of a row look up their colors in a [`Ramp`] at once.
 const CHUNK: usize = 64;
 
-/// The colors from one stop to the other in equal steps, without dithering.
-pub(crate) struct Ramp {
-    entries: Box<[Channels; RAMP]>,
+/// The colors from one stop to the other in equal steps.
+pub(crate) enum Ramp {
+    /// Finished pixels for each row and column of [`DITHER`], so that a row only looks them up.
+    Opaque(Box<[[[u32; RAMP]; 4]; 4]>),
+    /// Colors without dithering, because the pixels also depend on what is under them.
+    Translucent(Box<[Channels; RAMP]>),
 }
 
 /// Computed when it is needed.
@@ -144,7 +147,7 @@ impl<'a> Gradient<'a> {
 
     pub(crate) fn fill_diagonal(&self, ramp: &LazyRamp, row: &mut [u32], x: i32, y: i32) {
         let ramp = ramp.get_or_init(|| self.ramp());
-        let dither = Dither::at(self.is_opaque, x, y);
+        let dither = Dither::at(x, y);
         let y_term = (y as f32 + 0.5 - self.center[1]) * self.step[1];
         let [start, end] = self.stops;
         let center_x = self.center[0];
@@ -158,23 +161,24 @@ impl<'a> Gradient<'a> {
             let p_last = progress_at((chunk_x + len as i32 - 1) as f32, center_x, step_x, y_term);
             let uniform = if end > start {
                 if p_first <= start && p_last <= start {
-                    Some(ramp.entries[0])
+                    Some(0)
                 } else if p_first >= end && p_last >= end {
-                    Some(ramp.entries[RAMP - 1])
+                    Some(RAMP - 1)
                 } else {
                     None
                 }
             } else if p_first >= start && p_last >= start {
-                Some(ramp.entries[RAMP - 1])
+                Some(RAMP - 1)
             } else if p_first < start && p_last < start {
-                Some(ramp.entries[0])
+                Some(0)
             } else {
                 None
             };
-            if self.is_opaque
-                && let Some(entry) = uniform
+            if let Ramp::Opaque(ramps) = ramp
+                && let Some(step) = uniform
             {
-                dither.replace_uniform(pixels, entry);
+                let colors = ramps[y as usize % 4].each_ref().map(|ramp| ramp[step]);
+                blend::repeat(pixels, colors, chunk_x as usize % 4);
                 continue;
             }
             let chunk_steps = &mut steps[..len];
@@ -189,12 +193,14 @@ impl<'a> Gradient<'a> {
                 p_first,
                 p_last,
             );
-            if self.is_opaque {
-                look_up(&mut colors, &ramp.entries, chunk_steps);
-                dither.replace(pixels, &colors);
-            } else {
-                look_up_translucent(&mut colors, &mut weights, &ramp.entries, chunk_steps);
-                dither.blend(pixels, &colors, &weights);
+            match ramp {
+                Ramp::Opaque(ramps) => {
+                    look_up(pixels, chunk_x, &ramps[y as usize % 4], chunk_steps);
+                }
+                Ramp::Translucent(ramp) => {
+                    look_up_translucent(&mut colors, &mut weights, ramp, chunk_steps);
+                    dither.blend(pixels, &colors, &weights);
+                }
             }
         }
     }
@@ -202,30 +208,51 @@ impl<'a> Gradient<'a> {
     fn ramp(&self) -> Ramp {
         #[cfg(test)]
         COMPUTED_RAMPS.set(COMPUTED_RAMPS.get() + 1);
-        let mut entries = Box::new([Channels::default(); RAMP]);
         // The channels of opaque pixels only have to be rounded to 8 bits.
         let full = if self.is_opaque { 65280.0 } else { 65535.0 };
-        for (index, entry) in entries.iter_mut().enumerate() {
+        let mut colors = Box::new([Channels::default(); RAMP]);
+        for (index, color) in colors.iter_mut().enumerate() {
             let [b, g, r, alpha] = self.color(index as f32 / (RAMP - 1) as f32);
-            let fourth = if self.is_opaque {
-                65280
-            } else {
-                blend::weight(alpha)
-            };
-            *entry = [
-                blend::round(b.clamp(0.0, 1.0) * full) as u16,
-                blend::round(g.clamp(0.0, 1.0) * full) as u16,
-                blend::round(r.clamp(0.0, 1.0) * full) as u16,
-                fourth,
-            ];
+            let [b, g, r] =
+                [b, g, r].map(|channel| blend::round(channel.clamp(0.0, 1.0) * full) as u16);
+            *color = [b, g, r, blend::weight(alpha)];
         }
-        Ramp { entries }
+        if !self.is_opaque {
+            return Ramp::Translucent(colors);
+        }
+        let mut ramps = Box::new([[[0; RAMP]; 4]; 4]);
+        for (ramp, dither) in ramps.iter_mut().flatten().zip(DITHER.as_flattened()) {
+            let offset = (dither * full + 128.0) as i32;
+            let (more, less) = (offset.max(0) as u16, offset.min(0).unsigned_abs() as u16);
+            let (blocks, _) = ramp.as_chunks_mut::<4>();
+            for (pixels, colors) in blocks.iter_mut().zip(colors.as_chunks::<4>().0) {
+                let mut bytes = [[0; 4]; 4];
+                for (byte, channel) in bytes
+                    .as_flattened_mut()
+                    .iter_mut()
+                    .zip(colors.as_flattened())
+                {
+                    *byte = (channel.saturating_add(more).saturating_sub(less) >> 8) as u8;
+                }
+                *pixels = bytes.map(|bytes| 255 << 24 | u32::from_le_bytes(bytes));
+            }
+        }
+        Ramp::Opaque(ramps)
     }
 }
 
-fn look_up(channels: &mut [Channels; CHUNK], ramp: &[Channels; RAMP], steps: &[u32]) {
-    for (channels, step) in channels.iter_mut().zip(steps) {
-        *channels = ramp[*step as usize % RAMP];
+/// Draws the pixels from column `x` on with the ramps for the columns of their row of [`DITHER`].
+fn look_up(pixels: &mut [u32], x: i32, ramps: &[[u32; RAMP]; 4], steps: &[u32]) {
+    let ramps: [_; 4] = std::array::from_fn(|index| &ramps[(x as usize % 4 + index) % 4]);
+    let (blocks, rest) = pixels.as_chunks_mut::<4>();
+    let (step_blocks, rest_steps) = steps.as_chunks::<4>();
+    for (pixels, steps) in blocks.iter_mut().zip(step_blocks) {
+        for ((pixel, step), ramp) in pixels.iter_mut().zip(steps).zip(ramps) {
+            *pixel = ramp[*step as usize % RAMP];
+        }
+    }
+    for ((pixel, step), ramp) in rest.iter_mut().zip(rest_steps).zip(ramps) {
+        *pixel = ramp[*step as usize % RAMP];
     }
 }
 
@@ -456,7 +483,7 @@ fn ramp_key(stops: [Color; 2], color_space: ColorSpace) -> Key<9> {
     key
 }
 
-/// What dithering changes in four neighboring pixels.
+/// What dithering changes in four neighboring pixels of a translucent gradient.
 #[derive(Clone, Copy)]
 struct Dither {
     colors: Offsets,
@@ -495,13 +522,7 @@ impl Offsets {
 }
 
 impl Dither {
-    const fn new(is_opaque: bool, x: usize, y: usize) -> Self {
-        // Opaque colors are also rounded to 8 bits.
-        let (full, round) = if is_opaque {
-            (65280.0, 128.0)
-        } else {
-            (65535.0, 0.0)
-        };
+    const fn new(x: usize, y: usize) -> Self {
         let mut changes = Self {
             colors: Offsets::NONE,
             weights: Offsets::NONE,
@@ -512,7 +533,7 @@ impl Dither {
             let mut channel = 0;
             while channel < 4 {
                 if channel < 3 {
-                    changes.colors.set(pixel, channel, dither * full + round);
+                    changes.colors.set(pixel, channel, dither * 65535.0);
                 }
                 changes
                     .weights
@@ -524,13 +545,13 @@ impl Dither {
         changes
     }
 
-    /// Every [`Dither`] of opaque or of translucent gradients, by row and by first column.
-    const fn all(is_opaque: bool) -> [[Self; 4]; 4] {
-        let mut all = [[Self::new(is_opaque, 0, 0); 4]; 4];
+    /// Every [`Dither`] by row and by first column.
+    const fn all() -> [[Self; 4]; 4] {
+        let mut all = [[Self::new(0, 0); 4]; 4];
         let mut index = 0;
         while index < 16 {
             let (x, y) = (index % 4, index / 4);
-            all[y][x] = Self::new(is_opaque, x, y);
+            all[y][x] = Self::new(x, y);
             index += 1;
         }
         all
@@ -538,35 +559,13 @@ impl Dither {
 
     /// What changes in the pixels from column `x` on. Short rows would take longer to compute this
     /// than to draw.
-    fn at(is_opaque: bool, x: i32, y: i32) -> &'static Self {
-        static OPAQUE: [[Dither; 4]; 4] = Dither::all(true);
-        static TRANSLUCENT: [[Dither; 4]; 4] = Dither::all(false);
-        let all = if is_opaque { &OPAQUE } else { &TRANSLUCENT };
-        &all[y as usize % 4][x as usize % 4]
+    fn at(x: i32, y: i32) -> &'static Self {
+        static ALL: [[Dither; 4]; 4] = Dither::all();
+        &ALL[y as usize % 4][x as usize % 4]
     }
 
     // Not inlined for the same reason as `blend::blend_weighted`. A loop over blocks of four pixels
     // would be vectorized across the blocks, which takes several times as long on ARM.
-
-    #[inline(never)]
-    fn replace(&self, pixels: &mut [u32], colors: &[Channels; CHUNK]) {
-        for (first, colors) in (0..pixels.len()).step_by(4).zip(colors.as_chunks().0) {
-            let colors = self.colors.apply(colors);
-            let mut bytes = [[0; 4]; 4];
-            for (byte, color) in bytes.as_flattened_mut().iter_mut().zip(colors) {
-                *byte = (color >> 8) as u8;
-            }
-            with_four(pixels, first, |pixels| {
-                *pixels = bytes.map(u32::from_le_bytes);
-            });
-        }
-    }
-
-    fn replace_uniform(&self, pixels: &mut [u32], entry: Channels) {
-        let mut pattern = [0; 4];
-        self.replace(&mut pattern, &[entry; CHUNK]);
-        blend::repeat(pixels, pattern, 0);
-    }
 
     #[inline(never)]
     fn blend(&self, pixels: &mut [u32], colors: &[Channels; CHUNK], weights: &[u16; CHUNK]) {
