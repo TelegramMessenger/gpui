@@ -2413,13 +2413,7 @@ impl WindowsWindowInner {
     where
         F: FnOnce(&mut PlatformInputHandler) -> R,
     {
-        let mut input_handler = self.state.input_handler.take()?;
-        let generation = self.state.input_handler_generation.get();
-        let result = f(&mut input_handler);
-        if self.state.input_handler_generation.get() == generation {
-            self.state.input_handler.set(Some(input_handler));
-        }
-        Some(result)
+        self.state.callbacks.input_handler.with(f)
     }
 
     fn with_input_handler_and_scale_factor<F, R>(&self, f: F) -> Option<R>

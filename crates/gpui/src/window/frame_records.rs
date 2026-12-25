@@ -1804,7 +1804,7 @@ impl FrameRecords {
 
     /// Takes the last painted input handler so it can be installed on the platform window,
     /// remembering its generational location so [`Self::restore_input_handler`] can return it.
-    pub(crate) fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
+    pub(crate) fn take_input_handler(&mut self) -> Option<CheckoutSlot<PlatformInputHandler>> {
         if self.input_handlers.is_empty() {
             self.taken_input_handler = None;
             return None;
@@ -1815,7 +1815,7 @@ impl FrameRecords {
             |r| &r.paint_children,
             &self.input_handlers,
             &mut |id, ix, slot| {
-                if slot.is_present() {
+                if slot.is_present() || self.taken_input_handler == Some((id, ix)) {
                     found = Some((id, ix));
                     ControlFlow::Break(())
                 } else {
@@ -1823,13 +1823,10 @@ impl FrameRecords {
                 }
             },
         );
+        self.taken_input_handler = found;
         let (record_id, ix) = found?;
-        self.taken_input_handler = Some((record_id, ix));
-        self.input_handlers
-            .get_mut(&record_id)?
-            .get_mut(ix)?
-            .1
-            .checkout()
+        let slot = &mut self.input_handlers.get_mut(&record_id)?.get_mut(ix)?.1;
+        Some(mem::replace(slot, CheckoutSlot::CheckedOut))
     }
 
     /// Returns a previously taken input handler back to its owning record if that record

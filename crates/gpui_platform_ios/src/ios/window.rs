@@ -13,13 +13,12 @@ use super::events::*;
 use super::text_input::TextInputView;
 use super::{IosDisplay, platform::IosPlatformState};
 use gpui::{
-    AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, CallbackSlot, Capslock, Corners,
-    DevicePixels, DisplayId, Edges, GpuSpecs, Modifiers, ModifiersChangedEvent, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration,
-    TextInputStateChange, TouchEvent, TouchId, TouchPhase, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowInsets, WindowParams,
-    WindowVisibility, px, size,
+    AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
+    DisplayId, Edges, GpuSpecs, Modifiers, ModifiersChangedEvent, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
+    TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowCallbacks, WindowInsets, WindowParams, WindowVisibility, px, size,
 };
 use gpui_platform_apple::main_thread_marker;
 use gpui_renderer_metal::{Context as MetalContext, MetalRenderer};
@@ -252,8 +251,6 @@ pub(crate) struct IosWindowState {
     bounds: Cell<Bounds<Pixels>>,
     /// Scale factor
     scale_factor: Cell<f32>,
-    /// Input handler for text input
-    input_handler: CallbackSlot<PlatformInputHandler>,
     callbacks: Rc<WindowCallbacks>,
     force_next_frame: Cell<bool>,
     visibility: Cell<WindowVisibility>,
@@ -405,7 +402,6 @@ impl IosWindow {
             text_input_view,
             bounds: Cell::new(screen_bounds),
             scale_factor: Cell::new(scale_factor),
-            input_handler: CallbackSlot::default(),
             callbacks: Rc::default(),
             force_next_frame: Cell::new(true),
             visibility: Cell::new(WindowVisibility::Visible),
@@ -748,7 +744,7 @@ impl IosWindowState {
         &self,
         callback: impl FnOnce(&mut PlatformInputHandler) -> R,
     ) -> Option<R> {
-        self.input_handler.with(callback)
+        self.callbacks.input_handler.with(callback)
     }
 
     /// Notify the window when its UIKit scene becomes active or inactive.
@@ -934,19 +930,16 @@ impl PlatformWindow for IosWindow {
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
         self.text_input_view
             .set_input_field(input_handler.focus_id());
-        self.input_handler.set(input_handler);
+        self.callbacks.input_handler.set(input_handler);
         self.text_input_view.refresh_keyboard();
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        let handler = self.input_handler.take();
+        let handler = self.callbacks.input_handler.take();
         // A draw takes the handler every frame. With none to take, nothing the
         // reconciliation reads has changed, so don't schedule one per frame.
         if handler.is_some() {
             self.text_input_view.refresh_keyboard();
-        } else {
-            // The handler can be in use, and is withdrawn once the call returns.
-            self.input_handler.clear();
         }
         handler
     }

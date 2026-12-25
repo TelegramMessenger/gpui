@@ -5700,8 +5700,8 @@ mod tests {
             let hook = hook_kind.map(|kind| {
                 let window = window.clone();
                 let callback: Box<dyn FnOnce()> = Box::new(move || {
-                    let mut window = window.borrow_mut();
-                    window.take_input_handler();
+                    let window = window.borrow();
+                    window.callbacks().input_handler.clear();
                     window.text_input_state_changed(gpui::TextInputStateChange::FocusLost);
                 });
                 (kind, callback)

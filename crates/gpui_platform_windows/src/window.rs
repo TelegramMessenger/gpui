@@ -177,8 +177,6 @@ struct WindowsWindowState {
     /// Set when GPUI wants a frame. The vsync worker clears it when it
     /// invalidates the window.
     frame_requested: Arc<AtomicBool>,
-    input_handler: Cell<Option<PlatformInputHandler>>,
-    input_handler_generation: Cell<u64>,
     ime_enabled: Cell<bool>,
     ime_composing: Cell<bool>,
     ime_cancelling: Cell<bool>,
@@ -253,16 +251,6 @@ pub(crate) struct WindowsWindowInner {
 }
 
 impl WindowsWindowState {
-    fn invalidate_input_handler_restore(&self) {
-        self.input_handler_generation
-            .set(self.input_handler_generation.get() + 1);
-    }
-
-    fn install_input_handler(&self, handler: PlatformInputHandler) {
-        self.invalidate_input_handler_restore();
-        self.input_handler.set(Some(handler));
-    }
-
     fn new(
         hwnd: HWND,
         graphics: &WindowGraphics,
@@ -279,7 +267,6 @@ impl WindowsWindowState {
         let restore_from_minimized = None;
         let renderer = graphics.create_renderer(hwnd)?;
         let callbacks = Rc::default();
-        let input_handler = None;
         let pending_surrogate = None;
         let last_reported_modifiers = None;
         let last_reported_capslock = None;
@@ -307,8 +294,6 @@ impl WindowsWindowState {
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             pressed_key_names: RefCell::default(),
             frame_requested: Arc::new(AtomicBool::new(false)),
-            input_handler: Cell::new(input_handler),
-            input_handler_generation: Cell::new(0),
             ime_enabled: Cell::new(true),
             ime_composing: Cell::new(false),
             ime_cancelling: Cell::new(false),
@@ -1492,19 +1477,10 @@ impl PlatformWindow for WindowsWindow {
         current_capslock()
     }
 
-    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.state.install_input_handler(input_handler);
-    }
-
     fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
         if matches!(change, gpui::TextInputStateChange::FocusLost) {
-            self.state.invalidate_input_handler_restore();
             self.inner.cancel_ime_composition(self.inner.hwnd);
         }
-    }
-
-    fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.state.input_handler.take()
     }
 
     fn prompt(

@@ -1650,8 +1650,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn mouse_position(&self) -> Point<Pixels>;
     fn modifiers(&self) -> Modifiers;
     fn capslock(&self) -> Capslock;
-    fn set_input_handler(&mut self, input_handler: PlatformInputHandler);
-    fn take_input_handler(&mut self) -> Option<PlatformInputHandler>;
+    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        self.callbacks().input_handler.set(input_handler);
+    }
+    fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
+        self.callbacks().input_handler.take()
+    }
     fn prompt(
         &self,
         level: PromptLevel,

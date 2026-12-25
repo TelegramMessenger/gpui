@@ -6,10 +6,9 @@
 
 use crate::{
     Bounds, Capslock, DisplayId, DrawOutcome, ForegroundExecutor, FrameRequestSource, GpuSpecs,
-    HeadlessAtlas, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, Scene, Size,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowParams,
-    WindowVisibility,
+    HeadlessAtlas, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformWindow, Point,
+    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowParams, WindowVisibility,
 };
 use futures::channel::oneshot;
 use gpui_scheduler::Instant;
@@ -65,7 +64,6 @@ impl HeadlessWindows {
                     .and_then(|titlebar| titlebar.title)
                     .map(|title| title.to_string())
                     .unwrap_or_default(),
-                input_handler: None,
                 frame_scheduled: false,
                 last_frame: None,
                 callbacks: Rc::default(),
@@ -89,7 +87,6 @@ struct HeadlessWindowState {
     maximized_before_fullscreen: bool,
     background_appearance: WindowBackgroundAppearance,
     title: String,
-    input_handler: Option<PlatformInputHandler>,
     frame_scheduled: bool,
     last_frame: Option<Instant>,
     callbacks: Rc<WindowCallbacks>,
@@ -262,14 +259,6 @@ impl PlatformWindow for HeadlessWindow {
 
     fn capslock(&self) -> Capslock {
         Capslock::default()
-    }
-
-    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.state.borrow_mut().input_handler = Some(input_handler);
-    }
-
-    fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.state.borrow_mut().input_handler.take()
     }
 
     fn prompt(

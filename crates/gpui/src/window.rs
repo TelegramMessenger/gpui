@@ -5510,25 +5510,7 @@ impl Window {
         );
         self.rendered_frame.window_active = self.active.get();
 
-        // Register the last painted input handler with the platform window.
-        let focused_text_input =
-            if let Some(mut input_handler) = self.rendered_frame.records.take_input_handler() {
-                let accepts_text_input = input_handler.accepts_text_input(self, cx);
-                self.platform_window.set_input_handler(input_handler);
-                self.focus.filter(|_| accepts_text_input)
-            } else {
-                None
-            };
-        self.apply_text_input_configuration(cx);
-        let previous = mem::replace(&mut self.focused_text_input, focused_text_input);
-        if previous.is_some() != focused_text_input.is_some() {
-            self.platform_window
-                .text_input_state_changed(if focused_text_input.is_some() {
-                    TextInputStateChange::FocusGained
-                } else {
-                    TextInputStateChange::FocusLost
-                });
-        }
+        self.update_input_handler(cx);
 
         if full_refresh {
             self.layout_engine.as_mut().unwrap().clear();
@@ -8745,6 +8727,31 @@ impl Window {
         if self.focused_text_input == Some(focus_handle.id) && focus_handle.is_focused(self) {
             self.platform_window
                 .text_input_state_changed(TextInputStateChange::SelectionChanged);
+        }
+    }
+
+    fn update_input_handler(&mut self, cx: &mut App) {
+        let focused_text_input = match self.rendered_frame.records.take_input_handler() {
+            Some(CheckoutSlot::Present(mut handler)) => {
+                let accepts_text_input = handler.accepts_text_input(self, cx);
+                self.platform_window.set_input_handler(handler);
+                self.focus.filter(|_| accepts_text_input)
+            }
+            Some(CheckoutSlot::CheckedOut) => return,
+            None => {
+                self.platform_window.callbacks().input_handler.clear();
+                None
+            }
+        };
+        self.apply_text_input_configuration(cx);
+        let previous = mem::replace(&mut self.focused_text_input, focused_text_input);
+        if previous.is_some() != focused_text_input.is_some() {
+            self.platform_window
+                .text_input_state_changed(if focused_text_input.is_some() {
+                    TextInputStateChange::FocusGained
+                } else {
+                    TextInputStateChange::FocusLost
+                });
         }
     }
 

@@ -7,7 +7,6 @@ mod display_connection;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod finger_scroll;
 #[cfg(any(feature = "wayland", feature = "x11"))]
-mod input_handler;
 mod keyboard;
 mod platform;
 #[cfg(all(test, any(feature = "wayland", feature = "x11")))]
@@ -39,7 +38,6 @@ pub(crate) use a11y::LinuxA11yAdapter;
 pub(crate) use dispatcher::*;
 pub(crate) use display_connection::{Backend, DisplayConnection, fallback_backend, select_backend};
 #[cfg(any(feature = "wayland", feature = "x11"))]
-pub(crate) use input_handler::InputHandlerSlot;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 #[cfg(any(feature = "x11", feature = "wayland"))]

@@ -6,8 +6,8 @@ use calloop::{
 use x11rb::connection::RequestConnection;
 
 use crate::linux::{
-    ComposeField, ImeInput, InputHandlerSlot, LinuxA11yAdapter, Renderer, RendererContext,
-    TitlebarDoubleClick, X11ClientStatePtr,
+    ComposeField, ImeInput, LinuxA11yAdapter, Renderer, RendererContext, TitlebarDoubleClick,
+    X11ClientStatePtr,
     platform::{PressedButtons, file_uri_list},
     reaches_blocked_window,
 };
@@ -611,7 +611,6 @@ enum NextFrame {
 pub(crate) struct X11WindowStatePtr {
     pub(super) state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<WindowCallbacks>,
-    input_handler: Rc<InputHandlerSlot>,
     next_frame: Rc<Cell<NextFrame>>,
     client: X11ClientStatePtr,
     loop_handle: LoopHandle<'static, ()>,
@@ -1454,7 +1453,6 @@ impl X11Window {
                 is_bgr,
             )?)),
             callbacks: Rc::default(),
-            input_handler: Rc::new(InputHandlerSlot::default()),
             next_frame: Rc::new(Cell::new(NextFrame::Unscheduled)),
             client,
             loop_handle,
@@ -2093,7 +2091,8 @@ impl X11WindowStatePtr {
             if event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
                 && let Some(key_char) = &event.keystroke.key_char
             {
-                self.input_handler
+                self.callbacks
+                    .input_handler
                     .with(|input_handler| input_handler.replace_text_in_range(None, key_char));
             }
         }
@@ -2101,7 +2100,8 @@ impl X11WindowStatePtr {
 
     /// The focused element if it takes composed text. A list or a password field does not.
     pub(crate) fn ime_focus(&self) -> Option<gpui::FocusId> {
-        self.input_handler
+        self.callbacks
+            .input_handler
             .query(|input_handler| {
                 let accepts_text_input = input_handler.query_accepts_text_input();
                 input_handler.focus_id().filter(|_| accepts_text_input)
@@ -2111,13 +2111,15 @@ impl X11WindowStatePtr {
 
     /// Whether the focused element still shows a composition.
     pub(crate) fn is_marked(&self) -> bool {
-        self.input_handler
+        self.callbacks
+            .input_handler
             .query(|input_handler| input_handler.marked_text_range().is_some())
             .unwrap_or(false)
     }
 
     pub(crate) fn compose_field(&self) -> ComposeField {
-        self.input_handler
+        self.callbacks
+            .input_handler
             .query(ComposeField::new)
             .unwrap_or_default()
     }
@@ -2169,7 +2171,8 @@ impl X11WindowStatePtr {
             Some(text) if is_marked => ImeInput::InsertText(text),
             _ => ImeInput::UnmarkText,
         };
-        self.input_handler
+        self.callbacks
+            .input_handler
             .with(|input_handler| ime.dispatch(input_handler));
     }
 
@@ -2187,7 +2190,8 @@ impl X11WindowStatePtr {
         if self.is_blocked() && !ends_composition {
             return;
         }
-        self.input_handler
+        self.callbacks
+            .input_handler
             .with(|input_handler| ime.dispatch(input_handler));
     }
 
@@ -2221,7 +2225,8 @@ impl X11WindowStatePtr {
 
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
         let scale_factor = self.state.borrow().scale_factor;
-        self.input_handler
+        self.callbacks
+            .input_handler
             .query(PlatformInputHandler::ime_candidate_bounds)
             .flatten()
             .map(|bounds| bounds.scale(scale_factor))
@@ -2739,14 +2744,9 @@ impl PlatformWindow for X11Window {
             .unwrap_or_default()
     }
 
-    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.0.input_handler.set(input_handler);
-    }
-
     fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
         match change {
             gpui::TextInputStateChange::FocusLost => {
-                self.0.input_handler.invalidate();
                 self.0.client.end_ime_on_focus_lost(&self.0);
             }
             gpui::TextInputStateChange::ContentChanged => {
@@ -2755,10 +2755,6 @@ impl PlatformWindow for X11Window {
             gpui::TextInputStateChange::FocusGained
             | gpui::TextInputStateChange::SelectionChanged => {}
         }
-    }
-
-    fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.0.input_handler.take()
     }
 
     fn prompt(
@@ -4011,249 +4007,6 @@ mod tests {
         }));
         state.close();
         assert!(*close_called.borrow());
-    }
-
-    struct RecordingInputHandler {
-        label: &'static str,
-        events: Rc<RefCell<Vec<String>>>,
-        accepts: bool,
-        on_replace: Option<Box<dyn FnOnce()>>,
-        on_accepts: Option<Box<dyn FnOnce()>>,
-        on_bounds: Option<Box<dyn FnOnce()>>,
-        bounds: Bounds<Pixels>,
-    }
-
-    impl RecordingInputHandler {
-        fn new(
-            label: &'static str,
-            events: Rc<RefCell<Vec<String>>>,
-            bounds: Bounds<Pixels>,
-        ) -> Self {
-            Self {
-                label,
-                events,
-                accepts: true,
-                on_replace: None,
-                on_accepts: None,
-                on_bounds: None,
-                bounds,
-            }
-        }
-    }
-
-    impl gpui::InputHandler for RecordingInputHandler {
-        fn accepts_text_input(&mut self, _: &mut gpui::Window, _: &mut gpui::App) -> bool {
-            if let Some(callback) = self.on_accepts.take() {
-                self.events
-                    .borrow_mut()
-                    .push(format!("{}:accepts", self.label));
-                callback();
-            }
-            self.accepts
-        }
-        fn selected_text_range(
-            &mut self,
-            _: bool,
-            _: &mut gpui::Window,
-            _: &mut gpui::App,
-        ) -> Option<gpui::UTF16Selection> {
-            Some(gpui::UTF16Selection {
-                range: 0..0,
-                reversed: false,
-            })
-        }
-
-        fn marked_text_range(
-            &mut self,
-            _: &mut gpui::Window,
-            _: &mut gpui::App,
-        ) -> Option<std::ops::Range<usize>> {
-            None
-        }
-
-        fn text_for_range(
-            &mut self,
-            _: std::ops::Range<usize>,
-            _: &mut Option<std::ops::Range<usize>>,
-            _: &mut gpui::Window,
-            _: &mut gpui::App,
-        ) -> Option<String> {
-            None
-        }
-
-        fn replace_text_in_range(
-            &mut self,
-            _: Option<std::ops::Range<usize>>,
-            text: &str,
-            _: &mut gpui::Window,
-            _: &mut gpui::App,
-        ) {
-            self.events
-                .borrow_mut()
-                .push(format!("{}:replace:{text}", self.label));
-            if let Some(callback) = self.on_replace.take() {
-                callback();
-            }
-        }
-
-        fn replace_and_mark_text_in_range(
-            &mut self,
-            _: Option<std::ops::Range<usize>>,
-            _: &str,
-            _: Option<std::ops::Range<usize>>,
-            _: &mut gpui::Window,
-            _: &mut gpui::App,
-        ) {
-        }
-
-        fn unmark_text(&mut self, _: &mut gpui::Window, _: &mut gpui::App) {}
-
-        fn bounds_for_range(
-            &mut self,
-            _: std::ops::Range<usize>,
-            _: &mut gpui::Window,
-            _: &mut gpui::App,
-        ) -> Option<Bounds<Pixels>> {
-            self.events
-                .borrow_mut()
-                .push(format!("{}:bounds", self.label));
-            if let Some(callback) = self.on_bounds.take() {
-                callback();
-            }
-            Some(self.bounds)
-        }
-
-        fn character_index_for_point(
-            &mut self,
-            _: Point<Pixels>,
-            _: &mut gpui::Window,
-            _: &mut gpui::App,
-        ) -> Option<usize> {
-            None
-        }
-    }
-
-    fn platform_input_handler(
-        window: gpui::WindowHandle<gpui::Empty>,
-        cx: &mut gpui::TestAppContext,
-        handler: RecordingInputHandler,
-    ) -> PlatformInputHandler {
-        window
-            .update(cx, |_, window, cx| {
-                PlatformInputHandler::new(window.to_async(cx), Box::new(handler))
-            })
-            .unwrap()
-    }
-
-    #[gpui::test]
-    fn input_handler_respects_reentrant_focus_changes(cx: &mut gpui::TestAppContext) {
-        #[derive(Clone, Copy, Debug)]
-        enum Call {
-            Key,
-            Ime,
-            ImeFocus,
-            ImeArea,
-        }
-        #[derive(Clone, Copy, Debug)]
-        enum Focus {
-            Stays,
-            Moves,
-            Leaves,
-        }
-
-        let window = cx.add_window(|_, _| gpui::Empty);
-        let first_bounds = Bounds::new(point(px(10.), px(20.)), size(px(30.), px(40.)));
-        let second_bounds = Bounds::new(point(px(50.), px(60.)), size(px(70.), px(80.)));
-        for call in [Call::Key, Call::Ime, Call::ImeFocus, Call::ImeArea] {
-            for focus in [Focus::Stays, Focus::Moves, Focus::Leaves] {
-                let events = Rc::new(RefCell::new(Vec::new()));
-                let slot = Rc::new(InputHandlerSlot::default());
-                let mut second_handler =
-                    RecordingInputHandler::new("second", events.clone(), second_bounds);
-                if matches!(call, Call::ImeFocus) {
-                    second_handler.accepts = false;
-                    second_handler.on_accepts = Some(Box::new(|| {}));
-                }
-                let second = platform_input_handler(window, cx, second_handler);
-                let trigger: Box<dyn FnOnce()> = Box::new({
-                    let slot = slot.clone();
-                    move || match focus {
-                        Focus::Stays => {}
-                        Focus::Moves => {
-                            slot.take();
-                            slot.set(second);
-                        }
-                        Focus::Leaves => {
-                            slot.take();
-                            slot.invalidate();
-                        }
-                    }
-                });
-                let mut first = RecordingInputHandler::new("first", events.clone(), first_bounds);
-                match call {
-                    Call::Key | Call::Ime => first.on_replace = Some(trigger),
-                    Call::ImeFocus => first.on_accepts = Some(trigger),
-                    Call::ImeArea => first.on_bounds = Some(trigger),
-                }
-                slot.set(platform_input_handler(window, cx, first));
-
-                let mut expected = Vec::new();
-                match call {
-                    Call::Key => {
-                        slot.with(|h| h.replace_text_in_range(None, "a"));
-                        expected.push("first:replace:a");
-                    }
-                    Call::Ime => {
-                        slot.with(|h| ImeInput::InsertText("ka".into()).dispatch(h));
-                        expected.push("first:replace:ka");
-                    }
-                    Call::ImeFocus => {
-                        let accepts = slot.query(PlatformInputHandler::query_accepts_text_input);
-                        assert_eq!(
-                            accepts,
-                            match focus {
-                                Focus::Stays => Some(true),
-                                Focus::Moves => Some(false),
-                                Focus::Leaves => None,
-                            }
-                        );
-                        expected.push("first:accepts");
-                        if matches!(focus, Focus::Moves) {
-                            expected.push("second:accepts");
-                        }
-                    }
-                    Call::ImeArea => {
-                        let area = slot
-                            .query(PlatformInputHandler::ime_candidate_bounds)
-                            .flatten();
-                        assert_eq!(
-                            area,
-                            match focus {
-                                Focus::Stays => Some(first_bounds),
-                                Focus::Moves => Some(second_bounds),
-                                Focus::Leaves => None,
-                            }
-                        );
-                        expected.push("first:bounds");
-                        if matches!(focus, Focus::Moves) {
-                            expected.push("second:bounds");
-                        }
-                    }
-                }
-                slot.with(|h| h.replace_text_in_range(None, "b"));
-                match focus {
-                    Focus::Stays => expected.push("first:replace:b"),
-                    Focus::Moves => expected.push("second:replace:b"),
-                    Focus::Leaves => {}
-                }
-                assert_eq!(
-                    *events.borrow(),
-                    expected,
-                    "call: {call:?}, focus: {focus:?}"
-                );
-                assert_eq!(slot.take().is_some(), !matches!(focus, Focus::Leaves));
-            }
-        }
     }
 
     #[test]

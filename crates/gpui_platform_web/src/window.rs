@@ -7,8 +7,8 @@ use crate::viewport::WebViewport;
 use std::{cell::Cell, cell::RefCell, rc::Rc};
 
 use gpui::{
-    AnyWindowHandle, Bounds, CallbackSlot, Capslock, Decorations, DevicePixels, FrameRequestSource,
-    GpuSpecs, Modifiers, MouseButton, Pixels, PlatformAtlas, PlatformDisplay, PlatformInputHandler,
+    AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, FrameRequestSource, GpuSpecs,
+    Modifiers, MouseButton, Pixels, PlatformAtlas, PlatformDisplay, PlatformInputHandler,
     PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size,
     TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowCallbacks, WindowControls, WindowInsets, WindowParams, WindowVisibility,
@@ -42,7 +42,6 @@ pub(crate) struct WebWindowInner {
     pub(crate) touch_input: bool,
     pub(crate) state: RefCell<WebWindowMutableState>,
     pub(crate) callbacks: Rc<WindowCallbacks>,
-    pub(crate) input_handler: CallbackSlot<PlatformInputHandler>,
     pub(crate) click_state: RefCell<ClickState>,
     pub(crate) touch_ids: RefCell<TouchIds>,
     pub(crate) pressed_button: Cell<Option<MouseButton>>,
@@ -200,7 +199,6 @@ impl WebWindow {
             touch_input,
             state: RefCell::new(mutable_state),
             callbacks: Rc::default(),
-            input_handler: CallbackSlot::default(),
             click_state: RefCell::new(ClickState::default()),
             touch_ids: RefCell::new(TouchIds::default()),
             pressed_button: Cell::new(None),
@@ -538,7 +536,7 @@ impl WebWindowInner {
         &self,
         f: impl FnOnce(&mut PlatformInputHandler) -> R,
     ) -> Option<R> {
-        self.input_handler.with(f)
+        self.callbacks.input_handler.with(f)
     }
 
     /// Moves the hidden input element to the caret of the composition in progress.
@@ -756,14 +754,6 @@ impl PlatformWindow for WebWindow {
 
     fn capslock(&self) -> Capslock {
         self.inner.state.borrow().capslock
-    }
-
-    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.inner.input_handler.set(input_handler);
-    }
-
-    fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.inner.input_handler.take()
     }
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {

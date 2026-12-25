@@ -1,6 +1,6 @@
 use crate::{
-    DispatchEventResult, KeyDownEvent, NativeViewId, Pixels, PlatformInput, Point,
-    RequestFrameOptions, Size, WindowControlArea, WindowInsets, WindowVisibility,
+    DispatchEventResult, KeyDownEvent, NativeViewId, Pixels, PlatformInput, PlatformInputHandler,
+    Point, RequestFrameOptions, Size, WindowControlArea, WindowInsets, WindowVisibility,
 };
 use std::cell::Cell;
 
@@ -64,6 +64,20 @@ impl<T> CallbackSlot<T> {
         };
         running.value.as_mut().map(run)
     }
+
+    /// Calls `run` like [`Self::with`], and again if the callback was replaced meanwhile. Returns
+    /// `None` if the slot is cleared or the callback changes each time.
+    pub fn query<R>(&self, mut run: impl FnMut(&mut T) -> R) -> Option<R> {
+        const MAX_ATTEMPTS: usize = 4;
+        for _ in 0..MAX_ATTEMPTS {
+            let generation = self.generation.get();
+            let result = self.with(&mut run)?;
+            if self.generation.get() == generation {
+                return Some(result);
+            }
+        }
+        None
+    }
 }
 
 /// Puts a callback back into its slot, also when it panics.
@@ -83,13 +97,15 @@ impl<T> Drop for RunningCallback<'_, T> {
 
 /// The callbacks through which a [`PlatformWindow`](crate::PlatformWindow) reports to GPUI.
 ///
-/// GPUI registers all of them when it opens the window, and a platform calls the ones it has a
-/// source for. Call them outside of any window update.
+/// GPUI registers all of them when it opens the window, except for the input handler, which comes
+/// and goes with the focused text input. A platform calls the ones it has a source for. Call them
+/// outside of any window update.
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct WindowCallbacks {
     pub request_frame: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
     pub input: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
+    pub input_handler: CallbackSlot<PlatformInputHandler>,
     pub active_status_change: CallbackSlot<Box<dyn FnMut(bool)>>,
     pub visibility_change: CallbackSlot<Box<dyn FnMut(WindowVisibility)>>,
     pub hover_status_change: CallbackSlot<Box<dyn FnMut(bool)>>,
@@ -169,6 +185,28 @@ mod tests {
 
         slot.set("fourth");
         slot.with(|_| slot.clear());
+        assert_eq!(slot.take(), None);
+    }
+
+    #[test]
+    fn a_query_asks_again_when_its_callback_is_replaced() {
+        let slot = CallbackSlot::default();
+        let replaced_until = |last| {
+            slot.set(1);
+            let answer = slot.query(|callback| {
+                if *callback < last {
+                    slot.set(*callback + 1);
+                }
+                *callback
+            });
+            (answer, slot.take())
+        };
+        assert_eq!(replaced_until(1), (Some(1), Some(1)));
+        assert_eq!(replaced_until(4), (Some(4), Some(4)));
+        assert_eq!(replaced_until(5), (None, Some(5)));
+
+        slot.set(1);
+        assert_eq!(slot.query(|_| slot.clear()), None);
         assert_eq!(slot.take(), None);
     }
 

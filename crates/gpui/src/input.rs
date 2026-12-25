@@ -619,6 +619,101 @@ mod tests {
     }
 
     #[gpui::test]
+    fn replaying_a_cached_field_during_an_edit_keeps_its_handler(cx: &mut TestAppContext) {
+        use crate::PlatformWindow as _;
+
+        struct Root(crate::Entity<ConfigurationTestView>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0
+                    .clone()
+                    .cached(crate::StyleRefinement::default().size_full())
+            }
+        }
+
+        for accepts_text_input in [true, false] {
+            let focus = cx.update(|cx| cx.focus_handle());
+            let window = cx.add_window(|_, cx| {
+                Root(cx.new(|_| ConfigurationTestView {
+                    focus_handle: focus.clone(),
+                    configuration: TextInputConfiguration::default(),
+                    accepts_text_input,
+                }))
+            });
+            let platform = cx.platform().expect_window(window.into());
+            cx.update_window(window.into(), |_, window, cx| {
+                window.focus(&focus, cx);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            let callbacks = platform.callbacks();
+            let changes = platform.text_input_state_changes();
+            let result = callbacks.input_handler.with(|_| {
+                cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            });
+            assert_eq!(result, Some(()));
+            assert_eq!(platform.text_input_state_changes(), changes);
+            assert_eq!(
+                callbacks.input_handler.with(|handler| handler.focus_id()),
+                Some(Some(focus.id))
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_frame_during_an_edit_decides_which_field_gets_the_next_text(cx: &mut TestAppContext) {
+        use crate::PlatformWindow as _;
+
+        for accepts_text_input in [true, false] {
+            let window = cx.add_window(|_, cx| ConfigurationTestView {
+                focus_handle: cx.focus_handle(),
+                configuration: TextInputConfiguration::default(),
+                accepts_text_input,
+            });
+            let [first, second] = cx.update(|cx| [cx.focus_handle(), cx.focus_handle()]);
+            let mut platform_window = cx.platform().expect_window(window.into());
+            let callbacks = platform_window.callbacks();
+            let draw_focused = |field: Option<&FocusHandle>, cx: &mut TestAppContext| {
+                window
+                    .update(cx, |view, window, cx| match field {
+                        Some(field) => {
+                            view.focus_handle = field.clone();
+                            window.focus(field, cx);
+                            cx.notify();
+                        }
+                        None => window.blur(cx),
+                    })
+                    .unwrap();
+                cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            };
+
+            draw_focused(Some(&first), cx);
+            let taken = callbacks
+                .input_handler
+                .with(|_| platform_window.take_input_handler().is_some());
+            assert_eq!(taken, Some(false));
+            assert!(callbacks.input_handler.is_some());
+
+            for next in [Some(&first), Some(&second), None] {
+                draw_focused(Some(&first), cx);
+                let edited = callbacks.input_handler.with(|handler| {
+                    draw_focused(next, cx);
+                    handler.focus_id()
+                });
+                assert_eq!(edited, Some(Some(first.id)));
+                assert_eq!(
+                    callbacks.input_handler.with(|handler| handler.focus_id()),
+                    next.map(|field| Some(field.id)),
+                    "accepts text: {accepts_text_input}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
     fn surrounding_text_uses_bytes_and_skips_marked_text(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, cx| TextTestView {
             focus_handle: cx.focus_handle(),

@@ -1,4 +1,4 @@
-use gpui::{Empty, InputHandler, TextInputStateChange, UTF16Selection, WindowHandle, WindowId};
+use gpui::{Empty, InputHandler, UTF16Selection, WindowHandle, WindowId};
 use gpui_renderer_wgpu::{GpuContext, WgpuContext, WgpuRenderer};
 
 use super::*;
@@ -101,7 +101,6 @@ impl WaylandWindow {
         Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(state)),
             callbacks: Rc::default(),
-            input_handler: Rc::new(InputHandlerSlot::default()),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,
         })
@@ -1102,8 +1101,7 @@ fn text_goes_to_the_field_that_an_edit_focused(cx: &mut gpui::TestAppContext) {
                             window.set_input_handler(message);
                         }
                         Focus::Leaves => {
-                            window.take_input_handler();
-                            window.text_input_state_changed(TextInputStateChange::FocusLost);
+                            window.callbacks().input_handler.clear();
                         }
                     }
                 }
@@ -1191,9 +1189,7 @@ fn ime_queries_respect_reentrant_focus_changes(cx: &mut gpui::TestAppContext) {
                     window.take_input_handler();
                     match focus {
                         Focus::Moves => window.set_input_handler(message),
-                        Focus::Leaves => {
-                            window.text_input_state_changed(TextInputStateChange::FocusLost)
-                        }
+                        Focus::Leaves => window.callbacks().input_handler.clear(),
                     }
                 }
             });

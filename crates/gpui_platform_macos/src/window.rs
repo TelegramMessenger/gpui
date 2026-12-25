@@ -719,8 +719,6 @@ struct MacWindowState {
     // `None` until a callback is registered, so notifications during
     // construction are not queued for delivery to a callback registered later.
     last_visibility: Option<WindowVisibility>,
-    input_handler: Option<PlatformInputHandler>,
-    input_handler_generation: u64,
     input_region: InputRegion,
     last_key_equivalent: Option<KeyDownEvent>,
     // Whether the input context has yet to see the "key down" of `last_key_equivalent`.
@@ -1269,8 +1267,6 @@ impl MacWindow {
                     callbacks: Rc::default(),
                     hovered: false,
                     last_visibility: None,
-                    input_handler: None,
-                    input_handler_generation: 0,
                     input_region: InputRegion::default(),
                     last_key_equivalent: None,
                     key_equivalent_skipped_input_context: false,
@@ -1598,8 +1594,7 @@ impl Drop for MacWindow {
         unsafe {
             let _: () = msg_send![this.native_window, setDelegate: ptr::null_mut::<AnyObject>()];
         }
-        this.input_handler_generation += 1;
-        this.input_handler.take();
+        this.callbacks.input_handler.clear();
         // A delivery task queued by `report_visibility` may still run after the
         // GPUI window is gone; without a callback it has nothing to notify.
         this.callbacks.visibility_change.take();
@@ -2000,22 +1995,6 @@ impl PlatformWindow for MacWindow {
 
     fn capslock(&self) -> Capslock {
         current_capslock()
-    }
-
-    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        let mut state = self.0.lock();
-        state.input_handler_generation += 1;
-        state.input_handler = Some(input_handler);
-    }
-
-    fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
-        if matches!(change, gpui::TextInputStateChange::FocusLost) {
-            self.0.lock().input_handler_generation += 1;
-        }
-    }
-
-    fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.0.as_ref().lock().input_handler.take()
     }
 
     fn prompt(
@@ -4658,16 +4637,8 @@ where
     F: FnOnce(&mut PlatformInputHandler) -> R,
 {
     let window_state = unsafe { get_window_state(window) };
-    let mut lock = window_state.as_ref().lock();
-    let mut input_handler = lock.input_handler.take()?;
-    let generation = lock.input_handler_generation;
-    drop(lock);
-    let result = f(&mut input_handler);
-    let mut lock = window_state.lock();
-    if lock.input_handler_generation == generation {
-        lock.input_handler = Some(input_handler);
-    }
-    Some(result)
+    let callbacks = window_state.lock().callbacks.clone();
+    callbacks.input_handler.with(f)
 }
 
 fn display_id_for_screen(screen: *mut AnyObject) -> Option<CGDirectDisplayID> {

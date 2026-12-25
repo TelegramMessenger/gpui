@@ -759,7 +759,7 @@ impl WebWindowInner {
             if should_defer_keydown_to_ime_mirror(
                 this.touch_input,
                 this.ime_mirror.virtual_keyboard_enabled(),
-                this.input_handler.is_some(),
+                this.callbacks.input_handler.is_some(),
                 &key,
                 key_char.as_deref(),
                 modifiers,

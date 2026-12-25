@@ -1,11 +1,10 @@
 use crate::{
     AnyWindowHandle, BackdropEffect, Bounds, Capslock, Decorations, DevicePixels, DisplayId,
     DrawOutcome, EffectBuild, EffectState, GpuSpecs, HeadlessAtlas, Modifiers, NativeViewId,
-    Pixels, Platform, PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size,
-    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowCallbacks, WindowInsets, WindowParams, WindowVisibility,
-    platform::test::TestPlatform,
+    Pixels, Platform, PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformWindow,
+    Point, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
+    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowCallbacks, WindowInsets, WindowParams, WindowVisibility, platform::test::TestPlatform,
 };
 use gpui_util::ResultExt as _;
 use parking_lot::Mutex;
@@ -74,7 +73,6 @@ pub(super) struct TestWindowState {
     next_draw_outcome: Option<DrawOutcome>,
     keep_unchanged_frames: bool,
     draw_count: usize,
-    input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
     /// Kept while fullscreen, so that leaving fullscreen returns to the maximized state.
@@ -228,7 +226,6 @@ impl TestWindow {
             next_draw_outcome: None,
             keep_unchanged_frames: false,
             draw_count: 0,
-            input_handler: None,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
             is_maximized,
@@ -481,14 +478,6 @@ impl PlatformWindow for TestWindow {
 
     fn capslock(&self) -> Capslock {
         self.0.lock().capslock
-    }
-
-    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.0.lock().input_handler = Some(input_handler);
-    }
-
-    fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.0.lock().input_handler.take()
     }
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
