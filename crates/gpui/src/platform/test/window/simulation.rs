@@ -412,3 +412,42 @@ impl TestWindow {
         self.0.lock().start_external_drag_result = result;
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[gpui::test]
+fn accessibility_callbacks_refresh_the_window_and_deliver_actions_once(
+    cx: &mut crate::TestAppContext,
+) {
+    use accesskit::Action::{Decrement, Increment};
+
+    let (_, mut cx) = cx.add_window_view(|_, _| crate::EmptyView);
+    cx.run_until_parked_with_frame();
+    let callbacks = cx.platform_window().0.lock().a11y_callbacks.take().unwrap();
+    let tree = (callbacks.activation)().unwrap();
+    cx.run_until_parked_with_frame();
+    let received = Rc::new(std::cell::RefCell::new(Vec::new()));
+    cx.update(|window, _| {
+        assert!(window.is_a11y_active());
+        for action in [Increment, Decrement] {
+            let received = received.clone();
+            window.on_a11y_action(tree.focus, action, move |_, _, _| {
+                received.borrow_mut().push(action);
+            });
+        }
+    });
+    let actions = [Increment, Decrement, Increment];
+    for action in actions {
+        (callbacks.action)(accesskit::ActionRequest {
+            action,
+            target_tree: tree.tree_id,
+            target_node: tree.focus,
+            data: None,
+        });
+    }
+    assert!(received.borrow().is_empty());
+    cx.run_until_parked();
+    assert_eq!(*received.borrow(), actions);
+    (callbacks.deactivation)();
+    cx.run_until_parked_with_frame();
+    cx.update(|window, _| assert!(!window.is_a11y_active()));
+}

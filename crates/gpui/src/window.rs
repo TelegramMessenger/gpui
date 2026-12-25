@@ -2952,54 +2952,42 @@ impl Window {
                 tree_id: accesskit::TreeId::ROOT,
                 focus: ROOT_NODE_ID,
             };
-            let (activation_sender, activation_receiver) = async_channel::unbounded::<()>();
-            let (deactivation_sender, deactivation_receiver) = async_channel::unbounded::<()>();
-            let (action_sender, action_receiver) =
-                async_channel::unbounded::<accesskit::ActionRequest>();
-
+            enum A11yEvent {
+                Refresh,
+                Action(accesskit::ActionRequest),
+            }
+            let window_id = handle.window_id();
+            let (sender, receiver) = async_channel::unbounded();
+            let enqueue = move |event| {
+                sender
+                    .try_send(event)
+                    .with_context(|| {
+                        format!("queuing accessibility event for window {window_id:?}")
+                    })
+                    .log_err();
+            };
+            let set_active = {
+                let active_flag = a11y_active_flag.clone();
+                let enqueue = enqueue.clone();
+                move |active| {
+                    active_flag.store(active, SeqCst);
+                    enqueue(A11yEvent::Refresh);
+                }
+            };
             platform_window.a11y_init(crate::A11yCallbacks {
                 activation: {
-                    let active_flag = a11y_active_flag.clone();
+                    let set_active = set_active.clone();
                     Box::new(move || {
                         log::info!("Accessibility activated");
-                        active_flag.store(true, SeqCst);
-                        activation_sender
-                            .send_blocking(())
-                            .with_context(|| {
-                                format!(
-                                    "queuing accessibility activation for window {:?}",
-                                    handle.window_id()
-                                )
-                            })
-                            .log_err();
+                        set_active(true);
                         Some(initial_tree.clone())
                     })
                 },
-                action: Box::new(move |request| {
-                    action_sender
-                        .send_blocking(request)
-                        .with_context(|| {
-                            format!(
-                                "queuing accessibility action for window {:?}",
-                                handle.window_id()
-                            )
-                        })
-                        .log_err();
-                }),
+                action: Box::new(move |request| enqueue(A11yEvent::Action(request))),
                 deactivation: {
-                    let active_flag = a11y_active_flag.clone();
                     Box::new(move || {
                         log::info!("Accessibility deactivated");
-                        active_flag.store(false, SeqCst);
-                        deactivation_sender
-                            .send_blocking(())
-                            .with_context(|| {
-                                format!(
-                                    "queuing accessibility deactivation for window {:?}",
-                                    handle.window_id()
-                                )
-                            })
-                            .log_err();
+                        set_active(false);
                     })
                 },
             });
@@ -3013,50 +3001,16 @@ impl Window {
             let mut async_cx = cx.to_async();
             cx.foreground_executor()
                 .spawn(async move {
-                    while activation_receiver.recv().await.is_ok() {
+                    while let Ok(event) = receiver.recv().await {
                         handle
-                            .update(&mut async_cx, |_, window, _| window.refresh())
-                            .with_context(|| {
-                                format!(
-                                    "handling accessibility activation for window {:?}",
-                                    handle.window_id()
-                                )
-                            })
-                            .log_err();
-                    }
-                })
-                .detach();
-
-            let mut async_cx = cx.to_async();
-            cx.foreground_executor()
-                .spawn(async move {
-                    while deactivation_receiver.recv().await.is_ok() {
-                        handle
-                            .update(&mut async_cx, |_, window, _| window.refresh())
-                            .with_context(|| {
-                                format!(
-                                    "handling accessibility deactivation for window {:?}",
-                                    handle.window_id()
-                                )
-                            })
-                            .log_err();
-                    }
-                })
-                .detach();
-
-            let mut async_cx = cx.to_async();
-            cx.foreground_executor()
-                .spawn(async move {
-                    while let Ok(request) = action_receiver.recv().await {
-                        handle
-                            .update(&mut async_cx, |_, window, cx| {
-                                window.handle_a11y_action(request, cx);
+                            .update(&mut async_cx, |_, window, cx| match event {
+                                A11yEvent::Refresh => window.refresh(),
+                                A11yEvent::Action(request) => {
+                                    window.handle_a11y_action(request, cx)
+                                }
                             })
                             .with_context(|| {
-                                format!(
-                                    "handling accessibility action for window {:?}",
-                                    handle.window_id()
-                                )
+                                format!("handling accessibility event for window {window_id:?}")
                             })
                             .log_err();
                     }
