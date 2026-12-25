@@ -1025,7 +1025,7 @@ impl MetalRenderer {
     /// back, without presenting anything.
     #[cfg(any(test, feature = "headless-renderer"))]
     fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<BgraImage> {
-        check_render_target_size(size)?;
+        gpui::validate_render_target_size(size, crate::metal_atlas::MAX_TEXTURE_SIZE.width)?;
 
         let texture_descriptor = MTLTextureDescriptor::new();
         // SAFETY: The dimensions are positive and this descriptor creates a 2D texture.
@@ -1090,7 +1090,7 @@ impl MetalRenderer {
         size: Size<DevicePixels>,
         damage: Option<Bounds<DevicePixels>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        check_render_target_size(size)?;
+        gpui::validate_render_target_size(size, crate::metal_atlas::MAX_TEXTURE_SIZE.width)?;
 
         objc2::rc::autoreleasepool(|_| {
             let needs_new_target = self.headless_render_target.as_ref().is_none_or(|texture| {
@@ -1947,16 +1947,15 @@ fn read_texture_to_image(
     texture: &ProtocolObject<dyn MTLTexture>,
     opaque: bool,
 ) -> Result<BgraImage> {
-    let width = texture.width() as u32;
-    let height = texture.height() as u32;
-    let bytes_per_row = width as usize * 4;
-    let mut pixels = vec![0u8; height as usize * bytes_per_row];
+    let layout = gpui::ReadbackLayout::new(texture.width() as u32, texture.height() as u32, 1)?;
+    let bytes_per_row = layout.row_bytes as usize;
+    let mut pixels = vec![0u8; layout.tight_byte_len()?];
 
     let region = MTLRegion {
         origin: MTLOrigin { x: 0, y: 0, z: 0 },
         size: MTLSize {
-            width: width as usize,
-            height: height as usize,
+            width: layout.width as usize,
+            height: layout.height as usize,
             depth: 1,
         },
     };
@@ -1969,11 +1968,7 @@ fn read_texture_to_image(
         );
     }
 
-    if opaque {
-        BgraImage::from_bgra(width, height, pixels)
-    } else {
-        BgraImage::from_premultiplied_bgra(width, height, pixels)
-    }
+    gpui::bgra_image_from_readback(layout.width, layout.height, pixels, opaque)
 }
 
 fn build_pipeline_state(
@@ -2516,21 +2511,6 @@ impl MetalHeadlessRenderer {
         }
         Ok(())
     }
-}
-
-/// Fails unless Metal can create a render target of `size`.
-fn check_render_target_size(size: Size<DevicePixels>) -> Result<()> {
-    use crate::metal_atlas::MAX_TEXTURE_SIZE;
-
-    let Size { width, height } = size;
-    anyhow::ensure!(
-        width.0 > 0
-            && height.0 > 0
-            && width <= MAX_TEXTURE_SIZE.width
-            && height <= MAX_TEXTURE_SIZE.height,
-        "can't render into a {width:?} by {height:?} target, the most is {MAX_TEXTURE_SIZE:?}"
-    );
-    Ok(())
 }
 
 #[cfg(test)]

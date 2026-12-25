@@ -1190,11 +1190,8 @@ impl D3D11Renderer {
             }
             context.Unmap(&staging, 0);
         }
-        if background == WindowBackgroundAppearance::Opaque {
-            gpui::BgraImage::from_bgra(width, height, pixels)
-        } else {
-            gpui::BgraImage::from_premultiplied_bgra(width, height, pixels)
-        }
+        let opaque = background == WindowBackgroundAppearance::Opaque;
+        gpui::bgra_image_from_readback(width, height, pixels, opaque)
     }
 
     fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {

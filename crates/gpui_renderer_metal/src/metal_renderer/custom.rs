@@ -61,7 +61,7 @@ struct Draw {
 impl MetalRenderer {
     /// Creates a texture for [`Self::encode_offscreen`].
     pub fn new_scene_texture(&self, size: Size<DevicePixels>) -> Result<Texture> {
-        check_render_target_size(size)?;
+        gpui::validate_render_target_size(size, crate::metal_atlas::MAX_TEXTURE_SIZE.width)?;
         let descriptor = MTLTextureDescriptor::new();
         // SAFETY: The dimensions are positive and this descriptor creates a 2D texture.
         unsafe {

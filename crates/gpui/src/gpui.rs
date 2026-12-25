@@ -52,6 +52,7 @@ mod frame_stages;
 mod geometry;
 mod gestures;
 mod global;
+mod headless;
 mod image_format;
 #[cfg(test)]
 mod inline_text_tests;
@@ -249,6 +250,8 @@ pub use gestures::{
     ScrollPhysics,
 };
 pub use global::{Global, ReadGlobal, UpdateGlobal};
+#[doc(hidden)]
+pub use headless::{ReadbackLayout, bgra_image_from_readback, validate_render_target_size};
 pub use image_format::{ClipboardImagePreferences, ImageFormat, ImageFormatIter};
 pub use input::{ElementInputHandler, EntityInputHandler};
 pub use inspector::InspectorElementId;

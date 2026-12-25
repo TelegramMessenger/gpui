@@ -2035,11 +2035,7 @@ impl SurfaceRenderer {
             anyhow::bail!("GPU error while rendering to an image: {error}");
         }
         let pixels = pixels?;
-        if opaque {
-            gpui::BgraImage::from_bgra(pixels.width, pixels.height, pixels.bytes)
-        } else {
-            gpui::BgraImage::from_premultiplied_bgra(pixels.width, pixels.height, pixels.bytes)
-        }
+        gpui::bgra_image_from_readback(pixels.width, pixels.height, pixels.bytes, opaque)
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
@@ -4163,7 +4159,7 @@ struct BgraPixels {
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 impl WgpuRendererCore {
     /// Creates a texture that this renderer's pipelines can draw into and
-    /// [`Self::read_render_target`] can read.
+    /// [`Self::read_render_target_with_limit`] can read.
     fn create_render_target(&self, size: Size<DevicePixels>) -> OffscreenRenderTarget {
         let texture = self
             .resources
@@ -4191,104 +4187,102 @@ impl WgpuRendererCore {
 
     /// Copies `target` back to the CPU, blocking until the GPU has drawn it. Dimensions come
     /// from the texture itself, so the copy can never disagree with what was rendered.
+    #[cfg(any(test, feature = "test-support"))]
     fn read_render_target(&self, target: &OffscreenRenderTarget) -> anyhow::Result<BgraPixels> {
+        self.read_render_target_with_limit(target, self.resources.device.limits().max_buffer_size)
+    }
+
+    /// Copies `target` back to the CPU in one or more balanced strips whose staging buffer stays
+    /// within `limit` bytes.
+    fn read_render_target_with_limit(
+        &self,
+        target: &OffscreenRenderTarget,
+        limit: u64,
+    ) -> anyhow::Result<BgraPixels> {
         let swap_red_and_blue = match target.texture.format() {
             wgpu::TextureFormat::Bgra8Unorm => false,
             wgpu::TextureFormat::Rgba8Unorm => true,
             format => anyhow::bail!("reading back {format:?} render targets is not supported"),
         };
         let device = &self.resources.device;
-        let width = target.texture.width();
-        let height = target.texture.height();
-        let bytes_per_row = width
-            .checked_mul(4)
-            .context("render target row size overflowed")?;
-        let padded_bytes_per_row = bytes_per_row
-            .checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            .context("padded render target row size overflowed")?;
-        let buffer_size = u64::from(padded_bytes_per_row)
-            .checked_mul(u64::from(height))
-            .context("readback buffer size overflowed")?;
-        anyhow::ensure!(
-            buffer_size <= device.limits().max_buffer_size,
-            "readback buffer size {buffer_size} exceeds maximum buffer size {}",
-            device.limits().max_buffer_size
-        );
+        let layout = gpui::ReadbackLayout::new(
+            target.texture.width(),
+            target.texture.height(),
+            wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
+        )?;
+        let rows_per_copy = layout.rows_per_copy(limit)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(layout.tight_byte_len()?)?;
         let readback_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback_buffer"),
-            size: buffer_size,
+            size: layout.strip_byte_len(rows_per_copy)?,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("readback_encoder"),
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &target.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback_buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        let submission = self
-            .resources
-            .queue
-            .submit(std::iter::once(encoder.finish()))
-            .context("readback submission did not start")?;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        readback_buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                if sender.send(result).is_err() {
-                    log::error!("Readback receiver was dropped before mapping completed");
-                }
+        let timeout = std::time::Duration::from_secs(30);
+        for y in (0..layout.height).step_by(rows_per_copy as usize) {
+            let count = rows_per_copy.min(layout.height - y);
+            let strip_bytes = layout.strip_byte_len(count)?;
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback_encoder"),
             });
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(std::time::Duration::from_secs(30)),
-            })
-            .context("waiting for offscreen rendering")?;
-        receiver
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .context("receiving the readback mapping result")?
-            .context("mapping the readback buffer")?;
-
-        let mapped_data = readback_buffer.slice(..).get_mapped_range()?;
-        let pixel_capacity = usize::try_from(u64::from(bytes_per_row) * u64::from(height))
-            .context("image size exceeds addressable memory")?;
-        let mut bytes = Vec::with_capacity(pixel_capacity);
-        for row in mapped_data
-            .chunks_exact(padded_bytes_per_row as usize)
-            .take(height as usize)
-        {
-            bytes.extend_from_slice(&row[..bytes_per_row as usize]);
-        }
-        drop(mapped_data);
-        readback_buffer.unmap();
-
-        if swap_red_and_blue {
-            for pixel in bytes.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                    ..target.texture.as_image_copy()
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback_buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(layout.padded_row_bytes),
+                        rows_per_image: Some(count),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: layout.width,
+                    height: count,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let (sender, receiver) = std::sync::mpsc::channel();
+            encoder.map_buffer_on_submit(
+                &readback_buffer,
+                wgpu::MapMode::Read,
+                ..strip_bytes,
+                move |result| {
+                    if sender.send(result).is_err() {
+                        log::error!("Readback receiver was dropped before mapping completed");
+                    }
+                },
+            );
+            let submission = self
+                .resources
+                .queue
+                .submit([encoder.finish()])
+                .context("readback submission did not start")?;
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(timeout),
+                })
+                .context("waiting for offscreen rendering")?;
+            receiver
+                .recv_timeout(timeout)
+                .context("receiving the readback mapping result")?
+                .context("mapping the readback buffer")?;
+            {
+                let mapped_data = readback_buffer.slice(..strip_bytes).get_mapped_range()?;
+                layout.append_rows(&mapped_data, count, &mut bytes)?;
             }
+            readback_buffer.unmap();
+        }
+        if swap_red_and_blue {
+            gpui::ReadbackLayout::swap_red_and_blue(&mut bytes);
         }
         Ok(BgraPixels {
-            width,
-            height,
+            width: layout.width,
+            height: layout.height,
             bytes,
         })
     }
@@ -4554,16 +4548,8 @@ impl WgpuHeadlessRenderer {
     }
 
     fn ensure_render_target(&mut self, size: Size<DevicePixels>) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            size.width.0 > 0 && size.height.0 > 0,
-            "invalid headless render target size: {size:?}"
-        );
-        anyhow::ensure!(
-            size.width.0 as u32 <= self.core.max_texture_size
-                && size.height.0 as u32 <= self.core.max_texture_size,
-            "headless render target size {size:?} exceeds maximum texture dimension {}",
-            self.core.max_texture_size
-        );
+        let max_dimension = DevicePixels(self.core.max_texture_size.min(i32::MAX as u32) as i32);
+        gpui::validate_render_target_size(size, max_dimension)?;
         if self
             .render_target
             .as_ref()
@@ -4673,15 +4659,7 @@ impl WgpuHeadlessRenderer {
     }
 
     fn read_image(&mut self) -> anyhow::Result<gpui::BgraImage> {
-        let target = self
-            .render_target
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
-        let pixels = self.core.read_render_target(target);
-        // A GPU error explains a failed readback, so report it first.
-        self.check_gpu_errors()?;
-        let pixels = pixels?;
-        gpui::BgraImage::from_bgra(pixels.width, pixels.height, pixels.bytes)
+        self.read_image_with_limit(self.core.resources.device.limits().max_buffer_size)
     }
 }
 
@@ -4696,7 +4674,7 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         size: Size<DevicePixels>,
     ) -> anyhow::Result<gpui::BgraImage> {
         self.render(scene, size, false)?;
-        self.read_image_with_limit(self.core.resources.device.limits().max_buffer_size)
+        self.read_image()
     }
 
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {

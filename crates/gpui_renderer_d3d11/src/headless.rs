@@ -33,14 +33,10 @@ impl D3D11HeadlessRenderer {
     }
 
     fn render(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
-        let max_dimension = self.renderer.sprite_atlas().max_texture_dimension();
-        anyhow::ensure!(
-            size.width.0 > 0
-                && size.height.0 > 0
-                && size.width <= max_dimension
-                && size.height <= max_dimension,
-            "invalid headless render target size: {size:?}"
-        );
+        gpui::validate_render_target_size(
+            size,
+            self.renderer.sprite_atlas().max_texture_dimension(),
+        )?;
         self.renderer.try_resize(size)?;
         self.renderer.render(scene, CLEAR_COLOR)?;
         self.renderer.check_device()

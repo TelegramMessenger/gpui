@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use gpui::{BgraImage, DevicePixels, PlatformAtlas, PlatformHeadlessRenderer, Scene, Size};
 
 use crate::{Canvas, CpuRenderer};
@@ -29,15 +29,9 @@ impl CpuHeadlessRenderer {
     }
 
     fn render(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
-        let largest = self.sprite_atlas().max_texture_dimension();
-        ensure!(
-            size.width.0 > 0
-                && size.height.0 > 0
-                && size.width <= largest
-                && size.height <= largest,
-            "invalid headless render target size: {size:?}"
-        );
-        let (width, height) = (size.width.0 as usize, size.height.0 as usize);
+        let (width, height) =
+            gpui::validate_render_target_size(size, self.sprite_atlas().max_texture_dimension())?;
+        let (width, height) = (width as usize, height as usize);
         self.pixels.resize(width * height, 0);
         self.renderer.forget();
         self.renderer
