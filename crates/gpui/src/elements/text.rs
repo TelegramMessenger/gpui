@@ -966,21 +966,6 @@ impl TextMeasure {
 
         let (truncate_width, truncation_affix, truncate_from) =
             if let Some(text_overflow) = text_style.text_overflow.as_ref() {
-                let width = match (known_dimensions.width, text_style.line_clamp, text_overflow) {
-                    // Middle truncation uses the combined width of the visible rows.
-                    (None, Some(rows), TextOverflow::TruncateMiddle(_))
-                        if text.split('\n').nth(rows).is_some() =>
-                    {
-                        available_width.map(|width| width * rows)
-                    }
-                    _ => width,
-                };
-                // Each row of text that doesn't wrap is a line of its own.
-                let width = match text_style.white_space {
-                    WhiteSpace::Normal => width,
-                    WhiteSpace::Nowrap => known_dimensions.width.or(available_width),
-                };
-
                 match text_overflow {
                     TextOverflow::Truncate(s) => (width, s.as_ref(), TruncateFrom::End),
                     TextOverflow::TruncateStart(s) => (width, s.as_ref(), TruncateFrom::Start),
@@ -2540,6 +2525,29 @@ mod tests {
                 let styled: u32 = line.decoration_runs.iter().map(|run| run.len).sum();
                 assert_eq!(styled as usize, line.text.len());
             }
+        }
+    }
+
+    #[crate::test]
+    fn a_middle_ellipsis_cuts_lines_above_blank_ones(cx: &mut TestAppContext) {
+        let window = &mut cx.add_empty_window();
+        // At 20px a character is 12px wide.
+        for text in [
+            "abcdefghijkl\nxy",
+            "abcdefghijkl\nxy\n",
+            "abcdefghijkl\nxy\n \n",
+        ] {
+            let text = StyledText::new(text);
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(80.), px(100.)), |_, _| {
+                div()
+                    .w_full()
+                    .text_size(px(20.))
+                    .text_ellipsis_middle()
+                    .line_clamp(2)
+                    .child(text)
+            });
+            assert_eq!(layout.text(), "abc…l\nxy");
         }
     }
 

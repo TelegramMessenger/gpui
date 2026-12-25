@@ -15,6 +15,10 @@ impl FocusGeneration {
     }
 }
 
+/// How many frames a window draws between two input events for a focus that is restored and may be
+/// lost again. More than one, because elements can hand the focus on to each other.
+const MAX_FOCUS_RESTORES: u8 = 3;
+
 pub(super) type AnyWindowFocusListener =
     Box<dyn FnMut(&WindowFocusEvent, &mut Window, &mut App) -> bool + 'static>;
 
@@ -364,17 +368,23 @@ impl Window {
                     .clone()
                     .retain(|listener| listener(self, cx));
                 self.focus_lost_path = SmallVec::new();
-                // An explicit blur can hand focus to another visible element. It needs a
-                // frame even if the old element is still present. Don't keep redrawing
-                // when a fallback blurs itself or forwards focus to a missing element.
+                // The element that the listeners focused needs a frame to get text input and its
+                // focus style, even if the old element is still there. Its own listeners may
+                // blur it or focus an element that isn't shown, which loses the focus again.
+                // Don't keep redrawing for that.
                 let tree = &self.rendered_frame.dispatch_tree;
                 let is_rendered = |id| tree.focusable_node_id(id).is_some();
                 let blurred = previous_focus_path.last().copied();
-                let moved_after_blur = focus_before_listeners.is_none()
-                    && self.focus != blurred
-                    && self.focus.is_some_and(is_rendered);
-                if !moved_after_blur && blurred.is_some_and(is_rendered) {
-                    focus_before_listeners = self.focus;
+                if blurred.is_some_and(is_rendered) {
+                    let moved_after_blur =
+                        focus_before_listeners.is_none() && self.focus != blurred;
+                    if !self.focus.is_some_and(is_rendered)
+                        || !moved_after_blur && self.focus_restores == MAX_FOCUS_RESTORES
+                    {
+                        focus_before_listeners = self.focus;
+                    } else if !moved_after_blur {
+                        self.focus_restores += 1;
+                    }
                 }
             }
 

@@ -310,3 +310,28 @@ fn input_method_text_goes_after_a_waiting_character(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("k");
     assert_eq!(take_input(&field, cx), ("é".into(), 2));
 }
+
+#[gpui::test]
+fn a_field_that_gets_the_focus_back_accepts_text(cx: &mut TestAppContext) {
+    let (field, mut cx) = open_text_field(cx);
+    let cx = &mut cx;
+    field.update_in(cx, |_, window, cx| {
+        cx.on_focus_lost(window, |field, window, cx| {
+            window.focus(&field.focus_handle, cx)
+        })
+        .detach();
+    });
+    cx.run_frame();
+
+    let not_shown = cx.update(|window, cx| {
+        let search = cx.focus_handle();
+        window.focus(&search, cx);
+        search
+    });
+    for _ in 0..3 {
+        cx.run_frame();
+    }
+    cx.update(|window, _| assert!(!not_shown.is_focused(window)));
+    cx.simulate_input("a");
+    assert_eq!(take_input(&field, cx), ("a".into(), 0));
+}

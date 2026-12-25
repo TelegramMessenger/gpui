@@ -2321,6 +2321,9 @@ pub struct Window {
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
+    /// How often focus-lost listeners have restored the focus since the last input event of the
+    /// platform and got a frame for it that could lead to a loop.
+    focus_restores: u8,
     default_prevented: bool,
     scroll_gesture: Option<crate::gestures::ScrollGesture>,
     /// The axis that the scroll event being dispatched is limited to, because an element with
@@ -3518,6 +3521,7 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         event.unscale(window.content_scale);
+                        window.focus_restores = 0;
                         window.dispatch_event(event, cx)
                     })
                     .with_context(|| {
@@ -3664,6 +3668,7 @@ impl Window {
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
+            focus_restores: 0,
             default_prevented: true,
             scroll_gesture: None,
             locked_scroll_axis: None,
@@ -16480,6 +16485,196 @@ mod tests {
             assert!(window.focused(cx).is_some());
             assert!(!window.invalidator.is_dirty());
         });
+    }
+
+    /// Whether an element is drawn with the focus style of `FocusForwarder` or `Menus`.
+    fn draws_focus(window: &Window) -> bool {
+        let focus_style = crate::red().into();
+        let quads = &window.rendered_frame.scene.quads;
+        quads.iter().any(|quad| quad.background == focus_style)
+    }
+
+    #[gpui::test]
+    fn focus_restored_while_the_old_element_is_shown_is_rendered(cx: &mut TestAppContext) {
+        let (view, mut cx) = cx.add_window_view(|window, cx| {
+            let a = cx.focus_handle();
+            let b = cx.focus_handle();
+            window.focus(&b, cx);
+            cx.on_focus_lost(window, |this: &mut FocusForwarder, window, cx| {
+                window.focus(&this.b, cx);
+            })
+            .detach();
+            FocusForwarder { a, b }
+        });
+        let cx = &mut cx;
+        cx.run_frame();
+        let missing = cx.update(|_, cx| cx.focus_handle());
+
+        // Input in between lets this go on forever.
+        for round in 0..2 {
+            // A blur that ends with another element isn't a possible loop and doesn't count.
+            for (from_a, is_blurred) in [
+                (true, true),
+                (true, true),
+                (true, true),
+                (true, false),
+                (false, true),
+                (false, false),
+            ] {
+                view.update_in(cx, |view, window, cx| {
+                    if from_a {
+                        window.focus(&view.a, cx);
+                    }
+                });
+                cx.run_frame();
+                cx.update(|window, cx| {
+                    if is_blurred {
+                        window.blur(cx);
+                    } else {
+                        window.focus(&missing, cx);
+                    }
+                });
+                cx.run_frame();
+                cx.run_frame();
+                cx.update(|window, cx| {
+                    assert!(view.read(cx).b.is_focused(window));
+                    assert!(
+                        draws_focus(window),
+                        "round {round}, from a: {from_a}, blurred: {is_blurred}"
+                    );
+                });
+            }
+            cx.simulate_mouse_move(point(px(1.), px(1.)), None, crate::Modifiers::none());
+        }
+    }
+
+    /// Elements that hand the focus on from the last one to the first one.
+    struct Menus {
+        handles: Vec<FocusHandle>,
+        open: usize,
+    }
+
+    impl Render for Menus {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().children(self.handles.iter().take(self.open).map(|handle| {
+                div()
+                    .size(px(10.))
+                    .track_focus(handle)
+                    .focus(|style| style.bg(crate::red()))
+            }))
+        }
+    }
+
+    #[gpui::test]
+    fn focus_restored_from_menu_to_menu_is_rendered(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy, Debug)]
+        enum PassOn {
+            Blur,
+            Close,
+            FocusMissing,
+        }
+
+        // Only the last way counts as a possible loop.
+        for (pass_on, menus) in [
+            (PassOn::Blur, 9),
+            (PassOn::Close, 9),
+            (PassOn::FocusMissing, 3),
+        ] {
+            let (view, mut cx) = cx.add_window_view(|window, cx| {
+                let missing = cx.focus_handle();
+                let handles: Vec<_> = (0..menus).map(|_| cx.focus_handle()).collect();
+                window.focus(&handles[menus - 1], cx);
+                let next = Cell::new(menus - 1);
+                cx.on_focus_lost(window, move |this: &mut Menus, window, cx| {
+                    next.set(next.get() - 1);
+                    window.focus(&this.handles[next.get()], cx);
+                })
+                .detach();
+                for handle in &handles[1..] {
+                    let missing = missing.clone();
+                    cx.on_focus(handle, window, move |this, window, cx| match pass_on {
+                        PassOn::Blur => window.blur(cx),
+                        PassOn::Close => {
+                            this.open -= 1;
+                            cx.notify();
+                        }
+                        PassOn::FocusMissing => window.focus(&missing, cx),
+                    })
+                    .detach();
+                }
+                Menus {
+                    handles,
+                    open: menus,
+                }
+            });
+            let cx = &mut cx;
+            cx.update(|window, _| window.activate_window());
+            for _ in 0..2 * menus {
+                cx.run_until_parked_with_frame();
+            }
+
+            cx.update(|window, cx| {
+                assert!(view.read(cx).handles[0].is_focused(window));
+                assert!(draws_focus(window), "menus pass the focus on: {pass_on:?}");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn focus_that_is_passed_on_and_lost_does_not_redraw_forever(cx: &mut TestAppContext) {
+        type PassOn = fn(FocusHandle, &mut Window, &mut Context<FocusForwarder>);
+        let at_once: PassOn = |target, window, cx| window.focus(&target, cx);
+        let deferred: PassOn = |target, window, cx| {
+            window.defer(cx, move |window, cx| window.focus(&target, cx));
+        };
+        let after_two_frames: PassOn = |target, window, cx| {
+            cx.notify();
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |window, cx| window.focus(&target, cx));
+            });
+        };
+        // The key handler of the element blurs.
+        let with_a_key: PassOn = |_, window, cx| {
+            window.dispatch_keystroke(crate::Keystroke::parse("escape").unwrap(), cx);
+        };
+
+        for (name, pass_on) in [
+            ("at once", at_once),
+            ("deferred", deferred),
+            ("after two frames", after_two_frames),
+            ("with a key", with_a_key),
+        ] {
+            let (view, mut cx) = cx.add_window_view(|window, cx| {
+                let a = cx.focus_handle();
+                let b = cx.focus_handle();
+                let missing = cx.focus_handle();
+                window.focus(&a, cx);
+                cx.on_focus_lost(window, |this: &mut FocusForwarder, window, cx| {
+                    window.focus(&this.a, cx);
+                })
+                .detach();
+                for (from, to) in [(&a, b.clone()), (&b, missing)] {
+                    cx.on_focus(from, window, move |_, window, cx| {
+                        pass_on(to.clone(), window, cx);
+                    })
+                    .detach();
+                }
+                FocusForwarder { a, b }
+            });
+            let cx = &mut cx;
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+
+            let platform = cx.platform_window();
+            for _ in 0..40 {
+                platform.simulate_scheduled_frame();
+            }
+            assert!(
+                !platform.frame_scheduled(),
+                "the window keeps redrawing, focus moves {name}"
+            );
+            cx.update(|window, cx| assert!(view.read(cx).a.is_focused(window)));
+        }
     }
 
     struct InlineEditor {
