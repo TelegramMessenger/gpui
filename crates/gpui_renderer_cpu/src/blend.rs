@@ -252,6 +252,17 @@ pub(crate) fn blend_weighted(
     colors: &[Channels; 4],
     weights: &[Channels; 4],
 ) {
+    blend_looked_up(pixels, colors, weights);
+}
+
+/// Does the same as [`blend_weighted`] with weights that come from a table, all four of a pixel at
+/// once. LLVM loads them as they are, so the code is good on every processor without a call.
+#[inline(always)]
+pub(crate) fn blend_looked_up(
+    pixels: &mut [u32; 4],
+    colors: &[Channels; 4],
+    weights: &[Channels; 4],
+) {
     let mut bytes = pixels.map(u32::to_le_bytes);
     for ((byte, color), weight) in bytes
         .as_flattened_mut()

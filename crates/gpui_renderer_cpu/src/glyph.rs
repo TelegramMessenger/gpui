@@ -29,7 +29,8 @@ pub(crate) struct Glyphs {
 /// A text color with the weight that every coverage gives it, for each channel of a pixel.
 struct Ink {
     channels: [Channels; 4],
-    /// Three tables for the channels of subpixel glyphs, otherwise one for all of them.
+    /// One table for all channels. Subpixel glyphs have three, one for each subpixel, whose weights
+    /// are only in the channel of that subpixel, so that joining them gives the weights of a pixel.
     weights: Vec<[Channels; 256]>,
 }
 
@@ -134,22 +135,25 @@ impl Ink {
         } else {
             correction.grayscale_enhanced_contrast
         } * (4.0 * (0.75 - brightness)).clamp(0.0, 1.0);
-        let weights = |brightness: f32| {
+        let weights = |brightness: f32, channels: Range<usize>| {
             let [x, y, z, w] = correction.gamma_ratios;
             std::array::from_fn(|coverage| {
                 let coverage = coverage as f32 / 255.0;
                 let contrasted = coverage * (contrast + 1.0) / (coverage * contrast + 1.0);
                 let gamma = (x * brightness + y) * contrasted + (z * brightness + w);
                 let corrected = contrasted + contrasted * (1.0 - contrasted) * gamma;
-                [blend::weight(corrected.clamp(0.0, 1.0) * alpha); 4]
+                let mut weights = [0; 4];
+                weights[channels.clone()].fill(blend::weight(corrected.clamp(0.0, 1.0) * alpha));
+                weights
             })
         };
         Self {
             channels: [blend::channels(color); 4],
             weights: if is_subpixel {
-                vec![weights(b), weights(g), weights(r)]
+                // The window stays as transparent as it is.
+                vec![weights(b, 0..1), weights(g, 1..2), weights(r, 2..3)]
             } else {
-                vec![weights(brightness)]
+                vec![weights(brightness, 0..4)]
             },
         }
     }
@@ -162,7 +166,7 @@ impl Ink {
         for_each_block(pixels, stride, tile, |pixels, coverage| {
             if *coverage != [0; BLOCK] {
                 let weights = coverage.map(|coverage| weights[usize::from(coverage)]);
-                blend::blend_weighted(pixels, &self.channels, &weights);
+                blend::blend_looked_up(pixels, &self.channels, &weights);
             }
         });
     }
@@ -172,20 +176,20 @@ impl Ink {
         let [blue, green, red] = self.weights.as_slice() else {
             return;
         };
+        let [first, last] = if is_bgr { [red, blue] } else { [blue, red] };
         for_each_block(pixels, stride, tile, |pixels, coverage| {
             let [a, b, c, d] = *coverage;
             if (a | b | c | d) & 0x00ff_ffff == 0 {
                 return;
             }
+            // Joined as a whole, the weights of a pixel take three loads instead of three loads
+            // and three moves into their places.
             let weights = coverage.map(|coverage| {
-                let [mut b, g, mut r, _] = coverage.to_le_bytes().map(usize::from);
-                if is_bgr {
-                    std::mem::swap(&mut b, &mut r);
-                }
-                // The window stays as transparent as it is.
-                [blue[b][0], green[g][0], red[r][0], 0]
+                let [one, two, three, _] = coverage.to_le_bytes().map(usize::from);
+                let [one, two, three] = [first[one], green[two], last[three]];
+                std::array::from_fn(|channel| one[channel] | two[channel] | three[channel])
             });
-            blend::blend_weighted(pixels, &self.channels, &weights);
+            blend::blend_looked_up(pixels, &self.channels, &weights);
         });
     }
 }
@@ -494,6 +498,70 @@ mod tests {
                     for (j, x) in columns.enumerate() {
                         assert_eq!(result.row(i)[j], tile.sample(x, y));
                     }
+                }
+            }
+        }
+    }
+
+    const COLORS: [Color; 4] = [
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0, 1.0],
+        [0.13, 0.47, 0.89, 1.0],
+        [0.9, 0.3, 0.2, 0.55],
+    ];
+
+    /// One weight for each coverage, for all channels or for those of a pixel.
+    fn weights(ink: &Ink, channel: usize) -> [u16; 256] {
+        let table = &ink.weights[channel % ink.weights.len()];
+        table.map(|weights| weights[channel])
+    }
+
+    #[test]
+    fn a_table_of_a_subpixel_only_has_weights_in_its_channel() {
+        for color in COLORS {
+            let ink = Ink::new(color, true, &GlyphCorrection::from_env());
+            assert_eq!(ink.weights.len(), 3);
+            for (subpixel, table) in ink.weights.iter().enumerate() {
+                assert!(table[1..].iter().all(|weights| weights[subpixel] > 0));
+                for channel in (0..4).filter(|channel| *channel != subpixel) {
+                    assert!(table.iter().all(|weights| weights[channel] == 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_glyph_blends_each_channel_by_its_own_coverage() {
+        let noise = |index: usize| (index as u32 + 1).wrapping_mul(0x9e37_79b9);
+        let (stride, height) = (16, 5);
+        let below = std::array::from_fn::<_, 80, _>(|index| noise(index).rotate_left(11));
+        for (color, width) in COLORS.into_iter().zip([1, 4, 7, 13]) {
+            let channels = blend::channels(color);
+            for is_bgr in [false, true] {
+                let ink = Ink::new(color, true, &GlyphCorrection::from_env());
+                let mut texels = Vec::new();
+                let tile = Tile::build(&mut texels, width, height, |y, row| {
+                    for (x, texel) in row.iter_mut().enumerate() {
+                        // Some blocks are empty, and the upper byte says nothing.
+                        *texel = if y == 2 { 0 } else { noise(y * width + x) };
+                    }
+                });
+                let mut pixels = below;
+                ink.blend_subpixel(&mut pixels, stride, tile, is_bgr);
+                for (index, (after, before)) in pixels.into_iter().zip(below).enumerate() {
+                    let (x, y) = (index % stride, index / stride);
+                    let coverage = if x < width { tile.row(y)[x] } else { 0 };
+                    let mut expected = before.to_le_bytes();
+                    let coverage = coverage.to_le_bytes();
+                    for channel in 0..3 {
+                        let subpixel = if is_bgr { 2 - channel } else { channel };
+                        let weight = weights(&ink, channel)[usize::from(coverage[subpixel])];
+                        let byte = &mut expected[channel];
+                        *byte = blend::mix(channels[channel], weight, *byte);
+                    }
+                    let bytes = after.to_le_bytes();
+                    assert_eq!(bytes[..3], expected[..3], "pixel {x}, {y} of {width}");
+                    assert_eq!(bytes[3], before.to_le_bytes()[3], "pixel {x}, {y}");
                 }
             }
         }
