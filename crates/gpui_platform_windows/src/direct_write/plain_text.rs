@@ -1,4 +1,4 @@
-use std::{ops::Range, sync::atomic::Ordering};
+use std::{mem, ops::Range, sync::atomic::Ordering};
 
 use gpui::{
     FontId, FontRun, GlyphId, LineLayout, Pixels, ShapedGlyph, ShapedGlyphs, ShapedRun, point, px,
@@ -7,16 +7,16 @@ use gpui_util::ResultExt as _;
 use smallvec::SmallVec;
 use windows::{
     Win32::Graphics::DirectWrite::*,
-    core::{BOOL, HSTRING, Interface as _, PCWSTR, Result},
+    core::{BOOL, Interface as _, PCWSTR, Result},
 };
 
 use super::{
     DirectWriteComponents, DirectWriteState, FontInfo, StringIndexConverter,
-    glyph_utf16_start_indices,
+    glyph_utf16_start_indices, shaped_words::ShapedText,
 };
 
-#[derive(Clone, Copy, PartialEq)]
-enum Script {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Script {
     Common,
     Latin,
     Cyrillic,
@@ -112,6 +112,22 @@ impl PlainTextAnalyzer {
 
 const MAX_KEPT_SCRATCH: usize = 8 * 1024;
 
+/// A glyph with its size and offset in pixels.
+#[derive(Clone, Copy)]
+pub(super) struct PlacedGlyph {
+    pub(super) id: u16,
+    /// The first UTF-16 unit of its cluster.
+    pub(super) start: usize,
+    pub(super) advance: f32,
+    pub(super) offset: DWRITE_GLYPH_OFFSET,
+}
+
+impl PlacedGlyph {
+    pub(super) fn at(self, start: usize) -> Self {
+        Self { start, ..self }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PlainTextScratch {
     text: Vec<u16>,
@@ -123,6 +139,9 @@ pub(super) struct PlainTextScratch {
     advances: Vec<f32>,
     offsets: Vec<DWRITE_GLYPH_OFFSET>,
     glyph_starts: Vec<usize>,
+    /// The glyphs of the part of the line that is laid out, with starts relative to that part.
+    placed: Vec<PlacedGlyph>,
+    after: Vec<PlacedGlyph>,
     index_converter: StringIndexConverter,
 }
 
@@ -142,35 +161,85 @@ impl PlainTextScratch {
             font.font_face.GetMetrics(&mut metrics);
             font.font_face.GetDesignGlyphAdvances(
                 count as u32,
-                self.glyphs[range].as_ptr(),
+                self.glyphs[range.clone()].as_ptr(),
                 self.design_advances.as_mut_ptr(),
                 false,
             )
         }
         .log_err()?;
         let scale = font_size / f32::from(metrics.Base.designUnitsPerEm);
-        self.advances.clear();
-        self.advances.extend(
-            self.design_advances
-                .iter()
-                .map(|&advance| advance as f32 * scale),
+        self.placed.clear();
+        let glyphs = self.glyphs[range].iter().zip(&self.design_advances);
+        self.placed.extend(
+            glyphs
+                .enumerate()
+                .map(|(start, (&id, &advance))| PlacedGlyph {
+                    id,
+                    start,
+                    advance: advance as f32 * scale,
+                    offset: Default::default(),
+                }),
         );
-        self.offsets.clear();
-        self.offsets.resize(count, Default::default());
-        self.glyph_starts.clear();
-        self.glyph_starts.extend(0..count);
         Some(())
     }
 
-    fn shape_glyphs(
+    /// Shapes only the words that the font doesn't know yet.
+    fn shape_words(
         &mut self,
-        analyzer: &PlainTextAnalyzer,
-        locale: &HSTRING,
+        components: &DirectWriteComponents,
         font: &FontInfo,
         font_size: f32,
-        script: &DWRITE_SCRIPT_ANALYSIS,
+        script: Script,
         range: Range<usize>,
-    ) -> Option<usize> {
+    ) -> Option<()> {
+        self.placed.clear();
+        self.after.clear();
+        // Another thread can lay out text in this font. Shaping takes less time than waiting.
+        let Some(mut words) = font.shaped_words.try_lock() else {
+            return self.shape_glyphs(components, font, font_size, script, range, 0);
+        };
+        let text = &self.text[range.clone()];
+        let part = words.place(font_size, script, text, &mut self.placed, &mut self.after);
+        if part.is_empty() {
+            return Some(());
+        }
+        let first = self.placed.len();
+        let part_of_line = range.start + part.start..range.start + part.end;
+        self.shape_glyphs(
+            components,
+            font,
+            font_size,
+            script,
+            part_of_line,
+            part.start,
+        )?;
+        let shaped = ShapedText {
+            clusters: &self.clusters,
+            properties: &self.text_properties,
+            glyphs: &self.placed[first..],
+        };
+        words.learn(font_size, script, &self.text[range], part, &shaped);
+        self.placed.extend(self.after.drain(..).rev());
+        Some(())
+    }
+
+    /// Appends the glyphs of a text to `placed`, with starts from `first_start` on.
+    fn shape_glyphs(
+        &mut self,
+        components: &DirectWriteComponents,
+        font: &FontInfo,
+        font_size: f32,
+        script: Script,
+        range: Range<usize>,
+        first_start: usize,
+    ) -> Option<()> {
+        let analyzer = &components.plain_text;
+        let locale = &components.locale;
+        let script = match script {
+            Script::Latin => analyzer.latin.as_ref()?,
+            Script::Cyrillic => analyzer.cyrillic.as_ref()?,
+            Script::Common => analyzer.common.as_ref()?,
+        };
         let text = &self.text[range];
         let capacity = text.len() * 3 / 2 + 16;
         self.clusters.resize(text.len(), 0);
@@ -233,7 +302,14 @@ impl PlainTextScratch {
         }
         .log_err()?;
         glyph_utf16_start_indices(&self.clusters, count as usize, &mut self.glyph_starts);
-        Some(count as usize)
+        self.placed
+            .extend((0..count as usize).map(|index| PlacedGlyph {
+                id: glyphs[index],
+                start: first_start + self.glyph_starts[index],
+                advance: self.advances[index],
+                offset: self.offsets[index],
+            }));
+        Some(())
     }
 }
 
@@ -303,7 +379,7 @@ impl DirectWriteState {
             utf8_start += run.len;
             let end = start + run_text.chars().count();
             if index > 0 {
-                std::mem::swap(&mut size, &mut next_size);
+                mem::swap(&mut size, &mut next_size);
             }
             if end > start {
                 let simple = components.plain_text.nominal_glyphs(
@@ -347,59 +423,43 @@ impl DirectWriteState {
             }
             while start < run.range.end {
                 let mut end = run.range.end;
-                let (first, count) = if run.simple {
+                if run.simple {
                     scratch.place_nominal_glyphs(font, run.size, start..end)?;
-                    (start, end - start)
                 } else {
                     let next = scripts.partition_point(|(at, _)| *at <= start).max(1);
                     let script = scripts
                         .get(next - 1)
                         .map_or(Script::Common, |(_, script)| *script);
-                    let analysis = match script {
-                        Script::Latin => components.plain_text.latin.as_ref()?,
-                        Script::Cyrillic => components.plain_text.cyrillic.as_ref()?,
-                        Script::Common => components.plain_text.common.as_ref()?,
-                    };
                     end = scripts.get(next).map_or(end, |(at, _)| end.min(*at));
-                    let count = scratch.shape_glyphs(
-                        &components.plain_text,
-                        &components.locale,
-                        font,
-                        run.size,
-                        analysis,
-                        start..end,
-                    )?;
-                    (scratch.text.len(), count)
-                };
-                let glyph_ids = &scratch.glyphs[first..first + count];
-                if glyph_ids
-                    .iter()
-                    .any(|&id| id == 0 || font.face_info.is_color_glyph(GlyphId(u32::from(id))))
-                {
+                    scratch.shape_words(components, font, run.size, script, start..end)?;
+                }
+                let placed = scratch.placed.as_slice();
+                if placed.iter().any(|glyph| {
+                    glyph.id == 0 || font.face_info.is_color_glyph(GlyphId(u32::from(glyph.id)))
+                }) {
                     return None;
                 }
 
                 let converter = &scratch.index_converter;
-                let glyph_starts = &scratch.glyph_starts[..count];
                 let split = if start < trailing {
-                    glyph_starts.partition_point(|&glyph_start| start + glyph_start < trailing)
+                    placed.partition_point(|glyph| start + glyph.start < trailing)
                 } else {
-                    count
+                    placed.len()
                 };
-                for part in [0..split, split..count] {
+                for part in [&placed[..split], &placed[split..]] {
                     if part.is_empty() {
                         continue;
                     }
                     let mut advance = 0.0;
                     let glyphs: ShapedGlyphs = part
+                        .iter()
                         .map(|glyph| {
-                            let offset = &scratch.offsets[glyph];
-                            let x = origin + advance + offset.advanceOffset;
-                            advance += scratch.advances[glyph];
+                            let x = origin + advance + glyph.offset.advanceOffset;
+                            advance += glyph.advance;
                             ShapedGlyph {
-                                id: GlyphId(u32::from(glyph_ids[glyph])),
-                                position: point(px(x), px(-offset.ascenderOffset)),
-                                index: converter.utf8_ix_for_utf16_ix(start + glyph_starts[glyph]),
+                                id: GlyphId(u32::from(glyph.id)),
+                                position: point(px(x), px(-glyph.offset.ascenderOffset)),
+                                index: converter.utf8_ix_for_utf16_ix(start + glyph.start),
                                 is_emoji: false,
                             }
                         })
@@ -505,6 +565,60 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn known_words_give_the_lines_of_a_text_layout() -> Result<()> {
+        let (fonts, font_ids) = text_system()?;
+        let lines = [
+            "The office AVATAR, To me",
+            "To the office: AVATAR A n A",
+            "  To  me To  A ",
+            "n A n The 1 office",
+            "Да, To me ТУ ГА да The ГА ТУ",
+            "ТУ ГА: да ТУ  ГА",
+        ];
+        let mut scratch = PlainTextScratch::default();
+        for round in 0..4 {
+            for font_id in &font_ids {
+                for font_size in [14.0, 11.5] {
+                    for text in lines {
+                        let len = text.len();
+                        let font_runs = [FontRun {
+                            font_id: *font_id,
+                            len,
+                        }];
+                        let (expected, _) = layouts(&fonts, text, font_size, &font_runs);
+                        let plain = fonts.state.read().layout_plain_text(
+                            &fonts.components,
+                            &mut scratch,
+                            text,
+                            px(font_size),
+                            &font_runs,
+                        );
+                        let plain = plain.map(|layout| format!("{layout:?}"));
+                        assert_eq!(plain, Some(format!("{expected:?}")), "{text:?}, {round}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn known_words_with_letters_in_color_use_a_text_layout() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../../gpui/test_fonts/GpuiTestColor.ttf"
+        ))])?;
+        let font_id = fonts.font_id(&gpui::font("GpuiTestColor"))?;
+        let font_runs = [FontRun { font_id, len: 2 }];
+        for _ in 0..4 {
+            let (expected, plain) = layouts(&fonts, "AA", 14.0, &font_runs);
+            assert!(expected.runs[0].glyphs.iter().all(|glyph| glyph.is_emoji));
+            assert!(plain.is_none());
         }
         Ok(())
     }
