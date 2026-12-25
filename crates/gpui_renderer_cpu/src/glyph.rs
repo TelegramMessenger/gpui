@@ -52,7 +52,8 @@ impl Glyphs {
         canvas: &mut Canvas<'_>,
         region: DamageRegion,
     ) {
-        if !reaches(&sprite.bounds, &sprite.transformation, region) {
+        let transformed = transformed_bounds(&sprite.transformation, sprite.bounds);
+        if !reaches(&transformed, region) {
             return;
         }
         let Some(tile) = tiles.monochrome(&sprite.tile) else {
@@ -62,6 +63,7 @@ impl Glyphs {
         if let Some((area, tile)) = place(
             tile,
             &sprite.bounds,
+            &transformed,
             &sprite.content_mask,
             &sprite.transformation,
             region,
@@ -85,7 +87,8 @@ impl Glyphs {
         canvas: &mut Canvas<'_>,
         region: DamageRegion,
     ) {
-        if !reaches(&sprite.bounds, &sprite.transformation, region) {
+        let transformed = transformed_bounds(&sprite.transformation, sprite.bounds);
+        if !reaches(&transformed, region) {
             return;
         }
         let Some(tile) = tiles.subpixel(&sprite.tile) else {
@@ -95,6 +98,7 @@ impl Glyphs {
         if let Some((area, tile)) = place(
             tile,
             &sprite.bounds,
+            &transformed,
             &sprite.content_mask,
             &sprite.transformation,
             region,
@@ -162,7 +166,7 @@ impl Ink {
         for_each_block(pixels, stride, tile, |pixels, coverage| {
             if *coverage != [0; BLOCK] {
                 let weights = coverage.map(|coverage| weights[usize::from(coverage)]);
-                blend::blend_weighted(pixels, &self.channels, &weights);
+                blend_four(pixels, &self.channels, &weights);
             }
         });
     }
@@ -188,6 +192,20 @@ impl Ink {
             blend::blend_weighted(pixels, &self.channels, &weights);
         });
     }
+}
+
+#[inline(always)]
+fn blend_four(pixels: &mut [u32; BLOCK], colors: &[Channels; BLOCK], weights: &[Channels; BLOCK]) {
+    let mut bytes = pixels.map(u32::to_le_bytes);
+    for ((byte, color), weight) in bytes
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(colors.as_flattened())
+        .zip(weights.as_flattened())
+    {
+        *byte = blend::mix(*color, *weight, *byte);
+    }
+    *pixels = bytes.map(u32::from_le_bytes);
 }
 
 /// Calls `blend` for every block of a tile and the pixels under it. The tile starts at the first
@@ -232,12 +250,8 @@ fn with_whole_blocks<T>(
 
 /// Whether a sprite can cover a pixel of `region`. Of a frame that changed in a few places, most
 /// can't, so this comes before anything that takes longer.
-fn reaches(
-    bounds: &Bounds<ScaledPixels>,
-    transformation: &TransformationMatrix,
-    region: DamageRegion,
-) -> bool {
-    let Bounds { origin, size } = transformed_bounds(transformation, *bounds);
+fn reaches(transformed: &Bounds<ScaledPixels>, region: DamageRegion) -> bool {
+    let Bounds { origin, size } = *transformed;
     let [left, top] = [origin.x.as_f32(), origin.y.as_f32()];
     left <= region.right as f32
         && top <= region.bottom as f32
@@ -249,13 +263,13 @@ fn reaches(
 fn place<'a, T: Texel>(
     tile: Tile<'a, T>,
     bounds: &Bounds<ScaledPixels>,
+    transformed: &Bounds<ScaledPixels>,
     mask: &ContentMask<ScaledPixels>,
     transformation: &TransformationMatrix,
     region: DamageRegion,
     buffer: &'a mut Vec<T>,
 ) -> Option<(DamageRegion, Tile<'a, T>)> {
-    let transformed = transformed_bounds(transformation, *bounds);
-    let area = covered(&transformed, mask, region);
+    let area = covered(transformed, mask, region);
     if area.is_empty() {
         return None;
     }
@@ -478,11 +492,14 @@ mod tests {
                     bottom: side as i32 - 1,
                 };
                 let mut buffer = Vec::new();
+                let transform = TransformationMatrix::unit();
+                let transformed = transformed_bounds(&transform, bounds);
                 let (area, result) = place(
                     tile,
                     &bounds,
+                    &transformed,
                     &ContentMask { bounds },
-                    &TransformationMatrix::unit(),
+                    &transform,
                     region,
                     &mut buffer,
                 )
@@ -495,6 +512,30 @@ mod tests {
                         assert_eq!(result.row(i)[j], tile.sample(x, y));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn blend_four_matches_blend_weighted() {
+        for color in [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.2, 0.5, 0.8, 1.0],
+            [0.9, 0.3, 0.1, 0.6],
+            [1.0, 1.0, 1.0, 1.0],
+        ] {
+            let ink = Ink::new(color, false, &GlyphCorrection::from_env());
+            let [table] = ink.weights.as_slice() else {
+                panic!("expected monochrome ink");
+            };
+            for base in (0..=255u8).step_by(4) {
+                let coverage = [base, base + 1, base + 2, base + 3];
+                let weights = coverage.map(|value| table[usize::from(value)]);
+                let mut got = [0x1234_5678, 0xff00_8040, 0x80ff_00ff, 0xffff_ffff];
+                let mut expected = got;
+                blend_four(&mut got, &ink.channels, &weights);
+                blend::blend_weighted(&mut expected, &ink.channels, &weights);
+                assert_eq!(got, expected);
             }
         }
     }
