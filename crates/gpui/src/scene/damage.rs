@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     hash::{Hash, Hasher},
+    ops::Range,
 };
 
 use gpui_util::collections::FxHasher;
@@ -9,8 +10,8 @@ use smallvec::SmallVec;
 use super::painted_frame::has_outside_content;
 use crate::{
     AtlasChanges, AtlasTile, Bounds, ContentMask, DevicePixels, Hsla, MonochromeSprite,
-    PaintCustom, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow,
-    SubpixelSprite, TransformationMatrix, Underline, effect::EffectImages, point,
+    PaintCustom, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size,
+    SubpixelSprite, TransformationMatrix, Underline, effect::EffectImages, point, size,
 };
 
 /// A rectangle of the render target, in whole device pixels.
@@ -989,6 +990,142 @@ fn visit_repainted_tiles(
             damage(DamageRegion::painted(&sprite.bounds, &sprite.content_mask));
         }
     }
+}
+
+/// A damage rectangle inflated by one pixel on every side for antialiased primitive culling.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct DamageRect {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl DamageRect {
+    /// Builds a damage rectangle from device-pixel bounds, expanded by one pixel on every edge.
+    pub fn from_device_bounds(bounds: Bounds<DevicePixels>) -> Self {
+        Self {
+            left: bounds.origin.x.0 as f32 - 1.0,
+            top: bounds.origin.y.0 as f32 - 1.0,
+            right: bounds.origin.x.0.saturating_add(bounds.size.width.0) as f32 + 1.0,
+            bottom: bounds.origin.y.0.saturating_add(bounds.size.height.0) as f32 + 1.0,
+        }
+    }
+
+    /// Builds a damage rectangle from a `(x, y, width, height)` scissor tuple, expanded by one
+    /// pixel on every edge.
+    pub fn from_scissor((x, y, w, h): (u32, u32, u32, u32)) -> Self {
+        Self {
+            left: x as f32 - 1.0,
+            top: y as f32 - 1.0,
+            right: x.saturating_add(w) as f32 + 1.0,
+            bottom: y.saturating_add(h) as f32 + 1.0,
+        }
+    }
+
+    /// Returns whether `bounds`, clipped to `content_mask`, overlaps this damage rectangle.
+    #[inline]
+    pub fn intersects_clipped(
+        self,
+        bounds: Bounds<ScaledPixels>,
+        content_mask: &ContentMask<ScaledPixels>,
+    ) -> bool {
+        if bounds.origin.y.0 >= self.bottom
+            || bounds.origin.y.0 + bounds.size.height.0 <= self.top
+            || bounds.origin.x.0 >= self.right
+            || bounds.origin.x.0 + bounds.size.width.0 <= self.left
+        {
+            return false;
+        }
+        let left = bounds.origin.x.0.max(content_mask.bounds.origin.x.0);
+        let top = bounds.origin.y.0.max(content_mask.bounds.origin.y.0);
+        let right = (bounds.origin.x.0 + bounds.size.width.0)
+            .min(content_mask.bounds.origin.x.0 + content_mask.bounds.size.width.0);
+        let bottom = (bounds.origin.y.0 + bounds.size.height.0)
+            .min(content_mask.bounds.origin.y.0 + content_mask.bounds.size.height.0);
+        right > left
+            && bottom > top
+            && right > self.left
+            && left < self.right
+            && bottom > self.top
+            && top < self.bottom
+    }
+}
+
+/// Returns whether `bounds`, clipped to `content_mask`, overlaps `damage` (always `true` when
+/// `damage` is `None`).
+#[inline]
+pub fn damage_intersects_clipped(
+    damage: Option<DamageRect>,
+    bounds: Bounds<ScaledPixels>,
+    content_mask: &ContentMask<ScaledPixels>,
+) -> bool {
+    match damage {
+        Some(rect) => rect.intersects_clipped(bounds, content_mask),
+        None => true,
+    }
+}
+
+/// Splits `range` of `items` into contiguous visible runs under `damage` and invokes `draw` on
+/// each non-empty run. When `damage` is `None`, invokes `draw(range)` without calling `is_visible`.
+pub fn for_each_visible_run<T>(
+    items: &[T],
+    range: Range<usize>,
+    damage: Option<DamageRect>,
+    mut is_visible: impl FnMut(&T) -> bool,
+    mut draw: impl FnMut(Range<usize>),
+) {
+    if range.is_empty() {
+        return;
+    }
+    if damage.is_none() {
+        draw(range);
+        return;
+    }
+    let mut run_start: Option<usize> = None;
+    for index in range.clone() {
+        if is_visible(&items[index]) {
+            run_start.get_or_insert(index);
+        } else if let Some(start) = run_start.take() {
+            draw(start..index);
+        }
+    }
+    if let Some(start) = run_start {
+        draw(start..range.end);
+    }
+}
+
+/// Clamps device-pixel `bounds` to `[0, viewport_size]`, returning `None` if the clamped region
+/// is empty.
+pub fn clamp_scissor_bounds(
+    bounds: Bounds<DevicePixels>,
+    viewport_size: Size<DevicePixels>,
+) -> Option<Bounds<DevicePixels>> {
+    let left = bounds.origin.x.0.max(0).min(viewport_size.width.0);
+    let top = bounds.origin.y.0.max(0).min(viewport_size.height.0);
+    let right = bounds
+        .origin
+        .x
+        .0
+        .saturating_add(bounds.size.width.0)
+        .max(0)
+        .min(viewport_size.width.0);
+    let bottom = bounds
+        .origin
+        .y
+        .0
+        .saturating_add(bounds.size.height.0)
+        .max(0)
+        .min(viewport_size.height.0);
+    let width = right - left;
+    let height = bottom - top;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(Bounds {
+        origin: point(DevicePixels(left), DevicePixels(top)),
+        size: size(DevicePixels(width), DevicePixels(height)),
+    })
 }
 
 #[cfg(test)]
@@ -2186,5 +2323,146 @@ mod tests {
         assert_eq!(changed(&[1, 2, 3, 4], &[1, 3, 4]), region(2, 0, 3, 1));
         assert_eq!(changed(&[7, 7, 1], &[7, 1]), region(7, 0, 8, 1));
         assert!(changed(&[1, 2, 2, 3], &[1, 2, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn damage_rect_inflation_boundaries_and_content_mask_clipping() {
+        let srect = |x, y, w, h| {
+            Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            )
+        };
+        let mask = |x, y, w, h| ContentMask {
+            bounds: srect(x, y, w, h),
+        };
+        let full = mask(0.0, 0.0, 200.0, 200.0);
+        let d_bounds = Bounds::new(
+            point(DevicePixels(10), DevicePixels(20)),
+            size(DevicePixels(30), DevicePixels(40)),
+        );
+        // Inflated rect for (10, 20, 30, 40) is [9, 19]..[41, 61].
+        for rect in [
+            DamageRect::from_device_bounds(d_bounds),
+            DamageRect::from_scissor((10, 20, 30, 40)),
+        ] {
+            for (b, expected) in [
+                (srect(8.0, 25.0, 1.0, 10.0), false),
+                (srect(8.0, 25.0, 1.5, 10.0), true),
+                (srect(41.0, 25.0, 1.0, 10.0), false),
+                (srect(40.5, 25.0, 1.0, 10.0), true),
+                (srect(15.0, 18.0, 10.0, 1.0), false),
+                (srect(15.0, 18.0, 10.0, 1.5), true),
+                (srect(15.0, 61.0, 10.0, 1.0), false),
+                (srect(15.0, 60.5, 10.0, 1.0), true),
+                (srect(20.0, 30.0, 0.0, 10.0), false),
+                (srect(20.0, 30.0, 10.0, 0.0), false),
+            ] {
+                assert_eq!(rect.intersects_clipped(b, &full), expected, "{b:?}");
+            }
+            for (b, m) in [
+                (srect(5.0, 25.0, 20.0, 10.0), mask(5.0, 25.0, 4.0, 10.0)),
+                (srect(25.0, 25.0, 25.0, 10.0), mask(41.0, 25.0, 9.0, 10.0)),
+                (srect(15.0, 10.0, 10.0, 20.0), mask(15.0, 10.0, 10.0, 9.0)),
+                (srect(15.0, 40.0, 10.0, 30.0), mask(15.0, 61.0, 10.0, 9.0)),
+                (srect(15.0, 25.0, 5.0, 10.0), mask(20.0, 25.0, 5.0, 10.0)),
+                (srect(15.0, 25.0, 10.0, 5.0), mask(15.0, 30.0, 10.0, 5.0)),
+            ] {
+                assert!(!rect.intersects_clipped(b, &m), "{b:?} / {m:?}");
+            }
+            assert!(damage_intersects_clipped(
+                Some(rect),
+                srect(15.0, 25.0, 10.0, 10.0),
+                &full
+            ));
+            assert!(!damage_intersects_clipped(
+                Some(rect),
+                srect(100.0, 25.0, 10.0, 10.0),
+                &full
+            ));
+        }
+        assert!(damage_intersects_clipped(
+            None,
+            srect(500.0, 500.0, 0.0, 0.0),
+            &mask(0.0, 0.0, 0.0, 0.0)
+        ));
+        let max_d = DamageRect::from_device_bounds(Bounds::new(
+            point(DevicePixels(i32::MAX), DevicePixels(i32::MAX)),
+            size(DevicePixels(10), DevicePixels(10)),
+        ));
+        let max_s = DamageRect::from_scissor((u32::MAX, u32::MAX, 10, 10));
+        assert!(!max_d.intersects_clipped(srect(0.0, 0.0, 10.0, 10.0), &full));
+        assert!(!max_s.intersects_clipped(srect(0.0, 0.0, 10.0, 10.0), &full));
+    }
+
+    #[test]
+    fn for_each_visible_run_handles_empty_unfiltered_and_disjoint_subranges() {
+        let items = [true, true, false, true, true, false, true];
+        let trailing = [false, false, true, false, true, true, false];
+        let damage = Some(DamageRect::from_scissor((0, 0, 1, 1)));
+        let collect = |range: Range<usize>, dmg, flags: &[bool]| {
+            let mut runs = Vec::new();
+            for_each_visible_run(flags, range, dmg, |&v| v, |r| runs.push(r));
+            runs
+        };
+        assert_eq!(collect(2..2, None, &items), Vec::<Range<usize>>::new());
+        assert_eq!(collect(2..2, damage, &items), Vec::<Range<usize>>::new());
+        let mut unfiltered = Vec::new();
+        for_each_visible_run(
+            &items,
+            1..5,
+            None,
+            |_| panic!("is_visible must not run without damage"),
+            |r| unfiltered.push(r),
+        );
+        assert_eq!(unfiltered, vec![1..5]);
+        assert_eq!(collect(1..6, damage, &items), vec![1..2, 3..5]);
+        assert_eq!(collect(1..6, damage, &trailing), vec![2..3, 4..6]);
+        assert_eq!(
+            collect(0..4, damage, &[false; 4]),
+            Vec::<Range<usize>>::new()
+        );
+    }
+
+    #[test]
+    fn clamp_scissor_bounds_clamps_and_rejects_empty_or_overflowing() {
+        let drect = |x, y, w, h| {
+            Bounds::new(
+                point(DevicePixels(x), DevicePixels(y)),
+                size(DevicePixels(w), DevicePixels(h)),
+            )
+        };
+        let vp = size(DevicePixels(100), DevicePixels(80));
+        for (input, viewport, expected) in [
+            (drect(120, 90, 10, 10), vp, None),
+            (drect(100, 0, 10, 10), vp, None),
+            (drect(0, 80, 10, 10), vp, None),
+            (drect(-20, 10, 20, 10), vp, None),
+            (drect(10, -20, 10, 20), vp, None),
+            (drect(10, 10, 0, 10), vp, None),
+            (drect(10, 10, 10, 0), vp, None),
+            (drect(10, 10, -5, 10), vp, None),
+            (drect(i32::MAX, 10, 10, 10), vp, None),
+            (
+                drect(0, 0, 10, 10),
+                size(DevicePixels(0), DevicePixels(80)),
+                None,
+            ),
+            (
+                drect(0, 0, 10, 10),
+                size(DevicePixels(-10), DevicePixels(80)),
+                None,
+            ),
+            (drect(-5, -4, 20, 14), vp, Some(drect(0, 0, 15, 10))),
+            (drect(90, 70, 30, 30), vp, Some(drect(90, 70, 10, 10))),
+            (drect(-10, -10, 200, 200), vp, Some(drect(0, 0, 100, 80))),
+            (
+                drect(10, 10, i32::MAX, i32::MAX),
+                vp,
+                Some(drect(10, 10, 90, 70)),
+            ),
+        ] {
+            assert_eq!(clamp_scissor_bounds(input, viewport), expected, "{input:?}");
+        }
     }
 }

@@ -4,8 +4,9 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, DamageRect, DevicePixels, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, clamp_scissor_bounds, damage_intersects_clipped,
+    for_each_visible_run, quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CFType, CGSize};
@@ -1989,91 +1990,6 @@ fn ycbcr_to_rgb(image_buffer: &CVImageBuffer) -> [[f32; 4]; 4] {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
-struct DamageRect {
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-}
-
-impl DamageRect {
-    fn from_device_bounds(bounds: Bounds<DevicePixels>) -> Self {
-        Self {
-            left: bounds.origin.x.0 as f32 - 1.0,
-            top: bounds.origin.y.0 as f32 - 1.0,
-            right: (bounds.origin.x.0 + bounds.size.width.0) as f32 + 1.0,
-            bottom: (bounds.origin.y.0 + bounds.size.height.0) as f32 + 1.0,
-        }
-    }
-
-    #[inline]
-    fn intersects_clipped(
-        self,
-        bounds: Bounds<ScaledPixels>,
-        content_mask: &gpui::ContentMask<ScaledPixels>,
-    ) -> bool {
-        if bounds.origin.y.0 >= self.bottom
-            || bounds.origin.y.0 + bounds.size.height.0 <= self.top
-            || bounds.origin.x.0 >= self.right
-            || bounds.origin.x.0 + bounds.size.width.0 <= self.left
-        {
-            return false;
-        }
-        let left = bounds.origin.x.0.max(content_mask.bounds.origin.x.0);
-        let top = bounds.origin.y.0.max(content_mask.bounds.origin.y.0);
-        let right = (bounds.origin.x.0 + bounds.size.width.0)
-            .min(content_mask.bounds.origin.x.0 + content_mask.bounds.size.width.0);
-        let bottom = (bounds.origin.y.0 + bounds.size.height.0)
-            .min(content_mask.bounds.origin.y.0 + content_mask.bounds.size.height.0);
-        right > left
-            && bottom > top
-            && right > self.left
-            && left < self.right
-            && bottom > self.top
-            && top < self.bottom
-    }
-}
-
-#[inline]
-fn damage_intersects_clipped(
-    damage: Option<DamageRect>,
-    bounds: Bounds<ScaledPixels>,
-    content_mask: &gpui::ContentMask<ScaledPixels>,
-) -> bool {
-    match damage {
-        Some(rect) => rect.intersects_clipped(bounds, content_mask),
-        None => true,
-    }
-}
-
-fn for_each_visible_run<T>(
-    items: &[T],
-    range: Range<usize>,
-    damage: Option<DamageRect>,
-    mut is_visible: impl FnMut(&T) -> bool,
-    mut draw: impl FnMut(Range<usize>),
-) {
-    if range.is_empty() {
-        return;
-    }
-    if damage.is_none() {
-        draw(range);
-        return;
-    }
-    let mut run_start: Option<usize> = None;
-    for index in range.clone() {
-        if is_visible(&items[index]) {
-            run_start.get_or_insert(index);
-        } else if let Some(start) = run_start.take() {
-            draw(start..index);
-        }
-    }
-    if let Some(start) = run_start {
-        draw(start..range.end);
-    }
-}
-
 fn visible_paths(
     paths: &[PaintedPath],
     damage: Option<DamageRect>,
@@ -2081,29 +1997,6 @@ fn visible_paths(
     paths
         .iter()
         .filter(move |path| damage_intersects_clipped(damage, path.bounds(), path.content_mask()))
-}
-
-fn clamp_scissor_bounds(
-    bounds: Bounds<DevicePixels>,
-    viewport_size: Size<DevicePixels>,
-) -> Option<Bounds<DevicePixels>> {
-    let left = bounds.origin.x.0.max(0).min(viewport_size.width.0);
-    let top = bounds.origin.y.0.max(0).min(viewport_size.height.0);
-    let right = (bounds.origin.x.0.saturating_add(bounds.size.width.0))
-        .max(0)
-        .min(viewport_size.width.0);
-    let bottom = (bounds.origin.y.0.saturating_add(bounds.size.height.0))
-        .max(0)
-        .min(viewport_size.height.0);
-    let width = right - left;
-    let height = bottom - top;
-    if width <= 0 || height <= 0 {
-        return None;
-    }
-    Some(Bounds {
-        origin: gpui::point(DevicePixels(left), DevicePixels(top)),
-        size: size(DevicePixels(width), DevicePixels(height)),
-    })
 }
 
 fn union_device_bounds(a: Bounds<DevicePixels>, b: Bounds<DevicePixels>) -> Bounds<DevicePixels> {
@@ -4246,68 +4139,6 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         renderer.invalidate_drawable_damage();
         assert_eq!(renderer.take_drawable_damage(1, viewport, Some(d1)), None);
         assert_eq!(renderer.take_drawable_damage(2, viewport, Some(d1)), None);
-    }
-
-    #[test]
-    fn clamp_and_union_damage_handle_edges() {
-        let viewport = size(DevicePixels(100), DevicePixels(80));
-        let off = Bounds {
-            origin: gpui::point(DevicePixels(120), DevicePixels(90)),
-            size: size(DevicePixels(10), DevicePixels(10)),
-        };
-        assert_eq!(clamp_scissor_bounds(off, viewport), None);
-        let partial = Bounds {
-            origin: gpui::point(DevicePixels(-5), DevicePixels(70)),
-            size: size(DevicePixels(20), DevicePixels(30)),
-        };
-        assert_eq!(
-            clamp_scissor_bounds(partial, viewport),
-            Some(Bounds {
-                origin: gpui::point(DevicePixels(0), DevicePixels(70)),
-                size: size(DevicePixels(15), DevicePixels(10)),
-            })
-        );
-    }
-
-    #[test]
-    fn visible_runs_split_and_respect_content_mask() {
-        let mk_quad = |x: f32, y: f32, w: f32, h: f32, mask_x: f32| gpui::Quad {
-            bounds: Bounds {
-                origin: gpui::point(gpui::ScaledPixels(x), gpui::ScaledPixels(y)),
-                size: size(gpui::ScaledPixels(w), gpui::ScaledPixels(h)),
-            },
-            content_mask: gpui::ContentMask {
-                bounds: Bounds {
-                    origin: gpui::point(gpui::ScaledPixels(mask_x), gpui::ScaledPixels(0.)),
-                    size: size(gpui::ScaledPixels(40.), gpui::ScaledPixels(40.)),
-                },
-            },
-            ..Default::default()
-        };
-        let quads = [
-            mk_quad(10., 10., 10., 10., 0.),
-            mk_quad(100., 10., 10., 10., 0.),
-            mk_quad(12., 12., 10., 10., 100.), // clipped out by content_mask
-            mk_quad(14., 14., 10., 10., 0.),
-            mk_quad(16., 16., 10., 10., 0.),
-        ];
-        let damage = DamageRect::from_device_bounds(Bounds {
-            origin: gpui::point(DevicePixels(8), DevicePixels(8)),
-            size: size(DevicePixels(16), DevicePixels(16)),
-        });
-        let mut runs = Vec::new();
-        for_each_visible_run(
-            &quads,
-            0..quads.len(),
-            Some(damage),
-            |q| damage_intersects_clipped(Some(damage), q.bounds, &q.content_mask),
-            |run| runs.push(run),
-        );
-        assert_eq!(runs, vec![0..1, 3..5]);
-
-        let mut all = Vec::new();
-        for_each_visible_run(&quads, 0..quads.len(), None, |_| false, |r| all.push(r));
-        assert_eq!(all, vec![0..5]);
     }
 
     #[test]

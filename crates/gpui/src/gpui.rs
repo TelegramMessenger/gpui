@@ -326,12 +326,12 @@ pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 pub use scene::ChangingScene;
 pub use scene::{
     BorderStyle, CompositeCounters, CompositeGroup, CompositePath, ContentMask, CornerCurve,
-    CustomPass, Damage, DamageRegion, DrawOrder, FrameDamage, FrameTarget, GroupTarget,
+    CustomPass, Damage, DamageRect, DamageRegion, DrawOrder, FrameDamage, FrameTarget, GroupTarget,
     GroupTargetFrame, GroupTargetPool, HitboxId, MAX_DAMAGE_REGIONS, MonochromeSprite,
     NativeViewId, PaddedBool32, PaintCustom, PaintNativeView, PaintSurface, PaintedFrame,
     PaintedPath, PathPaint, PolychromeSprite, Primitive, PrimitiveBatch, Quad, Scene, Shadow,
-    SpriteAnimationId, SubpixelSprite, Underline, group_target_extent, quad_depth,
-    quad_depth_scale,
+    SpriteAnimationId, SubpixelSprite, Underline, clamp_scissor_bounds, damage_intersects_clipped,
+    for_each_visible_run, group_target_extent, quad_depth, quad_depth_scale,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use scene::{CompositeImage, max_channel_delta};
