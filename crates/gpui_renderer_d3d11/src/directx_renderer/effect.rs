@@ -441,7 +441,7 @@ impl Effects {
         let mut ready = true;
         for step in steps {
             check_step(step, textures, image)?;
-            let (shader, entry_points) = entry_points(step);
+            let (shader, entry_points) = entry_points(step)?;
             ready &= self.shaders(device, shader, entry_points)?.is_some();
             for binding in step.bindings() {
                 let EffectBinding::Image(image) = binding else {
@@ -617,7 +617,7 @@ impl Effects {
                         stale = Some(stale.map_or(area, |stale| stale.union(&area)));
                     }
                 }
-                EffectStep::Draw { .. } => {
+                EffectStep::Draw { .. } | EffectStep::Program { .. } => {
                     self.draw_offscreen(device, context, step, &sources)?;
                 }
             }
@@ -714,7 +714,7 @@ impl Effects {
                         EffectStep::Compute { .. } => {
                             self.compute(device, context, step, &sources)?;
                         }
-                        EffectStep::Draw { .. } => {
+                        EffectStep::Draw { .. } | EffectStep::Program { .. } => {
                             self.draw_offscreen(device, context, step, &sources)?;
                         }
                     }
@@ -850,7 +850,7 @@ impl Effects {
         else {
             anyhow::bail!("not a draw");
         };
-        let (shader, entry_points) = entry_points(step);
+        let (shader, entry_points) = entry_points(step)?;
         let Some(Shaders::Draw(vertex, fragment)) = self.shaders(device, shader, entry_points)?
         else {
             anyhow::bail!("the shader isn't ready");
@@ -1256,8 +1256,8 @@ impl FixedState {
     }
 }
 
-fn entry_points(step: &EffectStep) -> (&EffectShader, EffectEntryPoints) {
-    match step {
+fn entry_points(step: &EffectStep) -> Result<(&EffectShader, EffectEntryPoints)> {
+    Ok(match step {
         EffectStep::Compute { shader, entry, .. } => (shader, EffectEntryPoints::Compute(entry)),
         EffectStep::Draw {
             shader,
@@ -1265,7 +1265,10 @@ fn entry_points(step: &EffectStep) -> (&EffectShader, EffectEntryPoints) {
             fragment,
             ..
         } => (shader, EffectEntryPoints::Draw { vertex, fragment }),
-    }
+        EffectStep::Program { .. } => {
+            anyhow::bail!("this renderer doesn't draw generated shaders")
+        }
+    })
 }
 
 fn create_shaders(device: &ID3D11Device, bytecode: &Bytecode) -> Result<Shaders> {
@@ -1361,7 +1364,7 @@ fn check_step(
             );
             D3D11_BIND_UNORDERED_ACCESS
         }
-        EffectStep::Draw { area, .. } => {
+        EffectStep::Draw { area, .. } | EffectStep::Program { area, .. } => {
             anyhow::ensure!(
                 area.is_some() || format.is_some(),
                 "a draw to the frame needs an area"
@@ -1528,8 +1531,9 @@ mod tests {
         change: impl Fn(&str) -> String,
     ) -> BackdropEffect {
         for step in &mut effect.steps {
-            let (EffectStep::Compute { shader, .. } | EffectStep::Draw { shader, .. }) = step;
-            shader.source = Box::leak(change(shader.source).into());
+            if let EffectStep::Compute { shader, .. } | EffectStep::Draw { shader, .. } = step {
+                shader.source = Box::leak(change(shader.source).into());
+            }
         }
         effect
     }

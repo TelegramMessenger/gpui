@@ -43,19 +43,20 @@ use crate::{
     AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, BackdropEffect, Background,
     BorderStyle, Bounds, BoxShadow, Capslock, ContentMask, Context, CornerCurve, Corners,
     CursorHideMode, CursorStyle, Decorations, DevicePixels, DisplayId, Edges, EffectEntryPoints,
-    EffectShader, Entity, EntityId, EventEmitter, FileDropEvent, FocusHandle, FocusId, FontId,
-    Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler, InputPreference,
-    IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId, Modifiers,
-    ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent,
-    NativeViewId, OperatingSystem, PaintCustom, PaintedPath, Path, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
-    Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage,
-    RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
-    ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    EffectShader, EffectState, Entity, EntityId, EventEmitter, FileDropEvent, FocusHandle, FocusId,
+    FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
+    InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
+    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
+    MouseUpEvent, NativeViewId, OperatingSystem, PaintCustom, PaintedPath, Path, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
+    RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId,
+    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility,
     app::{AccessRecording, Effect},
     arena::Arena,
     element::PathHash,
@@ -10531,6 +10532,26 @@ impl Window {
     pub fn prepare_effect_shader(&self, shader: EffectShader, entry_points: EffectEntryPoints) {
         self.platform_window
             .prepare_effect_shader(shader, entry_points);
+    }
+
+    /// Whether `effect` can be painted now, and if something that it runs isn't built yet, starts to build that in the
+    /// background. Ask with the effect that is about to be painted, in every frame, and paint something else until the
+    /// answer is [`EffectState::Ready`]: an effect that is painted earlier is built while the window waits.
+    ///
+    /// Everything that is built stays for later effects, in all windows. Other numbers, sizes and images of the same
+    /// format need nothing new. After a lost device the effect is built again. Only the renderer for Vulkan builds effects
+    /// in the background, the others answer [`EffectState::Failed`].
+    pub fn prepare_backdrop_effect(&self, effect: &BackdropEffect, cx: &App) -> EffectState {
+        let (state, build) = self.platform_window.prepare_backdrop_effect(effect);
+        if let Some(build) = build {
+            let build = cx.background_spawn(async move { build() });
+            cx.spawn(async move |cx| {
+                build.await;
+                cx.update(|cx| cx.refresh_windows())
+            })
+            .detach();
+        }
+        state
     }
 
     /// Performs the platform's titlebar double-click action where supported.

@@ -1,10 +1,11 @@
 use crate::{
-    AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, DispatchEventResult, DisplayId,
-    DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, Modifiers, NativeViewId, Pixels, Platform,
-    PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
-    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowInsets, WindowParams, WindowVisibility, platform::test::TestPlatform,
+    AnyWindowHandle, BackdropEffect, Bounds, Capslock, Decorations, DevicePixels,
+    DispatchEventResult, DisplayId, DrawOutcome, EffectBuild, EffectState, GpuSpecs, HeadlessAtlas,
+    KeyDownEvent, Modifiers, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
+    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets,
+    WindowParams, WindowVisibility, platform::test::TestPlatform,
 };
 use gpui_util::ResultExt as _;
 use parking_lot::Mutex;
@@ -862,6 +863,16 @@ impl PlatformWindow for TestWindow {
             .renderer
             .as_ref()
             .is_some_and(|renderer| renderer.supports_backdrop_effects())
+    }
+
+    fn prepare_backdrop_effect(
+        &self,
+        effect: &BackdropEffect,
+    ) -> (EffectState, Option<EffectBuild>) {
+        match &self.0.lock().renderer {
+            Some(renderer) => renderer.prepare_backdrop_effect(effect),
+            None => (EffectState::unsupported(), None),
+        }
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

@@ -81,12 +81,12 @@ pub use visual_test::VisualTestPlatform;
 
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, AtlasTextureId, AtlasTextureKind, AtlasTile,
-    BackgroundExecutor, Bounds, Corners, DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult,
-    Edges, EffectEntryPoints, EffectShader, ExternalDragPayload, Font, FontId, FontMetrics,
-    FontRun, ForegroundExecutor, GlyphId, GpuSpecs, Hsla, Image, Keymap, LineLayout,
-    MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority, RenderGlyphParams,
-    RenderImageParams, RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size, Task,
-    TileId, Window, point, px, size,
+    BackdropEffect, BackgroundExecutor, Bounds, Corners, DEFAULT_WINDOW_SIZE, DevicePixels,
+    DispatchEventResult, Edges, EffectBuild, EffectEntryPoints, EffectShader, EffectState,
+    ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId, GpuSpecs,
+    Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput,
+    Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene, ShapedGlyph,
+    ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -1496,6 +1496,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// compile in the background ignore it.
     fn prepare_effect_shader(&self, _shader: EffectShader, _entry_points: EffectEntryPoints) {}
 
+    /// Whether `effect` can be drawn without building anything, and what still has to run on another thread for that.
+    /// See [`Window::prepare_backdrop_effect`].
+    fn prepare_backdrop_effect(
+        &self,
+        _effect: &BackdropEffect,
+    ) -> (EffectState, Option<EffectBuild>) {
+        (EffectState::unsupported(), None)
+    }
+
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn window_controls(&self) -> WindowControls {
         WindowControls::default()
@@ -1757,6 +1766,15 @@ pub trait PlatformHeadlessRenderer {
 
     /// Whether this renderer draws [`crate::BackdropEffect`]s.
     fn supports_backdrop_effects(&self) -> bool;
+
+    /// Whether `effect` can be drawn without building anything, and what still has to run on another thread for that.
+    /// See [`Window::prepare_backdrop_effect`].
+    fn prepare_backdrop_effect(
+        &self,
+        _effect: &BackdropEffect,
+    ) -> (EffectState, Option<EffectBuild>) {
+        (EffectState::unsupported(), None)
+    }
 
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]

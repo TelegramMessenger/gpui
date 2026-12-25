@@ -605,6 +605,9 @@ impl Effects {
                         self.draw_pipeline(device, shader, vertex, fragment, *blend, format)?;
                     }
                 }
+                EffectStep::Program { .. } => {
+                    anyhow::bail!("this renderer doesn't draw generated shaders")
+                }
             }
             for binding in step.bindings() {
                 if let EffectBinding::Image(image) = binding {
@@ -746,7 +749,7 @@ impl Effects {
                 encoder.endEncoding();
                 result
             }
-            EffectStep::Draw { .. } => {
+            EffectStep::Draw { .. } | EffectStep::Program { .. } => {
                 self.draw_offscreen(device, command_buffer, step, None, textures, Some(image))
             }
         }
@@ -1450,6 +1453,9 @@ fn validate(
                 );
                 anyhow::ensure!(!vertices.is_empty(), "a draw needs vertices");
             }
+            EffectStep::Program { .. } => {
+                anyhow::bail!("this renderer doesn't draw generated shaders")
+            }
         }
     }
     Ok(())
@@ -1939,9 +1945,9 @@ mod tests {
             .context("command buffer")?;
         for mut step in [compute, copy.steps[0].clone()] {
             let set_target = |step: &mut EffectStep, output| match step {
-                EffectStep::Compute { target, .. } | EffectStep::Draw { target, .. } => {
-                    *target = output
-                }
+                EffectStep::Compute { target, .. }
+                | EffectStep::Draw { target, .. }
+                | EffectStep::Program { target, .. } => *target = output,
             };
             set_target(&mut step, EffectTarget::Texture { index: 0, mip: 0 });
             let write = BackdropEffect {
@@ -2037,7 +2043,7 @@ mod tests {
                 Some(EffectStep::Compute { target, .. } | EffectStep::Draw { target, .. }) => {
                     *target = EffectTarget::Image
                 }
-                None => anyhow::bail!("an effect without steps"),
+                Some(EffectStep::Program { .. }) | None => anyhow::bail!("an effect without steps"),
             }
         }
         let mut many_samplers = test_effects::inversion(AREA, SIZE);

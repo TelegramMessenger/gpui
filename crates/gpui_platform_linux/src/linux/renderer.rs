@@ -1,6 +1,8 @@
 use std::{cell::Cell, ffi::OsStr, rc::Rc};
 
-use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size};
+use gpui::{
+    BackdropEffect, DevicePixels, EffectBuild, EffectState, GpuSpecs, PlatformAtlas, Scene, Size,
+};
 #[cfg(feature = "test-support")]
 use gpui_renderer_cpu::Canvas;
 use gpui_renderer_cpu::CpuRenderer;
@@ -275,6 +277,16 @@ impl<S: CpuSurface> Renderer<S> {
         match self {
             Self::Wgpu(renderer) => renderer.supports_backdrop_effects(),
             Self::Cpu(_) => false,
+        }
+    }
+
+    pub(crate) fn prepare_backdrop_effect(
+        &self,
+        effect: &BackdropEffect,
+    ) -> (EffectState, Option<EffectBuild>) {
+        match self {
+            Self::Wgpu(renderer) => renderer.prepare_backdrop_effect(effect),
+            Self::Cpu(_) => (EffectState::unsupported(), None),
         }
     }
 

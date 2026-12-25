@@ -6,7 +6,7 @@ use gpui::{
     PaintedPath, PathCurve, PathPaint, PathTile, PrimitiveBatch, ScaledPixels, Scene, Size,
     get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use log::warn;
 use parking_lot::Mutex;
 #[cfg(not(target_family = "wasm"))]
@@ -2017,6 +2017,18 @@ impl SurfaceRenderer {
             .is_some_and(|core| core.effects.supports(self.surface_config.usage))
     }
 
+    /// Whether `effect` can be drawn without building anything, and what has to run on another thread for that.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn prepare_backdrop_effect(
+        &self,
+        effect: &gpui::BackdropEffect,
+    ) -> (gpui::EffectState, Option<gpui::EffectBuild>) {
+        match self.core() {
+            Some(core) => core.prepare_effect(effect, self.surface_config.usage),
+            None => (gpui::EffectState::Building, None),
+        }
+    }
+
     /// Returns `None` once GPU resources have been released by `destroy` or a pending
     /// device recovery.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
@@ -2437,6 +2449,20 @@ impl WgpuRendererCore {
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
         &mut self.resources
+    }
+
+    /// Whether `effect` can be drawn over a frame with `usage` as it is, and how to build what it lacks.
+    #[cfg(not(target_family = "wasm"))]
+    fn prepare_effect(
+        &self,
+        effect: &gpui::BackdropEffect,
+        usage: wgpu::TextureUsages,
+    ) -> (gpui::EffectState, Option<gpui::EffectBuild>) {
+        if !self.effects.supports(usage) {
+            return (gpui::EffectState::unsupported(), None);
+        }
+        self.effects
+            .state(&self.resources.device, self.target_format, effect)
     }
 
     fn render_frame(
@@ -4752,6 +4778,14 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     fn supports_backdrop_effects(&self) -> bool {
         // The render target is created with the usage to copy from it.
         self.core.effects.supports(wgpu::TextureUsages::COPY_SRC)
+    }
+
+    fn prepare_backdrop_effect(
+        &self,
+        effect: &gpui::BackdropEffect,
+    ) -> (gpui::EffectState, Option<gpui::EffectBuild>) {
+        self.core
+            .prepare_effect(effect, wgpu::TextureUsages::COPY_SRC)
     }
 
     fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {

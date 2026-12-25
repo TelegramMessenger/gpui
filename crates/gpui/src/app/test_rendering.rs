@@ -37,11 +37,19 @@ impl TestAppContext {
 #[cfg(test)]
 mod tests {
     use crate::{
-        AppContext as _, AssetSource, BgraImage, DevicePixels, Empty, HeadlessAtlas,
-        NoopTextSystem, Platform as _, PlatformAtlas, PlatformHeadlessRenderer, PlatformTextSystem,
-        Result, Scene, Size, TestAppContext, px, size,
+        AppContext as _, AssetSource, BackdropEffect, BgraImage, Context, DevicePixels,
+        EffectBuild, EffectState, Empty, HeadlessAtlas, IntoElement, NoopTextSystem, Platform as _,
+        PlatformAtlas, PlatformHeadlessRenderer, PlatformTextSystem, Render, Result, Scene, Size,
+        Styled as _, TestAppContext, Window, canvas, px, size, test_effects,
     };
-    use std::{cell::Cell, rc::Rc, sync::Arc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     struct TestRenderer {
         frame_delivered: Rc<Cell<bool>>,
@@ -140,5 +148,106 @@ mod tests {
         cx.quit();
         cx.run_until_parked();
         assert!(quit.get());
+    }
+
+    struct BuildingRenderer {
+        asked: Rc<Cell<usize>>,
+        built: Arc<AtomicBool>,
+    }
+
+    impl PlatformHeadlessRenderer for BuildingRenderer {
+        fn render_scene_to_image(
+            &mut self,
+            _: &Scene,
+            size: Size<DevicePixels>,
+        ) -> Result<BgraImage> {
+            let bytes = size.width.0 as usize * size.height.0 as usize * 4;
+            BgraImage::from_bgra(size.width.into(), size.height.into(), vec![0; bytes])
+        }
+
+        fn render_scene(&mut self, _: &Scene, _: Size<DevicePixels>) -> Result<()> {
+            Ok(())
+        }
+
+        fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
+            Rc::new(HeadlessAtlas::default())
+        }
+
+        fn supports_backdrop_effects(&self) -> bool {
+            true
+        }
+
+        fn prepare_backdrop_effect(
+            &self,
+            _: &BackdropEffect,
+        ) -> (EffectState, Option<EffectBuild>) {
+            if self.built.load(Ordering::SeqCst) {
+                return (EffectState::Ready, None);
+            }
+            // Only the first one who asks gets the build.
+            let asked = self.asked.replace(self.asked.get() + 1);
+            let built = self.built.clone();
+            let build = move || built.store(true, Ordering::SeqCst);
+            (
+                EffectState::Building,
+                (asked == 0).then(|| Box::new(build) as EffectBuild),
+            )
+        }
+    }
+
+    struct Effect {
+        states: Rc<RefCell<Vec<EffectState>>>,
+    }
+
+    impl Render for Effect {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let states = self.states.clone();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, cx| {
+                    let effect = test_effects::inversion([0., 0., 10., 10.], [10, 20]);
+                    let state = window.prepare_backdrop_effect(&effect, cx);
+                    states.borrow_mut().push(state);
+                },
+            )
+            .size_full()
+        }
+    }
+
+    #[test]
+    fn windows_are_drawn_again_when_an_effect_was_built_in_the_background() {
+        let asked = Rc::new(Cell::new(0));
+        let built = Arc::new(AtomicBool::new(false));
+        let cx = TestAppContext::builder()
+            .with_renderer_factory({
+                let built = built.clone();
+                move || {
+                    Ok(Some(Box::new(BuildingRenderer {
+                        asked: asked.clone(),
+                        built: built.clone(),
+                    })))
+                }
+            })
+            .build();
+        let states: [Rc<RefCell<Vec<EffectState>>>; 2] = Default::default();
+        let windows = states.each_ref().map(|states| {
+            let states = states.clone();
+            cx.open_headless_window(size(px(10.), px(20.)), |_, app| {
+                app.new(|_| Effect { states })
+            })
+            .unwrap()
+        });
+        for states in &states {
+            assert_eq!(states.borrow().last(), Some(&EffectState::Building));
+        }
+        assert!(!built.load(Ordering::SeqCst), "built while a window waited");
+        cx.run_until_parked();
+        assert!(built.load(Ordering::SeqCst));
+        for (window, states) in windows.into_iter().zip(&states) {
+            let window = cx.platform().window(window.into()).unwrap();
+            window.simulate_scheduled_frame();
+            assert_eq!(states.borrow().last(), Some(&EffectState::Ready));
+        }
+        cx.quit();
     }
 }

@@ -40,12 +40,13 @@ use crate::linux::{
     WaylandClientStatePtr, get_window, reaches_blocked_window,
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FileDropEvent, FocusId, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Task, Tiling,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    AnyWindowHandle, BackdropEffect, Bounds, Capslock, Corners, Decorations, DevicePixels,
+    EffectBuild, EffectState, ExternalDragPayload, FileDropEvent, FocusId, FrameRequestSource,
+    GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
+    RequestFrameOptions, ResizeEdge, Scene, Size, Task, Tiling, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
+    WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     point,
     popup::PopupOptions,
@@ -3209,6 +3210,16 @@ impl PlatformWindow for WaylandWindow {
             .renderer
             .as_ref()
             .is_some_and(|renderer| renderer.supports_backdrop_effects())
+    }
+
+    fn prepare_backdrop_effect(
+        &self,
+        effect: &BackdropEffect,
+    ) -> (EffectState, Option<EffectBuild>) {
+        match &self.borrow().renderer {
+            Some(renderer) => renderer.prepare_backdrop_effect(effect),
+            None => (EffectState::Building, None),
+        }
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

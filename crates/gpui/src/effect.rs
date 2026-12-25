@@ -2,9 +2,10 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     rc::{Rc, Weak},
+    sync::{self, Arc},
 };
 
-use crate::{Bounds, ContentMask, ScaledPixels, Scene};
+use crate::{Bounds, ContentMask, ScaledPixels, Scene, SharedString};
 
 /// A GPU program that reads the pixels already drawn below it and draws over them, such as frosted or refracting glass.
 ///
@@ -33,6 +34,39 @@ pub struct EffectShader {
     /// WGSL to use where the GPU has 16-bit floats in shaders (`enable f16;`).
     pub half_source: Option<&'static str>,
 }
+
+/// A shader module that the app generates while it runs, for [`EffectStep::Program`]. Renderers cache what they build
+/// from it by its address and free it after the last reference is gone, so keep one for each source.
+///
+/// Only pass WGSL that the app's own code writes, for example from a syntax tree that it has checked. Never pass on the
+/// text of a document or a message: the GPU runs it, and nothing here limits how long that takes.
+pub struct EffectProgram {
+    /// Shown in GPU debuggers and errors.
+    pub label: SharedString,
+    /// WGSL. All bindings are in group 0, numbered in the order of [`EffectStep`]'s `bindings`.
+    pub source: String,
+}
+
+/// Whether a [`BackdropEffect`] can be painted, as [`crate::Window::prepare_backdrop_effect`] reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffectState {
+    /// Everything that the effect runs is built.
+    Ready,
+    /// It is being built in the background. The windows are drawn again when that is done.
+    Building,
+    /// The renderer can't draw the effect, for this reason. Asking again doesn't change that.
+    Failed(SharedString),
+}
+
+impl EffectState {
+    /// The answer of a renderer that doesn't build effects in the background.
+    pub fn unsupported() -> Self {
+        Self::Failed("this renderer doesn't build effects in the background".into())
+    }
+}
+
+/// Builds what an effect lacks, on any thread.
+pub type EffectBuild = Box<dyn FnOnce() + Send>;
 
 /// The functions of an [`EffectShader`] that a step runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -194,29 +228,57 @@ pub enum EffectStep {
         /// first. Draws to the frame need an area and never clear.
         area: Option<Bounds<ScaledPixels>>,
     },
+    /// Draws one triangle strip per instance with a generated shader. Only renderers for which
+    /// [`crate::Window::prepare_backdrop_effect`] returns [`EffectState::Ready`] draw it.
+    Program {
+        /// The shader module.
+        program: Arc<EffectProgram>,
+        /// The vertex entry point.
+        vertex: &'static str,
+        /// The fragment entry point.
+        fragment: &'static str,
+        /// The resources, numbered from 0.
+        bindings: Vec<EffectBinding>,
+        /// What it draws to.
+        target: EffectTarget,
+        /// How it blends.
+        blend: EffectBlend,
+        /// The vertices to draw.
+        vertices: Range<u32>,
+        /// The instances to draw.
+        instances: Range<u32>,
+        /// The pixels of the target that it may change, as for [`Self::Draw`].
+        area: Option<Bounds<ScaledPixels>>,
+    },
 }
 
 impl EffectStep {
     /// What the step writes.
     pub fn target(&self) -> EffectTarget {
         match self {
-            Self::Compute { target, .. } | Self::Draw { target, .. } => *target,
+            Self::Compute { target, .. }
+            | Self::Draw { target, .. }
+            | Self::Program { target, .. } => *target,
         }
     }
 
     /// The step's resources.
     pub fn bindings(&self) -> &[EffectBinding] {
         match self {
-            Self::Compute { bindings, .. } | Self::Draw { bindings, .. } => bindings,
+            Self::Compute { bindings, .. }
+            | Self::Draw { bindings, .. }
+            | Self::Program { bindings, .. } => bindings,
         }
     }
 
     /// The image that a draw to [`EffectTarget::Kept`] writes.
     pub fn kept_image(&self) -> Option<&Rc<EffectImage>> {
         match (self, self.bindings().last()) {
-            (Self::Draw { target, .. }, Some(EffectBinding::Image(image)))
-                if *target == EffectTarget::Kept
-                    && matches!(image.contents, EffectContents::Kept) =>
+            (
+                Self::Draw { target, .. } | Self::Program { target, .. },
+                Some(EffectBinding::Image(image)),
+            ) if *target == EffectTarget::Kept
+                && matches!(image.contents, EffectContents::Kept) =>
             {
                 Some(image)
             }
@@ -252,7 +314,8 @@ pub struct PlacedEffect {
 impl PlacedEffect {
     /// Identifies everything that decides what the effect draws, except the pixels below it.
     ///
-    /// An image counts by its address, so a key is only good while an [`EffectImages`] of its scene is kept.
+    /// An image or a program counts by its address, so a key is only good while an [`EffectImages`] of its scene is
+    /// kept.
     pub(crate) fn content_key(&self) -> u64 {
         let Self { effect, clip } = self;
         let BackdropEffect {
@@ -298,6 +361,21 @@ impl EffectStep {
                 (vertex, fragment, target, blend, vertices, area).hash(hasher);
                 bindings
             }
+            Self::Program {
+                program,
+                vertex,
+                fragment,
+                bindings,
+                target,
+                blend,
+                vertices,
+                instances,
+                area,
+            } => {
+                Arc::as_ptr(program).hash(hasher);
+                (vertex, fragment, target, blend, vertices, instances, area).hash(hasher);
+                bindings
+            }
         };
         bindings.len().hash(hasher);
         for binding in bindings {
@@ -336,32 +414,44 @@ impl EffectBinding {
     }
 }
 
-/// Keeps the addresses of the images in a scene's effects from being reused, but not their contents.
+/// Keeps the addresses of the images and programs in a scene's effects from being reused, but not their contents.
 #[derive(Default)]
-pub(crate) struct EffectImages(Vec<Weak<EffectImage>>);
+pub(crate) struct EffectImages {
+    images: Vec<Weak<EffectImage>>,
+    programs: Vec<sync::Weak<EffectProgram>>,
+}
 
 impl EffectImages {
     /// Replaces what is kept with the images of `scene`.
     pub(crate) fn keep(&mut self, scene: &Scene) {
-        self.0.clear();
-        self.0.extend(
+        let steps = || {
             scene
                 .customs
                 .iter()
                 .filter_map(crate::PaintCustom::effect)
                 .flat_map(|placed| &placed.effect.steps)
-                .flat_map(EffectStep::bindings)
-                .filter_map(|binding| match binding {
-                    EffectBinding::Image(image) => Some(Rc::downgrade(image)),
-                    EffectBinding::Frame
-                    | EffectBinding::Texture(_)
-                    | EffectBinding::TextureMip(..)
-                    | EffectBinding::LinearSampler
-                    | EffectBinding::Uniform(_)
-                    | EffectBinding::Storage(_)
-                    | EffectBinding::Target => None,
-                }),
-        );
+        };
+        self.programs.clear();
+        self.programs.extend(steps().filter_map(|step| match step {
+            EffectStep::Program { program, .. } => Some(Arc::downgrade(program)),
+            EffectStep::Compute { .. } | EffectStep::Draw { .. } => None,
+        }));
+        self.images.clear();
+        self.images
+            .extend(
+                steps()
+                    .flat_map(EffectStep::bindings)
+                    .filter_map(|binding| match binding {
+                        EffectBinding::Image(image) => Some(Rc::downgrade(image)),
+                        EffectBinding::Frame
+                        | EffectBinding::Texture(_)
+                        | EffectBinding::TextureMip(..)
+                        | EffectBinding::LinearSampler
+                        | EffectBinding::Uniform(_)
+                        | EffectBinding::Storage(_)
+                        | EffectBinding::Target => None,
+                    }),
+            );
     }
 }
 

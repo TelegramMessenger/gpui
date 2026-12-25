@@ -322,6 +322,18 @@ impl WindowRenderer {
         }
     }
 
+    /// Whether `effect` can be drawn without building anything, and what has to run on another thread for that.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn prepare_backdrop_effect(
+        &self,
+        effect: &gpui::BackdropEffect,
+    ) -> (gpui::EffectState, Option<gpui::EffectBuild>) {
+        match &self.state {
+            State::Ready(renderer) => renderer.prepare_backdrop_effect(effect),
+            State::Deferred(_) | State::Released(_) => (gpui::EffectState::Building, None),
+        }
+    }
+
     pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
         match &mut self.state {
             State::Ready(renderer) => renderer.set_subpixel_layout(is_bgr),

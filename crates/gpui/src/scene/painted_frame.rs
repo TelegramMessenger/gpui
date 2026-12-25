@@ -112,11 +112,11 @@ mod tests {
     use super::*;
     use crate::{
         AtlasTextureId, AtlasTextureKind, AtlasTile, BackdropEffect, Bounds, ContentMask,
-        EffectBinding, EffectBlend, EffectImage, EffectStep, Hsla, PaintCustom, PathBuilder,
-        ScaledPixels, SpriteAnimationId, TileId, TransformationMatrix, black, point, px, size,
-        test_effects, white,
+        EffectBinding, EffectBlend, EffectImage, EffectProgram, EffectStep, EffectTarget, Hsla,
+        PaintCustom, PathBuilder, ScaledPixels, SpriteAnimationId, TileId, TransformationMatrix,
+        black, point, px, size, test_effects, white,
     };
-    use std::rc::Rc;
+    use std::{rc::Rc, sync::Arc};
 
     fn bounds(x: f32) -> Bounds<ScaledPixels> {
         Bounds {
@@ -289,6 +289,53 @@ mod tests {
         for _ in 0..8 {
             let image = test_effects::green_image();
             assert!(!painted.matches(&with_effect(&image, 0., 0.)), "replaced");
+        }
+    }
+
+    #[test]
+    fn an_effect_matches_only_with_the_same_generated_shader() {
+        let program = || {
+            Arc::new(EffectProgram {
+                label: "generated".into(),
+                source: "same".into(),
+            })
+        };
+        let with_program = |program: &Arc<EffectProgram>, instances: u32| {
+            let area = bounds(0.);
+            let step = EffectStep::Program {
+                program: program.clone(),
+                vertex: "vertex",
+                fragment: "fragment",
+                bindings: Vec::new(),
+                target: EffectTarget::Frame,
+                blend: EffectBlend::SourceOver,
+                vertices: 0..4,
+                instances: 0..instances,
+                area: Some(area),
+            };
+            let mut scene = scene(&[]);
+            scene.insert_primitive(PaintCustom::backdrop_effect(
+                Rc::new(BackdropEffect {
+                    bounds: area,
+                    textures: Vec::new(),
+                    steps: vec![step],
+                }),
+                ContentMask { bounds: area },
+            ));
+            scene.finish();
+            scene
+        };
+        let first = program();
+        let mut painted = PaintedFrame::default();
+        assert!(painted.record(&with_program(&first, 1)));
+        assert!(painted.matches(&with_program(&first, 1)));
+        assert!(!painted.matches(&with_program(&first, 2)), "instances");
+        assert!(!painted.matches(&with_program(&program(), 1)), "another");
+
+        // A dropped program must not lend its address to the next one.
+        drop(first);
+        for _ in 0..8 {
+            assert!(!painted.matches(&with_program(&program(), 1)), "replaced");
         }
     }
 

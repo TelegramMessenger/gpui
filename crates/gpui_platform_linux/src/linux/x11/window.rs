@@ -10,12 +10,12 @@ use crate::linux::{
     reaches_blocked_window,
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, FileDropEvent,
-    ForegroundExecutor, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    ResizeEdge, ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
-    popup::PopupNotSupportedError, px,
+    AnyWindowHandle, BackdropEffect, Bounds, Decorations, DevicePixels, DisplayId, EffectBuild,
+    EffectState, FileDropEvent, ForegroundExecutor, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
+    WindowParams, WindowVisibility, popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig};
 
@@ -3202,6 +3202,16 @@ impl PlatformWindow for X11Window {
             .renderer
             .as_ref()
             .is_some_and(|renderer| renderer.supports_backdrop_effects())
+    }
+
+    fn prepare_backdrop_effect(
+        &self,
+        effect: &BackdropEffect,
+    ) -> (EffectState, Option<EffectBuild>) {
+        match &self.0.state.borrow().renderer {
+            Some(renderer) => renderer.prepare_backdrop_effect(effect),
+            None => (EffectState::Building, None),
+        }
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
