@@ -122,6 +122,38 @@ impl Texel for u32 {
     }
 
     fn mix_columns(row: &mut [Self], texels: &[Self], columns: &Columns) {
+        match columns.layout {
+            PairLayout::Overlapping if row.len() == columns.first.len() => {
+                let last = row.len() - 1;
+                for index in [0, last] {
+                    let [a, b] = pair(texels, columns.first[index]);
+                    row[index] = a.mix(b, columns.weights[index][0]);
+                }
+                let start = columns.first[1] as usize;
+                mix_pairs(
+                    &mut row[1..last],
+                    &texels[start..],
+                    &texels[start + 1..],
+                    &columns.weights[1..last],
+                );
+                return;
+            }
+            PairLayout::Disjoint { equal_weights } => {
+                let start = columns.first[0] as usize;
+                let pairs = texels[start..].as_chunks::<2>().0;
+                if equal_weights {
+                    for (pixel, [a, b]) in row.iter_mut().zip(pairs) {
+                        *pixel = (a | b) - (((a ^ b) >> 1) & 0x7f7f_7f7f);
+                    }
+                    return;
+                }
+                for ((pixel, [a, b]), weight) in row.iter_mut().zip(pairs).zip(&columns.weights) {
+                    *pixel = a.mix(*b, weight[0]);
+                }
+                return;
+            }
+            _ => {}
+        }
         /// How many texels are looked up before the first of them are mixed. A processor waits
         /// when it reads in one piece what it has just written in several, but not with this many
         /// between.
@@ -239,14 +271,21 @@ impl Position {
 /// once.
 pub(crate) struct Columns {
     first: Vec<u32>,
+    layout: PairLayout,
     /// The weights of the second texels, once for each channel.
     weights: Vec<Channels>,
+}
+
+enum PairLayout {
+    Overlapping,
+    Disjoint { equal_weights: bool },
+    Scattered,
 }
 
 impl Columns {
     /// `width` is that of the tile.
     fn new(positions: impl Iterator<Item = Position>, width: usize) -> Self {
-        let (first, weights) = positions
+        let (first, weights): (Vec<u32>, Vec<Channels>) = positions
             .map(|position| {
                 let Position {
                     first,
@@ -261,7 +300,24 @@ impl Columns {
                 }
             })
             .unzip();
-        Self { first, weights }
+        let layout = if first.len() >= BLOCK + 2
+            && first[1..first.len() - 1]
+                .windows(2)
+                .all(|p| p[1] == p[0] + 1)
+        {
+            PairLayout::Overlapping
+        } else if !first.is_empty() && width > 1 && first.windows(2).all(|p| p[1] == p[0] + 2) {
+            PairLayout::Disjoint {
+                equal_weights: weights.iter().all(|w| w[0] == 128),
+            }
+        } else {
+            PairLayout::Scattered
+        };
+        Self {
+            first,
+            weights,
+            layout,
+        }
     }
 }
 
@@ -423,6 +479,66 @@ impl<T: Texel> Scaler<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shifting_or_halving_columns_preserves_the_sample_weights_and_clip() {
+        for width in [1, 2, 3, 7, 32, 63, 148, 367, 512] {
+            for scale in [1, 2] {
+                let pixels = (0..scale * width)
+                    .map(|i| (i as u32).wrapping_mul(0x2916_fa83))
+                    .collect::<Vec<_>>();
+                for start in [0, width / 3] {
+                    for offset in [0., 0.125, -0.25, 0.5, -0.5] {
+                        let positions = Position::along(
+                            start as i32..width as i32,
+                            offset,
+                            width as f32,
+                            pixels.len(),
+                        );
+                        let columns = Columns::new(positions, pixels.len());
+                        let mut row = vec![0; width - start];
+                        u32::mix_columns(&mut row, &pixels, &columns);
+                        for (i, pixel) in (start..width).zip(row) {
+                            let position = Position::new(
+                                (i as f32 + 0.5 - offset) / width as f32,
+                                pixels.len(),
+                            );
+                            assert_eq!(
+                                pixel,
+                                pixels[position.first as usize]
+                                    .mix(pixels[position.second as usize], position.weight)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn averaging_neighbors_rounds_each_channel_up_independently() {
+        let columns = Columns::new(Position::along(0..256, 0., 256., 512), 512);
+        assert!(matches!(
+            columns.layout,
+            PairLayout::Disjoint {
+                equal_weights: true
+            }
+        ));
+        for a in 0..=255u32 {
+            let mut row = [0; 256];
+            let pixels = (0..=255u32)
+                .flat_map(|b| {
+                    [
+                        (a * 0x0101_0101) ^ 0xff00_ff00,
+                        (b * 0x0101_0101) ^ 0x00ff_00ff,
+                    ]
+                })
+                .collect::<Vec<_>>();
+            u32::mix_columns(&mut row, &pixels, &columns);
+            for (pixel, pair) in row.iter().zip(pixels.chunks_exact(2)) {
+                assert_eq!(*pixel, pair[0].mix(pair[1], 128));
+            }
+        }
+    }
 
     #[test]
     fn the_mean_of_bytes_is_what_mixing_gives() {
