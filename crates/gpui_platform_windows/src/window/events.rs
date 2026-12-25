@@ -1,4 +1,4 @@
-use std::{ops::Range, rc::Rc};
+use std::{cell::RefMut, ops::Range, rc::Rc};
 
 use gpui_util::{ResultExt, collections::FxHashMap};
 use windows::{
@@ -39,24 +39,6 @@ use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 const MINIMIZED_WINDOW_KEEPS_BUFFERS: std::time::Duration = std::time::Duration::from_secs(30);
-
-const MOUSE_BUTTONS: [MouseButton; 5] = [
-    MouseButton::Left,
-    MouseButton::Right,
-    MouseButton::Middle,
-    MouseButton::Navigate(NavigationDirection::Back),
-    MouseButton::Navigate(NavigationDirection::Forward),
-];
-
-fn mouse_button_bit(button: MouseButton) -> u8 {
-    1 << match button {
-        MouseButton::Left => 0,
-        MouseButton::Right => 1,
-        MouseButton::Middle => 2,
-        MouseButton::Navigate(NavigationDirection::Back) => 3,
-        MouseButton::Navigate(NavigationDirection::Forward) => 4,
-    }
-}
 
 // Unlike WM_MOUSEMOVE, non-client moves and both leave messages carry no button
 // flags. Read the thread's button state in the same order as WM_MOUSEMOVE.
@@ -769,15 +751,10 @@ impl WindowsWindowInner {
         self.end_composition_on_press(handle);
 
         let handled = self.state.callbacks.input.with(|callback| {
-            // SAFETY: GetCapture queries this UI thread's capture. Record the press before
-            // dispatching so a re-entrant capture transfer inside the listener cancels it.
-            if unsafe { GetCapture() } == handle {
-                self.record_captured_button(button);
-            }
             let x = lparam.signed_loword();
             let y = lparam.signed_hiword();
             let physical_point = point(DevicePixels(x as i32), DevicePixels(y as i32));
-            let click_count = self.count_click(button, physical_point);
+            let click_count = self.count_click(handle, button, physical_point);
             let scale_factor = self.state.scale_factor.get();
 
             let input = PlatformInput::MouseDown(MouseDownEvent {
@@ -797,11 +774,28 @@ impl WindowsWindowInner {
         }
     }
 
-    /// Counts the press of the message being handled.
-    fn count_click(&self, button: MouseButton, position: Point<DevicePixels>) -> usize {
+    /// Counts the press of the message being handled, before a listener gets it and can transfer
+    /// the capture. Without the capture, the release may go to another window.
+    fn count_click(
+        &self,
+        handle: HWND,
+        button: MouseButton,
+        position: Point<DevicePixels>,
+    ) -> usize {
         // SAFETY: GetMessageTime only reads the state of the calling thread.
         let time = unsafe { GetMessageTime() } as u32;
-        self.state.click_state.update(button, position, time)
+        let count = self.state.click_state.update(button, position, time);
+        // SAFETY: GetCapture queries this UI thread's capture.
+        if unsafe { GetCapture() } != handle {
+            self.held_buttons().release(button);
+        }
+        count
+    }
+
+    fn held_buttons(&self) -> RefMut<'_, HeldButtons> {
+        RefMut::map(self.state.click_state.clicks.borrow_mut(), |clicks| {
+            &mut clicks.held
+        })
     }
 
     fn handle_mouse_up_msg(
@@ -815,12 +809,8 @@ impl WindowsWindowInner {
             MK_LBUTTON.0 | MK_RBUTTON.0 | MK_MBUTTON.0 | MK_XBUTTON1.0 | MK_XBUTTON2.0,
         );
         let button_held = (MODIFIERKEYS_FLAGS(wparam.loword() as u32) & BUTTONS).0 != 0;
-        if button_held {
-            self.state
-                .captured_buttons
-                .set(self.state.captured_buttons.get() & !mouse_button_bit(button));
-        } else {
-            self.state.captured_buttons.set(0);
+        if !button_held && self.state.pending_capture_cancel.borrow().is_none() {
+            self.held_buttons().clear();
         }
 
         // Client presses take the capture too; keep it while another button is
@@ -855,11 +845,12 @@ impl WindowsWindowInner {
         position: POINT,
         nc_hit: Option<u32>,
     ) -> Option<isize> {
-        let remaining = self.state.pending_cancel_buttons.get() & !mouse_button_bit(button);
-        self.state.pending_cancel_buttons.set(remaining);
-        if remaining == 0 {
-            self.state.pending_capture_cancel.set(None);
+        let mut held_buttons = self.held_buttons();
+        held_buttons.release(button);
+        if held_buttons.pressed_button().is_none() {
+            self.state.pending_capture_cancel.take();
         }
+        drop(held_buttons);
         let press = if button == MouseButton::Left {
             self.state.caption_button_press.take()
         } else {
@@ -913,13 +904,14 @@ impl WindowsWindowInner {
         button: MouseButton,
         position: Point<Pixels>,
     ) -> Option<DispatchEventResult> {
+        let click_count = self.state.click_state.clicks.borrow_mut().release(button);
         self.state.callbacks.input.with(|callback| {
             callback(PlatformInput::MouseUp(MouseUpEvent {
                 button,
                 position,
                 // Caption releases and synthetic cancellations have no client key flags.
                 modifiers: self.button_modifiers(),
-                click_count: self.state.click_state.clicks.borrow().release_count(button),
+                click_count,
             }))
         })
     }
@@ -1863,15 +1855,10 @@ impl WindowsWindowInner {
         }
     }
 
-    fn record_captured_button(&self, button: MouseButton) {
-        self.state
-            .captured_buttons
-            .set(self.state.captured_buttons.get() | mouse_button_bit(button));
-    }
-
     fn clear_pending_capture_cancel(&self) {
-        self.state.pending_cancel_buttons.set(0);
-        self.state.pending_capture_cancel.set(None);
+        if self.state.pending_capture_cancel.take().is_some() {
+            self.held_buttons().clear();
+        }
     }
 
     /// Cancels a press when capture is transferred or released without a mouse-up.
@@ -1882,16 +1869,14 @@ impl WindowsWindowInner {
         if new_capture == handle {
             return None;
         }
-        let mut cancel_buttons = self.state.captured_buttons.take();
+        let mut held_buttons = self.held_buttons();
         if self.state.caption_button_press.take().is_held() {
-            cancel_buttons |= mouse_button_bit(MouseButton::Left);
+            held_buttons.press(MouseButton::Left);
         }
-        if cancel_buttons == 0 {
+        if held_buttons.pressed_button().is_none() {
             return None;
         }
-        self.state
-            .pending_cancel_buttons
-            .set(self.state.pending_cancel_buttons.get() | cancel_buttons);
+        drop(held_buttons);
 
         // This runs in the window procedure, so the update waits for the
         // executor. A listener may still own the input callback at this point.
@@ -1900,17 +1885,20 @@ impl WindowsWindowInner {
             let Some(window) = window.upgrade() else {
                 return;
             };
-            let buttons = window.state.pending_cancel_buttons.take();
-            window.state.pending_capture_cancel.set(None);
-            for button in MOUSE_BUTTONS {
-                if buttons & mouse_button_bit(button) != 0 {
-                    // An off-window release can still click a captured hitbox (gpui#615).
-                    window.dispatch_mouse_up(button, point(px(-1.), px(-1.)));
-                }
+            window.state.pending_capture_cancel.take();
+            let modifiers = window.button_modifiers();
+            let mouse_ups = window
+                .state
+                .click_state
+                .clicks
+                .borrow_mut()
+                .cancel(modifiers);
+            for mouse_up in mouse_ups {
+                window.state.callbacks.input.with(|input| input(mouse_up));
             }
             window.handle_mouse_leave_msg(handle, None);
         });
-        self.state.pending_capture_cancel.set(Some(cancel));
+        self.state.pending_capture_cancel.replace(Some(cancel));
         None
     }
 
@@ -1958,7 +1946,7 @@ impl WindowsWindowInner {
             // SAFETY: The receiving HWND is live and cursor_point is writable.
             unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
             let physical_point = point(DevicePixels(cursor_point.x), DevicePixels(cursor_point.y));
-            let click_count = self.count_click(button, physical_point);
+            let click_count = self.count_click(handle, button, physical_point);
 
             let input = PlatformInput::MouseDown(MouseDownEvent {
                 button,
@@ -1987,7 +1975,7 @@ impl WindowsWindowInner {
                 unsafe { SetCapture(handle) };
                 // SAFETY: GetCapture queries this UI thread's capture.
                 if unsafe { GetCapture() } == handle {
-                    self.record_captured_button(button);
+                    self.held_buttons().press(button);
                 }
             }
             return Some(0);

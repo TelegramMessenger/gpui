@@ -8,10 +8,10 @@ use std::{cell::Cell, cell::RefCell, rc::Rc};
 
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, FrameRequestSource, GpuSpecs,
-    Modifiers, MouseButton, Pixels, PlatformAtlas, PlatformDisplay, PlatformInputHandler,
-    PlatformWindow, Point, RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration,
-    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowCallbacks, WindowControls, WindowInsets, WindowParams, WindowVisibility, px,
+    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInputHandler, PlatformWindow, Point,
+    RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, TextInputStateChange,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowControls,
+    WindowInsets, WindowParams, WindowVisibility, px,
 };
 use gpui_renderer_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
@@ -43,9 +43,6 @@ pub(crate) struct WebWindowInner {
     pub(crate) callbacks: Rc<WindowCallbacks>,
     pub(crate) click_state: RefCell<ClickState>,
     pub(crate) touch_ids: RefCell<TouchIds>,
-    pub(crate) pressed_button: Cell<Option<MouseButton>>,
-    /// The DOM `buttons` of the mouse or pen press in progress on the canvas, or zero.
-    pub(crate) held_buttons: Cell<u16>,
     pub(crate) last_physical_size: Cell<(u32, u32)>,
     pub(crate) notify_scale: Cell<bool>,
     pub(crate) is_composing: Cell<bool>,
@@ -200,8 +197,6 @@ impl WebWindow {
             callbacks: Rc::default(),
             click_state: RefCell::new(ClickState::default()),
             touch_ids: RefCell::new(TouchIds::default()),
-            pressed_button: Cell::new(None),
-            held_buttons: Cell::new(0),
             last_physical_size: Cell::new((0, 0)),
             notify_scale: Cell::new(false),
             is_composing: Cell::new(false),

@@ -447,6 +447,7 @@ impl X11ClientStatePtr {
         }
         if state.mouse_focused_window == Some(x_window) {
             state.mouse_focused_window = None;
+            state.click.clicks.held.clear();
         }
         let had_focus = state.keyboard_focused_window == Some(x_window);
         if had_focus {
@@ -2405,7 +2406,7 @@ impl X11Client {
                 };
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
-                        let click_count = state.click.release_count(button);
+                        let click_count = state.click.clicks.release(button);
                         drop(state);
                         window.handle_input(PlatformInput::MouseUp(gpui::MouseUpEvent {
                             button,
@@ -2538,8 +2539,14 @@ impl X11Client {
             }
             // The server doesn't tell us when the pointer leaves the window during the grab.
             Event::XinputLeave(event) if event.mode == xinput::NotifyMode::GRAB => {
+                let x_window = event.event;
                 self.0.borrow_mut().pointer_grabbed = Some(event);
                 self.cancel_finger_scroll();
+                // A press has the pointer until the button is up. The window gave it away, for
+                // example to be moved, and the release goes to the other program.
+                if self.0.borrow().click.clicks.held.pressed_button().is_some() {
+                    self.leave_grabbed_pointer(x_window);
+                }
             }
             Event::XinputHierarchy(event) => {
                 self.cancel_finger_scroll();
@@ -2730,7 +2737,6 @@ impl X11Client {
         reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
         state.mouse_focused_window = None;
         state.pointer_grabbed = None;
-        let pressed_button = pressed_button_from_mask(event.buttons[0]);
         let focused_window = state.keyboard_focused_window;
         let modifiers = if focused_window == Some(x_window) {
             // Not those of the event, because they can change during a grab.
@@ -2742,9 +2748,17 @@ impl X11Client {
         if focused_window.is_none_or(|focused| focused == x_window) {
             state.modifiers = modifiers;
         }
+        let (pressed_button, mouse_ups) = if event.mode == xinput::NotifyMode::GRAB {
+            (None, state.click.clicks.cancel(modifiers))
+        } else {
+            (pressed_button_from_mask(event.buttons[0]), SmallVec::new())
+        };
         drop(state);
 
         let window = self.get_window(x_window)?;
+        for mouse_up in mouse_ups {
+            window.handle_input(mouse_up);
+        }
         window.handle_input(PlatformInput::MouseExited(gpui::MouseExitEvent {
             pressed_button,
             position,

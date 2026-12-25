@@ -163,7 +163,7 @@ fn tip_uses_the_press_serial_and_frame_time_for_clicks() {
             .as_raw(),
         3001
     );
-    assert_eq!(client.state().held_buttons.pressed_button(), None);
+    assert_eq!(client.state().click.clicks.held.pressed_button(), None);
 }
 
 #[test]
@@ -173,11 +173,11 @@ fn side_button_clicks_with_the_right_button() {
     enter(&mut client, &window);
     frame(&mut client, tool::EVT_BUTTON_OPCODE, &[20, 0x14b, 1], 101);
     assert_eq!(
-        client.state().held_buttons.pressed_button(),
+        client.state().click.clicks.held.pressed_button(),
         Some(MouseButton::Right)
     );
     frame(&mut client, tool::EVT_BUTTON_OPCODE, &[21, 0x14b, 0], 102);
-    assert_eq!(client.state().held_buttons.pressed_button(), None);
+    assert_eq!(client.state().click.clicks.held.pressed_button(), None);
     assert_eq!(
         client
             .state()
@@ -196,7 +196,7 @@ fn check_lost_pen(remove: impl FnOnce(&mut TestClient)) {
     frame(&mut client, tool::EVT_DOWN_OPCODE, &[11], 101);
     remove(&mut client);
     assert!(!window.is_hovered());
-    assert_eq!(client.state().held_buttons.pressed_button(), None);
+    assert_eq!(client.state().click.clicks.held.pressed_button(), None);
     assert!(
         matches!(inputs.borrow().as_slice(), [.., PlatformInput::MouseDown(_), PlatformInput::MouseUp(up), PlatformInput::MouseExited(_)] if up.position == point(px(-1.), px(-1.)))
     );
@@ -356,7 +356,7 @@ fn a_second_tool_waits_until_the_first_leaves() {
     assert_eq!(client.state().mouse_location, Some(point(px(7.), px(9.))));
     assert!(window.is_hovered());
     assert_eq!(
-        client.state().held_buttons.pressed_button(),
+        client.state().click.clicks.held.pressed_button(),
         Some(MouseButton::Left)
     );
     frame(&mut client, tool::EVT_UP_OPCODE, &[], 103);
@@ -393,7 +393,7 @@ fn a_mouse_drag_survives_the_pen_and_the_mouse_can_return() {
     assert!(pen.is_hovered());
     client.send(&pointer, button(wl_pointer::ButtonState::Released));
     assert_eq!(
-        client.state().held_buttons.pressed_button(),
+        client.state().click.clicks.held.pressed_button(),
         Some(MouseButton::Left)
     );
     frame(&mut client, tool::EVT_UP_OPCODE, &[], 111);
@@ -410,11 +410,11 @@ fn a_mouse_drag_survives_the_pen_and_the_mouse_can_return() {
     client.send(&pointer, button(wl_pointer::ButtonState::Pressed));
     frame(&mut client, tool::EVT_PROXIMITY_OUT_OPCODE, &[], 113);
     assert_eq!(
-        client.state().held_buttons.pressed_button(),
+        client.state().click.clicks.held.pressed_button(),
         Some(MouseButton::Left)
     );
     client.send(&pointer, button(wl_pointer::ButtonState::Released));
-    assert_eq!(client.state().held_buttons.pressed_button(), None);
+    assert_eq!(client.state().click.clicks.held.pressed_button(), None);
 }
 
 #[test]
@@ -518,7 +518,7 @@ fn two_side_buttons_share_one_right_click() {
         );
     }
     assert_eq!(
-        client.state().held_buttons.pressed_button(),
+        client.state().click.clicks.held.pressed_button(),
         Some(MouseButton::Right)
     );
     frame(&mut client, tool::EVT_BUTTON_OPCODE, &[24, 0x14c, 0], 130);

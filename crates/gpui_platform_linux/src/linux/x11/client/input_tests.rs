@@ -1,8 +1,8 @@
 //! Input from a real X server. Only run by linux-window-tests.sh on a private Xvfb display.
 use super::*;
 use gpui::{
-    Empty, FontId, GraphicalEnvironment, PlatformTextSystem as _, TextRenderingMode, TouchPhase,
-    WindowBounds, WindowHandle, WindowKind,
+    Empty, FontId, GraphicalEnvironment, MouseButton, PlatformTextSystem as _, TextRenderingMode,
+    TouchPhase, WindowBounds, WindowHandle, WindowKind,
 };
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use std::{any::Any, cell::Cell, process::Command};
@@ -701,6 +701,53 @@ fn isolated_display_ends_the_hover_when_the_pointer_leaves_during_a_grab() {
         _ => None,
     });
     assert_eq!(modifiers, Some(Modifiers::default()));
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_ends_the_press_when_the_window_is_moved_by_its_title_bar() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let manager = OtherProgram::open_window(Bounds::new(point(600, 400), size(50, 50)));
+    let presses = || {
+        let input = window.input.borrow();
+        let presses = input.iter().filter_map(|input| match input {
+            PlatformInput::MouseDown(event) => Some(("down", Some(event.button), event.position)),
+            PlatformInput::MouseUp(event) => Some(("up", Some(event.button), event.position)),
+            PlatformInput::MouseExited(event) => {
+                Some(("exit", event.pressed_button, event.position))
+            }
+            _ => None,
+        });
+        presses.collect::<Vec<_>>()
+    };
+    let left = Some(MouseButton::Left);
+    let inside = point(px(50.), px(50.));
+    let outside = point(px(-1.), px(-1.));
+    manager.move_pointer(50, 50);
+    display.wait_until("the pointer enters", || window.is_hovered.get());
+
+    // Leaving the window during a drag is not the end of it.
+    xdotool(&["mousedown", "1", "mousemove", "300", "300"]);
+    display.wait_until("the hover ends", || !window.is_hovered.get());
+    xdotool(&["mousemove", "50", "50"]);
+    display.wait_until("the pointer is back", || window.is_hovered.get());
+    let exit = ("exit", left, point(px(300.), px(300.)));
+    assert_eq!(presses(), [("down", left, inside), exit]);
+
+    window.input.borrow_mut().clear();
+    window.window.start_window_move();
+    manager.grab_pointer();
+    display.wait_until("the press ends", || !window.is_hovered.get());
+    assert_eq!(presses(), [("up", left, outside), ("exit", None, inside)]);
+
+    // The window has moved along with the pointer, so the pointer is where it was.
+    window.input.borrow_mut().clear();
+    xdotool(&["mouseup", "1"]);
+    manager.ungrab_pointer();
+    display.wait_until("the pointer is there again", || window.is_hovered.get());
+    assert_eq!(window.last_move(), Some(point(50., 50.)));
+    assert_eq!(presses(), []);
 }
 
 // The user can leave an overview of all windows with Escape. Then the window keeps the focus, and

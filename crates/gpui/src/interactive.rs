@@ -6,7 +6,9 @@ use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
 
 mod click_counter;
+mod held_buttons;
 pub use click_counter::ClickCounter;
+pub use held_buttons::HeldButtons;
 
 /// An event from a platform input source.
 pub trait InputEvent: Sealed + 'static {

@@ -84,7 +84,7 @@ impl WaylandClientStatePtr {
     pub(super) fn mouse_event(&mut self, event: Pointer) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        let busy = state.held_buttons.pressed_button().is_some();
+        let busy = state.click.clicks.held.pressed_button().is_some();
         let tablets = &mut state.tablets;
         if tablets.seat.is_none() {
             drop(state);
@@ -172,7 +172,7 @@ impl WaylandClientStatePtr {
         drop(state);
         self.pointer_event(Pointer::Leave { serial: 0, surface });
         let mut state = client.borrow_mut();
-        state.held_buttons.clear();
+        state.click.clicks.held.clear();
         state.tablets.active = None;
         if let Some(shape) = state.tablets.shape.take() {
             shape.destroy();
@@ -205,8 +205,8 @@ impl WaylandClientStatePtr {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         let entering = state.tablets.active.is_none();
-        let busy =
-            state.held_buttons.pressed_button().is_some() && state.mouse_focused_window.is_some();
+        let busy = state.click.clicks.held.pressed_button().is_some()
+            && state.mouse_focused_window.is_some();
         let other = state
             .tablets
             .active
@@ -255,7 +255,7 @@ impl WaylandClientStatePtr {
         }
         for (serial, button, action) in buttons {
             let held = super::linux_button_to_gpui(button)
-                .is_some_and(|b| client.borrow().held_buttons.0.contains(&b));
+                .is_some_and(|b| client.borrow().click.clicks.held.contains(b));
             if held != (action == ButtonState::Pressed) {
                 self.pointer_event(Pointer::Button {
                     serial,

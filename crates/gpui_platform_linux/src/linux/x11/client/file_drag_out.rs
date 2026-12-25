@@ -67,6 +67,7 @@ impl X11Client {
         let uri_list = uri_list.into_bytes();
         state.dragged_files = Some(DraggedFiles { source, uri_list });
         state.file_drag = Some(FileDrag::new(source));
+        state.click.clicks.held.release(MouseButton::Left);
         Ok(true)
     }
 

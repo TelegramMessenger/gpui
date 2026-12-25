@@ -3,15 +3,15 @@ use std::{rc::Rc, time::Duration};
 use gpui::{
     Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
     Image, ImageFormat, Instant, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollEvent, ScrollSource,
-    TouchEvent, TouchPhase, normalize_clipboard_text, point, px,
+    ModifiersChangedEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformInput, Point, ScrollEvent, ScrollSource, TouchEvent, TouchPhase,
+    normalize_clipboard_text, point, px,
 };
 use wasm_bindgen::prelude::*;
 
 use crate::event_translation::{
-    input_element_repeats_key, input_method_handles_key, is_modifier_only_key,
-    keystroke_inserts_text, keystroke_modifiers, modifiers_allow_key_char,
+    chorded_press, dom_mouse_button_to_gpui, input_element_repeats_key, input_method_handles_key,
+    is_modifier_only_key, keystroke_inserts_text, keystroke_modifiers, modifiers_allow_key_char,
     should_defer_keydown_to_ime_mirror, wheel_delta,
 };
 use crate::ime_mirror::ImeMirror;
@@ -210,7 +210,7 @@ impl WebWindowInner {
 
             // Capture the pointer so drags that leave the canvas keep
             // delivering pointermove/pointerup here; otherwise a release
-            // outside the canvas is never seen and `pressed_button` stays
+            // outside the canvas is never seen and the press stays
             // stuck. The capture is released implicitly on pointerup.
             this.canvas.set_pointer_capture(event.pointer_id()).ok();
 
@@ -255,8 +255,7 @@ impl WebWindowInner {
             );
             let time = event.time_stamp();
 
-            this.pressed_button.set(Some(button));
-            this.held_buttons.set(event.buttons());
+            this.click_state.borrow_mut().0.held.clear();
             let click_count = this
                 .click_state
                 .borrow_mut()
@@ -337,15 +336,14 @@ impl WebWindowInner {
 
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
             let (button, release_modifiers) = crate::event_translation::mouse_release(
-                this.pressed_button.get(),
+                this.click_state.borrow().0.held.pressed_button(),
                 dom_mouse_button_to_gpui(event.button()),
                 modifiers,
                 this.is_mac,
             );
 
-            this.pressed_button.set(None);
-            this.held_buttons.set(0);
-            let click_count = this.click_state.borrow().release_count(button);
+            this.click_state.borrow_mut().0.held.clear();
+            let click_count = this.click_state.borrow_mut().0.release(button);
 
             this.state.borrow_mut().mouse_position = position;
             this.report_pointer_modifiers(modifiers);
@@ -435,8 +433,11 @@ impl WebWindowInner {
                     timestamp: event_sampled_at(&event),
                 }));
             } else {
-                this.pressed_button.set(None);
-                this.held_buttons.set(0);
+                let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
+                let mouse_ups = this.click_state.borrow_mut().0.cancel(modifiers);
+                for mouse_up in mouse_ups {
+                    this.dispatch_input(mouse_up);
+                }
             }
         })
     }
@@ -582,7 +583,7 @@ impl WebWindowInner {
 
             this.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
                 position,
-                pressed_button: this.pressed_button.get(),
+                pressed_button: this.click_state.borrow().0.held.pressed_button(),
                 modifiers,
             }));
         })
@@ -596,19 +597,11 @@ impl WebWindowInner {
         position: Point<Pixels>,
         modifiers: Modifiers,
     ) {
-        let buttons = event.buttons();
-        let Some(pressed) = crate::event_translation::chorded_press(
-            self.held_buttons.get(),
-            event.button(),
-            buttons,
-        ) else {
+        let held = self.click_state.borrow().0.held.clone();
+        let Some((button, pressed)) = chorded_press(&held, event.button(), event.buttons()) else {
             return;
         };
-        self.held_buttons.set(buttons);
-        self.pressed_button
-            .set(crate::event_translation::held_button(buttons).map(dom_mouse_button_to_gpui));
 
-        let button = dom_mouse_button_to_gpui(event.button());
         if pressed {
             let click_count =
                 self.click_state
@@ -622,7 +615,7 @@ impl WebWindowInner {
                 first_mouse: false,
             }));
         } else {
-            let click_count = self.click_state.borrow().release_count(button);
+            let click_count = self.click_state.borrow_mut().0.release(button);
             self.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
                 button,
                 position,
@@ -640,7 +633,7 @@ impl WebWindowInner {
 
             let position = pointer_position_in_element(&event);
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
-            let current_pressed = this.pressed_button.get();
+            let current_pressed = this.click_state.borrow().0.held.pressed_button();
 
             {
                 let mut current_state = this.state.borrow_mut();
@@ -1287,17 +1280,6 @@ fn dom_key_to_gpui_key(event: &web_sys::KeyboardEvent) -> String {
                 event.shift_key(),
             )
         }
-    }
-}
-
-fn dom_mouse_button_to_gpui(button: i16) -> MouseButton {
-    match button {
-        0 => MouseButton::Left,
-        1 => MouseButton::Middle,
-        2 => MouseButton::Right,
-        3 => MouseButton::Navigate(NavigationDirection::Back),
-        4 => MouseButton::Navigate(NavigationDirection::Forward),
-        _ => MouseButton::Left,
     }
 }
 

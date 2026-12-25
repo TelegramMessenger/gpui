@@ -24,7 +24,6 @@ use calloop_wayland_source::WaylandSource;
 use filedescriptor::Pipe;
 use futures::{FutureExt as _, channel::oneshot, future::Shared};
 use gpui_util::{ResultExt as _, collections::FxHashMap};
-use smallvec::SmallVec;
 use wayland_backend::client::ObjectId;
 use wayland_backend::protocol::WEnum;
 use wayland_client::event_created_child;
@@ -567,7 +566,6 @@ pub(crate) struct WaylandClientState {
     /// The surface that fingers on a touchpad are scrolling.
     finger_scroll: FingerScroll<ObjectId>,
     enter_token: Option<()>,
-    held_buttons: HeldButtons,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
     window_order: Vec<ObjectId>,
@@ -1020,40 +1018,6 @@ pub(crate) struct ExternalDrag {
     pointer_left: bool,
 }
 
-/// The mouse buttons held down, in the order they were pressed.
-#[derive(Default)]
-struct HeldButtons(SmallVec<[MouseButton; 2]>);
-
-impl HeldButtons {
-    fn press(&mut self, button: MouseButton) {
-        if !self.0.contains(&button) {
-            self.0.push(button);
-        }
-    }
-
-    fn release(&mut self, button: MouseButton) {
-        self.0.retain(|held| *held != button);
-    }
-
-    fn take(&mut self) -> SmallVec<[MouseButton; 2]> {
-        mem::take(&mut self.0)
-    }
-
-    fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    /// The button that pointer events report. The left button wins, as on X11 and Windows,
-    /// so that clicking another button does not interrupt a drag.
-    fn pressed_button(&self) -> Option<MouseButton> {
-        self.0
-            .iter()
-            .find(|held| **held == MouseButton::Left)
-            .or(self.0.last())
-            .copied()
-    }
-}
-
 pub(crate) struct KeyRepeat {
     interval: Option<Duration>,
     delay: Duration,
@@ -1493,7 +1457,7 @@ impl WaylandClientStatePtr {
         {
             let input = PlatformInput::MouseMove(MouseMoveEvent {
                 position,
-                pressed_button: state.held_buttons.pressed_button(),
+                pressed_button: state.click.clicks.held.pressed_button(),
                 modifiers: state.modifiers,
             });
             drop(state);
@@ -1918,7 +1882,6 @@ impl WaylandConnection {
             discrete_scroll_delta: None,
             vertical_modifier: -1.0,
             horizontal_modifier: -1.0,
-            held_buttons: HeldButtons::default(),
             mouse_focused_window: None,
             keyboard_focused_window: None,
             window_order: Vec::new(),
@@ -3853,7 +3816,7 @@ impl WaylandClientStatePtr {
                 let position = point(px(surface_x as f32), px(surface_y as f32));
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(position);
-                state.held_buttons.clear();
+                state.click.clicks.held.clear();
 
                 if let Some(window) = get_window(&mut state, &surface.id()) {
                     state.mouse_focused_window = Some(window.clone());
@@ -3913,29 +3876,13 @@ impl WaylandClientStatePtr {
                     } else {
                         Modifiers::default()
                     };
-                    let mut cancelled_buttons = state.held_buttons.take();
-                    let exit_pressed_button =
-                        if drag_took_pointer && cancelled_buttons.contains(&MouseButton::Left) {
-                            cancelled_buttons.retain(|button| *button != MouseButton::Left);
-                            Some(MouseButton::Left)
-                        } else {
-                            None
-                        };
+                    let exit_pressed_button = (drag_took_pointer
+                        && state.click.clicks.held.release(MouseButton::Left))
+                    .then_some(MouseButton::Left);
                     // The compositor keeps an implicit grab until every button is released, so
                     // leaving with buttons held means a move, resize, popup, shortcut, or removed
                     // pointer took it away without sending releases.
-                    let mouse_ups: SmallVec<[PlatformInput; 2]> = cancelled_buttons
-                        .into_iter()
-                        .map(|button| {
-                            PlatformInput::MouseUp(MouseUpEvent {
-                                button,
-                                // An off-window release ends the press without clicking a hitbox (gpui#615).
-                                position: point(px(-1.), px(-1.)),
-                                modifiers,
-                                click_count: state.click.release_count(button),
-                            })
-                        })
-                        .collect();
+                    let mouse_ups = state.click.clicks.cancel(modifiers);
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position,
                         pressed_button: exit_pressed_button,
@@ -4013,7 +3960,6 @@ impl WaylandClientStatePtr {
                         drop(state);
                         self.end_composition_on_press();
                         state = client.borrow_mut();
-                        state.held_buttons.press(button);
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let position = state.mouse_location.unwrap();
@@ -4035,14 +3981,12 @@ impl WaylandClientStatePtr {
                         }
                     }
                     wl_pointer::ButtonState::Released => {
-                        state.held_buttons.release(button);
-
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseUp(MouseUpEvent {
                                 button,
                                 position: state.mouse_location.unwrap(),
                                 modifiers: state.modifiers,
-                                click_count: state.click.release_count(button),
+                                click_count: state.click.clicks.release(button),
                             });
                             // The button was up before the compositor got the request for this
                             // drag. Mutter ignores the request then, without a `cancelled` event.
@@ -8096,7 +8040,7 @@ mod tests {
     }
 
     fn file_drag_paths() -> gpui::ExternalPaths {
-        gpui::ExternalPaths(SmallVec::from_vec(vec![PathBuf::from("/tmp/file")]))
+        gpui::ExternalPaths(vec![PathBuf::from("/tmp/file")].into())
     }
 
     #[test]
@@ -8153,18 +8097,6 @@ mod tests {
         drag.complete_uri_read(&read, offer.clone(), "A", Some(file_drag_paths()));
         assert!(drag.take_dropped_content().is_none());
         assert!(drag.handle_drop().is_some());
-    }
-
-    #[test]
-    fn another_button_does_not_interrupt_a_left_drag() {
-        let mut held = HeldButtons::default();
-        held.press(MouseButton::Left);
-        held.press(MouseButton::Right);
-        assert_eq!(held.pressed_button(), Some(MouseButton::Left));
-        held.release(MouseButton::Right);
-        assert_eq!(held.pressed_button(), Some(MouseButton::Left));
-        held.release(MouseButton::Left);
-        assert_eq!(held.pressed_button(), None);
     }
 
     #[test]
@@ -8755,19 +8687,6 @@ mod tests {
                 "{description}"
             );
         }
-    }
-
-    #[test]
-    fn releasing_one_button_keeps_the_others_held() {
-        let mut held = HeldButtons::default();
-        held.press(MouseButton::Right);
-        held.press(MouseButton::Middle);
-        assert_eq!(held.pressed_button(), Some(MouseButton::Middle));
-        held.release(MouseButton::Middle);
-        assert_eq!(held.pressed_button(), Some(MouseButton::Right));
-        held.press(MouseButton::Left);
-        held.release(MouseButton::Right);
-        assert_eq!(held.pressed_button(), Some(MouseButton::Left));
     }
 
     fn collect_drag_events(files: DragFiles<FakeDataOffer>) -> Vec<FileDropEvent> {

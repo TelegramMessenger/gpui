@@ -1,6 +1,6 @@
 use gpui::{
-    Bounds, ClickCounter, CursorStyle, Modifiers, MouseButton, Pixels, Point, ScrollDelta, TouchId,
-    point, px, size,
+    Bounds, ClickCounter, CursorStyle, HeldButtons, Modifiers, MouseButton, NavigationDirection,
+    Pixels, Point, ScrollDelta, TouchId, point, px, size,
 };
 use gpui_util::collections::FxHashMap;
 use unicode_script::{Script, UnicodeScript};
@@ -308,7 +308,7 @@ pub(crate) fn ime_mirror_bounds(caret: Bounds<Pixels>, canvas: Bounds<Pixels>) -
 }
 
 #[derive(Default)]
-pub(crate) struct ClickState(ClickCounter<(Point<Pixels>, f64)>);
+pub(crate) struct ClickState(pub(crate) ClickCounter<(Point<Pixels>, f64)>);
 
 impl ClickState {
     pub(crate) fn register_click(
@@ -325,33 +325,38 @@ impl ClickState {
                 (0.0..400.0).contains(&(time - last_time)) && distance < 5.0
             })
     }
-
-    pub(crate) fn release_count(&self, button: MouseButton) -> usize {
-        self.0.release_count(button)
-    }
 }
 
-/// Each DOM `button` number with its bit in DOM `buttons`, in the order that picks the button
-/// of a drag: left, right, middle, back, forward.
-const DOM_BUTTONS: [(i16, u16); 5] = [(0, 1), (2, 2), (1, 4), (3, 8), (4, 16)];
+/// The buttons in the order of their DOM `button` numbers, with their bits in DOM `buttons`.
+const DOM_BUTTONS: [(MouseButton, u16); 5] = [
+    (MouseButton::Left, 1),
+    (MouseButton::Middle, 4),
+    (MouseButton::Right, 2),
+    (MouseButton::Navigate(NavigationDirection::Back), 8),
+    (MouseButton::Navigate(NavigationDirection::Forward), 16),
+];
 
-/// Whether a `pointermove` reports `button` as newly pressed (`true`) or released (`false`),
-/// given the DOM `buttons` that were held before it and are held now. Browsers send
+pub(crate) fn dom_mouse_button_to_gpui(button: i16) -> MouseButton {
+    let known = usize::try_from(button)
+        .ok()
+        .and_then(|number| DOM_BUTTONS.get(number));
+    known.map_or(MouseButton::Left, |(button, _)| *button)
+}
+
+/// The button that a `pointermove` reports as newly pressed (`true`) or released (`false`), given
+/// the buttons that were held before it and the DOM `buttons` that are held now. Browsers send
 /// `pointerdown` only for the first button held and `pointerup` only for the last.
-pub(crate) fn chorded_press(held: u16, button: i16, buttons: u16) -> Option<bool> {
+pub(crate) fn chorded_press(
+    held: &HeldButtons,
+    button: i16,
+    buttons: u16,
+) -> Option<(MouseButton, bool)> {
     // A move that changes no button has a `button` of -1.
-    let (_, bit) = DOM_BUTTONS
-        .into_iter()
-        .find(|&(number, _)| number == button)?;
+    let &(button, bit) = DOM_BUTTONS.get(usize::try_from(button).ok()?)?;
+    let pressed = buttons & bit != 0;
     // With nothing held, the press started outside the canvas.
-    (held != 0 && (held ^ buttons) & bit != 0).then_some(buttons & bit != 0)
-}
-
-/// The DOM `button` to report as pressed while the DOM `buttons` are held.
-pub(crate) fn held_button(buttons: u16) -> Option<i16> {
-    DOM_BUTTONS
-        .into_iter()
-        .find_map(|(button, bit)| (buttons & bit != 0).then_some(button))
+    let changed = held.pressed_button().is_some() && held.contains(button) != pressed;
+    changed.then_some((button, pressed))
 }
 
 #[cfg(test)]
@@ -739,7 +744,7 @@ mod tests {
         clicks.register_click(MouseButton::Left, position, 1_100.);
         clicks.register_click(MouseButton::Right, position, 1_150.);
         assert_eq!(
-            [MouseButton::Left, MouseButton::Right].map(|button| clicks.release_count(button)),
+            [MouseButton::Left, MouseButton::Right].map(|button| clicks.0.release(button)),
             [2, 1]
         );
     }
@@ -748,27 +753,22 @@ mod tests {
     fn buttons_that_change_during_a_press_are_reported() {
         // Left press (`pointerdown`), right press, a plain move, then the left release. The
         // last three arrive as `pointermove`, and the right release as `pointerup`.
-        let mut held = 1;
-        let moves = [(2, 3), (-1, 3), (0, 2)].map(|(button, buttons)| {
-            let press = chorded_press(held, button, buttons);
-            held = buttons;
-            (press, held_button(buttons))
-        });
-        assert_eq!(
-            moves,
-            [
-                (Some(true), Some(0)),
-                (None, Some(0)),
-                (Some(false), Some(2))
-            ]
-        );
+        let (left, right) = (MouseButton::Left, MouseButton::Right);
+        let mut held = HeldButtons::default();
+        held.press(left);
+        assert_eq!(chorded_press(&held, 2, 3), Some((right, true)));
+        held.press(right);
+        assert_eq!(chorded_press(&held, -1, 3), None);
+        assert_eq!(chorded_press(&held, 0, 2), Some((left, false)));
 
         // The middle button is `button` 1 and the third bit of `buttons`.
-        assert_eq!(chorded_press(1, 1, 5), Some(true));
-        assert_eq!(held_button(4), Some(1));
-        // A press that started outside the canvas, and a button that did not change.
-        assert_eq!(chorded_press(0, 0, 1), None);
-        assert_eq!(chorded_press(1, 0, 1), None);
+        assert_eq!(
+            chorded_press(&held, 1, 7),
+            Some((MouseButton::Middle, true))
+        );
+        // A button that did not change, and a press that started outside the canvas.
+        assert_eq!(chorded_press(&held, 0, 3), None);
+        assert_eq!(chorded_press(&HeldButtons::default(), 0, 1), None);
     }
 
     #[test]

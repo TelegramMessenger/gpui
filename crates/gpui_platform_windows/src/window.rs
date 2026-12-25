@@ -213,9 +213,7 @@ struct WindowsWindowState {
     /// Windows owns the cursor on resize borders until the next WM_SETCURSOR.
     resizing_cursor: Cell<bool>,
     caption_button_press: Cell<CaptionButtonPress>,
-    captured_buttons: Cell<u8>,
-    pending_cancel_buttons: Cell<u8>,
-    pending_capture_cancel: Cell<Option<Task<()>>>,
+    pending_capture_cancel: RefCell<Option<Task<()>>>,
 
     display: Cell<WindowsDisplay>,
     /// An explicit placement or a restore is already sized for the destination.
@@ -320,9 +318,7 @@ impl WindowsWindowState {
             click_state,
             resizing_cursor: Cell::new(false),
             caption_button_press: Cell::new(caption_button_press),
-            captured_buttons: Cell::new(0),
-            pending_cancel_buttons: Cell::new(0),
-            pending_capture_cancel: Cell::new(None),
+            pending_capture_cancel: RefCell::default(),
             display: Cell::new(display),
             pending_dpi_change_frame: Cell::new(None),
             pending_show: Cell::new(None),
@@ -5260,7 +5256,7 @@ pub(crate) mod tests {
                         let released = GetCapture().is_invalid();
                         if next_press {
                             SendMessageW(hwnd, WM_LBUTTONDOWN, None, None);
-                            assert_eq!(inner.state.pending_cancel_buttons.get(), 0);
+                            assert!(inner.state.pending_capture_cancel.borrow().is_none());
                             ReleaseCapture().unwrap();
                         }
                         (captured, released, releases)

@@ -45,8 +45,8 @@ use gpui::{
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{
-    BackgroundExecutor, ClickCounter, FileDropEvent, Modifiers, MouseButton, Pixels, PlatformInput,
-    Point, TouchPhase, WindowId, px,
+    BackgroundExecutor, ClickCounter, FileDropEvent, HeldButtons, Modifiers, MouseButton, Pixels,
+    PlatformInput, Point, TouchPhase, WindowId, px,
 };
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -1463,7 +1463,7 @@ pub(super) fn reveal_path_internal(
 #[cfg(any(feature = "wayland", feature = "x11"))]
 #[derive(Default)]
 pub(super) struct ClickState {
-    clicks: ClickCounter<MousePress>,
+    pub(super) clicks: ClickCounter<MousePress>,
     /// How long a second press can follow the first and how far from it, where the desktop says.
     interval: Option<Duration>,
     distance: Option<Pixels>,
@@ -1471,7 +1471,7 @@ pub(super) struct ClickState {
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 #[derive(Default)]
-struct MousePress {
+pub(super) struct MousePress {
     window: WindowId,
     position: Point<Pixels>,
     time: u32,
@@ -1507,10 +1507,6 @@ impl ClickState {
                 && is_within_distance(last.position, position, distance)
         })
     }
-
-    pub(super) fn release_count(&self, button: MouseButton) -> usize {
-        self.clicks.release_count(button)
-    }
 }
 
 /// The mouse buttons that went down in a window.
@@ -1519,7 +1515,7 @@ impl ClickState {
 /// it ends a selection or the drag of a scrollbar, which would go on once the dialog has closed.
 #[cfg(any(feature = "wayland", feature = "x11"))]
 #[derive(Default)]
-pub(super) struct PressedButtons(SmallVec<[MouseButton; 2]>);
+pub(super) struct PressedButtons(HeldButtons);
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 impl PressedButtons {
@@ -1528,19 +1524,13 @@ impl PressedButtons {
     pub(super) fn follow(&mut self, input: &PlatformInput, is_blocked: bool) -> bool {
         match input {
             PlatformInput::MouseDown(event) if !is_blocked => {
-                if !self.0.contains(&event.button) {
-                    self.0.push(event.button);
-                }
+                self.0.press(event.button);
                 false
             }
-            PlatformInput::MouseUp(event) => {
-                let pressed = self.0.len();
-                self.0.retain(|button| *button != event.button);
-                self.0.len() < pressed
-            }
+            PlatformInput::MouseUp(event) => self.0.release(event.button),
             // The release of a button that drags files out of the window doesn't reach it.
             PlatformInput::FileDrop(FileDropEvent::Ended) => {
-                self.0.retain(|button| *button != MouseButton::Left);
+                self.0.release(MouseButton::Left);
                 false
             }
             _ => false,
