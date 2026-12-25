@@ -84,7 +84,12 @@ impl Hole {
         canvas: &mut Canvas<'_>,
         area: DamageRegion,
     ) {
-        for y in area.top..area.bottom {
+        let straight = match self {
+            Self::Sharp(hole) => Some((hole.straight_rows(&area), element.straight_rows(&area))),
+            Self::Blurred(_) => None,
+        };
+        let mut y = area.top;
+        while y < area.bottom {
             match self {
                 Self::Sharp(hole) => {
                     strengths.fill(u16::MAX);
@@ -99,6 +104,33 @@ impl Hole {
             }
             weaken(strengths, element, &area, y, |cover| cover);
             blend_strengths(canvas.pixels_from(area.left, y), color, strengths);
+            let end = |halves: &[Range<i32>; 2]| {
+                halves
+                    .iter()
+                    .find(|rows| rows.contains(&y))
+                    .map_or(y + 1, |rows| rows.end)
+            };
+            let until = straight
+                .as_ref()
+                .map_or(y + 1, |(hole, element)| end(hole).min(end(element)));
+            y += 1;
+            if y < until {
+                let middle = strengths.len() / 2;
+                let left = strengths[..middle]
+                    .iter()
+                    .rposition(|&weight| weight != 0)
+                    .map_or(0, |i| i + 1);
+                let right = strengths[middle..]
+                    .iter()
+                    .position(|&weight| weight != 0)
+                    .map_or(strengths.len(), |i| i + middle);
+                for row in y..until {
+                    let pixels = canvas.pixels_from(area.left, row);
+                    blend::blend_mask(pixels, color, &strengths[..left]);
+                    blend::blend_mask(&mut pixels[right..], color, &strengths[right..]);
+                }
+                y = until;
+            }
         }
     }
 }
@@ -546,6 +578,70 @@ std::thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharp_inset_matches_drawing_one_row_at_a_time() {
+        use gpui::{Bounds, Corners, ScaledPixels, point, size};
+
+        let mut shapes = Shapes::default();
+        for curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+            let mut shape = |x: f32, y: f32, width: f32, height: f32| {
+                let bounds = Bounds {
+                    origin: point(x.into(), y.into()),
+                    size: size(width.into(), height.into()),
+                };
+                let radii = Corners {
+                    top_left: ScaledPixels(6.5),
+                    bottom_right: ScaledPixels(10.),
+                    ..Default::default()
+                };
+                shapes.get(&bounds, &radii, curve, StraightEdges::Soft, None)
+            };
+            let element = shape(3.75, 4.5, 85., 92.);
+            for x in [-40., 7.25, 30., 101.] {
+                let hole = Hole::Sharp(shape(x, 12.25, 78., 69.));
+                for columns in [0..100, 6..91, 13..36, 82..83] {
+                    let area = DamageRegion {
+                        left: columns.start,
+                        right: columns.end,
+                        top: 0,
+                        bottom: 100,
+                    };
+                    let draw = |separate| {
+                        let mut pixels: Vec<_> =
+                            (0u32..10000).map(|i| i.wrapping_mul(1234567)).collect();
+                        let mut canvas = Canvas::new(&mut pixels, 100, 100);
+                        let mut strengths = vec![0; columns.len()];
+                        let mut fill = |area| {
+                            hole.fill_around(
+                                &element,
+                                [0.2, 0.4, 0.7, 0.83],
+                                &mut strengths,
+                                &mut canvas,
+                                area,
+                            )
+                        };
+                        if separate {
+                            for y in 0..100 {
+                                fill(DamageRegion {
+                                    top: y,
+                                    bottom: y + 1,
+                                    ..area
+                                });
+                            }
+                        } else {
+                            fill(area);
+                        }
+                        pixels
+                    };
+                    assert!(
+                        draw(false) == draw(true),
+                        "hole at {x}, columns {columns:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn straight_rows_look_like_the_others() {
