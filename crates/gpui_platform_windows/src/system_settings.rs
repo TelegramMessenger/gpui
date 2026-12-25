@@ -54,71 +54,61 @@ pub(crate) struct MouseWheelSettings {
 
 impl WindowsSystemSettings {
     pub(crate) fn new() -> Self {
-        let mut settings = Self::default();
-        settings.init();
+        let settings = Self::default();
+        settings.mouse_wheel_settings.update();
         settings
     }
 
-    fn init(&mut self) {
-        self.mouse_wheel_settings.update();
-    }
-
     pub(crate) fn update(&self, wparam: usize) {
-        match SYSTEM_PARAMETERS_INFO_ACTION(wparam as u32) {
-            SPI_SETWHEELSCROLLLINES | SPI_SETWHEELSCROLLCHARS => self.update_mouse_wheel_settings(),
-            _ => {}
+        if matches!(
+            SYSTEM_PARAMETERS_INFO_ACTION(wparam as u32),
+            SPI_SETWHEELSCROLLLINES | SPI_SETWHEELSCROLLCHARS
+        ) {
+            self.mouse_wheel_settings.update();
         }
-    }
-
-    fn update_mouse_wheel_settings(&self) {
-        self.mouse_wheel_settings.update();
     }
 }
 
 impl MouseWheelSettings {
     fn update(&self) {
-        self.update_wheel_scroll_chars();
-        self.update_wheel_scroll_lines();
-    }
-
-    fn update_wheel_scroll_chars(&self) {
-        let mut value = c_uint::default();
-        let result = unsafe {
-            SystemParametersInfoW(
-                SPI_GETWHEELSCROLLCHARS,
-                0,
-                Some((&mut value) as *mut c_uint as *mut c_void),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
-            )
-        };
-
-        let value = WheelScrollAmount::from_system_parameter(value);
-        if result.log_err() != None && self.wheel_scroll_chars.get() != value {
-            self.wheel_scroll_chars.set(value);
-        }
-    }
-
-    fn update_wheel_scroll_lines(&self) {
-        let mut value = c_uint::default();
-        let result = unsafe {
-            SystemParametersInfoW(
-                SPI_GETWHEELSCROLLLINES,
-                0,
-                Some((&mut value) as *mut c_uint as *mut c_void),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
-            )
-        };
-
-        let value = WheelScrollAmount::from_system_parameter(value);
-        if result.log_err() != None && self.wheel_scroll_lines.get() != value {
-            self.wheel_scroll_lines.set(value);
+        for (action, setting) in [
+            (SPI_GETWHEELSCROLLCHARS, &self.wheel_scroll_chars),
+            (SPI_GETWHEELSCROLLLINES, &self.wheel_scroll_lines),
+        ] {
+            let mut value = c_uint::default();
+            // SAFETY: Both actions write one UINT to the supplied buffer during the call.
+            let result = unsafe {
+                SystemParametersInfoW(
+                    action,
+                    0,
+                    Some((&mut value) as *mut c_uint as *mut c_void),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+                )
+            };
+            if result.log_err().is_some() {
+                setting.set(WheelScrollAmount::from_system_parameter(value));
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::WheelScrollAmount;
+    use super::*;
+
+    #[test]
+    fn wheel_setting_changes_refresh_both_axes() {
+        let settings = WindowsSystemSettings::new();
+        let wheel = &settings.mouse_wheel_settings;
+        let stale = WheelScrollAmount::Units(u32::MAX);
+        for action in [SPI_SETWHEELSCROLLCHARS, SPI_SETWHEELSCROLLLINES] {
+            wheel.wheel_scroll_chars.set(stale);
+            wheel.wheel_scroll_lines.set(stale);
+            settings.update(action.0 as usize);
+            assert_ne!(wheel.wheel_scroll_chars.get(), stale);
+            assert_ne!(wheel.wheel_scroll_lines.get(), stale);
+        }
+    }
 
     #[test]
     fn page_scroll_parameter_is_not_a_unit_count() {
