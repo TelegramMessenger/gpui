@@ -8,9 +8,11 @@ use gpui::{Bounds, ContentMask, ScaledPixels, Scene};
 use gpui::{FrameDamage, FrameTarget, PaintedFrame};
 use smallvec::SmallVec;
 
+#[cfg(test)]
+use crate::frame::Painter;
 use crate::{
     Canvas, CpuAtlas,
-    frame::{Batches, Frame, Painter, Plan},
+    frame::{Batches, Frame, Plan, Workers},
 };
 
 /// Draws scenes on the processor.
@@ -25,8 +27,8 @@ pub struct CpuRenderer {
     #[cfg(gpui_frame_damage)]
     shown: Option<PaintedFrame>,
     is_bgr: bool,
-    /// The first one draws on the thread of the caller, the others help it with large frames.
-    painters: Vec<Painter>,
+    /// Keeps the caller's painter and reusable helper threads for large frames.
+    workers: Workers,
     /// The pixels under the scene.
     pub(crate) background: u32,
     #[cfg(gpui_custom_passes)]
@@ -142,9 +144,6 @@ impl CpuRenderer {
         if !scene.customs.is_empty() && !std::mem::replace(&mut self.skipped_custom_passes, true) {
             log::warn!("custom passes need a GPU, so they are not drawn");
         }
-        if self.painters.len() < plan.threads {
-            self.painters.resize_with(plan.threads, Painter::default);
-        }
         self.atlas.with_tiles(|tiles| {
             let frame = Frame {
                 batches: Batches::new(scene),
@@ -153,7 +152,7 @@ impl CpuRenderer {
                 background: self.background,
                 is_bgr: self.is_bgr,
             };
-            frame.draw(&mut self.painters[..plan.threads], canvas, plan.rows);
+            frame.draw(&mut self.workers, plan.threads, canvas, plan.rows);
         });
     }
 }
@@ -340,7 +339,7 @@ mod tests {
             let scene = scene([quad(square(0.0, 0.0, width as f32), gpui::blue())]);
             renderer.forget();
             let regions = renderer.draw(&scene, Canvas::new(&mut pixels, width, height), 1);
-            assert_eq!(renderer.painters.len(), Plan::new(&regions).threads);
+            assert_eq!(renderer.workers.len(), Plan::new(&regions).threads);
             assert!(pixels.iter().all(|pixel| *pixel == 0xff00_00ff));
         }
     }

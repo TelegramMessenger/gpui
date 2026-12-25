@@ -1,11 +1,14 @@
 //! Draws frames in bands of rows, large ones on several threads.
 //!
-//! These are scoped threads because a band borrows the scene, the atlas and the memory of the
-//! window. Tasks of GPUI's background executor have to own their data.
+//! Persistent worker threads keep each thread's painter caches warm and avoid spawning OS threads
+//! on every large frame while still borrowing the scene, atlas, and window canvas for the duration
+//! of a single `draw` call.
 
 use std::{
+    any::Any,
     ops::Range,
-    sync::{LazyLock, Mutex, PoisonError},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    sync::{Arc, Condvar, LazyLock, Mutex, PoisonError},
     thread,
 };
 
@@ -96,11 +99,17 @@ pub(crate) struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    /// Draws on a thread for each of `painters`, the first of which is this one, until all rows
-    /// are done.
-    pub(crate) fn draw(&self, painters: &mut [Painter], canvas: Canvas<'_>, rows: usize) {
+    /// Draws on up to `threads` threads using `workers`, the first of which is this one, until all
+    /// rows are done.
+    pub(crate) fn draw(
+        &self,
+        workers: &mut Workers,
+        threads: usize,
+        canvas: Canvas<'_>,
+        rows: usize,
+    ) {
         let bands = Mutex::new(canvas.split(rows));
-        at_once(painters, |painter| {
+        workers.run(threads, |painter| {
             let next = || bands.lock().unwrap_or_else(PoisonError::into_inner).next();
             while let Some(mut band) = next() {
                 painter.draw(self, &mut band);
@@ -109,23 +118,177 @@ impl Frame<'_> {
     }
 }
 
-/// Calls `work` for each of `workers` at the same time, for the first one on this thread. Returns
-/// when all are done, and panics if one of them did.
-fn at_once<T: Send>(workers: &mut [T], work: impl Fn(&mut T) + Sync) {
-    let Some((own, others)) = workers.split_first_mut() else {
-        return;
-    };
-    let work = &work;
-    thread::scope(|scope| {
-        for worker in others {
-            let thread = thread::Builder::new().name("CpuRenderer".into());
-            // If a thread can't be started, the others draw its bands.
-            if thread.spawn_scoped(scope, move || work(worker)).is_err() {
-                break;
-            }
+#[derive(Clone, Copy)]
+struct Job {
+    data: *const (),
+    run: unsafe fn(*const (), &mut Painter),
+}
+
+// SAFETY: `Job` carries a pointer to a `Sync` closure that remains alive on the caller's stack
+// until every helper thread has finished the current generation.
+unsafe impl Send for Job {}
+
+#[derive(Default)]
+struct Shared {
+    generation: u64,
+    active: usize,
+    remaining: usize,
+    job: Option<Job>,
+    shutdown: bool,
+    panicked: Option<Box<dyn Any + Send + 'static>>,
+}
+
+/// Keeps the caller's painter and a reusable pool of helper threads for large frames.
+#[derive(Default)]
+pub(crate) struct Workers {
+    own: Painter,
+    shared: Option<Arc<(Mutex<Shared>, Condvar)>>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl Workers {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        1 + self.handles.len()
+    }
+
+    fn ensure(&mut self, threads: usize) {
+        let needed = threads.saturating_sub(1);
+        if self.handles.len() >= needed {
+            return;
         }
-        work(own);
-    });
+        let shared = self
+            .shared
+            .get_or_insert_with(|| Arc::new((Mutex::new(Shared::default()), Condvar::new())));
+        for id in self.handles.len()..needed {
+            let shared = Arc::clone(shared);
+            let builder = thread::Builder::new().name("CpuRenderer".into());
+            let Ok(handle) = builder.spawn(move || worker_loop(id, shared)) else {
+                break;
+            };
+            self.handles.push(handle);
+        }
+    }
+
+    /// Runs `work` on up to `threads` threads at once, always including the caller thread. Returns
+    /// when all participating threads are done, re-raising any panic from a helper thread.
+    pub(crate) fn run<F: Fn(&mut Painter) + Sync>(&mut self, threads: usize, work: F) {
+        if threads <= 1 {
+            work(&mut self.own);
+            return;
+        }
+        self.ensure(threads);
+        let helpers = (threads - 1).min(self.handles.len());
+        if helpers == 0 {
+            work(&mut self.own);
+            return;
+        }
+        unsafe fn invoke<F: Fn(&mut Painter) + Sync>(data: *const (), painter: &mut Painter) {
+            // SAFETY: `data` points to `work` on the caller's stack, which outlives this call.
+            let work = unsafe { &*data.cast::<F>() };
+            work(painter);
+        }
+        let shared = self.shared.as_ref().expect("helpers require shared state");
+        {
+            let (lock, condvar) = &**shared;
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.job = Some(Job {
+                data: (&work as *const F).cast(),
+                run: invoke::<F>,
+            });
+            state.active = helpers;
+            state.remaining = helpers;
+            state.panicked = None;
+            state.generation = state.generation.wrapping_add(1);
+            condvar.notify_all();
+        }
+        let guard = FinishGuard {
+            shared: Some(Arc::clone(shared)),
+        };
+        work(&mut self.own);
+        if let Some(payload) = guard.wait() {
+            resume_unwind(payload);
+        }
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            let (lock, condvar) = &*shared;
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.shutdown = true;
+            condvar.notify_all();
+            drop(state);
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct FinishGuard {
+    shared: Option<Arc<(Mutex<Shared>, Condvar)>>,
+}
+
+impl FinishGuard {
+    fn wait(mut self) -> Option<Box<dyn Any + Send + 'static>> {
+        let shared = self.shared.take()?;
+        wait_for_helpers(&shared)
+    }
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            let _ = wait_for_helpers(&shared);
+        }
+    }
+}
+
+fn wait_for_helpers(shared: &(Mutex<Shared>, Condvar)) -> Option<Box<dyn Any + Send + 'static>> {
+    let (lock, condvar) = shared;
+    let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    while state.remaining > 0 {
+        state = condvar.wait(state).unwrap_or_else(PoisonError::into_inner);
+    }
+    state.job = None;
+    state.panicked.take()
+}
+
+fn worker_loop(id: usize, shared: Arc<(Mutex<Shared>, Condvar)>) {
+    let mut painter = Painter::default();
+    let mut seen = 0u64;
+    let (lock, condvar) = &*shared;
+    loop {
+        let job = {
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                if state.generation != seen && id < state.active {
+                    seen = state.generation;
+                    break state.job.expect("active generation has a job");
+                }
+                state = condvar.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        // SAFETY: `Workers::run` keeps the closure alive until `remaining` reaches 0.
+        let result = catch_unwind(AssertUnwindSafe(|| unsafe {
+            (job.run)(job.data, &mut painter)
+        }));
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(payload) = result
+            && state.panicked.is_none()
+        {
+            state.panicked = Some(payload);
+        }
+        state.remaining -= 1;
+        if state.remaining == 0 {
+            condvar.notify_all();
+        }
+    }
 }
 
 /// The primitives of a scene in the order they are drawn, without those that need a GPU.
@@ -536,13 +699,23 @@ mod tests {
 
     #[test]
     fn every_worker_has_a_thread_of_its_own() {
-        let mut threads = [None; 3];
-        at_once(&mut threads, |thread| {
-            *thread = Some(thread::current().id())
+        let mut workers = Workers::default();
+        let first = Mutex::new(Vec::new());
+        workers.run(3, |_| {
+            first.lock().unwrap().push(thread::current().id());
         });
-        assert_eq!(threads[0], Some(thread::current().id()));
-        assert!(threads.iter().all(Option::is_some));
-        assert_eq!(HashSet::from(threads).len(), 3);
+        let first_ids = first.into_inner().unwrap();
+        assert_eq!(first_ids.len(), 3);
+        assert!(first_ids.contains(&thread::current().id()));
+        let first_set: HashSet<_> = first_ids.into_iter().collect();
+        assert_eq!(first_set.len(), 3);
+
+        let second = Mutex::new(Vec::new());
+        workers.run(3, |_| {
+            second.lock().unwrap().push(thread::current().id());
+        });
+        let second_set: HashSet<_> = second.into_inner().unwrap().into_iter().collect();
+        assert_eq!(second_set, first_set);
     }
 
     #[test]
