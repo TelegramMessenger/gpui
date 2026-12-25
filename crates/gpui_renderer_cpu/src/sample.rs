@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use smallvec::SmallVec;
+
 use crate::blend::Channels;
 
 /// What a texture is made of.
@@ -23,6 +25,17 @@ pub(crate) trait Texel: Default + bytemuck::Pod {
         for ((texel, above), below) in row.iter_mut().zip(above).zip(below) {
             *texel = above.mix(*below, weight);
         }
+    }
+
+    /// Mixes two source rows horizontally and averages them vertically when the column layout
+    /// supports a fused 2x2 pass.
+    fn mix_two_rows_half(
+        _row: &mut [Self],
+        _above: &[Self],
+        _below: &[Self],
+        _columns: &Columns,
+    ) -> bool {
+        false
     }
 
     /// Mixes two neighbors above two others, with the same weight for all of them.
@@ -159,6 +172,49 @@ impl Texel for u32 {
                 }
                 return;
             }
+            PairLayout::Exact { stride, exceptions } => {
+                if let Some((start, step)) = *stride {
+                    let start = start as usize;
+                    let step = step as usize;
+                    if !row.is_empty() && start + (row.len() - 1) * step < texels.len() {
+                        if step == 3 {
+                            let (chunks, rest) = texels[start..].as_chunks::<3>();
+                            for (pixel, &[texel, _, _]) in row.iter_mut().zip(chunks) {
+                                *pixel = texel;
+                            }
+                            if chunks.len() < row.len() {
+                                row[chunks.len()] = rest[0];
+                            }
+                        } else {
+                            for (pixel, chunk) in row.iter_mut().zip(texels[start..].chunks(step)) {
+                                *pixel = chunk[0];
+                            }
+                        }
+                        for &(index, weight) in exceptions {
+                            let index = index as usize;
+                            if let Some(pixel) = row.get_mut(index) {
+                                let [a, b] = pair(texels, columns.first[index]);
+                                *pixel = a.mix(b, weight);
+                            }
+                        }
+                        return;
+                    }
+                } else if texels.len() > 1 && (columns.max_first as usize) < texels.len() - 1 {
+                    for ((pixel, &first), weight) in
+                        row.iter_mut().zip(&columns.first).zip(&columns.weights)
+                    {
+                        *pixel = texels[first as usize + usize::from(weight[0] == 256)];
+                    }
+                    for &(index, weight) in exceptions {
+                        let index = index as usize;
+                        if let Some(pixel) = row.get_mut(index) {
+                            let [a, b] = pair(texels, columns.first[index]);
+                            *pixel = a.mix(b, weight);
+                        }
+                    }
+                    return;
+                }
+            }
             PairLayout::Overlapping | PairLayout::Scattered => {}
         }
 
@@ -206,6 +262,42 @@ impl Texel for u32 {
         } else {
             mix_rows_le127(row, below, above, (256 - weight) as i16);
         }
+    }
+
+    fn mix_two_rows_half(
+        row: &mut [Self],
+        above: &[Self],
+        below: &[Self],
+        columns: &Columns,
+    ) -> bool {
+        let PairLayout::Disjoint {
+            exceptions: Some(exceptions),
+        } = &columns.layout
+        else {
+            return false;
+        };
+        let start = columns.first[0] as usize;
+        let upper = above[start..].as_chunks::<2>().0;
+        let lower = below[start..].as_chunks::<2>().0;
+        if upper.len() < row.len() || lower.len() < row.len() {
+            return false;
+        }
+        for ((pixel, &[a0, a1]), &[b0, b1]) in row.iter_mut().zip(upper).zip(lower) {
+            let top = (a0 | a1) - (((a0 ^ a1) >> 1) & 0x7f7f_7f7f);
+            let bot = (b0 | b1) - (((b0 ^ b1) >> 1) & 0x7f7f_7f7f);
+            *pixel = (top | bot) - (((top ^ bot) >> 1) & 0x7f7f_7f7f);
+        }
+        for &(index, weight) in exceptions {
+            let index = index as usize;
+            if let (Some(pixel), Some(&[a0, a1]), Some(&[b0, b1])) =
+                (row.get_mut(index), upper.get(index), lower.get(index))
+            {
+                let top = a0.mix(a1, weight);
+                let bot = b0.mix(b1, weight);
+                *pixel = (top | bot) - (((top ^ bot) >> 1) & 0x7f7f_7f7f);
+            }
+        }
+        true
     }
 }
 
@@ -325,6 +417,15 @@ enum PairLayout {
         /// Positions whose weight is not 128, when at most one eighth of the row differs.
         exceptions: Option<Vec<(u32, u16)>>,
     },
+    /// Almost every column picks one texel verbatim (`weight == 0` or `256`), as in odd integer
+    /// downscales such as 3:1 or 5:1.
+    Exact {
+        /// `(start, step)` when exact columns follow `start + step * i`, or `None` to gather by
+        /// column index.
+        stride: Option<(u32, u32)>,
+        /// Positions whose weight is neither 0 nor 256, when at most one eighth of the row differs.
+        exceptions: SmallVec<[(u32, u16); 16]>,
+    },
     Scattered,
 }
 
@@ -369,6 +470,46 @@ impl Columns {
             }
             PairLayout::Disjoint {
                 exceptions: sparse.then_some(exceptions),
+            }
+        } else if !first.is_empty() && width > 1 {
+            let mut exceptions = SmallVec::new();
+            let mut sparse = true;
+            for (index, weight) in weights.iter().enumerate() {
+                if weight[0] != 0 && weight[0] != 256 {
+                    exceptions.push((index as u32, weight[0]));
+                    if exceptions.len() * 8 > first.len() {
+                        sparse = false;
+                        break;
+                    }
+                }
+            }
+            if sparse {
+                let mut exact_iter = first
+                    .iter()
+                    .zip(&weights)
+                    .enumerate()
+                    .filter(|(_, (_, w))| w[0] == 0 || w[0] == 256)
+                    .map(|(i, (&f, w))| (i as u32, f + u32::from(w[0] == 256)));
+                let stride = match (exact_iter.next(), exact_iter.next()) {
+                    (Some((i0, idx0)), Some((i1, idx1)))
+                        if idx1 > idx0 && (idx1 - idx0).is_multiple_of(i1 - i0) =>
+                    {
+                        let step = (idx1 - idx0) / (i1 - i0);
+                        let start = idx0.checked_sub(i0 * step);
+                        start
+                            .filter(|&start| {
+                                step >= 2
+                                    && exact_iter.all(|(i, idx)| idx == start + i * step)
+                                    && (start as usize) + (first.len() - 1) * (step as usize)
+                                        < width
+                            })
+                            .map(|start| (start, step))
+                    }
+                    _ => None,
+                };
+                PairLayout::Exact { stride, exceptions }
+            } else {
+                PairLayout::Scattered
             }
         } else {
             PairLayout::Scattered
@@ -512,6 +653,40 @@ impl<T: Texel> Scaler<T> {
 
     pub(crate) fn sample_row(&mut self, tile: &Tile<'_, T>, y: Position, row: &mut [T]) {
         let [above, below] = &mut self.rows;
+        if y.weight == 0 || y.first == y.second {
+            if above.number == Some(y.first) {
+                row.copy_from_slice(&above.texels[..row.len()]);
+                return;
+            }
+            if below.number == Some(y.first) {
+                std::mem::swap(above, below);
+                row.copy_from_slice(&above.texels[..row.len()]);
+                return;
+            }
+            if above.number.is_some_and(|n| y.first > n + 1) {
+                T::mix_columns(row, tile.row(y.first as usize), &self.columns);
+                return;
+            }
+            above.number = Some(y.first);
+            above.texels.resize(row.len(), T::default());
+            T::mix_columns(&mut above.texels, tile.row(y.first as usize), &self.columns);
+            row.copy_from_slice(&above.texels[..row.len()]);
+            return;
+        }
+        if y.weight == 128
+            && above.number != Some(y.first)
+            && below.number != Some(y.first)
+            && above.number != Some(y.second)
+            && below.number != Some(y.second)
+            && T::mix_two_rows_half(
+                row,
+                tile.row(y.first as usize),
+                tile.row(y.second as usize),
+                &self.columns,
+            )
+        {
+            return;
+        }
         if below.number == Some(y.first) {
             std::mem::swap(above, below);
         }
@@ -519,10 +694,6 @@ impl<T: Texel> Scaler<T> {
             above.number = Some(y.first);
             above.texels.resize(row.len(), T::default());
             T::mix_columns(&mut above.texels, tile.row(y.first as usize), &self.columns);
-        }
-        if y.weight == 0 || y.first == y.second {
-            row.copy_from_slice(&above.texels[..row.len()]);
-            return;
         }
         if below.number != Some(y.second) {
             below.number = Some(y.second);
@@ -850,5 +1021,56 @@ mod tests {
         let mut single_row = [0u32; 3];
         u32::mix_columns(&mut single_row, &[0x1122_3344], &single);
         assert_eq!(single_row, [0x1122_3344; 3]);
+    }
+
+    #[test]
+    fn exact_strided_and_fused_halving_scaler_match_reference() {
+        for (src_w, src_h, dst_w, dst_h) in [
+            (1920usize, 1080usize, 640usize, 360usize),
+            (1280, 720, 640, 360),
+            (1920, 1080, 384, 216),
+            (63, 21, 21, 7),
+        ] {
+            let texels: Vec<u32> = (0..src_w * src_h)
+                .map(|i| {
+                    (i as u32)
+                        .wrapping_mul(0x2916_fa83)
+                        .wrapping_add(0x1357_9bdf)
+                })
+                .collect();
+            let tile = Tile {
+                texels: &texels,
+                stride: src_w,
+                width: src_w,
+                height: src_h,
+                is_padded: false,
+            };
+            let cols = Position::along(0..dst_w as i32, 0.0, dst_w as f32, src_w);
+            let mut scaler = Scaler::new(cols, src_w);
+            if src_w == dst_w * 3 || src_w == dst_w * 5 {
+                assert!(matches!(
+                    scaler.columns.layout,
+                    PairLayout::Exact {
+                        stride: Some((_, step)),
+                        ..
+                    } if step as usize == src_w / dst_w
+                ));
+            }
+            let mut row = vec![0u32; dst_w];
+            for (dy, y_pos) in
+                Position::along(0..dst_h as i32, 0.0, dst_h as f32, src_h).enumerate()
+            {
+                scaler.sample_row(&tile, y_pos, &mut row);
+                for (dx, x_pos) in
+                    Position::along(0..dst_w as i32, 0.0, dst_w as f32, src_w).enumerate()
+                {
+                    assert_eq!(
+                        row[dx],
+                        tile.sample(x_pos, y_pos),
+                        "{src_w}x{src_h}->{dst_w}x{dst_h} at ({dx}, {dy})"
+                    );
+                }
+            }
+        }
     }
 }
