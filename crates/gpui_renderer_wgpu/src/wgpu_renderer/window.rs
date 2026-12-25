@@ -3,7 +3,7 @@ use std::{rc::Rc, sync::Arc, time::Instant};
 use gpui::{DevicePixels, GpuSpecs, Scene, Size};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
-use super::{SurfaceRenderer, WgpuRendererCore};
+use super::{RendererState, SurfaceRenderer, WgpuRendererCore};
 use crate::{
     CompositorGpuHint, DeviceErrorState, GpuContext, WgpuAtlas, WgpuContext, WgpuSurfaceConfig,
 };
@@ -13,6 +13,8 @@ use crate::{
 pub struct WindowRenderer {
     state: State,
     transparent: bool,
+    /// Whether [`Self::restore_surface`] failed the last time, which each frame tries again.
+    restore_failed: bool,
 }
 
 enum State {
@@ -195,6 +197,7 @@ impl WindowRenderer {
         {
             return Ok(Self {
                 transparent,
+                restore_failed: false,
                 state: State::Deferred(Deferred {
                     errors: lost.errors().clone(),
                     context: context.clone(),
@@ -208,6 +211,7 @@ impl WindowRenderer {
         }
         create(context, config).map(|renderer| Self {
             transparent,
+            restore_failed: false,
             state: State::Ready(renderer),
         })
     }
@@ -393,6 +397,39 @@ impl WindowRenderer {
         if let Some(renderer) = self.ready_mut() {
             renderer.unconfigure_surface();
         }
+    }
+
+    /// Lets the window draw again after [`Self::unconfigure_surface`]. Returns whether it can.
+    pub fn restore_surface<W: HasWindowHandle>(&mut self, window: &W) -> bool {
+        let restored = self.try_restore_surface(window);
+        if let Err(error) = &restored
+            && !self.restore_failed
+        {
+            log::error!("Failed to show a window again: {error:#}");
+        }
+        self.restore_failed = restored.is_err();
+        !self.restore_failed
+    }
+
+    fn try_restore_surface<W: HasWindowHandle>(&mut self, window: &W) -> anyhow::Result<()> {
+        let Some(renderer) = self.ready_mut() else {
+            return Ok(());
+        };
+        if !matches!(renderer.state, RendererState::Unconfigured { .. }) {
+            return Ok(());
+        }
+        let instance = renderer
+            .context
+            .as_ref()
+            .and_then(|context| Some(context.borrow().as_ref()?.instance.clone()))
+            .ok_or_else(|| anyhow::anyhow!("missing window context"))?;
+        let config = WgpuSurfaceConfig {
+            size: renderer.drawn_size,
+            transparent: renderer.transparent,
+            // Keeps the one that the window has.
+            preferred_present_mode: None,
+        };
+        renderer.replace_surface(window, config, &instance)
     }
 
     pub fn replace_surface<W: HasWindowHandle>(

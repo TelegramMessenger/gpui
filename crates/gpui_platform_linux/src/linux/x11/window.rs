@@ -13,7 +13,7 @@ use gpui::{
     AnyWindowHandle, BackdropEffect, Bounds, Decorations, DevicePixels, DisplayId, EffectBuild,
     EffectState, FileDropEvent, ForegroundExecutor, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size, Tiling,
+    PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size, Task, Tiling,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
     WindowParams, WindowVisibility, popup::PopupNotSupportedError, px,
 };
@@ -42,6 +42,7 @@ use std::{
     num::NonZeroU32,
     ptr::NonNull,
     rc::Rc,
+    time::Duration,
 };
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, cpu_surface::X11CpuSurface};
@@ -531,6 +532,10 @@ fn a_fullscreen_window_is_not_zoomed() {
     assert_eq!(state.zoom_action().map(|action| action as u32), None);
 }
 
+/// How long a window that nobody sees keeps the buffers that show it. Making new ones can take
+/// tens of milliseconds, which a user who switches between windows shouldn't notice.
+const HIDDEN_WINDOW_KEEPS_BUFFERS: Duration = Duration::from_secs(30);
+
 pub(crate) struct X11WindowState {
     title: String,
     parent: Option<X11WindowStatePtr>,
@@ -572,6 +577,8 @@ pub(crate) struct X11WindowState {
     wm_state: WmState,
     /// Last visibility reported by the client's `WindowRef`.
     visibility: WindowVisibility,
+    /// Runs until a window that was hidden gives back its buffers.
+    buffer_release: Option<Task<()>>,
     /// Mirrors `WindowRef::is_mapped` so `set_bounds` only sends EWMH
     /// `_NET_MOVERESIZE_WINDOW` messages while the window manager manages it.
     is_mapped: bool,
@@ -616,6 +623,13 @@ impl X11WindowState {
         // What an app draws for client decorations includes shadows and round corners.
         self.decorations == WindowDecorations::Client
             || self.background_appearance != WindowBackgroundAppearance::Opaque
+    }
+
+    fn release_buffers(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_buffers();
+            self.redraw_requested = true;
+        }
     }
 
     fn update_transparency(&mut self) {
@@ -1261,6 +1275,7 @@ impl X11WindowState {
                 wm_state: WmState::default(),
                 // The window is not mapped until the client sees `MapNotify`.
                 visibility: WindowVisibility::Hidden,
+                buffer_release: None,
                 is_mapped: false,
                 focused: false,
                 hidden_until_activated: !params.show,
@@ -1353,6 +1368,7 @@ impl Drop for X11Window {
         // The renderer's GPU objects use the X connection, and a display mode switch closes the
         // connection once no window is left in the client's window map, so both go now.
         state.renderer.take();
+        state.buffer_release = None;
         // The window can be dropped during the frame that its window manager waits for.
         state.sync_counter_after_frame.take();
 
@@ -1492,6 +1508,8 @@ impl X11Window {
         if let Some(parent) = &ptr.state.borrow().parent {
             parent.add_child(x_window);
         }
+        // Nobody sees the window until it is mapped, which can be much later.
+        ptr.release_buffers_after(HIDDEN_WINDOW_KEEPS_BUFFERS, &mut ptr.state.borrow_mut());
 
         Ok(Self(ptr))
     }
@@ -2356,13 +2374,40 @@ impl X11WindowStatePtr {
         self.state.borrow().wm_state.hidden
     }
 
+    fn keep_buffers_while(&self, visibility: WindowVisibility, state: &mut X11WindowState) {
+        if visibility.is_visible() {
+            state.buffer_release = None;
+        } else {
+            self.release_buffers_after(HIDDEN_WINDOW_KEEPS_BUFFERS, state);
+        }
+    }
+
+    fn release_buffers_after(&self, delay: Duration, state: &mut X11WindowState) {
+        let window = self.clone();
+        let delay = state.executor.background_executor().timer(delay);
+        state.buffer_release = Some(state.executor.spawn(async move {
+            delay.await;
+            window.state.borrow_mut().release_buffers();
+            // An idle window sends nothing else, and the server frees nothing before it is told.
+            for connection in [&window.renderer_xcb, &window.xcb] {
+                connection
+                    .flush()
+                    .map_err(handle_connection_error)
+                    .log_err();
+            }
+        }));
+    }
+
     pub(crate) fn set_visibility(&self, visibility: WindowVisibility) {
         if std::mem::replace(&mut self.state.borrow_mut().visibility, visibility) == visibility {
             return;
         }
+        let mut state = self.state.borrow_mut();
         if !visibility.is_visible() {
-            self.answer_sync_request(&mut self.state.borrow_mut());
+            self.answer_sync_request(&mut state);
         }
+        self.keep_buffers_while(visibility, &mut state);
+        drop(state);
         let callback = self.callbacks.borrow_mut().visibility_change.take();
         if let Some(mut fun) = callback {
             fun(visibility);
@@ -3038,15 +3083,16 @@ impl PlatformWindow for X11Window {
             return gpui::DrawOutcome::Presented;
         };
 
+        let raw_window = RawWindow {
+            connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
+                &*self.0.renderer_xcb,
+            ) as *mut _,
+            screen_id: inner.x_screen_index,
+            window_id: self.0.x_window,
+            visual_id: inner.visual_id,
+        };
+
         if renderer.device_lost() {
-            let raw_window = RawWindow {
-                connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                    &*self.0.renderer_xcb,
-                ) as *mut _,
-                screen_id: inner.x_screen_index,
-                window_id: self.0.x_window,
-                visual_id: inner.visual_id,
-            };
             if let Err(error) = renderer.recover(&raw_window) {
                 crate::linux::gpu_recovery::GpuRecovery::log_attempt_error(&error);
                 inner.redraw_requested = false;
@@ -3059,13 +3105,14 @@ impl PlatformWindow for X11Window {
             return gpui::DrawOutcome::Presented;
         }
 
-        let presented = renderer.draw(scene);
+        let presented = renderer.draw_restored(&raw_window, scene);
 
         if renderer.needs_redraw() {
             inner.redraw_requested = true;
             self.0.schedule_frame();
         }
         if presented {
+            self.0.keep_buffers_while(inner.visibility, inner);
             gpui::DrawOutcome::Presented
         } else {
             // The surface refused the frame, so the next refresh has to present it again.
@@ -3428,17 +3475,30 @@ mod tests {
     fn x11_window_with(
         change: impl FnOnce(&mut WindowParams),
     ) -> (Rc<dyn PlatformWindow>, X11WindowStatePtr) {
+        let (_, _, window, state) = x11_window_in_loop(change);
+        (window, state)
+    }
+
+    /// Also returns the event loop, which runs the window's tasks and handles events for as long
+    /// as the connection exists.
+    fn x11_window_in_loop(
+        change: impl FnOnce(&mut WindowParams),
+    ) -> (
+        calloop::EventLoop<'static, ()>,
+        crate::linux::X11Connection,
+        Rc<dyn PlatformWindow>,
+        X11WindowStatePtr,
+    ) {
         use crate::linux::{LinuxCommon, X11Connection};
         use gpui::{Empty, GraphicalEnvironment, WindowHandle};
 
         let event_loop = calloop::EventLoop::try_new().unwrap();
-        let (common, _main, _power) = LinuxCommon::new(event_loop.get_signal());
-        let client = X11Connection::attach(
-            event_loop.handle(),
-            Rc::new(RefCell::new(common)),
-            &GraphicalEnvironment::detect(),
-        )
-        .unwrap();
+        let (common, main, power) = LinuxCommon::new(event_loop.get_signal());
+        let common = Rc::new(RefCell::new(common));
+        LinuxCommon::register_sources(&common, &event_loop.handle(), main, power).unwrap();
+        let client =
+            X11Connection::attach(event_loop.handle(), common, &GraphicalEnvironment::detect())
+                .unwrap();
         let mut params = WindowParams {
             window_bounds: WindowBounds::Windowed(Bounds::new(
                 Point::default(),
@@ -3465,7 +3525,7 @@ mod tests {
             panic!("expected an XCB window");
         };
         let state = client.get_window(raw.window.get()).unwrap();
-        (window, state)
+        (event_loop, client, window, state)
     }
 
     impl X11WindowStatePtr {
@@ -3490,6 +3550,88 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn isolated_display_a_hidden_window_gives_back_its_buffers() {
+        let (mut event_loop, _client, window, state) = x11_window_in_loop(|_| {});
+        let mut wait_until = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "nothing happened");
+                let timeout = Some(Duration::from_millis(1));
+                event_loop.dispatch(timeout, &mut ()).unwrap();
+            }
+        };
+        let waits = || state.state.borrow().buffer_release.is_some();
+        let scene = Scene::default();
+        let shows = || {
+            let state = state.state.borrow();
+            state.renderer.as_ref().unwrap().shows(&scene)
+        };
+        let draw = || {
+            let drawn = (0..5).any(|_| matches!(window.draw(&scene), gpui::DrawOutcome::Presented));
+            assert!(drawn && shows());
+        };
+        let segment = || {
+            let mut state = state.state.borrow_mut();
+            state.renderer.as_mut()?.cpu_surface()?.segment()
+        };
+        // An exposed part makes the processor's buffer stale, but it's still there.
+        let has_buffers = || segment().is_some() || shows();
+        let (other, _) = XCBConnection::connect(None).unwrap();
+        let screen = &other.setup().roots[0];
+        let (root, depth) = (screen.root, screen.root_depth);
+        let context = other.generate_id().unwrap();
+        other
+            .create_gc(context, root, &xproto::CreateGCAux::new())
+            .unwrap();
+        // The server draws from the memory of a window for as long as it knows the memory.
+        let server_has = |segment| {
+            let format = xproto::ImageFormat::Z_PIXMAP.into();
+            x11rb::protocol::shm::put_image(
+                &other, root, context, 1, 1, 0, 0, 1, 1, 0, 0, depth, format, false, segment, 0,
+            )
+            .unwrap()
+            .check()
+            .is_ok()
+        };
+
+        assert!(waits(), "the window was never shown");
+        for _ in 0..2 {
+            state.xcb.map_window(state.x_window).unwrap();
+            state.xcb.flush().unwrap();
+            wait_until(&|| window.visibility().is_visible());
+            assert!(!waits());
+            draw();
+            assert!(!waits());
+            let shown = segment();
+            assert!(shown.is_none_or(server_has));
+
+            state.xcb.unmap_window(state.x_window).unwrap();
+            state.xcb.flush().unwrap();
+            wait_until(&|| !window.visibility().is_visible());
+            assert!(waits() && has_buffers(), "the window was only just hidden");
+            state.state.borrow_mut().redraw_requested = false;
+            state.release_buffers_after(Duration::ZERO, &mut state.state.borrow_mut());
+            wait_until(&|| !has_buffers());
+            assert!(state.state.borrow().redraw_requested);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while shown.is_some_and(server_has) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the server was not told"
+                );
+            }
+
+            // A frame of the hidden window makes buffers that have to go again.
+            state.state.borrow_mut().buffer_release = None;
+            draw();
+            assert!(waits());
+        }
+        drop(window);
+        assert!(!waits(), "the timer keeps a closed window");
     }
 
     #[test]

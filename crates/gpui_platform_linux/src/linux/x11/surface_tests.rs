@@ -2,7 +2,14 @@
 use gpui::{DevicePixels, Scene, Size, size};
 use gpui_renderer_wgpu::{GpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use raw_window_handle as rwh;
-use std::{io, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc};
+use std::{
+    io,
+    num::NonZeroU32,
+    ptr::NonNull,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use x11rb::{
     connection::Connection as _,
     protocol::xproto::{
@@ -63,7 +70,9 @@ impl TestWindow {
 
 impl rwh::HasWindowHandle for TestWindow {
     fn window_handle(&self) -> Result<rwh::WindowHandle<'_>, rwh::HandleError> {
-        let mut handle = rwh::XcbWindowHandle::new(NonZeroU32::new(self.id).unwrap());
+        let mut handle = rwh::XcbWindowHandle::new(
+            NonZeroU32::new(self.id).ok_or(rwh::HandleError::Unavailable)?,
+        );
         handle.visual_id = NonZeroU32::new(self.visual);
         // SAFETY: The connection that `self` holds keeps the window open.
         Ok(unsafe { rwh::WindowHandle::borrow_raw(handle.into()) })
@@ -202,4 +211,65 @@ fn isolated_display_draws_again_after_a_lost_surface() {
         presented = renderer.draw(&Scene::default());
     }
     assert!(presented);
+}
+
+#[test]
+#[ignore = "requires a private X server"]
+fn isolated_display_draws_again_after_a_surface_was_released() {
+    let context = GpuContext::default();
+    let window = TestWindow::open(32, 64);
+    let mut renderer = WgpuRenderer::new(context, &window, config(64, true), None).unwrap();
+    assert!(draw(&mut renderer));
+    let atlas = renderer.sprite_atlas().clone();
+    for (width, transparent, expected) in [(48, false, 0xff00_0000), (64, true, 0)] {
+        renderer.unconfigure_surface();
+        assert!(!draw(&mut renderer));
+        assert!(!renderer.shows(&Scene::default()));
+        renderer.update_drawable_size(surface_size(width));
+        renderer.update_transparency(transparent);
+
+        let gone = TestWindow {
+            id: 0,
+            ..window.clone()
+        };
+        assert!(!renderer.restore_surface(&gone));
+        assert!(!draw(&mut renderer));
+        for _ in 0..2 {
+            assert!(renderer.restore_surface(&window));
+            assert!(draw(&mut renderer));
+        }
+        assert_eq!(renderer.viewport_size(), surface_size(width));
+        assert!(Rc::ptr_eq(renderer.sprite_atlas(), &atlas));
+        assert_eq!(window.first_pixel(), expected);
+    }
+}
+
+#[test]
+#[ignore = "requires a private X server"]
+fn isolated_display_frees_the_memory_of_a_released_surface_without_another_frame() {
+    let context = GpuContext::default();
+    let window = TestWindow::open(24, 2000);
+    let mut renderer =
+        WgpuRenderer::new(context.clone(), &window, config(2000, false), None).unwrap();
+    assert!(draw(&mut renderer));
+    let device = context.borrow().as_ref().unwrap().device.clone();
+    let allocated = || {
+        device
+            .generate_allocator_report()
+            .unwrap()
+            .total_allocated_bytes
+    };
+    let shown = allocated();
+    renderer.unconfigure_surface();
+    // The depth texture has two bytes for each pixel.
+    let expected = shown - 2 * 2000 * 64;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while allocated() > expected {
+        assert!(
+            Instant::now() < deadline,
+            "{} of {shown} bytes left",
+            allocated()
+        );
+        std::thread::yield_now();
+    }
 }
