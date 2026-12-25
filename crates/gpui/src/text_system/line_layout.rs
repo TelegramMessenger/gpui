@@ -534,23 +534,48 @@ impl LineLayout {
     /// glyphs can't show. Marks from another font than the letter have indices of their own, so make
     /// them one cluster that starts with the letter, whose left edge is where the caret goes.
     fn find_lone_direction(&mut self, text: &str) {
-        let indices = || {
-            let glyphs = self.runs.iter().flat_map(|run| &run.glyphs);
-            glyphs.map(|glyph| glyph.index)
+        let start = if self.is_byte_ordered() {
+            let Some(first) = self.runs.iter().find_map(|run| run.glyphs.first()) else {
+                return;
+            };
+            let start = first.index;
+            let Some(tail) = text.get(start..) else {
+                return;
+            };
+            if !tail.starts_with(is_right_to_left_letter) {
+                return;
+            }
+            let len = tail.graphemes(true).next().map_or(0, str::len);
+            if self
+                .runs
+                .iter()
+                .rev()
+                .find_map(|run| run.glyphs.last())
+                .is_some_and(|last| last.index >= start + len)
+            {
+                return;
+            }
+            start
+        } else {
+            let indices = || {
+                let glyphs = self.runs.iter().flat_map(|run| &run.glyphs);
+                glyphs.map(|glyph| glyph.index)
+            };
+            let Some(start) = indices().min() else {
+                return;
+            };
+            let Some(tail) = text.get(start..) else {
+                return;
+            };
+            if !tail.starts_with(is_right_to_left_letter) {
+                return;
+            }
+            let len = tail.graphemes(true).next().map_or(0, str::len);
+            if indices().any(|index| index >= start + len) {
+                return;
+            }
+            start
         };
-        let Some(start) = indices().min() else {
-            return;
-        };
-        let Some(text) = text.get(start..) else {
-            return;
-        };
-        if !text.starts_with(is_right_to_left_letter) {
-            return;
-        }
-        let len = text.graphemes(true).next().map_or(0, str::len);
-        if indices().any(|index| index >= start + len) {
-            return;
-        }
         for run in &mut self.runs {
             run.glyphs.glyphs.sort_by_key(|glyph| glyph.index);
         }
@@ -1563,11 +1588,22 @@ impl LineLayout {
         }
     }
 
+    #[cfg(test)]
     fn wrap(
         &self,
         plan: &WrapPlan,
         wrap_width: Pixels,
         max_lines: Option<usize>,
+    ) -> SmallVec<[WrapBoundary; 1]> {
+        self.wrap_with_prefix(plan, wrap_width, max_lines, None)
+    }
+
+    fn wrap_with_prefix(
+        &self,
+        plan: &WrapPlan,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+        continued: Option<&ContinuedWrap>,
     ) -> SmallVec<[WrapBoundary; 1]> {
         if max_lines.is_some_and(|limit| limit <= 1) {
             return SmallVec::new();
@@ -1575,18 +1611,42 @@ impl LineLayout {
         if self.is_rtl() {
             return self.wrap_rtl(plan, wrap_width, max_lines);
         }
-        if let [run] = self.runs.as_slice() {
-            let glyphs = &run.glyphs;
-            if let Some(last) = glyphs.last()
-                && glyphs.position_order == GlyphPositionOrder::NonDecreasing
-                && wrap_width.0.is_finite()
-                && self.width.0.is_finite()
-                && self.width >= last.position.x
-            {
-                return self.wrap_monotonic_single_run(glyphs, plan, wrap_width, max_lines);
+        if wrap_width.0.is_finite() && self.width.0.is_finite() {
+            match self.runs.as_slice() {
+                [run] => {
+                    let glyphs = &run.glyphs;
+                    if let Some(last) = glyphs.last()
+                        && glyphs.position_order == GlyphPositionOrder::NonDecreasing
+                        && self.width >= last.position.x
+                    {
+                        return self.wrap_monotonic_single_run(
+                            glyphs, plan, wrap_width, max_lines, continued,
+                        );
+                    }
+                }
+                runs if runs.len() > 1 && self.is_monotonic_multi_run() => {
+                    return self.wrap_monotonic_multi_run(plan, wrap_width, max_lines, continued);
+                }
+                _ => {}
             }
         }
         self.wrap_linear(plan, wrap_width, max_lines)
+    }
+
+    fn is_monotonic_multi_run(&self) -> bool {
+        let mut prev_x = f32::NEG_INFINITY;
+        for run in &self.runs {
+            let Some(first) = run.glyphs.first() else {
+                return false;
+            };
+            if run.glyphs.position_order != GlyphPositionOrder::NonDecreasing
+                || first.position.x.0 < prev_x
+            {
+                return false;
+            }
+            prev_x = run.glyphs.last().unwrap().position.x.0;
+        }
+        prev_x <= self.width.0
     }
 
     fn wrap_rtl(
@@ -1649,18 +1709,71 @@ impl LineLayout {
         plan: &WrapPlan,
         wrap_width: Pixels,
         max_lines: Option<usize>,
+        continued: Option<&ContinuedWrap>,
     ) -> SmallVec<[WrapBoundary; 1]> {
-        let mut boundaries = SmallVec::new();
         let bitsets = plan.bitsets();
         let (preferred, continuation) = bitsets.slices();
+        match continuation {
+            Some(cont) => self.wrap_monotonic_single_run_inner::<true>(
+                glyphs, preferred, cont, wrap_width, max_lines, continued,
+            ),
+            None => self.wrap_monotonic_single_run_inner::<false>(
+                glyphs,
+                preferred,
+                &[],
+                wrap_width,
+                max_lines,
+                continued,
+            ),
+        }
+    }
+
+    fn wrap_monotonic_single_run_inner<const HAS_CONTINUATION: bool>(
+        &self,
+        glyphs: &[ShapedGlyph],
+        preferred: &[u64],
+        continuation: &[u64],
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+        continued: Option<&ContinuedWrap>,
+    ) -> SmallVec<[WrapBoundary; 1]> {
+        let mut boundaries: SmallVec<[WrapBoundary; 1]> = SmallVec::new();
         let len = glyphs.len();
         let mut row_start = 0usize;
         let mut start_x = Pixels::ZERO;
         let max_boundaries = max_lines.map_or(usize::MAX, |limit| limit - 1);
-        let mut search_from = match continuation {
-            Some(cont) => WrapPlan::next_non_continuation(cont, 1, len),
-            None => 1,
+        if let Some(continued) = continued
+            && wrap_width > Pixels::ZERO
+            && glyphs[0].position.x >= Pixels::ZERO
+            && continued.previous.wrap_width == Some(wrap_width)
+            && continued.max_lines == max_lines
+            && continued.previous.unwrapped_layout.runs.len() == 1
+            && continued.valid_before < len
+            && continued.previous.unwrapped_layout.runs[0].glyphs.len() > continued.valid_before
+        {
+            let splice = continued.valid_before;
+            let splice_x = glyphs[splice].position.x;
+            let prev_bounds = &continued.previous.wrap_boundaries;
+            if let Some(last_kept) = prev_bounds.iter().rposition(|b| {
+                b.glyph_ix < splice && splice_x - glyphs[b.glyph_ix].position.x > wrap_width
+            }) {
+                let keep = (last_kept + 1).min(max_boundaries);
+                boundaries.extend_from_slice(&prev_bounds[..keep]);
+                row_start = boundaries[keep - 1].glyph_ix;
+                start_x = glyphs[row_start].position.x;
+            }
+        }
+        let mut search_from = if HAS_CONTINUATION {
+            WrapPlan::next_non_continuation(continuation, row_start + 1, len)
+        } else {
+            row_start + 1
         };
+        if boundaries.is_empty() && wrap_width > Pixels::ZERO && self.width - start_x > wrap_width {
+            let estimated = ((self.width.0 - start_x.0) / wrap_width.0) as usize;
+            if estimated >= 4 {
+                boundaries.reserve(estimated.min(max_boundaries).min(len.saturating_sub(1)));
+            }
+        }
 
         #[inline(always)]
         fn push_boundary(
@@ -1683,23 +1796,41 @@ impl LineLayout {
             true
         }
 
-        while search_from < len && self.width - start_x > wrap_width {
-            let overflow_ix = match continuation {
-                Some(cont) => self.find_overflow_with_continuations(
+        let mut prev_row_len = 0usize;
+        while boundaries.len() < max_boundaries
+            && search_from < len
+            && self.width - start_x > wrap_width
+        {
+            let overflow_ix = if HAS_CONTINUATION {
+                Self::find_overflow_in_slice_with_continuations(
                     glyphs,
-                    cont,
+                    0,
+                    self.width,
+                    continuation,
                     search_from,
                     start_x,
                     wrap_width,
-                ),
-                None => {
-                    self.find_overflow_no_continuations(glyphs, search_from, start_x, wrap_width)
-                }
+                )
+            } else {
+                Self::find_overflow_in_slice_no_continuations(
+                    glyphs,
+                    self.width,
+                    search_from,
+                    start_x,
+                    wrap_width,
+                    prev_row_len,
+                )
             };
             if overflow_ix >= len {
                 break;
             }
+            prev_row_len = overflow_ix.saturating_sub(search_from);
 
+            let next_cluster = if HAS_CONTINUATION {
+                WrapPlan::next_non_continuation(continuation, overflow_ix + 1, len)
+            } else {
+                overflow_ix + 1
+            };
             let emergency_ix = match WrapPlan::last_preferred(preferred, row_start + 1, overflow_ix)
             {
                 Some(pref_ix) => {
@@ -1714,12 +1845,6 @@ impl LineLayout {
                         return boundaries;
                     }
                     if pref_ix < overflow_ix {
-                        let next_cluster = match continuation {
-                            Some(cont) => {
-                                WrapPlan::next_non_continuation(cont, overflow_ix + 1, len)
-                            }
-                            None => overflow_ix + 1,
-                        };
                         let end = if next_cluster < len {
                             glyphs[next_cluster].position.x
                         } else {
@@ -1746,75 +1871,423 @@ impl LineLayout {
                 return boundaries;
             }
 
-            search_from = match continuation {
-                Some(cont) => WrapPlan::next_non_continuation(cont, overflow_ix + 1, len),
-                None => overflow_ix + 1,
+            search_from = next_cluster;
+        }
+
+        boundaries
+    }
+
+    fn wrap_monotonic_multi_run(
+        &self,
+        plan: &WrapPlan,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+        continued: Option<&ContinuedWrap>,
+    ) -> SmallVec<[WrapBoundary; 1]> {
+        let bitsets = plan.bitsets();
+        let (preferred, continuation) = bitsets.slices();
+        match continuation {
+            Some(cont) => self.wrap_monotonic_multi_run_inner::<true>(
+                preferred, cont, wrap_width, max_lines, continued,
+            ),
+            None => self.wrap_monotonic_multi_run_inner::<false>(
+                preferred,
+                &[],
+                wrap_width,
+                max_lines,
+                continued,
+            ),
+        }
+    }
+
+    fn wrap_monotonic_multi_run_inner<const HAS_CONTINUATION: bool>(
+        &self,
+        preferred: &[u64],
+        continuation: &[u64],
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+        continued: Option<&ContinuedWrap>,
+    ) -> SmallVec<[WrapBoundary; 1]> {
+        #[derive(Clone, Copy)]
+        struct RunSpan {
+            flat_start: usize,
+            flat_end: usize,
+            end_x: Pixels,
+        }
+
+        #[inline(always)]
+        fn locate_flat(spans: &[RunSpan], hint_run: usize, flat: usize) -> (usize, usize) {
+            let span = &spans[hint_run];
+            if flat >= span.flat_start && flat < span.flat_end {
+                return (hint_run, flat - span.flat_start);
+            }
+            let run_ix = if flat >= span.flat_end {
+                let rest = &spans[hint_run + 1..];
+                hint_run + 1 + rest.partition_point(|s| s.flat_end <= flat)
+            } else {
+                spans[..hint_run].partition_point(|s| s.flat_end <= flat)
+            };
+            (run_ix, flat - spans[run_ix].flat_start)
+        }
+
+        let mut spans = SmallVec::<[RunSpan; 16]>::with_capacity(self.runs.len());
+        let mut offset = 0usize;
+        for (run_ix, run) in self.runs.iter().enumerate() {
+            let len = run.glyphs.len();
+            let end_x = self
+                .runs
+                .get(run_ix + 1)
+                .map_or(self.width, |next| next.glyphs[0].position.x);
+            spans.push(RunSpan {
+                flat_start: offset,
+                flat_end: offset + len,
+                end_x,
+            });
+            offset += len;
+        }
+        let total_len = offset;
+
+        if HAS_CONTINUATION {
+            for r in 0..spans.len() {
+                let flat_end = spans[r].flat_end;
+                if flat_end < total_len
+                    && continuation[flat_end / 64] & (1u64 << (flat_end % 64)) != 0
+                {
+                    let next =
+                        WrapPlan::next_non_continuation(continuation, flat_end + 1, total_len);
+                    spans[r].end_x = if next < total_len {
+                        let (nr, ng) = locate_flat(&spans, r + 1, next);
+                        self.runs[nr].glyphs[ng].position.x
+                    } else {
+                        self.width
+                    };
+                }
+            }
+        }
+
+        let mut boundaries: SmallVec<[WrapBoundary; 1]> = SmallVec::new();
+        let mut row_start_flat = 0usize;
+        let mut start_x = Pixels::ZERO;
+        let max_boundaries = max_lines.map_or(usize::MAX, |limit| limit - 1);
+
+        if let Some(continued) = continued
+            && wrap_width > Pixels::ZERO
+            && self.runs[0].glyphs[0].position.x >= Pixels::ZERO
+            && continued.previous.wrap_width == Some(wrap_width)
+            && continued.max_lines == max_lines
+            && continued.valid_before < total_len
+        {
+            let splice = continued.valid_before;
+            let (splice_run, splice_glyph) = locate_flat(&spans, 0, splice);
+            let prev_runs = &continued.previous.unwrapped_layout.runs;
+            if prev_runs.len() > splice_run
+                && (0..splice_run).all(|k| prev_runs[k].glyphs.len() == self.runs[k].glyphs.len())
+                && prev_runs[splice_run].glyphs.len() > splice_glyph
+            {
+                let splice_x = self.runs[splice_run].glyphs[splice_glyph].position.x;
+                let prev_bounds = &continued.previous.wrap_boundaries;
+                if let Some(last_kept) = prev_bounds.iter().rposition(|b| {
+                    (b.run_ix < splice_run || (b.run_ix == splice_run && b.glyph_ix < splice_glyph))
+                        && splice_x - self.runs[b.run_ix].glyphs[b.glyph_ix].position.x > wrap_width
+                }) {
+                    let keep = (last_kept + 1).min(max_boundaries);
+                    boundaries.extend_from_slice(&prev_bounds[..keep]);
+                    let last = boundaries[keep - 1];
+                    row_start_flat = spans[last.run_ix].flat_start + last.glyph_ix;
+                    start_x = self.runs[last.run_ix].glyphs[last.glyph_ix].position.x;
+                }
+            }
+        }
+
+        let mut search_from = if HAS_CONTINUATION {
+            WrapPlan::next_non_continuation(continuation, row_start_flat + 1, total_len)
+        } else {
+            row_start_flat + 1
+        };
+        let mut search_run = if search_from < total_len {
+            locate_flat(&spans, 0, search_from).0
+        } else {
+            spans.len()
+        };
+        if boundaries.is_empty() && wrap_width > Pixels::ZERO && self.width - start_x > wrap_width {
+            let estimated = ((self.width.0 - start_x.0) / wrap_width.0) as usize;
+            if estimated >= 4 {
+                boundaries.reserve(
+                    estimated
+                        .min(max_boundaries)
+                        .min(total_len.saturating_sub(1)),
+                );
+            }
+        }
+
+        #[inline(always)]
+        fn push_boundary(
+            boundaries: &mut SmallVec<[WrapBoundary; 1]>,
+            max_boundaries: usize,
+            runs: &[ShapedRun],
+            spans: &[RunSpan],
+            row_start_flat: &mut usize,
+            start_x: &mut Pixels,
+            run_ix: usize,
+            glyph_ix: usize,
+        ) -> bool {
+            if boundaries.len() >= max_boundaries {
+                return false;
+            }
+            boundaries.push(WrapBoundary { run_ix, glyph_ix });
+            *row_start_flat = spans[run_ix].flat_start + glyph_ix;
+            *start_x = runs[run_ix].glyphs[glyph_ix].position.x;
+            true
+        }
+
+        let mut prev_row_len = 0usize;
+        while boundaries.len() < max_boundaries
+            && search_from < total_len
+            && self.width - start_x > wrap_width
+        {
+            let overflow_run = if spans[search_run].end_x - start_x > wrap_width {
+                search_run
+            } else {
+                let mut lo = search_run + 1;
+                let mut step = 1usize;
+                let mut hi = spans.len();
+                while lo < spans.len() {
+                    let probe = lo.saturating_add(step - 1).min(spans.len() - 1);
+                    if spans[probe].end_x - start_x > wrap_width {
+                        hi = probe;
+                        break;
+                    }
+                    lo = probe + 1;
+                    step = step.saturating_mul(2);
+                }
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if spans[mid].end_x - start_x > wrap_width {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                lo
+            };
+            if overflow_run >= spans.len() {
+                break;
+            }
+
+            let span = spans[overflow_run];
+            let glyphs = &self.runs[overflow_run].glyphs;
+            let local_start = if overflow_run == search_run {
+                search_from - span.flat_start
+            } else if HAS_CONTINUATION {
+                WrapPlan::next_non_continuation(continuation, span.flat_start, span.flat_end)
+                    - span.flat_start
+            } else {
+                0
+            };
+            let local_hint = if overflow_run == search_run {
+                prev_row_len
+            } else {
+                prev_row_len.saturating_sub(span.flat_start - search_from)
+            };
+            let local_overflow = if HAS_CONTINUATION {
+                Self::find_overflow_in_slice_with_continuations(
+                    glyphs,
+                    span.flat_start,
+                    span.end_x,
+                    continuation,
+                    local_start,
+                    start_x,
+                    wrap_width,
+                )
+            } else {
+                Self::find_overflow_in_slice_no_continuations(
+                    glyphs,
+                    span.end_x,
+                    local_start,
+                    start_x,
+                    wrap_width,
+                    local_hint,
+                )
+            };
+            if local_overflow >= glyphs.len() {
+                break;
+            }
+            let overflow_flat = span.flat_start + local_overflow;
+            prev_row_len = overflow_flat.saturating_sub(search_from);
+            let next_cluster = if HAS_CONTINUATION {
+                WrapPlan::next_non_continuation(continuation, overflow_flat + 1, total_len)
+            } else {
+                overflow_flat + 1
+            };
+
+            let emergency =
+                match WrapPlan::last_preferred(preferred, row_start_flat + 1, overflow_flat) {
+                    Some(pref_flat) => {
+                        let (pref_run, pref_glyph) = locate_flat(&spans, overflow_run, pref_flat);
+                        if !push_boundary(
+                            &mut boundaries,
+                            max_boundaries,
+                            &self.runs,
+                            &spans,
+                            &mut row_start_flat,
+                            &mut start_x,
+                            pref_run,
+                            pref_glyph,
+                        ) {
+                            return boundaries;
+                        }
+                        if pref_flat < overflow_flat {
+                            let end = if next_cluster < span.flat_end {
+                                glyphs[next_cluster - span.flat_start].position.x
+                            } else {
+                                span.end_x
+                            };
+                            (end - start_x > wrap_width).then_some((overflow_run, local_overflow))
+                        } else {
+                            None
+                        }
+                    }
+                    None => Some((overflow_run, local_overflow)),
+                };
+
+            if let Some((er, eg)) = emergency
+                && !push_boundary(
+                    &mut boundaries,
+                    max_boundaries,
+                    &self.runs,
+                    &spans,
+                    &mut row_start_flat,
+                    &mut start_x,
+                    er,
+                    eg,
+                )
+            {
+                return boundaries;
+            }
+
+            search_from = next_cluster;
+            if search_from >= total_len {
+                break;
+            }
+            search_run = if search_from < span.flat_end {
+                overflow_run
+            } else if overflow_run + 1 < spans.len()
+                && search_from < spans[overflow_run + 1].flat_end
+            {
+                overflow_run + 1
+            } else {
+                locate_flat(&spans, overflow_run + 1, search_from).0
             };
         }
 
         boundaries
     }
 
-    #[inline]
-    fn find_overflow_no_continuations(
-        &self,
+    #[inline(always)]
+    fn find_overflow_in_slice_no_continuations(
         glyphs: &[ShapedGlyph],
+        end_x: Pixels,
         search_from: usize,
         start_x: Pixels,
         wrap_width: Pixels,
+        hint: usize,
     ) -> usize {
         let len = glyphs.len();
-        let cluster_end = |ix: usize| -> Pixels {
-            if ix + 1 < len {
-                glyphs[ix + 1].position.x
+        let tail = &glyphs[search_from + 1..];
+        let tail_len = tail.len();
+        if tail_len == 0 {
+            return if end_x - start_x > wrap_width {
+                search_from
             } else {
-                self.width
+                len
+            };
+        }
+        let overflows = |g: &ShapedGlyph| g.position.x - start_x > wrap_width;
+        let gallop_forward = |mut lo: usize, mut step: usize| -> (usize, usize) {
+            let mut hi = tail_len;
+            while lo < tail_len {
+                let probe = lo.saturating_add(step - 1).min(tail_len - 1);
+                if overflows(&tail[probe]) {
+                    hi = probe;
+                    break;
+                }
+                lo = probe + 1;
+                step = step.saturating_mul(2);
             }
+            (lo, hi)
         };
-        if cluster_end(search_from) - start_x > wrap_width {
+        let (lo, hi) = if hint <= 8 {
+            let linear_end = tail_len.min(8);
+            for (offset, glyph) in tail[..linear_end].iter().enumerate() {
+                if overflows(glyph) {
+                    return search_from + offset;
+                }
+            }
+            if linear_end == tail_len {
+                return if end_x - start_x > wrap_width {
+                    len - 1
+                } else {
+                    len
+                };
+            }
+            gallop_forward(linear_end, 4)
+        } else if overflows(&tail[0]) {
             return search_from;
-        }
-        let mut lo = search_from + 1;
-        let mut step = 1usize;
-        let mut hi = len;
-        while lo < len {
-            let probe = lo.saturating_add(step - 1).min(len - 1);
-            if cluster_end(probe) - start_x > wrap_width {
-                hi = probe;
-                break;
-            }
-            lo = probe + 1;
-            step = step.saturating_mul(2);
-        }
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if cluster_end(mid) - start_x > wrap_width {
-                hi = mid;
+        } else if hint < tail_len {
+            if overflows(&tail[hint]) {
+                let mut hi = hint;
+                let mut step = (hint >> 3).max(4);
+                let mut lo = 1;
+                while hi > 1 {
+                    let probe = hi.saturating_sub(step).max(1);
+                    if !overflows(&tail[probe]) {
+                        lo = probe + 1;
+                        break;
+                    }
+                    hi = probe;
+                    step = step.saturating_mul(2);
+                }
+                (lo, hi)
             } else {
-                lo = mid + 1;
+                gallop_forward(hint + 1, (hint >> 3).max(4))
             }
+        } else {
+            gallop_forward(1, 1)
+        };
+        let pos = lo + partition_point_branchless(&tail[lo..hi], |g| !overflows(g));
+        if pos < tail_len {
+            search_from + pos
+        } else if end_x - start_x > wrap_width {
+            len - 1
+        } else {
+            len
         }
-        lo
     }
 
     #[inline]
-    fn find_overflow_with_continuations(
-        &self,
+    fn find_overflow_in_slice_with_continuations(
         glyphs: &[ShapedGlyph],
+        flat_start: usize,
+        end_x: Pixels,
         continuation: &[u64],
         search_from: usize,
         start_x: Pixels,
         wrap_width: Pixels,
     ) -> usize {
         let len = glyphs.len();
+        let flat_end = flat_start + len;
         let cluster_end = |cluster_start: usize| -> (usize, Pixels) {
-            let next = WrapPlan::next_non_continuation(continuation, cluster_start + 1, len);
-            let end = if next < len {
-                glyphs[next].position.x
+            let next_flat = WrapPlan::next_non_continuation(
+                continuation,
+                flat_start + cluster_start + 1,
+                flat_end,
+            );
+            if next_flat < flat_end {
+                let local = next_flat - flat_start;
+                (local, glyphs[local].position.x)
             } else {
-                self.width
-            };
-            (next, end)
+                (len, end_x)
+            }
         };
 
         let (mut lo, first_end) = cluster_end(search_from);
@@ -1825,7 +2298,8 @@ impl LineLayout {
         let mut hi = len;
         while lo < len {
             let probe = lo.saturating_add(step - 1).min(len - 1);
-            let cluster_start = WrapPlan::prev_non_continuation(continuation, probe).unwrap_or(lo);
+            let cluster_start = WrapPlan::prev_non_continuation(continuation, flat_start + probe)
+                .map_or(lo, |flat| flat.saturating_sub(flat_start).max(lo));
             let (next_cluster, end) = cluster_end(cluster_start);
             if end - start_x > wrap_width {
                 hi = cluster_start;
@@ -1836,7 +2310,8 @@ impl LineLayout {
         }
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let cluster_start = WrapPlan::prev_non_continuation(continuation, mid).unwrap_or(lo);
+            let cluster_start = WrapPlan::prev_non_continuation(continuation, flat_start + mid)
+                .map_or(lo, |flat| flat.saturating_sub(flat_start).max(lo));
             let (next_cluster, end) = cluster_end(cluster_start);
             if end - start_x > wrap_width {
                 hi = cluster_start;
@@ -4406,7 +4881,7 @@ enum LayoutUses {
 }
 
 struct LayoutTable<T> {
-    entries: HashMap<Arc<CacheKey>, T, FxBuildHasher>,
+    entries: HashMap<Arc<CacheKey>, T, PrehashedBuildHasher>,
     previous: Vec<Arc<CacheKey>>,
     /// Records uses, not just insertions: a cached view can replay a range that
     /// doesn't include the first request for a layout.
@@ -4442,7 +4917,7 @@ impl<T> LayoutTable<T> {
 
     fn lookup(
         &mut self,
-        key: &CacheKeyRef<'_>,
+        key: &HashedKeyRef<'_>,
         recording: bool,
         accepts: impl FnOnce(&T) -> bool,
     ) -> Option<(&CacheKey, &T)> {
@@ -4565,12 +5040,24 @@ pub(super) struct LineLayoutCache {
     cached_font_generation: AtomicUsize,
 }
 
+struct GrowingLine {
+    key: Weak<CacheKey>,
+    last_wrap: Option<Weak<WrappedLineLayout>>,
+    last_wrap_max_lines: Option<usize>,
+}
+
+struct ContinuedWrap {
+    previous: Arc<WrappedLineLayout>,
+    max_lines: Option<usize>,
+    valid_before: usize,
+}
+
 #[derive(Default)]
 struct LineLayoutCacheState {
     lines: LayoutTable<CachedLine>,
     wrapped_lines: LayoutTable<CachedWrap>,
     /// The long lines shaped last, oldest first, whose glyphs their next versions can keep.
-    growing_lines: SmallVec<[Weak<CacheKey>; MAX_GROWING_LINES]>,
+    growing_lines: SmallVec<[GrowingLine; MAX_GROWING_LINES]>,
     has_layout_index: bool,
     retained_bytes: usize,
 }
@@ -4583,6 +5070,23 @@ impl LineLayoutCacheState {
             self.retained_bytes += bytes;
         }
         fits
+    }
+
+    fn remember_growing_wrap(
+        &mut self,
+        key: *const CacheKey,
+        layout: &Arc<WrappedLineLayout>,
+        max_lines: Option<usize>,
+    ) {
+        if let Some(entry) = self
+            .growing_lines
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.key.as_ptr() == key && entry.key.strong_count() > 0)
+        {
+            entry.last_wrap = Some(Arc::downgrade(layout));
+            entry.last_wrap_max_lines = max_lines;
+        }
     }
 }
 
@@ -4657,12 +5161,14 @@ impl WrapPlan {
     }
 
     /// The plan of `line`, whose text and glyphs are those of the line of this plan up to the byte
-    /// offset `end`, right behind a space. `None` if it has to be made from scratch.
+    /// offset `end`, right behind a space. Returns the new plan together with the flat glyph index
+    /// of the splice break (where both plans and lines are identical up through that index), or
+    /// `None` if it has to be made from scratch.
     ///
     /// In text that passes `is_simple_ltr`, the segmenters start over at each break and never look
     /// beyond the next space. So the breaks before `end` stay the same, and behind the last of them
     /// the text is planned like a line of its own.
-    fn continued_by(&self, line: &LineLayout, text: &str, end: usize) -> Option<Self> {
+    fn continued_by(&self, line: &LineLayout, text: &str, end: usize) -> Option<(Self, usize)> {
         let old = self.bitsets();
         let (old_preferred, old_continuation) = old.slices();
         let kept: usize = line
@@ -4670,22 +5176,28 @@ impl WrapPlan {
             .iter()
             .map(|run| run.glyphs.partition_point(|glyph| glyph.index < end))
             .sum();
-        let last = (0..kept)
-            .rev()
-            .find(|&ix| old_preferred[ix / 64] >> (ix % 64) & 1 != 0)?;
+        let last = Self::last_preferred(old_preferred, 0, kept.checked_sub(1)?)?;
 
-        let glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
-        let count = glyphs.clone().count();
+        let count: usize = line.runs.iter().map(|run| run.glyphs.len()).sum();
         if count <= 64 {
             return None;
         }
-        let glyphs = glyphs.skip(last);
-        let start = glyphs.clone().next()?.index;
-        let new = LineLayout::ordered_wrap_plan(
-            &text[start..],
-            count - last,
-            glyphs.map(|glyph| glyph.index - start),
-        );
+        let mut remaining = last;
+        let mut start_run = 0;
+        while start_run < line.runs.len() && remaining >= line.runs[start_run].glyphs.len() {
+            remaining -= line.runs[start_run].glyphs.len();
+            start_run += 1;
+        }
+        let start = line.runs.get(start_run)?.glyphs.get(remaining)?.index;
+        let tail_indices = line.runs[start_run].glyphs[remaining..]
+            .iter()
+            .chain(
+                line.runs[start_run + 1..]
+                    .iter()
+                    .flat_map(|run| &run.glyphs),
+            )
+            .map(|glyph| glyph.index - start);
+        let new = LineLayout::ordered_wrap_plan(&text[start..], count - last, tail_indices);
         let new = new.bitsets();
         let (new_preferred, new_continuation) = new.slices();
 
@@ -4708,10 +5220,13 @@ impl WrapPlan {
                 }
             }
         }
-        Some(Self::Heap(Box::new(HeapWrapPlan {
-            words: words.into_boxed_slice(),
-            has_continuation,
-        })))
+        Some((
+            Self::Heap(Box::new(HeapWrapPlan {
+                words: words.into_boxed_slice(),
+                has_continuation,
+            })),
+            last,
+        ))
     }
 
     #[cfg(test)]
@@ -4812,7 +5327,7 @@ impl WrapPlan {
         63 - bits.leading_zeros() as usize
     }
 
-    #[inline]
+    #[inline(always)]
     fn last_preferred(preferred: &[u64], min_ix: usize, max_ix: usize) -> Option<usize> {
         if min_ix > max_ix || preferred.is_empty() {
             return None;
@@ -4942,8 +5457,18 @@ impl CachedLine {
         wrap_width: Option<Pixels>,
         max_lines: Option<usize>,
     ) -> Arc<WrappedLineLayout> {
+        self.wrapped_layout_with_continued(text, wrap_width, max_lines, None)
+    }
+
+    fn wrapped_layout_with_continued(
+        &self,
+        text: &str,
+        wrap_width: Option<Pixels>,
+        max_lines: Option<usize>,
+        continued: Option<&ContinuedWrap>,
+    ) -> Arc<WrappedLineLayout> {
         let (unwrapped_layout, wrap_boundaries) = match wrap_width {
-            Some(width) => self.wrap(text, width, max_lines),
+            Some(width) => self.wrap_with_continued(text, width, max_lines, continued),
             None => (self.layout.clone(), SmallVec::new()),
         };
         Arc::new(WrappedLineLayout {
@@ -4953,11 +5478,22 @@ impl CachedLine {
         })
     }
 
+    #[cfg(test)]
     fn wrap(
         &self,
         text: &str,
         width: Pixels,
         max_lines: Option<usize>,
+    ) -> (Arc<LineLayout>, SmallVec<[WrapBoundary; 1]>) {
+        self.wrap_with_continued(text, width, max_lines, None)
+    }
+
+    fn wrap_with_continued(
+        &self,
+        text: &str,
+        width: Pixels,
+        max_lines: Option<usize>,
+        continued: Option<&ContinuedWrap>,
     ) -> (Arc<LineLayout>, SmallVec<[WrapBoundary; 1]>) {
         let line = &self.layout;
         if max_lines.is_some_and(|limit| limit <= 1)
@@ -4967,7 +5503,10 @@ impl CachedLine {
         }
         if !self.has_mixed_order {
             let plan = self.plan.get_or_init(|| line.wrap_plan(text));
-            return (line.clone(), line.wrap(plan, width, max_lines));
+            return (
+                line.clone(),
+                line.wrap_with_prefix(plan, width, max_lines, continued),
+            );
         }
 
         // Each row holds consecutive text, which a line with parts in both directions doesn't
@@ -5224,11 +5763,17 @@ impl LineLayoutCache {
             wrap_width,
             max_lines,
         };
-        let lookup = CacheKeyRef {
-            text: text.as_ref(),
-            font_size,
-            runs,
-            constraint,
+        let unwrapped_constraint = LineConstraint::Unwrapped { force_width: None };
+        let base = base_key_hasher(text.as_ref(), font_size, runs);
+        let wrapped_hash = finish_key_hash(base.clone(), constraint);
+        let lookup = HashedKeyRef {
+            key: CacheKeyRef {
+                text: text.as_ref(),
+                font_size,
+                runs,
+                constraint,
+            },
+            hash: wrapped_hash,
         };
 
         let mut state = self.state.borrow_mut();
@@ -5236,9 +5781,13 @@ impl LineLayoutCache {
         let has_room = state.retained_bytes < budget;
         let recording = state.has_layout_index;
         if !has_room && !state.wrapped_lines.entries.is_empty() {
-            let unwrapped = CacheKeyRef {
-                constraint: LineConstraint::Unwrapped { force_width: None },
-                ..lookup
+            let unwrapped_hash = finish_key_hash(base.clone(), unwrapped_constraint);
+            let unwrapped = HashedKeyRef {
+                key: CacheKeyRef {
+                    constraint: unwrapped_constraint,
+                    ..lookup.key
+                },
+                hash: unwrapped_hash,
             };
             if let Some((key, line)) = state.lines.lookup(&unwrapped, recording, |line| {
                 Arc::strong_count(&line.layout) == 1
@@ -5250,14 +5799,17 @@ impl LineLayoutCache {
         if let Some((key, wrap)) = state.wrapped_lines.lookup(&lookup, recording, |_| true) {
             return (wrap.layout.clone(), read_text(&key.text));
         }
-        let (layout, text, entry) = self.with_line(
+        let unwrapped_hash = finish_key_hash(base, unwrapped_constraint);
+        let ((layout, text, entry), line_key_ptr) = self.with_line_hashed(
             &mut state,
             text,
             font_size,
             runs,
             None,
-            |line, key, line_cached| {
-                let layout = line.wrapped_layout(&key.text, wrap_width, max_lines);
+            unwrapped_hash,
+            |line, key, line_cached, continued| {
+                let layout =
+                    line.wrapped_layout_with_continued(&key.text, wrap_width, max_lines, continued);
                 let text = read_text(&key.text);
                 let entry = (line_cached && has_room).then(|| {
                     let key = CacheKey {
@@ -5265,6 +5817,7 @@ impl LineLayoutCache {
                         font_size: key.font_size,
                         runs: key.runs.clone(),
                         constraint,
+                        hash: wrapped_hash,
                         used: AtomicBool::new(false),
                     };
                     let wrap = CachedWrap {
@@ -5285,6 +5838,11 @@ impl LineLayoutCache {
         {
             state.wrapped_lines.insert(key, wrap);
         }
+        if let Some(line_key_ptr) = line_key_ptr
+            && !state.growing_lines.is_empty()
+        {
+            state.remember_growing_wrap(line_key_ptr, &layout, max_lines);
+        }
         (layout, text)
     }
 
@@ -5300,49 +5858,61 @@ impl LineLayoutCache {
         SharedString: From<Text>,
     {
         let _font_generation = self.clear_if_font_generation_changed();
-        self.with_line(
+        let hash = finish_key_hash(
+            base_key_hasher(text.as_ref(), font_size, runs),
+            LineConstraint::Unwrapped { force_width },
+        );
+        self.with_line_hashed(
             &mut self.state.borrow_mut(),
             text,
             font_size,
             runs,
             force_width,
-            |line, _, _| line.layout.clone(),
+            hash,
+            |line, _, _, _| line.layout.clone(),
         )
+        .0
     }
 
-    fn with_line<Text, R>(
+    #[allow(clippy::too_many_arguments)]
+    fn with_line_hashed<Text, R>(
         &self,
         state: &mut LineLayoutCacheState,
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
         force_width: Option<Pixels>,
-        f: impl FnOnce(&CachedLine, &CacheKey, bool) -> R,
-    ) -> R
+        hash: u64,
+        f: impl FnOnce(&CachedLine, &CacheKey, bool, Option<&ContinuedWrap>) -> R,
+    ) -> (R, Option<*const CacheKey>)
     where
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
-        let key = &CacheKeyRef {
-            text: text.as_ref(),
-            font_size,
-            runs,
-            constraint: LineConstraint::Unwrapped { force_width },
+        let key = &HashedKeyRef {
+            key: CacheKeyRef {
+                text: text.as_ref(),
+                font_size,
+                runs,
+                constraint: LineConstraint::Unwrapped { force_width },
+            },
+            hash,
         };
 
         if let Some((key, line)) = state.lines.lookup(key, state.has_layout_index, |_| true) {
-            return f(line, key, true);
+            let key_ptr = std::ptr::from_ref(key);
+            return (f(line, key, true, None), Some(key_ptr));
         }
         let text = SharedString::from(text);
         let can_grow = force_width.is_none() && text.len() >= MIN_KEPT_TEXT && is_simple_ltr(&text);
-        let (mut layout, plan) = can_grow
+        let (mut layout, plan, continued) = can_grow
             .then(|| self.continue_line(state, &text, font_size, runs))
             .flatten()
             .unwrap_or_else(|| {
                 let layout = self
                     .platform_text_system
                     .layout_line(&text, font_size, runs);
-                (layout, None)
+                (layout, None, None)
             });
 
         if let Some(force_width) = force_width {
@@ -5354,6 +5924,7 @@ impl LineLayoutCache {
             font_size,
             runs: CachedFontRuns::new(runs),
             constraint: LineConstraint::Unwrapped { force_width },
+            hash,
             used: AtomicBool::new(false),
         };
         layout.find_lone_direction(&key.text);
@@ -5366,17 +5937,22 @@ impl LineLayoutCache {
         let bytes = line_bytes(&key, &layout);
         let line = CachedLine::new(Arc::new(layout), plan);
         if !state.reserve(bytes, self.byte_budget) {
-            return f(&line, &key, false);
+            return (f(&line, &key, false, continued.as_ref()), None);
         }
-        let result = f(&line, &key, true);
+        let result = f(&line, &key, true, continued.as_ref());
         let key = state.lines.insert(key, line);
+        let key_ptr = Arc::as_ptr(&key);
         if can_grow {
             if state.growing_lines.len() == MAX_GROWING_LINES {
                 state.growing_lines.remove(0);
             }
-            state.growing_lines.push(Arc::downgrade(&key));
+            state.growing_lines.push(GrowingLine {
+                key: Arc::downgrade(&key),
+                last_wrap: None,
+                last_wrap_max_lines: None,
+            });
         }
-        result
+        (result, Some(key_ptr))
     }
 
     /// Lays out a new version of a line that starts like a recent one, shaping only its end.
@@ -5387,14 +5963,14 @@ impl LineLayoutCache {
         text: &str,
         font_size: Pixels,
         runs: &[FontRun],
-    ) -> Option<(LineLayout, Option<WrapPlan>)> {
+    ) -> Option<(LineLayout, Option<WrapPlan>, Option<ContinuedWrap>)> {
         let word_start = |end: usize| {
             let space = text.as_bytes()[..end].iter().rposition(|&b| b == b' ')?;
             Some(space + 1)
         };
         let mut found = None;
-        state.growing_lines.retain(|key| {
-            let Some(key) = key.upgrade() else {
+        state.growing_lines.retain(|entry| {
+            let Some(key) = entry.key.upgrade() else {
                 return false;
             };
             if found.is_some() || key.font_size != font_size {
@@ -5410,10 +5986,16 @@ impl LineLayoutCache {
             let (Some(join), Some(tail_start)) = (join, tail_start) else {
                 return true;
             };
-            found = Some((key, tail_start, join));
+            found = Some((
+                key,
+                tail_start,
+                join,
+                entry.last_wrap.clone(),
+                entry.last_wrap_max_lines,
+            ));
             false
         });
-        let (key, tail_start, join) = found?;
+        let (key, tail_start, join, last_wrap, last_wrap_max_lines) = found?;
         let line = state.lines.entries.get(&key)?;
 
         let mut skipped = tail_start;
@@ -5439,9 +6021,25 @@ impl LineLayoutCache {
             self.platform_text_system
                 .layout_line(&text[tail_start..], font_size, &tail_runs);
         let layout = line.layout.continued_by(&tail, tail_start, join)?;
-        let plan = line.plan.get();
-        let plan = plan.and_then(|plan| plan.continued_by(&layout, text, join));
-        Some((layout, plan))
+        let (plan, continued) = match line
+            .plan
+            .get()
+            .and_then(|plan| plan.continued_by(&layout, text, join))
+        {
+            Some((plan, valid_before)) => {
+                let continued = last_wrap
+                    .and_then(|wrap| wrap.upgrade())
+                    .filter(|previous| Arc::ptr_eq(&previous.unwrapped_layout, &line.layout))
+                    .map(|previous| ContinuedWrap {
+                        previous,
+                        max_lines: last_wrap_max_lines,
+                        valid_before,
+                    });
+                (Some(plan), continued)
+            }
+            None => (None, None),
+        };
+        Some((layout, plan, continued))
     }
 
     fn clear_if_font_generation_changed(&self) -> usize {
@@ -5478,6 +6076,27 @@ fn is_right_to_left_letter(c: char) -> bool {
 /// Whether `text` has only characters of left-to-right scripts that are shaped word by word, and
 /// the punctuation used with them. Reordering and tab stops depend on the whole line.
 fn is_simple_ltr(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut chunks = bytes.chunks_exact(16);
+    let mut ascii_ok = true;
+    for chunk in chunks.by_ref() {
+        let mut bad = false;
+        for &byte in chunk {
+            bad |= byte.wrapping_sub(b' ') > (b'~' - b' ');
+        }
+        if bad {
+            ascii_ok = false;
+            break;
+        }
+    }
+    if ascii_ok
+        && chunks
+            .remainder()
+            .iter()
+            .all(|&byte| byte.wrapping_sub(b' ') <= (b'~' - b' '))
+    {
+        return true;
+    }
     text.chars().all(|c| {
         matches!(c, ' '..='~' | '\u{a0}'..='\u{58f}' | '\u{2010}'..='\u{2015}' | '\u{2018}'..='\u{2026}')
     })
@@ -5504,11 +6123,25 @@ fn unchanged_len(key: &CacheKey, text: &str, runs: &[FontRun]) -> usize {
             break;
         }
     }
-    let same_text = key.text.bytes().zip(text.bytes());
-    same_text
-        .take(runs_len)
-        .take_while(|(old, new)| old == new)
-        .count()
+    let limit = runs_len.min(key.text.len()).min(text.len());
+    let old_bytes = &key.text.as_bytes()[..limit];
+    let new_bytes = &text.as_bytes()[..limit];
+    if old_bytes == new_bytes {
+        return limit;
+    }
+    let mut matched = 0;
+    for (old_chunk, new_chunk) in old_bytes.chunks_exact(8).zip(new_bytes.chunks_exact(8)) {
+        if old_chunk != new_chunk {
+            break;
+        }
+        matched += 8;
+    }
+    matched
+        + old_bytes[matched..]
+            .iter()
+            .zip(&new_bytes[matched..])
+            .take_while(|(old, new)| old == new)
+            .count()
 }
 
 // Combining marks (e.g. Thai vowel signs, Arabic diacritics) are shaped by
@@ -5599,16 +6232,68 @@ impl CachedFontRuns {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct PrehashedBuildHasher;
+
+#[derive(Default)]
+struct PrehashedHasher(u64);
+
+impl std::hash::BuildHasher for PrehashedBuildHasher {
+    type Hasher = PrehashedHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        PrehashedHasher(0)
+    }
+}
+
+impl Hasher for PrehashedHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _bytes: &[u8]) {
+        unreachable!("PrehashedHasher only accepts precomputed u64 key hashes");
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+#[inline(always)]
+fn base_key_hasher(
+    text: &str,
+    font_size: Pixels,
+    runs: &[FontRun],
+) -> gpui_util::collections::FxHasher {
+    use std::hash::BuildHasher;
+    let mut hasher = FxBuildHasher.build_hasher();
+    text.hash(&mut hasher);
+    font_size.hash(&mut hasher);
+    runs.hash(&mut hasher);
+    hasher
+}
+
+#[inline(always)]
+fn finish_key_hash(mut base: gpui_util::collections::FxHasher, constraint: LineConstraint) -> u64 {
+    constraint.hash(&mut base);
+    base.finish()
+}
+
 #[derive(Debug)]
 struct CacheKey {
     text: SharedString,
     font_size: Pixels,
     runs: CachedFontRuns,
     constraint: LineConstraint,
+    hash: u64,
     used: AtomicBool,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 struct CacheKeyRef<'a> {
     text: &'a str,
     font_size: Pixels,
@@ -5616,19 +6301,55 @@ struct CacheKeyRef<'a> {
     constraint: LineConstraint,
 }
 
-impl Equivalent<Arc<CacheKey>> for CacheKeyRef<'_> {
+#[derive(Copy, Clone)]
+struct HashedKeyRef<'a> {
+    key: CacheKeyRef<'a>,
+    hash: u64,
+}
+
+impl Hash for HashedKeyRef<'_> {
+    #[inline(always)]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+impl Equivalent<Arc<CacheKey>> for HashedKeyRef<'_> {
+    #[inline(always)]
     fn equivalent(&self, key: &Arc<CacheKey>) -> bool {
-        *self == key.as_cache_key_ref()
+        self.key == key.as_cache_key_ref()
     }
 }
 
 impl CacheKey {
+    #[cfg(test)]
+    fn new_for_test(
+        text: SharedString,
+        font_size: Pixels,
+        runs: CachedFontRuns,
+        constraint: LineConstraint,
+    ) -> Self {
+        let hash = finish_key_hash(
+            base_key_hasher(&text, font_size, runs.as_slice()),
+            constraint,
+        );
+        Self {
+            text,
+            font_size,
+            runs,
+            constraint,
+            hash,
+            used: AtomicBool::new(false),
+        }
+    }
+
     fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
         let Self {
             text,
             font_size,
             runs,
             constraint,
+            hash: _,
             used: _,
         } = self;
         CacheKeyRef {
@@ -5649,8 +6370,9 @@ impl PartialEq for CacheKey {
 impl Eq for CacheKey {}
 
 impl Hash for CacheKey {
+    #[inline(always)]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_cache_key_ref().hash(state);
+        state.write_u64(self.hash);
     }
 }
 
@@ -5725,12 +6447,13 @@ mod tests {
 
     #[test]
     fn replay_marks_the_stored_key_after_replacement() {
-        let key = || CacheKey {
-            text: SharedString::new("line"),
-            font_size: px(14.),
-            runs: CachedFontRuns::Empty,
-            constraint: LineConstraint::Unwrapped { force_width: None },
-            used: AtomicBool::new(false),
+        let key = || {
+            CacheKey::new_for_test(
+                SharedString::new("line"),
+                px(14.),
+                CachedFontRuns::Empty,
+                LineConstraint::Unwrapped { force_width: None },
+            )
         };
         let mut table = LayoutTable::default();
         table.insert(key(), 1);
@@ -9668,13 +10391,12 @@ mod tests {
         }];
         let layout = wrap_fixture(text, &[0, 3, 1], 100., None).unwrapped_layout;
         assert!(layout.has_mixed_order());
-        let key = CacheKey {
-            text: text.into(),
-            font_size: layout.font_size,
-            runs: CachedFontRuns::new(&runs),
-            constraint: LineConstraint::Unwrapped { force_width: None },
-            used: AtomicBool::new(false),
-        };
+        let key = CacheKey::new_for_test(
+            text.into(),
+            layout.font_size,
+            CachedFontRuns::new(&runs),
+            LineConstraint::Unwrapped { force_width: None },
+        );
         let mut state = cache.state.borrow_mut();
         state.retained_bytes = line_bytes(&key, &layout);
         state.lines.insert(key, CachedLine::new(layout, None));
@@ -10781,6 +11503,426 @@ mod tests {
                 prop_assert_eq!(&fast, &linear);
                 prop_assert_eq!(&fast, &reference);
             }
+        }
+
+        #[test]
+        fn multi_run_monotonic_wrap_matches_linear_proptest(
+            tokens in prop::collection::vec((
+                prop::sample::select(vec![
+                    "a", "bb", "cccc", " ", "e\u{301}", "o\u{301}\u{302}", "👍🏽", "你"
+                ]),
+                prop::collection::vec(0u8..=45, 1..=3),
+                any::<bool>(),
+            ), 1..=70),
+            split_mask in prop::collection::vec(any::<bool>(), 1..=160),
+            initial_x in -3i8..=6,
+            queries in prop::collection::vec((
+                prop_oneof![
+                    Just(0.0f32),
+                    Just(-4.0f32),
+                    (1u16..=60).prop_map(f32::from),
+                    (61u16..=320).prop_map(f32::from),
+                ],
+                prop::option::of(0usize..=6),
+            ), 1..=5),
+        ) {
+            let mut text = String::new();
+            let mut flat_glyphs = Vec::new();
+            let mut x = f32::from(initial_x);
+            for (token, advances, split_cluster) in tokens {
+                let start_ix = text.len();
+                text.push_str(token);
+                if split_cluster && token.chars().count() > 1 {
+                    for (sub_i, (offset, _)) in token.char_indices().enumerate() {
+                        flat_glyphs.push(glyph_at(x, start_ix + offset));
+                        x += f32::from(advances[sub_i % advances.len()]);
+                    }
+                } else {
+                    flat_glyphs.push(glyph_at(x, start_ix));
+                    x += f32::from(advances[0]);
+                }
+            }
+            // Split runs at arbitrary glyph indices, including inside multi-glyph clusters
+            // and producing all-continuation runs.
+            let mut runs = Vec::new();
+            let mut cur = Vec::new();
+            for (i, glyph) in flat_glyphs.into_iter().enumerate() {
+                if !cur.is_empty() && split_mask[i % split_mask.len()] {
+                    runs.push(ShapedRun {
+                        font_id: FontId(runs.len()),
+                        glyphs: ShapedGlyphs::from_vec(std::mem::take(&mut cur)),
+                    });
+                }
+                cur.push(glyph);
+            }
+            if !cur.is_empty() {
+                runs.push(ShapedRun {
+                    font_id: FontId(runs.len()),
+                    glyphs: ShapedGlyphs::from_vec(cur),
+                });
+            }
+            let layout = LineLayout {
+                font_size: px(14.),
+                width: px(x.max(0.0)),
+                ascent: px(11.),
+                descent: px(3.),
+                runs,
+                len: text.len(),
+            };
+            let plan = layout.wrap_plan(&text);
+            for (width, max_lines) in queries {
+                let fast = layout.wrap(&plan, px(width), max_lines);
+                let linear = layout.wrap_linear(&plan, px(width), max_lines);
+                let reference = reference_wrap_linear(&layout, &text, px(width), max_lines);
+                prop_assert_eq!(&fast, &linear);
+                prop_assert_eq!(&fast, &reference);
+            }
+        }
+    }
+
+    #[test]
+    fn multi_run_monotonic_wrap_matches_linear_across_edge_cases() {
+        // 1. All-continuation middle run + leading-continuation run across 3 runs.
+        {
+            let text = "ab e\u{301}\u{302}\u{303} cd ef";
+            let mut glyphs = Vec::new();
+            let mut x = 0.0f32;
+            let mut base_ix = 0usize;
+            for (byte_ix, ch) in text.char_indices() {
+                let idx = if matches!(ch, '\u{301}' | '\u{302}' | '\u{303}') {
+                    base_ix
+                } else {
+                    base_ix = byte_ix;
+                    byte_ix
+                };
+                glyphs.push(glyph_at(x, idx));
+                x += 8.0;
+            }
+            // Run 0: "ab e" (4 glyphs)
+            // Run 1: "\u{301}\u{302}" (all-continuation run, 2 glyphs)
+            // Run 2: "\u{303} cd ef" (starts with continuation, then regular clusters)
+            let (r0, rest) = glyphs.split_at(4);
+            let (r1, r2) = rest.split_at(2);
+            let layout = LineLayout {
+                font_size: px(14.),
+                width: px(x),
+                ascent: px(11.),
+                descent: px(3.),
+                runs: vec![
+                    ShapedRun {
+                        font_id: FontId(0),
+                        glyphs: ShapedGlyphs::from_vec(r0.to_vec()),
+                    },
+                    ShapedRun {
+                        font_id: FontId(1),
+                        glyphs: ShapedGlyphs::from_vec(r1.to_vec()),
+                    },
+                    ShapedRun {
+                        font_id: FontId(2),
+                        glyphs: ShapedGlyphs::from_vec(r2.to_vec()),
+                    },
+                ],
+                len: text.len(),
+            };
+            assert!(layout.is_monotonic_multi_run());
+            for width in [
+                -5.,
+                -0.,
+                0.,
+                4.,
+                8.,
+                16.,
+                24.,
+                32.,
+                40.,
+                48.,
+                56.,
+                64.,
+                120.,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ] {
+                for max_lines in [None, Some(0), Some(1), Some(2), Some(3), Some(5)] {
+                    assert_wrap_parity(&layout, text, px(width), max_lines);
+                }
+            }
+        }
+
+        // 2. Many runs (256 runs) with wildly alternating glyph widths stressing prev_row_len hint
+        //    (both narrow <=8 linear fast path and wide >8 forward/backward galloping).
+        {
+            let mut text = String::new();
+            let mut runs = Vec::with_capacity(256);
+            let mut x = 0.0f32;
+            for run_ix in 0..256usize {
+                let mut glyphs = Vec::new();
+                let count = if run_ix % 4 == 0 { 1 } else { 5 };
+                for j in 0..count {
+                    let start = text.len();
+                    let ch = if (run_ix + j) % 7 == 3 { ' ' } else { 'a' };
+                    text.push(ch);
+                    glyphs.push(glyph_at(x, start));
+                    // Alternate huge and tiny advances so consecutive rows have very different
+                    // glyph counts, stressing both directions of hint galloping.
+                    x += if (run_ix / 8) % 2 == 0 { 2.0 } else { 22.0 };
+                }
+                runs.push(ShapedRun {
+                    font_id: FontId(run_ix % 4),
+                    glyphs: ShapedGlyphs::from_vec(glyphs),
+                });
+            }
+            let layout = LineLayout {
+                font_size: px(14.),
+                width: px(x),
+                ascent: px(11.),
+                descent: px(3.),
+                runs,
+                len: text.len(),
+            };
+            assert!(layout.is_monotonic_multi_run());
+            for width in [1., 10., 25., 50., 120., 300., 900.] {
+                for max_lines in [None, Some(2), Some(10)] {
+                    assert_wrap_parity(&layout, &text, px(width), max_lines);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn growing_wrapped_lines_match_fresh_wrapping_across_edits_and_runs() {
+        let system = Arc::new(ContextualTextSystem::default());
+        let check_against_fresh = |cache: &LineLayoutCache,
+                                   text: &str,
+                                   runs: &[FontRun],
+                                   width: Pixels,
+                                   max_lines: Option<usize>| {
+            let actual = cache.layout_wrapped_line(text, px(13.), runs, Some(width), max_lines);
+            let fresh = LineLayoutCache::new(system.clone(), Arc::default());
+            let expected = fresh.layout_wrapped_line(text, px(13.), runs, Some(width), max_lines);
+            assert_eq!(
+                actual.wrap_boundaries, expected.wrap_boundaries,
+                "wrap_boundaries mismatch for width={width:?}, max_lines={max_lines:?}, text={text:?}"
+            );
+            assert_eq!(actual.unwrapped_layout.len, expected.unwrapped_layout.len);
+            assert_eq!(
+                actual.unwrapped_layout.runs.len(),
+                expected.unwrapped_layout.runs.len()
+            );
+            actual
+        };
+
+        // 1. Single-run growing paragraph: calls layout_wrapped_line directly so ContinuedWrap
+        //    reuses prefix wrap boundaries while words stream in, shrink, change width, or clamp.
+        {
+            let cache = LineLayoutCache::new(system.clone(), Arc::default());
+            let words = [
+                "alpha",
+                "beta",
+                "e\u{301}te\u{301}",
+                "gamma",
+                "superlongunbreakabletokenfortestingemergencybreaks",
+                "delta",
+                "epsilon",
+                "zeta",
+                "eta",
+                "theta",
+            ];
+            let mut text = String::new();
+            let mut saw_recorded_wrap = false;
+            for step in 0..45usize {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(words[step % words.len()]);
+                let runs = [FontRun {
+                    len: text.len(),
+                    font_id: FontId(1),
+                }];
+                let width = match step {
+                    30 => px(140.),
+                    31 => px(240.),
+                    _ => px(180.),
+                };
+                let max_lines = match step {
+                    25 => Some(3),
+                    26 => Some(5),
+                    _ => None,
+                };
+                let wrapped = check_against_fresh(&cache, &text, &runs, width, max_lines);
+                if wrapped.wrap_boundaries.len() >= 4
+                    && cache
+                        .state
+                        .borrow()
+                        .growing_lines
+                        .iter()
+                        .any(|g| g.last_wrap.is_some())
+                {
+                    saw_recorded_wrap = true;
+                }
+                cache.finish_frame();
+            }
+            assert!(saw_recorded_wrap);
+
+            // Shrink and re-edit near the tail.
+            for cut in [40usize, 15, 5] {
+                if let Some((idx, _)) = text.char_indices().rev().nth(cut) {
+                    text.truncate(idx);
+                    text.push_str(" edited tail\u{301} word");
+                    let runs = [FontRun {
+                        len: text.len(),
+                        font_id: FontId(1),
+                    }];
+                    check_against_fresh(&cache, &text, &runs, px(180.), None);
+                    cache.finish_frame();
+                }
+            }
+        }
+
+        // 2. Multi-run growing paragraph (2..=4 font runs with even run prefix so continuation fires).
+        {
+            let cache = LineLayoutCache::new(system.clone(), Arc::default());
+            let prefix_a = "The quick brown fox jumps over the lazy dog again and again ";
+            let prefix_b = "styled run two with more words to fill several wrapped rows ";
+            let mut tail = String::from("tail start");
+            let mut saw_recorded_wrap = false;
+            for step in 0..30usize {
+                tail.push_str(if step % 5 == 0 {
+                    " supercalifragilisticexpialidocious"
+                } else if step % 3 == 0 {
+                    " e\u{301}te\u{301}"
+                } else {
+                    " word"
+                });
+                let full = format!("{prefix_a}{prefix_b}{tail}");
+                let runs = [
+                    FontRun {
+                        len: prefix_a.len(),
+                        font_id: FontId(1),
+                    },
+                    FontRun {
+                        len: prefix_b.len(),
+                        font_id: FontId(2),
+                    },
+                    FontRun {
+                        len: tail.len(),
+                        font_id: FontId(1),
+                    },
+                ];
+                let max_lines = if step == 20 { Some(4) } else { None };
+                let wrapped = check_against_fresh(&cache, &full, &runs, px(160.), max_lines);
+                if wrapped.wrap_boundaries.len() >= 4
+                    && cache
+                        .state
+                        .borrow()
+                        .growing_lines
+                        .iter()
+                        .any(|g| g.last_wrap.is_some())
+                {
+                    saw_recorded_wrap = true;
+                }
+                cache.finish_frame();
+            }
+            assert!(saw_recorded_wrap);
+        }
+
+        // 3. Negative initial glyph x must not accept a ContinuedWrap prefix whose first row
+        //    actually depends on glyphs at or after the splice.
+        {
+            let text = "aa bb cc dd";
+            let glyphs: Vec<_> = text
+                .char_indices()
+                .enumerate()
+                .map(|(i, (byte_ix, _))| glyph_at(-5.0 + i as f32 * 10., byte_ix))
+                .collect();
+            let mut layout = make_layout(glyphs);
+            layout.len = text.len();
+            layout.width = px(105.);
+            let layout = Arc::new(layout);
+            let plan = layout.wrap_plan(text);
+            let bogus_previous = Arc::new(WrappedLineLayout {
+                unwrapped_layout: layout.clone(),
+                wrap_boundaries: smallvec::smallvec![WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 1,
+                }],
+                wrap_width: Some(px(90.)),
+            });
+            let continued = ContinuedWrap {
+                previous: bogus_previous,
+                max_lines: None,
+                valid_before: 9,
+            };
+            let actual = layout.wrap_with_prefix(&plan, px(90.), None, Some(&continued));
+            let expected = layout.wrap(&plan, px(90.), None);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn find_lone_direction_ordered_fast_path_matches_general_cases() {
+        // ASCII / Cyrillic / CJK stay unchanged.
+        for text in ["hello world", "привет мир", "你好世界"] {
+            let glyphs = text
+                .char_indices()
+                .enumerate()
+                .map(|(i, (ix, _))| glyph_at(i as f32 * 8., ix))
+                .collect();
+            let mut layout = make_layout(glyphs);
+            layout.len = text.len();
+            let before: Vec<_> = layout.runs[0].glyphs.iter().map(|g| g.index).collect();
+            layout.find_lone_direction(text);
+            let after: Vec<_> = layout.runs[0].glyphs.iter().map(|g| g.index).collect();
+            assert_eq!(after, before);
+            assert_eq!(layout.runs[0].glyphs.order, GlyphIndexOrder::Ascending);
+        }
+
+        // Lone RTL letter + combining mark across runs with a leading empty run becomes RTL
+        // and merges into one cluster starting at the letter, moving empty runs first.
+        {
+            let text = "א\u{5b8}";
+            let mut layout = LineLayout {
+                font_size: px(14.),
+                width: px(10.),
+                ascent: px(11.),
+                descent: px(3.),
+                runs: vec![
+                    ShapedRun {
+                        font_id: FontId(0),
+                        glyphs: ShapedGlyphs::from_vec(vec![glyph_at(0., 0)]),
+                    },
+                    ShapedRun {
+                        font_id: FontId(1),
+                        glyphs: ShapedGlyphs::default(),
+                    },
+                    ShapedRun {
+                        font_id: FontId(2),
+                        glyphs: ShapedGlyphs::from_vec(vec![glyph_at(5., "א".len())]),
+                    },
+                ],
+                len: text.len(),
+            };
+            assert!(layout.is_byte_ordered());
+            layout.find_lone_direction(text);
+            assert!(layout.is_rtl());
+            assert!(layout.runs[0].glyphs.is_empty());
+            for run in &layout.runs[1..] {
+                assert_eq!(run.glyphs.order, GlyphIndexOrder::Descending);
+                for glyph in &run.glyphs {
+                    assert_eq!(glyph.index, 0);
+                }
+            }
+        }
+
+        // RTL letter followed by a second character is not a lone RTL letter.
+        {
+            let text = "אב";
+            let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(8., "א".len())]);
+            layout.len = text.len();
+            assert!(layout.is_byte_ordered());
+            layout.find_lone_direction(text);
+            assert_eq!(layout.runs[0].glyphs.order, GlyphIndexOrder::Ascending);
+            assert_eq!(layout.runs[0].glyphs[1].index, "א".len());
         }
     }
 
