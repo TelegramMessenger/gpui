@@ -25,7 +25,7 @@ use windows::core::{Owned, PCWSTR};
 
 use gpui::{
     ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalPaths,
-    Image, ImageDecodeLimits, ImageFormat,
+    Image, ImageDecodeLimits, ImageFormat, TextDrag,
 };
 
 use crate::platform::shell_path;
@@ -55,14 +55,27 @@ pub(crate) fn image_format_id(format: &ImageFormat) -> Result<u32> {
         "image/png" => Ok(*CLIPBOARD_PNG_FORMAT),
         "image/gif" => Ok(*CLIPBOARD_GIF_FORMAT),
         "image/jpeg" => Ok(*CLIPBOARD_JPEG_FORMAT),
-        mime => {
-            let name = windows::core::HSTRING::from(mime);
-            // SAFETY: `name` owns the null-terminated UTF-16 string for the call.
-            let id = unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) };
-            anyhow::ensure!(id != 0, "could not register clipboard format {mime}");
-            Ok(id)
-        }
+        mime => named_format_id(mime),
     }
+}
+
+fn named_format_id(name: &str) -> Result<u32> {
+    let wide = windows::core::HSTRING::from(name);
+    // SAFETY: `wide` owns the null-terminated UTF-16 string for the call.
+    let id = unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) };
+    anyhow::ensure!(id != 0, "could not register clipboard format {name}");
+    Ok(id)
+}
+
+/// The clipboard formats of dragged text, the ones to prefer first.
+pub(crate) fn text_formats(text: &TextDrag) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
+    anyhow::ensure!(!text.text().is_empty(), "no text to drag");
+    let mut formats = Vec::new();
+    for (name, data) in text.formats() {
+        formats.push((named_format_id(name)?, global_bytes(data)?));
+    }
+    prepare_string(&ClipboardString::new(text.text().to_owned()), &mut formats)?;
+    Ok(formats)
 }
 
 pub(crate) fn image_format(id: u32) -> Option<ImageFormat> {

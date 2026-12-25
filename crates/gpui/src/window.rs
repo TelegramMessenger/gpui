@@ -12049,6 +12049,7 @@ mod tests {
         cell::{Cell, RefCell},
         path::PathBuf,
         rc::Rc,
+        sync::Arc,
         time::Duration,
     };
 
@@ -12061,9 +12062,9 @@ mod tests {
         IntoElement, KeyDownEvent, Keystroke, LongPressEvent, Modifiers, MouseButton,
         MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point,
         Render, RequestFrameOptions, ScaledPixels, StatefulInteractiveElement as _, Styled,
-        TestAppContext, ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline,
-        UnderlineStyle, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla,
-        point, prelude::FluentBuilder as _, px, size,
+        TestAppContext, TextDrag, ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
+        Underline, UnderlineStyle, Window, WindowAppearance, WindowBounds, WindowOptions, canvas,
+        div, hsla, point, prelude::FluentBuilder as _, px, size,
     };
 
     #[gpui::test]
@@ -15516,6 +15517,81 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[gpui::test]
+    fn text_drag_leaves_the_window_and_comes_back(cx: &mut TestAppContext) {
+        struct TextDragView(Rc<Cell<usize>>);
+
+        impl Render for TextDragView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let drops = self.0.clone();
+                div()
+                    .id("text-drag")
+                    .size_full()
+                    .on_drag("text", |_, _, _, cx| cx.new(|_| Empty))
+                    .external_drag_payload(|text: &&str, _, _| {
+                        let text = TextDrag::new(*text).with_format("text/html", *b"<b>text</b>");
+                        Some(ExternalDragPayload::Text(text))
+                    })
+                    .on_drop(move |_: &&str, _, _| drops.set(drops.get() + 1))
+            }
+        }
+
+        let drops = Rc::new(Cell::new(0));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let drops = drops.clone();
+                move |_, _| TextDragView(drops)
+            })
+            .into();
+        let platform_window = cx.platform().expect_window(window);
+        platform_window.set_start_external_drag_result(true);
+        let update_result = cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let press = MouseDownEvent {
+                position: point(px(10.), px(10.)),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            window.dispatch_event(press.to_platform_input(), cx);
+            for x in [20., -1.] {
+                let drag = MouseMoveEvent {
+                    position: point(px(x), px(20.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                };
+                window.dispatch_event(drag.to_platform_input(), cx);
+            }
+            assert!(!cx.has_active_drag());
+
+            let position = point(px(30.), px(30.));
+            let paths = ExternalPaths::default();
+            let entered = FileDropEvent::Entered { position, paths };
+            window.dispatch_event(entered.to_platform_input(), cx);
+            assert!(
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<&str>())
+            );
+            let dropped = FileDropEvent::Submit { position };
+            window.dispatch_event(dropped.to_platform_input(), cx);
+            window.dispatch_event(FileDropEvent::Ended.to_platform_input(), cx);
+            assert!(!cx.has_active_drag());
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to drag text: {update_result:?}"
+        );
+        let text = platform_window.external_drag_text().expect("dragged text");
+        assert_eq!(text.text(), "text");
+        assert_eq!(
+            text.formats(),
+            [("text/html".to_owned(), Arc::from(*b"<b>text</b>"))]
+        );
+        assert!(platform_window.external_drag_files().is_empty());
+        assert_eq!(drops.get(), 1);
     }
 
     #[gpui::test]

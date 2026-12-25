@@ -7,7 +7,6 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::{
     ImeInput, Renderer, RendererContext, TitlebarDoubleClick, X11ClientStatePtr,
-    platform::file_uri_list,
     window::{HIDDEN_WINDOW_KEEPS_BUFFERS, WindowEvents, WindowState},
 };
 use gpui::{
@@ -2945,10 +2944,8 @@ impl PlatformWindow for X11Window {
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
-        let ExternalDragPayload::Files(paths) = payload;
-        let uri_list = file_uri_list(paths);
         let client = self.0.state.borrow().client.clone();
-        !uri_list.is_empty() && client.start_file_drag(self.0.x_window, uri_list)
+        client.start_file_drag(self.0.x_window, payload)
     }
 
     fn start_window_resize(&self, edge: ResizeEdge) {

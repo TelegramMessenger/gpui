@@ -209,6 +209,8 @@ enum XdndData {
     Requested(XdndRequest),
     Received,
     RetryOnDrop,
+    /// The text of this window is back, and GPUI has yet to hear of it.
+    Returned,
     Failed,
 }
 
@@ -234,6 +236,7 @@ impl XdndData {
             | Self::Content
             | Self::Received
             | Self::RetryOnDrop
+            | Self::Returned
             | Self::Failed => None,
         }
     }
@@ -379,7 +382,7 @@ pub(crate) struct X11ClientState {
     /// The drag of files out of one of our windows.
     file_drag: Option<FileDrag>,
     file_drag_timer: Option<RegistrationToken>,
-    dragged_files: Option<file_drag_out::DraggedFiles>,
+    dragged: Option<file_drag_out::Dragged>,
     /// The window that is handling a drop.
     drop_target: Option<xproto::Window>,
     /// Whether the event loop is about to handle the events that didn't fit in a time slice.
@@ -868,7 +871,7 @@ impl X11Connection {
                 xdnd_state: None,
                 file_drag: None,
                 file_drag_timer: None,
-                dragged_files: None,
+                dragged: None,
                 drop_target: None,
                 resumes_events: false,
                 input_order: InputOrder::default(),
@@ -1930,6 +1933,10 @@ impl X11Client {
                     );
                     let content =
                         state.offered_xdnd_content(source, &offered, window.accepted_content());
+                    // GPUI still has the text that comes back into the window it was dragged out of.
+                    let returns = state.dragged.as_ref().is_some_and(|dragged| {
+                        dragged.is_text && [source, event.window] == [dragged.source; 2]
+                    });
                     drop(state);
                     self.end_xdnd(false);
                     self.0.borrow_mut().xdnd_state = Some(Xdnd {
@@ -1937,7 +1944,9 @@ impl X11Client {
                         target: event.window,
                         drag_type,
                         position: Point::default(),
-                        data: if drag_type != atoms.TextUriList && !content.is_empty() {
+                        data: if returns {
+                            XdndData::Returned
+                        } else if drag_type != atoms.TextUriList && !content.is_empty() {
                             XdndData::Content
                         } else if drag_type == x11rb::NONE {
                             XdndData::Failed
@@ -1988,6 +1997,13 @@ impl X11Client {
                         XdndData::Received => {
                             Some(PlatformInput::FileDrop(FileDropEvent::Pending { position }))
                         }
+                        XdndData::Returned => {
+                            drag.data = XdndData::Received;
+                            Some(PlatformInput::FileDrop(FileDropEvent::Entered {
+                                position,
+                                paths: gpui::ExternalPaths::default(),
+                            }))
+                        }
                         XdndData::Content => Some(drag.content_input()),
                         XdndData::Unrequested
                         | XdndData::Requested(_)
@@ -2013,7 +2029,7 @@ impl X11Client {
                             return self.request_xdnd_content();
                         }
                         XdndData::Received => true,
-                        XdndData::Failed => false,
+                        XdndData::Returned | XdndData::Failed => false,
                     };
                     drop(state);
                     self.end_xdnd(accepted);
@@ -2524,7 +2540,15 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 state.modifiers = modifiers;
                 state.restore_cursor_after_hide();
+                // Its own drag follows the pointer as a drop does, not as moves.
+                let is_dragged_out = state
+                    .file_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.source == event.event && drag.has_button());
                 drop(state);
+                if is_dragged_out {
+                    return None;
+                }
                 window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
                     position,
                     pressed_button: pressed_button_from_mask(event.buttons[0]),
@@ -3529,7 +3553,7 @@ impl X11ClientState {
                 drag.drag_type == self.atoms.TextUriList
             }
             XdndData::Content | XdndData::Received => true,
-            XdndData::Failed => false,
+            XdndData::Returned | XdndData::Failed => false,
         };
         let accepted = accepted && !self.is_blocked(drag.target);
         xdnd_send_status(

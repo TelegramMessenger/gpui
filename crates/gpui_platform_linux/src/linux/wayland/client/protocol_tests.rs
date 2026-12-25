@@ -4,7 +4,7 @@ use crate::linux::{LinuxCommon, wayland::clipboard::TEXT_MIME_TYPES};
 use gpui::{
     Bounds, ClipboardEntry, ClipboardItem, ClipboardKind, Empty, ExternalContentKinds,
     ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, GraphicalEnvironment, Pixels,
-    PlatformInput, PlatformWindow, Point, Size, WindowBounds, WindowHandle, WindowKind,
+    PlatformInput, PlatformWindow, Point, Size, TextDrag, WindowBounds, WindowHandle, WindowKind,
     WindowParams, point, popup::PopupOptions, px, size,
 };
 use std::{
@@ -343,6 +343,48 @@ fn dragged_files_are_offered_for_copying_only() {
     let source = session.last_request(manager, new_source)[0];
     let actions = session.requests(source, wl_data_source::REQ_SET_ACTIONS_OPCODE);
     assert_eq!(actions, [[DndAction::Copy.bits()]]);
+}
+
+#[test]
+fn dragged_text_is_offered_in_its_formats_and_can_come_back() {
+    let mut session = Session::connect(&[("wl_data_device_manager", 3)]);
+    let window = session.open_window(1, WindowKind::Normal);
+    let wm_base = session.bound("xdg_wm_base");
+    let surface = session.last_request(wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[1];
+    let _other = session.open_window(2, WindowKind::Normal);
+    let other = session.last_request(wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[1];
+    let nothing = ExternalDragPayload::Text(TextDrag::default());
+    assert!(!window.start_external_drag(&nothing));
+    let text = TextDrag::new("näive\ntext").with_format("text/html", *b"<b>text</b>");
+    assert!(window.start_external_drag(&ExternalDragPayload::Text(text)));
+
+    let manager = session.bound("wl_data_device_manager");
+    let new_source = wl_data_device_manager::REQ_CREATE_DATA_SOURCE_OPCODE;
+    let source = session.last_request(manager, new_source)[0];
+    let offers = session.requests(source, wl_data_source::REQ_OFFER_OPCODE);
+    let offers: Vec<String> = offers.iter().map(|words| string(words)).collect();
+    assert_eq!(offers[0], "text/html");
+    assert_eq!(offers[1..], TEXT_MIME_TYPES);
+    assert_eq!(session.paste(source, "text/html"), "<b>text</b>");
+    for plain in TEXT_MIME_TYPES {
+        assert_eq!(session.paste(source, plain), "näive\ntext");
+    }
+
+    // Only the window that the text came from takes it back.
+    let get_device = wl_data_device_manager::REQ_GET_DATA_DEVICE_OPCODE;
+    let device = session.last_request(manager, get_device)[0];
+    let offer = 0xff00_0000;
+    for (offer, surface, accepted) in [(offer, other, 0), (offer + 1, surface, 1)] {
+        session.emit(device, wl_data_device::EVT_DATA_OFFER_OPCODE, &[offer]);
+        let mime_type = string_arguments("text/plain");
+        session.emit(offer, wl_data_offer::EVT_OFFER_OPCODE, &mime_type);
+        let enter = [offer, surface, 0, 0, offer];
+        session.emit(device, wl_data_device::EVT_ENTER_OPCODE, &enter);
+        let count = |opcode| session.requests(offer, opcode).len();
+        assert_eq!(count(wl_data_offer::REQ_ACCEPT_OPCODE), accepted);
+        assert_eq!(count(wl_data_offer::REQ_DESTROY_OPCODE), 1 - accepted);
+        assert_eq!(count(wl_data_offer::REQ_RECEIVE_OPCODE), 0);
+    }
 }
 
 #[test]

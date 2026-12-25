@@ -29,6 +29,8 @@ mod candidate_window;
 mod compose;
 #[cfg(feature = "x11")]
 mod file_drop;
+#[cfg(feature = "wayland")]
+mod text_drag_out;
 
 thread_local! {
     static NEEDLESS_LIBRARIES: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };

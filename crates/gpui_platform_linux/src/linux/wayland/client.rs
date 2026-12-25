@@ -9,7 +9,6 @@ use std::{
     },
     path::PathBuf,
     rc::{Rc, Weak},
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -95,9 +94,9 @@ use crate::linux::RendererContext;
 use crate::linux::dropped_content::{ContentFormat, choose_content, content_kinds};
 use crate::linux::finger_scroll::{FingerScroll, PIXELS_PER_UNIT};
 use crate::linux::{
-    ClickState, ComposeField, ComposeLoader, ImeInput, LinuxCommon, LinuxKeyboardLayout,
+    ClickState, ComposeField, ComposeLoader, DragOffer, ImeInput, LinuxCommon, LinuxKeyboardLayout,
     PIPE_READ_TIMEOUT, SCROLL_LINES, TRANSFER_TIME, TitlebarDoubleClick, apply_composed_text,
-    capslock_from_xkb, cursor_style_to_icon_names, file_uri_list, keystroke_from_xkb,
+    capslock_from_xkb, cursor_style_to_icon_names, external_drag_offer, keystroke_from_xkb,
     keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context, open_uri_internal,
     paths_from_uri_list, pinch_delta, read_fd_with_limit, reveal_path_internal, take_compose_state,
     wayland::{
@@ -1008,13 +1007,14 @@ where
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DataSourceKind {
     Clipboard,
-    /// A file drag, with the URI list that it offers.
-    Drag(Arc<[u8]>),
+    /// A drag out of a window, with what it offers.
+    Drag(DragOffer),
 }
 
 pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     window: WaylandWindowStatePtr,
+    is_text: bool,
     /// Whether the pointer has left the window since, as it does when the compositor takes it for
     /// the drag.
     pointer_left: bool,
@@ -1297,18 +1297,17 @@ impl WaylandClientStatePtr {
             return false;
         };
 
-        let ExternalDragPayload::Files(paths) = payload;
-        let uri_list = file_uri_list(paths);
-        if uri_list.is_empty() {
+        let offer = external_drag_offer(payload);
+        if offer.is_empty() {
             return false;
         }
 
         let serial = state.serial_tracker.get(SerialKind::MousePress);
-        let source = data_device_manager.create_data_source(
-            &state.globals.qh,
-            DataSourceKind::Drag(uri_list.into_bytes().into()),
-        );
-        source.offer(FILE_LIST_MIME_TYPE.to_string());
+        let source = data_device_manager
+            .create_data_source(&state.globals.qh, DataSourceKind::Drag(offer.clone()));
+        for (mime_type, _) in offer.iter() {
+            source.offer(mime_type.clone());
+        }
         // File managers can choose a move within a disk, which takes the file away from the app.
         source.set_actions(DndAction::Copy);
         data_device.start_drag(Some(&source), surface, None, serial.as_raw());
@@ -1316,6 +1315,7 @@ impl WaylandClientStatePtr {
         state.external_drag = Some(ExternalDrag {
             source,
             window,
+            is_text: matches!(payload, ExternalDragPayload::Text(_)),
             pointer_left: false,
         });
         true
@@ -4378,6 +4378,14 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
 
         let mut content = Vec::new();
         let mut has_files = false;
+        // GPUI still has the text that comes back into the window that it was dragged out of.
+        let returns = if let wl_data_device::Event::Enter { surface, .. } = &event {
+            let drag = state.external_drag.as_ref();
+            drag.is_some_and(|drag| drag.is_text && drag.window.surface() == *surface)
+        } else {
+            false
+        };
+
         // A MIME announcement can also belong to the clipboard. Only drag enter
         // identifies the offer to accept and supplies its serial.
         if let wl_data_device::Event::Enter {
@@ -4405,7 +4413,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 .map(|(index, format)| (types[index].clone(), format))
                 .collect();
             has_files = !is_blocked && DataOffer::offers_files(&state.data_offers, offer);
-            if has_files {
+            if returns && !is_blocked {
+                offer.accept(*serial, Some(TEXT_MIME_TYPES[0].to_owned()));
+            } else if has_files {
                 offer.accept(*serial, Some(FILE_LIST_MIME_TYPE.to_owned()));
             } else if let Some((mime_type, _)) = content.first() {
                 offer.accept(*serial, Some(mime_type.clone()));
@@ -4456,7 +4466,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let position = Point::new(x.into(), y.into());
                     const ACTIONS: DndAction = DndAction::Copy;
                     data_offer.set_actions(ACTIONS, ACTIONS);
-                    if !has_files {
+                    if !has_files && !returns {
                         state.drag.position = position;
                         let (window, event) =
                             state.drag.enter_content(data_offer, drag_window, content);
@@ -4468,32 +4478,36 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let read = state.drag.begin_uri_read(position);
                     let previous_drop = state.drag.previous_drop.clone();
 
-                    let Some(pipe) = Pipe::new().log_err() else {
-                        data_offer.destroy();
-                        return;
-                    };
-                    data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
-                        BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
-                    });
-                    let fd = pipe.read;
-                    drop(pipe.write);
+                    let read_task = if returns {
+                        None
+                    } else {
+                        let Some(pipe) = Pipe::new().log_err() else {
+                            data_offer.destroy();
+                            return;
+                        };
+                        data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
+                            BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+                        });
+                        let fd = pipe.read;
+                        drop(pipe.write);
 
-                    let executor = state
-                        .common
-                        .borrow()
-                        .foreground_executor
-                        .background_executor();
-                    let read_task = executor.spawn(async {
-                        // The next drop waits for this one, so the whole list has one deadline.
-                        let buffer = read_fd_with_limit(
-                            fd,
-                            PIPE_READ_TIMEOUT,
-                            ExternalContent::MAX_BYTES,
-                            Instant::now() + TRANSFER_TIME,
-                        )?;
-                        let text = String::from_utf8(buffer)?;
-                        anyhow::Ok(text)
-                    });
+                        let executor = state
+                            .common
+                            .borrow()
+                            .foreground_executor
+                            .background_executor();
+                        Some(executor.spawn(async {
+                            // The next drop waits for this one, so the whole list has one deadline.
+                            let buffer = read_fd_with_limit(
+                                fd,
+                                PIPE_READ_TIMEOUT,
+                                ExternalContent::MAX_BYTES,
+                                Instant::now() + TRANSFER_TIME,
+                            )?;
+                            let text = String::from_utf8(buffer)?;
+                            anyhow::Ok(text)
+                        }))
+                    };
 
                     let this = this.clone();
                     let foreground = state.common.borrow().foreground_executor.clone();
@@ -4506,18 +4520,20 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                 // При закрытии предыдущего окна ожидание также заканчивается.
                                 let _ = previous.await;
                             }
-                            let file_list = match read_task.await {
-                                Ok(list) => list,
-                                Err(err) => {
-                                    log::error!("error reading drag and drop pipe: {err:?}");
-                                    String::new()
-                                }
+                            let paths = if let Some(read_task) = read_task {
+                                let file_list = match read_task.await {
+                                    Ok(list) => list,
+                                    Err(err) => {
+                                        log::error!("error reading drag and drop pipe: {err:?}");
+                                        String::new()
+                                    }
+                                };
+                                // Prevent dropping text from other programs.
+                                Some(gpui::ExternalPaths(paths_from_uri_list(&file_list)))
+                                    .filter(|paths| !paths.paths().is_empty())
+                            } else {
+                                Some(gpui::ExternalPaths::default())
                             };
-
-                            let paths = paths_from_uri_list(&file_list);
-
-                            // Prevent dropping text from other programs.
-                            let paths = (!paths.is_empty()).then_some(gpui::ExternalPaths(paths));
                             let Some(client) = this.0.upgrade() else {
                                 data_offer.destroy();
                                 return;
@@ -4799,8 +4815,10 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                 state.clipboard.cancel_source(&data_source.id());
                 data_source.destroy();
             }
-            (DataSourceKind::Drag(uri_list), wl_data_source::Event::Send { fd, .. }) => {
-                state.clipboard.send_bytes(fd, uri_list.to_vec());
+            (DataSourceKind::Drag(offer), wl_data_source::Event::Send { mime_type, fd }) => {
+                if let Some((_, data)) = offer.iter().find(|(offered, _)| *offered == mime_type) {
+                    state.clipboard.send_bytes(fd, data.to_vec());
+                }
             }
             (
                 DataSourceKind::Drag(_),
@@ -4956,7 +4974,7 @@ mod tests {
         test_client::{FIRST_SEAT, RegistryEvent, TestClient},
         *,
     };
-    use crate::linux::keyboard::tests::TextField;
+    use crate::linux::{keyboard::tests::TextField, platform::file_uri_list};
     use uuid::Uuid;
 
     #[test]

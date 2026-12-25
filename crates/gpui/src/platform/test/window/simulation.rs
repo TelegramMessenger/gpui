@@ -360,6 +360,10 @@ impl TestWindow {
         self.0.lock().external_drag_files.clone()
     }
 
+    pub(crate) fn external_drag_text(&self) -> Option<crate::TextDrag> {
+        self.0.lock().external_drag_text.clone()
+    }
+
     pub(crate) fn set_start_external_drag_result(&self, result: bool) {
         self.0.lock().start_external_drag_result = result;
     }

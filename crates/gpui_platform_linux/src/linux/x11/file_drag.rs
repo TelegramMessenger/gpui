@@ -1,4 +1,4 @@
-//! The files that the user drags out of a window, for the program that they are dropped on.
+//! The files or the text that the user drags out of a window, for the program that it is dropped on.
 //!
 //! This is the source side of XDND. The button that started the drag stays down, so the server sends
 //! its moves and its release to the window of the press, wherever the pointer is.
@@ -70,14 +70,17 @@ struct Visit {
 /// What the source and the target of a drag tell each other.
 pub(super) struct FileDrag {
     pub(super) source: xproto::Window,
+    /// The formats that the target can choose from.
+    pub(super) types: Vec<xproto::Atom>,
     visit: Option<Visit>,
     phase: Phase,
 }
 
 impl FileDrag {
-    pub(super) fn new(source: xproto::Window) -> Self {
+    pub(super) fn new(source: xproto::Window, types: Vec<xproto::Atom>) -> Self {
         Self {
             source,
+            types,
             visit: None,
             phase: Phase::Held,
         }
@@ -261,13 +264,17 @@ pub(super) fn client_message(
     message: Message,
     source: xproto::Window,
     target: Target,
+    types: &[xproto::Atom],
     atoms: &XcbAtoms,
 ) -> (xproto::Atom, [u32; 5]) {
     match message {
-        Message::Enter => (
-            atoms.XdndEnter,
-            [source, target.version << 24, atoms.TextUriList, 0, 0],
-        ),
+        Message::Enter => {
+            let [first, second, third] =
+                [0, 1, 2].map(|index| types.get(index).copied().unwrap_or(x11rb::NONE));
+            // The target reads `XdndTypeList` of the source if there are more than three.
+            let flags = target.version << 24 | u32::from(types.len() > 3);
+            (atoms.XdndEnter, [source, flags, first, second, third])
+        }
         Message::Position(Spot { x, y, time }) => {
             let place = u32::from(x as u16) << 16 | u32::from(y as u16);
             (
@@ -305,7 +312,7 @@ mod tests {
     }
 
     fn over(window: xproto::Window) -> FileDrag {
-        let mut drag = FileDrag::new(1);
+        let mut drag = FileDrag::new(1, vec![5]);
         let entered = drag.moved(Some(target(window)), HERE);
         assert_eq!(
             entered[..],

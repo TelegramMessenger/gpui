@@ -37,7 +37,7 @@ use windows::{
     core::*,
 };
 
-use crate::clipboard::{DropFiles, with_file_names};
+use crate::clipboard::{DropFiles, text_formats, with_file_names};
 use crate::display::{
     WindowsDisplay, available_monitors, get_monitor_info, get_scale_factor_for_monitor,
 };
@@ -227,9 +227,11 @@ struct WindowsWindowState {
     mouse_position: Cell<Point<Pixels>>,
     input_region: RefCell<InputRegion>,
     added_layered_for_input_region: Cell<bool>,
-    /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
+    /// The data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
-    pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
+    pending_external_drag: RefCell<Option<DragFormats>>,
+    /// Whether text of this window is in an OS drag.
+    is_dragging_text: Cell<bool>,
 }
 
 pub(crate) enum Activation {
@@ -332,6 +334,7 @@ impl WindowsWindowState {
             input_region: RefCell::default(),
             added_layered_for_input_region: Cell::new(false),
             pending_external_drag: RefCell::new(None),
+            is_dragging_text: Cell::new(false),
         })
     }
 
@@ -1775,17 +1778,16 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
-        let ExternalDragPayload::Files(paths) = payload;
-        // Encode the paths now so a payload with nothing draggable declines the drag
+        // Encode the payload now so one with nothing draggable declines the drag
         // instead of handing GPUI's drag to an OS drag that never starts.
-        let global = match drop_files_global(paths) {
-            Ok(global) => global,
+        let formats = match drag_formats(payload) {
+            Ok(formats) => formats,
             Err(error) => {
                 log::warn!("start_external_drag declined: {error:#}");
                 return false;
             }
         };
-        self.state.pending_external_drag.replace(Some(global));
+        self.state.pending_external_drag.replace(Some(formats));
         // SAFETY: `self.hwnd` is this window's handle, and the message carries no pointers.
         let posted = unsafe {
             PostMessageW(
@@ -1952,32 +1954,37 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             let cursor_position = POINT { x: pt.x, y: pt.y };
             self.1.set(DROPEFFECT_NONE);
             self.2.set(None);
-            if (*pdweffect & DROPEFFECT_COPY) != DROPEFFECT_NONE
+            let mut paths = None;
+            if self.0.state.is_dragging_text.get() {
+                // GPUI still has the text that comes back into the window that it was dragged out of.
+                paths = Some(SmallVec::new());
+            } else if (*pdweffect & DROPEFFECT_COPY) != DROPEFFECT_NONE
                 && idata_obj.QueryGetData(&config as _) == S_OK
                 && let Some(mut idata) = idata_obj.GetData(&config as _).log_err()
                 && !idata.u.hGlobal.is_invalid()
             {
                 let hdrop = HDROP(idata.u.hGlobal.0);
-                let mut paths = SmallVec::<[PathBuf; 2]>::new();
-                with_file_names(hdrop, |name| paths.push(PathBuf::from(name)));
+                let mut names = SmallVec::<[PathBuf; 2]>::new();
+                with_file_names(hdrop, |name| names.push(PathBuf::from(name)));
                 ReleaseStgMedium(&mut idata);
-                if !paths.is_empty() {
-                    self.1.set(DROPEFFECT_COPY);
-                    let mut cursor_position = cursor_position;
-                    ScreenToClient(self.0.hwnd, &mut cursor_position)
-                        .ok()
-                        .log_err();
-                    let scale_factor = self.0.state.scale_factor.get();
-                    let input = PlatformInput::FileDrop(FileDropEvent::Entered {
-                        position: logical_point(
-                            cursor_position.x as f32,
-                            cursor_position.y as f32,
-                            scale_factor,
-                        ),
-                        paths: ExternalPaths(paths),
-                    });
-                    self.handle_drag_drop(input);
-                }
+                paths = (!names.is_empty()).then_some(names);
+            }
+            if let Some(paths) = paths {
+                self.1.set(DROPEFFECT_COPY);
+                let mut cursor_position = cursor_position;
+                ScreenToClient(self.0.hwnd, &mut cursor_position)
+                    .ok()
+                    .log_err();
+                let scale_factor = self.0.state.scale_factor.get();
+                let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: logical_point(
+                        cursor_position.x as f32,
+                        cursor_position.y as f32,
+                        scale_factor,
+                    ),
+                    paths: ExternalPaths(paths),
+                });
+                self.handle_drag_drop(input);
             }
             if self.1.get() == DROPEFFECT_NONE && (*pdweffect & DROPEFFECT_COPY) != DROPEFFECT_NONE
             {
@@ -2116,9 +2123,21 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 }
 
-/// Runs the OS drag loop for `global`, the `CF_HDROP` data built by [`drop_files_global`].
-fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
-    let data_object = file_drag_data(global)?;
+/// What an OS drag offers, by clipboard format.
+type DragFormats = Vec<(u32, Owned<HGLOBAL>)>;
+
+fn drag_formats(payload: &ExternalDragPayload) -> Result<DragFormats> {
+    match payload {
+        ExternalDragPayload::Files(paths) => {
+            Ok(vec![(CF_HDROP.0 as u32, drop_files_global(paths)?)])
+        }
+        ExternalDragPayload::Text(text) => text_formats(text),
+    }
+}
+
+/// Runs the OS drag loop for the formats built by [`drag_formats`].
+fn start_external_drag(hwnd: HWND, formats: DragFormats) -> Result<DROPEFFECT> {
+    let data_object = drag_data(formats)?;
     // SAFETY: The source HWND and data object remain live throughout the OS drag loop.
     unsafe {
         Ok(SHDoDragDrop(
@@ -2130,30 +2149,32 @@ fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
     }
 }
 
-fn file_drag_data(global: Owned<HGLOBAL>) -> Result<IDataObject> {
-    // SAFETY: The format and medium describe the supplied global allocation,
-    // a valid moveable global holding `CF_HDROP` data, and both outlive the `SetData` call.
+fn drag_data(formats: DragFormats) -> Result<IDataObject> {
+    // SAFETY: Each format and medium describe one supplied global allocation,
+    // a valid moveable global holding data of that format, and both outlive the `SetData` call.
     // With `fRelease` set, a successful `SetData` takes ownership of `global`, so it is
     // forgotten rather than freed; on failure `?` returns and `global` frees it. The data
     // object keeps the data alive for as long as drop targets can query it.
     unsafe {
         let data_object: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
-        let format = FORMATETC {
-            cfFormat: CF_HDROP.0,
-            ptd: std::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: -1,
-            tymed: TYMED_HGLOBAL.0 as _,
-        };
-        let medium = STGMEDIUM {
-            tymed: TYMED_HGLOBAL.0 as _,
-            u: STGMEDIUM_0 { hGlobal: *global },
-            pUnkForRelease: std::mem::ManuallyDrop::new(None),
-        };
-        data_object.SetData(&format, &medium, true)?;
-        // `SetData` took ownership of the handle and frees it when the data object is released.
-        // Dropping `global` would free it while drop targets can still read it.
-        std::mem::forget(global);
+        for (id, global) in formats {
+            let format = FORMATETC {
+                cfFormat: u16::try_from(id)?,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as _,
+            };
+            let medium = STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as _,
+                u: STGMEDIUM_0 { hGlobal: *global },
+                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+            };
+            data_object.SetData(&format, &medium, true)?;
+            // `SetData` took ownership of the handle and frees it when the data object is released.
+            // Dropping `global` would free it while drop targets can still read it.
+            std::mem::forget(global);
+        }
         Ok(data_object)
     }
 }
@@ -8131,6 +8152,55 @@ pub(crate) mod tests {
         let only_invalid = FileDragPaths::new([(PathBuf::from("C:\\bad\0name"), false)]);
         assert!(drop_files_global(&only_invalid).is_err());
         assert!(drop_files_global(&FileDragPaths::default()).is_err());
+    }
+
+    #[test]
+    fn dragged_text_is_offered_in_its_formats_and_as_plain_text() -> anyhow::Result<()> {
+        use super::{
+            DVASPECT_CONTENT, ExternalDragPayload, FORMATETC, TYMED_HGLOBAL, drag_data,
+            drag_formats,
+        };
+        use gpui::TextDrag;
+        use windows::Win32::System::{
+            Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+            Ole::{CF_UNICODETEXT, ReleaseStgMedium},
+        };
+
+        assert!(drag_formats(&ExternalDragPayload::Text(TextDrag::default())).is_err());
+        let text = TextDrag::new("one\ntwo").with_format("HTML Format", *b"<b>one</b>");
+        let formats = drag_formats(&ExternalDragPayload::Text(text))?;
+        let ids: Vec<_> = formats.iter().map(|&(id, _)| id).collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[1], CF_UNICODETEXT.0 as u32);
+
+        let data = drag_data(formats)?;
+        let read = |id: u32| -> anyhow::Result<Vec<u8>> {
+            let format = FORMATETC {
+                cfFormat: id as u16,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as _,
+            };
+            // SAFETY: The medium holds a global that stays locked while its bytes are copied.
+            unsafe {
+                let mut medium = data.GetData(&format)?;
+                let global = medium.u.hGlobal;
+                let bytes = GlobalLock(global).cast::<u8>();
+                anyhow::ensure!(!bytes.is_null(), "GlobalLock returned null");
+                let copy = std::slice::from_raw_parts(bytes, GlobalSize(global)).to_vec();
+                GlobalUnlock(global).ok();
+                ReleaseStgMedium(&mut medium);
+                Ok(copy)
+            }
+        };
+        assert!(read(ids[0])?.starts_with(b"<b>one</b>"));
+        let plain: Vec<u8> = "one\r\ntwo\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(read(ids[1])?.starts_with(&plain));
+        Ok(())
     }
 
     #[test]

@@ -45,16 +45,17 @@ use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSApplication, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBeep, NSButton, NSColor, NSDragOperation, NSDraggingContext,
     NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSDraggingItem,
-    NSEventModifierFlags, NSEventType, NSModalResponseAbort, NSPasteboard, NSPasteboardWriting,
-    NSRequestUserAttentionType, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
-    NSWindowButton, NSWindowCollectionBehavior, NSWindowListOptions, NSWindowOcclusionState,
-    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSEventModifierFlags, NSEventType, NSModalResponseAbort, NSPasteboard, NSPasteboardItem,
+    NSPasteboardTypeString, NSPasteboardWriting, NSRequestUserAttentionType, NSScreen,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement,
+    NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSWindow, NSWindowAnimationBehavior, NSWindowButton,
+    NSWindowCollectionBehavior, NSWindowListOptions, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint,
+    NSArray, NSAttributedString, NSData, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint,
     NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
@@ -2645,9 +2646,12 @@ impl PlatformWindow for MacWindow {
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
-        let ExternalDragPayload::Files(paths) = payload;
-        if paths.entries().is_empty() {
-            log::warn!("start_external_drag declined: no paths");
+        let (paths, text) = match payload {
+            ExternalDragPayload::Files(paths) => (paths.entries(), None),
+            ExternalDragPayload::Text(text) => (&[][..], Some(text)),
+        };
+        if paths.is_empty() && text.is_none_or(|text| text.text().is_empty()) {
+            log::warn!("start_external_drag declined: nothing to drag");
             return false;
         }
 
@@ -2681,7 +2685,21 @@ impl PlatformWindow for MacWindow {
                 NSSize::new(32., 32.),
             );
 
-            for (path, is_directory) in paths.entries() {
+            if let Some(text) = text {
+                let contents = NSPasteboardItem::new();
+                for (name, data) in text.formats() {
+                    contents.setData_forType(&NSData::with_bytes(data), &NSString::from_str(name));
+                }
+                contents
+                    .setString_forType(&NSString::from_str(text.text()), NSPasteboardTypeString);
+                let writer = ProtocolObject::<dyn NSPasteboardWriting>::from_ref(&*contents);
+                let item =
+                    NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
+                item.setDraggingFrame(frame);
+                let _: () = msg_send![dragging_items, addObject: Retained::as_ptr(&item)];
+            }
+
+            for (path, is_directory) in paths {
                 // Preserve non-UTF-8 paths
                 let Ok(path_bytes) = CString::new(path.as_os_str().as_bytes()) else {
                     log::warn!("start_external_drag skipped path containing an interior nul byte");
@@ -4416,6 +4434,9 @@ fn screen_point_to_gpui_point(this: &AnyObject, position: NSPoint) -> Point<Pixe
 /// Lets other applications drag files and the accepted content over the window.
 fn register_dragged_types(native_window: *mut AnyObject, accepted: ExternalContentKinds) {
     let mut types = dragged_content_types(accepted);
+    // The window takes its own text back, whatever it accepts from others.
+    // SAFETY: AppKit provides a process-lifetime type constant.
+    types.push(unsafe { NSPasteboardTypeString }.retain());
     #[expect(
         deprecated,
         reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
@@ -4441,7 +4462,11 @@ extern "C" fn dragging_entered(
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
     let pasteboard = dragging_pasteboard(dragging_info);
-    let paths = pasteboard.as_deref().and_then(external_paths);
+    // GPUI still has the text that comes back into the window that it was dragged out of.
+    let paths = pasteboard
+        .as_deref()
+        .and_then(external_paths)
+        .or_else(|| is_source_window.then(ExternalPaths::default));
     let accepted = window_state.lock().accepted_content;
     let content = pasteboard
         .filter(|_| paths.is_none() && !accepted.is_empty())

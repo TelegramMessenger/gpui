@@ -3,7 +3,7 @@ use super::{
     input_tests::{Display, TestWindow, xdotool},
     *,
 };
-use gpui::{ExternalDragPayload, FileDragPaths, MouseButton};
+use gpui::{ExternalDragPayload, FileDragPaths, MouseButton, TextDrag};
 use std::cell::Cell;
 use x11rb::{
     protocol::xproto::{CreateWindowAux, InputFocus, WindowClass},
@@ -29,6 +29,8 @@ struct Target {
     heard: RefCell<Vec<&'static str>>,
     files: RefCell<Option<Vec<u8>>>,
     offered: RefCell<Vec<xproto::Atom>>,
+    /// The type that it asks for.
+    wanted: Cell<&'static str>,
 }
 
 impl Target {
@@ -58,6 +60,7 @@ impl Target {
             heard: RefCell::default(),
             files: RefCell::default(),
             offered: RefCell::default(),
+            wanted: Cell::new("text/uri-list"),
         };
         target.set(window, "XdndAware", AtomEnum::ATOM, 5);
         target.connection.map_window(window).unwrap();
@@ -114,7 +117,13 @@ impl Target {
                     let [source, _, _, time, _] = data;
                     assert_eq!(message.window, self.window);
                     if message.type_ == self.atom("XdndEnter") {
-                        assert_eq!(data[1..], [5 << 24, self.atom("text/uri-list"), 0, 0]);
+                        if self.wanted.get() == "text/uri-list" {
+                            assert_eq!(data[1..], [5 << 24, self.atom("text/uri-list"), 0, 0]);
+                        } else {
+                            let types = ["text/html", "text/plain;charset=utf-8", "UTF8_STRING"];
+                            let [first, second, third] = types.map(|name| self.atom(name));
+                            assert_eq!(data[1..], [5 << 24 | 1, first, second, third]);
+                        }
                         self.hear("enter");
                     } else if message.type_ == self.atom("XdndPosition") {
                         assert_eq!(data[4], self.atom("XdndActionCopy"));
@@ -132,7 +141,7 @@ impl Target {
                     } else if message.type_ == self.atom("XdndDrop") {
                         self.hear("drop");
                         self.convert("TARGETS", data[2]);
-                        self.convert("text/uri-list", data[2]);
+                        self.convert(self.wanted.get(), data[2]);
                     }
                 }
                 Event::SelectionNotify(event) => {
@@ -165,6 +174,14 @@ impl Target {
 
 /// Presses the button in the window and drags two files out of it.
 fn drag_out(display: &mut Display, window: &TestWindow) {
+    let files = FileDragPaths::new([
+        (PathBuf::from("/tmp/a b.txt"), false),
+        (PathBuf::from("/tmp/folder"), true),
+    ]);
+    drag_payload_out(display, window, &ExternalDragPayload::Files(files));
+}
+
+fn drag_payload_out(display: &mut Display, window: &TestWindow, payload: &ExternalDragPayload) {
     xdotool(&["mousemove", "50", "50", "mousedown", "1"]);
     display.wait_until("the button is down", || {
         matches!(
@@ -173,13 +190,8 @@ fn drag_out(display: &mut Display, window: &TestWindow) {
         )
     });
     window.input.borrow_mut().clear();
-    let files = FileDragPaths::new([
-        (PathBuf::from("/tmp/a b.txt"), false),
-        (PathBuf::from("/tmp/folder"), true),
-    ]);
     assert!(window.window.can_start_external_drag());
-    let files = ExternalDragPayload::Files(files);
-    assert!(window.window.start_external_drag(&files));
+    assert!(window.window.start_external_drag(payload));
 }
 
 /// How often GPUI has heard that the drag is over. It gets no button and no moves meanwhile.
@@ -241,6 +253,79 @@ fn isolated_display_files_are_dragged_to_another_program() {
             [target.atom("TARGETS"), target.atom("text/uri-list")]
         );
     }
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_text_is_dragged_to_another_program() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let target = Target::open(200);
+    let text = TextDrag::new("näive\ntext").with_format("text/html", *b"<b>text</b>");
+    let payload = ExternalDragPayload::Text(text);
+    let nothing = ExternalDragPayload::Text(TextDrag::default());
+    assert!(!window.window.start_external_drag(&nothing));
+    for (wanted, expected) in [
+        ("text/html", "<b>text</b>"),
+        ("text/plain;charset=utf-8", "näive\ntext"),
+        ("UTF8_STRING", "näive\ntext"),
+        ("text/plain", "näive\ntext"),
+    ] {
+        target.wanted.set(wanted);
+        target.heard.borrow_mut().clear();
+        drag_payload_out(&mut display, &window, &payload);
+        xdotool(&["mousemove", "250", "50"]);
+        display.wait_until("the text is over the target", || {
+            target.heard() == ["enter", "position"]
+        });
+        xdotool(&["mouseup", "1"]);
+        display.wait_until("the text arrives", || {
+            target.heard();
+            ended(&window) == 1
+        });
+        assert_eq!(target.files.take().unwrap(), expected.as_bytes());
+        let types = [
+            "TARGETS",
+            "text/html",
+            "text/plain;charset=utf-8",
+            "UTF8_STRING",
+            "text/plain",
+        ];
+        assert_eq!(target.offered.take(), types.map(|name| target.atom(name)));
+    }
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_text_can_come_back_into_its_window() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let target = Target::open(200);
+    target.wanted.set("text/plain");
+    let text = TextDrag::new("text").with_format("text/html", *b"<b>text</b>");
+    drag_payload_out(&mut display, &window, &ExternalDragPayload::Text(text));
+    xdotool(&["mousemove", "250", "50"]);
+    display.wait_until("the text is over the target", || {
+        target.heard() == ["enter", "position"]
+    });
+    xdotool(&["mousemove", "50", "50"]);
+    display.wait_until("the text is back", || {
+        window.input.borrow().iter().any(|input| {
+            matches!(input, PlatformInput::FileDrop(FileDropEvent::Entered { paths, .. })
+                if paths.paths().is_empty())
+        })
+    });
+    xdotool(&["mouseup", "1"]);
+    display.wait_until("the drag is over", || ended(&window) == 1);
+    let input = window.input.borrow();
+    let drops = input
+        .iter()
+        .filter(|input| matches!(input, PlatformInput::FileDrop(FileDropEvent::Submit { .. })));
+    assert_eq!(drops.count(), 1);
+    assert_eq!(target.heard(), ["enter", "position", "leave"]);
+    let state = display.client.0.0.borrow();
+    assert_eq!(state.pointer.position, point(px(50.), px(50.)));
+    assert_eq!(pressed_button_from_mask(state.pointer.buttons), None);
 }
 
 #[test]

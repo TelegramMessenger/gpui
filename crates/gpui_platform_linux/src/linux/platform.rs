@@ -1902,6 +1902,31 @@ pub(super) fn file_uri_list(paths: &gpui::FileDragPaths) -> String {
         })
 }
 
+/// What a drag out of a window offers, by MIME type. It is empty if there is nothing to drag.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn external_drag_offer(payload: &gpui::ExternalDragPayload) -> DragOffer {
+    match payload {
+        gpui::ExternalDragPayload::Files(paths) => {
+            let uri_list = file_uri_list(paths);
+            (!uri_list.is_empty())
+                .then(|| ("text/uri-list".to_owned(), uri_list.into_bytes().into()))
+                .into_iter()
+                .collect()
+        }
+        gpui::ExternalDragPayload::Text(text) if text.text().is_empty() => DragOffer::default(),
+        gpui::ExternalDragPayload::Text(text) => {
+            let plain: Arc<[u8]> = text.text().as_bytes().into();
+            let names = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+            let plain = names.map(|name| (name.to_owned(), plain.clone()));
+            text.formats().iter().cloned().chain(plain).collect()
+        }
+    }
+}
+
+/// The formats of a drag out of a window, the ones to prefer first.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) type DragOffer = Arc<[(String, Arc<[u8]>)]>;
+
 /// The paths of the local files that a `text/uri-list` names.
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn paths_from_uri_list(uri_list: &str) -> SmallVec<[PathBuf; 2]> {

@@ -3,7 +3,7 @@ use crate::{
     Instant, Keystroke, Modifiers, Pixels, Point, Size, point, seal::Sealed,
 };
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
+use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf, sync::Arc};
 
 mod click_counter;
 pub use click_counter::ClickCounter;
@@ -857,6 +857,46 @@ impl ExternalContent {
 pub enum ExternalDragPayload {
     /// Real on-disk paths, handed to the platform as an outbound file drag.
     Files(FileDragPaths),
+    /// Text, handed to the platform as an outbound drag that copies it.
+    Text(TextDrag),
+}
+
+/// Text handed to the platform for a native drag, plain and in the other formats that it is
+/// offered in.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct TextDrag {
+    text: String,
+    formats: Vec<(String, Arc<[u8]>)>,
+}
+
+impl TextDrag {
+    /// Creates a drag of plain text. A drag without text doesn't start.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            formats: Vec::new(),
+        }
+    }
+
+    /// Offers the text in one more format, ahead of plain text.
+    ///
+    /// The platform names the format: a MIME type on Linux, the name of a registered clipboard
+    /// format on Windows and a uniform type identifier on macOS. The bytes go to the application
+    /// that takes the drop as they are.
+    pub fn with_format(mut self, name: impl Into<String>, data: impl Into<Arc<[u8]>>) -> Self {
+        self.formats.push((name.into(), data.into()));
+        self
+    }
+
+    /// The plain text.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The other formats, in the order in which they were added.
+    pub fn formats(&self) -> &[(String, Arc<[u8]>)] {
+        &self.formats
+    }
 }
 
 /// Paths handed to the platform for a native file drag. Directory metadata is

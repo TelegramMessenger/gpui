@@ -5,7 +5,10 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{Ole::RevokeDragDrop, SystemServices::*},
+        System::{
+            Ole::{CF_HDROP, RevokeDragDrop},
+            SystemServices::*,
+        },
         UI::{
             Accessibility::{IRawElementProviderSimple, UiaReturnRawElementProvider},
             Controls::*,
@@ -33,7 +36,7 @@ use crate::system_settings::WheelScrollAmount;
 use crate::util::{HiLoWord, get_window_long, logical_point};
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
-    is_window_presentable, request_foreground, start_file_drag,
+    is_window_presentable, request_foreground, start_external_drag,
 };
 use gpui::*;
 
@@ -2237,8 +2240,11 @@ impl WindowsWindowInner {
     }
 
     fn handle_start_external_drag(self: &Rc<Self>, handle: HWND) -> Option<isize> {
-        let global = self.state.pending_external_drag.take()?;
-        start_file_drag(handle, global).log_err();
+        let formats = self.state.pending_external_drag.take()?;
+        let has_files = formats.iter().any(|&(id, _)| id == CF_HDROP.0 as u32);
+        self.state.is_dragging_text.set(!has_files);
+        start_external_drag(handle, formats).log_err();
+        self.state.is_dragging_text.set(false);
         // GPUI handed its drag to the platform when it accepted this drag, and only `Ended`
         // gives it back. When this message is handled in a nested message loop while the
         // input callback is running, deliver `Ended` once that update completes instead.

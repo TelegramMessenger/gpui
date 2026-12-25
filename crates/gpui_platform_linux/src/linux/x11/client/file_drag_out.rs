@@ -1,35 +1,46 @@
-//! Hands the files that leave a window to the program that they are dropped on.
+//! Hands the files or the text that leaves a window to the program that it is dropped on.
 use super::*;
-use crate::linux::x11::file_drag::{
-    ANSWER_TIMEOUT, FileDrag, Messages, Spot, client_message, target_at,
+use crate::linux::{
+    platform::external_drag_offer,
+    x11::file_drag::{ANSWER_TIMEOUT, FileDrag, Messages, Spot, client_message, target_at},
 };
-use gpui::MouseButton;
+use gpui::{ExternalDragPayload, MouseButton};
+use std::{iter, sync::Arc};
 use x11rb::protocol::xproto::{
     KeyButMask, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent,
 };
 
 /// What this client offers in `XdndSelection`. A target can read it a little after the drop.
-pub(super) struct DraggedFiles {
-    source: xproto::Window,
-    uri_list: Vec<u8>,
+pub(super) struct Dragged {
+    pub(super) source: xproto::Window,
+    pub(super) is_text: bool,
+    formats: Vec<(xproto::Atom, Arc<[u8]>)>,
 }
 
 impl X11ClientStatePtr {
-    /// Takes over a drag whose files leave the window `source`. Returns false if there is no button
-    /// down that could end it.
+    /// Takes over a drag that leaves the window `source`. Returns false if there is nothing to drag
+    /// or no button down that could end it.
     pub(in crate::linux::x11) fn start_file_drag(
         &self,
         source: xproto::Window,
-        uri_list: String,
+        payload: &ExternalDragPayload,
     ) -> bool {
         self.get_client()
-            .and_then(|client| client.start_file_drag(source, uri_list).log_err())
+            .and_then(|client| client.start_file_drag(source, payload).log_err())
             .unwrap_or(false)
     }
 }
 
 impl X11Client {
-    fn start_file_drag(&self, source: xproto::Window, uri_list: String) -> anyhow::Result<bool> {
+    fn start_file_drag(
+        &self,
+        source: xproto::Window,
+        payload: &ExternalDragPayload,
+    ) -> anyhow::Result<bool> {
+        let offer = external_drag_offer(payload);
+        if offer.is_empty() {
+            return Ok(false);
+        }
         self.stop_file_drag_timer();
         let mut state = self.0.borrow_mut();
         let connection = state.xcb_connection.clone();
@@ -41,6 +52,27 @@ impl X11Client {
         if !pointer.mask.contains(KeyButMask::BUTTON1) {
             return Ok(false);
         }
+        let formats = offer
+            .iter()
+            .map(|(name, data)| {
+                let atom = get_reply(
+                    || "Failed to name a dragged format",
+                    connection.intern_atom(false, name.as_bytes()),
+                )?;
+                Ok((atom.atom, data.clone()))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let types: Vec<_> = formats.iter().map(|&(atom, _)| atom).collect();
+        check_reply(
+            || "Failed to list the dragged formats",
+            connection.change_property32(
+                xproto::PropMode::REPLACE,
+                source,
+                state.atoms.XdndTypeList,
+                AtomEnum::ATOM,
+                &types,
+            ),
+        )?;
         check_reply(
             || "Failed to offer the dragged files",
             connection.set_selection_owner(source, selection, x11rb::CURRENT_TIME),
@@ -49,7 +81,7 @@ impl X11Client {
         if let Some(mut last) = state.file_drag.take() {
             let was_over = last.is_over();
             let messages = last.give_up();
-            state.send_file_drag_messages(last.source, messages);
+            state.send_file_drag_messages(last.source, &last.types, messages);
             // Another window of the app never hears of the end of its drag otherwise, and keeps
             // the button down. The window that starts the drag is inside of its update now, so the
             // news comes afterwards. A drag of the same window ends with its own.
@@ -64,9 +96,12 @@ impl X11Client {
                 });
             }
         }
-        let uri_list = uri_list.into_bytes();
-        state.dragged_files = Some(DraggedFiles { source, uri_list });
-        state.file_drag = Some(FileDrag::new(source));
+        state.dragged = Some(Dragged {
+            source,
+            is_text: matches!(payload, ExternalDragPayload::Text(_)),
+            formats,
+        });
+        state.file_drag = Some(FileDrag::new(source, types));
         Ok(true)
     }
 
@@ -76,15 +111,15 @@ impl X11Client {
         let atoms = state.atoms;
         match event {
             Event::SelectionRequest(request) if request.selection == atoms.XdndSelection => {
-                state.send_dragged_files(request).log_err();
+                state.send_dragged(request).log_err();
                 return true;
             }
             Event::SelectionClear(event) if event.selection == atoms.XdndSelection => {
                 drop(state);
                 let mut state = self.0.borrow_mut();
                 state
-                    .dragged_files
-                    .take_if(|files| files.source == event.owner);
+                    .dragged
+                    .take_if(|dragged| dragged.source == event.owner);
                 return true;
             }
             _ => {}
@@ -102,6 +137,7 @@ impl X11Client {
                 let is_down = pressed_button_from_mask(event.button_mask[0]) == Some(left);
                 let spot = spot(event);
                 drop(state);
+                self.remember_pointer(event, event.button_mask[0]);
                 self.move_file_drag(is_down.then_some(spot));
                 true
             }
@@ -115,6 +151,8 @@ impl X11Client {
             {
                 let spot = spot(event);
                 drop(state);
+                let buttons = event.button_mask.first().unwrap_or(&0);
+                self.remember_pointer(event, buttons & !button_bit(event.detail));
                 // The last move can be missing, for example after a quick flick.
                 if is_held {
                     self.move_file_drag(Some(spot));
@@ -153,6 +191,16 @@ impl X11Client {
         }
     }
 
+    /// The window hears no moves meanwhile, but the pointer has to be right after the drag.
+    fn remember_pointer(&self, event: &xinput::ButtonPressEvent, buttons: u32) {
+        let mut state = self.0.borrow_mut();
+        state.pointer = PointerState {
+            position: xinput_event_position(event.event_x, event.event_y, state.scale_factor),
+            root: (event.root_x, event.root_y),
+            buttons,
+        };
+    }
+
     /// Follows the pointer, or ends the drag if its button is up.
     fn move_file_drag(&self, spot: Option<Spot>) {
         let Some(spot) = spot else {
@@ -183,8 +231,9 @@ impl X11Client {
         };
         let was_over = drag.is_over();
         let messages = step(drag);
+        let types = drag.types.clone();
         let (source, is_over, has_button) = (drag.source, drag.is_over(), drag.has_button());
-        state.send_file_drag_messages(source, messages);
+        state.send_file_drag_messages(source, &types, messages);
         if is_over && !has_button {
             state.file_drag = None;
         } else if !has_button {
@@ -202,12 +251,12 @@ impl X11Client {
     /// Ends the drag of a window that closes.
     pub(super) fn forget_file_drag(&self, source: xproto::Window) {
         let mut state = self.0.borrow_mut();
-        state.dragged_files.take_if(|files| files.source == source);
+        state.dragged.take_if(|dragged| dragged.source == source);
         let Some(mut drag) = state.file_drag.take_if(|drag| drag.source == source) else {
             return;
         };
         let messages = drag.give_up();
-        state.send_file_drag_messages(source, messages);
+        state.send_file_drag_messages(source, &drag.types, messages);
         drop(state);
         self.stop_file_drag_timer();
     }
@@ -221,9 +270,14 @@ impl X11Client {
 }
 
 impl X11ClientState {
-    fn send_file_drag_messages(&self, source: xproto::Window, messages: Messages) {
+    fn send_file_drag_messages(
+        &self,
+        source: xproto::Window,
+        types: &[xproto::Atom],
+        messages: Messages,
+    ) {
         for (target, message) in messages {
-            let (kind, data) = client_message(message, source, target, &self.atoms);
+            let (kind, data) = client_message(message, source, target, types, &self.atoms);
             // The target can be gone by now. The next move finds the window that is there instead.
             self.xcb_connection
                 .send_event(
@@ -255,7 +309,7 @@ impl X11ClientState {
         Ok(())
     }
 
-    fn send_dragged_files(&self, request: &SelectionRequestEvent) -> anyhow::Result<()> {
+    fn send_dragged(&self, request: &SelectionRequestEvent) -> anyhow::Result<()> {
         let atoms = &self.atoms;
         let connection = &self.xcb_connection;
         // ICCCM 2.2 lets older clients leave the property out.
@@ -264,21 +318,22 @@ impl X11ClientState {
             property => property,
         };
         let (mode, requestor) = (xproto::PropMode::REPLACE, request.requestor);
-        let files = self
-            .dragged_files
+        let formats = self
+            .dragged
             .as_ref()
-            .filter(|files| files.source == request.owner);
-        let written = match files {
-            Some(_) if request.target == atoms.TARGETS => {
-                let targets = [atoms.TARGETS, atoms.TextUriList];
-                let kind = AtomEnum::ATOM;
-                connection.change_property32(mode, requestor, property, kind, &targets)
-            }
-            Some(files) if request.target == atoms.TextUriList => {
-                let kind = atoms.TextUriList;
-                connection.change_property8(mode, requestor, property, kind, &files.uri_list)
-            }
-            _ => return self.answer_file_request(request, x11rb::NONE),
+            .filter(|dragged| dragged.source == request.owner)
+            .map(|dragged| dragged.formats.as_slice())
+            .unwrap_or_default();
+        let written = if !formats.is_empty() && request.target == atoms.TARGETS {
+            let types = formats.iter().map(|&(atom, _)| atom);
+            let targets: Vec<_> = iter::once(atoms.TARGETS).chain(types).collect();
+            let kind = AtomEnum::ATOM;
+            connection.change_property32(mode, requestor, property, kind, &targets)
+        } else if let Some((kind, data)) = formats.iter().find(|(atom, _)| *atom == request.target)
+        {
+            connection.change_property8(mode, requestor, property, *kind, data)
+        } else {
+            return self.answer_file_request(request, x11rb::NONE);
         };
         let property = match check_reply(|| "Failed to write the dragged files", written) {
             Ok(()) => property,

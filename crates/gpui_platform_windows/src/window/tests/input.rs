@@ -1286,8 +1286,8 @@ fn unichar_accepts_unicode_scalars_and_reports_support() -> anyhow::Result<()> {
 
 #[test]
 fn disabled_windows_refuse_file_drops() -> anyhow::Result<()> {
-    use super::super::{drop_files_global, file_drag_data, file_drop_target};
-    use gpui::{FileDragPaths, FileDropEvent};
+    use super::super::{drag_data, drag_formats, file_drop_target};
+    use gpui::{ExternalDragPayload, FileDragPaths, FileDropEvent};
     use windows::Win32::{
         Foundation::POINTL,
         System::{
@@ -1301,7 +1301,7 @@ fn disabled_windows_refuse_file_drops() -> anyhow::Result<()> {
         let inner = platform.window_for_test(hwnd).unwrap();
         let (_, target) = file_drop_target(&inner);
         let files = FileDragPaths::new([(std::path::PathBuf::from(r"C:\Temp\file.txt"), false)]);
-        let data = file_drag_data(drop_files_global(&files)?)?;
+        let data = drag_data(drag_formats(&ExternalDragPayload::Files(files))?)?;
         let events = Rc::new(RefCell::new(Vec::new()));
         inner.state.callbacks.input.set(Box::new({
             let events = events.clone();
@@ -2683,6 +2683,30 @@ fn drags_without_files_are_refused() -> anyhow::Result<()> {
     let (effects, events) = left?;
     assert_eq!(effects, [DROPEFFECT_NONE; 2]);
     assert!(events.is_empty(), "{events:?}");
+    Ok(())
+}
+
+#[test]
+fn text_of_the_window_can_come_back() -> anyhow::Result<()> {
+    let (effects, events) = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        // SAFETY: The zeroed allocation holds an empty null-terminated UTF-16 string.
+        let text = unsafe { Owned::new(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 2)?) };
+        inner.state.is_dragging_text.set(true);
+        drag_over_window(&inner, CF_UNICODETEXT, text, true)
+    })??;
+    assert_eq!(effects, [DROPEFFECT_COPY; 3]);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                PlatformInput::FileDrop(FileDropEvent::Entered { paths, .. }),
+                PlatformInput::FileDrop(FileDropEvent::Pending { .. }),
+                PlatformInput::FileDrop(FileDropEvent::Submit { .. }),
+            ] if paths.paths().is_empty()
+        ),
+        "{events:?}"
+    );
     Ok(())
 }
 
