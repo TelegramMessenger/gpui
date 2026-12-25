@@ -2718,6 +2718,56 @@ fn isolated_display_x11_text_follows_the_xft_resources() {
 
 #[cfg(feature = "x11")]
 #[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_x11_windows_take_the_apps_appearance() {
+    use gpui::WindowAppearance::{Dark, Light};
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+
+    run_app(Rc::new(LinuxPlatform::new(WindowingModes::X11)), |cx| {
+        Box::pin(async move {
+            let (observer, _) = x11rb::connect(None).unwrap();
+            let property = observer
+                .intern_atom(false, b"_GTK_THEME_VARIANT")
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom;
+            let title_bar = |window| {
+                let value = observer
+                    .get_property(false, window, property, AtomEnum::ANY, 0, 8)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .value;
+                String::from_utf8(value).unwrap()
+            };
+            let first = open_window(cx, point(px(40.), px(40.)), |_| gpui::EmptyView).await;
+            let first_id = x11_window(first, cx).parse().unwrap();
+            assert_eq!(title_bar(first_id), "");
+
+            cx.update(|cx| cx.set_window_appearance(Some(Dark)));
+            let second = open_window(cx, point(px(80.), px(80.)), |_| gpui::EmptyView).await;
+            let second_id = x11_window(second, cx).parse().unwrap();
+            for (window, id) in [(first, first_id), (second, second_id)] {
+                assert_eq!(title_bar(id), "dark");
+                let appearance = window.update(cx, |_, window, _| window.appearance());
+                assert_eq!(appearance.unwrap(), Dark);
+            }
+            assert_eq!(cx.update(|cx| cx.window_appearance()), Dark);
+
+            cx.update(|cx| cx.set_window_appearance(None));
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            assert_eq!(title_bar(first_id), "");
+            let appearance = first.update(cx, |_, window, _| window.appearance());
+            assert_eq!(appearance.unwrap(), Light);
+        })
+    });
+}
+
+#[cfg(feature = "x11")]
+#[test]
 #[ignore = "requires an isolated X11 display"]
 fn isolated_display_x11_window_title() {
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};

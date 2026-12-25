@@ -60,6 +60,10 @@ impl WaylandWindow {
             is_bgr: false,
             has_horizontal_subpixels: true,
             is_movable: true,
+            is_resizable: true,
+            is_minimizable: true,
+            content_hint:
+                wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentHint::None,
             bounds,
             pending_client_resize: None,
             unanswered_resizes: Vec::new(),

@@ -270,3 +270,24 @@ fn a_tap_and_a_pan_on_the_touchscreen_click_and_scroll(cx: &mut gpui::TestAppCon
     assert_eq!(clicks.get(), 1);
     assert!(scrolled.get() != 0., "the pan did not scroll");
 }
+
+#[test]
+fn a_tap_ends_a_composition_and_a_pan_leaves_it() {
+    let screen = Touchscreen::connect();
+    let window = screen.client.open_window();
+    screen.client.state_mut().keyboard_focused_window = Some(window.0.clone());
+    screen.client.state_mut().pre_edit_text = Some("´".to_owned());
+
+    // A finger that scrolls leaves the accent waiting for its letter, even if it comes back.
+    screen.down(&window, 0, 0, (10., 20.));
+    screen.motion(0, 16, (10., 60.));
+    screen.motion(0, 32, (10., 20.));
+    screen.up(0, 48);
+    assert_eq!(screen.client.state().pre_edit_text.as_deref(), Some("´"));
+
+    // A tap puts it in the text, as a click does.
+    screen.down(&window, 0, 100, (10., 20.));
+    screen.motion(0, 116, (13., 24.));
+    screen.up(0, 132);
+    assert_eq!(screen.client.state().pre_edit_text, None);
+}

@@ -2151,9 +2151,10 @@ impl App {
     /// the OS-wide setting. Pass `None` to clear the override and follow the system again.
     /// The current value is reported by [`App::window_appearance`].
     ///
-    /// On macOS and Windows this updates the native window chrome of every window. Use this
-    /// when the app uses a dark theme while the system is in light mode (or vice versa)
-    /// so the window edges render to match the theme. While an appearance is forced,
+    /// On macOS, Windows and Linux this updates the native window chrome of every window. Use
+    /// this when the app uses a dark theme while the system is in light mode (or vice versa)
+    /// so the window edges render to match the theme. On Linux that chrome is the title bar of
+    /// an X11 window manager that reads `_GTK_THEME_VARIANT`. While an appearance is forced,
     /// windows stop tracking system light/dark changes; pass `None` to resume following
     /// the system. On other platforms this is a no-op.
     pub fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {

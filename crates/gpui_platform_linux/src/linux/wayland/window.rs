@@ -19,6 +19,7 @@ use wayland_client::{
     protocol::{wl_callback, wl_output, wl_seat, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentHint;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::xdg_popup;
@@ -35,8 +36,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 use super::cpu_surface::WaylandCpuSurface;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
-    Globals, ImeInput, Output, PendingActivation, Renderer, RendererContext, WaylandClientStatePtr,
-    get_window, reaches_blocked_window,
+    Globals, ImeInput, Output, PendingActivation, Renderer, RendererContext, TitlebarDoubleClick,
+    WaylandClientStatePtr, get_window, reaches_blocked_window,
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
@@ -145,6 +146,23 @@ fn clamp_wayland_min_size(size: Size<Pixels>) -> (i32, i32) {
     (clamp(size.width), clamp(size.height))
 }
 
+/// What an input method or an on-screen keyboard may do with the text of a field.
+fn content_hint(configuration: &gpui::TextInputConfiguration) -> ContentHint {
+    let mut hint = match configuration.autocapitalize {
+        gpui::Autocapitalize::None => ContentHint::None,
+        gpui::Autocapitalize::Words => ContentHint::Titlecase,
+        gpui::Autocapitalize::Sentences => ContentHint::AutoCapitalization,
+        gpui::Autocapitalize::Characters => ContentHint::Uppercase,
+    };
+    if configuration.suggestions {
+        hint |= ContentHint::Completion | ContentHint::Spellcheck;
+    }
+    if configuration.autocorrect {
+        hint |= ContentHint::Spellcheck;
+    }
+    hint
+}
+
 pub(super) struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
     parent: Option<WaylandWindowStatePtr>,
@@ -174,6 +192,10 @@ pub(super) struct WaylandWindowState {
     has_horizontal_subpixels: bool,
     /// Whether the user can drag the window by its own titlebar.
     is_movable: bool,
+    is_resizable: bool,
+    is_minimizable: bool,
+    /// What an input method may do with the text of the focused field.
+    content_hint: ContentHint,
     bounds: Bounds<Pixels>,
     pending_client_resize: Option<Size<Pixels>>,
     /// Sizes that the app gave the window and the compositor hasn't answered, oldest first.
@@ -872,6 +894,9 @@ impl WaylandWindowState {
             is_bgr: false,
             has_horizontal_subpixels: true,
             is_movable: options.is_movable,
+            is_resizable: options.is_resizable,
+            is_minimizable: options.is_minimizable,
+            content_hint: ContentHint::None,
             bounds,
             pending_client_resize: None,
             unanswered_resizes: Vec::new(),
@@ -2174,6 +2199,10 @@ impl WaylandWindowStatePtr {
         marked
     }
 
+    pub(super) fn content_hint(&self) -> ContentHint {
+        self.state.borrow().content_hint
+    }
+
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<Pixels>> {
         let mut state = self.state.borrow_mut();
         let mut bounds: Option<Bounds<Pixels>> = None;
@@ -2667,6 +2696,15 @@ impl PlatformWindow for WaylandWindow {
         self.borrow_mut().input_handler = Some(input_handler);
     }
 
+    fn set_text_input_configuration(&mut self, configuration: gpui::TextInputConfiguration) {
+        let client = {
+            let mut state = self.borrow_mut();
+            state.content_hint = content_hint(&configuration);
+            state.client.clone()
+        };
+        client.update_content_type();
+    }
+
     fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
         if matches!(change, gpui::TextInputStateChange::FocusLost) {
             self.0.callbacks.borrow_mut().input_handler_generation += 1;
@@ -2795,6 +2833,18 @@ impl PlatformWindow for WaylandWindow {
     fn minimize(&self) {
         if let Some(toplevel) = self.borrow().surface_state.toplevel() {
             toplevel.set_minimized();
+        }
+    }
+
+    /// Does what the desktop does when a title bar is clicked twice.
+    fn titlebar_double_click(&self, is_resizable: bool, is_minimizable: bool) {
+        let client = self.borrow().client.clone();
+        match client.titlebar_double_click() {
+            TitlebarDoubleClick::Maximize if is_resizable => self.zoom(),
+            TitlebarDoubleClick::Minimize if is_minimizable => self.minimize(),
+            TitlebarDoubleClick::Maximize
+            | TitlebarDoubleClick::Minimize
+            | TitlebarDoubleClick::Nothing => {}
         }
     }
 
@@ -3111,7 +3161,12 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn window_controls(&self) -> WindowControls {
-        self.borrow().window_controls
+        let state = self.borrow();
+        WindowControls {
+            maximize: state.window_controls.maximize && state.is_resizable,
+            minimize: state.window_controls.minimize && state.is_minimizable,
+            ..state.window_controls
+        }
     }
 
     fn set_client_inset(&self, inset: Pixels) {

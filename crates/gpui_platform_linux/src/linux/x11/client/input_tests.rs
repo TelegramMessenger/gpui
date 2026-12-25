@@ -942,3 +942,36 @@ fn isolated_display_asks_again_which_devices_are_touchscreens_when_devices_come_
         .handle_event(Event::XinputHierarchy(Default::default()));
     assert!(client.borrow().touch_devices.is_empty());
 }
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_a_tap_ends_a_composition_and_a_pan_leaves_it() {
+    const TOUCHSCREEN: xinput::DeviceId = 90;
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let state = display.client.0.0.clone();
+    state.borrow_mut().touch_devices.insert(TOUCHSCREEN, true);
+    state.borrow_mut().keyboard_focused_window = Some(window.id);
+    state.borrow_mut().pre_edit_text = Some("´".to_owned());
+    let send = |kind: fn(xinput::TouchBeginEvent) -> Event, time, at| {
+        let event = touch_event(kind, window.id, (TOUCHSCREEN, 1, time), at);
+        display.client.handle_event(event);
+    };
+    let (begin, update, end) = (
+        Event::XinputTouchBegin as fn(_) -> _,
+        Event::XinputTouchUpdate as fn(_) -> _,
+        Event::XinputTouchEnd as fn(_) -> _,
+    );
+
+    // A finger that scrolls leaves the accent waiting for its letter, even if it comes back.
+    send(begin, 10, (10, 20));
+    send(update, 26, (10, 90));
+    send(update, 42, (10, 20));
+    send(end, 58, (10, 20));
+    assert_eq!(state.borrow().pre_edit_text.as_deref(), Some("´"));
+
+    // A tap puts it in the text, as a click does.
+    send(begin, 100, (10, 20));
+    send(end, 116, (12, 23));
+    assert_eq!(state.borrow().pre_edit_text, None);
+}

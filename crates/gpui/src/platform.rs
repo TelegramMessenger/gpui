@@ -472,7 +472,7 @@ pub trait Platform: 'static {
     /// of the OS-wide setting. Pass `None` to clear the override and follow the system
     /// again. The override is reflected by [`Platform::window_appearance`].
     ///
-    /// Supported on macOS and Windows. Other platforms ignore the override.
+    /// Supported on macOS, Windows and Linux. Other platforms ignore the override.
     fn set_window_appearance(&self, _appearance: Option<WindowAppearance>) {}
 
     /// Returns the window button layout configuration when supported.

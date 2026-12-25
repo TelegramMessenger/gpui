@@ -38,6 +38,9 @@ struct Client {
     requests: Arc<Mutex<Vec<Request>>>,
     /// Whether the windows that are opened later can be moved by the user.
     is_movable: bool,
+    /// Whether they can be resized and minimized.
+    is_resizable: bool,
+    is_minimizable: bool,
     _receivers: Box<dyn Any>,
     _only_client: MutexGuard<'static, ()>,
 }
@@ -81,9 +84,17 @@ impl Client {
             globals,
             requests,
             is_movable: true,
+            is_resizable: true,
+            is_minimizable: true,
             _receivers: Box::new((main, power)),
             _only_client: only_client,
         }
+    }
+
+    /// Makes the desktop's choice for a double click on a title bar.
+    fn choose_double_click(&self, action: crate::linux::TitlebarDoubleClick) {
+        let state = self.connection.0.borrow();
+        state.common.borrow_mut().titlebar_double_click = action;
     }
 
     fn open(
@@ -99,8 +110,8 @@ impl Client {
             kind,
             is_movable: self.is_movable,
             app_owns_titlebar_drag: false,
-            is_resizable: true,
-            is_minimizable: true,
+            is_resizable: self.is_resizable,
+            is_minimizable: self.is_minimizable,
             focus: true,
             show: true,
             icon: None,
@@ -508,6 +519,108 @@ fn zooming_a_fullscreen_window_leaves_it_unmaximized() {
             .requests(toplevel, xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE)
             .is_empty()
     );
+}
+
+#[test]
+fn a_double_click_on_the_title_bar_maximizes_and_restores_the_window() {
+    use wayland_protocols::xdg::shell::client::xdg_toplevel;
+
+    let mut client = Client::connect(&[]);
+    let Some(window) = client.open_window(1, WindowKind::Normal, SIZE) else {
+        return;
+    };
+    let surface = client.last_xdg_surface();
+    let toplevel = client.last_request(surface, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+
+    window.titlebar_double_click(true, true);
+    let requests = |client: &Client, opcode| client.requests(toplevel, opcode).len();
+    assert_eq!(requests(&client, xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE), 1);
+    assert_eq!(
+        requests(&client, xdg_toplevel::REQ_UNSET_MAXIMIZED_OPCODE),
+        0
+    );
+
+    const MAXIMIZED: u32 = 1;
+    client.emit(
+        toplevel,
+        xdg_toplevel::EVT_CONFIGURE_OPCODE,
+        &[0, 0, 4, MAXIMIZED],
+    );
+    client.emit(surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[1]);
+    window.titlebar_double_click(true, true);
+    assert_eq!(
+        requests(&client, xdg_toplevel::REQ_UNSET_MAXIMIZED_OPCODE),
+        1
+    );
+    assert_eq!(requests(&client, xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE), 1);
+}
+
+#[test]
+fn a_double_click_on_the_title_bar_does_what_the_desktop_chose() {
+    use crate::linux::TitlebarDoubleClick;
+    use wayland_protocols::xdg::shell::client::xdg_toplevel;
+
+    let client = Client::connect(&[]);
+    let Some(window) = client.open_window(1, WindowKind::Normal, SIZE) else {
+        return;
+    };
+    let surface = client.last_xdg_surface();
+    let toplevel = client.last_request(surface, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+    let asked = |opcode| client.requests(toplevel, opcode).len();
+    let maximize = xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE;
+    let minimize = xdg_toplevel::REQ_SET_MINIMIZED_OPCODE;
+
+    client.choose_double_click(TitlebarDoubleClick::parse("none"));
+    window.titlebar_double_click(true, true);
+    assert_eq!((asked(maximize), asked(minimize)), (0, 0));
+
+    client.choose_double_click(TitlebarDoubleClick::parse("minimize"));
+    window.titlebar_double_click(true, false);
+    assert_eq!(asked(minimize), 0);
+    window.titlebar_double_click(true, true);
+    assert_eq!((asked(maximize), asked(minimize)), (0, 1));
+
+    client.choose_double_click(TitlebarDoubleClick::parse("toggle-maximize"));
+    window.titlebar_double_click(true, true);
+    assert_eq!((asked(maximize), asked(minimize)), (1, 1));
+}
+
+#[test]
+fn a_double_click_on_the_title_bar_leaves_a_window_that_cannot_be_resized() {
+    use wayland_protocols::xdg::shell::client::xdg_toplevel;
+
+    let client = Client::connect(&[]);
+    let Some(window) = client.open_window(1, WindowKind::Normal, SIZE) else {
+        return;
+    };
+    let surface = client.last_xdg_surface();
+    let toplevel = client.last_request(surface, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+
+    window.titlebar_double_click(false, true);
+    assert!(
+        client
+            .requests(toplevel, xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE)
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_window_offers_only_the_controls_that_work_for_it() {
+    for (is_resizable, is_minimizable) in
+        [(true, true), (false, true), (true, false), (false, false)]
+    {
+        let mut client = Client::connect(&[]);
+        client.is_resizable = is_resizable;
+        client.is_minimizable = is_minimizable;
+        let Some(window) = client.open_window(1, WindowKind::Normal, SIZE) else {
+            return;
+        };
+        let controls = window.window_controls();
+        let case = format!("resizable {is_resizable}, minimizable {is_minimizable}");
+        assert_eq!(controls.maximize, is_resizable, "{case}");
+        assert_eq!(controls.minimize, is_minimizable, "{case}");
+        assert!(controls.fullscreen && controls.window_menu, "{case}");
+    }
 }
 
 #[test]

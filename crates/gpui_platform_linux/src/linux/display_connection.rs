@@ -136,6 +136,11 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.has_windows(), headless(windows) => !windows.is_empty())
     }
 
+    /// Gives the open windows the appearance that they should have now.
+    pub(crate) fn apply_appearance(&self) {
+        dispatch!(self, connection => connection.apply_appearance(), headless => {})
+    }
+
     /// The environment this connection was made in, or `None` while headless.
     pub(crate) fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         dispatch!(self, connection => Some(connection.graphical_environment()), headless => None)

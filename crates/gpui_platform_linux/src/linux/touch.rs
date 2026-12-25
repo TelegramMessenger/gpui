@@ -1,6 +1,6 @@
 //! The fingers on a touchscreen, followed from where each lands to where it lifts.
 
-use gpui::{Pixels, Point, TouchEvent, TouchId, TouchPhase};
+use gpui::{GestureTuning, Pixels, Point, TouchEvent, TouchId, TouchPhase};
 use gpui_util::collections::FxHashMap;
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,9 @@ struct Finger<T> {
     /// What the finger landed on. The display server names it only when the finger lands.
     target: T,
     position: Point<Pixels>,
+    landed_at: Point<Pixels>,
+    /// Whether it has gone farther from where it landed than a tap does.
+    strayed: bool,
     /// The server's time of the first sample, in milliseconds that wrap around, and the moment
     /// that the first sample was handled.
     started: (u32, Instant),
@@ -45,6 +48,8 @@ impl<T: Clone> Touches<T> {
             id: TouchId(self.next_id),
             target,
             position,
+            landed_at: position,
+            strayed: false,
             started: (time, now),
             latest: time,
         };
@@ -61,9 +66,17 @@ impl<T: Clone> Touches<T> {
         time: u32,
     ) -> Option<(T, TouchEvent)> {
         let finger = self.fingers.get_mut(&key)?;
+        finger.strayed |= finger.strays_to(position);
         finger.position = position;
         finger.latest = time;
         Some((finger.target.clone(), finger.event(TouchPhase::Moved)))
+    }
+
+    /// Whether a finger that lifts now has tapped: it stayed within the slop of a tap all along.
+    pub(super) fn tapped(&self, key: u64, position: Option<Point<Pixels>>) -> bool {
+        self.fingers.get(&key).is_some_and(|finger| {
+            !finger.strayed && !finger.strays_to(position.unwrap_or(finger.position))
+        })
     }
 
     /// A finger lifts where it was last seen, unless the server says where.
@@ -93,6 +106,10 @@ impl<T: Clone> Touches<T> {
 }
 
 impl<T> Finger<T> {
+    fn strays_to(&self, position: Point<Pixels>) -> bool {
+        (position - self.landed_at).magnitude() > f64::from(GestureTuning::default().touch_slop)
+    }
+
     /// The sample keeps the distance in time that the server saw, however late it is handled.
     fn event(&self, phase: TouchPhase) -> TouchEvent {
         let age = Duration::from_millis(self.latest.wrapping_sub(self.started.0).into());

@@ -14,11 +14,16 @@ const RESTARTED_ENV: &str = "GPUI_TEST_RESTARTED";
 
 /// Runs `test` again in a child process that has no bash. The app that it restarts is in
 /// `RESTARTED_ENV`. The error output of the child stays open until nothing waits to restart it.
+/// With `appimage_folder`, the child runs as if from an AppImage, and the app is its image.
 #[expect(
     clippy::disallowed_methods,
     reason = "`async_process` would reap the child, which one of the tests must not do"
 )]
-fn restart_in_child(test: &str, sleep: &str) -> Result<(Child, PathBuf)> {
+fn restart_in_child(
+    test: &str,
+    sleep: &str,
+    appimage_folder: Option<&Path>,
+) -> Result<(Child, PathBuf)> {
     let directory = env::temp_dir().join(format!("gpui-{test}-{}", std::process::id()));
     fs::create_dir_all(&directory)?;
     for name in ["sh", "grep"] {
@@ -35,7 +40,11 @@ fn restart_in_child(test: &str, sleep: &str) -> Result<(Child, PathBuf)> {
     let module = module_path!()
         .split_once("::")
         .map_or(module_path!(), |(_, module)| module);
-    let child = new_std_command(env::current_exe()?)
+    let mut command = new_std_command(env::current_exe()?);
+    if let Some(folder) = appimage_folder {
+        command.env("APPIMAGE", &app).env("APPDIR", folder);
+    }
+    let child = command
         .args(["--exact", &format!("{module}::{test}")])
         .env(RESTARTED_ENV, app)
         .env("PATH", &directory)
@@ -65,7 +74,25 @@ fn the_app_restarts_on_a_system_without_bash() -> Result<()> {
         return Ok(());
     }
     let test = "the_app_restarts_on_a_system_without_bash";
-    let (mut child, directory) = restart_in_child(test, "exec /bin/sleep \"$@\"")?;
+    let (mut child, directory) = restart_in_child(test, "exec /bin/sleep \"$@\"", None)?;
+    assert!(child.wait()?.success());
+    assert_restarted(&mut child)?;
+    fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[test]
+fn an_app_in_an_appimage_restarts_the_image() -> Result<()> {
+    if env::var_os(RESTARTED_ENV).is_some() {
+        let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+        platform.restart(None, vec!["two words".into()]);
+        return Ok(());
+    }
+    // The test binary stands for the program inside the image, and the script for the image.
+    let test = "an_app_in_an_appimage_restarts_the_image";
+    let program = env::current_exe()?;
+    let folder = program.parent();
+    let (mut child, directory) = restart_in_child(test, "exec /bin/sleep \"$@\"", folder)?;
     assert!(child.wait()?.success());
     assert_restarted(&mut child)?;
     fs::remove_dir_all(directory)?;
@@ -85,7 +112,7 @@ fn the_app_restarts_before_its_parent_waits_for_it() -> Result<()> {
 [ -e \"$GPUI_TEST_RESTARTED.late\" ] && echo 'still waiting for the app' >&2 && kill $PPID
 exec /bin/sleep \"$@\"";
     let test = "the_app_restarts_before_its_parent_waits_for_it";
-    let (mut child, directory) = restart_in_child(test, sleep)?;
+    let (mut child, directory) = restart_in_child(test, sleep, None)?;
     let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
     let options = libc::WEXITED | libc::WNOWAIT;
     // SAFETY: `info` is large enough for what `waitid` writes.

@@ -52,10 +52,10 @@ use super::{
 
 use crate::linux::SystemTextRenderingMode;
 use crate::linux::{
-    ClickState, ComposeLoader, DEFAULT_CURSOR_ICON_NAME, apply_composed_text, capslock_from_xkb,
-    cursor_style_to_icon_names, keystroke_from_xkb, keystroke_underlying_dead_key,
-    log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
-    paths_from_uri_list,
+    ClickState, ComposeLoader, DEFAULT_CURSOR_ICON_NAME, TitlebarDoubleClick, apply_composed_text,
+    capslock_from_xkb, cursor_style_to_icon_names, keystroke_from_xkb,
+    keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
+    open_uri_internal, paths_from_uri_list,
     platform::{SCROLL_LINES, pinch_delta},
     reveal_path_internal, take_compose_state,
     touch::Touches,
@@ -332,6 +332,13 @@ pub(crate) struct X11ClientState {
 pub(crate) struct X11ClientStatePtr(pub(super) Weak<RefCell<X11ClientState>>);
 
 impl X11ClientStatePtr {
+    pub(crate) fn titlebar_double_click(&self) -> TitlebarDoubleClick {
+        self.0.upgrade().map_or_else(Default::default, |client| {
+            let state = client.borrow();
+            state.common.borrow().titlebar_double_click
+        })
+    }
+
     pub(super) fn schedule_gpu_recovery(&self) {
         let Some(client) = self.get_client() else {
             return;
@@ -840,17 +847,12 @@ impl X11Client {
                     match event {
                         XDPEvent::WindowAppearance(appearance) => {
                             client.with_common(|common| common.appearance = appearance);
-                            // Observers run inside the callback and can use the client.
-                            let windows = client
-                                .0
-                                .borrow()
-                                .windows
-                                .values()
-                                .map(|window| window.window.clone())
-                                .collect::<Vec<_>>();
-                            for mut window in windows {
-                                window.set_appearance(appearance);
-                            }
+                            client.apply_appearance();
+                        }
+                        XDPEvent::TitlebarDoubleClick(action) => {
+                            client.with_common(|common| {
+                                common.titlebar_double_click = TitlebarDoubleClick::parse(&action);
+                            });
                         }
                         XDPEvent::ButtonLayout(layout_str) => {
                             let layout = WindowButtonLayout::parse(&layout_str)
@@ -1974,7 +1976,12 @@ impl X11Client {
                 window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
             }
             Event::XinputButtonPress(event) => {
-                self.commit_accent_of_other_window(&event);
+                if matches!(
+                    button_or_scroll_from_event_detail(event.detail),
+                    Some(ButtonOrScroll::Button(_))
+                ) {
+                    self.commit_accent_of_other_window(event.event);
+                }
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
 
@@ -1987,24 +1994,9 @@ impl X11Client {
                 let button_or_scroll = button_or_scroll_from_event_detail(event.detail);
                 // The wheel presses buttons too, but scrolling leaves a composition in place.
                 if matches!(button_or_scroll, Some(ButtonOrScroll::Button(_))) {
-                    if let Some(compose_state) = state.compose_state.as_mut() {
-                        compose_state.reset();
-                    }
-                    let xim_window = state.xim_handler.as_ref().map(|handler| handler.window);
-                    if state.composing && state.ximc.is_some() {
-                        drop(state);
-                        self.reset_ime();
-                        // A popup gets a click, but the text is in the window with the keyboard
-                        // focus.
-                        if let Some(window) = xim_window.and_then(|id| self.get_window(id)) {
-                            window.handle_ime(ImeInput::UnmarkText);
-                        }
-                        state = self.0.borrow_mut();
-                    } else if let Some(text) = state.pre_edit_text.take() {
-                        drop(state);
-                        window.handle_ime(ImeInput::CommitOnPointerPress(text));
-                        state = self.0.borrow_mut();
-                    }
+                    drop(state);
+                    self.end_composition_on_press(&window);
+                    state = self.0.borrow_mut();
                 }
                 match button_or_scroll {
                     Some(ButtonOrScroll::Button(button)) => {
@@ -2240,10 +2232,18 @@ impl X11Client {
                 let position =
                     xinput_event_position(event.event_x, event.event_y, state.scale_factor);
                 let finger = touch_key(event.sourceid, event.detail);
+                let tapped = state.touches.tapped(finger, Some(position));
                 let (target, touch) = state.touches.up(finger, Some(position), event.time)?;
                 drop(state);
-                self.get_window(target)?
-                    .handle_input(PlatformInput::Touch(touch));
+                // The app takes a tap for a click, so it ends the composition as a press does.
+                if tapped {
+                    self.commit_accent_of_other_window(target);
+                }
+                let window = self.get_window(target)?;
+                if tapped {
+                    self.end_composition_on_press(&window);
+                }
+                window.handle_input(PlatformInput::Touch(touch));
             }
             Event::XinputGesturePinchBegin(event) => {
                 let window = self.get_window(event.event)?;
@@ -2358,12 +2358,10 @@ impl X11Client {
 
     /// Commits an accent that is waiting for its letter in the window with the keyboard focus. A
     /// popup gets a click, but not the focus.
-    fn commit_accent_of_other_window(&self, click: &xinput::ButtonPressEvent) {
-        let button = button_or_scroll_from_event_detail(click.detail);
+    fn commit_accent_of_other_window(&self, clicked: xproto::Window) {
         let mut state = self.0.borrow_mut();
         if let Some(focused_window) = state.keyboard_focused_window
-            && focused_window != click.event
-            && matches!(button, Some(ButtonOrScroll::Button(_)))
+            && focused_window != clicked
             && let Some(text) = state.pre_edit_text.take()
         {
             if let Some(compose_state) = state.compose_state.as_mut() {
@@ -2373,6 +2371,27 @@ impl X11Client {
             if let Some(window) = self.get_window(focused_window) {
                 window.handle_ime(ImeInput::CommitOnPointerPress(text));
             }
+        }
+    }
+
+    /// Leaves the composed text where it is, before a press of a button or a tap takes the cursor
+    /// elsewhere.
+    fn end_composition_on_press(&self, window: &X11WindowStatePtr) {
+        let mut state = self.0.borrow_mut();
+        if let Some(compose_state) = state.compose_state.as_mut() {
+            compose_state.reset();
+        }
+        let xim_window = state.xim_handler.as_ref().map(|handler| handler.window);
+        if state.composing && state.ximc.is_some() {
+            drop(state);
+            self.reset_ime();
+            // A popup gets a click, but the text is in the window with the keyboard focus.
+            if let Some(window) = xim_window.and_then(|id| self.get_window(id)) {
+                window.handle_ime(ImeInput::UnmarkText);
+            }
+        } else if let Some(text) = state.pre_edit_text.take() {
+            drop(state);
+            window.handle_ime(ImeInput::CommitOnPointerPress(text));
         }
     }
 
@@ -2551,6 +2570,25 @@ impl X11Client {
 }
 
 impl X11Client {
+    /// Gives the open windows the app's appearance, or the desktop's.
+    pub(crate) fn apply_appearance(&self) {
+        let appearance_override = self.with_common(|common| common.appearance_override);
+        let appearance = self.with_common(|common| common.window_appearance());
+        // Observers run inside the callback and can use the client.
+        let windows = self
+            .0
+            .borrow()
+            .windows
+            .values()
+            .map(|window| window.window.clone())
+            .collect::<Vec<_>>();
+        for mut window in windows {
+            window.set_theme_variant(appearance_override);
+            window.set_appearance(appearance);
+        }
+        xcb_flush(&self.0.borrow().xcb_connection);
+    }
+
     pub(crate) fn compositor_name(&self) -> &'static str {
         "X11"
     }
@@ -2692,7 +2730,8 @@ impl X11Client {
         let x_root_index = state.x_root_index;
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
-        let appearance = state.common.borrow().appearance;
+        let appearance = state.common.borrow().window_appearance();
+        let appearance_override = state.common.borrow().appearance_override;
         let compositor_gpu = state.compositor_gpu;
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let supports_xinput_touch = state.supports_xinput_touch;
@@ -2733,6 +2772,9 @@ impl X11Client {
             ),
         )
         .log_err();
+        if appearance_override.is_some() {
+            window.0.set_theme_variant(appearance_override);
+        }
         xcb_flush(&state.xcb_connection);
 
         let window_ref = WindowRef {

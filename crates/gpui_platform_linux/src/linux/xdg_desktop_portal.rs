@@ -20,6 +20,8 @@ pub(super) enum Event {
     #[cfg_attr(feature = "x11", allow(dead_code))]
     CursorSize(u32),
     ButtonLayout(String),
+    /// What the desktop does when a title bar is clicked twice.
+    TitlebarDoubleClick(String),
     #[cfg_attr(feature = "x11", allow(dead_code))]
     TextScaleFactor(f32),
     TextRenderingMode(SystemTextRenderingMode),
@@ -195,6 +197,23 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         }));
     }
 
+    if let Ok(mut double_click_action_changed) = settings
+        .receive_setting_changed_with_args(
+            "org.gnome.desktop.wm.preferences",
+            "action-double-click-titlebar",
+        )
+        .await
+        .map(|changes| valid_setting_changes(changes, "action-double-click-titlebar"))
+    {
+        let sender = sender.clone();
+        listeners.push(Box::pin(async move {
+            while let Some(action) = double_click_action_changed.next().await {
+                sender.send(Event::TitlebarDoubleClick(action?))?;
+            }
+            anyhow::Ok(())
+        }));
+    }
+
     if let Ok(mut text_scale_changed) = settings
         .receive_setting_changed_with_args::<f64>(
             "org.gnome.desktop.interface",
@@ -259,6 +278,16 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         .await
     {
         sender.send(Event::ButtonLayout(initial_layout))?;
+    }
+
+    if let Ok(action) = settings
+        .read::<String>(
+            "org.gnome.desktop.wm.preferences",
+            "action-double-click-titlebar",
+        )
+        .await
+    {
+        sender.send(Event::TitlebarDoubleClick(action))?;
     }
 
     if let Ok(initial_scale) = settings
@@ -616,6 +645,9 @@ mod tests {
                 "cursor-theme" => (Variant::from("Adwaita"), Variant::from("Yaru")),
                 "cursor-size" => (Variant::from(24i32), Variant::from(48i32)),
                 "button-layout" => (Variant::from(":close"), Variant::from("close:")),
+                "action-double-click-titlebar" => {
+                    (Variant::from("toggle-maximize"), Variant::from("minimize"))
+                }
                 "text-scaling-factor" => (Variant::from(1f64), Variant::from(2f64)),
                 "double-click" => (Variant::from(400i32), Variant::from(250i32)),
                 _ => return Err(fdo::Error::Failed("no such setting".into())),
@@ -659,6 +691,7 @@ mod tests {
                     Event::CursorTheme(theme) => ("cursor theme", theme),
                     Event::CursorSize(size) => ("cursor size", size.to_string()),
                     Event::ButtonLayout(layout) => ("button layout", layout),
+                    Event::TitlebarDoubleClick(action) => ("title bar double click", action),
                     Event::TextScaleFactor(scale) => ("text scale", scale.to_string()),
                     Event::TextRenderingMode(mode) => ("text rendering", format!("{mode:?}")),
                     // The value that was read, and the one that came with a change.
@@ -685,6 +718,7 @@ mod tests {
                 ("double click changed", "250"),
                 ("double click read", "400"),
                 ("text scale", "2"),
+                ("title bar double click", "minimize"),
             ]
             .map(|(name, value)| (name, value.to_owned())),
         );

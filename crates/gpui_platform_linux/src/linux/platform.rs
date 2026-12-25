@@ -101,12 +101,42 @@ pub(crate) type LinuxTextSystem = cfg_select! {
     _ => gpui::NoopTextSystem,
 };
 
+/// What a double click on a title bar that the app draws does to its window.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TitlebarDoubleClick {
+    /// Maximizes it, or restores it.
+    #[default]
+    Maximize,
+    Minimize,
+    Nothing,
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+impl TitlebarDoubleClick {
+    /// Reads `action-double-click-titlebar` of the desktop's window manager. The other ways to
+    /// maximize, such as `toggle-maximize-vertically`, maximize here. Lowering the window and
+    /// opening its menu aren't done here.
+    pub(crate) fn parse(action: &str) -> Self {
+        match action {
+            "minimize" => Self::Minimize,
+            "none" | "lower" | "menu" => Self::Nothing,
+            _ => Self::Maximize,
+        }
+    }
+}
+
 pub(crate) struct LinuxCommon {
     pub(crate) foreground_executor: ForegroundExecutor,
     pub(crate) text_system: Arc<LinuxTextSystem>,
+    /// The desktop's light or dark choice.
     pub(crate) appearance: WindowAppearance,
+    /// The app's own choice, which its windows follow instead of the desktop's.
+    pub(crate) appearance_override: Option<WindowAppearance>,
     pub(crate) auto_hide_scrollbars: bool,
     pub(crate) button_layout: WindowButtonLayout,
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    pub(crate) titlebar_double_click: TitlebarDoubleClick,
     pub(crate) text_scale_factor: f32,
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
@@ -131,6 +161,11 @@ pub(crate) struct LinuxCommon {
 }
 
 impl LinuxCommon {
+    /// The appearance that the windows have: the app's choice, or else the desktop's.
+    pub(crate) fn window_appearance(&self) -> WindowAppearance {
+        self.appearance_override.unwrap_or(self.appearance)
+    }
+
     pub(crate) fn new(
         signal: LoopSignal,
     ) -> (
@@ -157,8 +192,11 @@ impl LinuxCommon {
             foreground_executor,
             text_system,
             appearance: WindowAppearance::Light,
+            appearance_override: None,
             auto_hide_scrollbars: false,
             button_layout: WindowButtonLayout::linux_default(),
+            #[cfg(any(feature = "wayland", feature = "x11"))]
+            titlebar_double_click: TitlebarDoubleClick::default(),
             text_scale_factor: 1.0,
             callbacks,
             signal,
@@ -817,7 +855,7 @@ impl Platform for LinuxPlatform {
             path
         } else {
             match self.app_path() {
-                Ok(path) => path,
+                Ok(path) => restart_program(path, env::var_os("APPIMAGE"), env::var_os("APPDIR")),
                 Err(err) => {
                     log::error!("Failed to get app path: {:?}", err);
                     return;
@@ -1214,7 +1252,12 @@ impl Platform for LinuxPlatform {
     }
 
     fn window_appearance(&self) -> WindowAppearance {
-        self.with_common(|common| common.appearance)
+        self.with_common(|common| common.window_appearance())
+    }
+
+    fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        self.with_common(|common| common.appearance_override = appearance);
+        self.connection.borrow().apply_appearance();
     }
 
     fn button_layout(&self) -> Option<WindowButtonLayout> {
@@ -1284,6 +1327,25 @@ async fn write_keyring_credentials(
 async fn delete_keyring_credentials(keyring: &oo7::Keyring, key: &str) -> Result<()> {
     keyring.delete(&[(CREDENTIAL_KEY_ATTRIBUTE, key)]).await?;
     Ok(())
+}
+
+/// The program to start again in place of `executable`. An AppImage runs its program from a
+/// temporary mount of the image, which an update doesn't change, so the image itself is started.
+/// `image` and `folder` are the `APPIMAGE` and `APPDIR` of its environment, which other programs
+/// inherit too.
+fn restart_program(
+    executable: PathBuf,
+    image: Option<std::ffi::OsString>,
+    folder: Option<std::ffi::OsString>,
+) -> PathBuf {
+    let runs_from = |folder: std::ffi::OsString| {
+        let folder = std::fs::canonicalize(&folder).unwrap_or_else(|_| PathBuf::from(folder));
+        !folder.as_os_str().is_empty() && executable.starts_with(folder)
+    };
+    match image {
+        Some(image) if !image.is_empty() && folder.is_some_and(runs_from) => image.into(),
+        _ => executable,
+    }
 }
 
 /// Linux appends ` (deleted)` to the path of the running executable once it has been removed, for
@@ -2433,6 +2495,26 @@ pub(crate) fn pinch_delta(previous_scale: f32, scale: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_appimage_restarts_as_the_image() {
+        let program = |executable: &str, image: &str, folder: &str| {
+            let image = (!image.is_empty()).then(|| image.into());
+            let folder = (!folder.is_empty()).then(|| folder.into());
+            restart_program(executable.into(), image, folder)
+        };
+        let image = "/home/me/App.AppImage";
+        let folder = "/tmp/.mount_App123";
+        let inside = "/tmp/.mount_App123/usr/bin/app";
+        assert_eq!(program(inside, image, folder), Path::new(image));
+        // A program that a terminal in an AppImage started has the variables of that image.
+        assert_eq!(
+            program("/usr/bin/app", image, folder),
+            Path::new("/usr/bin/app")
+        );
+        assert_eq!(program(inside, "", folder), Path::new(inside));
+        assert_eq!(program(inside, image, ""), Path::new(inside));
+    }
     #[cfg(any(feature = "wayland", feature = "x11"))]
     use gpui::{Point, px};
 

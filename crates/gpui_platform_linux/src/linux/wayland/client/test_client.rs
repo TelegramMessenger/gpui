@@ -176,6 +176,10 @@ impl TestClient {
         self.wayland.0.borrow()
     }
 
+    pub(super) fn state_mut(&self) -> std::cell::RefMut<'_, WaylandClientState> {
+        self.wayland.0.borrow_mut()
+    }
+
     pub(super) fn enable_keyboard(&self) -> wl_keyboard::WlKeyboard {
         let seat = self.state().wl_seat.clone();
         self.send(

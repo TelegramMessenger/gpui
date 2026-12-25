@@ -420,6 +420,19 @@ fn isolated_display_restore_bounds_outlast_a_snap_to_a_side() {
 
 #[test]
 #[ignore = "requires a private display and input devices"]
+fn isolated_display_a_double_click_on_the_title_bar_asks_to_maximize() {
+    let _display = DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+    run(WindowManager::connect(), async |manager, window, _, cx| {
+        manager.listen();
+        window
+            .update(cx, |_, window, _| window.titlebar_double_click())
+            .unwrap();
+        assert_eq!(manager.requests("_NET_WM_STATE"), 1);
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
 fn isolated_display_rings_the_bell_at_once() {
     use x11rb::protocol::xkb::{self, ConnectionExt as _};
 

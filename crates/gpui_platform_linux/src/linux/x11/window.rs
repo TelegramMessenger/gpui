@@ -6,7 +6,8 @@ use calloop::{
 use x11rb::connection::RequestConnection;
 
 use crate::linux::{
-    ImeInput, Renderer, RendererContext, X11ClientStatePtr, reaches_blocked_window,
+    ImeInput, Renderer, RendererContext, TitlebarDoubleClick, X11ClientStatePtr,
+    reaches_blocked_window,
 };
 use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, FileDropEvent,
@@ -98,6 +99,7 @@ x11rb::atom_manager! {
         _MOTIF_WM_HINTS,
         _GTK_SHOW_WINDOW_MENU,
         _GTK_FRAME_EXTENTS,
+        _GTK_THEME_VARIANT,
         _KDE_NET_WM_BLUR_BEHIND_REGION,
         _GTK_EDGE_CONSTRAINTS,
         _NET_CLIENT_LIST_STACKING,
@@ -585,6 +587,7 @@ pub(crate) struct X11WindowState {
     client_side_decorations_supported: bool,
     supports_net_moveresize_window: bool,
     is_movable: bool,
+    is_resizable: bool,
     is_minimizable: bool,
     decorations: WindowDecorations,
     edge_constraints: Option<EdgeConstraints>,
@@ -1268,6 +1271,7 @@ impl X11WindowState {
                 client_side_decorations_supported,
                 supports_net_moveresize_window,
                 is_movable: params.is_movable,
+                is_resizable: params.is_resizable,
                 is_minimizable: params.is_minimizable,
                 decorations: WindowDecorations::Server,
                 client_inset: px(0.),
@@ -2356,6 +2360,36 @@ impl X11WindowStatePtr {
         }
     }
 
+    /// Tells the window manager whether to draw its title bar light or dark, or with `None`, to
+    /// draw it as it draws others.
+    pub(crate) fn set_theme_variant(&self, appearance: Option<WindowAppearance>) {
+        let state = self.state.borrow();
+        let property = state.atoms._GTK_THEME_VARIANT;
+        let result = match appearance {
+            Some(appearance) => {
+                let variant: &[u8] = match appearance {
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark => b"dark",
+                    WindowAppearance::Light | WindowAppearance::VibrantLight => b"light",
+                };
+                check_reply(
+                    || "X11 ChangeProperty for _GTK_THEME_VARIANT failed.",
+                    self.xcb.change_property8(
+                        xproto::PropMode::REPLACE,
+                        self.x_window,
+                        property,
+                        state.atoms.UTF8_STRING,
+                        variant,
+                    ),
+                )
+            }
+            None => check_reply(
+                || "X11 DeleteProperty for _GTK_THEME_VARIANT failed.",
+                self.xcb.delete_property(self.x_window, property),
+            ),
+        };
+        result.log_err();
+    }
+
     pub(crate) fn set_button_layout(&self) {
         let callback = self.callbacks.borrow_mut().button_layout_changed.take();
         if let Some(mut fun) = callback {
@@ -2775,6 +2809,26 @@ impl PlatformWindow for X11Window {
             ),
         )
         .log_err();
+    }
+
+    fn window_controls(&self) -> gpui::WindowControls {
+        let state = self.0.state.borrow();
+        gpui::WindowControls {
+            maximize: state.is_resizable,
+            minimize: state.is_minimizable,
+            ..Default::default()
+        }
+    }
+
+    /// Does what the desktop does when a title bar is clicked twice.
+    fn titlebar_double_click(&self, is_resizable: bool, is_minimizable: bool) {
+        match self.0.client.titlebar_double_click() {
+            TitlebarDoubleClick::Maximize if is_resizable => self.zoom(),
+            TitlebarDoubleClick::Minimize if is_minimizable => self.minimize(),
+            TitlebarDoubleClick::Maximize
+            | TitlebarDoubleClick::Minimize
+            | TitlebarDoubleClick::Nothing => {}
+        }
     }
 
     fn zoom(&self) {
@@ -3441,6 +3495,24 @@ mod tests {
             ("4123456", None),
         ] {
             assert_eq!(startup_id_time(startup_id), time, "{startup_id}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn isolated_display_a_window_offers_only_the_controls_that_work_for_it() {
+        for (is_resizable, is_minimizable) in
+            [(true, true), (false, true), (true, false), (false, false)]
+        {
+            let (window, _state) = x11_window_with(|params| {
+                params.is_resizable = is_resizable;
+                params.is_minimizable = is_minimizable;
+            });
+            let controls = window.window_controls();
+            let case = format!("resizable {is_resizable}, minimizable {is_minimizable}");
+            assert_eq!(controls.maximize, is_resizable, "{case}");
+            assert_eq!(controls.minimize, is_minimizable, "{case}");
+            assert!(controls.fullscreen && controls.window_menu, "{case}");
         }
     }
 

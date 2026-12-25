@@ -95,10 +95,10 @@ use super::cpu_surface::BufferAvailability;
 use crate::linux::RendererContext;
 use crate::linux::{
     ClickState, ComposeLoader, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
-    SCROLL_LINES, apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names,
-    keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
-    open_uri_internal, paths_from_uri_list, pinch_delta, read_fd_with_timeout,
-    reveal_path_internal, take_compose_state,
+    SCROLL_LINES, TitlebarDoubleClick, apply_composed_text, capslock_from_xkb,
+    cursor_style_to_icon_names, keystroke_from_xkb, keystroke_underlying_dead_key,
+    modifiers_from_xkb, new_xkb_context, open_uri_internal, paths_from_uri_list, pinch_delta,
+    read_fd_with_timeout, reveal_path_internal, take_compose_state,
     touch::Touches,
     wayland::{
         clipboard::{
@@ -516,6 +516,8 @@ pub(crate) struct WaylandClientState {
     ime_session: u32,
     ime_surrounding: Option<(String, usize, usize)>,
     composing: bool,
+    /// What the input method was last told about the focused field.
+    ime_content_hint: ContentHint,
     /// The surface with the text input focus, which moves after the keyboard focus.
     ime_surface: Option<ObjectId>,
     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
@@ -1002,14 +1004,8 @@ impl WaylandClientStatePtr {
     fn set_appearance(&self, appearance: WindowAppearance) {
         if let Some(client) = self.0.upgrade() {
             // Observers run inside the callback and can use the client.
-            let windows = {
-                let client = client.borrow();
-                client.common.borrow_mut().appearance = appearance;
-                client.windows.values().cloned().collect::<Vec<_>>()
-            };
-            for mut window in windows {
-                window.set_appearance(appearance);
-            }
+            client.borrow().common.borrow_mut().appearance = appearance;
+            apply_appearance(&client);
         }
     }
 
@@ -1154,12 +1150,13 @@ impl WaylandClientStatePtr {
         };
 
         text_input.enable();
-        text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
         state.ime_pending = PendingIme::default();
+        let mut content_hint = ContentHint::None;
         let mut cursor_rectangle = None;
         let mut surrounding = None;
         if let Some(window) = state.keyboard_focused_window.clone() {
             drop(state);
+            content_hint = window.content_hint();
             if let Some(area) = window.get_ime_area() {
                 let area = ImeCursorRectangle::from(area);
                 set_ime_cursor_rectangle(&text_input, area);
@@ -1171,6 +1168,8 @@ impl WaylandClientStatePtr {
             }
             state = client.borrow_mut();
         }
+        text_input.set_content_type(content_hint, ContentPurpose::Normal);
+        state.ime_content_hint = content_hint;
         text_input.commit();
         state.ime_commits = state.ime_commits.wrapping_add(1);
         state.ime_session = state.ime_commits;
@@ -1191,6 +1190,34 @@ impl WaylandClientStatePtr {
             text_input.commit();
             state.ime_commits = state.ime_commits.wrapping_add(1);
             state.ime_session = state.ime_commits;
+        }
+    }
+
+    pub(super) fn titlebar_double_click(&self) -> TitlebarDoubleClick {
+        let client = self.get_client();
+        let state = client.borrow();
+        state.common.borrow().titlebar_double_click
+    }
+
+    /// Tells the input method what the focused field takes now.
+    pub(super) fn update_content_type(&self) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        if state.ime_enabled != Some(true) {
+            return;
+        }
+        let (Some(text_input), Some(window)) = (
+            state.text_input.clone(),
+            state.keyboard_focused_window.clone(),
+        ) else {
+            return;
+        };
+        let content_hint = window.content_hint();
+        if state.ime_content_hint != content_hint {
+            text_input.set_content_type(content_hint, ContentPurpose::Normal);
+            text_input.commit();
+            state.ime_content_hint = content_hint;
+            state.ime_commits = state.ime_commits.wrapping_add(1);
         }
     }
 
@@ -1449,6 +1476,21 @@ impl WaylandClientState {
 /// Not `Clone`: dropping it tears down the connection and its event-loop sources.
 pub(crate) struct WaylandConnection(Rc<RefCell<WaylandClientState>>);
 
+fn apply_appearance(client: &RefCell<WaylandClientState>) {
+    // Observers run inside the callback and can use the client.
+    let (appearance, windows) = {
+        let client = client.borrow();
+        let appearance = client.common.borrow().window_appearance();
+        (
+            appearance,
+            client.windows.values().cloned().collect::<Vec<_>>(),
+        )
+    };
+    for mut window in windows {
+        window.set_appearance(appearance);
+    }
+}
+
 impl Drop for WaylandConnection {
     fn drop(&mut self) {
         let (loop_handle, registrations) = {
@@ -1654,6 +1696,7 @@ impl WaylandConnection {
             ime_session: 0,
             ime_surrounding: None,
             composing: false,
+            ime_content_hint: ContentHint::None,
             ime_surface: None,
             last_ime_cursor_rectangle: None,
             outputs: FxHashMap::default(),
@@ -1739,6 +1782,12 @@ impl WaylandConnection {
                     }
                     XDPEvent::DoubleClickInterval(interval) => {
                         client.set_double_click_interval(interval);
+                    }
+                    XDPEvent::TitlebarDoubleClick(action) => {
+                        if let Some(client) = client.0.upgrade() {
+                            client.borrow().common.borrow_mut().titlebar_double_click =
+                                TitlebarDoubleClick::parse(&action);
+                        }
                     }
                     XDPEvent::ButtonLayout(layout_str) => {
                         if let Some(client) = client.0.upgrade() {
@@ -1925,7 +1974,7 @@ impl WaylandConnection {
                 .map(|(_, output)| output.clone())
         });
 
-        let appearance = state.common.borrow().appearance;
+        let appearance = state.common.borrow().window_appearance();
         let compositor_gpu = state.compositor_gpu;
 
         let (window, surface_id) = WaylandWindow::new(
@@ -2200,6 +2249,10 @@ impl WaylandConnection {
 
     pub(crate) fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         None
+    }
+
+    pub(crate) fn apply_appearance(&self) {
+        apply_appearance(&self.0);
     }
 
     pub(crate) fn compositor_name(&self) -> &'static str {
@@ -2875,6 +2928,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
             return;
         }
         let at = |x: f64, y: f64| point(px(x as f32), px(y as f32));
+        let mut tapped = false;
         let (target, event) = match event {
             wl_touch::Event::Down {
                 serial,
@@ -2909,6 +2963,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                 (get_window(&mut state, &surface), event)
             }
             wl_touch::Event::Up { time, id, .. } => {
+                tapped = state.touches.tapped(id as u64, None);
                 let Some((surface, event)) = state.touches.up(id as u64, None, time) else {
                     return;
                 };
@@ -2922,6 +2977,10 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
             _ => return,
         };
         drop(state);
+        // The app takes a tap for a click, so it ends the composition as a press does.
+        if tapped {
+            this.end_composition_on_press();
+        }
         if let Some(window) = target {
             window.handle_input(PlatformInput::Touch(event));
         }
@@ -3500,6 +3559,41 @@ fn pointer_press_ime_action(
     }
 }
 
+impl WaylandClientStatePtr {
+    /// Leaves the composed text where it is, before a press of a button or a tap takes the cursor
+    /// elsewhere.
+    fn end_composition_on_press(&mut self) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        let Some(window) = state.keyboard_focused_window.clone() else {
+            return;
+        };
+        let composing = state.composing;
+        let has_text_input = state.text_input.is_some();
+        let mut pre_edit_text = state.pre_edit_text.take();
+        let action = pointer_press_ime_action(
+            composing,
+            has_text_input,
+            state.compose_state.as_mut(),
+            &mut pre_edit_text,
+        );
+        state.pre_edit_text = pre_edit_text;
+        drop(state);
+        match action {
+            Some(PointerPressImeAction::ResetTextInput) => {
+                // text_input_v3 don't have something like a reset function
+                self.disable_ime();
+                self.enable_ime();
+                window.handle_ime(ImeInput::UnmarkText);
+            }
+            Some(PointerPressImeAction::CommitPreedit(text)) => {
+                window.handle_ime(ImeInput::CommitOnPointerPress(text));
+            }
+            None => {}
+        }
+    }
+}
+
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -3669,31 +3763,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
                 match button_state {
                     wl_pointer::ButtonState::Pressed => {
-                        if let Some(window) = state.keyboard_focused_window.clone() {
-                            let composing = state.composing;
-                            let has_text_input = state.text_input.is_some();
-                            let mut pre_edit_text = state.pre_edit_text.take();
-                            let action = pointer_press_ime_action(
-                                composing,
-                                has_text_input,
-                                state.compose_state.as_mut(),
-                                &mut pre_edit_text,
-                            );
-                            state.pre_edit_text = pre_edit_text;
-                            if matches!(action, Some(PointerPressImeAction::ResetTextInput)) {
-                                drop(state);
-                                // text_input_v3 don't have something like a reset function
-                                this.disable_ime();
-                                this.enable_ime();
-                                window.handle_ime(ImeInput::UnmarkText);
-                                state = client.borrow_mut();
-                            } else if let Some(PointerPressImeAction::CommitPreedit(text)) = action
-                            {
-                                drop(state);
-                                window.handle_ime(ImeInput::CommitOnPointerPress(text));
-                                state = client.borrow_mut();
-                            }
-                        }
+                        drop(state);
+                        this.end_composition_on_press();
+                        state = client.borrow_mut();
                         state.held_buttons.press(button);
 
                         if let Some(window) = state.mouse_focused_window.clone() {
@@ -4997,6 +5069,62 @@ mod tests {
             .set_appearance(WindowAppearance::Dark);
         assert_eq!(observed.get(), Some(true));
         assert_eq!(window.appearance(), WindowAppearance::Dark);
+    }
+
+    #[test]
+    fn an_apps_appearance_outranks_the_desktops() {
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let choose = |appearance| {
+            let state = client.wayland.0.borrow();
+            state.common.borrow_mut().appearance_override = appearance;
+        };
+        let desktop = WaylandClientStatePtr(Rc::downgrade(&client.wayland.0));
+
+        choose(Some(WindowAppearance::Dark));
+        client.wayland.apply_appearance();
+        assert_eq!(window.appearance(), WindowAppearance::Dark);
+        desktop.set_appearance(WindowAppearance::Light);
+        assert_eq!(window.appearance(), WindowAppearance::Dark);
+
+        choose(None);
+        client.wayland.apply_appearance();
+        assert_eq!(window.appearance(), WindowAppearance::Light);
+    }
+
+    #[test]
+    fn an_input_method_learns_what_the_focused_field_takes() {
+        use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3 as ime_protocol;
+
+        const TEXT_INPUT: RegistryEvent =
+            RegistryEvent::Global(100, "zwp_text_input_manager_v3", 1);
+        let client = TestClient::connect_with(&[TEXT_INPUT], &[]);
+        let seat = client.state().wl_seat.clone();
+        let capabilities = wayland_client::WEnum::Value(wl_seat::Capability::Keyboard);
+        client.send(&seat, wl_seat::Event::Capabilities { capabilities });
+        let mut window = client.open_window();
+        client.state_mut().keyboard_focused_window = Some(window.0.clone());
+        let ime = WaylandClientStatePtr(Rc::downgrade(&client.wayland.0));
+        ime.enable_ime();
+        let text_input = client.state().text_input.clone().expect("text input");
+        let told = || {
+            let opcode = ime_protocol::REQ_SET_CONTENT_TYPE_OPCODE;
+            client.last_request(text_input.id().protocol_id(), opcode)
+        };
+        assert_eq!(told(), Some(vec![0, 0]));
+
+        window.set_text_input_configuration(gpui::TextInputConfiguration {
+            autocapitalize: gpui::Autocapitalize::Sentences,
+            suggestions: true,
+            ..Default::default()
+        });
+        // Completion, spell checking and capitals at the start of a sentence, in a normal field.
+        assert_eq!(told(), Some(vec![0x1 | 0x2 | 0x4, 0]));
+        // A new session of the input method learns it again.
+        ime.restart_ime();
+        assert_eq!(told(), Some(vec![0x1 | 0x2 | 0x4, 0]));
+        window.set_text_input_configuration(Default::default());
+        assert_eq!(told(), Some(vec![0, 0]));
     }
 
     #[test]
