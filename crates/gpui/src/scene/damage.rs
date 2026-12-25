@@ -295,12 +295,13 @@ impl FrameDamage {
             bottom: target.height as i32,
         };
         let has_outside_content = has_outside_content(scene);
-        let batches = if has_outside_content {
-            Vec::new()
+        let (batches, mut painted) = if has_outside_content {
+            (Vec::new(), Vec::new())
         } else {
-            scene.batches().collect::<Vec<_>>()
+            let batches = scene.batches().collect::<Vec<_>>();
+            let painted = painted_in_order(scene, &batches);
+            (batches, painted)
         };
-        let mut painted = painted_in_order(scene, &batches);
         let measure = regions_in_order(scene, &batches);
         if has_outside_content || self.target != Some(target) || buffer_count > self.recent.len() {
             measure_primitives(&self.painted, &mut painted, measure);
@@ -1917,7 +1918,13 @@ mod tests {
     #[test]
     fn outside_content_redraws_its_frame_and_the_next_one() {
         let whole = region(0, 0, 100, 100);
+        let quads: Vec<_> = (0..64)
+            .map(|index| quad((index % 8) as f32 * 10.0, (index / 8) as f32 * 10.0))
+            .collect();
         let mut with_custom = Scene::default();
+        for &quad in &quads {
+            with_custom.insert_primitive(quad);
+        }
         with_custom.insert_primitive(PaintCustom {
             order: 0,
             bounds: quad(10.0, 10.0).bounds,
@@ -1926,15 +1933,24 @@ mod tests {
             data: Rc::new(()),
         });
         with_custom.finish();
-        let mut damage = FrameDamage::default();
-        advance(&mut damage, &[], TARGET, 1);
-        assert!(advance(&mut damage, &[], TARGET, 1).is_empty());
-        for _ in 0..2 {
-            let changes = damage.advance(&with_custom, &AtlasChanges::default(), TARGET, 1);
-            assert_eq!(changes.bounds, whole);
+        for buffers in [1, 3] {
+            let mut damage = FrameDamage::default();
+            for _ in 0..buffers {
+                assert_eq!(advance(&mut damage, &quads, TARGET, buffers), whole);
+            }
+            assert!(advance(&mut damage, &quads, TARGET, buffers).is_empty());
+            assert_eq!(damage.painted.len(), quads.len());
+            for _ in 0..2 {
+                let changes =
+                    damage.advance(&with_custom, &AtlasChanges::default(), TARGET, buffers);
+                assert_eq!(changes.bounds, whole);
+                assert_eq!(damage.painted.capacity(), 0);
+            }
+            for _ in 0..buffers {
+                assert_eq!(advance(&mut damage, &quads, TARGET, buffers), whole);
+            }
+            assert!(advance(&mut damage, &quads, TARGET, buffers).is_empty());
         }
-        assert_eq!(advance(&mut damage, &[], TARGET, 1), whole);
-        assert!(advance(&mut damage, &[], TARGET, 1).is_empty());
     }
 
     #[test]
