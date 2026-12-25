@@ -18,6 +18,19 @@ cfg_select! {
             gpui::Application::with_platform(std::rc::Rc::new(platform))
         }
 
+        #[test]
+        async fn save_panel_rejects_invalid_paths_before_opening(cx: &mut gpui::AsyncApp) {
+            for (directory, name) in [("/tmp/a\0b", None), ("/tmp", Some("a\0b"))] {
+                let mut reply = cx.update(|cx| {
+                    cx.prompt_for_new_path(std::path::Path::new(directory), name)
+                });
+                assert!(
+                    matches!(reply.try_recv(), Ok(Some(Err(_)))),
+                    "{directory:?} {name:?}"
+                );
+            }
+        }
+
         fn main() {
             runner::run();
         }

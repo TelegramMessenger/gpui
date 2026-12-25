@@ -64,6 +64,7 @@ pub(crate) fn key_to_menu_equivalent(key: &str) -> Cow<'_, str> {
         "end" => NSEndFunctionKey,
         "delete" => DELETE_KEY_EQUIVALENT,
         "insert" => NSHelpFunctionKey,
+        "menu" => objc2_app_kit::NSMenuFunctionKey,
         "f1" => NSF1FunctionKey,
         "f2" => NSF2FunctionKey,
         "f3" => NSF3FunctionKey,
@@ -368,6 +369,33 @@ pub(crate) unsafe fn platform_input_from_native(
     }
 }
 
+#[test]
+fn function_characters_for_insert_and_menu_keep_their_shortcuts() {
+    use objc2_app_kit::{NSEventModifierFlags as Flags, NSInsertFunctionKey, NSMenuFunctionKey};
+    use objc2_foundation::{NSPoint, NSString};
+
+    assert_eq!(key_to_menu_equivalent("menu"), "\u{f735}");
+    for (character, code, modifier, expected) in [
+        (NSHelpFunctionKey, 114, Flags::Shift, "insert"),
+        (NSInsertFunctionKey, 114, Flags::Shift, "insert"),
+        (NSInsertFunctionKey, 114, Flags::Control, "insert"),
+        (NSMenuFunctionKey, 0, Flags::empty(), "menu"),
+    ] {
+        let text = NSString::from_str(&char::from_u32(character).unwrap().to_string());
+        for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                kind, NSPoint::new(0., 0.), Flags::Function | modifier, 0., 0, None, &text, &text, false, code,
+            ).unwrap();
+            let stroke = parse_keystroke(&event);
+            assert_eq!(stroke.key, expected, "character {character:#x}");
+            assert_eq!(stroke.key_char, None);
+            assert_eq!(stroke.modifiers.shift, modifier.contains(Flags::Shift));
+            assert_eq!(stroke.modifiers.control, modifier.contains(Flags::Control));
+            assert!(!stroke.modifiers.function);
+        }
+    }
+}
+
 pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
     let first_char = unsafe {
         let characters: *mut AnyObject = msg_send![native_event, charactersIgnoringModifiers];
@@ -416,8 +444,8 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
         Some(NSHomeFunctionKey) => "home".to_string(),
         Some(NSEndFunctionKey) => "end".to_string(),
         Some(NSDeleteFunctionKey) => "delete".to_string(),
-        // Observed Insert==NSHelpFunctionKey not NSInsertFunctionKey.
-        Some(NSHelpFunctionKey) => "insert".to_string(),
+        Some(NSHelpFunctionKey | objc2_app_kit::NSInsertFunctionKey) => "insert".to_string(),
+        Some(objc2_app_kit::NSMenuFunctionKey) => "menu".to_string(),
         Some(NSF1FunctionKey) => "f1".to_string(),
         Some(NSF2FunctionKey) => "f2".to_string(),
         Some(NSF3FunctionKey) => "f3".to_string(),

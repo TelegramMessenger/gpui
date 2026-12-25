@@ -104,12 +104,23 @@ impl NSRange {
     fn to_range(self) -> Option<Range<usize>> {
         if self.is_valid() {
             let start = self.location;
-            let end = start + self.length;
+            let end = start.checked_add(self.length)?;
             Some(start..end)
         } else {
             None
         }
     }
+}
+
+#[test]
+fn input_method_ranges_must_have_a_representable_end() {
+    let range = |location, length| NSRange { location, length }.to_range();
+    assert_eq!(range(3, usize::MAX), None);
+    assert_eq!(range(usize::MAX, 1), None);
+    assert_eq!(NSRange::invalid().to_range(), None);
+    assert_eq!(range(3, 0), Some(3..3));
+    assert_eq!(range(3, 2), Some(3..5));
+    assert_eq!(range(3, usize::MAX - 3), Some(3..usize::MAX));
 }
 
 impl From<Range<usize>> for NSRange {

@@ -898,9 +898,15 @@ impl Platform for MacPlatform {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        let (done_tx, done_rx) = oneshot::channel();
+        if directory.as_os_str().as_bytes().contains(&0)
+            || suggested_name.is_some_and(|name| name.contains('\0'))
+        {
+            _ = done_tx.send(Err(anyhow!("Save paths cannot contain a NUL byte")));
+            return done_rx;
+        }
         let url = NSURL::from_directory_path(directory);
         let suggested_name = suggested_name.map(NSString::from_str);
-        let (done_tx, done_rx) = oneshot::channel();
         self.foreground_executor()
             .spawn(async move {
                 // Like openPanel, savePanel may return nil despite its nonnull annotation.
