@@ -1,6 +1,6 @@
 use crate::{
     AnyElement, App, Bounds, Element, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    Pixels, Window,
+    Pixels, Window, window::LaidOutViews,
 };
 
 /// Builds a `Deferred` element, which delays the layout and paint of its child.
@@ -29,7 +29,7 @@ impl Deferred {
 }
 
 impl Element for Deferred {
-    type RequestLayoutState = ();
+    type RequestLayoutState = LaidOutViews;
     type PrepaintState = ();
 
     fn id(&self) -> Option<crate::ElementId> {
@@ -46,9 +46,9 @@ impl Element for Deferred {
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
-    ) -> (LayoutId, ()) {
-        let layout_id = self.child.as_mut().unwrap().request_layout(window, cx);
-        (layout_id, ())
+    ) -> (LayoutId, LaidOutViews) {
+        let child = self.child.as_mut().unwrap();
+        window.collect_laid_out_views(|window| child.request_layout(window, cx))
     }
 
     fn prepaint(
@@ -56,11 +56,17 @@ impl Element for Deferred {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        laid_out_views: &mut Self::RequestLayoutState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) {
         let child = self.child.take().unwrap();
+        if window.in_invisible_element() {
+            // The child is dropped, but a change in a view inside it still has to reach the
+            // cached views around it, which can depend on its size.
+            window.keep_view_paths(laid_out_views, cx);
+            return;
+        }
         let element_offset = window.element_offset();
         window.defer_draw(child, element_offset, self.priority, None)
     }
@@ -93,8 +99,9 @@ mod tests {
 
     use crate::{
         AvailableSpace, Bounds, ContentMask, Context, Entity, ExternalPaths, FileDropEvent,
-        Modifiers, MouseButton, StyleRefinement, TestAppContext, Window, anchored, canvas,
-        container_query, deferred, div, point, prelude::*, px, size,
+        FocusHandle, ListAlignment, ListState, Modifiers, MouseButton, StyleRefinement,
+        TestAppContext, VisualTestContext, Window, anchored, canvas, container_query, deferred,
+        div, list, point, prelude::*, px, size,
     };
     use crate::{ImageSource, RetainAllImageCache, img};
     use http_client::FakeHttpClient;
@@ -790,8 +797,204 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_view_deferred_by_an_invisible_element_updates_the_cached_view_around_it(
+        cx: &mut TestAppContext,
+    ) {
+        struct Badge(Rc<Cell<f32>>);
+
+        impl Render for Badge {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(self.0.get())).h(px(20.))
+            }
+        }
+
+        struct Row {
+            badge: Entity<Badge>,
+            badge_width: Rc<Cell<f32>>,
+            deferred: bool,
+            cached: bool,
+        }
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let badge = self.badge.clone();
+                let badge = if self.cached {
+                    let style = StyleRefinement::default()
+                        .w(px(self.badge_width.get()))
+                        .h(px(20.));
+                    badge.cached(style).into_any_element()
+                } else {
+                    badge.into_any_element()
+                };
+                let badge = if self.deferred {
+                    deferred(badge).into_any_element()
+                } else {
+                    badge
+                };
+                div()
+                    .flex()
+                    .child(div().flex_none().invisible().child(badge))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(20.))
+                            .debug_selector(|| "TITLE".into()),
+                    )
+            }
+        }
+
+        struct Root(Entity<Row>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0
+                    .clone()
+                    .cached(StyleRefinement::default().size(px(200.)))
+            }
+        }
+
+        for (deferred, cached) in [(false, false), (false, true), (true, false), (true, true)] {
+            let badge_width = Rc::new(Cell::new(50.));
+            let badge = cx.new(|_| Badge(badge_width.clone()));
+            let row = cx.new(|_| Row {
+                badge: badge.clone(),
+                badge_width: badge_width.clone(),
+                deferred,
+                cached,
+            });
+            let (_, mut cx) = cx.add_window_view(|_, _| Root(row));
+            let title_left = |cx: &mut VisualTestContext| {
+                cx.run_until_parked_with_frame();
+                cx.debug_bounds("TITLE").expect("the title is drawn").left()
+            };
+            assert_eq!(title_left(&mut cx), px(50.));
+            for width in [100., 70.] {
+                badge_width.set(width);
+                badge.update(&mut cx, |_, cx| cx.notify());
+                assert_eq!(
+                    title_left(&mut cx),
+                    px(width),
+                    "deferred: {deferred}, cached: {cached}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn an_element_deferred_by_an_invisible_one_takes_no_part_in_the_window(
+        cx: &mut TestAppContext,
+    ) {
+        struct Menu(FocusHandle);
+
+        impl Render for Menu {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("menu")
+                    .role(accesskit::Role::Menu)
+                    .aria_label("Menu")
+                    .track_focus(&self.0)
+                    .size(px(20.))
+            }
+        }
+
+        struct Panel {
+            visible: bool,
+            menu: Entity<Menu>,
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .when(!self.visible, |panel| panel.invisible())
+                    .child(deferred(self.menu.clone()))
+            }
+        }
+
+        let focus = cx.update(|cx| cx.focus_handle());
+        let (panel, mut cx) = cx.add_window_view(|_, cx| Panel {
+            visible: true,
+            menu: cx.new(|_| Menu(focus.clone())),
+        });
+        let cx = &mut cx;
+        cx.simulate_accessibility_activation();
+        let focus_left = Rc::new(Cell::new(0));
+        let _subscription = cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&focus, cx);
+            let focus_left = focus_left.clone();
+            window.on_focus_out(&focus, cx, move |_, _, _| {
+                focus_left.set(focus_left.get() + 1);
+            })
+        });
+        cx.run_until_parked_with_frame();
+        // Whether the menu is in the accessibility tree, and whether it has the focus there.
+        let accessible_menu = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| {
+                let update = window.last_a11y_tree_update().unwrap();
+                let mut nodes = update.nodes.iter();
+                let menu = nodes.find(|(_, node)| node.label() == Some("Menu"));
+                menu.map(|(id, _)| *id == update.focus)
+            })
+        };
+        assert_eq!(accessible_menu(cx), Some(true));
+        assert_eq!(focus_left.get(), 0);
+
+        panel.update(cx, |panel, cx| {
+            panel.visible = false;
+            cx.notify();
+        });
+        cx.run_until_parked_with_frame();
+        assert_eq!(accessible_menu(cx), None);
+        assert_eq!(focus_left.get(), 1);
+    }
+
+    #[gpui::test]
+    fn an_element_deferred_by_an_invisible_row_does_not_scroll_the_list(cx: &mut TestAppContext) {
+        struct Rows {
+            state: ListState,
+            deferred: bool,
+        }
+
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let is_deferred = self.deferred;
+                list(self.state.clone(), move |index, _, _| {
+                    let field = canvas(
+                        move |bounds, window, _| {
+                            if index == 4 {
+                                window.request_autoscroll(bounds);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_full();
+                    let row = div().h(px(20.)).w_full().invisible();
+                    if is_deferred {
+                        row.child(deferred(field)).into_any_element()
+                    } else {
+                        row.child(field).into_any_element()
+                    }
+                })
+                .size_full()
+            }
+        }
+
+        let mut cx = cx.add_empty_window();
+        for (deferred, bottom_of_the_field) in [(false, px(90.)), (true, px(100.))] {
+            let state = ListState::new(20, ListAlignment::Top, px(0.)).measure_all();
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(90.)), |_, cx| {
+                let state = state.clone();
+                cx.new(|_| Rows { state, deferred }).into_any_element()
+            });
+            let field = state.bounds_for_item(4).unwrap();
+            assert_eq!(field.bottom(), bottom_of_the_field, "deferred: {deferred}");
+        }
+    }
+
+    #[gpui::test]
     fn an_invisible_list_canvas_or_image_cache_defers_nothing(cx: &mut TestAppContext) {
-        use crate::{AnyElement, ListAlignment, ListState, image_cache, list, retain_all};
+        use crate::{AnyElement, image_cache, retain_all};
 
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Container {

@@ -30,7 +30,11 @@ struct ViewRecording {
     /// Reads from both phases, restored during prepaint replay so the window stays subscribed.
     accessed_entities: AccessRecording,
     corner_curve: crate::CornerCurve,
+    /// A hover style can clip the view in paint and not in prepaint, or the other way round.
+    painted_clip: Option<PaintedClip>,
 }
+
+type PaintedClip = (ContentMask<Pixels>, Option<crate::Point<Pixels>>);
 
 #[derive(PartialEq)]
 struct ViewCacheKey {
@@ -174,6 +178,7 @@ impl Window {
                         .then(|| window.rendered_frame.records.depth() as u32),
                     accessed_entities,
                     corner_curve: window.corner_curve,
+                    painted_clip: None,
                 });
                 PrepaintedView {
                     element: Some(element),
@@ -216,6 +221,10 @@ impl Window {
                     let curve_changed = recording
                         .as_ref()
                         .is_some_and(|recording| recording.corner_curve != corner_curve);
+                    let clip = (window.content_mask(), window.content_clip_end);
+                    let clip_changed = recording
+                        .as_ref()
+                        .is_some_and(|recording| recording.painted_clip.as_ref() != Some(&clip));
                     if let Some(element) = element {
                         window.record_paint(record, |window| {
                             let paint = |cx: &mut App| element.paint(window, cx);
@@ -228,6 +237,7 @@ impl Window {
                         });
                         if let Some(recording) = recording {
                             recording.corner_curve = corner_curve;
+                            recording.painted_clip = Some(clip);
                             if opacity_changed {
                                 recording.cache_key = None;
                             }
@@ -235,7 +245,7 @@ impl Window {
                     } else {
                         window.reuse_paint_record(record);
                         window.rebind_reused_outer_groups(record, cx);
-                        if opacity_changed || curve_changed {
+                        if opacity_changed || curve_changed || clip_changed {
                             window.request_animation_frame();
                         }
                     }
@@ -247,6 +257,9 @@ impl Window {
 
 #[cfg(test)]
 mod corner_curve_tests;
+
+#[cfg(test)]
+mod hover_clip_tests;
 
 #[cfg(test)]
 #[gpui::test]

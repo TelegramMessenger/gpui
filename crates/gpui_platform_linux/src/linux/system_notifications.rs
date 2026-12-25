@@ -24,6 +24,8 @@ use parking_lot::Mutex;
 /// The bus name of the notification server, and the name of its interface.
 const SERVER: &str = "org.freedesktop.Notifications";
 const SERVER_PATH: &str = "/org/freedesktop/Notifications";
+/// The bus itself, which tells when the server goes away.
+const BUS: &str = "org.freedesktop.DBus";
 
 /// The XDG action key invoked when the user activates the notification body
 /// rather than a specific action button.
@@ -94,10 +96,9 @@ impl PostedNotifications {
         true
     }
 
-    /// Forgets the tag, and returns the id of its notification if one is on screen.
-    fn dismiss(&mut self, tag: &str) -> Option<u32> {
-        let (_, id) = self.by_tag.remove(tag)?.shown?;
-        Some(id)
+    /// Forgets the tag, and returns the post on screen, if there is one, and its id.
+    fn dismiss(&mut self, tag: &str) -> Option<(u64, u32)> {
+        self.by_tag.remove(tag)?.shown
     }
 
     /// Returns whether the post was still on screen, and not replaced by a later one.
@@ -118,6 +119,14 @@ impl PostedNotifications {
         }
         was_shown
     }
+
+    /// Forgets what is on screen, but not the posts on their way to the server.
+    fn clear_shown(&mut self) {
+        self.by_tag.retain(|_, posts| {
+            let shown = posts.shown.take();
+            shown.is_none_or(|(shown, _)| shown != posts.latest)
+        });
+    }
 }
 
 pub(crate) struct SystemNotificationState {
@@ -135,7 +144,8 @@ pub(crate) struct SystemNotificationState {
 
 enum Request {
     Show(Post, NotifyArguments),
-    Close(u32, oneshot::Sender<()>),
+    /// The number of the post, and the server's id for it.
+    Close(u64, u32, oneshot::Sender<()>),
 }
 
 struct Post {
@@ -239,12 +249,12 @@ impl SystemNotificationState {
     }
 
     pub(crate) fn dismiss(&self, executor: &BackgroundExecutor, tag: &str) -> Task<()> {
-        let Some(id) = self.posted.lock().dismiss(tag) else {
+        let Some((post, id)) = self.posted.lock().dismiss(tag) else {
             return Task::ready(());
         };
         let (closed_sender, closed) = oneshot::channel();
         self.requests
-            .unbounded_send(Request::Close(id, closed_sender))
+            .unbounded_send(Request::Close(post, id, closed_sender))
             .ok();
         executor.spawn(async move {
             closed.await.ok();
@@ -301,6 +311,9 @@ struct ServerConnection {
     connection: Connection,
     /// Everything that arrives on the connection.
     messages: MessageStream,
+    /// The connection that owns the server's name. A server that was replaced can still answer and
+    /// send signals, and its ids mean nothing to the next one.
+    server: Option<String>,
     /// The posts on screen by the server's id.
     shown: FxHashMap<u32, Post>,
 }
@@ -316,15 +329,24 @@ impl ServerConnection {
             .msg_type(message::Type::Signal)
             .interface(SERVER)
             .build()?;
-        fdo::DBusProxy::new(&connection)
-            .await?
-            .add_match_rule(signals)
-            .await?;
+        let server_changes = MatchRule::builder()
+            .msg_type(message::Type::Signal)
+            .sender(BUS)
+            .interface(BUS)
+            .member("NameOwnerChanged")
+            .arg(0, SERVER)
+            .build()?;
+        let bus = fdo::DBusProxy::new(&connection).await?;
+        bus.add_match_rule(signals).await?;
+        bus.add_match_rule(server_changes).await?;
+        // Fails while no server runs. The first post can start one.
+        let server = bus.get_name_owner(SERVER.try_into()?).await.ok();
         Ok(Self {
             posted,
             response_sender,
             connection,
             messages,
+            server: server.map(|owner| owner.to_string()),
             shown: FxHashMap::default(),
         })
     }
@@ -335,8 +357,13 @@ impl ServerConnection {
                 Either::Left((Some(Request::Show(post, arguments)), _)) => {
                     self.show(post, arguments).await;
                 }
-                Either::Left((Some(Request::Close(id, closed)), _)) => {
-                    if let Err(error) = self.close(id).await {
+                Either::Left((Some(Request::Close(post, id, closed)), _)) => {
+                    // The user or a new server can have closed it in the meantime.
+                    let is_shown = self
+                        .shown
+                        .get(&id)
+                        .is_some_and(|shown| shown.number == post);
+                    if is_shown && let Err(error) = self.close(id).await {
                         log::warn!("failed to dismiss system notification: {error}");
                     }
                     closed.send(()).ok();
@@ -386,6 +413,10 @@ impl ServerConnection {
         let reply = self
             .call(arguments.message(replaced, &capabilities)?)
             .await?;
+        if !self.is_from_server(&reply) {
+            let error = io::Error::other("the notification server was replaced");
+            return Err(error.into());
+        }
         Ok(Some(reply.body().deserialize()?))
     }
 
@@ -411,7 +442,24 @@ impl ServerConnection {
         Err(io::Error::from(io::ErrorKind::NotConnected).into())
     }
 
+    fn is_from_server(&self, message: &Message) -> bool {
+        let header = message.header();
+        let sender = header.sender().map(|sender| sender.as_str());
+        sender.is_some() && sender == self.server.as_deref()
+    }
+
     fn receive(&mut self, message: &Message) {
+        if let Some(server) = parse_new_server(message) {
+            // The notifications of the last one went with it, and the next one gives their ids to
+            // others.
+            self.server = server;
+            self.shown.clear();
+            self.posted.lock().clear_shown();
+            return;
+        }
+        if !self.is_from_server(message) {
+            return;
+        }
         let Some((id, answer)) = parse_answer(message) else {
             return;
         };
@@ -449,6 +497,17 @@ fn method(name: &'static str) -> message::Builder<'static> {
     Message::method_call(SERVER_PATH, name)
         .destination(SERVER)
         .interface(SERVER)
+}
+
+/// Returns the connection that is the notification server from now on, if the bus says that this
+/// changed. There is none after the server ended.
+fn parse_new_server(signal: &Message) -> Option<Option<String>> {
+    let header = signal.header();
+    if header.sender()?.as_str() != BUS || header.member()?.as_str() != "NameOwnerChanged" {
+        return None;
+    }
+    let (name, _, owner): (String, String, String) = signal.body().deserialize().ok()?;
+    (name == SERVER).then(|| Some(owner).filter(|owner| !owner.is_empty()))
 }
 
 enum Answer {
@@ -674,7 +733,7 @@ mod tests {
         let shown = posted.begin(&tag);
         assert!(posted.record(&tag, shown, 7));
         let pending = posted.begin(&tag);
-        assert_eq!(posted.dismiss(&tag), Some(7));
+        assert_eq!(posted.dismiss(&tag), Some((shown, 7)));
         assert_eq!(posted.dismiss(&tag), None);
 
         // Neither the post on its way to the server nor the click on the earlier one counts.
@@ -785,8 +844,13 @@ mod tests {
 
     #[derive(Debug, PartialEq)]
     enum ServerCall {
-        Notify { title: String, replaces: u32 },
+        Notify {
+            title: String,
+            replaces: u32,
+        },
         Close(u32),
+        /// A try to close what the app didn't post.
+        Refused(u32),
     }
 
     fn notify(title: &str, replaces: u32) -> Option<ServerCall> {
@@ -802,14 +866,23 @@ mod tests {
         calls: mpsc::UnboundedSender<ServerCall>,
         /// Who posted the notifications, from the first id on.
         senders: Vec<String>,
+        /// Makes the server wait before it answers a post with the title "Slow".
+        slow_answer: Option<oneshot::Receiver<()>>,
     }
 
     impl Server {
         async fn start() -> (Connection, mpsc::UnboundedReceiver<ServerCall>) {
+            Self::start_with(None).await
+        }
+
+        async fn start_with(
+            slow_answer: Option<oneshot::Receiver<()>>,
+        ) -> (Connection, mpsc::UnboundedReceiver<ServerCall>) {
             let (calls, received) = mpsc::unbounded();
             let server = Server {
                 calls,
                 senders: Vec::new(),
+                slow_answer,
             };
             let connection = zbus::connection::Builder::session()
                 .serve_at(SERVER_PATH, server)
@@ -859,9 +932,13 @@ mod tests {
                 emit(connection, "ActionInvoked", (replaces, "gpui-action-0")).await;
                 replaces
             };
+            let slow_answer = self.slow_answer.take_if(|_| title == "Slow");
             self.calls
                 .unbounded_send(ServerCall::Notify { title, replaces })
                 .ok();
+            if let Some(answer) = slow_answer {
+                answer.await.ok();
+            }
             Ok(id)
         }
 
@@ -871,7 +948,10 @@ mod tests {
             #[zbus(connection)] connection: &Connection,
             id: u32,
         ) -> fdo::Result<()> {
-            self.check_sender(id, &header)?;
+            if let Err(error) = self.check_sender(id, &header) {
+                self.calls.unbounded_send(ServerCall::Refused(id)).ok();
+                return Err(error);
+            }
             emit(connection, "ActionInvoked", (id, "gpui-action-0")).await;
             self.calls.unbounded_send(ServerCall::Close(id)).ok();
             Ok(())
@@ -1046,6 +1126,7 @@ mod tests {
             .await
             .expect("connect to the bus");
             assert!(connection.close(1).await.is_err(), "nothing was posted");
+            assert_eq!(received.next().await, Some(ServerCall::Refused(1)));
             let bus = connection.connection.clone();
             let (requests, pending_requests) = mpsc::unbounded();
             notifications.requests = requests;
@@ -1064,6 +1145,117 @@ mod tests {
         };
         run_on_private_bus(
             "a_post_connects_again_after_the_connection_was_lost",
+            scenario,
+        );
+    }
+
+    #[test]
+    fn a_restarted_server_gives_the_old_ids_to_new_notifications() {
+        let scenario = async {
+            let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+            let show = |tag, title| platform.show_system_notification(notification(tag, title));
+            let (server, mut received) = Server::start().await;
+            show("chat", "Alice");
+            assert_eq!(received.next().await, notify("Alice", 0));
+            show("group", "Bob");
+            assert_eq!(received.next().await, notify("Bob", 0));
+            // This one is posted after the answers for the others arrived.
+            show("news", "Zoe");
+            assert_eq!(received.next().await, notify("Zoe", 0));
+            server.close().await.expect("stop the server");
+
+            let (_server, mut received) = Server::start().await;
+            show("call", "Carol");
+            assert_eq!(received.next().await, notify("Carol", 0));
+            show("channel", "Dave");
+            assert_eq!(received.next().await, notify("Dave", 0));
+
+            // Carol has the id that Alice had, and Dave has the one that Bob had.
+            platform.dismiss_system_notification("chat").await;
+            show("group", "Eve");
+            assert_eq!(received.next().await, notify("Eve", 0));
+
+            // The new notifications can still be replaced and closed.
+            show("call", "Frank");
+            assert_eq!(received.next().await, notify("Frank", 1));
+            platform.dismiss_system_notification("group").await;
+            assert_eq!(received.next().await, Some(ServerCall::Close(3)));
+        };
+        run_on_private_bus(
+            "a_restarted_server_gives_the_old_ids_to_new_notifications",
+            scenario,
+        );
+    }
+
+    #[test]
+    fn a_replaced_server_does_not_answer_for_the_new_one() {
+        let scenario = async {
+            let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+            let executor = platform.foreground_executor().background_executor();
+            let mut notifications = SystemNotificationState::new();
+            let mut responses = notifications.response_receiver.take().expect("a receiver");
+            let (old_server, mut received) = Server::start().await;
+            notifications.show(&executor, None, notification("chat", "Alice"));
+            assert_eq!(received.next().await, notify("Alice", 0));
+
+            old_server.release_name(SERVER).await.expect("step down");
+            let (_server, mut received) = Server::start().await;
+            notifications.show(&executor, None, notification("call", "Bob"));
+            assert_eq!(received.next().await, notify("Bob", 0));
+            notifications.show(&executor, None, notification("group", "Carol"));
+            assert_eq!(received.next().await, notify("Carol", 0));
+
+            // The user clicks Alice, who is still on screen and has the id that Bob has now.
+            emit(&old_server, "ActionInvoked", (1, "gpui-action-0")).await;
+            notifications.show(&executor, None, notification("group", "Dave"));
+            assert_eq!(received.next().await, notify("Dave", 2));
+            notifications.dismiss(&executor, "call").await;
+            assert_eq!(received.next().await, Some(ServerCall::Close(1)));
+
+            let answered: Vec<_> = std::iter::from_fn(|| responses.next().now_or_never()?)
+                .map(|(response, _)| response.tag)
+                .collect();
+            assert_eq!(answered, ["group"]);
+        };
+        run_on_private_bus(
+            "a_replaced_server_does_not_answer_for_the_new_one",
+            scenario,
+        );
+    }
+
+    #[test]
+    fn a_dismissal_for_a_replaced_server_does_not_reach_the_new_one() {
+        let scenario = async {
+            let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+            let show = |tag, title| platform.show_system_notification(notification(tag, title));
+            let (answer, slow_answer) = oneshot::channel();
+            let (old_server, mut received) = Server::start_with(Some(slow_answer)).await;
+            show("chat", "Alice");
+            assert_eq!(received.next().await, notify("Alice", 0));
+            show("news", "Zoe");
+            assert_eq!(received.next().await, notify("Zoe", 0));
+            show("group", "Slow");
+            assert_eq!(received.next().await, notify("Slow", 0));
+            // These wait until the old server answers. Bob gets the id on the new server that
+            // Alice had on the old one.
+            let zoe_dismissed = platform.dismiss_system_notification("news");
+            show("call", "Bob");
+            let alice_dismissed = platform.dismiss_system_notification("chat");
+
+            old_server.release_name(SERVER).await.expect("step down");
+            let (_server, mut received) = Server::start().await;
+            answer.send(()).expect("the server waits");
+            zoe_dismissed.await;
+            alice_dismissed.await;
+
+            // The id of the post that the old server answered too late can also be another
+            // app's on the new one.
+            assert_eq!(received.next().await, notify("Bob", 0));
+            show("group", "Carol");
+            assert_eq!(received.next().await, notify("Carol", 0));
+        };
+        run_on_private_bus(
+            "a_dismissal_for_a_replaced_server_does_not_reach_the_new_one",
             scenario,
         );
     }

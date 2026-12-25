@@ -1097,7 +1097,8 @@ impl Platform for LinuxPlatform {
                 if !has_program("xdg-open") {
                     let environment = environment.unwrap_or_else(GraphicalEnvironment::detect);
                     let token = activation_token.as_deref();
-                    run_open_commands(path.as_os_str(), token, &environment).await;
+                    run_open_commands(path.as_os_str(), token, &environment, LAUNCHER_FAILS_WITHIN)
+                        .await;
                     return;
                 }
                 let mut command = new_std_command("xdg-open");
@@ -1357,13 +1358,20 @@ fn strip_deleted_suffix(path: PathBuf, exists: impl Fn(&Path) -> bool) -> PathBu
     }
 }
 
-/// Opens `target` with the first of the desktop's launchers that succeeds. Returns whether one
-/// did.
+/// A launcher that runs for longer than this has opened its target. Without a desktop environment,
+/// `xdg-open` waits until the browser that it started ends, and fails if the browser crashed. This is
+/// longer than the 25 seconds that a launcher can wait for a D-Bus answer.
 #[cfg(any(feature = "wayland", feature = "x11"))]
-async fn run_open_commands(
+const LAUNCHER_FAILS_WITHIN: Duration = Duration::from_secs(30);
+
+/// Opens `target` with the first of the desktop's launchers that succeeds. Returns whether one
+/// did. One that fails later than `fails_within` counts as successful.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) async fn run_open_commands(
     target: &std::ffi::OsStr,
     activation_token: Option<&str>,
     environment: &GraphicalEnvironment,
+    fails_within: Duration,
 ) -> bool {
     for mut command in open::commands(target) {
         environment.apply_to(&mut command);
@@ -1371,10 +1379,16 @@ async fn run_open_commands(
             command.env("XDG_ACTIVATION_TOKEN", token);
         }
         let program = format!("{:?}", command.get_program());
+        let started_at = std::time::Instant::now();
         match async_process::Command::from(command).spawn() {
             Ok(mut child) => match child.status().await {
                 Ok(status) if status.success() => return true,
-                Ok(status) => log::error!("Command {} exited with status: {}", program, status),
+                Ok(status) => {
+                    log::error!("Command {} exited with status: {}", program, status);
+                    if started_at.elapsed() >= fails_within {
+                        return true;
+                    }
+                }
                 Err(error) => log::error!("Failed to get status from {}: {}", program, error),
             },
             Err(error) => log::error!("Failed to open with {}: {}", program, error),
@@ -1403,6 +1417,7 @@ pub(super) fn open_uri_internal(
                     uri.as_str().as_ref(),
                     activation_token.as_deref(),
                     &environment,
+                    LAUNCHER_FAILS_WITHIN,
                 )
                 .await;
                 if !opened {
@@ -1465,6 +1480,7 @@ pub(super) fn reveal_path_internal(
                     folder.as_os_str(),
                     activation_token.as_deref(),
                     &environment,
+                    LAUNCHER_FAILS_WITHIN,
                 )
                 .await;
                 return;
@@ -1492,6 +1508,7 @@ pub(super) fn reveal_path_internal(
                 directory.as_os_str(),
                 activation_token.as_deref(),
                 &environment,
+                LAUNCHER_FAILS_WITHIN,
             )
             .await;
         })

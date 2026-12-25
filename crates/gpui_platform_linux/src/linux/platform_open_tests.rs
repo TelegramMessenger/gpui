@@ -108,3 +108,54 @@ fn revealing_a_file_that_the_portal_cannot_show_opens_its_folder() -> Result<()>
     }
     Ok(())
 }
+
+fn add_launcher(directory: &Path, name: &str, script: &str) -> Result<()> {
+    let path = directory.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{script}\n"))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+#[test]
+fn a_link_opens_with_another_launcher_if_xdg_open_is_missing_or_fails() -> Result<()> {
+    let test = "a_link_opens_with_another_launcher_if_xdg_open_is_missing_or_fails";
+    let link = "https://example.com/";
+    if let Some(pipe) = env::var_os(OPENED_ENV).map(PathBuf::from) {
+        let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+        let executor = platform.foreground_executor().background_executor();
+        open_uri_internal(executor, link, None, GraphicalEnvironment::detect());
+        assert_eq!(wait_for_launcher(&pipe)?, link);
+        return Ok(());
+    }
+    run_with_launcher(test, &folder_with_launcher(test, "gio")?)?;
+    let directory = folder_with_launcher(test, "gio")?;
+    add_launcher(&directory, "xdg-open", "exit 3")?;
+    run_with_launcher(test, &directory)
+}
+
+/// Without a desktop environment, `xdg-open` waits for the browser, and returns 4 if it crashed.
+#[test]
+fn a_link_is_not_opened_again_when_its_browser_crashes_later() -> Result<()> {
+    let test = "a_link_is_not_opened_again_when_its_browser_crashes_later";
+    let Some(opened_again) = env::var_os(OPENED_ENV).map(PathBuf::from) else {
+        let directory = env::temp_dir().join(format!("gpui-{test}-{}", std::process::id()));
+        fs::create_dir_all(&directory)?;
+        add_launcher(&directory, "xdg-open", "exit 4")?;
+        add_launcher(&directory, "gio", "printf x >\"$GPUI_TEST_OPENED\"")?;
+        return run_with_launcher(test, &directory);
+    };
+    let open = |fails_within| {
+        async_io::block_on(run_open_commands(
+            "https://example.com/".as_ref(),
+            None,
+            &GraphicalEnvironment::detect(),
+            fails_within,
+        ))
+    };
+    // Every failure is later than the first limit, and none is later than the second one.
+    assert!(open(Duration::ZERO));
+    assert!(!opened_again.exists());
+    assert!(open(Duration::MAX));
+    assert!(opened_again.exists());
+    Ok(())
+}

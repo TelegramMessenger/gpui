@@ -370,6 +370,9 @@ impl WindowInvalidator {
     }
 }
 
+/// The views laid out inside an element.
+pub(crate) type LaidOutViews = SmallVec<[EntityId; 2]>;
+
 type AnyObserver = Box<dyn FnMut(&mut Window, &mut App) -> bool + 'static>;
 
 thread_local! {
@@ -2235,6 +2238,8 @@ pub struct Window {
     element_opacity: f32,
     /// Whether an element around the one being prepainted won't be painted.
     in_invisible_element: bool,
+    /// The views laid out so far in the innermost [`Self::collect_laid_out_views`].
+    laid_out_views: Option<LaidOutViews>,
     pub(crate) prepaint_group_hover: SmallVec<[EnclosingGroup; 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
@@ -3566,6 +3571,7 @@ impl Window {
             pending_drag_over_updates: FxHashSet::default(),
             element_opacity: 1.0,
             in_invisible_element: false,
+            laid_out_views: None,
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -6638,6 +6644,46 @@ impl Window {
         let result = f(self);
         self.deferred_drag_opacity = previous;
         result
+    }
+
+    /// Whether the element being prepainted won't be painted because of one around it.
+    pub(crate) fn in_invisible_element(&self) -> bool {
+        self.in_invisible_element
+    }
+
+    /// Runs `layout`, and also returns the views that it laid out.
+    pub(crate) fn collect_laid_out_views<R>(
+        &mut self,
+        layout: impl FnOnce(&mut Self) -> R,
+    ) -> (R, LaidOutViews) {
+        let outer = self.laid_out_views.replace(LaidOutViews::new());
+        let result = layout(self);
+        let views = mem::replace(&mut self.laid_out_views, outer).unwrap_or_default();
+        if let Some(outer) = &mut self.laid_out_views {
+            outer.extend_from_slice(&views);
+        }
+        (result, views)
+    }
+
+    pub(crate) fn record_laid_out_view(&mut self, view_id: EntityId) {
+        if let Some(views) = &mut self.laid_out_views {
+            views.push(view_id);
+        }
+    }
+
+    /// Makes a change in one of `views`, which aren't prepainted, still draw the cached views
+    /// around the current element again.
+    pub(crate) fn keep_view_paths(&mut self, views: &[EntityId], cx: &mut App) {
+        self.invalidator.debug_assert_prepaint();
+        let tree = &mut self.rendered_frame.dispatch_tree;
+        let nodes = &mut self.rendered_frame.records.current().dispatch_nodes;
+        for &view_id in views {
+            nodes.push(tree.push_node());
+            tree.set_view_id(view_id);
+            tree.pop_node();
+            // A cached view does this when it renders, which it doesn't do here.
+            cx.record_accessed_entity(view_id);
+        }
     }
 
     /// Prepaints the contents of an element that won't be painted if `invisible` is set. The
