@@ -28,8 +28,14 @@ pub(crate) fn null_terminated(text: &str) -> HSTRING {
 pub(crate) trait HiLoWord {
     fn hiword(&self) -> u16;
     fn loword(&self) -> u16;
-    fn signed_hiword(&self) -> i16;
-    fn signed_loword(&self) -> i16;
+
+    fn signed_hiword(&self) -> i16 {
+        self.hiword() as i16
+    }
+
+    fn signed_loword(&self) -> i16 {
+        self.loword() as i16
+    }
 }
 
 impl HiLoWord for WPARAM {
@@ -40,14 +46,6 @@ impl HiLoWord for WPARAM {
     fn loword(&self) -> u16 {
         (self.0 & 0xFFFF) as u16
     }
-
-    fn signed_hiword(&self) -> i16 {
-        ((self.0 >> 16) & 0xFFFF) as i16
-    }
-
-    fn signed_loword(&self) -> i16 {
-        (self.0 & 0xFFFF) as i16
-    }
 }
 
 impl HiLoWord for LPARAM {
@@ -57,14 +55,6 @@ impl HiLoWord for LPARAM {
 
     fn loword(&self) -> u16 {
         (self.0 & 0xFFFF) as u16
-    }
-
-    fn signed_hiword(&self) -> i16 {
-        ((self.0 >> 16) & 0xFFFF) as i16
-    }
-
-    fn signed_loword(&self) -> i16 {
-        (self.0 & 0xFFFF) as i16
     }
 }
 
