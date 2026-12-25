@@ -1252,6 +1252,14 @@ impl WaylandClientStatePtr {
             }
             state = client.borrow_mut();
         }
+        if state.ime_enabled != Some(true) {
+            text_input.disable();
+            text_input.commit();
+            state.ime_commits = state.ime_commits.wrapping_add(1);
+            state.ime_session = state.ime_commits;
+            state.text_input = Some(text_input);
+            return;
+        }
         text_input.set_content_type(content_hint, ContentPurpose::Normal);
         state.ime_content_hint = content_hint;
         text_input.commit();
@@ -5676,6 +5684,84 @@ mod tests {
         assert_eq!(told(), Some(vec![0x1 | 0x2 | 0x4, 0]));
         window.set_text_input_configuration(Default::default());
         assert_eq!(told(), Some(vec![0, 0]));
+    }
+
+    #[gpui::test]
+    fn focus_lost_disables_text_input_promptly_and_during_queries(cx: &mut TestAppContext) {
+        use crate::linux::wayland::window::test_window::{Field, FieldHook};
+        use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3 as ime_protocol;
+
+        #[derive(Clone, Copy, Debug)]
+        enum When {
+            AfterEnable,
+            DuringEnable,
+            DuringUpdate,
+        }
+
+        const TEXT_INPUT: RegistryEvent =
+            RegistryEvent::Global(100, "zwp_text_input_manager_v3", 1);
+        let test_window = cx.add_window(|_, _| Empty);
+        for when in [When::AfterEnable, When::DuringEnable, When::DuringUpdate] {
+            let client = TestClient::connect_with(&[TEXT_INPUT], &[]);
+            let _keyboard = client.enable_keyboard();
+            let window = Rc::new(RefCell::new(client.open_window()));
+            window.borrow().0.set_focused(true);
+            client.state_mut().keyboard_focused_window = Some(window.borrow().0.clone());
+
+            let hook_kind = match when {
+                When::AfterEnable => None,
+                When::DuringEnable => Some(FieldHook::Bounds),
+                When::DuringUpdate => Some(FieldHook::Accepts),
+            };
+            let hook = hook_kind.map(|kind| {
+                let window = window.clone();
+                let callback: Box<dyn FnOnce()> = Box::new(move || {
+                    let mut window = window.borrow_mut();
+                    window.take_input_handler();
+                    window.text_input_state_changed(gpui::TextInputStateChange::FocusLost);
+                });
+                (kind, callback)
+            });
+            let handler = test_window
+                .update(cx, |_, win, cx| {
+                    PlatformInputHandler::new(
+                        win.to_async(cx),
+                        Box::new(Field::new("search", Default::default(), hook)),
+                    )
+                })
+                .unwrap();
+            window.borrow_mut().set_input_handler(handler);
+
+            let ime = WaylandClientStatePtr(Rc::downgrade(&client.wayland.0));
+            ime.enable_ime();
+            let text_input = client.state().text_input.clone().expect("text input");
+            let disables = || {
+                client
+                    .requests(
+                        text_input.id().protocol_id(),
+                        ime_protocol::REQ_DISABLE_OPCODE,
+                    )
+                    .len()
+            };
+            match when {
+                When::AfterEnable => {
+                    assert_eq!(ime.ime_enabled(), Some(true));
+                    assert_eq!(disables(), 0);
+                    let mut window = window.borrow_mut();
+                    window.take_input_handler();
+                    window.text_input_state_changed(gpui::TextInputStateChange::FocusLost);
+                }
+                When::DuringEnable => {}
+                When::DuringUpdate => {
+                    assert_eq!(ime.ime_enabled(), Some(true));
+                    assert_eq!(disables(), 0);
+                    let state = window.borrow().0.clone();
+                    state.update_ime_enabled();
+                }
+            }
+            assert_eq!(ime.ime_enabled(), Some(false), "when: {when:?}");
+            assert_eq!(disables(), 1, "when: {when:?}");
+        }
     }
 
     #[test]

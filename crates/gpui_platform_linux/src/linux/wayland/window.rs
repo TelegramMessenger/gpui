@@ -36,9 +36,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 use super::cpu_surface::WaylandCpuSurface;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
-    ComposeField, Globals, ImeInput, Output, PendingActivation, Renderer, RendererContext,
-    TitlebarDoubleClick, WaylandClientStatePtr, get_window, platform::PressedButtons,
-    reaches_blocked_window,
+    ComposeField, Globals, ImeInput, InputHandlerSlot, Output, PendingActivation, Renderer,
+    RendererContext, TitlebarDoubleClick, WaylandClientStatePtr, get_window,
+    platform::PressedButtons, reaches_blocked_window,
 };
 use gpui::{
     AnyWindowHandle, BackdropEffect, Bounds, Capslock, Corners, Decorations, DevicePixels,
@@ -55,26 +55,8 @@ use gpui::{
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig, wgpu};
 
-/// Lends the input handler to `dispatch` and puts it back, unless the window got another one or lost
-/// the text focus meanwhile, as when an edit redraws the window.
-fn with_input_handler<S, T, R>(
-    state: &RefCell<S>,
-    callbacks: &RefCell<Callbacks>,
-    slot: impl Fn(&mut S) -> &mut Option<T>,
-    dispatch: impl FnOnce(&mut T) -> R,
-) -> Option<R> {
-    let mut handler = slot(&mut state.borrow_mut()).take()?;
-    let generation = callbacks.borrow().input_handler_generation;
-    let result = dispatch(&mut handler);
-    if callbacks.borrow().input_handler_generation == generation {
-        *slot(&mut state.borrow_mut()) = Some(handler);
-    }
-    Some(result)
-}
-
 #[derive(Default)]
 pub(crate) struct Callbacks {
-    input_handler_generation: u64,
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     input: Option<Box<dyn FnMut(gpui::PlatformInput) -> gpui::DispatchEventResult>>,
     active_status_change: Option<Box<dyn FnMut(bool)>>,
@@ -205,7 +187,6 @@ pub(super) struct WaylandWindowState {
     scale: f32,
     /// The scale of the next buffer. The surface gets it together with that buffer.
     buffer_scale: Option<i32>,
-    input_handler: Option<PlatformInputHandler>,
     ime_focus: Option<FocusId>,
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
@@ -794,6 +775,7 @@ impl WaylandSurfaceState {
 pub(crate) struct WaylandWindowStatePtr {
     state: Rc<RefCell<WaylandWindowState>>,
     callbacks: Rc<RefCell<Callbacks>>,
+    input_handler: Rc<InputHandlerSlot>,
     frame_loop: Rc<Cell<FrameLoop>>,
     frame_ping: Ping,
 }
@@ -908,7 +890,6 @@ impl WaylandWindowState {
             unanswered_resizes: Vec::new(),
             scale: 1.0,
             buffer_scale: None,
-            input_handler: None,
             ime_focus: None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
@@ -1369,6 +1350,7 @@ impl WaylandWindow {
                 parent,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
+            input_handler: Rc::new(InputHandlerSlot::default()),
             frame_loop: Rc::new(Cell::new(frame_loop)),
             frame_ping,
         });
@@ -1784,25 +1766,28 @@ impl WaylandWindowStatePtr {
         self.request_redraw();
     }
 
-    fn update_ime_enabled(&self) {
-        let mut state = self.state.borrow_mut();
-        if !state.active {
-            return;
-        }
-        let client = state.client.clone();
-        let mut focus = None;
-        let ime_enabled = if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            let accepts_text_input = input_handler.query_accepts_text_input();
-            focus = input_handler.focus_id();
-            self.state.borrow_mut().input_handler = Some(input_handler);
-            accepts_text_input
-        } else {
-            drop(state);
-            false
+    pub(super) fn update_ime_enabled(&self) {
+        let client = {
+            let state = self.state.borrow();
+            if !state.active {
+                return;
+            }
+            state.client.clone()
         };
+        let (ime_enabled, focus) = self
+            .input_handler
+            .query(|input_handler| {
+                (
+                    input_handler.query_accepts_text_input(),
+                    input_handler.focus_id(),
+                )
+            })
+            .unwrap_or((false, None));
         let refocused = {
             let mut state = self.state.borrow_mut();
+            if !state.active {
+                return;
+            }
             mem::replace(&mut state.ime_focus, focus) != focus
         };
         if Some(ime_enabled) == client.ime_enabled() {
@@ -2273,38 +2258,27 @@ impl WaylandWindowStatePtr {
         if self.is_blocked() {
             return;
         }
-        with_input_handler(
-            &self.state,
-            &self.callbacks,
-            |state| &mut state.input_handler,
-            |input_handler| ime.dispatch(input_handler),
-        );
+        self.input_handler
+            .with(|input_handler| ime.dispatch(input_handler));
     }
 
     /// Whether the focused field accepts composition. Password fields do not.
     pub(crate) fn accepts_ime(&self) -> bool {
-        let Some(mut input_handler) = self.state.borrow_mut().input_handler.take() else {
-            return false;
-        };
-        let accepts = input_handler.query_accepts_text_input();
-        self.state.borrow_mut().input_handler = Some(input_handler);
-        accepts
+        self.input_handler
+            .query(PlatformInputHandler::query_accepts_text_input)
+            .unwrap_or(false)
     }
 
     pub(crate) fn surrounding_text(&self) -> Option<(String, usize, usize)> {
-        let mut input_handler = self.state.borrow_mut().input_handler.take()?;
-        let surrounding = input_handler.surrounding_text(SURROUNDING_TEXT_LIMIT);
-        self.state.borrow_mut().input_handler = Some(input_handler);
-        surrounding
+        self.input_handler
+            .query(|input_handler| input_handler.surrounding_text(SURROUNDING_TEXT_LIMIT))
+            .flatten()
     }
 
     fn is_marked(&self) -> bool {
-        let Some(mut input_handler) = self.state.borrow_mut().input_handler.take() else {
-            return false;
-        };
-        let marked = input_handler.marked_text_range().is_some();
-        self.state.borrow_mut().input_handler = Some(input_handler);
-        marked
+        self.input_handler
+            .query(|input_handler| input_handler.marked_text_range().is_some())
+            .unwrap_or(false)
     }
 
     pub(super) fn content_hint(&self) -> ContentHint {
@@ -2312,24 +2286,15 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn compose_field(&self) -> ComposeField {
-        with_input_handler(
-            &self.state,
-            &self.callbacks,
-            |state| &mut state.input_handler,
-            ComposeField::new,
-        )
-        .unwrap_or_default()
+        self.input_handler
+            .query(ComposeField::new)
+            .unwrap_or_default()
     }
 
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<Pixels>> {
-        let mut state = self.state.borrow_mut();
-        let mut bounds: Option<Bounds<Pixels>> = None;
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            bounds = input_handler.ime_candidate_bounds();
-            self.state.borrow_mut().input_handler = Some(input_handler);
-        }
-        bounds
+        self.input_handler
+            .query(PlatformInputHandler::ime_candidate_bounds)
+            .flatten()
     }
 
     pub(crate) fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
@@ -2487,12 +2452,8 @@ impl WaylandWindowStatePtr {
             && event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
             && let Some(key_char) = &event.keystroke.key_char
         {
-            with_input_handler(
-                &self.state,
-                &self.callbacks,
-                |state| &mut state.input_handler,
-                |input_handler| input_handler.replace_text_in_range(None, key_char),
-            );
+            self.input_handler
+                .with(|input_handler| input_handler.replace_text_in_range(None, key_char));
         }
     }
 
@@ -2815,8 +2776,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.0.callbacks.borrow_mut().input_handler_generation += 1;
-        self.borrow_mut().input_handler = Some(input_handler);
+        self.0.input_handler.set(input_handler);
     }
 
     fn set_text_input_configuration(&mut self, configuration: gpui::TextInputConfiguration) {
@@ -2829,13 +2789,28 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
-        if matches!(change, gpui::TextInputStateChange::FocusLost) {
-            self.0.callbacks.borrow_mut().input_handler_generation += 1;
+        match change {
+            gpui::TextInputStateChange::FocusLost => {
+                self.0.input_handler.invalidate();
+                let (active, client) = {
+                    let mut state = self.borrow_mut();
+                    if state.active {
+                        state.ime_focus = None;
+                    }
+                    (state.active, state.client.clone())
+                };
+                if active && client.ime_enabled() == Some(true) {
+                    client.disable_ime();
+                }
+            }
+            gpui::TextInputStateChange::FocusGained
+            | gpui::TextInputStateChange::SelectionChanged
+            | gpui::TextInputStateChange::ContentChanged => {}
         }
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.borrow_mut().input_handler.take()
+        self.0.input_handler.take()
     }
 
     fn prompt(
@@ -3650,7 +3625,7 @@ fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) ->
 }
 
 #[cfg(test)]
-mod test_window;
+pub(super) mod test_window;
 
 #[cfg(test)]
 mod toplevel_size_tests {
@@ -4169,36 +4144,5 @@ mod surface_scale_tests {
             SurfaceScaleSource::for_surface(preferred_buffer_version, false),
             SurfaceScaleSource::PreferredBuffer,
         );
-    }
-}
-
-#[cfg(test)]
-mod input_handler_tests {
-    use super::*;
-
-    #[test]
-    fn wayland_input_handler_survives_an_ordinary_edit() {
-        let slot = RefCell::new(Some(1));
-        let callbacks = RefCell::new(Callbacks::default());
-        with_input_handler(&slot, &callbacks, |s| s, |value| *value += 1);
-        assert_eq!(slot.into_inner(), Some(2));
-    }
-
-    #[test]
-    fn wayland_input_handler_respects_focus_changes_during_an_edit() {
-        for replacement in [Some(2), None] {
-            let slot = RefCell::new(Some(1));
-            let callbacks = RefCell::new(Callbacks::default());
-            with_input_handler(
-                &slot,
-                &callbacks,
-                |s| s,
-                |_| {
-                    callbacks.borrow_mut().input_handler_generation += 1;
-                    slot.replace(replacement);
-                },
-            );
-            assert_eq!(slot.into_inner(), replacement);
-        }
     }
 }

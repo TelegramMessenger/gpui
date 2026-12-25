@@ -451,48 +451,50 @@ impl X11ClientStatePtr {
         window: xproto::Window,
         bounds: Bounds<gpui::ScaledPixels>,
     ) {
+        if let Some(client) = self.get_client() {
+            client.set_ime_position(window, bounds);
+        }
+    }
+
+    pub(super) fn end_ime_on_focus_lost(&self, window: &X11WindowStatePtr) {
         let Some(client) = self.get_client() else {
             return;
         };
-        let mut state = client.0.borrow_mut();
-        if !state.has_input_context() {
-            return;
+        let should_reset = {
+            let mut state = client.0.borrow_mut();
+            let focus_loss = XimFocusLoss {
+                focused_window: state.keyboard_focused_window == Some(window.x_window),
+                xim_window: state
+                    .xim_handler
+                    .as_ref()
+                    .is_some_and(|h| h.window == window.x_window),
+                composing: state.composing,
+                had_ime_focus: state.ime_focus.is_some(),
+            };
+            if focus_loss.focused_window || focus_loss.xim_window {
+                state.ime_focus = None;
+                state.reset_compose();
+            }
+            focus_loss.should_reset()
+        };
+        if should_reset {
+            window.keep_composed_text();
+            client.reset_ime();
         }
+    }
+}
 
-        let Some(mut ximc) = state.ximc.take() else {
-            log::error!("bug: xim connection not set");
-            return;
-        };
-        let Some(xim_handler) = state.xim_handler.take() else {
-            log::error!("bug: xim handler not set");
-            state.ximc = Some(ximc);
-            return;
-        };
-        let ic_attributes = ximc
-            .build_ic_attributes()
-            .push(
-                xim::AttributeName::InputStyle,
-                xim::InputStyle::PREEDIT_CALLBACKS,
-            )
-            .push(xim::AttributeName::ClientWindow, window)
-            .push(xim::AttributeName::FocusWindow, window)
-            .nested_list(xim::AttributeName::PreeditAttributes, |b| {
-                b.push(
-                    xim::AttributeName::SpotLocation,
-                    xim::Point {
-                        x: u32::from(bounds.origin.x + bounds.size.width) as i16,
-                        y: u32::from(bounds.origin.y + bounds.size.height) as i16,
-                    },
-                );
-            })
-            .build();
-        if let Some(input_context_id) = xim_handler.input_context(window) {
-            let _ = ximc
-                .set_ic_values(xim_handler.im_id, input_context_id, ic_attributes)
-                .log_err();
-        }
-        state.ximc = Some(ximc);
-        state.xim_handler = Some(xim_handler);
+#[derive(Clone, Copy)]
+struct XimFocusLoss {
+    focused_window: bool,
+    xim_window: bool,
+    composing: bool,
+    had_ime_focus: bool,
+}
+
+impl XimFocusLoss {
+    fn should_reset(self) -> bool {
+        self.focused_window || (self.xim_window && (self.composing || self.had_ime_focus))
     }
 }
 
@@ -1387,6 +1389,38 @@ impl X11Client {
                 log::error!("bug: xim handler not set in reset_ime");
             }
             state.ximc = Some(ximc);
+        }
+    }
+
+    pub(super) fn is_composing_for_window(&self, window: xproto::Window) -> bool {
+        let state = self.0.borrow();
+        (state.composing
+            && state
+                .xim_handler
+                .as_ref()
+                .is_some_and(|h| h.window == window))
+            || (state.keyboard_focused_window == Some(window)
+                && (state.pre_edit_text.is_some()
+                    || state
+                        .compose_state
+                        .as_ref()
+                        .is_some_and(|c| c.status() == xkbc::compose::Status::Composing)))
+    }
+
+    pub(super) fn end_ime_on_content_changed(&self, window: &X11WindowStatePtr) {
+        let mut state = self.0.borrow_mut();
+        let reset_xim = state.composing
+            && state
+                .xim_handler
+                .as_ref()
+                .is_some_and(|h| h.window == window.x_window);
+        if state.keyboard_focused_window == Some(window.x_window) {
+            state.reset_compose();
+        }
+        drop(state);
+        if reset_xim {
+            window.keep_composed_text();
+            self.reset_ime();
         }
     }
 
@@ -2607,6 +2641,41 @@ impl X11Client {
         Some(())
     }
 
+    fn set_ime_position(&self, window: xproto::Window, bounds: Bounds<gpui::ScaledPixels>) {
+        let mut state = self.0.borrow_mut();
+        if !state.has_input_context() {
+            return;
+        }
+        let Some((mut ximc, xim_handler)) = state.take_xim() else {
+            return;
+        };
+        drop(state);
+        let ic_attributes = ximc
+            .build_ic_attributes()
+            .push(
+                xim::AttributeName::InputStyle,
+                xim::InputStyle::PREEDIT_CALLBACKS,
+            )
+            .push(xim::AttributeName::ClientWindow, window)
+            .push(xim::AttributeName::FocusWindow, window)
+            .nested_list(xim::AttributeName::PreeditAttributes, |b| {
+                b.push(
+                    xim::AttributeName::SpotLocation,
+                    xim::Point {
+                        x: u32::from(bounds.origin.x + bounds.size.width) as i16,
+                        y: u32::from(bounds.origin.y + bounds.size.height) as i16,
+                    },
+                );
+            })
+            .build();
+        if let Some(input_context_id) = xim_handler.input_context(window) {
+            let _ = ximc
+                .set_ic_values(xim_handler.im_id, input_context_id, ic_attributes)
+                .log_err();
+        }
+        self.0.borrow_mut().restore_xim(ximc, xim_handler);
+    }
+
     fn xim_handle_preedit(
         &self,
         window: xproto::Window,
@@ -2619,8 +2688,14 @@ impl X11Client {
         };
 
         let mut state = self.0.borrow_mut();
-        let (mut ximc, xim_handler) = state.take_xim()?;
-        if xim_handler.window == window.x_window {
+        if !state.has_xim() {
+            return None;
+        }
+        if state
+            .xim_handler
+            .as_ref()
+            .is_some_and(|h| h.window == window.x_window)
+        {
             state.composing = !text.is_empty();
         }
         drop(state);
@@ -2629,35 +2704,16 @@ impl X11Client {
         let is_marked = window.is_marked();
 
         if let Some(scaled_area) = window.get_ime_area() {
-            let ic_attributes = ximc
-                .build_ic_attributes()
-                .push(
-                    xim::AttributeName::InputStyle,
-                    xim::InputStyle::PREEDIT_CALLBACKS,
-                )
-                .push(xim::AttributeName::ClientWindow, window.x_window)
-                .push(xim::AttributeName::FocusWindow, window.x_window)
-                .nested_list(xim::AttributeName::PreeditAttributes, |b| {
-                    b.push(
-                        xim::AttributeName::SpotLocation,
-                        xim::Point {
-                            x: u32::from(scaled_area.origin.x + scaled_area.size.width) as i16,
-                            y: u32::from(scaled_area.origin.y + scaled_area.size.height) as i16,
-                        },
-                    );
-                })
-                .build();
-            if let Some(input_context_id) = xim_handler.input_context(window.x_window) {
-                ximc.set_ic_values(xim_handler.im_id, input_context_id, ic_attributes)
-                    .ok();
-            }
+            self.set_ime_position(window.x_window, scaled_area);
         }
         let mut state = self.0.borrow_mut();
-        if xim_handler.window == window.x_window {
+        if state
+            .xim_handler
+            .as_ref()
+            .is_some_and(|h| h.window == window.x_window)
+        {
             state.composing &= is_marked;
         }
-        state.restore_xim(ximc, xim_handler);
-        drop(state);
         Some(())
     }
 
@@ -3331,6 +3387,7 @@ impl X11ClientState {
             compose_state.reset();
         }
         self.pre_edit_text.take();
+        self.compose_field = None;
     }
 
     fn has_xim(&self) -> bool {
@@ -4977,6 +5034,59 @@ mod scale_tests;
 mod tests {
     use super::*;
     use crate::linux::platform::is_within_click_distance;
+
+    #[test]
+    fn focus_lost_resets_ime_only_for_focused_or_active_xim_window() {
+        for (state, expected) in [
+            (
+                XimFocusLoss {
+                    focused_window: true,
+                    xim_window: false,
+                    composing: false,
+                    had_ime_focus: false,
+                },
+                true,
+            ),
+            (
+                XimFocusLoss {
+                    focused_window: false,
+                    xim_window: true,
+                    composing: true,
+                    had_ime_focus: false,
+                },
+                true,
+            ),
+            (
+                XimFocusLoss {
+                    focused_window: false,
+                    xim_window: true,
+                    composing: false,
+                    had_ime_focus: true,
+                },
+                true,
+            ),
+            (
+                XimFocusLoss {
+                    focused_window: false,
+                    xim_window: false,
+                    composing: true,
+                    had_ime_focus: true,
+                },
+                false,
+            ),
+            (
+                XimFocusLoss {
+                    focused_window: false,
+                    xim_window: true,
+                    composing: false,
+                    had_ime_focus: false,
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(state.should_reset(), expected);
+        }
+    }
 
     #[test]
     fn refresh_rate_follows_the_monitor_showing_most_of_the_window() {

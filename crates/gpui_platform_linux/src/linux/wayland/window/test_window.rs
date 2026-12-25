@@ -69,7 +69,6 @@ impl WaylandWindow {
             unanswered_resizes: Vec::new(),
             scale: 1.0,
             buffer_scale: None,
-            input_handler: None,
             ime_focus: None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
@@ -101,6 +100,7 @@ impl WaylandWindow {
         Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(state)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
+            input_handler: Rc::new(InputHandlerSlot::default()),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,
         })
@@ -842,20 +842,56 @@ fn a_viewport_shows_the_drawn_part_of_a_buffer() {
     );
 }
 
-struct Field {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::linux::wayland) enum FieldHook {
+    Edit,
+    Accepts,
+    Selected,
+    Marked,
+    Bounds,
+}
+
+pub(in crate::linux::wayland) struct Field {
     name: &'static str,
     typed: Rc<RefCell<Vec<String>>>,
-    on_edit: Option<Box<dyn FnOnce()>>,
+    hook: Option<(FieldHook, Box<dyn FnOnce()>)>,
+}
+
+impl Field {
+    pub(in crate::linux::wayland) fn new(
+        name: &'static str,
+        typed: Rc<RefCell<Vec<String>>>,
+        hook: Option<(FieldHook, Box<dyn FnOnce()>)>,
+    ) -> Self {
+        Self { name, typed, hook }
+    }
+
+    fn fire(&mut self, hook: FieldHook) {
+        if self.hook.as_ref().is_some_and(|(kind, _)| *kind == hook)
+            && let Some((_, callback)) = self.hook.take()
+        {
+            callback();
+        }
+    }
 }
 
 impl InputHandler for Field {
+    fn accepts_text_input(&mut self, _: &mut gpui::Window, _: &mut gpui::App) -> bool {
+        self.fire(FieldHook::Accepts);
+        true
+    }
+
     fn selected_text_range(
         &mut self,
         _: bool,
         _: &mut gpui::Window,
         _: &mut gpui::App,
     ) -> Option<UTF16Selection> {
-        None
+        self.fire(FieldHook::Selected);
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
     }
 
     fn marked_text_range(
@@ -863,6 +899,7 @@ impl InputHandler for Field {
         _: &mut gpui::Window,
         _: &mut gpui::App,
     ) -> Option<std::ops::Range<usize>> {
+        self.fire(FieldHook::Marked);
         None
     }
 
@@ -873,7 +910,7 @@ impl InputHandler for Field {
         _: &mut gpui::Window,
         _: &mut gpui::App,
     ) -> Option<String> {
-        None
+        Some(String::new())
     }
 
     fn replace_text_in_range(
@@ -886,9 +923,7 @@ impl InputHandler for Field {
         self.typed
             .borrow_mut()
             .push(format!("{} {text}", self.name));
-        if let Some(on_edit) = self.on_edit.take() {
-            on_edit();
-        }
+        self.fire(FieldHook::Edit);
     }
 
     fn replace_and_mark_text_in_range(
@@ -909,7 +944,8 @@ impl InputHandler for Field {
         _: &mut gpui::Window,
         _: &mut gpui::App,
     ) -> Option<Bounds<Pixels>> {
-        None
+        self.fire(FieldHook::Bounds);
+        Some(Bounds::new(Point::default(), size(px(10.), px(20.))))
     }
 
     fn character_index_for_point(
@@ -942,15 +978,15 @@ fn text_goes_to_the_field_that_an_edit_focused(cx: &mut gpui::TestAppContext) {
         ] {
             let window = Rc::new(RefCell::new(client.open_window()));
             let typed = Rc::new(RefCell::new(Vec::new()));
-            let mut handler = |name, on_edit| {
-                let field = Box::new(Field {
+            let mut handler = |name, on_edit: Option<Box<dyn FnOnce()>>| {
+                let field = Field::new(
                     name,
-                    typed: typed.clone(),
-                    on_edit,
-                });
+                    typed.clone(),
+                    on_edit.map(|callback| (FieldHook::Edit, callback)),
+                );
                 test_window
                     .update(cx, |_, window, cx| {
-                        PlatformInputHandler::new(window.to_async(cx), field)
+                        PlatformInputHandler::new(window.to_async(cx), Box::new(field))
                     })
                     .unwrap()
             };
@@ -999,6 +1035,83 @@ fn text_goes_to_the_field_that_an_edit_focused(cx: &mut gpui::TestAppContext) {
                 expected,
                 "composed: {composed}, focus {focus:?}"
             );
+        }
+    }
+}
+
+#[gpui::test]
+fn ime_queries_respect_reentrant_focus_changes(cx: &mut gpui::TestAppContext) {
+    #[derive(Clone, Copy, Debug)]
+    enum Focus {
+        Moves,
+        Leaves,
+    }
+
+    let client = TestClient::connect();
+    let test_window = cx.add_window(|_, _| Empty);
+    for (name, hook, query) in [
+        (
+            "update_ime_enabled",
+            FieldHook::Accepts,
+            (|state: &WaylandWindowStatePtr| state.update_ime_enabled())
+                as fn(&WaylandWindowStatePtr),
+        ),
+        ("accepts_ime", FieldHook::Accepts, |s| {
+            let _ = s.accepts_ime();
+        }),
+        ("surrounding_text", FieldHook::Selected, |s| {
+            let _ = s.surrounding_text();
+        }),
+        ("is_marked", FieldHook::Marked, |s| {
+            let _ = s.is_marked();
+        }),
+        ("get_ime_area", FieldHook::Bounds, |s| {
+            let _ = s.get_ime_area();
+        }),
+    ] {
+        for (focus, expected) in [(Focus::Moves, &["message b"][..]), (Focus::Leaves, &[])] {
+            let window = Rc::new(RefCell::new(client.open_window()));
+            window.borrow().0.set_focused(true);
+            let typed = Rc::new(RefCell::new(Vec::new()));
+            let mut make = |label, hook| {
+                test_window
+                    .update(cx, |_, win, cx| {
+                        PlatformInputHandler::new(
+                            win.to_async(cx),
+                            Box::new(Field::new(label, typed.clone(), hook)),
+                        )
+                    })
+                    .unwrap()
+            };
+            let message = make("message", None);
+            let trigger: Box<dyn FnOnce()> = Box::new({
+                let window = window.clone();
+                move || {
+                    let mut window = window.borrow_mut();
+                    window.take_input_handler();
+                    match focus {
+                        Focus::Moves => window.set_input_handler(message),
+                        Focus::Leaves => {
+                            window.text_input_state_changed(TextInputStateChange::FocusLost)
+                        }
+                    }
+                }
+            });
+            let search = make("search", Some((hook, trigger)));
+            window.borrow_mut().set_input_handler(search);
+
+            let state = window.borrow().0.clone();
+            query(&state);
+            state.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke {
+                    key: "b".into(),
+                    key_char: Some("b".into()),
+                    ..Default::default()
+                },
+                is_held: false,
+                prefer_character_input: false,
+            }));
+            assert_eq!(*typed.borrow(), expected, "query: {name}, focus: {focus:?}");
         }
     }
 }
