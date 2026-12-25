@@ -328,8 +328,18 @@ impl Position {
     /// Samples at a fraction of an axis with `length` texels, but not past the centers of the
     /// outermost ones.
     pub(crate) fn new(fraction: f32, length: usize) -> Self {
+        Self::at(Self::fixed(fraction, length), length)
+    }
+
+    /// The same position as the distance from the center of the first texel in 1/256 of a texel.
+    #[inline(always)]
+    fn fixed(fraction: f32, length: usize) -> i32 {
         let last = length as f32 - 0.5;
-        let fixed = ((fraction * length as f32).clamp(0.5, last) * 256.0) as i32 - 128;
+        ((fraction * length as f32).clamp(0.5, last) * 256.0) as i32 - 128
+    }
+
+    #[inline(always)]
+    fn at(fixed: i32, length: usize) -> Self {
         let first = (fixed >> 8) as u32;
         Self {
             first,
@@ -560,12 +570,46 @@ impl<'a, T: Texel> Tile<'a, T> {
         }
     }
 
+    /// What every other way to sample has to give for a pixel.
+    #[cfg(test)]
     pub(crate) fn sample(&self, x: Position, y: Position) -> T {
         let across = |row: u32| {
             let row = self.row(row as usize);
             row[x.first as usize].mix(row[x.second as usize], x.weight)
         };
         across(y.first).mix(across(y.second), y.weight)
+    }
+
+    /// Samples a row whose positions don't follow the rows of the tile. `position` gives the
+    /// fractions of the width and the height for the center of each pixel.
+    pub(crate) fn sample_across(&self, row: &mut [T], position: impl Fn(usize) -> [f32; 2]) {
+        // Each loop only does one kind of work, so that compilers turn all but the second into
+        // SIMD code.
+        const MANY: usize = 16;
+        for (start, row) in (0..).step_by(MANY).zip(row.chunks_mut(MANY)) {
+            let (mut across, mut down) = ([0; MANY], [0; MANY]);
+            for (index, (across, down)) in across.iter_mut().zip(&mut down).enumerate() {
+                let [x, y] = position(start + index);
+                *across = Position::fixed(x, self.width);
+                *down = Position::fixed(y, self.height);
+            }
+            let mut neighbors = [[T::default(); MANY]; 4];
+            let [one, two, three, four] = &mut neighbors;
+            for index in 0..row.len() {
+                let x = Position::at(across[index], self.width);
+                let y = Position::at(down[index], self.height);
+                let [above, below] = [y.first, y.second].map(|y| self.row(y as usize));
+                (one[index], two[index]) = (above[x.first as usize], above[x.second as usize]);
+                (three[index], four[index]) = (below[x.first as usize], below[x.second as usize]);
+            }
+            let mut mixed = [T::default(); MANY];
+            for index in 0..MANY {
+                let [x, y] = [across[index], down[index]].map(|fixed| (fixed & 0xff) as u16);
+                let above = one[index].mix(two[index], x);
+                mixed[index] = above.mix(three[index].mix(four[index], x), y);
+            }
+            row.copy_from_slice(&mixed[..row.len()]);
+        }
     }
 
     /// Does the same as a [`Scaler`] for a tile that is drawn at half its size.
@@ -749,6 +793,44 @@ mod tests {
                 assert!(row.iter().copied().eq(expected), "{width} by {height}");
             }
         }
+    }
+
+    #[test]
+    fn sampling_across_a_tile_samples_every_pixel() {
+        fn check<T: Texel + PartialEq + std::fmt::Debug>(texel: impl Fn(u32) -> T) {
+            let mut state = 7_u32;
+            let mut fraction = || {
+                state = state.wrapping_mul(0x0801_6385).wrapping_add(1);
+                // Some positions are outside of the tile.
+                (state >> 16) as f32 / 40000.0 - 0.3
+            };
+            for (width, height) in [(1, 1), (1, 6), (7, 1), (7, 6), (40, 33), (300, 20)] {
+                let stride = width + 3;
+                let texels = (0..(stride * height) as u32).map(&texel);
+                let tile = Tile {
+                    texels: &texels.collect::<Vec<_>>(),
+                    stride,
+                    width,
+                    height,
+                    is_padded: false,
+                };
+                for length in 0..50 {
+                    let positions = std::iter::repeat_with(|| [fraction(), fraction()]);
+                    let positions = positions.take(length).collect::<Vec<_>>();
+                    let mut row = vec![T::default(); length];
+                    tile.sample_across(&mut row, |index| {
+                        positions.get(index).copied().unwrap_or_default()
+                    });
+                    let expected = positions.iter().map(|&[x, y]| {
+                        tile.sample(Position::new(x, width), Position::new(y, height))
+                    });
+                    let expected = expected.collect::<Vec<_>>();
+                    assert_eq!(row, expected, "{width} by {height}");
+                }
+            }
+        }
+        check(|index| index.wrapping_mul(0x9e37_79b9));
+        check(|index| (index.wrapping_mul(0x9e37_79b9) >> 24) as u8);
     }
 
     #[test]

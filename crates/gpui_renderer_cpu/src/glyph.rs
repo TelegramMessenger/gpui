@@ -457,16 +457,18 @@ fn rotate<'a, T: Texel>(
     Some(Tile::build(buffer, columns, rows, |row, texels| {
         let y = area.top + row as i32;
         let columns = columns_inside(&corners, y);
+        let (start, end) = (columns.start.max(area.left), columns.end.min(area.right));
+        if start >= end {
+            return;
+        }
         let from_top = y as f32 + 0.5 - translate_y;
-        for x in columns.start.max(area.left)..columns.end.min(area.right) {
-            let from_left = x as f32 + 0.5 - translate_x;
+        let texels = &mut texels[(start - area.left) as usize..(end - area.left) as usize];
+        tile.sample_across(texels, |index| {
+            let from_left = (start + index as i32) as f32 + 0.5 - translate_x;
             let across = (yy * from_left - xy * from_top) / determinant;
             let down = (xx * from_top - yx * from_left) / determinant;
-            texels[(x - area.left) as usize] = tile.sample(
-                Position::new((across - left) / width, tile.width),
-                Position::new((down - top) / height, tile.height),
-            );
-        }
+            [(across - left) / width, (down - top) / height]
+        });
     }))
 }
 
@@ -641,6 +643,71 @@ mod tests {
         [0.13, 0.47, 0.89, 1.0],
         [0.9, 0.3, 0.2, 0.55],
     ];
+
+    #[test]
+    fn a_rotated_tile_is_sampled_where_each_pixel_comes_from() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        let (width, height) = (24, 17);
+        let texels = (0..width * height)
+            .map(|index| (index * 37 % 251 + 1) as u8)
+            .collect::<Vec<_>>();
+        let tile = Tile {
+            texels: &texels,
+            stride: width,
+            width,
+            height,
+            is_padded: false,
+        };
+        let bounds = Bounds {
+            origin: point(ScaledPixels(20.25), ScaledPixels(30.5)),
+            size: size(ScaledPixels(36.0), ScaledPixels(29.0)),
+        };
+        let area = DamageRegion {
+            left: 9,
+            top: 22,
+            right: 57,
+            bottom: 68,
+        };
+        let mut buffer = Vec::new();
+        for step in 0..60 {
+            let center = bounds.center();
+            let transformation = TransformationMatrix::unit()
+                .translate(center)
+                .rotate(gpui::Radians(step as f32 * 0.21))
+                .translate(point(-center.x, -center.y));
+            let rotated = rotate(tile, &bounds, &transformation, area, &mut buffer);
+            let rotated = rotated.context("the matrix can be inverted")?;
+            let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
+            let [translate_x, translate_y] = transformation.translation;
+            let determinant = xx * yy - xy * yx;
+            let mut inside = 0;
+            for y in area.top..area.bottom {
+                for x in area.left..area.right {
+                    let from_left = x as f32 + 0.5 - translate_x;
+                    let from_top = y as f32 + 0.5 - translate_y;
+                    let across = (yy * from_left - xy * from_top) / determinant;
+                    let down = (xx * from_top - yx * from_left) / determinant;
+                    let across = (across - bounds.origin.x.0) / bounds.size.width.0;
+                    let down = (down - bounds.origin.y.0) / bounds.size.height.0;
+                    let shown = rotated.row((y - area.top) as usize)[(x - area.left) as usize];
+                    // Every texel of this tile covers something, so what is zero is outside.
+                    let is_near = |fraction: f32| (-0.01..1.01).contains(&fraction);
+                    if shown == 0 {
+                        let is_far = |fraction: f32| !(0.01..0.99).contains(&fraction);
+                        assert!(is_far(across) || is_far(down), "step {step}: {x}, {y}");
+                        continue;
+                    }
+                    assert!(is_near(across) && is_near(down), "step {step}: {x}, {y}");
+                    let expected =
+                        tile.sample(Position::new(across, width), Position::new(down, height));
+                    assert_eq!(shown, expected, "step {step}: {x}, {y}");
+                    inside += 1;
+                }
+            }
+            assert!(inside > 900, "step {step}: only {inside} pixels");
+        }
+        Ok(())
+    }
 
     /// One weight for each coverage, for all channels or for those of a pixel.
     fn weights(ink: &Ink, channel: usize) -> [u16; 256] {
