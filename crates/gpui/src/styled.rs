@@ -720,10 +720,10 @@ pub trait Styled: Sized {
     /// [Docs](https://tailwindcss.com/docs/text-decoration-line#adding-a-line-through-text)
     fn line_through(mut self) -> Self {
         let style = self.text_style();
-        style.strikethrough = Some(StrikethroughStyle {
-            thickness: px(1.),
-            ..Default::default()
-        });
+        let strikethrough = style.strikethrough.get_or_insert_with(Default::default);
+        if strikethrough.thickness == px(0.) {
+            strikethrough.thickness = px(1.);
+        }
         self
     }
 
@@ -1012,8 +1012,8 @@ pub trait Styled: Sized {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Context, Div, IntoElement, Modifiers, Render, StyleRefinement, TestAppContext,
-        VisualTestContext, Window, div, point, prelude::*, px, red, size,
+        Context, Div, IntoElement, Modifiers, Render, StrikethroughStyle, StyleRefinement,
+        TestAppContext, VisualTestContext, Window, div, point, prelude::*, px, red, size,
     };
 
     struct Link;
@@ -1052,6 +1052,24 @@ mod tests {
             .underline();
         let underline = plain.text_style().underline.unwrap();
         assert_eq!(underline.thickness, px(1.));
+    }
+
+    #[test]
+    fn line_through_keeps_the_decoration_set_before_it() {
+        let strikethrough = StrikethroughStyle {
+            thickness: px(2.),
+            color: Some(red()),
+        };
+        let mut before = StyleRefinement::default();
+        before.text.strikethrough = Some(strikethrough);
+        let mut before = before.line_through();
+        assert_eq!(before.text_style().strikethrough, Some(strikethrough));
+
+        let mut plain = StyleRefinement::default()
+            .text_decoration_none()
+            .line_through();
+        let strikethrough = plain.text_style().strikethrough.unwrap();
+        assert_eq!(strikethrough.thickness, px(1.));
     }
 
     #[gpui::test]

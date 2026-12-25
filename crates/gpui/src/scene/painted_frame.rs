@@ -66,12 +66,14 @@ impl PaintedFrame {
             && self.effects.iter().copied().eq(effects(scene))
             && self.groups == scene.composite.groups
             && self.quads == scene.quads
+            // A spinner or a progress ring changes only paths, and there are far fewer of
+            // them than glyphs.
+            && self.paths == scene.paths
             && self.monochrome_sprites == scene.monochrome_sprites
             && self.subpixel_sprites == scene.subpixel_sprites
             && self.polychrome_sprites == scene.polychrome_sprites
             && self.shadows == scene.shadows
             && self.underlines == scene.underlines
-            && self.paths == scene.paths
     }
 }
 
@@ -109,8 +111,10 @@ pub(super) fn has_outside_content(scene: &Scene) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        BackdropEffect, Bounds, ContentMask, EffectBinding, EffectBlend, EffectImage, EffectStep,
-        PaintCustom, ScaledPixels, point, px, size, test_effects,
+        AtlasTextureId, AtlasTextureKind, AtlasTile, BackdropEffect, Bounds, ContentMask,
+        EffectBinding, EffectBlend, EffectImage, EffectStep, Hsla, PaintCustom, PathBuilder,
+        ScaledPixels, SpriteAnimationId, TileId, TransformationMatrix, black, point, px, size,
+        test_effects, white,
     };
     use std::rc::Rc;
 
@@ -162,6 +166,62 @@ mod tests {
 
         assert!(painted.record(&scene(&[quad(0.)])));
         assert!(painted.matches(&scene(&[quad(0.)])));
+    }
+
+    #[test]
+    fn a_path_or_a_glyph_that_changes_alone_does_not_match() {
+        let line = |end: f32, color: Hsla| {
+            let mut builder = PathBuilder::stroke(px(2.));
+            builder.move_to(point(px(1.), px(1.)));
+            builder.line_to(point(px(end), px(8.)));
+            let mask = ContentMask {
+                bounds: Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(20.), px(20.)),
+                },
+            };
+            PaintedPath::new(builder.build().unwrap(), 1., mask, color.into())
+        };
+        let glyph = |x| MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: AtlasTextureKind::Monochrome,
+                },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            bounds: bounds(x),
+            content_mask: ContentMask { bounds: bounds(0.) },
+            color: black(),
+            transformation: TransformationMatrix::unit(),
+        };
+        let with = |glyph: MonochromeSprite, path: PaintedPath| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(0.));
+            scene.insert_primitive(glyph);
+            scene.insert_primitive(path);
+            scene.finish();
+            scene
+        };
+        let mut painted = PaintedFrame::default();
+        assert!(painted.record(&with(glyph(0.), line(8., black()))));
+        assert!(painted.matches(&with(glyph(0.), line(8., black()))));
+        assert!(
+            !painted.matches(&with(glyph(0.), line(8., white()))),
+            "recolored path"
+        );
+        assert!(
+            !painted.matches(&with(glyph(0.), line(9., black()))),
+            "reshaped path"
+        );
+        assert!(
+            !painted.matches(&with(glyph(1.), line(8., black()))),
+            "moved glyph"
+        );
     }
 
     #[test]

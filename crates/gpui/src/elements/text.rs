@@ -2079,7 +2079,7 @@ impl Element for InteractiveText {
                 // Text can move under a still pointer, which no mouse move reports.
                 let moved_index = ((self.hover_listener.is_some()
                     || self.tooltip_builder.is_some())
-                    && pointer.hovered_index.get().is_some()
+                    && window.is_window_hovered()
                     && !window.last_input_was_touch())
                 .then(|| {
                     hitbox
@@ -4106,6 +4106,72 @@ mod tests {
         cx.simulate_mouse_move(position, None, Default::default());
         cx.run_frame();
         assert_eq!(cursor(cx), Some(CursorStyle::PointingHand));
+    }
+
+    #[crate::test]
+    fn interactive_text_reports_hover_after_scrolling_under_a_still_pointer(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{
+            AppContext as _, InteractiveElement as _, ScrollDelta, ScrollEvent,
+            StatefulInteractiveElement as _,
+        };
+
+        struct Page(crate::Entity<LinkView>);
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                div()
+                    .id("page")
+                    .size(px(300.))
+                    .overflow_y_scroll()
+                    .child(div().h(px(100.)))
+                    .child(self.0.clone())
+                    .child(div().h(px(500.)))
+            }
+        }
+
+        let links = cx.new(|_| LinkView {
+            source: "first and second",
+            ranges: vec![0..5, 10..16],
+            ..Default::default()
+        });
+        let (_, mut cx) = cx.add_window_view(|_, _| Page(links.clone()));
+        let cx = &mut cx;
+        let scroll_by = |y, position, cx: &mut crate::VisualTestContext| {
+            cx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+                ..Default::default()
+            })
+        };
+        let position = links.read_with(cx, |links, _| links.at(1)) - point(px(0.), px(100.));
+        let hovers = links.read_with(cx, |links, _| links.hovers.clone());
+
+        cx.simulate_mouse_move(position, None, Default::default());
+        assert!(hovers.borrow().is_empty());
+
+        scroll_by(-100., position, cx);
+        cx.run_until_parked_with_frame();
+        assert_eq!(*hovers.borrow(), [Some(1)]);
+
+        cx.run_until_parked_with_frame();
+        assert_eq!(*hovers.borrow(), [Some(1)]);
+    }
+
+    #[crate::test]
+    fn interactive_text_does_not_report_hover_before_pointer_enters_window(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+            source: "first and second",
+            ranges: vec![0..5, 10..16],
+            ..Default::default()
+        });
+        let hovers = view.read_with(&cx, |view, _| view.hovers.clone());
+
+        cx.run_until_parked_with_frame();
+        assert!(hovers.borrow().is_empty());
     }
 
     #[crate::test]

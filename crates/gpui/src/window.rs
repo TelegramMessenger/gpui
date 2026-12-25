@@ -9318,9 +9318,11 @@ impl Window {
             }
         }
 
-        self.dispatched_mouse_down = event
+        let dispatched_mouse_down = event
             .downcast_ref::<crate::MouseDownEvent>()
             .map(|mouse_down| mouse_down.button);
+        let outer_dispatched_mouse_down =
+            mem::replace(&mut self.dispatched_mouse_down, dispatched_mouse_down);
 
         let root = self.rendered_frame.records.root();
         let scroll_hit_test = self.follow_scroll_gesture(event, cx);
@@ -9340,7 +9342,7 @@ impl Window {
             self.dispatch_mouse_listeners_bubble(root, event, cx);
         }
 
-        self.dispatched_mouse_down = None;
+        self.dispatched_mouse_down = outer_dispatched_mouse_down;
 
         if let Some(mouse_up) = event.downcast_ref::<MouseUpEvent>() {
             if self.releases_drag(mouse_up.button) {
@@ -15845,6 +15847,58 @@ mod tests {
         // A release of a button that was never pressed stands for the held one.
         cx.simulate_mouse_down(inside, MouseButton::Left, none);
         cx.simulate_mouse_up(outside, MouseButton::Right, none);
+        assert!(!captured(cx));
+    }
+
+    #[gpui::test]
+    fn pointer_capture_keeps_its_button_when_a_listener_dispatches_a_mouse_move(
+        cx: &mut TestAppContext,
+    ) {
+        struct Slider;
+
+        impl Render for Slider {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, crate::HitboxBehavior::Normal),
+                    |_, hitbox, window, _| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                            if phase.bubble()
+                                && event.button == MouseButton::Left
+                                && hitbox.is_hovered(window)
+                            {
+                                window.dispatch_event(
+                                    MouseMoveEvent {
+                                        position: event.position,
+                                        pressed_button: Some(MouseButton::Left),
+                                        modifiers: event.modifiers,
+                                    }
+                                    .to_platform_input(),
+                                    cx,
+                                );
+                                window.capture_pointer(hitbox.id);
+                            }
+                        });
+                    },
+                )
+                .size(px(50.))
+            }
+        }
+
+        let (_, mut cx) = cx.add_window_view(|_, _| Slider);
+        let cx = &mut cx;
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(200.), px(10.));
+        let captured = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.captured_hitbox().is_some())
+        };
+        let none = crate::Modifiers::none();
+
+        cx.simulate_mouse_down(inside, MouseButton::Left, none);
+        assert!(captured(cx));
+        cx.simulate_mouse_down(outside, MouseButton::Right, none);
+        cx.simulate_mouse_up(outside, MouseButton::Right, none);
+        assert!(captured(cx), "released by a click of another button");
+        cx.simulate_mouse_up(outside, MouseButton::Left, none);
         assert!(!captured(cx));
     }
 
