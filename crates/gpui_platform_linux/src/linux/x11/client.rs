@@ -321,6 +321,7 @@ pub(crate) struct X11ClientState {
     pointer_grabbed: Option<xinput::LeaveEvent>,
     pointer: PointerState,
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
+    composed_repeat: Option<(xproto::Keycode, Keystroke)>,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
@@ -831,6 +832,7 @@ impl X11Connection {
                 pointer_grabbed: None,
                 pointer: PointerState::default(),
                 keyboard_focused_window: None,
+                composed_repeat: None,
                 xkb: xkb_state,
                 keyboard_layout,
                 ximc: None,
@@ -1851,6 +1853,20 @@ impl X11Client {
             return Some(());
         }
         match event {
+            Event::KeyRelease(release) => {
+                self.0
+                    .borrow_mut()
+                    .composed_repeat
+                    .take_if(|(held, _)| *held == release.detail);
+            }
+            Event::KeymapNotify(snapshot) => {
+                self.0.borrow_mut().composed_repeat.take_if(|(code, _)| {
+                    *code < 8 || snapshot.keys[usize::from(*code / 8 - 1)] & (1 << (*code % 8)) == 0
+                });
+            }
+            _ => {}
+        }
+        match event {
             Event::UnmapNotify(event) => {
                 let mut state = self.0.borrow_mut();
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
@@ -2138,6 +2154,7 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
+                state.composed_repeat = None;
                 state.keyboard_focused_window = None;
                 state.pressed_keys.clear();
                 state.reset_compose();
@@ -2210,10 +2227,30 @@ impl X11Client {
                 state.pre_key_char_down.take();
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
 
-                let keystroke = {
+                let keystroke = 'key: {
                     let code = event.detail.into();
                     let mut keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
                     let keysym = key_event_state.key_get_one_sym(code);
+
+                    let composing = |state: &X11ClientState| {
+                        state.compose_state.as_ref().is_some_and(|compose| {
+                            matches!(
+                                compose.status(),
+                                xkbc::Status::Composed | xkbc::Status::Composing
+                            )
+                        })
+                    };
+                    let types_text = modifiers.is_subset_of(&Modifiers::shift());
+                    if let Some((held, composed)) = &state.composed_repeat
+                        && *held == event.detail
+                        && composing(&state)
+                    {
+                        break 'key if types_text {
+                            composed.clone()
+                        } else {
+                            keystroke
+                        };
+                    }
 
                     if keysym.is_modifier_key() {
                         return Some(());
@@ -2252,6 +2289,8 @@ impl X11Client {
                         state = self.0.borrow_mut();
                         state.compose_field = field;
                     }
+                    state.composed_repeat = (types_text && composing(&state))
+                        .then(|| (event.detail, keystroke.clone()));
                     keystroke
                 };
                 let is_held = state.held_key.replace(event.detail) == Some(event.detail);
@@ -2974,6 +3013,7 @@ impl X11Client {
     }
 
     fn handle_keyboard_layout_change(&self) {
+        self.0.borrow_mut().composed_repeat = None;
         let mut state = self.0.borrow_mut();
         let layout = LinuxKeyboardLayout::from_xkb(&state.xkb);
         if layout != state.keyboard_layout {

@@ -203,6 +203,10 @@ async fn check_another_field(cx: &mut AsyncApp) {
 
 pub(super) async fn check(cx: &mut AsyncApp) {
     let (handle, mut edits) = field(cx).await;
+    #[cfg(feature = "x11")]
+    if cx.update(|cx| cx.compositor_name() == "X11") {
+        check_repeat(handle, &mut edits, cx).await;
+    }
     press_keys(handle, &["dead_acute", "e"], cx).await;
     {
         let edit = edits.next().await.unwrap();
@@ -296,5 +300,61 @@ pub(super) async fn check(cx: &mut AsyncApp) {
         dialog
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
+    }
+}
+
+#[cfg(feature = "x11")]
+async fn check_repeat(
+    handle: gpui::WindowHandle<TextField>,
+    edits: &mut mpsc::UnboundedReceiver<Edit>,
+    cx: &mut AsyncApp,
+) {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::xproto::{ConnectionExt as _, GrabMode, GrabStatus},
+    };
+
+    let send = async |keys: &[&str]| {
+        let status = async_process::Command::new("xdotool")
+            .args(keys)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+    };
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let root = connection.setup().roots[screen].root;
+    for grabbed in [false, true] {
+        press_keys(handle, &["dead_acute"], cx).await;
+        assert!(matches!(edits.next().await, Some(Edit::Mark { .. })));
+        send(&["keydown", "e"]).await;
+        let held = (&mut *edits).take(3).collect::<Vec<_>>().await;
+        if grabbed {
+            let mode = GrabMode::ASYNC;
+            let grab = connection
+                .grab_keyboard(false, root, x11rb::CURRENT_TIME, mode, mode)
+                .unwrap()
+                .reply()
+                .unwrap();
+            assert_eq!(grab.status, GrabStatus::SUCCESS);
+        }
+        send(&["keyup", "e"]).await;
+        if grabbed {
+            connection
+                .ungrab_keyboard(x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+        send(&["key", "Shift_L", "e", "x"]).await;
+        for edit in held {
+            assert_eq!(edit, Edit::Commit(None, "é".into()));
+        }
+        let mut next = edits.next().await;
+        while next == Some(Edit::Commit(None, "é".into())) {
+            next = edits.next().await;
+        }
+        assert_eq!(next, Some(Edit::Commit(None, "e".into())));
+        assert_eq!(edits.next().await, Some(Edit::Commit(None, "x".into())));
     }
 }
