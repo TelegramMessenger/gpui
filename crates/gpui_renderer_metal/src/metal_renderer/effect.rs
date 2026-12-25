@@ -3,9 +3,10 @@
 
 use super::*;
 use gpui::{
-    BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
-    EffectShader, EffectStep, EffectTarget, EffectTexture, PlacedEffect, effect_scissor,
-    effect_texture_aliases,
+    BackdropEffect, EFFECT_IDLE_FRAMES, EFFECT_POOL_BYTES, EffectBinding, EffectBlend,
+    EffectContents, EffectFormat, EffectImage, EffectShader, EffectStep, EffectTarget,
+    EffectTexture, EffectTexturePool, PlacedEffect, allocate_aliased_effect_textures,
+    effect_scissor, effect_steps_read_frame_before_write,
 };
 use naga::back::msl;
 use objc2_metal::{
@@ -37,12 +38,9 @@ const MAX_SIZE: u32 = 16384;
 const MAX_BINDINGS: usize = 31;
 /// And this many sampler slots.
 const MAX_SAMPLERS: usize = 16;
-/// Temporary textures that the latest effects didn't use are dropped while all of them together take more than this.
-const POOL_BYTES: u64 = 32 << 20;
-/// The same while effects ask for textures again that were dropped to stay below [`POOL_BYTES`].
+/// Temporary texture budget while effects ask for textures again that were dropped to stay below
+/// [`EFFECT_POOL_BYTES`].
 const CROWDED_POOL_BYTES: u64 = 128 << 20;
-/// How many frames of a scene renderer a temporary texture survives without being used.
-const IDLE_FRAMES: u64 = 2;
 /// How many [`EffectRenderer::encode`] calls a temporary texture survives without being used.
 const IDLE_ENCODES: u64 = 64;
 
@@ -54,8 +52,8 @@ pub(super) struct Effects {
     computes: HashMap<(*const u8, &'static str), Result<ComputePipeline, String>>,
     sampler: Option<Retained<ProtocolObject<dyn MTLSamplerState>>>,
     /// Intermediate textures and copies of frames, shared by all effects.
-    pool: Vec<PooledTexture>,
-    /// What was dropped to stay below [`POOL_BYTES`], and in which frame.
+    pool: EffectTexturePool<PoolKey, Texture>,
+    /// What was dropped to stay below [`EFFECT_POOL_BYTES`], and in which frame.
     dropped: VecDeque<(PoolKey, u64)>,
     /// Until this frame, the limit is [`CROWDED_POOL_BYTES`].
     crowded_until: u64,
@@ -105,14 +103,6 @@ impl PoolKey {
             }
         }
     }
-}
-
-struct PooledTexture {
-    key: PoolKey,
-    texture: Texture,
-    in_use: bool,
-    last_frame: u64,
-    last_run: u64,
 }
 
 struct CachedImage {
@@ -338,13 +328,12 @@ impl EffectRenderer {
 impl Effects {
     #[cfg(test)]
     pub(super) fn pooled(&self) -> (usize, u64) {
-        let bytes = self.pool.iter().map(|pooled| pooled.key.bytes());
-        (self.pool.len(), bytes.sum())
+        (self.pool.len(), self.pool.total_bytes())
     }
 
     /// Starts a frame of a scene, dropping temporary textures that the last frames didn't use.
     pub(super) fn begin_frame(&mut self) {
-        self.begin_frame_keeping(IDLE_FRAMES);
+        self.begin_frame_keeping(EFFECT_IDLE_FRAMES);
     }
 
     /// Drops pooled temporary textures and dead cached images when a window stays hidden.
@@ -356,8 +345,7 @@ impl Effects {
 
     fn begin_frame_keeping(&mut self, idle: u64) {
         self.frame += 1;
-        let frame = self.frame;
-        self.pool.retain(|pooled| frame - pooled.last_frame <= idle);
+        self.pool.retain_recent(self.frame, idle);
         self.release_dead_images();
     }
 
@@ -425,9 +413,7 @@ impl Effects {
         }) {
             result = self.run_group(device, command_buffer, frame, group);
             // Metal keeps the order of accesses to a texture, so the next group can use them again.
-            for pooled in &mut self.pool {
-                pooled.in_use = false;
-            }
+            self.pool.release_all();
             if result.is_err() {
                 break;
             }
@@ -436,7 +422,7 @@ impl Effects {
         result
     }
 
-    /// Drops the textures unused for longest, down to [`POOL_BYTES`], keeping those of the latest run.
+    /// Drops the textures unused for longest, down to [`EFFECT_POOL_BYTES`], keeping those of the latest run.
     fn trim(&mut self) {
         self.trim_for(0);
     }
@@ -446,27 +432,14 @@ impl Effects {
         let limit = if self.frame < self.crowded_until {
             CROWDED_POOL_BYTES
         } else {
-            POOL_BYTES
+            EFFECT_POOL_BYTES
         };
-        let mut bytes: u64 = self.pool.iter().map(|pooled| pooled.key.bytes()).sum();
-        while bytes.saturating_add(incoming) > limit {
-            let oldest = self
-                .pool
-                .iter()
-                .enumerate()
-                .filter(|(_, pooled)| {
-                    !pooled.in_use
-                        && pooled.last_run != self.run
-                        && pooled.last_frame + 1 < self.frame
-                })
-                .min_by_key(|(_, pooled)| (pooled.last_frame, pooled.last_run));
-            let Some((index, _)) = oldest else {
-                break;
-            };
-            let key = self.pool.swap_remove(index).key;
-            bytes -= key.bytes();
-            self.dropped.push_back((key, self.frame));
-        }
+        let dropped = &mut self.dropped;
+        let frame = self.frame;
+        self.pool
+            .trim_for(incoming, limit, frame, Some(self.run), |evicted| {
+                dropped.push_back((evicted.key, frame));
+            });
     }
 
     /// Runs effects that don't overlap. Steps of the same kind share an encoder.
@@ -531,11 +504,7 @@ impl Effects {
         key: PoolKey,
         create: impl FnOnce() -> Result<Texture>,
     ) -> Result<Texture> {
-        let free = self
-            .pool
-            .iter()
-            .position(|pooled| !pooled.in_use && pooled.key == key);
-        let index = match free {
+        let index = match self.pool.try_acquire(&key, self.frame, self.run) {
             Some(index) => index,
             None => {
                 // Elements with an encode of their own each only protect the textures of the one
@@ -545,22 +514,13 @@ impl Effects {
                 if self.dropped.iter().any(|(dropped, _)| *dropped == key) {
                     self.crowded_until = self.frame + IDLE_ENCODES;
                 }
-                self.trim_for(key.bytes());
-                self.pool.push(PooledTexture {
-                    key,
-                    texture: create()?,
-                    in_use: false,
-                    last_frame: 0,
-                    last_run: 0,
-                });
-                self.pool.len() - 1
+                let bytes = key.bytes();
+                self.trim_for(bytes);
+                self.pool
+                    .insert_in_use(key, bytes, create()?, self.frame, self.run)
             }
         };
-        let pooled = &mut self.pool[index];
-        pooled.in_use = true;
-        pooled.last_frame = self.frame;
-        pooled.last_run = self.run;
-        let texture = pooled.texture.clone();
+        let texture = self.pool[index].texture.clone();
         self.keep(&texture);
         Ok(texture)
     }
@@ -571,18 +531,11 @@ impl Effects {
         descriptions: &[EffectTexture],
         steps: &[EffectStep],
     ) -> Result<Vec<Texture>> {
-        let aliases = effect_texture_aliases(descriptions, steps);
-        let mut textures: Vec<Texture> = Vec::with_capacity(descriptions.len());
-        for (description, alias) in descriptions.iter().zip(aliases) {
-            if let Some(previous) = alias {
-                textures.push(textures[previous].clone());
-                continue;
-            }
-            textures.push(self.acquire(PoolKey::Intermediate(*description), || {
+        allocate_aliased_effect_textures(descriptions, steps, |description| {
+            self.acquire(PoolKey::Intermediate(*description), || {
                 new_effect_texture(device, description)
-            })?);
-        }
-        Ok(textures)
+            })
+        })
     }
 
     /// Builds the pipelines and images that `steps` need.
@@ -758,7 +711,7 @@ impl Effects {
                 let result = steps.iter().try_for_each(|step| {
                     self.run_image_step(device, command_buffer, step, &textures, &texture)
                 });
-                for pooled in &mut self.pool {
+                for pooled in self.pool.iter_mut() {
                     let ptr = Retained::as_ptr(&pooled.texture) as *const () as usize;
                     pooled.in_use = taken.contains(&ptr);
                 }
@@ -1359,10 +1312,7 @@ fn copy_stale_areas(
 ) -> Result<()> {
     let needs_copy = |run: &Run<'_>| {
         run.stale.is_some()
-            && run.job.effect.steps[run.next..]
-                .iter()
-                .take_while(|step| step.target() != EffectTarget::Frame || step.reads_frame())
-                .any(EffectStep::reads_frame)
+            && effect_steps_read_frame_before_write(&run.job.effect.steps[run.next..])
     };
     if !runs.iter().any(needs_copy) {
         return Ok(());
@@ -1946,7 +1896,7 @@ mod tests {
                 (u64::from(dim) * u64::from(dim) + u64::from(prev) * u64::from(prev)) * 8
                     + 64 * 64 * 4;
             assert!(
-                encoder.pooled().1 <= POOL_BYTES.max(recent_bytes),
+                encoder.pooled().1 <= EFFECT_POOL_BYTES.max(recent_bytes),
                 "{:?}",
                 encoder.pooled()
             );
@@ -2245,7 +2195,7 @@ mod tests {
             cb.commit();
             Ok(())
         };
-        // Both together need more than POOL_BYTES, and an encode only protects the one before it.
+        // Both together need more than EFFECT_POOL_BYTES, and an encode only protects the one before it.
         for sides in [vec![2400, 2500], vec![1800, 1900, 2000]] {
             let mut encoder = EffectRenderer::new(&renderer.device);
             let mut rounds = Vec::new();
@@ -2288,7 +2238,7 @@ mod tests {
             bindings[1] = EffectBinding::Texture(index);
         }
         effect.steps.push(draw);
-        let aliases = effect_texture_aliases(&effect.textures, &effect.steps);
+        let aliases = gpui::effect_texture_aliases(&effect.textures, &effect.steps);
         assert_eq!(aliases.as_slice(), &[None, None, Some(0), Some(1)]);
         let renderer = MetalRenderer::new_headless(Default::default())?;
         let frame = frame_texture(&renderer, MTLStorageMode::Private)?;

@@ -11,9 +11,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    Bounds, DamageRegion, EffectBinding, EffectBlend, EffectContents, EffectEntryPoints,
-    EffectFormat, EffectImage, EffectShader, EffectStep, EffectTarget, EffectTexture, PaintCustom,
-    PlacedEffect, ScaledPixels, Scene, effect_scissor, effect_texture_aliases,
+    Bounds, DamageRegion, EFFECT_IDLE_FRAMES, EFFECT_POOL_BYTES, EffectBinding, EffectBlend,
+    EffectContents, EffectEntryPoints, EffectFormat, EffectImage, EffectShader, EffectStep,
+    EffectTarget, EffectTexture, EffectTexturePool, PaintCustom, PlacedEffect, ScaledPixels, Scene,
+    allocate_aliased_effect_textures, effect_scissor,
 };
 use windows::Win32::{
     Foundation::RECT,
@@ -34,10 +35,6 @@ use windows::Win32::{
 use super::effect_shaders::{Bytecode, COMPILER, CONSTANTS_SLOT, Program};
 use super::update_buffer;
 
-/// Temporary textures that the latest effects didn't use are dropped while all of them together take more than this.
-const POOL_BYTES: u64 = 32 << 20;
-/// How many frames a temporary texture or buffer survives without being used.
-const IDLE_FRAMES: u64 = 2;
 /// The first uniform slot that a shader can't use.
 const MAX_UNIFORM_SLOT: u32 = CONSTANTS_SLOT;
 const MAX_SAMPLERS: u32 = D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
@@ -64,7 +61,7 @@ pub(super) struct Effects {
     programs: HashMap<Program, Option<Shaders>>,
     fixed: Option<FixedState>,
     snapshot: Option<Rc<Texture>>,
-    pool: Vec<PooledTexture>,
+    pool: EffectTexturePool<EffectTexture, Rc<Texture>>,
     pool_bytes_limit: u64,
     images: HashMap<*const EffectImage, CachedImage>,
     buffers: Vec<PooledBuffer>,
@@ -100,13 +97,6 @@ struct MipViews {
     source: Option<ID3D11ShaderResourceView>,
     storage: Option<ID3D11UnorderedAccessView>,
     target: Option<ID3D11RenderTargetView>,
-}
-
-struct PooledTexture {
-    texture: Rc<Texture>,
-    in_use: bool,
-    last_frame: u64,
-    last_run: u64,
 }
 
 struct CachedImage {
@@ -226,8 +216,8 @@ impl Effects {
             programs: HashMap::new(),
             fixed: None,
             snapshot: None,
-            pool: Vec::new(),
-            pool_bytes_limit: POOL_BYTES,
+            pool: EffectTexturePool::new(),
+            pool_bytes_limit: EFFECT_POOL_BYTES,
             images: HashMap::new(),
             buffers: Vec::new(),
             frame: 0,
@@ -391,14 +381,11 @@ impl Effects {
     fn release_unused(&mut self, has_effects: bool) {
         self.frame += 1;
         let frame = self.frame;
-        self.pool
-            .retain(|pooled| pooled.last_frame + IDLE_FRAMES >= frame);
+        self.pool.retain_recent(frame, EFFECT_IDLE_FRAMES);
         self.buffers
-            .retain(|pooled| pooled.last_frame + IDLE_FRAMES >= frame);
-        for pooled in &mut self.pool {
-            // An effect that failed may not have returned its textures.
-            pooled.in_use = false;
-        }
+            .retain(|pooled| pooled.last_frame + EFFECT_IDLE_FRAMES >= frame);
+        // An effect that failed may not have returned its textures.
+        self.pool.release_all();
         for pooled in &mut self.buffers {
             pooled.in_use = false;
         }
@@ -416,27 +403,13 @@ impl Effects {
     }
 
     fn trim_for(&mut self, incoming_bytes: u64, protected: Option<u64>) {
-        let mut bytes: u64 = self
-            .pool
-            .iter()
-            .map(|pooled| pooled.texture.description.byte_size())
-            .sum();
-        while bytes.saturating_add(incoming_bytes) > self.pool_bytes_limit {
-            let oldest = self
-                .pool
-                .iter()
-                .enumerate()
-                .filter(|(_, pooled)| {
-                    !pooled.in_use
-                        && Some(pooled.last_run) != protected
-                        && (protected.is_none() || pooled.last_frame + 1 < self.frame)
-                })
-                .min_by_key(|(_, pooled)| (pooled.last_frame, pooled.last_run));
-            let Some((index, _)) = oldest else {
-                break;
-            };
-            bytes -= self.pool.swap_remove(index).texture.description.byte_size();
-        }
+        self.pool.trim_for(
+            incoming_bytes,
+            self.pool_bytes_limit,
+            self.frame,
+            protected,
+            |_| {},
+        );
     }
 
     /// Checks `steps` and creates the shaders that they need. Returns false while some are being compiled.
@@ -575,9 +548,7 @@ impl Effects {
         if let Err(error) = self.run_steps(device, context, frame, placed) {
             self.report(format!("{error:#}"));
         }
-        for pooled in &mut self.pool {
-            pooled.in_use = false;
-        }
+        self.pool.release_all();
         self.trim(Some(self.run));
     }
 
@@ -645,46 +616,22 @@ impl Effects {
         descriptions: &[EffectTexture],
         steps: &[EffectStep],
     ) -> Result<Vec<Rc<Texture>>> {
-        let aliases = effect_texture_aliases(descriptions, steps);
-        let mut textures: Vec<Rc<Texture>> = Vec::with_capacity(descriptions.len());
-        for (description, alias) in descriptions.iter().zip(aliases) {
-            if let Some(previous) = alias {
-                textures.push(textures[previous].clone());
-                continue;
+        allocate_aliased_effect_textures(descriptions, steps, |description| -> Result<_> {
+            if let Some(index) = self.pool.try_acquire(description, self.frame, self.run) {
+                return Ok(self.pool[index].texture.clone());
             }
-            let free = self
+            let bytes = description.byte_size();
+            self.trim_for(bytes, Some(self.run));
+            let texture = Rc::new(Texture::for_effect(device, *description)?);
+            let index = self
                 .pool
-                .iter()
-                .position(|pooled| !pooled.in_use && pooled.texture.description == *description);
-            let index = match free {
-                Some(index) => index,
-                None => {
-                    self.trim_for(description.byte_size(), Some(self.run));
-                    self.pool.push(PooledTexture {
-                        texture: Rc::new(Texture::for_effect(device, *description)?),
-                        in_use: false,
-                        last_frame: 0,
-                        last_run: 0,
-                    });
-                    #[cfg(test)]
-                    {
-                        let bytes: u64 = self
-                            .pool
-                            .iter()
-                            .map(|pooled| pooled.texture.description.byte_size())
-                            .sum();
-                        self.peak_pool_bytes = self.peak_pool_bytes.max(bytes);
-                    }
-                    self.pool.len() - 1
-                }
-            };
-            let pooled = &mut self.pool[index];
-            pooled.in_use = true;
-            pooled.last_frame = self.frame;
-            pooled.last_run = self.run;
-            textures.push(pooled.texture.clone());
-        }
-        Ok(textures)
+                .insert_in_use(*description, bytes, texture, self.frame, self.run);
+            #[cfg(test)]
+            {
+                self.peak_pool_bytes = self.peak_pool_bytes.max(self.pool.total_bytes());
+            }
+            Ok(self.pool[index].texture.clone())
+        })
     }
 
     fn prepare_image(
@@ -1947,7 +1894,7 @@ mod tests {
         assert!(renderer.effects.snapshot.is_none());
         assert_eq!(renderer.effects.images.len(), 1);
         drop(green);
-        for _ in 0..=IDLE_FRAMES {
+        for _ in 0..=EFFECT_IDLE_FRAMES {
             render(&mut renderer, &Scene::default())?;
         }
         assert!(renderer.effects.pool.is_empty());
@@ -2237,7 +2184,7 @@ mod tests {
 
     #[test]
     fn effect_pool_evicts_before_allocating_over_budget() -> Result<()> {
-        assert_eq!(POOL_BYTES, 32 << 20);
+        assert_eq!(EFFECT_POOL_BYTES, 32 << 20);
         let mut renderer = test_renderer(64, 64)?;
         let budget = 64 * 64 * 4 + 56 * 56 * 4;
         renderer.effects.pool_bytes_limit = budget;

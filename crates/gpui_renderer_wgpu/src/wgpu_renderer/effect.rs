@@ -2,16 +2,12 @@
 
 use super::*;
 use gpui::{
-    BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
-    EffectProgram, EffectShader, EffectStep, EffectTarget, EffectTexture, PlacedEffect,
-    effect_scissor, effect_texture_aliases,
+    BackdropEffect, EFFECT_IDLE_FRAMES, EFFECT_POOL_BYTES, EffectBinding, EffectBlend,
+    EffectContents, EffectFormat, EffectImage, EffectProgram, EffectShader, EffectStep,
+    EffectTarget, EffectTexture, EffectTexturePool, PlacedEffect, allocate_aliased_effect_textures,
+    effect_scissor, effect_steps_read_frame_before_write, effect_texture_aliases,
 };
 use std::{rc::Weak, sync};
-
-/// Temporary textures that the latest effects didn't use are dropped while all of them together take more than this.
-const POOL_BYTES: u64 = 32 << 20;
-/// How many frames that draw only a part of the window a temporary texture survives without being used.
-const IDLE_FRAMES: u64 = 2;
 
 /// Identifies a shader by the address of its source, which is never freed, or of its [`EffectProgram`].
 type ShaderKey = usize;
@@ -88,19 +84,11 @@ pub(super) struct Effects {
     alignment: usize,
     /// A copy of the frame. Only the parts below effects are kept up to date.
     snapshot: Option<wgpu::Texture>,
-    pool: Vec<PooledTexture>,
+    pool: EffectTexturePool<EffectTexture, wgpu::Texture>,
     pool_bytes_limit: u64,
     images: FxHashMap<*const EffectImage, CachedImage>,
     frame: u64,
     run: u64,
-}
-
-struct PooledTexture {
-    description: EffectTexture,
-    texture: wgpu::Texture,
-    in_use: bool,
-    last_used: u64,
-    last_run: u64,
 }
 
 struct CachedImage {
@@ -333,8 +321,8 @@ impl Effects {
                 .min_uniform_buffer_offset_alignment
                 .max(limits.min_storage_buffer_offset_alignment) as usize,
             snapshot: None,
-            pool: Vec::new(),
-            pool_bytes_limit: POOL_BYTES,
+            pool: EffectTexturePool::new(),
+            pool_bytes_limit: EFFECT_POOL_BYTES,
             images: Default::default(),
             frame: 0,
             run: 0,
@@ -381,15 +369,12 @@ impl Effects {
         let counts = (self.pool.len(), self.images.len());
         self.frame += 1;
         let frame = self.frame;
-        self.pool
-            .retain(|pooled| pooled.last_used + IDLE_FRAMES >= frame);
+        self.pool.retain_recent(frame, EFFECT_IDLE_FRAMES);
         if self.pool.is_empty() {
             self.pool.shrink_to_fit();
         }
-        for pooled in &mut self.pool {
-            // A frame that failed may not have returned its textures.
-            pooled.in_use = false;
-        }
+        // A frame that failed may not have returned its textures.
+        self.pool.release_all();
         self.images
             .retain(|_, image| image.owner.strong_count() > 0);
         self.pipelines.lock().release_programs();
@@ -420,9 +405,7 @@ impl Effects {
     /// Drops the temporary textures that the current frame didn't use. Only a frame that draws
     /// everything shows which ones are needed, but an idle window may not draw another one.
     pub(super) fn release_unused(&mut self) {
-        let count = self.pool.len();
-        self.pool.retain(|pooled| pooled.last_used == self.frame);
-        if self.pool.len() != count {
+        if self.pool.retain_used_in(self.frame) > 0 {
             self.clear_views();
         }
     }
@@ -461,14 +444,7 @@ impl Effects {
             let effect = &placed.effect;
             let aliases = effect_texture_aliases(&effect.textures, &effect.steps);
             for (description, alias) in effect.textures.iter().zip(aliases) {
-                if alias.is_some() {
-                    continue;
-                }
-                if !self
-                    .pool
-                    .iter()
-                    .any(|pooled| !pooled.in_use && pooled.description == *description)
-                {
+                if alias.is_none() && !self.pool.has_free(description) {
                     needed_bytes = needed_bytes.saturating_add(description.byte_size());
                 }
             }
@@ -522,9 +498,8 @@ impl Effects {
                 break;
             }
         }
-        for index in runs.iter().flat_map(|run| &run.pool_indices) {
-            self.pool[*index].in_use = false;
-        }
+        self.pool
+            .release_indices(runs.iter().flat_map(|run| &run.pool_indices).copied());
         // All writes precede the frame's commands. Append across groups, including
         // steps recorded for images, and reuse offsets only after submission.
         for upload in self.uploads.iter_mut().take(self.page + 1).skip(first_page) {
@@ -546,27 +521,15 @@ impl Effects {
     }
 
     fn trim_for(&mut self, incoming_bytes: u64, protected_run: Option<u64>) {
-        let mut bytes: u64 = self
-            .pool
-            .iter()
-            .map(|pooled| pooled.description.byte_size())
-            .sum();
-        while bytes.saturating_add(incoming_bytes) > self.pool_bytes_limit {
-            let oldest = self
-                .pool
-                .iter()
-                .enumerate()
-                .filter(|(_, pooled)| {
-                    !pooled.in_use
-                        && Some(pooled.last_run) != protected_run
-                        && (protected_run.is_none() || pooled.last_used + 1 < self.frame)
-                })
-                .min_by_key(|(_, pooled)| (pooled.last_used, pooled.last_run));
-            let Some((index, _)) = oldest else {
-                break;
-            };
+        if self.pool.trim_for(
+            incoming_bytes,
+            self.pool_bytes_limit,
+            self.frame,
+            protected_run,
+            |_| {},
+        ) > 0
+        {
             self.clear_views();
-            bytes -= self.pool.swap_remove(index).description.byte_size();
         }
     }
 
@@ -610,37 +573,25 @@ impl Effects {
         for description in descriptions {
             description.validate(limit)?;
         }
-        let aliases = effect_texture_aliases(descriptions, steps);
-        let mut textures: Vec<wgpu::Texture> = Vec::with_capacity(descriptions.len());
         let mut indices = Vec::with_capacity(descriptions.len());
-        for (description, alias) in descriptions.iter().zip(aliases) {
-            if let Some(previous) = alias {
-                textures.push(textures[previous].clone());
-                indices.push(indices[previous]);
-                continue;
-            }
-            let free = self
-                .pool
-                .iter()
-                .position(|pooled| !pooled.in_use && pooled.description == *description);
-            let index = free.unwrap_or_else(|| {
-                let usage = effect_texture_usage(description.format);
-                self.pool.push(PooledTexture {
-                    description: *description,
-                    texture: new_texture(device, description, usage),
-                    in_use: false,
-                    last_used: 0,
-                    last_run: 0,
-                });
-                self.pool.len() - 1
-            });
-            let pooled = &mut self.pool[index];
-            pooled.in_use = true;
-            pooled.last_used = self.frame;
-            pooled.last_run = self.run;
-            textures.push(pooled.texture.clone());
-            indices.push(index);
-        }
+        let textures =
+            allocate_aliased_effect_textures(descriptions, steps, |description| -> Result<_> {
+                let index =
+                    if let Some(index) = self.pool.try_acquire(description, self.frame, self.run) {
+                        index
+                    } else {
+                        let usage = effect_texture_usage(description.format);
+                        self.pool.insert_in_use(
+                            *description,
+                            description.byte_size(),
+                            new_texture(device, description, usage),
+                            self.frame,
+                            self.run,
+                        )
+                    };
+                indices.push(index);
+                Ok(self.pool[index].texture.clone())
+            })?;
         Ok((textures, indices))
     }
 
@@ -931,9 +882,7 @@ impl Effects {
                         }
                     }
                 }
-                for index in indices {
-                    self.pool[index].in_use = false;
-                }
+                self.pool.release_indices(indices);
                 texture
             }
         };
@@ -1625,10 +1574,7 @@ fn copy_stale_areas(
 ) {
     let needs_copy = |run: &Run<'_>| {
         run.stale.is_some()
-            && run.placed.effect.steps[run.next..]
-                .iter()
-                .take_while(|step| step.target() != EffectTarget::Frame || step.reads_frame())
-                .any(EffectStep::reads_frame)
+            && effect_steps_read_frame_before_write(&run.placed.effect.steps[run.next..])
     };
     for run in runs {
         if !needs_copy(run) {
@@ -2763,15 +2709,9 @@ mod tests {
             .effects
             .pool
             .iter()
-            .map(|pooled| pooled.description.size)
+            .map(|pooled| pooled.key.size)
             .collect();
-        let pooled_bytes: u64 = renderer
-            .core
-            .effects
-            .pool
-            .iter()
-            .map(|pooled| pooled.description.byte_size())
-            .sum();
+        let pooled_bytes = renderer.core.effects.pool.total_bytes();
         assert!(pooled_bytes <= budget);
         assert_eq!(sizes.len(), 2);
         assert!(sizes.contains(&[48, 48]));
@@ -2819,7 +2759,7 @@ mod tests {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let sizes = |renderer: &WgpuHeadlessRenderer| -> Vec<_> {
             let pool = renderer.core.effects.pool.iter();
-            pool.map(|pooled| pooled.description.size).collect()
+            pool.map(|pooled| pooled.key.size).collect()
         };
         // An effect that grows has textures of another size in each frame.
         for side in [32, 40, 48] {
@@ -2839,7 +2779,7 @@ mod tests {
         renderer.core.effects.pool_bytes_limit = 1;
         renderer.render_scene(&rotation_scene([64, 64]), size())?;
         assert_eq!(renderer.core.effects.pool.len(), 1);
-        assert_eq!(renderer.core.effects.pool[0].description.size, [64, 64]);
+        assert_eq!(renderer.core.effects.pool[0].key.size, [64, 64]);
         assert!(!renderer.core.effects.pool[0].in_use);
 
         renderer.core.effects.release_temporaries();

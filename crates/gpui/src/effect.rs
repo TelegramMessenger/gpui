@@ -1,6 +1,6 @@
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
-    ops::Range,
+    ops::{Index, Range},
     rc::{Rc, Weak},
     sync::{self, Arc},
 };
@@ -554,6 +554,227 @@ pub fn effect_texture_aliases(
     aliases
 }
 
+/// Default budget for pooled temporary effect textures before older idle ones are evicted.
+pub const EFFECT_POOL_BYTES: u64 = 32 << 20;
+
+/// Default number of frames a pooled temporary effect texture survives without being used.
+pub const EFFECT_IDLE_FRAMES: u64 = 2;
+
+/// A temporary texture held in an [`EffectTexturePool`].
+pub struct PooledEffectTexture<K, T> {
+    /// Key that an allocation must match to reuse this texture.
+    pub key: K,
+    /// Size of the texture in bytes, used for pool budget enforcement.
+    pub bytes: u64,
+    /// Underlying backend texture.
+    pub texture: T,
+    /// Whether an active effect step or group currently holds this texture.
+    pub in_use: bool,
+    /// Frame number in which this texture was last acquired.
+    pub last_frame: u64,
+    /// Run number in which this texture was last acquired.
+    pub last_run: u64,
+}
+
+/// Pools temporary effect textures across frames for any GPU renderer.
+pub struct EffectTexturePool<K, T> {
+    entries: Vec<PooledEffectTexture<K, T>>,
+}
+
+impl<K, T> Default for EffectTexturePool<K, T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, T> Index<usize> for EffectTexturePool<K, T> {
+    type Output = PooledEffectTexture<K, T>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.entries[index]
+    }
+}
+
+impl<K, T> EffectTexturePool<K, T> {
+    /// Creates an empty pool.
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Returns the number of pooled textures.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns whether the pool holds no textures.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Iterates over the pooled textures.
+    pub fn iter(&self) -> std::slice::Iter<'_, PooledEffectTexture<K, T>> {
+        self.entries.iter()
+    }
+
+    /// Iterates mutably over the pooled textures.
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, PooledEffectTexture<K, T>> {
+        self.entries.iter_mut()
+    }
+
+    /// Returns the total byte size of all textures currently in the pool.
+    pub fn total_bytes(&self) -> u64 {
+        self.entries.iter().map(|entry| entry.bytes).sum()
+    }
+
+    /// Returns whether an idle pooled texture matches `key`.
+    pub fn has_free(&self, key: &K) -> bool
+    where
+        K: PartialEq,
+    {
+        self.entries
+            .iter()
+            .any(|entry| !entry.in_use && entry.key == *key)
+    }
+
+    /// Acquires an idle pooled texture matching `key`, marking it in use for `frame` and `run`.
+    pub fn try_acquire(&mut self, key: &K, frame: u64, run: u64) -> Option<usize>
+    where
+        K: PartialEq,
+    {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| !entry.in_use && entry.key == *key)?;
+        let entry = &mut self.entries[index];
+        entry.in_use = true;
+        entry.last_frame = frame;
+        entry.last_run = run;
+        Some(index)
+    }
+
+    /// Inserts a newly allocated texture as in use for `frame` and `run`, returning its pool index.
+    pub fn insert_in_use(&mut self, key: K, bytes: u64, texture: T, frame: u64, run: u64) -> usize {
+        let index = self.entries.len();
+        self.entries.push(PooledEffectTexture {
+            key,
+            bytes,
+            texture,
+            in_use: true,
+            last_frame: frame,
+            last_run: run,
+        });
+        index
+    }
+
+    /// Marks every pooled texture as idle.
+    pub fn release_all(&mut self) {
+        for entry in &mut self.entries {
+            entry.in_use = false;
+        }
+    }
+
+    /// Marks the pooled textures at `indices` as idle.
+    pub fn release_indices(&mut self, indices: impl IntoIterator<Item = usize>) {
+        for index in indices {
+            if let Some(entry) = self.entries.get_mut(index) {
+                entry.in_use = false;
+            }
+        }
+    }
+
+    /// Drops textures idle for more than `max_idle` frames as of `frame`, returning how many were dropped.
+    pub fn retain_recent(&mut self, frame: u64, max_idle: u64) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| frame.saturating_sub(entry.last_frame) <= max_idle);
+        before - self.entries.len()
+    }
+
+    /// Drops textures not used during `frame`, returning how many were dropped.
+    pub fn retain_used_in(&mut self, frame: u64) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.last_frame == frame);
+        before - self.entries.len()
+    }
+
+    /// Evicts the least recently used idle textures until `total_bytes() + incoming_bytes <= limit`.
+    ///
+    /// Textures currently in use are never evicted. When `protected_run` is `Some`, textures from
+    /// that run as well as textures used in `frame` or the immediately preceding frame are kept.
+    /// Calls `on_evict` for each evicted entry and returns the number of evicted textures.
+    pub fn trim_for(
+        &mut self,
+        incoming_bytes: u64,
+        limit: u64,
+        frame: u64,
+        protected_run: Option<u64>,
+        mut on_evict: impl FnMut(PooledEffectTexture<K, T>),
+    ) -> usize {
+        let mut bytes = self.total_bytes();
+        let mut evicted = 0;
+        while bytes.saturating_add(incoming_bytes) > limit {
+            let oldest = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    !entry.in_use
+                        && Some(entry.last_run) != protected_run
+                        && (protected_run.is_none() || entry.last_frame.saturating_add(1) < frame)
+                })
+                .min_by_key(|(_, entry)| (entry.last_frame, entry.last_run));
+            let Some((index, _)) = oldest else {
+                break;
+            };
+            let removed = self.entries.swap_remove(index);
+            bytes = bytes.saturating_sub(removed.bytes);
+            on_evict(removed);
+            evicted += 1;
+        }
+        evicted
+    }
+
+    /// Drops all pooled textures.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Shrinks the pool's backing storage to fit its current entries.
+    pub fn shrink_to_fit(&mut self) {
+        self.entries.shrink_to_fit();
+    }
+}
+
+/// Allocates textures for `descriptions`, reusing earlier slots returned by [`effect_texture_aliases`]
+/// without invoking `acquire` for aliased slots.
+pub fn allocate_aliased_effect_textures<T: Clone, E>(
+    descriptions: &[EffectTexture],
+    steps: &[EffectStep],
+    mut acquire: impl FnMut(&EffectTexture) -> Result<T, E>,
+) -> Result<Vec<T>, E> {
+    let aliases = effect_texture_aliases(descriptions, steps);
+    let mut textures: Vec<T> = Vec::with_capacity(descriptions.len());
+    for (description, alias) in descriptions.iter().zip(aliases) {
+        if let Some(previous) = alias {
+            textures.push(textures[previous].clone());
+            continue;
+        }
+        textures.push(acquire(description)?);
+    }
+    Ok(textures)
+}
+
+/// Returns whether any step in `steps` reads the frame before a step overwrites the frame without
+/// reading it first.
+pub fn effect_steps_read_frame_before_write(steps: &[EffectStep]) -> bool {
+    steps
+        .iter()
+        .take_while(|step| step.target() != EffectTarget::Frame || step.reads_frame())
+        .any(EffectStep::reads_frame)
+}
+
 /// Effects for the tests of renderers.
 #[cfg(any(
     test,
@@ -941,5 +1162,148 @@ mod tests {
             aliases(&textures, &keeps_pixels),
             [None, None, None, Some(0), None]
         );
+    }
+
+    #[test]
+    fn effect_texture_pool_reuses_and_releases_entries() {
+        #[derive(PartialEq, Eq, Debug)]
+        struct NonDefaultKey(u32);
+        struct NonDefaultTex(u32);
+
+        let mut pool: EffectTexturePool<NonDefaultKey, NonDefaultTex> = Default::default();
+        assert!(pool.is_empty());
+        assert_eq!(pool.total_bytes(), 0);
+
+        let first = pool.insert_in_use(NonDefaultKey(1), 100, NonDefaultTex(10), 1, 1);
+        let second = pool.insert_in_use(NonDefaultKey(2), 200, NonDefaultTex(20), 1, 1);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.total_bytes(), 300);
+        assert!(!pool.has_free(&NonDefaultKey(1)));
+        assert_eq!(pool.try_acquire(&NonDefaultKey(1), 2, 2), None);
+
+        pool.release_indices([first]);
+        assert!(pool.has_free(&NonDefaultKey(1)));
+        assert!(!pool.has_free(&NonDefaultKey(2)));
+        assert_eq!(pool.try_acquire(&NonDefaultKey(1), 2, 3), Some(first));
+        assert!(pool[first].in_use);
+        assert_eq!(pool[first].last_frame, 2);
+        assert_eq!(pool[first].last_run, 3);
+        assert_eq!(pool[first].texture.0, 10);
+
+        pool.release_all();
+        assert!(!pool[first].in_use);
+        assert!(!pool[second].in_use);
+        assert!(pool.has_free(&NonDefaultKey(2)));
+
+        pool.clear();
+        pool.shrink_to_fit();
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn effect_texture_pool_retains_recent_and_current_frame_entries() {
+        let mut pool = EffectTexturePool::new();
+        pool.insert_in_use(1u32, 64, "a", 1, 1);
+        pool.insert_in_use(2u32, 64, "b", 2, 2);
+        pool.insert_in_use(3u32, 64, "c", 4, 3);
+        pool.release_all();
+
+        assert_eq!(pool.retain_recent(4, EFFECT_IDLE_FRAMES), 1);
+        let keys: Vec<u32> = pool.iter().map(|entry| entry.key).collect();
+        assert_eq!(keys, [2, 3]);
+
+        assert_eq!(pool.retain_used_in(4), 1);
+        let keys: Vec<u32> = pool.iter().map(|entry| entry.key).collect();
+        assert_eq!(keys, [3]);
+    }
+
+    #[test]
+    fn effect_texture_pool_trim_respects_lru_order_and_protections() {
+        let mut pool = EffectTexturePool::new();
+        pool.insert_in_use("old_run1", 100, 1, 1, 1);
+        pool.insert_in_use("old_run2", 100, 2, 1, 2);
+        let busy = pool.insert_in_use("busy", 100, 3, 1, 0);
+        pool.insert_in_use("prev_frame", 100, 4, 4, 4);
+        pool.insert_in_use("same_run", 100, 5, 1, 9);
+        pool.release_all();
+        pool.try_acquire(&"busy", 1, 0);
+        assert!(pool[busy].in_use);
+
+        let mut evicted = Vec::new();
+        let count = pool.trim_for(50, 350, 5, Some(9), |entry| evicted.push(entry.key));
+        assert_eq!(count, 2);
+        assert_eq!(evicted, ["old_run1", "old_run2"]);
+        assert_eq!(pool.total_bytes(), 300);
+
+        // Protected entries ("busy", "prev_frame", "same_run") survive while protected_run is Some.
+        evicted.clear();
+        assert_eq!(
+            pool.trim_for(100, 100, 5, Some(9), |entry| evicted.push(entry.key)),
+            0
+        );
+        assert!(evicted.is_empty());
+
+        // When protected_run is None, idle entries from recent frames can be evicted, while in-use stays.
+        let count = pool.trim_for(0, 100, 5, None, |entry| evicted.push(entry.key));
+        assert_eq!(count, 2);
+        assert_eq!(evicted, ["same_run", "prev_frame"]);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].key, "busy");
+    }
+
+    #[test]
+    fn allocate_aliased_effect_textures_clones_aliases_and_propagates_errors() {
+        let textures = [TEXTURE; 5];
+        let steps = vec![draw(4, 0), draw(0, 1), draw(1, 2), draw(2, 3)];
+        let mut allocated = 0usize;
+        let ids: Vec<usize> = allocate_aliased_effect_textures(&textures, &steps, |_| {
+            allocated += 1;
+            Ok::<usize, &str>(allocated)
+        })
+        .unwrap();
+        assert_eq!(allocated, 3);
+        assert_eq!(ids, [1, 2, 1, 2, 3]);
+
+        let err = allocate_aliased_effect_textures(&textures, &steps, |_| Err::<usize, _>("boom"));
+        assert_eq!(err, Err("boom"));
+    }
+
+    #[test]
+    fn effect_steps_read_frame_before_write_stops_at_non_reading_frame_draw() {
+        let shader = EffectShader {
+            label: "test",
+            source: "",
+            half_source: None,
+        };
+        let step = |target: EffectTarget, reads_frame: bool| EffectStep::Draw {
+            shader,
+            vertex: "v",
+            fragment: "f",
+            bindings: if reads_frame {
+                vec![EffectBinding::Frame]
+            } else {
+                Vec::new()
+            },
+            target,
+            blend: EffectBlend::Replace,
+            vertices: 0..4,
+            area: None,
+        };
+
+        assert!(!effect_steps_read_frame_before_write(&[]));
+        assert!(!effect_steps_read_frame_before_write(&[
+            step(EffectTarget::Texture { index: 0, mip: 0 }, false),
+            step(EffectTarget::Frame, false),
+            step(EffectTarget::Frame, true),
+        ]));
+        assert!(effect_steps_read_frame_before_write(&[
+            step(EffectTarget::Texture { index: 0, mip: 0 }, false),
+            step(EffectTarget::Texture { index: 1, mip: 0 }, true),
+            step(EffectTarget::Frame, false),
+        ]));
+        assert!(effect_steps_read_frame_before_write(&[
+            step(EffectTarget::Frame, true),
+            step(EffectTarget::Frame, false),
+        ]));
     }
 }
