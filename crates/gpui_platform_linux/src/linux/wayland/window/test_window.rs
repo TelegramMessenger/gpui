@@ -1,7 +1,7 @@
 use gpui::{Empty, InputHandler, TextInputStateChange, UTF16Selection, WindowHandle, WindowId};
 
 use super::*;
-use crate::linux::wayland::client::test_client::TestClient;
+use crate::linux::wayland::client::test_client::{RegistryEvent, TestClient};
 
 impl WaylandWindow {
     /// A window that is never drawn, because a test has no GPU.
@@ -51,6 +51,7 @@ impl WaylandWindow {
             kde_blur: None,
             background_effects: None,
             viewport: None,
+            crop: None,
             fractional_scale: None,
             outputs: FxHashMap::default(),
             display: None,
@@ -84,6 +85,7 @@ impl WaylandWindow {
             in_progress_configure: None,
             deferred_configure: None,
             resize_throttle: false,
+            resize_pause: None,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
@@ -705,6 +707,114 @@ fn the_compositor_paces_frames_that_draw_nothing() {
         client.emit(requested[frame - 1][0], wl_callback::EVT_DONE_OPCODE, &[0]);
     }
     assert_eq!(frames.get(), 4);
+}
+
+/// Opens a window whose compositor supports viewports and fractional scales, and returns the
+/// number of its viewport.
+fn open_cropped_window(client: &TestClient) -> (Rc<WaylandWindow>, u32) {
+    let window = Rc::new(client.open_window());
+    let viewport = {
+        let mut state = window.borrow_mut();
+        let state = &mut *state;
+        let queue = &state.globals.qh;
+        let viewporter = state.globals.viewporter.as_ref().expect("a viewporter");
+        let viewport = viewporter.get_viewport(&state.surface, queue, ());
+        let scales = state.globals.fractional_scale_manager();
+        let scales = scales.expect("a fractional scale manager");
+        state.fractional_scale =
+            Some(scales.get_fractional_scale(&state.surface, queue, state.surface.id()));
+        let number = viewport.id().protocol_id();
+        state.viewport = Some(viewport);
+        number
+    };
+    send_toplevel_configure(&window, 800, 600, &[], 1);
+    (window, viewport)
+}
+
+const CROPPING: &[RegistryEvent] = &[
+    RegistryEvent::Global(6, "wp_viewporter", 1),
+    RegistryEvent::Global(7, "wp_fractional_scale_manager_v1", 1),
+];
+
+#[test]
+fn a_resize_ends_with_its_state_or_after_a_pause() {
+    let mut client = TestClient::connect_with_foreground_executor(CROPPING);
+    let (window, _) = open_cropped_window(&client);
+    let is_resizing = || window.borrow().resize_pause.is_some();
+    let resize = |width, states: &[xdg_toplevel::State], serial| {
+        window.borrow_mut().resize_throttle = false;
+        window.borrow_mut().redraw_requested = false;
+        send_toplevel_configure(&window, width, 600, states, serial);
+    };
+    let resizing = xdg_toplevel::State::Resizing;
+    assert!(!is_resizing());
+
+    for (serial, end) in [
+        (2, &[][..]),
+        (4, &[xdg_toplevel::State::Maximized]),
+        (6, &[xdg_toplevel::State::Fullscreen]),
+        (8, &[xdg_toplevel::State::TiledLeft]),
+    ] {
+        resize(900, &[resizing], serial);
+        assert!(is_resizing());
+        // The size stays the same, so only the end of the resize asks for a frame.
+        resize(900, end, serial + 1);
+        assert!(!is_resizing());
+        assert!(window.0.redraws());
+    }
+
+    resize(950, &[resizing], 10);
+    window.borrow_mut().redraw_requested = false;
+    let deadline = Instant::now() + 20 * RESIZE_PAUSE;
+    while is_resizing() {
+        assert!(Instant::now() < deadline, "the resize never ended");
+        client.dispatch();
+        std::thread::yield_now();
+    }
+    assert!(window.0.redraws());
+}
+
+#[test]
+fn a_window_closed_during_a_resize_is_freed() {
+    let mut client = TestClient::connect_with_foreground_executor(CROPPING);
+    let (window, _) = open_cropped_window(&client);
+    send_toplevel_configure(&window, 900, 600, &[xdg_toplevel::State::Resizing], 2);
+    let state = Rc::downgrade(&window.0.state);
+    assert!(window.borrow().resize_pause.is_some());
+    drop(window);
+    client.dispatch();
+    assert!(state.upgrade().is_none());
+}
+
+#[test]
+fn windows_without_viewports_keep_exact_buffers() {
+    let client = TestClient::connect_with_foreground_executor(&[]);
+    let window = client.open_window();
+    send_toplevel_configure(&window, 900, 600, &[xdg_toplevel::State::Resizing], 1);
+    assert!(window.borrow().resize_pause.is_none());
+}
+
+#[test]
+fn a_viewport_shows_the_drawn_part_of_a_buffer() {
+    let client = TestClient::connect_with_foreground_executor(CROPPING);
+    let (window, number) = open_cropped_window(&client);
+    let viewport = window.borrow().viewport.clone();
+    let part = |width, height| Some(size(DevicePixels(width), DevicePixels(height)));
+    let mut current = None;
+    for crop in [None, part(640, 480), part(640, 480), part(320, 200), None] {
+        set_crop(viewport.as_ref(), &mut current, crop);
+        assert_eq!(current, crop);
+    }
+    // Numbers have 8 bits after the point.
+    let fixed = |value: i32| (value * 256) as u32;
+    assert_eq!(
+        client.requests(number, wp_viewport::REQ_SET_SOURCE_OPCODE),
+        [
+            [0, 0, fixed(640), fixed(480)],
+            [0, 0, fixed(320), fixed(200)],
+            [fixed(-1); 4],
+        ]
+    );
 }
 
 struct Field {

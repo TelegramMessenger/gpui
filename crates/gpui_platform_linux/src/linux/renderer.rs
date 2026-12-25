@@ -227,6 +227,22 @@ impl<S: CpuSurface> Renderer<S> {
         }
     }
 
+    /// Says whether the user is dragging an edge of the window. See [`WgpuRenderer::set_resizing`].
+    pub(crate) fn set_resizing(&mut self, is_resizing: bool) {
+        match self {
+            Self::Wgpu(renderer) => renderer.set_resizing(is_resizing),
+            Self::Cpu(_) => {}
+        }
+    }
+
+    /// The part of the buffer that the next frame covers, unless it covers all of it.
+    pub(crate) fn frame_crop(&self) -> Option<Size<DevicePixels>> {
+        match self {
+            Self::Wgpu(renderer) => renderer.frame_crop(),
+            Self::Cpu(_) => None,
+        }
+    }
+
     pub(crate) fn update_transparency(&mut self, transparent: bool) {
         match self {
             Self::Wgpu(renderer) => renderer.update_transparency(transparent),

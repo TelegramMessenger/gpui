@@ -39,7 +39,7 @@ struct Request {
 
 /// What the compositor tells about its globals. The name of a global is a number.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum RegistryEvent {
+pub(in crate::linux::wayland) enum RegistryEvent {
     Global(u32, &'static str, u32),
     GlobalRemove(u32),
 }
@@ -68,7 +68,9 @@ impl TestClient {
         Self::connect_inner(at_start, later, false)
     }
 
-    pub(super) fn connect_with_foreground_executor(at_start: &'static [RegistryEvent]) -> Self {
+    pub(in crate::linux::wayland) fn connect_with_foreground_executor(
+        at_start: &'static [RegistryEvent],
+    ) -> Self {
         Self::connect_inner(at_start, &[], true)
     }
 
@@ -113,7 +115,7 @@ impl TestClient {
     }
 
     /// Runs what is due on the event loop, like a write to a pipe.
-    pub(super) fn dispatch(&mut self) {
+    pub(in crate::linux::wayland) fn dispatch(&mut self) {
         self.event_loop
             .dispatch(Duration::ZERO, &mut ())
             .expect("event loop");

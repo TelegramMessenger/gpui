@@ -4,7 +4,7 @@ use std::{
     mem,
     ptr::NonNull,
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use calloop::ping::Ping;
@@ -42,7 +42,7 @@ use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FileDropEvent, FocusId, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
+    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Task, Tiling,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
     WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
@@ -158,6 +158,8 @@ pub(super) struct WaylandWindowState {
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     viewport: Option<wp_viewport::WpViewport>,
+    /// The part of the buffer that the viewport shows, unless it shows all of it.
+    crop: Option<Size<DevicePixels>>,
     fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     outputs: FxHashMap<ObjectId, Option<Output>>,
     display: Option<(ObjectId, Output)>,
@@ -203,6 +205,8 @@ pub(super) struct WaylandWindowState {
     in_progress_configure: Option<InProgressConfigure>,
     deferred_configure: Option<(u32, InProgressConfigure)>,
     resize_throttle: bool,
+    /// Waits until the size stays the same for a while, which ends a resize.
+    resize_pause: Option<Task<()>>,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -222,6 +226,26 @@ fn toplevel_scale(numerator: u32) -> f32 {
         scale.next_up()
     } else {
         scale
+    }
+}
+
+/// How long a window has to keep its size until its buffers get that size again.
+const RESIZE_PAUSE: Duration = Duration::from_millis(300);
+
+fn set_crop(
+    viewport: Option<&wp_viewport::WpViewport>,
+    current: &mut Option<Size<DevicePixels>>,
+    crop: Option<Size<DevicePixels>>,
+) {
+    if let Some(viewport) = viewport
+        && *current != crop
+    {
+        // The protocol unsets the part with -1 for all four values.
+        let (x, y, width, height) = crop.map_or((-1., -1., -1., -1.), |crop| {
+            (0., 0., crop.width.0.into(), crop.height.0.into())
+        });
+        viewport.set_source(x, y, width, height);
+        *current = crop;
     }
 }
 
@@ -839,6 +863,7 @@ impl WaylandWindowState {
             kde_blur: None,
             background_effects: None,
             viewport,
+            crop: None,
             fractional_scale,
             globals,
             outputs: FxHashMap::default(),
@@ -865,6 +890,7 @@ impl WaylandWindowState {
             in_progress_configure: None,
             deferred_configure: None,
             resize_throttle: false,
+            resize_pause: None,
             client,
             appearance,
             handle,
@@ -1220,6 +1246,7 @@ impl Drop for WaylandWindow {
         // The wl_surface itself should always be destroyed last.
         state.surface.destroy();
 
+        state.resize_pause = None;
         state.globals.fixed_sizes.borrow_mut().remove(&surface_id);
         client.drop_window(&surface_id);
         let state_ptr = self.0.clone();
@@ -1716,6 +1743,7 @@ impl WaylandWindowStatePtr {
             if visibility_changed {
                 self.report_visibility(configure.visibility);
             }
+            self.set_resizing(configure.resizing);
             if let Some(size) = configure.size {
                 self.resize(size);
             }
@@ -2179,6 +2207,38 @@ impl WaylandWindowStatePtr {
             (state.bounds.size, state.scale)
         };
         Self::dispatch_resize(&self.callbacks, size, scale);
+    }
+
+    /// Lets the buffers be larger than a window that is being resized. The viewport then shows a
+    /// part of them.
+    fn set_resizing(&self, is_resizing: bool) {
+        let mut state = self.state.borrow_mut();
+        // The part is given in buffer pixels, which needs a buffer scale of 1.
+        let can_crop = state.viewport.is_some() && state.fractional_scale.is_some();
+        let on_processor = state
+            .renderer
+            .as_mut()
+            .is_some_and(|renderer| renderer.cpu_surface().is_some());
+        let is_resizing = is_resizing && can_crop && !on_processor;
+        if let Some(renderer) = &mut state.renderer {
+            renderer.set_resizing(is_resizing);
+        }
+        // Not every compositor says that a resize ended, so a pause ends it too.
+        let pause = is_resizing.then(|| {
+            let window = self.clone();
+            let executor = &state.globals.executor;
+            let pause = executor.background_executor().timer(RESIZE_PAUSE);
+            executor.spawn(async move {
+                pause.await;
+                window.set_resizing(false);
+                window.schedule_frame();
+            })
+        });
+        let was_resizing = mem::replace(&mut state.resize_pause, pause).is_some();
+        if was_resizing && !is_resizing {
+            // The next frame makes buffers of the window's size.
+            state.redraw_requested = true;
+        }
     }
 
     pub(crate) fn resize(&self, size: Size<Pixels>) {
@@ -2851,7 +2911,15 @@ impl PlatformWindow for WaylandWindow {
         if let Some(scale) = state.buffer_scale.take() {
             state.surface.set_buffer_scale(scale);
         }
+        // Presenting commits the buffer together with the part of it that the frame covers. Without
+        // a new buffer, the old one keeps its part: one outside of the buffer is a protocol error.
+        let shown_crop = state.crop;
+        let crop = renderer.frame_crop();
+        set_crop(state.viewport.as_ref(), &mut state.crop, crop);
         let presented = renderer.draw(scene);
+        if !presented {
+            set_crop(state.viewport.as_ref(), &mut state.crop, shown_crop);
+        }
         if presented {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);

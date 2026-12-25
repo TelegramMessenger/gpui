@@ -802,7 +802,10 @@ pub struct WgpuRenderer {
     #[allow(dead_code)]
     compositor_gpu: Option<CompositorGpuHint>,
     state: RendererState,
+    /// The surface's textures can be larger than `drawn_size` while the window is being resized.
     surface_config: wgpu::SurfaceConfiguration,
+    drawn_size: Size<DevicePixels>,
+    is_resizing: bool,
     atlas: Rc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
@@ -1165,7 +1168,9 @@ impl WgpuRenderer {
                 surface: surface.into(),
                 core,
             },
+            drawn_size: config_size(&surface_config),
             surface_config,
+            is_resizing: false,
             atlas,
             transparent_alpha_mode,
             opaque_alpha_mode,
@@ -1855,7 +1860,12 @@ impl WgpuRenderer {
         let width = positive_surface_dim(size.width.0);
         let height = positive_surface_dim(size.height.0);
 
-        if width == self.surface_config.width && height == self.surface_config.height {
+        if (width, height)
+            == (
+                self.drawn_size.width.0 as u32,
+                self.drawn_size.height.0 as u32,
+            )
+        {
             return;
         }
 
@@ -1870,17 +1880,69 @@ impl WgpuRenderer {
         }
         let new_width = clamped_width.max(1);
         let new_height = clamped_height.max(1);
-        let size_changed =
-            new_width != self.surface_config.width || new_height != self.surface_config.height;
         self.shown = None;
-        self.surface_config.width = new_width;
-        self.surface_config.height = new_height;
+        self.drawn_size = Size {
+            width: DevicePixels(new_width as i32),
+            height: DevicePixels(new_height as i32),
+        };
+        // A kept frame is copied to the whole surface.
+        let keeps_frames = self
+            .surface_config
+            .usage
+            .contains(wgpu::TextureUsages::COPY_DST);
+        if self.is_resizing && !keeps_frames {
+            let max = self.max_texture_size;
+            let config = &self.surface_config;
+            let width = window_surface::side_while_resizing(new_width, config.width, max);
+            let height = window_surface::side_while_resizing(new_height, config.height, max);
+            if (width, height) != (config.width, config.height) {
+                self.configure_surface_size(width, height);
+            }
+        } else {
+            self.configure_surface_size(new_width, new_height);
+        }
+    }
 
+    fn configure_surface_size(&mut self, width: u32, height: u32) {
+        let size_changed =
+            (width, height) != (self.surface_config.width, self.surface_config.height);
+        self.surface_config.width = width;
+        self.surface_config.height = height;
         if let RendererState::Ready { surface, core } = &mut self.state {
             if size_changed {
                 core.depth_texture = None;
             }
             surface.configure(&core.resources.device, &self.surface_config);
+        }
+    }
+
+    /// Says whether the user is dragging an edge of the window.
+    ///
+    /// Until that ends, the surface keeps its textures while the window fits into them, because
+    /// new ones for each size take longer than drawing the frame. Only call this for a window
+    /// that can show the part that [`frame_crop`](Self::frame_crop) returns.
+    pub fn set_resizing(&mut self, is_resizing: bool) {
+        self.is_resizing = is_resizing;
+        if self.frame_crop().is_none() && self.has_spare_texture_space() {
+            self.shown = None;
+        }
+    }
+
+    /// The part of the surface's textures that the next frame covers, from their top left
+    /// corner, unless it covers all of them.
+    pub fn frame_crop(&self) -> Option<Size<DevicePixels>> {
+        (self.is_resizing && self.has_spare_texture_space()).then_some(self.drawn_size)
+    }
+
+    fn has_spare_texture_space(&self) -> bool {
+        self.drawn_size != config_size(&self.surface_config)
+    }
+
+    /// Makes textures of the exact size once the resize that left them larger has ended.
+    fn drop_spare_texture_space(&mut self) {
+        if !self.is_resizing && self.has_spare_texture_space() {
+            let Size { width, height } = self.drawn_size;
+            self.configure_surface_size(width.0 as u32, height.0 as u32);
         }
     }
 
@@ -1918,10 +1980,7 @@ impl WgpuRenderer {
 
     #[allow(dead_code)]
     pub fn viewport_size(&self) -> Size<DevicePixels> {
-        Size {
-            width: DevicePixels(self.surface_config.width as i32),
-            height: DevicePixels(self.surface_config.height as i32),
-        }
+        self.drawn_size
     }
 
     pub fn sprite_atlas(&self) -> &Rc<WgpuAtlas> {
@@ -2019,6 +2078,7 @@ impl WgpuRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
+        let crop = self.frame_crop();
         let mut shown = self.shown.take().unwrap_or_default();
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
@@ -2030,6 +2090,8 @@ impl WgpuRenderer {
             }
             return false;
         }
+
+        self.drop_spare_texture_space();
 
         // Bail out early if the surface has been unconfigured (e.g. during
         // Android background/rotation transitions).  Attempting to acquire
@@ -2099,10 +2161,11 @@ impl WgpuRenderer {
         core.is_opaque = !self.transparent;
         // The acquired texture is the authority on frame dimensions; the surface
         // configuration is only a request.
-        let size = Size {
+        let texture_size = Size {
             width: DevicePixels(frame.texture.width() as i32),
             height: DevicePixels(frame.texture.height() as i32),
         };
+        let size = crop.map_or(texture_size, |crop| crop.min(&texture_size));
         let frame_view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(SurfaceFormats::of(&self.surface_config).view),
             ..Default::default()
@@ -2555,7 +2618,7 @@ impl WgpuRendererCore {
             0,
             bytemuck::bytes_of(&globals),
         );
-        self.ensure_depth_texture(size, depth_format);
+        self.ensure_depth_texture(frame_texture.size(), depth_format);
         let depth_view = self
             .depth_texture
             .as_ref()
@@ -2571,13 +2634,13 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
-        let can_sample = effect::can_sample(frame_texture, self.target_format);
+        let can_sample = effect::can_sample(frame_texture, self.target_format, size);
         let needs_snapshot =
             effects_on && effects.any(|placed| effect::reads_copy(&placed.effect, can_sample));
         self.effects.begin_frame(
             &self.resources.device,
             effects_on,
-            needs_snapshot.then_some(frame_texture),
+            needs_snapshot.then_some((frame_texture, size)),
         );
         for scissor in scissors {
             self.encode_scene(
@@ -2682,7 +2745,8 @@ impl WgpuRendererCore {
             } else {
                 wgpu::LoadOp::Clear(clear_color)
             };
-            let mut pass = begin_scene_pass(encoder, frame_view, depth_view, color_load, queries);
+            let mut pass =
+                begin_scene_pass(encoder, frame_view, depth_view, size, color_load, queries);
             if let Some((x, y, w, h)) = scissor {
                 pass.set_scissor_rect(x, y, w, h);
             }
@@ -3006,6 +3070,7 @@ impl WgpuRendererCore {
                                 texture: frame_texture,
                                 view: frame_view,
                                 view_format: self.target_format,
+                                size,
                                 scissor,
                             };
                             for group in effect::groups(&effects) {
@@ -3021,6 +3086,7 @@ impl WgpuRendererCore {
                                 encoder,
                                 frame_view,
                                 depth_view,
+                                size,
                                 wgpu::LoadOp::Load,
                                 queries,
                             );
@@ -3148,12 +3214,9 @@ impl WgpuRendererCore {
         }
     }
 
-    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>, format: wgpu::TextureFormat) {
-        let width = size.width.0 as u32;
-        let height = size.height.0 as u32;
+    fn ensure_depth_texture(&mut self, size: wgpu::Extent3d, format: wgpu::TextureFormat) {
         if let Some(depth_texture) = &self.depth_texture
-            && depth_texture.texture.width() == width
-            && depth_texture.texture.height() == height
+            && depth_texture.texture.size() == size
             && depth_texture.texture.format() == format
         {
             return;
@@ -3169,11 +3232,7 @@ impl WgpuRendererCore {
             .device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("depth_texture"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
+                size,
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -3959,6 +4018,7 @@ impl WgpuRenderer {
         self.shown = None;
         self.surface_config.width = width;
         self.surface_config.height = height;
+        self.drawn_size = config_size(&self.surface_config);
         self.surface_config.alpha_mode = alpha_mode;
         self.transparent = config.transparent;
         if let Some(mode) = config.preferred_present_mode {
@@ -4039,10 +4099,7 @@ impl WgpuRenderer {
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
 
         let config = WgpuSurfaceConfig {
-            size: gpui::Size {
-                width: gpui::DevicePixels(self.surface_config.width as i32),
-                height: gpui::DevicePixels(self.surface_config.height as i32),
-            },
+            size: self.drawn_size,
             // Not every surface has an `Opaque` mode for opaque windows.
             transparent: self.surface_config.alpha_mode != self.opaque_alpha_mode,
             preferred_present_mode: Some(self.surface_config.present_mode),
@@ -4694,6 +4751,7 @@ fn begin_scene_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     frame_view: &wgpu::TextureView,
     depth_view: &wgpu::TextureView,
+    size: Size<DevicePixels>,
     load: wgpu::LoadOp<wgpu::Color>,
     queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
 ) -> wgpu::RenderPass<'a> {
@@ -4724,6 +4782,8 @@ fn begin_scene_pass<'a>(
     if let Some(queries) = queries.as_deref_mut() {
         queries.pass_began(&mut pass);
     }
+    let Size { width, height } = size.map(|side| side.0 as f32);
+    pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
     pass
 }
 
@@ -4763,6 +4823,13 @@ fn surface_usage(
         requested |= wgpu::TextureUsages::COPY_DST;
     }
     wgpu::TextureUsages::RENDER_ATTACHMENT | (capabilities.usages & requested)
+}
+
+fn config_size(config: &wgpu::SurfaceConfiguration) -> Size<DevicePixels> {
+    Size {
+        width: DevicePixels(config.width as i32),
+        height: DevicePixels(config.height as i32),
+    }
 }
 
 /// Adapts the configuration of a replaced surface to the `capabilities` of the new one.
@@ -7944,7 +8011,8 @@ fn fs_main() -> @location(0) vec4<f32> {
                 0,
                 bytemuck::bytes_of(&globals),
             );
-            self.core.ensure_depth_texture(size, depth_format);
+            self.core
+                .ensure_depth_texture(frame_view.texture().size(), depth_format);
             let depth_view = self
                 .core
                 .depth_texture
@@ -7964,6 +8032,7 @@ fn fs_main() -> @location(0) vec4<f32> {
                     &mut encoder,
                     &frame_view,
                     &depth_view,
+                    size,
                     wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     &mut queries,
                 );
@@ -7994,6 +8063,7 @@ fn fs_main() -> @location(0) vec4<f32> {
                     &mut encoder,
                     &frame_view,
                     &depth_view,
+                    size,
                     wgpu::LoadOp::Clear(clear_color),
                     &mut queries,
                 );

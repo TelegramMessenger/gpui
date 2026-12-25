@@ -90,6 +90,8 @@ pub(super) struct Frame<'a> {
     pub view: &'a wgpu::TextureView,
     /// The format of `view`.
     pub view_format: wgpu::TextureFormat,
+    /// The frame's size. The texture can be larger, and then the frame is in its top left corner.
+    pub size: Size<DevicePixels>,
     /// The part of the frame to redraw. `None` is all of it.
     pub scissor: Option<Scissor>,
 }
@@ -179,8 +181,23 @@ pub(super) fn clip_scissor(
 }
 
 /// Whether steps can sample a frame that is drawn in `view_format`, instead of a copy of it.
-pub(super) fn can_sample(frame: &wgpu::Texture, view_format: wgpu::TextureFormat) -> bool {
-    frame.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) && !view_format.has_srgb_suffix()
+/// They place the frame by the size of the texture, so it has to fill all of it.
+pub(super) fn can_sample(
+    frame: &wgpu::Texture,
+    view_format: wgpu::TextureFormat,
+    size: Size<DevicePixels>,
+) -> bool {
+    frame.size() == texture_extent(size)
+        && frame.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+        && !view_format.has_srgb_suffix()
+}
+
+fn texture_extent(size: Size<DevicePixels>) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: size.width.0 as u32,
+        height: size.height.0 as u32,
+        depth_or_array_layers: 1,
+    }
 }
 
 /// Whether `effect` reads a copy of the frame. A step can't sample the frame while it draws to it.
@@ -325,7 +342,7 @@ impl Effects {
         &mut self,
         device: &wgpu::Device,
         has_effects: bool,
-        frame_to_read: Option<&wgpu::Texture>,
+        frame_to_read: Option<(&wgpu::Texture, Size<DevicePixels>)>,
     ) {
         self.groups
             .retain(|_, (_, used)| has_effects && *used == self.frame);
@@ -353,8 +370,8 @@ impl Effects {
         if !has_effects {
             self.trim(None);
         }
-        if let Some(frame) = frame_to_read {
-            self.ensure_snapshot(device, frame);
+        if let Some((frame, size)) = frame_to_read {
+            self.ensure_snapshot(device, frame, texture_extent(size));
         } else if self.snapshot.take().is_some() {
             self.clear_views();
         }
@@ -412,7 +429,7 @@ impl Effects {
         self.run += 1;
         let snapshot = self.snapshot.clone();
         let copied = snapshot.as_ref().map(|texture| self.view(texture, None));
-        let can_sample = can_sample(frame.texture, frame.view_format);
+        let can_sample = can_sample(frame.texture, frame.view_format, frame.size);
         let mut runs = Vec::new();
         for placed in group {
             let effect = &placed.effect;
@@ -499,18 +516,23 @@ impl Effects {
         }
     }
 
-    fn ensure_snapshot(&mut self, device: &wgpu::Device, frame: &wgpu::Texture) {
+    fn ensure_snapshot(
+        &mut self,
+        device: &wgpu::Device,
+        frame: &wgpu::Texture,
+        size: wgpu::Extent3d,
+    ) {
         // Copies may differ in sRGB-ness, and reads must not decode: the shaders work on the stored values.
         let format = frame.format().remove_srgb_suffix();
         if let Some(snapshot) = &self.snapshot
-            && snapshot.size() == frame.size()
+            && snapshot.size() == size
             && snapshot.format() == format
         {
             return;
         }
         let snapshot = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("effect_snapshot"),
-            size: frame.size(),
+            size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -985,6 +1007,8 @@ impl Effects {
             return Ok(());
         }
         let mut pass = effect_render_pass(encoder, frame.view, wgpu::LoadOp::Load);
+        let Size { width, height } = frame.size.map(|side| side.0 as f32);
+        pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
         for run in runs {
             while is_ready(run) {
                 let Some(step) = run.step() else { break };
@@ -998,8 +1022,8 @@ impl Effects {
                 let scissor = effect_scissor(
                     area,
                     Some(&run.placed.clip),
-                    frame.texture.width(),
-                    frame.texture.height(),
+                    frame.size.width.0 as u32,
+                    frame.size.height.0 as u32,
                 )
                 .and_then(|drawn| clip_scissor(drawn, frame.scissor));
                 if let Some(scissor) = scissor {
@@ -1386,7 +1410,8 @@ fn copy_stale_areas(
         let Some(area) = run.stale.take() else {
             continue;
         };
-        let Some([x, y, width, height]) = effect_scissor(area, None, frame.width(), frame.height())
+        let Some([x, y, width, height]) =
+            effect_scissor(area, None, snapshot.width(), snapshot.height())
         else {
             continue;
         };
@@ -1991,6 +2016,65 @@ mod tests {
             assert_eq!(renderer.core.effects.snapshot.is_some(), reads_frame);
             assert_eq!(pixel(&image, 48, 32), GREEN);
             assert_eq!(pixel(&image, 16, 32), left);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_frame_in_the_corner_of_a_larger_texture_looks_the_same() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let scene = |effects: Vec<BackdropEffect>| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(0., 0., 64., 64., gpui::white()));
+            scene.insert_primitive(quad(4., 8., 20., 12., gpui::red()));
+            scene.insert_primitive(quad(50., 50., 14., 14., gpui::green()));
+            for effect in effects {
+                paint(&mut scene, effect, 64.);
+            }
+            scene.finish();
+            scene
+        };
+        let middle = [16., 8., 40., 48.];
+        let right = [32., 0., 32., 64.];
+        for effects in [
+            vec![],
+            vec![test_effects::inversion(right, SIZE)],
+            vec![test_effects::mirror(middle, SIZE)],
+            vec![
+                test_effects::mirror(middle, SIZE),
+                test_effects::inversion(right, SIZE),
+            ],
+        ] {
+            let scene = scene(effects);
+            let exact = renderer.render_scene_to_image(&scene, size())?;
+            let large = gpui::size(DevicePixels(256), DevicePixels(128));
+            let target = renderer.core.create_render_target(large);
+            let format = renderer.core.target_format;
+            assert!(can_sample(&target.texture, format, large));
+            assert!(!can_sample(&target.texture, format, size()));
+            renderer.core.render_frame(
+                &scene,
+                &target.texture,
+                &target.view,
+                size(),
+                wgpu::Color::BLACK,
+                None,
+            )?;
+            if let Some(copy) = &renderer.core.effects.snapshot {
+                assert_eq!(copy.size(), texture_extent(size()));
+            }
+            let pixels = renderer.core.read_render_target(&target)?;
+            renderer.check_gpu_errors()?;
+            let image = gpui::BgraImage::from_bgra(pixels.width, pixels.height, pixels.bytes)?;
+            for y in 0..64 {
+                for x in 0..64 {
+                    assert_eq!(
+                        image.pixels()[y * 256 + x],
+                        pixel(&exact, x, y),
+                        "at {x}, {y}"
+                    );
+                }
+            }
         }
         Ok(())
     }

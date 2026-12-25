@@ -46,6 +46,19 @@ impl Deref for WindowSurface {
     }
 }
 
+/// While a window is being resized, a texture that is too small grows to a multiple of this.
+const RESIZE_STEP: u32 = 256;
+
+/// The side of the textures of a surface while its window is being resized: `current` if `drawn`
+/// fits, or else more than `drawn` needs, so that the next steps fit too.
+pub(super) fn side_while_resizing(drawn: u32, current: u32, max: u32) -> u32 {
+    if drawn <= current {
+        current
+    } else {
+        drawn.next_multiple_of(RESIZE_STEP).min(max).max(drawn)
+    }
+}
+
 /// Whether a window stays invisible until its first frame. An X11 window shows up without one, and
 /// would stay empty for longer if its first frame had to make the swapchain.
 #[cfg(not(target_family = "wasm"))]
@@ -56,6 +69,11 @@ pub(super) fn appears_with_first_frame(window: raw_window_handle::RawWindowHandl
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
+    use crate::{
+        WgpuAtlas, WgpuContext,
+        wgpu_renderer::{RendererState, WgpuRenderer, WgpuRendererCore},
+    };
+    use gpui::DevicePixels;
     use raw_window_handle::{
         DisplayHandle, HandleError, HasDisplayHandle, RawWindowHandle, WaylandWindowHandle,
         WebWindowHandle, XcbWindowHandle,
@@ -70,7 +88,30 @@ mod tests {
     }
 
     #[test]
-    fn a_new_surface_is_configured_once() -> anyhow::Result<()> {
+    fn a_window_being_resized_rarely_needs_new_textures() {
+        let mut side = 1000;
+        let mut allocations = 0;
+        for drawn in (1000..1500).chain((300..1500).rev()) {
+            let next = side_while_resizing(drawn, side, 16384);
+            assert!(next >= drawn && next < drawn.max(1500) + RESIZE_STEP);
+            allocations += usize::from(next != side);
+            side = next;
+        }
+        assert_eq!(allocations, 3);
+        assert_eq!(side_while_resizing(16383, 16000, 16384), 16384);
+        assert_eq!(side_while_resizing(2047, 1000, 2047), 2047);
+    }
+
+    type NoopSurface = (
+        wgpu::Instance,
+        wgpu::Adapter,
+        wgpu::Device,
+        wgpu::Queue,
+        wgpu::Surface<'static>,
+    );
+
+    /// A surface of the backend that does nothing, which needs no window.
+    fn noop_surface() -> anyhow::Result<NoopSurface> {
         #[derive(Debug)]
         struct NoDisplay;
         impl HasDisplayHandle for NoDisplay {
@@ -79,7 +120,6 @@ mod tests {
             }
         }
 
-        // The surfaces of this backend need no window.
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::NOOP,
             flags: wgpu::InstanceFlags::default(),
@@ -91,11 +131,98 @@ mod tests {
             display: Some(Box::new(NoDisplay)),
         });
         let window = RawWindowHandle::Web(WebWindowHandle::new(1));
-        let surface = super::super::create_surface(&instance, window)?;
-        let (device, _queue) = gpui::block_on(async {
+        let surface = crate::wgpu_renderer::create_surface(&instance, window)?;
+        gpui::block_on(async {
             let adapter = instance.request_adapter(&Default::default()).await?;
-            anyhow::Ok(adapter.request_device(&Default::default()).await?)
-        })?;
+            let (device, queue) = adapter.request_device(&Default::default()).await?;
+            Ok((instance, adapter, device, queue, surface))
+        })
+    }
+
+    #[test]
+    fn a_resized_window_gets_exact_textures_once_the_resize_ends() -> anyhow::Result<()> {
+        let (instance, adapter, device, queue, surface) = noop_surface()?;
+        let size = |width, height| gpui::size(DevicePixels(width), DevicePixels(height));
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: 800,
+            height: 600,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: Vec::new(),
+        };
+        let context = WgpuContext::from_native_adapter_and_device(
+            instance, adapter, device, queue, false, format,
+        );
+        surface.configure(&context.device, &surface_config);
+        let atlas = std::rc::Rc::new(WgpuAtlas::from_context(&context));
+        let mut renderer = WgpuRenderer {
+            context: None,
+            compositor_gpu: None,
+            state: RendererState::Ready {
+                surface: surface.into(),
+                core: WgpuRendererCore::new(&context, atlas.clone(), format, alpha_mode),
+            },
+            drawn_size: size(800, 600),
+            surface_config,
+            is_resizing: false,
+            atlas,
+            transparent_alpha_mode: alpha_mode,
+            opaque_alpha_mode: alpha_mode,
+            transparent: false,
+            max_texture_size: 4096,
+            is_bgr: false,
+            failed_frame_count: 0,
+            device_errors: std::sync::Arc::clone(context.errors()),
+            observed_error_generation: 0,
+            last_surface_error: None,
+            needs_redraw: false,
+            shown: None,
+        };
+        let textures = |renderer: &WgpuRenderer| {
+            let RendererState::Ready { surface, .. } = &renderer.state else {
+                unreachable!("the renderer is ready");
+            };
+            let config = surface.get_configuration().unwrap();
+            size(config.width as i32, config.height as i32)
+        };
+
+        renderer.set_resizing(true);
+        for (drawn, kept) in [
+            (size(700, 500), size(800, 600)),
+            (size(900, 600), size(1024, 600)),
+            (size(1000, 300), size(1024, 600)),
+        ] {
+            renderer.update_drawable_size(drawn);
+            renderer.drop_spare_texture_space();
+            assert_eq!(textures(&renderer), kept);
+            assert_eq!(renderer.frame_crop(), Some(drawn));
+            assert_eq!(renderer.viewport_size(), drawn);
+        }
+
+        // The size stays the same when the resize ends, and the next frame needs exact textures.
+        renderer.set_resizing(false);
+        assert_eq!(renderer.frame_crop(), None);
+        renderer.drop_spare_texture_space();
+        assert_eq!(textures(&renderer), size(1000, 300));
+
+        // Software adapters copy a kept frame, which is as large as the surface.
+        renderer.surface_config.usage |= wgpu::TextureUsages::COPY_DST;
+        renderer.set_resizing(true);
+        renderer.update_drawable_size(size(640, 480));
+        assert_eq!(textures(&renderer), size(640, 480));
+        assert_eq!(renderer.frame_crop(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_surface_is_configured_once() -> anyhow::Result<()> {
+        let (_, _, device, _, surface) = noop_surface()?;
         // No device can draw to them, so only the last configuration tells what happened.
         device.on_uncaptured_error(std::sync::Arc::new(|_| {}));
         let config = |size| wgpu::SurfaceConfiguration {
