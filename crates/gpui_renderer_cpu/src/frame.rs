@@ -453,6 +453,7 @@ pub(crate) struct Painter {
     ramps: Ramps,
     shadows: Shadows,
     paths: Paths,
+    waves: underline::Waves,
 }
 
 /// What is left of `part` above, below and on both sides of `inside`.
@@ -690,7 +691,7 @@ impl Painter {
                 }
                 Primitives::Underlines(underlines) => {
                     for underline in underlines {
-                        underline::draw(underline, canvas, part);
+                        underline::draw(underline, canvas, part, &mut self.waves);
                     }
                 }
                 Primitives::MonochromeSprites(sprites) => {
