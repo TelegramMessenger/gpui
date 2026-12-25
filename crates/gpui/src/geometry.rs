@@ -3658,34 +3658,40 @@ impl JsonSchema for AbsoluteLength {
     }
 }
 
-impl<'de> Deserialize<'de> for AbsoluteLength {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct StringVisitor;
+macro_rules! impl_length_serde {
+    ($length:ident, $expected:ident) => {
+        impl<'de> Deserialize<'de> for $length {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct StringVisitor;
 
-        impl de::Visitor<'_> for StringVisitor {
-            type Value = AbsoluteLength;
+                impl de::Visitor<'_> for StringVisitor {
+                    type Value = $length;
 
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write!(f, "{EXPECTED_ABSOLUTE_LENGTH}")
-            }
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str($expected)
+                    }
 
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                AbsoluteLength::try_from(value).map_err(E::custom)
+                    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                        $length::try_from(value).map_err(E::custom)
+                    }
+                }
+
+                deserializer.deserialize_str(StringVisitor)
             }
         }
 
-        deserializer.deserialize_str(StringVisitor)
-    }
+        impl Serialize for $length {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                serializer.serialize_str(&format!("{self}"))
+            }
+        }
+    };
 }
 
-impl Serialize for AbsoluteLength {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&format!("{self}"))
-    }
-}
+impl_length_serde!(AbsoluteLength, EXPECTED_ABSOLUTE_LENGTH);
 
 /// A non-auto length in pixels, rems, or a fraction of a property-specific base.
 #[derive(Clone, Copy, Neg, PartialEq)]
@@ -3801,34 +3807,7 @@ impl JsonSchema for DefiniteLength {
     }
 }
 
-impl<'de> Deserialize<'de> for DefiniteLength {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct StringVisitor;
-
-        impl de::Visitor<'_> for StringVisitor {
-            type Value = DefiniteLength;
-
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write!(f, "{EXPECTED_DEFINITE_LENGTH}")
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                DefiniteLength::try_from(value).map_err(E::custom)
-            }
-        }
-
-        deserializer.deserialize_str(StringVisitor)
-    }
-}
-
-impl Serialize for DefiniteLength {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&format!("{self}"))
-    }
-}
+impl_length_serde!(DefiniteLength, EXPECTED_DEFINITE_LENGTH);
 
 impl From<Pixels> for DefiniteLength {
     fn from(pixels: Pixels) -> Self {
@@ -3909,34 +3888,7 @@ impl JsonSchema for Length {
     }
 }
 
-impl<'de> Deserialize<'de> for Length {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct StringVisitor;
-
-        impl de::Visitor<'_> for StringVisitor {
-            type Value = Length;
-
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write!(f, "{EXPECTED_LENGTH}")
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Length::try_from(value).map_err(E::custom)
-            }
-        }
-
-        deserializer.deserialize_str(StringVisitor)
-    }
-}
-
-impl Serialize for Length {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&format!("{self}"))
-    }
-}
+impl_length_serde!(Length, EXPECTED_LENGTH);
 
 /// Constructs a fraction of a reference size. For example, `relative(1.5)` means 150%.
 ///
