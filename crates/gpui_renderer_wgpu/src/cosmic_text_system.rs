@@ -674,7 +674,7 @@ struct CosmicTextSystemState {
     simple_words: SimpleWords,
     /// Bytes of text shaped since `FontSystem::shape_run_cache` and `simple_words` were last
     /// trimmed.
-    shaped_text_len: usize,
+    shaped_text_len: AtomicUsize,
     /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
     loaded_fonts: Vec<LoadedFont>,
     /// Caches `loaded_fonts` by face, family and weights, so fonts are not
@@ -883,7 +883,7 @@ impl CosmicTextSystem {
                 scratch: ShapeBuffer::default(),
                 scratch_line: None,
                 simple_words: SimpleWords::default(),
-                shaped_text_len: 0,
+                shaped_text_len: AtomicUsize::new(0),
                 loaded_fonts: Vec::new(),
                 loaded_font_ids_by_key: FxHashMap::default(),
                 font_ids_by_cosmic_id: FxHashMap::default(),
@@ -1251,6 +1251,15 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+        {
+            let state = self.0.read();
+            if state.missing_glyph_sink.is_none()
+                && !contains_paragraph_separator(text)
+                && let Some(layout) = state.try_layout_simple_line(text, font_size, runs)
+            {
+                return layout;
+            }
+        }
         let mut state = self.0.write();
         let layout = state.layout_line(text, font_size, runs);
         if let Some(sink) = state.missing_glyph_sink.clone() {
@@ -2439,20 +2448,21 @@ impl CosmicTextSystemState {
     }
 
     fn trim_shaped_words(&mut self, text_len: usize) {
-        self.shaped_text_len += text_len;
+        let shaped = self.shaped_text_len.get_mut();
+        *shaped = shaped.saturating_add(text_len);
         if text_len > SHAPED_TEXT_BEFORE_TRIM {
             self.clear_shaped_words();
-        } else if self.shaped_text_len > SHAPED_TEXT_BEFORE_TRIM {
+        } else if *shaped > SHAPED_TEXT_BEFORE_TRIM {
             self.font_system.shape_run_cache.trim(0);
             self.simple_words.trim();
-            self.shaped_text_len = 0;
+            *self.shaped_text_len.get_mut() = 0;
         }
     }
 
     fn clear_shaped_words(&mut self) {
         self.font_system.shape_run_cache = Default::default();
         self.simple_words = Default::default();
-        self.shaped_text_len = 0;
+        *self.shaped_text_len.get_mut() = 0;
     }
 
     fn promote_system_face(&mut self, id: cosmic_text::fontdb::ID) -> bool {
