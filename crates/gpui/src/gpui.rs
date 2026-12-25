@@ -190,9 +190,10 @@ pub use easing::{
 ))]
 pub use effect::test_effects;
 pub use effect::{
-    BackdropEffect, EffectBinding, EffectBlend, EffectBuild, EffectContents, EffectEntryPoints,
-    EffectFormat, EffectImage, EffectProgram, EffectShader, EffectState, EffectStep, EffectTarget,
-    EffectTexture, PlacedEffect, effect_scissor, effect_texture_aliases,
+    BackdropEffect, EFFECT_POOL_BYTES, EFFECT_POOL_IDLE_FRAMES, EffectBinding, EffectBlend,
+    EffectBuild, EffectContents, EffectEntryPoints, EffectFormat, EffectImage, EffectPoolKey,
+    EffectProgram, EffectShader, EffectState, EffectStep, EffectTarget, EffectTexture,
+    EffectTexturePool, PlacedEffect, effect_scissor, effect_texture_aliases,
 };
 pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,

@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     rc::{Rc, Weak},
@@ -141,6 +142,299 @@ impl EffectTexture {
             self.mip_levels
         );
         Ok(())
+    }
+}
+
+/// Temporary textures that the latest effects didn't use are dropped while all of them together take more than this.
+pub const EFFECT_POOL_BYTES: u64 = 32 << 20;
+/// How many frames a temporary texture survives without being used.
+pub const EFFECT_POOL_IDLE_FRAMES: u64 = 2;
+
+/// Key identifying a reusable temporary texture in [`EffectTexturePool`].
+pub trait EffectPoolKey: Copy + PartialEq {
+    /// The number of bytes needed for the texture.
+    fn byte_size(&self) -> u64;
+}
+
+impl EffectPoolKey for EffectTexture {
+    fn byte_size(&self) -> u64 {
+        EffectTexture::byte_size(*self)
+    }
+}
+
+struct PooledEntry<K, T> {
+    key: K,
+    texture: T,
+    in_use: bool,
+    last_frame: u64,
+    last_run: u64,
+}
+
+struct PoolCrowding<K> {
+    limit: u64,
+    idle: u64,
+    until: u64,
+    dropped: VecDeque<(K, u64)>,
+}
+
+/// Reusable pool of temporary GPU textures shared by [`BackdropEffect`]s.
+pub struct EffectTexturePool<K, T> {
+    entries: Vec<PooledEntry<K, T>>,
+    byte_limit: u64,
+    frame: u64,
+    run: u64,
+    crowding: Option<PoolCrowding<K>>,
+}
+
+impl<K, T> Default for EffectTexturePool<K, T> {
+    fn default() -> Self {
+        Self::new(EFFECT_POOL_BYTES)
+    }
+}
+
+impl<K, T> EffectTexturePool<K, T> {
+    /// Creates an empty pool with the given byte budget.
+    pub fn new(byte_limit: u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            byte_limit,
+            frame: 0,
+            run: 0,
+            crowding: None,
+        }
+    }
+
+    /// Creates an empty pool that raises its budget to `crowded_byte_limit` for `window` frames
+    /// after a key evicted within the previous `window` frames is requested again.
+    pub fn with_crowding(byte_limit: u64, crowded_byte_limit: u64, window: u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            byte_limit,
+            frame: 0,
+            run: 0,
+            crowding: Some(PoolCrowding {
+                limit: crowded_byte_limit,
+                idle: window,
+                until: 0,
+                dropped: VecDeque::new(),
+            }),
+        }
+    }
+
+    /// The current frame counter.
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    /// The current run counter.
+    pub fn run(&self) -> u64 {
+        self.run
+    }
+
+    /// The byte budget used when trimming idle entries.
+    pub fn byte_limit(&self) -> u64 {
+        self.byte_limit
+    }
+
+    /// Sets the byte budget used when trimming idle entries.
+    pub fn set_byte_limit(&mut self, byte_limit: u64) {
+        self.byte_limit = byte_limit;
+    }
+
+    /// The number of pooled textures.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the pool holds no textures.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether any pooled texture is currently marked in use.
+    pub fn has_in_use(&self) -> bool {
+        self.entries.iter().any(|entry| entry.in_use)
+    }
+
+    /// Iterates over the pooled keys and textures.
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &T)> {
+        self.entries
+            .iter()
+            .map(|entry| (&entry.key, &entry.texture))
+    }
+
+    /// Iterates over the textures currently marked in use.
+    pub fn iter_in_use(&self) -> impl Iterator<Item = &T> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.in_use)
+            .map(|entry| &entry.texture)
+    }
+
+    /// Whether the pool holds an unused texture matching `key`.
+    pub fn has_free(&self, key: &K) -> bool
+    where
+        K: PartialEq,
+    {
+        self.entries
+            .iter()
+            .any(|entry| !entry.in_use && entry.key == *key)
+    }
+
+    /// Total size in bytes of all pooled textures.
+    pub fn total_bytes(&self) -> u64
+    where
+        K: EffectPoolKey,
+    {
+        self.entries.iter().map(|entry| entry.key.byte_size()).sum()
+    }
+
+    /// Advances the frame counter, drops entries idle for more than `idle_frames`, and clears
+    /// stale in-use flags. Returns whether any entry was dropped.
+    pub fn begin_frame(&mut self, idle_frames: u64) -> bool {
+        self.frame += 1;
+        let frame = self.frame;
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| frame.saturating_sub(entry.last_frame) <= idle_frames);
+        if self.entries.is_empty() {
+            self.entries.shrink_to_fit();
+        }
+        self.release_all();
+        self.entries.len() != before
+    }
+
+    /// Advances the run counter and returns the new run id.
+    pub fn begin_run(&mut self) -> u64 {
+        self.run += 1;
+        self.run
+    }
+
+    /// Marks all pooled textures as no longer in use.
+    pub fn release_all(&mut self) {
+        for entry in &mut self.entries {
+            entry.in_use = false;
+        }
+    }
+
+    /// Marks the pooled textures at `indices` as no longer in use.
+    pub fn release_indices(&mut self, indices: &[usize]) {
+        for &index in indices {
+            self.entries[index].in_use = false;
+        }
+    }
+
+    /// Updates each entry's in-use flag from `is_in_use`.
+    pub fn restore_in_use(&mut self, mut is_in_use: impl FnMut(&T) -> bool) {
+        for entry in &mut self.entries {
+            entry.in_use = is_in_use(&entry.texture);
+        }
+    }
+
+    /// Drops pooled textures that were not used in the current frame. Returns whether any entry was dropped.
+    pub fn release_unused_in_frame(&mut self) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.last_frame == self.frame);
+        self.entries.len() != before
+    }
+
+    /// Drops all pooled textures and releases the backing allocation.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
+    /// Drops the oldest unused textures until the pool fits within its byte budget, keeping those
+    /// of `protected_run` and the previous frame when `protected_run` is `Some`. Returns whether
+    /// any entry was dropped.
+    pub fn trim(&mut self, protected_run: Option<u64>) -> bool
+    where
+        K: EffectPoolKey,
+    {
+        self.trim_for(0, protected_run)
+    }
+
+    /// Drops the oldest unused textures until `incoming_bytes` plus the retained pool fit within
+    /// the byte budget. Returns whether any entry was dropped.
+    pub fn trim_for(&mut self, incoming_bytes: u64, protected_run: Option<u64>) -> bool
+    where
+        K: EffectPoolKey,
+    {
+        let limit = match &self.crowding {
+            Some(crowding) if self.frame < crowding.until => crowding.limit,
+            _ => self.byte_limit,
+        };
+        let mut bytes = self.total_bytes();
+        let mut dropped = false;
+        while bytes.saturating_add(incoming_bytes) > limit {
+            let oldest = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    !entry.in_use
+                        && Some(entry.last_run) != protected_run
+                        && (protected_run.is_none()
+                            || entry.last_frame.saturating_add(1) < self.frame)
+                })
+                .min_by_key(|(_, entry)| (entry.last_frame, entry.last_run));
+            let Some((index, _)) = oldest else {
+                break;
+            };
+            let key = self.entries.swap_remove(index).key;
+            bytes -= key.byte_size();
+            dropped = true;
+            if let Some(crowding) = &mut self.crowding {
+                crowding.dropped.push_back((key, self.frame));
+            }
+        }
+        dropped
+    }
+
+    /// Returns a free texture matching `key` or inserts one built by `create`. When
+    /// `trim_before_create` is true, idle entries from earlier frames are trimmed first.
+    pub fn acquire<E>(
+        &mut self,
+        key: K,
+        trim_before_create: bool,
+        create: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<(usize, &T), E>
+    where
+        K: EffectPoolKey,
+    {
+        let free = self
+            .entries
+            .iter()
+            .position(|entry| !entry.in_use && entry.key == key);
+        let index = match free {
+            Some(index) => index,
+            None => {
+                if let Some(crowding) = &mut self.crowding {
+                    let oldest = self.frame.saturating_sub(crowding.idle);
+                    crowding.dropped.retain(|&(_, frame)| frame >= oldest);
+                    if crowding.dropped.iter().any(|(dropped, _)| *dropped == key) {
+                        crowding.until = self.frame + crowding.idle;
+                    }
+                }
+                if trim_before_create {
+                    self.trim_for(key.byte_size(), Some(self.run));
+                }
+                let texture = create()?;
+                self.entries.push(PooledEntry {
+                    key,
+                    texture,
+                    in_use: false,
+                    last_frame: 0,
+                    last_run: 0,
+                });
+                self.entries.len() - 1
+            }
+        };
+        let entry = &mut self.entries[index];
+        entry.in_use = true;
+        entry.last_frame = self.frame;
+        entry.last_run = self.run;
+        Ok((index, &entry.texture))
     }
 }
 
@@ -941,5 +1235,196 @@ mod tests {
             aliases(&textures, &keeps_pixels),
             [None, None, None, Some(0), None]
         );
+    }
+
+    fn sized(side: u32) -> EffectTexture {
+        EffectTexture {
+            size: [side, side],
+            format: EffectFormat::Rgba8Unorm,
+            mip_levels: 1,
+        }
+    }
+
+    #[test]
+    fn pool_reuses_free_slot_without_creating_and_ignores_failed_create() {
+        let key = sized(32);
+        let mut pool = EffectTexturePool::<EffectTexture, u32>::new(EFFECT_POOL_BYTES);
+        pool.begin_frame(EFFECT_POOL_IDLE_FRAMES);
+        pool.begin_run();
+
+        let (index, &id) = pool.acquire(key, true, || Ok::<_, &str>(1)).unwrap();
+        assert_eq!(id, 1);
+        assert!(pool.has_in_use());
+        assert!(!pool.has_free(&key));
+
+        let (second_index, &second_id) = pool.acquire(key, true, || Ok::<_, &str>(2)).unwrap();
+        assert_ne!(index, second_index);
+        assert_eq!(second_id, 2);
+        assert_eq!(pool.len(), 2);
+
+        pool.release_indices(&[index]);
+        assert!(pool.has_in_use());
+        assert!(pool.has_free(&key));
+        let (reused_index, &reused_id) = pool
+            .acquire(key, true, || -> std::result::Result<u32, ()> {
+                panic!("free slot should be reused")
+            })
+            .unwrap();
+        assert_eq!(reused_index, index);
+        assert_eq!(reused_id, 1);
+
+        let missing = sized(48);
+        assert_eq!(pool.acquire(missing, true, || Err("boom")), Err("boom"));
+        assert_eq!(pool.len(), 2);
+        assert!(!pool.has_free(&missing));
+        assert_eq!(pool.iter_in_use().count(), 2);
+
+        pool.release_all();
+        assert!(!pool.has_in_use());
+        assert_eq!(pool.iter_in_use().count(), 0);
+    }
+
+    #[test]
+    fn pool_trim_before_create_and_previous_frame_protection() {
+        let old = sized(32);
+        let prev = sized(48);
+        let curr = sized(64);
+        let budget = prev.byte_size() + curr.byte_size();
+        let mut pool = EffectTexturePool::<EffectTexture, u32>::new(budget);
+
+        pool.begin_frame(EFFECT_POOL_IDLE_FRAMES);
+        pool.begin_run();
+        let (_, &old_id) = pool.acquire(old, true, || Ok::<_, ()>(1)).unwrap();
+        pool.release_all();
+
+        pool.begin_frame(EFFECT_POOL_IDLE_FRAMES);
+        pool.begin_run();
+        let (_, &prev_id) = pool.acquire(prev, true, || Ok::<_, ()>(2)).unwrap();
+        pool.release_all();
+
+        pool.begin_frame(EFFECT_POOL_IDLE_FRAMES);
+        let run = pool.begin_run();
+        let (_, &curr_id) = pool.acquire(curr, true, || Ok::<_, ()>(3)).unwrap();
+        assert_eq!(pool.len(), 2);
+        assert!(!pool.iter().any(|(_, &id)| id == old_id));
+        assert!(pool.iter().any(|(_, &id)| id == prev_id));
+        assert!(pool.iter().any(|(_, &id)| id == curr_id));
+        pool.release_all();
+
+        let over = sized(80);
+        assert!(!pool.trim_for(over.byte_size(), Some(run)));
+        assert_eq!(pool.len(), 2);
+
+        let over_run = pool.begin_run();
+        let (_, &over_id) = pool.acquire(over, false, || Ok::<_, ()>(4)).unwrap();
+        assert_eq!(pool.len(), 3);
+        pool.release_all();
+
+        assert!(!pool.trim(Some(over_run)));
+        assert_eq!(pool.len(), 3);
+        assert!(pool.iter().any(|(_, &id)| id == prev_id));
+        assert!(pool.iter().any(|(_, &id)| id == curr_id));
+        assert!(pool.iter().any(|(_, &id)| id == over_id));
+
+        assert!(pool.trim(None));
+        assert_eq!(pool.len(), 1);
+        assert!(pool.total_bytes() <= budget);
+        assert!(!pool.iter().any(|(_, &id)| id == prev_id));
+        assert!(!pool.iter().any(|(_, &id)| id == curr_id));
+        assert!(pool.iter().any(|(_, &id)| id == over_id));
+    }
+
+    #[test]
+    fn pool_expires_idle_frames_releases_unused_restores_in_use_and_clears() {
+        let a = sized(32);
+        let b = sized(48);
+        let mut pool = EffectTexturePool::<EffectTexture, u32>::new(EFFECT_POOL_BYTES);
+
+        pool.begin_frame(EFFECT_POOL_IDLE_FRAMES);
+        pool.begin_run();
+        let _ = pool.acquire(a, true, || Ok::<_, ()>(10)).unwrap();
+        pool.release_all();
+
+        pool.begin_frame(EFFECT_POOL_IDLE_FRAMES);
+        pool.begin_run();
+        let _ = pool.acquire(b, true, || Ok::<_, ()>(20)).unwrap();
+        assert!(!pool.begin_frame(EFFECT_POOL_IDLE_FRAMES));
+        assert!(!pool.has_in_use());
+        assert_eq!(pool.len(), 2);
+
+        assert!(pool.begin_frame(EFFECT_POOL_IDLE_FRAMES));
+        assert_eq!(pool.len(), 1);
+        assert!(pool.iter().any(|(_, &id)| id == 20));
+        assert!(pool.release_unused_in_frame());
+        assert!(pool.is_empty());
+        assert!(!pool.release_unused_in_frame());
+
+        let _ = pool.acquire(a, true, || Ok::<_, ()>(30)).unwrap();
+        assert!(!pool.release_unused_in_frame());
+        assert_eq!(pool.iter_in_use().copied().collect::<Vec<_>>(), vec![30]);
+        pool.restore_in_use(|&id| id == 99);
+        assert!(!pool.has_in_use());
+        pool.restore_in_use(|&id| id == 30);
+        assert!(pool.has_in_use());
+
+        pool.clear();
+        assert!(pool.is_empty());
+        assert_eq!(pool.total_bytes(), 0);
+    }
+
+    #[test]
+    fn pool_crowding_expands_within_window_and_decays_after() {
+        let first = sized(64);
+        let second = sized(65);
+        let third = sized(66);
+        let mut pool = EffectTexturePool::<EffectTexture, u32>::with_crowding(
+            first.byte_size(),
+            first.byte_size() * 4,
+            4,
+        );
+        let mut next = 0;
+        let mut alloc = |pool: &mut EffectTexturePool<EffectTexture, u32>, key| {
+            pool.begin_frame(10);
+            let run = pool.begin_run();
+            let id = *pool
+                .acquire(key, true, || {
+                    next += 1;
+                    Ok::<_, ()>(next)
+                })
+                .unwrap()
+                .1;
+            pool.release_all();
+            pool.trim(Some(run));
+            id
+        };
+
+        let _ = alloc(&mut pool, first);
+        let _ = alloc(&mut pool, second);
+        let _ = alloc(&mut pool, third);
+        assert_eq!(pool.len(), 2);
+
+        let _ = alloc(&mut pool, first);
+        assert_eq!(pool.len(), 3);
+        assert_eq!(
+            pool.total_bytes(),
+            first.byte_size() + second.byte_size() + third.byte_size()
+        );
+
+        for _ in 0..4 {
+            pool.begin_frame(10);
+        }
+        assert!(pool.trim(None));
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.total_bytes(), first.byte_size());
+
+        let fourth = sized(67);
+        let _ = alloc(&mut pool, fourth);
+        let _ = alloc(&mut pool, second);
+        for _ in 0..5 {
+            pool.begin_frame(10);
+        }
+        let _ = alloc(&mut pool, first);
+        assert_eq!(pool.len(), 1);
+        assert!(pool.iter().any(|(key, _)| *key == first));
     }
 }
