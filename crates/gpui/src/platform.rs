@@ -2237,6 +2237,10 @@ pub trait PlatformAtlas {
     #[doc(hidden)]
     fn trim_tile_index(&self) {}
 
+    /// Release the textures that were kept for the next frame, because none follows soon.
+    #[doc(hidden)]
+    fn release_spare_textures(&self) {}
+
     /// Returns `true` if the atlas was cleared or any glyph tile was removed
     /// since the last call.
     fn take_glyphs_invalidated(&self) -> bool;

@@ -954,6 +954,7 @@ impl Window {
                     sprite_atlas.trim_tile_index();
                     cache.finish_frame(sprite_atlas, &window.rendered_frame.painted_images);
                     sprite_atlas.trim_tile_index();
+                    sprite_atlas.release_spare_textures();
                     cache.max_inactive_bytes = budget;
                     false
                 });
@@ -1116,6 +1117,58 @@ mod tests {
         cx.advance_clock(interval);
         assert!(!cx.update(|window, _| window.has_image_atlas_entry(&first)));
         assert!(cx.update(|window, _| window.has_image_atlas_entry(&second)));
+    }
+
+    #[gpui::test]
+    fn an_idle_window_releases_the_textures_of_closed_images(cx: &mut TestAppContext) {
+        use crate::*;
+
+        let atlas = Rc::new(ImageUploadAtlas::default());
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
+            window.sprite_atlas = atlas.clone();
+            AtlasTestView {
+                image: None,
+                frame_index: Rc::new(Cell::new(0)),
+                cached_child: None,
+            }
+        });
+        let cx: &mut VisualTestContext = cx;
+        let show = |cx: &mut VisualTestContext, image: Option<&Arc<RenderImage>>| {
+            view.update(cx, |view, cx| {
+                view.image = image.cloned();
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let idle = std::time::Duration::from_secs(5);
+
+        // The app keeps the closed photo, so only the idle check removes it.
+        let kept = make_test_render_image(1, 16, 16);
+        show(cx, Some(&kept));
+        show(cx, None);
+        assert_eq!(atlas.spare_textures.get(), 0);
+        cx.advance_clock(idle);
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&kept)));
+        assert_eq!(atlas.spare_textures.get(), 0);
+
+        // The idle check is over when the app drops the only photo, so the draw that removes it
+        // has to start another one, although no tiles are left after it.
+        show(cx, Some(&make_test_render_image(1, 16, 16)));
+        cx.advance_clock(idle);
+        show(cx, None);
+        assert!(cx.update(|window, _| window.image_atlas_cache.resident_tiles.is_empty()));
+        assert_eq!(atlas.spare_textures.get(), 1);
+        cx.advance_clock(idle);
+        assert_eq!(atlas.spare_textures.get(), 0);
+
+        // A playing video keeps the textures of its last pictures.
+        for _ in 0..=100 {
+            show(cx, Some(&make_test_render_image(1, 16, 16)));
+            cx.advance_clock(idle / 50);
+        }
+        assert_eq!(atlas.spare_textures.get(), 100);
+        cx.advance_clock(idle);
+        assert_eq!(atlas.spare_textures.get(), 0);
     }
 
     #[gpui::test]
@@ -2455,6 +2508,7 @@ mod tests {
         uploads: RefCell<Vec<(crate::Size<DevicePixels>, bool)>>,
         last_pixels: RefCell<Vec<u8>>,
         last_borrowed: Cell<bool>,
+        spare_textures: Cell<usize>,
     }
 
     impl crate::PlatformAtlas for ImageUploadAtlas {
@@ -2487,7 +2541,12 @@ mod tests {
         }
 
         fn remove(&self, key: &AtlasKey) {
+            self.spare_textures.set(self.spare_textures.get() + 1);
             self.atlas.remove(key);
+        }
+
+        fn release_spare_textures(&self) {
+            self.spare_textures.set(0);
         }
 
         fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {

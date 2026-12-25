@@ -216,6 +216,10 @@ impl PlatformAtlas for MetalAtlas {
         self.state.borrow_mut().trim_tile_index();
     }
 
+    fn release_spare_textures(&self) {
+        self.state.borrow_mut().backend.spare_textures.clear();
+    }
+
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
     }
@@ -1345,6 +1349,12 @@ mod tests {
         drop(atlas.begin_frame());
         assert!(spare_sizes(&atlas).is_empty());
         drop(slow_frame);
+
+        // The window goes idle and draws no next frame.
+        atlas.remove(&make_image_key(3, 0));
+        assert_eq!(spare_sizes(&atlas), [(1920, 1080)]);
+        atlas.release_spare_textures();
+        assert!(spare_sizes(&atlas).is_empty());
     }
 
     #[test]

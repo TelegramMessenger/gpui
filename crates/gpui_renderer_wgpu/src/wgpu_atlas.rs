@@ -535,6 +535,10 @@ impl PlatformAtlas for WgpuAtlas {
         self.state.borrow_mut().trim_tile_index();
     }
 
+    fn release_spare_textures(&self) {
+        self.state.borrow_mut().backend.spare_textures.clear();
+    }
+
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
     }
@@ -2314,6 +2318,10 @@ mod tests {
             atlas.remove(&key(id));
         }
         assert_eq!(spares(), MAX_SPARE_TEXTURE_BYTES / (1000 * 360 * 4));
+
+        // An idle window draws no next frame.
+        atlas.release_spare_textures();
+        assert_eq!(spares(), 0);
         Ok(())
     }
 
