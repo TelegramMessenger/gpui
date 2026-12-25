@@ -212,12 +212,7 @@ fn set_audio_thread_priority() -> anyhow::Result<()> {
 
 extern "C" fn trampoline(context: *mut c_void) {
     let runnable = unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context as *mut ())) };
-
-    let location = runnable.metadata().location;
-    let spawned = runnable.metadata().spawned;
-    gpui::profiler::update_running_task(spawned, location);
-    runnable.run();
-    gpui::profiler::save_task_timing();
+    gpui::run_runnable(runnable);
 }
 
 #[cfg(all(test, not(miri)))]

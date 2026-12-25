@@ -1,5 +1,6 @@
 mod app_menu;
 mod deprecated;
+mod dispatcher;
 mod keyboard;
 mod keystroke;
 mod platform_callbacks;
@@ -69,6 +70,7 @@ mod test;
 mod visual_test;
 
 pub use app_menu::*;
+pub use dispatcher::{WakeQueueReceiver, WakeQueueSender, run_runnable, spawn_background_threads};
 pub use headless::HeadlessWindows;
 pub use keyboard::*;
 pub use keystroke::*;

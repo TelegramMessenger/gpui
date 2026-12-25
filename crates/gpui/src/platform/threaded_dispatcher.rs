@@ -5,11 +5,11 @@ use parking_lot::{Condvar, Mutex};
 #[cfg(not(target_family = "wasm"))]
 use crate::platform::run_blocking;
 use crate::{
-    PlatformDispatcher, Priority, RunnableVariant, ThreadPriority, TimerQueue, profiler,
+    PlatformDispatcher, Priority, RunnableVariant, ThreadPriority, TimerQueue,
+    platform::dispatcher::forget_closed,
     queue::{PriorityQueueReceiver, PriorityQueueSender},
+    run_runnable, spawn_background_threads,
 };
-
-const MIN_THREADS: usize = 2;
 
 /// A multithreaded [`PlatformDispatcher`] for tests and benchmarks.
 ///
@@ -79,54 +79,26 @@ impl ThreadedDispatcher {
     /// Worker and timer threads live for the lifetime of the process; the
     /// dispatcher is expected to be created once and reused.
     pub fn new() -> Self {
-        let (background_sender, background_receiver) = PriorityQueueReceiver::new();
         let (main_sender, main_receiver) = PriorityQueueReceiver::new();
         let idle = Arc::new(IdleTracker::default());
-
-        let thread_count =
-            thread::available_parallelism().map_or(MIN_THREADS, |i| i.get().max(MIN_THREADS));
-        for i in 0..thread_count {
-            let mut receiver: PriorityQueueReceiver<RunnableVariant> = background_receiver.clone();
-            let idle = idle.clone();
-            thread::Builder::new()
-                .name(format!("ThreadedDispatcherWorker-{i}"))
-                .spawn(move || {
-                    while let Ok(runnable) = receiver.pop() {
-                        let _decrement = idle.decrement_on_drop();
-                        let location = runnable.metadata().location;
-                        let spawned = runnable.metadata().spawned;
-                        profiler::update_running_task(spawned, location);
-                        runnable.run();
-                        profiler::save_task_timing();
-                    }
-                })
-                .expect("failed to spawn threaded dispatcher worker");
-        }
-        drop(background_receiver);
-
-        let timers = Arc::new(TimerQueue::new());
-        {
-            let timers = timers.clone();
-            let idle = idle.clone();
-            thread::Builder::new()
-                .name("ThreadedDispatcherTimer".to_owned())
-                .spawn(move || {
-                    // Count the firing timer as in-flight before releasing the
-                    // timer queue lock so it can spawn follow-up work that
-                    // `run_until_idle` will wait for. Lock order is always
-                    // timer state, then in-flight count; `run_until_idle` never
-                    // takes them in the opposite order.
-                    while let Some(runnable) = timers.wait_next(|| idle.increment()) {
-                        let _decrement = idle.decrement_on_drop();
-                        let location = runnable.metadata().location;
-                        let spawned = runnable.metadata().spawned;
-                        profiler::update_running_task(spawned, location);
-                        runnable.run();
-                        profiler::save_task_timing();
-                    }
-                })
-                .expect("failed to spawn threaded dispatcher timer");
-        }
+        // Count a firing timer as in-flight before releasing the timer queue
+        // lock so follow-up work keeps `run_until_idle` waiting. Lock order is
+        // always timer state, then in-flight count.
+        let (background_sender, timers, _threads) = spawn_background_threads(
+            "ThreadedDispatcherWorker",
+            "ThreadedDispatcherTimer",
+            {
+                let idle = idle.clone();
+                move || idle.increment()
+            },
+            {
+                let idle = idle.clone();
+                move |runnable| {
+                    let _decrement = idle.decrement_on_drop();
+                    run_runnable(runnable);
+                }
+            },
+        );
 
         Self {
             background_sender,
@@ -219,11 +191,7 @@ impl ThreadedDispatcher {
         let runnable = self.main_receiver.lock().try_pop();
         match runnable {
             Ok(Some(runnable)) => {
-                let location = runnable.metadata().location;
-                let spawned = runnable.metadata().spawned;
-                profiler::update_running_task(spawned, location);
-                runnable.run();
-                profiler::save_task_timing();
+                run_runnable(runnable);
                 true
             }
             Ok(None) | Err(_) => false,
@@ -336,11 +304,7 @@ impl ThreadedDispatcher {
             let runnable = self.main_receiver.lock().try_pop();
             match runnable {
                 Ok(Some(runnable)) => {
-                    let location = runnable.metadata().location;
-                    let spawned = runnable.metadata().spawned;
-                    profiler::update_running_task(spawned, location);
-                    runnable.run();
-                    profiler::save_task_timing();
+                    run_runnable(runnable);
                     ran_any = true;
                 }
                 Ok(None) | Err(_) => return ran_any,
@@ -374,16 +338,10 @@ impl PlatformDispatcher for ThreadedDispatcher {
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
-        if let Err(error) = self.main_sender.send(priority, runnable) {
-            // The main receiver lives as long as this dispatcher, so a failed
-            // send means we're mid-teardown. The runnable may wrap a !Send
-            // future, so forget it rather than dropping it on this thread
-            // (mirrors LinuxDispatcher).
-            std::mem::forget(error);
-            return;
+        if forget_closed(self.main_sender.send(priority, runnable)) {
+            // Wake `run_until_idle` if it's waiting for main-thread work.
+            self.idle.notify_under_lock();
         }
-        // Wake `run_until_idle` if it's waiting for main-thread work.
-        self.idle.notify_under_lock();
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {

@@ -8,5 +8,5 @@ fn failed_foreground_post_allows_another_wake() {
 
     queue.executor().spawn(async {}).detach();
 
-    assert!(!queue.dispatcher.wake_posted.load(Ordering::Acquire));
+    assert!(!queue.dispatcher.main_sender.is_wake_posted());
 }

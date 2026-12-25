@@ -1,30 +1,18 @@
 use calloop::PostAction;
 
-use std::{
-    mem::MaybeUninit,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::Duration,
-};
+use std::{mem::MaybeUninit, sync::Arc, thread, time::Duration};
 
 use gpui::{
-    PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant,
-    ThreadPriority, TimerQueue, profiler,
+    PlatformDispatcher, Priority, PriorityQueueSender, RunnableVariant, ThreadPriority, TimerQueue,
+    WakeQueueReceiver, WakeQueueSender, run_runnable, spawn_background_threads,
 };
 
 /// Ends the process if the task panics, as on macOS and Windows, instead of the thread that
 /// ran it.
 fn run_background_task(runnable: RunnableVariant) {
-    let location = runnable.metadata().location;
-    let spawned = runnable.metadata().spawned;
-    profiler::update_running_task(spawned, location);
     let abort_on_unwind = gpui_util::defer(|| std::process::abort());
-    runnable.run();
+    run_runnable(runnable);
     abort_on_unwind.abort();
-    profiler::save_task_timing();
 }
 
 pub(crate) struct LinuxDispatcher {
@@ -35,42 +23,10 @@ pub(crate) struct LinuxDispatcher {
     main_thread_id: thread::ThreadId,
 }
 
-const MIN_THREADS: usize = 2;
-
 impl LinuxDispatcher {
     pub(crate) fn new(main_sender: PriorityQueueCalloopSender<RunnableVariant>) -> Self {
-        let (background_sender, background_receiver) = PriorityQueueReceiver::new();
-        let thread_count =
-            std::thread::available_parallelism().map_or(MIN_THREADS, |i| i.get().max(MIN_THREADS));
-
-        let mut background_threads = (0..thread_count)
-            .map(|i| {
-                let receiver: PriorityQueueReceiver<RunnableVariant> = background_receiver.clone();
-                std::thread::Builder::new()
-                    .name(format!("Worker-{i}"))
-                    .spawn(move || {
-                        for runnable in receiver.iter() {
-                            run_background_task(runnable);
-                        }
-                    })
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-
-        let timers = Arc::new(TimerQueue::new());
-        let thread_timers = timers.clone();
-        let timer_thread = thread::Builder::new()
-            .name("Timer".to_owned())
-            .spawn(move || {
-                // Disconnect senders if the timer thread unwinds.
-                let _close = gpui_util::defer(|| thread_timers.close());
-                while let Some(runnable) = thread_timers.wait_next(|| {}) {
-                    run_background_task(runnable);
-                }
-            })
-            .unwrap();
-
-        background_threads.push(timer_thread);
+        let (background_sender, timers, background_threads) =
+            spawn_background_threads("Worker", "Timer", || {}, run_background_task);
 
         Self {
             main_sender,
@@ -101,17 +57,10 @@ impl PlatformDispatcher for LinuxDispatcher {
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
         self.main_sender
-            .send(priority, runnable)
-            .unwrap_or_else(|runnable| {
-                // NOTE: Runnable may wrap a Future that is !Send.
-                //
-                // This is usually safe because we only poll it on the main thread.
-                // However if the send fails, we know that:
-                // 1. main_receiver has been dropped (which implies the app is shutting down)
-                // 2. we are on a background thread.
-                // It is not safe to drop something !Send on the wrong thread, and
-                // the app will exit soon anyway, so we must forget the runnable.
-                std::mem::forget(runnable);
+            .sender
+            .send_or_forget(priority, runnable, || {
+                self.main_sender.ping.0.ping();
+                true
             });
     }
 
@@ -162,56 +111,37 @@ impl Drop for PingOnDrop {
 }
 
 pub(crate) struct PriorityQueueCalloopSender<T> {
-    sender: PriorityQueueSender<T>,
-    wake_posted: Arc<AtomicBool>,
+    sender: WakeQueueSender<T>,
     // Dropped after `sender` so the receiver observes disconnection after the final ping.
     ping: PingOnDrop,
 }
 
 impl<T> PriorityQueueCalloopSender<T> {
-    fn new(
-        tx: PriorityQueueSender<T>,
-        wake_posted: Arc<AtomicBool>,
-        ping: calloop::ping::Ping,
-    ) -> Self {
-        Self {
-            sender: tx,
-            wake_posted,
-            ping: PingOnDrop(ping),
-        }
-    }
-
+    #[cfg(test)]
     fn send(&self, priority: Priority, item: T) -> Result<(), gpui::queue::SendError<T>> {
-        let res = self.sender.send(priority, item);
-        if res.is_ok()
-            && !self.wake_posted.load(Ordering::Acquire)
-            && !self.wake_posted.swap(true, Ordering::AcqRel)
-        {
+        self.sender.send(priority, item, || {
             self.ping.0.ping();
-        }
-        res
+            true
+        })
     }
 }
 
 pub(crate) struct PriorityQueueCalloopReceiver<T> {
-    receiver: PriorityQueueReceiver<T>,
-    wake_posted: Arc<AtomicBool>,
+    receiver: WakeQueueReceiver<T>,
     source: calloop::ping::PingSource,
 }
 
 impl<T> PriorityQueueCalloopReceiver<T> {
     pub(crate) fn new() -> (PriorityQueueCalloopSender<T>, Self) {
         let (ping, source) = calloop::ping::make_ping().expect("Failed to create a Ping.");
-        let (tx, rx) = PriorityQueueReceiver::new();
-        let wake_posted = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = WakeQueueReceiver::new();
 
         (
-            PriorityQueueCalloopSender::new(tx, Arc::clone(&wake_posted), ping),
-            Self {
-                receiver: rx,
-                wake_posted,
-                source,
+            PriorityQueueCalloopSender {
+                sender,
+                ping: PingOnDrop(ping),
             },
+            Self { receiver, source },
         )
     }
 }
@@ -254,29 +184,8 @@ impl<T> calloop::EventSource for PriorityQueueCalloopReceiver<T> {
             .source
             .process_events(readiness, token, |(), &mut ()| {
                 loop {
-                    loop {
-                        match self.receiver.try_pop() {
-                            Ok(Some(runnable)) => callback(Event::Msg(runnable), &mut ()),
-                            Ok(None) => break,
-                            Err(_) => {
-                                disconnected = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if disconnected {
-                        callback(Event::Closed, &mut ());
-                        break;
-                    }
-
-                    self.wake_posted.store(false, Ordering::Release);
-
-                    match self.receiver.try_pop() {
-                        Ok(Some(runnable)) => {
-                            self.wake_posted.store(true, Ordering::Release);
-                            callback(Event::Msg(runnable), &mut ());
-                        }
+                    match self.receiver.try_pop_or_disarm(|| {}) {
+                        Ok(Some(runnable)) => callback(Event::Msg(runnable), &mut ()),
                         Ok(None) => break,
                         Err(_) => {
                             disconnected = true;
@@ -320,7 +229,10 @@ impl<T> calloop::EventSource for PriorityQueueCalloopReceiver<T> {
 mod tests {
     use super::*;
     use std::{
-        sync::{atomic::AtomicUsize, mpsc},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
         time::Instant,
     };
 

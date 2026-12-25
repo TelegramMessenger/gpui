@@ -1,10 +1,7 @@
 use std::{
     ffi::c_void,
     ptr::NonNull,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     thread::{ThreadId, current},
     time::{Duration, Instant},
 };
@@ -30,26 +27,25 @@ use windows::core::Owned;
 use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD;
 use crate::wrapper::SafeHwnd;
 use gpui::{
-    ForegroundExecutor, PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender,
-    RunnableVariant, ThreadPriority, TimerResolutionGuard,
+    ForegroundExecutor, PlatformDispatcher, Priority, RunnableVariant, ThreadPriority,
+    TimerResolutionGuard, WakeQueueReceiver, WakeQueueSender, run_runnable,
 };
 
 /// UI-thread consumer of the dispatcher's foreground tasks.
 pub(crate) struct ForegroundQueue {
-    receiver: PriorityQueueReceiver<RunnableVariant>,
+    receiver: WakeQueueReceiver<RunnableVariant>,
     dispatcher: Arc<WindowsDispatcher>,
     executor: ForegroundExecutor,
 }
 
 impl ForegroundQueue {
     pub(crate) fn new(hwnd: HWND, validation_number: usize) -> Self {
-        let (main_sender, receiver) = PriorityQueueReceiver::new();
+        let (main_sender, receiver) = WakeQueueReceiver::new();
         let dispatcher = Arc::new(WindowsDispatcher {
             main_sender,
             main_thread_id: current().id(),
             platform_window_handle: hwnd.into(),
             validation_number,
-            wake_posted: AtomicBool::new(false),
         });
         Self {
             executor: ForegroundExecutor::new(dispatcher.clone()),
@@ -76,48 +72,31 @@ impl ForegroundQueue {
     ) {
         let start = Instant::now();
         let mut after_empty_pop = Some(after_empty_pop);
+        let mut receiver = self.receiver.clone();
         while start.elapsed() < budget {
-            let Some(runnable) = self.next_runnable(&mut after_empty_pop) else {
+            let Ok(Some(runnable)) = receiver.try_pop_or_disarm(|| {
+                if let Some(enqueue) = after_empty_pop.take() {
+                    enqueue();
+                }
+            }) else {
                 return;
             };
-            WindowsDispatcher::execute_runnable(runnable);
+            run_runnable(runnable);
         }
 
         log::debug!("foreground task timeout reached");
         pump_events();
         if self.dispatcher.post_wake().is_err() {
-            self.dispatcher.wake_posted.store(false, Ordering::Release);
+            self.dispatcher.main_sender.clear_wake();
         }
-    }
-
-    fn next_runnable(
-        &self,
-        after_empty_pop: &mut Option<impl FnOnce()>,
-    ) -> Option<RunnableVariant> {
-        if let Ok(Some(runnable)) = self.receiver.clone().try_pop() {
-            return Some(runnable);
-        }
-
-        if let Some(enqueue) = after_empty_pop.take() {
-            enqueue();
-        }
-
-        // A sender may have queued work after the empty pop but seen the old
-        // wake flag. Recheck after clearing it before going idle.
-        self.dispatcher.wake_posted.store(false, Ordering::Release);
-        let Ok(Some(runnable)) = self.receiver.clone().try_pop() else {
-            return None;
-        };
-        self.dispatcher.wake_posted.store(true, Ordering::Release);
-        Some(runnable)
     }
 
     /// The size/move timer does not consume the posted wake or own its flag.
     /// What doesn't fit in `budget` waits for the next timer message or wake.
     pub(crate) fn drain_during_resize(&self, budget: Duration) {
         let start = Instant::now();
-        for runnable in self.receiver.clone().try_iter().map_while(Result::ok) {
-            WindowsDispatcher::execute_runnable(runnable);
+        for runnable in self.receiver.try_iter().map_while(Result::ok) {
+            run_runnable(runnable);
             if start.elapsed() >= budget {
                 break;
             }
@@ -129,8 +108,7 @@ impl ForegroundQueue {
 mod wake_tests;
 
 struct WindowsDispatcher {
-    wake_posted: AtomicBool,
-    main_sender: PriorityQueueSender<RunnableVariant>,
+    main_sender: WakeQueueSender<RunnableVariant>,
     main_thread_id: ThreadId,
     platform_window_handle: SafeHwnd,
     validation_number: usize,
@@ -195,15 +173,6 @@ impl WindowsDispatcher {
             }
         }
     }
-
-    #[inline(always)]
-    fn execute_runnable(runnable: RunnableVariant) {
-        let location = runnable.metadata().location;
-        let spawned = runnable.metadata().spawned;
-        gpui::profiler::update_running_task(spawned, location);
-        runnable.run();
-        gpui::profiler::save_task_timing();
-    }
 }
 
 /// A runnable waiting for a timer that doesn't depend on the system clock tick.
@@ -265,26 +234,8 @@ impl PlatformDispatcher for WindowsDispatcher {
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
-        match self.main_sender.send(priority, runnable) {
-            Ok(_) => {
-                if !self.wake_posted.swap(true, Ordering::AcqRel)
-                    && self.post_wake().log_err().is_none()
-                {
-                    self.wake_posted.store(false, Ordering::Release);
-                }
-            }
-            Err(runnable) => {
-                // NOTE: Runnable may wrap a Future that is !Send.
-                //
-                // This is usually safe because we only poll it on the main thread.
-                // However if the send fails, we know that:
-                // 1. the foreground queue has been dropped (the app is shutting down)
-                // 2. we are on a background thread.
-                // It is not safe to drop something !Send on the wrong thread, and
-                // the app will exit soon anyway, so we must forget the runnable.
-                std::mem::forget(runnable);
-            }
-        }
+        self.main_sender
+            .send_or_forget(priority, runnable, || self.post_wake().log_err().is_some());
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
@@ -329,7 +280,7 @@ unsafe extern "system" fn run_work_callback(
     context: *mut c_void,
 ) {
     let runnable = unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context as *mut ())) };
-    WindowsDispatcher::execute_runnable(runnable);
+    run_runnable(runnable);
 }
 
 unsafe extern "system" fn run_timer_callback(
@@ -338,7 +289,7 @@ unsafe extern "system" fn run_timer_callback(
     timer: PTP_TIMER,
 ) {
     let runnable = unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context as *mut ())) };
-    WindowsDispatcher::execute_runnable(runnable);
+    run_runnable(runnable);
     unsafe { CloseThreadpoolTimer(timer) };
 }
 
@@ -355,7 +306,7 @@ unsafe extern "system" fn run_wait_callback(
     // when this callback returns.
     unsafe { CloseThreadpoolWait(wait) };
     drop(timer);
-    WindowsDispatcher::execute_runnable(runnable);
+    run_runnable(runnable);
 }
 
 #[cfg(test)]
