@@ -82,7 +82,7 @@ pub(crate) fn mix(color: u16, weight: u16, byte: u8) -> u8 {
 }
 
 /// A pixel that is ready to be blended over others.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Layer {
     /// The channels multiplied by alpha, with 8 bits after the point and rounded.
     source: Channels,
@@ -104,6 +104,11 @@ impl Layer {
             source: channels.map(|channel| upper_half(channel, weight) + ROUND),
             keep: FULL - weight,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn parts(self) -> (Channels, Channels) {
+        (self.source, [self.keep; 4])
     }
 }
 
@@ -214,7 +219,7 @@ impl Layers {
     }
 }
 
-fn blend_row(row: &mut [u32], source: &[Channels], keep: &[Channels]) {
+pub(crate) fn blend_row(row: &mut [u32], source: &[Channels], keep: &[Channels]) {
     let (source, keep) = (&source[..row.len()], &keep[..row.len()]);
     let (blocks, rest) = row.as_chunks_mut::<4>();
     let (sources, rest_source) = source.as_chunks();
@@ -586,6 +591,31 @@ mod tests {
                     *dest = u32::from_le_bytes(bytes);
                 }
                 assert_eq!(got, expected, "color={color:?} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn layer_weighted_matches_mix_for_all_destination_bytes() {
+        let edge_colors = [0u16, 1, 255, 256, 32767, 32768, 65279, 65280, 65534, 65535];
+        let edge_weights = [0u16, 1, 2, 127, 128, 32767, 32768, 65279, 65280, FULL];
+        let before = pixels();
+        for &weight in &edge_weights {
+            for &color in &edge_colors {
+                let channels = [color, color.wrapping_mul(17), !color, u16::MAX];
+                let layer = Layer::weighted(channels, weight);
+                let (source, keep) = layer.parts();
+                let mut got = before;
+                blend_row(&mut got, &[source; 256], &[keep; 256]);
+                let mut want = before;
+                for pixel in &mut want {
+                    let mut bytes = pixel.to_le_bytes();
+                    for (byte, &channel) in bytes.iter_mut().zip(&channels) {
+                        *byte = mix(channel, weight, *byte);
+                    }
+                    *pixel = u32::from_le_bytes(bytes);
+                }
+                assert_eq!(got, want, "color={color} weight={weight}");
             }
         }
     }
