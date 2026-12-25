@@ -210,18 +210,35 @@ impl Texel for u32 {
 }
 
 /// Mixes each texel of a row with another one.
+#[inline(always)]
+fn mix_pairs(row: &mut [u32], first: &[u32], second: &[u32], weights: &[Channels]) {
+    // With AVX2, LLVM turns the loop over eight or more blocks of four into one that moves every
+    // byte on its own.
+    if cfg!(target_feature = "avx2") && row.len() >= 32 {
+        mix_blocks::<8>(row, first, second, weights);
+    } else {
+        mix_blocks::<4>(row, first, second, weights);
+    }
+}
+
+/// Mixes `N` texels at a time.
 ///
 /// Not inlined for the same reason as [`crate::blend::blend_weighted`].
 #[inline(never)]
-fn mix_pairs(row: &mut [u32], first: &[u32], second: &[u32], weights: &[Channels]) {
-    let (blocks, rest) = row.as_chunks_mut::<4>();
-    let whole = blocks.len() * 4;
+fn mix_blocks<const N: usize>(
+    row: &mut [u32],
+    first: &[u32],
+    second: &[u32],
+    weights: &[Channels],
+) {
+    let (blocks, rest) = row.as_chunks_mut::<N>();
+    let whole = blocks.len() * N;
     let pairs = first
-        .as_chunks::<4>()
+        .as_chunks::<N>()
         .0
         .iter()
-        .zip(second.as_chunks::<4>().0);
-    let pairs = pairs.zip(weights.as_chunks::<4>().0);
+        .zip(second.as_chunks::<N>().0);
+    let pairs = pairs.zip(weights.as_chunks::<N>().0);
     for (texels, ((first, second), weights)) in blocks.iter_mut().zip(pairs) {
         let mut bytes = first.map(u32::to_le_bytes);
         let second = second.map(u32::to_le_bytes);
@@ -642,6 +659,28 @@ mod tests {
             tile.halve_row(1..4, y, &mut halved);
             scaler.sample_row(&tile, row, &mut sampled);
             assert_eq!(halved, sampled);
+        }
+    }
+
+    #[test]
+    fn mix_blocks_matches_per_pixel_mix_for_each_size_and_length() {
+        let texels = |seed: u32| {
+            let texel = |index: u32| (index ^ seed).wrapping_mul(0x9e37_79b9);
+            (0..70).map(texel).collect::<Vec<_>>()
+        };
+        let (first, second) = (texels(0), texels(0x0b05_0b07));
+        let weights = (0..70)
+            .map(|index| [index * 64 % 257; 4])
+            .collect::<Vec<_>>();
+        for length in 0..=70 {
+            let expected = (0..length)
+                .map(|at| first[at].mix(second[at], weights[at][0]))
+                .collect::<Vec<_>>();
+            for mix in [mix_blocks::<4>, mix_blocks::<8>] {
+                let mut row = vec![0; length];
+                mix(&mut row, &first, &second, &weights[..length]);
+                assert_eq!(row, expected);
+            }
         }
     }
 
