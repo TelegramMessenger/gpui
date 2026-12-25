@@ -2,6 +2,7 @@
 
 pub(crate) mod direct_manipulation;
 mod events;
+mod pen;
 mod registry;
 mod touch;
 
@@ -167,6 +168,7 @@ struct WindowsWindowState {
     appearance: Cell<WindowAppearance>,
     background_appearance: Cell<WindowBackgroundAppearance>,
     touches: RefCell<Touches<()>>,
+    pen: RefCell<pen::PenState>,
     scale_factor: Cell<f32>,
     restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
     minimized_buffer_release: RefCell<Option<Task<()>>>,
@@ -297,6 +299,7 @@ impl WindowsWindowState {
             appearance: Cell::new(appearance),
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             touches: RefCell::new(Touches::default()),
+            pen: RefCell::new(pen::PenState::default()),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
             minimized_buffer_release: RefCell::new(None),

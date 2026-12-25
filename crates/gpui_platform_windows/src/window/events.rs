@@ -10,7 +10,7 @@ use windows::{
             Accessibility::{IRawElementProviderSimple, UiaReturnRawElementProvider},
             Controls::*,
             HiDpi::*,
-            Input::{Ime::*, KeyboardAndMouse::*},
+            Input::{Ime::*, KeyboardAndMouse::*, Pointer::GetPointerType},
             WindowsAndMessaging::*,
         },
     },
@@ -123,7 +123,7 @@ fn should_suppress_syscommand(wparam: WPARAM, lparam: LPARAM, is_movable: bool) 
     cmd == SC_KEYMENU && lparam.0 != VK_SPACE.0 as isize || cmd == SC_MOVE && !is_movable
 }
 
-fn client_modifiers(flags: u16) -> Modifiers {
+pub(super) fn client_modifiers(flags: u16) -> Modifiers {
     let keys = MODIFIERKEYS_FLAGS(u32::from(flags));
     Modifiers {
         shift: keys.contains(MK_SHIFT),
@@ -193,15 +193,17 @@ impl WindowsWindowInner {
             WM_DESTROY => self.handle_destroy_msg(),
             WM_ENABLE if wparam.0 == 0 => {
                 self.cancel_touches();
+                self.cancel_pen();
                 None
             }
             WM_POINTERCAPTURECHANGED => {
-                self.cancel_touch(wparam.loword().into());
+                let id = wparam.loword().into();
+                self.cancel_touch(id);
+                self.cancel_pen_id(id);
                 None
             }
-            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
-                self.handle_touch(handle, wparam.loword().into())
-            }
+            WM_POINTERENTER | WM_POINTERLEAVE | WM_POINTERDOWN | WM_POINTERUPDATE
+            | WM_POINTERUP => self.handle_pointer(handle, msg, wparam.loword().into()),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
                 self.handle_mouse_leave_msg(handle, current_mouse_button())
@@ -283,6 +285,28 @@ impl WindowsWindowInner {
             | WM_GPUI_START_EXTERNAL_DRAG => self.handle_gpui_events(handle, msg, wparam, lparam),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
+            _ => None,
+        }
+    }
+
+    fn handle_pointer(self: &Rc<Self>, handle: HWND, msg: u32, id: u32) -> Option<isize> {
+        let mut pointer_type = POINTER_INPUT_TYPE::default();
+        // SAFETY: `id` comes from the current `WM_POINTER*` message and `pointer_type` is writable.
+        let known = unsafe { GetPointerType(id, &mut pointer_type) }.is_ok();
+        match (known, pointer_type, msg) {
+            (true, PT_TOUCH, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP) => {
+                self.handle_touch(handle, id)
+            }
+            (
+                true,
+                PT_PEN,
+                WM_POINTERENTER | WM_POINTERLEAVE | WM_POINTERDOWN | WM_POINTERUPDATE
+                | WM_POINTERUP,
+            ) => self.handle_pen(handle, msg, id),
+            (false, _, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP) => self
+                .handle_touch(handle, id)
+                .or_else(|| self.cancel_pen_if_active(id)),
+            (false, _, WM_POINTERLEAVE) => self.cancel_pen_if_active(id),
             _ => None,
         }
     }
@@ -1371,6 +1395,7 @@ impl WindowsWindowInner {
         let activated = wparam.loword() > 0;
         if !activated {
             self.state.pressed_key_names.borrow_mut().clear();
+            self.cancel_pen();
         }
 
         let this = self.clone();
@@ -2356,7 +2381,7 @@ impl WindowsWindowInner {
     }
 
     /// Clear the hidden flag and restore the cursor immediately
-    fn restore_cursor_after_hide(&self) {
+    pub(super) fn restore_cursor_after_hide(&self) {
         if let Some(platform) = self.resources.platform.upgrade()
             && platform.restore_cursor_visibility()
         {
