@@ -76,9 +76,11 @@ impl Interactivity {
         let Some(scroll_offset) = self.scroll_offset.as_ref() else {
             return;
         };
+        let gutter = window.element_scrollbar_gutter();
         let viewport = Bounds::from_corners(
             bounds.origin + point(border.left, border.top),
-            bounds.bottom_right() - point(border.right, border.bottom),
+            bounds.bottom_right()
+                - point(border.right + gutter.width, border.bottom + gutter.height),
         );
         let mut scroll_offset = scroll_offset.borrow_mut();
         let previous = *scroll_offset;
@@ -196,6 +198,112 @@ mod tests {
         for row in (0..22).rev() {
             check(Window::focus_prev, row, 40. * row.min(18) as f32);
         }
+    }
+
+    #[gpui::test]
+    fn tab_reveal_keeps_the_focused_row_clear_of_the_scrollbars(cx: &mut TestAppContext) {
+        let row_count = 10;
+        let (stops, [outer, _], mut cx) = open(row_count, cx, |view| {
+            div()
+                .id("outer")
+                .size(px(100.))
+                .border_5()
+                .overflow_scroll()
+                .scrollbar_width(px(10.))
+                .track_scroll(&view.outer)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children(view.stops.iter().enumerate().map(|(ix, stop)| {
+                            div()
+                                .flex_none()
+                                .h(px(40.))
+                                .track_focus(stop)
+                                .when(ix + 1 == view.stops.len(), |row| {
+                                    row.debug_selector(|| "last-row".into())
+                                })
+                        })),
+                )
+                .into_any_element()
+        });
+        for _ in 0..row_count {
+            cx.update(|window, cx| {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+        cx.update(|window, _| assert!(stops[row_count - 1].is_focused(window)));
+        assert_eq!(outer.offset().y, px(-320.));
+        draw(&mut cx);
+        let last_row = cx.debug_bounds("last-row").expect("last row is drawn");
+        assert!(last_row.bottom() <= px(85.), "{last_row:?}");
+        assert!(last_row.right() <= px(85.), "{last_row:?}");
+    }
+
+    #[gpui::test]
+    fn tab_reveal_does_not_change_for_zero_width_or_visible_overflow(cx: &mut TestAppContext) {
+        let (_, [outer, _], mut vcx) = open(10, cx, |view| {
+            div()
+                .id("outer")
+                .size(px(100.))
+                .border_5()
+                .overflow_scroll()
+                .scrollbar_width(px(0.))
+                .track_scroll(&view.outer)
+                .child(view.column([40.; 10]))
+                .into_any_element()
+        });
+        for _ in 0..10 {
+            vcx.update(|window, cx| {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+        assert_eq!(outer.offset().y, px(-310.));
+
+        let (_, [outer, _], mut vcx) = open(10, cx, |view| {
+            div()
+                .id("outer")
+                .size(px(100.))
+                .border_5()
+                .overflow_y_scroll()
+                .scrollbar_width(px(10.))
+                .track_scroll(&view.outer)
+                .child(view.column([40.; 10]))
+                .into_any_element()
+        });
+        for _ in 0..10 {
+            vcx.update(|window, cx| {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+        assert_eq!(outer.offset().y, px(-310.));
+
+        let (_, [outer, _], mut vcx) = open(10, cx, |view| {
+            div()
+                .id("outer")
+                .flex()
+                .size(px(100.))
+                .border_5()
+                .overflow_x_scroll()
+                .scrollbar_width(px(10.))
+                .track_scroll(&view.outer)
+                .children(
+                    view.stops
+                        .iter()
+                        .map(|stop| div().flex_none().w(px(40.)).h_full().track_focus(stop)),
+                )
+                .into_any_element()
+        });
+        for _ in 0..10 {
+            vcx.update(|window, cx| {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+        assert_eq!(outer.offset().x, px(-310.));
     }
 
     #[gpui::test]

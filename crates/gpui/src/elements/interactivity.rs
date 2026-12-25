@@ -2741,6 +2741,12 @@ impl Interactivity {
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
             let mut scroll_to_bottom = false;
             let handle = self.tracked_scroll_handle.as_ref();
+            // A uniform list lays out its own rows and doesn't use the scrollbar gutter.
+            let gutter = if self.uniform_scroll_max_y.is_none() {
+                window.element_scrollbar_gutter()
+            } else {
+                Size::default()
+            };
             let mut update_scroll_handle = |window: &mut Window| {
                 let Some(scroll_handle) = handle else {
                     return;
@@ -2748,16 +2754,7 @@ impl Interactivity {
                 {
                     let mut scroll_handle_state = scroll_handle.0.borrow_mut();
                     scroll_handle_state.overflow = style.overflow;
-                    // With one scrollbar, only the axis that doesn't scroll gets less room. A
-                    // uniform list lays out its own rows and doesn't keep them off the scrollbars.
-                    let has_both_scrollbars = style.overflow.x == Overflow::Scroll
-                        && style.overflow.y == Overflow::Scroll;
-                    scroll_handle_state.scrollbar_gutter =
-                        if has_both_scrollbars && self.uniform_scroll_max_y.is_none() {
-                            window.pixel_snap(style.scrollbar_width.to_pixels(window.rem_size()))
-                        } else {
-                            Pixels::ZERO
-                        };
+                    scroll_handle_state.scrollbar_gutter = gutter;
                     // Scrolling to an item needs this frame's bounds and overflow.
                     // What the handle remembers is from the last frame, and is
                     // empty the first time the element is drawn.
@@ -2774,13 +2771,13 @@ impl Interactivity {
 
             let insets = window.element_padding() + window.element_border();
             let mut insets = size(insets.left + insets.right, insets.top + insets.bottom);
-            // Taffy keeps the scrollbar gutter out of the children's space, so scrolling has to
-            // reach past it too. A uniform list lays out its own rows and doesn't use the gutter.
-            if style.overflow.x == Overflow::Scroll
-                && style.overflow.y == Overflow::Scroll
-                && self.uniform_scroll_max_y.is_none()
-            {
-                insets = insets + window.element_scrollbar_gutter();
+            // Taffy keeps the scrollbar gutter out of the children's space on each axis, so
+            // scrolling has to reach past it too. A visible overflow can't scroll programmatically.
+            if allows_programmatic_scroll(style.overflow.x) {
+                insets.width += gutter.width;
+            }
+            if allows_programmatic_scroll(style.overflow.y) {
+                insets.height += gutter.height;
             }
             // The floating point values produced by Taffy and ours often vary
             // slightly after ~5 decimal places. This can lead to cases where after
@@ -4848,8 +4845,8 @@ struct ScrollHandleState {
     bounds: Bounds<Pixels>,
     border: Edges<Pixels>,
     max_offset: Point<PrecisePixels>,
-    /// The width of the scrollbars that take room from the children.
-    scrollbar_gutter: Pixels,
+    /// How much space the scrollbars take from the children on each axis.
+    scrollbar_gutter: Size<Pixels>,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,
     active_item_hidden: bool,
@@ -5219,9 +5216,12 @@ impl ScrollHandle {
                 let mut scroll_offset = state.offset.borrow_mut();
                 let viewport = state.inner_bounds().map(PrecisePixels::from);
 
-                let gutter = PrecisePixels::from(state.scrollbar_gutter);
+                let gutter = state.scrollbar_gutter;
                 let viewport = Bounds {
-                    size: viewport.size.map(|side| side - gutter),
+                    size: size(
+                        viewport.size.width - PrecisePixels::from(gutter.width),
+                        viewport.size.height - PrecisePixels::from(gutter.height),
+                    ),
                     ..viewport
                 };
                 match active_item.strategy {
@@ -9060,18 +9060,32 @@ mod tests {
         struct Items {
             handle: ScrollHandle,
             in_column: bool,
+            overflow: Point<Overflow>,
+            scrollbar_width: f32,
         }
 
         impl Render for Items {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let in_column = self.in_column;
+                let overflow = self.overflow;
                 div()
                     .id("items")
                     .flex()
                     .when(in_column, |items| items.flex_col())
                     .size(px(100.))
-                    .overflow_scroll()
-                    .scrollbar_width(px(10.))
+                    .when(overflow.x == Overflow::Scroll, |items| {
+                        items.overflow_x_scroll()
+                    })
+                    .when(overflow.x == Overflow::Hidden, |items| {
+                        items.overflow_x_hidden()
+                    })
+                    .when(overflow.y == Overflow::Scroll, |items| {
+                        items.overflow_y_scroll()
+                    })
+                    .when(overflow.y == Overflow::Hidden, |items| {
+                        items.overflow_y_hidden()
+                    })
+                    .scrollbar_width(px(self.scrollbar_width))
                     .track_scroll(&self.handle)
                     .children((0..10).map(|_| {
                         let (width, height) = if in_column { (300., 40.) } else { (40., 300.) };
@@ -9080,21 +9094,77 @@ mod tests {
             }
         }
 
-        for in_column in [true, false] {
+        for (in_column, overflow, scrollbar_width, expected_along, expected_across) in [
+            (
+                true,
+                point(Overflow::Scroll, Overflow::Scroll),
+                10.,
+                px(-110.),
+                px(0.),
+            ),
+            (
+                false,
+                point(Overflow::Scroll, Overflow::Scroll),
+                10.,
+                px(-110.),
+                px(0.),
+            ),
+            (
+                false,
+                point(Overflow::Hidden, Overflow::Scroll),
+                10.,
+                px(-110.),
+                px(0.),
+            ),
+            (
+                true,
+                point(Overflow::Scroll, Overflow::Hidden),
+                10.,
+                px(-110.),
+                px(0.),
+            ),
+            (
+                true,
+                point(Overflow::Scroll, Overflow::Scroll),
+                0.,
+                px(-100.),
+                px(0.),
+            ),
+            (
+                true,
+                point(Overflow::Visible, Overflow::Scroll),
+                10.,
+                px(-100.),
+                px(0.),
+            ),
+            (
+                false,
+                point(Overflow::Scroll, Overflow::Visible),
+                10.,
+                px(-100.),
+                px(0.),
+            ),
+        ] {
             let handle = ScrollHandle::new();
             handle.scroll_to_item(4);
             cx.add_window_view(|_, _| Items {
                 handle: handle.clone(),
                 in_column,
+                overflow,
+                scrollbar_width,
             });
-            // The item ends at 200px, and the scrollbar leaves 90px to show it in.
+            // The item ends at 200px, and a 10px scrollbar leaves 90px to show it in.
             let offset = handle.offset();
             let (along, across) = if in_column {
                 (offset.y, offset.x)
             } else {
                 (offset.x, offset.y)
             };
-            assert_eq!((along, across), (px(-110.), px(0.)));
+            assert_eq!(
+                (along, across),
+                (expected_along, expected_across),
+                "overflow {overflow:?}, scrollbar width {scrollbar_width}"
+            );
         }
     }
 
@@ -12069,19 +12139,89 @@ mod tests {
     #[gpui::test]
     fn scroll_extent_includes_the_scrollbar_gutter(cx: &mut TestAppContext) {
         let cx = &mut cx.add_empty_window();
-        for (content, max) in [(px(200.), px(110.)), (px(90.), px(0.))] {
+        for (overflow, scrollbar_width, content, max) in [
+            (
+                point(Overflow::Scroll, Overflow::Scroll),
+                10.,
+                px(200.),
+                point(px(110.), px(110.)),
+            ),
+            (
+                point(Overflow::Scroll, Overflow::Scroll),
+                10.,
+                px(90.),
+                point(px(0.), px(0.)),
+            ),
+            (
+                point(Overflow::Hidden, Overflow::Scroll),
+                10.,
+                px(200.),
+                point(px(110.), px(100.)),
+            ),
+            (
+                point(Overflow::Hidden, Overflow::Scroll),
+                10.,
+                px(90.),
+                point(px(0.), px(0.)),
+            ),
+            (
+                point(Overflow::Scroll, Overflow::Hidden),
+                10.,
+                px(200.),
+                point(px(100.), px(110.)),
+            ),
+            (
+                point(Overflow::Scroll, Overflow::Hidden),
+                10.,
+                px(90.),
+                point(px(0.), px(0.)),
+            ),
+            (
+                point(Overflow::Scroll, Overflow::Scroll),
+                0.,
+                px(200.),
+                point(px(100.), px(100.)),
+            ),
+            (
+                point(Overflow::Visible, Overflow::Scroll),
+                10.,
+                px(200.),
+                point(px(100.), px(100.)),
+            ),
+            (
+                point(Overflow::Scroll, Overflow::Visible),
+                10.,
+                px(200.),
+                point(px(100.), px(100.)),
+            ),
+        ] {
             let handle = ScrollHandle::new();
             cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
                 let container = div()
                     .id("container")
                     .size_full()
-                    .overflow_scroll()
-                    .scrollbar_width(px(10.))
+                    .when(overflow.x == Overflow::Scroll, |container| {
+                        container.overflow_x_scroll()
+                    })
+                    .when(overflow.x == Overflow::Hidden, |container| {
+                        container.overflow_x_hidden()
+                    })
+                    .when(overflow.y == Overflow::Scroll, |container| {
+                        container.overflow_y_scroll()
+                    })
+                    .when(overflow.y == Overflow::Hidden, |container| {
+                        container.overflow_y_hidden()
+                    })
+                    .scrollbar_width(px(scrollbar_width))
                     .track_scroll(&handle)
                     .child(div().size(content).flex_none());
                 ScrollView::wrap(container, cx)
             });
-            assert_eq!(handle.max_offset(), point(max, max));
+            assert_eq!(
+                handle.max_offset(),
+                max,
+                "overflow {overflow:?}, scrollbar width {scrollbar_width}, content {content:?}"
+            );
         }
     }
 

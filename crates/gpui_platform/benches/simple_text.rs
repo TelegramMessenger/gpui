@@ -1,6 +1,14 @@
 //! Shaping of one line of code or interface text, without the caches above the text system, and
-//! whole frames of a chat that opens.
-use std::{borrow::Cow, hint::black_box};
+//! whole frames of a chat that opens. Also many lines at once, on one thread and on several.
+use std::{
+    borrow::Cow,
+    hint::black_box,
+    sync::{
+        Barrier,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
 
 use gpui::{
     BenchAppContext, Context, FontRun, IntoElement, ParentElement as _, Render, Styled as _,
@@ -40,6 +48,63 @@ fn shape_line(case: &&str, cx: &mut BenchAppContext) {
     assert!(layout().width > px(0.));
     cx.bench_iter(|_| {
         black_box(layout());
+    });
+}
+
+/// The same 256 lines on one thread, or split evenly between several.
+#[gpui::bench(inputs = [1, 4], input_name = "threads", group = "SimpleText")]
+fn shape_lines(threads: &usize, cx: &mut BenchAppContext) {
+    let texts = [
+        "The quick brown fox jumps over the lazy dog and then goes home to sleep",
+        "Съешь ещё этих мягких французских булок да выпей же чаю, пожалуйста",
+        "See you at 東京駅 around six, the train leaves at 18:24 🎉",
+        "Let me know when you arrive 👍🏽",
+    ];
+    let lines: Vec<_> = (0..256)
+        .map(|ix| format!("{ix} {}", texts[ix % texts.len()]))
+        .collect();
+    let system = gpui_platform::current_text_system();
+    let plex = include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+    system.add_fonts(vec![Cow::Borrowed(plex)]).unwrap();
+    let font_id = system.font_id(&font("IBM Plex Sans")).unwrap();
+    let layout = |text: &String| {
+        let runs = [FontRun {
+            font_id,
+            len: text.len(),
+        }];
+        system.layout_line(text, px(16.), &runs)
+    };
+    assert!(lines.iter().all(|line| layout(line).width > px(0.)));
+    let layout = &layout;
+    let threads = *threads;
+    let ready = Barrier::new(threads + 1);
+    let start = Barrier::new(threads + 1);
+    let done = Barrier::new(threads + 1);
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for chunk in lines.chunks(lines.len() / threads) {
+            let (ready, start, done, stop) = (&ready, &start, &done, &stop);
+            scope.spawn(move || {
+                ready.wait();
+                loop {
+                    start.wait();
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    for line in chunk {
+                        black_box(layout(line));
+                    }
+                    done.wait();
+                }
+            });
+        }
+        ready.wait();
+        cx.bench_iter(|_| {
+            start.wait();
+            done.wait();
+        });
+        stop.store(true, Ordering::Release);
+        start.wait();
     });
 }
 
@@ -98,5 +163,5 @@ fn open_chat(case: &&str, cx: &mut BenchAppContext) {
     });
 }
 
-gpui::bench_group!(benches, shape_line, open_chat);
+gpui::bench_group!(benches, shape_line, shape_lines, open_chat);
 gpui::bench_main!(benches);
