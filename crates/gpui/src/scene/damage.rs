@@ -400,15 +400,7 @@ fn painted_in_order(scene: &Scene, batches: &[PrimitiveBatch]) -> Vec<Painted> {
             }
             PrimitiveBatch::PolychromeSprites { range, .. } => {
                 let sprites = scene.polychrome_sprites[range.clone()].iter();
-                painted.extend(sprites.map(|sprite| {
-                    unmeasured(key(
-                        6,
-                        &PolychromeSprite {
-                            order: 0,
-                            ..*sprite
-                        },
-                    ))
-                }));
+                painted.extend(sprites.map(|sprite| unmeasured(polychrome_sprite_key(sprite))));
             }
             PrimitiveBatch::Customs(range) => {
                 let effects = scene.customs[range.clone()]
@@ -555,6 +547,37 @@ fn quad_key(quad: &Quad) -> u64 {
             border_widths.right.0,
             border_widths.bottom.0,
             border_widths.left.0,
+        ])
+        .0
+}
+
+fn polychrome_sprite_key(sprite: &PolychromeSprite) -> u64 {
+    let PolychromeSprite {
+        order: _,
+        corner_curve,
+        pad,
+        tile,
+        grayscale,
+        opacity,
+        bounds,
+        content_mask,
+        corner_radii,
+    } = sprite;
+    Key::new(6)
+        .tile(tile)
+        .bounds(bounds)
+        .bounds(&content_mask.bounds)
+        .floats([
+            corner_radii.top_left.0,
+            corner_radii.top_right.0,
+            corner_radii.bottom_right.0,
+            corner_radii.bottom_left.0,
+        ])
+        .fields([
+            *corner_curve as u32,
+            u32::from(*pad),
+            grayscale.0,
+            opacity.to_bits(),
         ])
         .0
 }
@@ -1548,6 +1571,50 @@ mod tests {
                 |sprite| sprite.transformation.translation[1] += 0.5,
             ]
         };
+    }
+
+    #[test]
+    fn picture_keys_depend_on_all_that_is_drawn() {
+        let picture = PolychromeSprite {
+            order: 0,
+            corner_curve: Default::default(),
+            pad: 0,
+            tile: sprite_tile(crate::AtlasTextureKind::Polychrome),
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds: quad(3., 5.).bounds,
+            content_mask: quad(3., 5.).content_mask,
+            corner_radii: Default::default(),
+        };
+        assert_eq!(
+            polychrome_sprite_key(&picture),
+            polychrome_sprite_key(&PolychromeSprite {
+                order: 7,
+                ..picture
+            })
+        );
+        assert_distinct(
+            picture,
+            polychrome_sprite_key,
+            &[
+                |s| s.corner_curve = crate::CornerCurve::Continuous,
+                |s| s.pad = 1,
+                |s| s.grayscale = true.into(),
+                |s| s.opacity = 0.5,
+                |s| s.tile.texture_id.index += 1,
+                |s| s.tile.tile_id.0 += 1,
+                |s| s.tile.padding += 1,
+                |s| s.tile.bounds.origin.x.0 += 1,
+                |s| s.bounds.origin.x.0 += 1.,
+                |s| s.bounds.size.height.0 += 1.,
+                |s| s.content_mask.bounds.origin.y.0 += 1.,
+                |s| s.content_mask.bounds.size.width.0 += 1.,
+                |s| s.corner_radii.top_left.0 = 1.,
+                |s| s.corner_radii.top_right.0 = 1.,
+                |s| s.corner_radii.bottom_left.0 = 1.,
+                |s| s.corner_radii.bottom_right.0 = 1.,
+            ],
+        );
     }
 
     #[test]
