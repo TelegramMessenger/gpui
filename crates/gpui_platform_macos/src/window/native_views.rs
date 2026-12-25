@@ -815,19 +815,41 @@ fn hit_test_native_view(
     id.filter(|id| window_state.lock().native_views.shown(*id).is_some())
 }
 
-/// Lets mouse events that GPUI routes to a native view fall through to it.
+fn point_outside_input_region(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    position_in_window: impl FnOnce() -> Option<NSPoint>,
+) -> bool {
+    let Some(lock) = window_state.try_lock() else {
+        return false;
+    };
+    if !lock.input_region.is_restricted() {
+        return false;
+    }
+    if lock.input_region.is_empty() {
+        return true;
+    }
+    let Some(position_in_window) = position_in_window() else {
+        return false;
+    };
+    let position = convert_mouse_position(position_in_window, lock.content_size().height);
+    !lock.input_region.contains(position)
+}
+
+/// Lets mouse events that GPUI routes to a native view fall through to it, and
+/// filters hits outside the window's input region.
 extern "C" fn hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObject {
     // SAFETY: `this` is the live GPUI view, whose state outlives it.
     unsafe {
         // AppKit can ask while the view is being torn down, after its state
         // has gone and it has left its superview.
+        let position_in_window = || {
+            let superview: *mut AnyObject = msg_send![this, superview];
+            let superview = superview.as_ref()?;
+            Some(msg_send![superview, convertPoint: point, toView: ptr::null::<AnyObject>()])
+        };
         if let Some(window_state) = window_state_if_set(this)
-            && hit_test_native_view(&window_state, || {
-                let superview: *mut AnyObject = msg_send![this, superview];
-                let superview = superview.as_ref()?;
-                Some(msg_send![superview, convertPoint: point, toView: ptr::null::<AnyObject>()])
-            })
-            .is_some()
+            && (point_outside_input_region(&window_state, position_in_window)
+                || hit_test_native_view(&window_state, position_in_window).is_some())
         {
             return ptr::null_mut();
         }

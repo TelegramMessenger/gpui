@@ -1017,6 +1017,84 @@ pub enum Decorations {
     },
 }
 
+/// The area of a window that receives pointer and touch input.
+///
+/// Platforms that install a native input shape use [`Self::scaled_bounds`] so adjacent
+/// rectangles meet at the same pixel edge; platforms that filter hits in their own
+/// hit-test callback use [`Self::is_empty`], [`Self::contains`], and
+/// [`Self::contains_device_point`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InputRegion {
+    rects: Option<Vec<Bounds<Pixels>>>,
+}
+
+impl InputRegion {
+    /// Converts a [`PlatformWindow::set_input_region`] argument into a stored region.
+    ///
+    /// `None` accepts input across the whole window. `Some(rects)` restricts input to the
+    /// non-empty rectangles in `rects`; when none remain, [`Self::is_empty`] is true.
+    pub fn from_bounds(region: Option<&[Bounds<Pixels>]>) -> Self {
+        Self {
+            rects: region.map(|rects| {
+                rects
+                    .iter()
+                    .copied()
+                    .filter(|rect| !rect.is_empty())
+                    .collect()
+            }),
+        }
+    }
+
+    /// Whether no part of the window accepts pointer or touch input.
+    pub fn is_empty(&self) -> bool {
+        self.rects.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    /// Whether input is restricted to a list of rectangles rather than the whole window.
+    pub fn is_restricted(&self) -> bool {
+        self.rects.is_some()
+    }
+
+    /// Whether `point`, in window coordinates, lies inside the input region.
+    pub fn contains(&self, point: Point<Pixels>) -> bool {
+        match &self.rects {
+            None => true,
+            Some(rects) => rects.iter().any(|rect| rect.contains(&point)),
+        }
+    }
+
+    /// Scales and rounds `rect` by `scale` at both corners so adjacent rectangles
+    /// share an edge without leaving a one-pixel gap.
+    pub fn rounded_bounds(rect: Bounds<Pixels>, scale: f32) -> Bounds<DevicePixels> {
+        let edge = |value: Pixels| (f32::from(value) * scale).round();
+        Bounds::from_corners(rect.origin.map(edge), rect.bottom_right().map(edge))
+            .map(|value| DevicePixels(value as i32))
+    }
+
+    /// Whether `point`, in client device pixels at `scale`, lies inside the input region.
+    pub fn contains_device_point(&self, point: Point<DevicePixels>, scale: f32) -> bool {
+        match &self.rects {
+            None => true,
+            Some(rects) => rects.iter().any(|rect| {
+                let device = Self::rounded_bounds(*rect, scale);
+                !device.is_empty() && device.contains(&point)
+            }),
+        }
+    }
+
+    /// Returns the non-empty device-pixel rectangles for `scale`, or `None` when the
+    /// whole window receives input.
+    pub fn scaled_bounds(&self, scale: f32) -> Option<Vec<Bounds<DevicePixels>>> {
+        self.rects.as_ref().map(|rects| {
+            rects
+                .iter()
+                .map(|rect| Self::rounded_bounds(*rect, scale))
+                .filter(|rect| !rect.is_empty())
+                .collect()
+        })
+    }
+}
+
 /// What window controls this platform supports
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct WindowControls {
@@ -5081,6 +5159,77 @@ mod tests {
             [Some("a2"), Some("b"), Some("c2"), Some("d")]
         );
         assert!(list.free_list.is_empty());
+    }
+
+    #[test]
+    fn input_region_distinguishes_unrestricted_empty_and_rect_sets() {
+        let all = InputRegion::from_bounds(None);
+        assert!(!all.is_restricted());
+        assert!(!all.is_empty());
+        assert!(all.contains(point(px(0.), px(0.))));
+        assert!(all.contains_device_point(point(DevicePixels(0), DevicePixels(0)), 1.5));
+        assert_eq!(all.scaled_bounds(1.0), None);
+
+        let empty = InputRegion::from_bounds(Some(&[]));
+        assert!(empty.is_restricted());
+        assert!(empty.is_empty());
+        assert!(!empty.contains(point(px(0.), px(0.))));
+        assert!(!empty.contains_device_point(point(DevicePixels(0), DevicePixels(0)), 1.0));
+        assert_eq!(empty.scaled_bounds(1.0), Some(vec![]));
+
+        let only_degenerate = InputRegion::from_bounds(Some(&[
+            Bounds::new(point(px(10.), px(10.)), size(px(0.), px(20.))),
+            Bounds::new(point(px(10.), px(10.)), size(px(20.), px(-5.))),
+        ]));
+        assert!(only_degenerate.is_restricted());
+        assert!(only_degenerate.is_empty());
+        assert_eq!(only_degenerate.scaled_bounds(1.5), Some(vec![]));
+
+        let rect = Bounds::new(point(px(10.), px(20.)), size(px(30.), px(40.)));
+        let restricted = InputRegion::from_bounds(Some(&[rect]));
+        assert!(restricted.is_restricted());
+        assert!(!restricted.is_empty());
+        assert!(restricted.contains(point(px(10.), px(20.))));
+        assert!(restricted.contains(point(px(39.5), px(59.5))));
+        assert!(!restricted.contains(point(px(40.), px(20.))));
+        assert!(!restricted.contains(point(px(10.), px(60.))));
+        assert!(restricted.contains_device_point(point(DevicePixels(15), DevicePixels(30)), 1.5));
+        assert!(!restricted.contains_device_point(point(DevicePixels(14), DevicePixels(30)), 1.5));
+        assert!(restricted.contains_device_point(point(DevicePixels(59), DevicePixels(89)), 1.5));
+        assert!(!restricted.contains_device_point(point(DevicePixels(60), DevicePixels(30)), 1.5));
+    }
+
+    #[test]
+    fn adjacent_input_rectangles_share_their_device_edges() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            for start in [0.5, 1., 2., -6.] {
+                let rect = |x, y| {
+                    InputRegion::rounded_bounds(
+                        Bounds::new(point(px(x), px(y)), size(px(5.5), px(5.5))),
+                        scale,
+                    )
+                };
+                let left = rect(start, start);
+                let right = rect(start + 5.5, start);
+                let below = rect(start, start + 5.5);
+                assert_eq!(
+                    left.right(),
+                    right.left(),
+                    "horizontal gap at scale {scale}"
+                );
+                assert_eq!(left.bottom(), below.top(), "vertical gap at scale {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_input_rectangles_stay_empty_at_fractional_scales() {
+        for scale in [1.25, 1.5] {
+            for (width, height) in [(0., 8.), (8., 0.), (-1., 8.), (8., -1.)] {
+                let rect = Bounds::new(point(px(-1.), px(5.)), size(px(width), px(height)));
+                assert!(InputRegion::rounded_bounds(rect, scale).is_empty());
+            }
+        }
     }
 }
 

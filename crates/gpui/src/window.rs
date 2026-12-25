@@ -4015,7 +4015,7 @@ impl Window {
 
     /// Sets the window's input region, the area that receives pointer
     /// and touch input. Events outside it pass through to whatever is below the window.
-    /// Supported on Wayland and X11 with the SHAPE input extension.
+    /// Supported on macOS, Windows, Wayland, and X11 with the SHAPE input extension.
     ///
     /// - `Some(rects)` restricts input to the union of `rects`, in window coordinates.
     /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input.

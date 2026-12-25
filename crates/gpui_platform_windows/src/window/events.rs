@@ -1492,13 +1492,35 @@ impl WindowsWindowInner {
             .detach();
     }
 
-    fn hit_test(&self, handle: HWND, screen: POINT) -> Option<isize> {
-        if self.state.is_fullscreen() {
-            return None;
+    fn point_in_input_region(&self, handle: HWND, screen: POINT) -> bool {
+        let region = self.state.input_region.borrow();
+        if !region.is_restricted() {
+            return true;
         }
+        if region.is_empty() {
+            return false;
+        }
+        let mut client = screen;
+        // SAFETY: `handle` is this thread's live window and `client` is valid stack storage.
+        if !unsafe { ScreenToClient(handle, &mut client) }.as_bool() {
+            return true;
+        }
+        region.contains_device_point(
+            point(DevicePixels(client.x), DevicePixels(client.y)),
+            self.state.scale_factor.get(),
+        )
+    }
+
+    fn hit_test(&self, handle: HWND, screen: POINT) -> Option<isize> {
         // Closing a window unregisters it before its queued HWND destruction runs.
         // Calling the GPUI hit-test callback after that logs "window not found".
         if !self.is_registered() {
+            return None;
+        }
+        if !self.point_in_input_region(handle, screen) {
+            return Some(HTTRANSPARENT as isize);
+        }
+        if self.state.is_fullscreen() {
             return None;
         }
 

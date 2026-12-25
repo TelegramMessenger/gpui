@@ -13,12 +13,12 @@ use crate::linux::{
 };
 use gpui::{
     AnyWindowHandle, BackdropEffect, Bounds, Decorations, DevicePixels, DisplayId, EffectBuild,
-    EffectState, ExternalDragPayload, FileDropEvent, ForegroundExecutor, GpuSpecs, Modifiers,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size,
-    Task, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowCallbacks,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    EffectState, ExternalDragPayload, FileDropEvent, ForegroundExecutor, GpuSpecs, InputRegion,
+    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
+    ScaledPixels, Scene, Size, Task, Tiling, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowCallbacks, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig};
 
@@ -155,13 +155,6 @@ fn configure_bounds(
 fn min_size_hint(min_size: Size<Pixels>, scale_factor: f32) -> (i32, i32) {
     let min_size = min_size.to_device_pixels(scale_factor);
     (min_size.width.0, min_size.height.0)
-}
-
-fn input_region_bounds(rect: Bounds<Pixels>, scale: f32) -> Bounds<DevicePixels> {
-    // Rounding the size separately can leave a gap between adjacent input rectangles.
-    let edge = |value: Pixels| (f32::from(value) * scale).round();
-    Bounds::from_corners(rect.origin.map(edge), rect.bottom_right().map(edge))
-        .map(|value| DevicePixels(value as i32))
 }
 
 fn resize_edge_to_moveresize(edge: ResizeEdge) -> u32 {
@@ -572,7 +565,7 @@ pub(crate) struct X11WindowState {
     last_insets: [u32; 4],
     min_size: Option<Size<Pixels>>,
     /// The region set by the app, and the scale factor it was sent to the server with.
-    input_region: Option<(Vec<Bounds<Pixels>>, f32)>,
+    input_region: Option<(InputRegion, f32)>,
     /// What `_KDE_NET_WM_BLUR_BEHIND_REGION` holds, or `None` without the property.
     blur_region: Option<Vec<u32>>,
     a11y: LinuxA11yAdapter,
@@ -1571,6 +1564,55 @@ impl X11Window {
 
         xcb_flush(&self.0.xcb);
         Ok(())
+    }
+
+    fn apply_input_region(&self, region: InputRegion, scale_factor: f32) {
+        let scaled = region.scaled_bounds(scale_factor);
+        self.0.state.borrow_mut().input_region =
+            region.is_restricted().then_some((region, scale_factor));
+        let xcb = self.0.xcb.as_ref();
+        let window = self.0.x_window;
+        let request = match scaled {
+            None => shape::mask(
+                xcb,
+                shape::SO::SET,
+                shape::SK::INPUT,
+                window,
+                0,
+                0,
+                x11rb::NONE,
+            ),
+            Some(bounds) => {
+                let rectangles = bounds
+                    .into_iter()
+                    .map(|rect| {
+                        Ok(xproto::Rectangle {
+                            x: rect.origin.x.0.try_into()?,
+                            y: rect.origin.y.0.try_into()?,
+                            width: rect.size.width.0.try_into()?,
+                            height: rect.size.height.0.try_into()?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, std::num::TryFromIntError>>();
+                let Some(rectangles) = rectangles
+                    .context("input region exceeds X11 coordinate limits")
+                    .log_err()
+                else {
+                    return;
+                };
+                shape::rectangles(
+                    xcb,
+                    shape::SO::SET,
+                    shape::SK::INPUT,
+                    xproto::ClipOrdering::UNSORTED,
+                    window,
+                    0,
+                    0,
+                    &rectangles,
+                )
+            }
+        };
+        check_reply(|| "X11 setting the window input shape failed", request).log_err();
     }
 }
 
@@ -2981,7 +3023,7 @@ impl PlatformWindow for X11Window {
             .input_region
             .take_if(|(_, sent_with)| *sent_with != scale_factor);
         if let Some((region, _)) = outdated_region {
-            self.set_input_region(Some(&region));
+            self.apply_input_region(region, scale_factor);
         }
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;
@@ -3133,54 +3175,7 @@ impl PlatformWindow for X11Window {
 
     fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
         let scale_factor = self.scale_factor();
-        self.0.state.borrow_mut().input_region =
-            region.map(|region| (region.to_vec(), scale_factor));
-        let xcb = self.0.xcb.as_ref();
-        let window = self.0.x_window;
-        let request = match region {
-            None => shape::mask(
-                xcb,
-                shape::SO::SET,
-                shape::SK::INPUT,
-                window,
-                0,
-                0,
-                x11rb::NONE,
-            ),
-            Some(bounds) => {
-                let scale = self.scale_factor();
-                let rectangles = bounds
-                    .iter()
-                    .map(|rect| input_region_bounds(*rect, scale))
-                    .filter(|rect| !rect.is_empty())
-                    .map(|rect| {
-                        Ok(xproto::Rectangle {
-                            x: rect.origin.x.0.try_into()?,
-                            y: rect.origin.y.0.try_into()?,
-                            width: rect.size.width.0.try_into()?,
-                            height: rect.size.height.0.try_into()?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, std::num::TryFromIntError>>();
-                let Some(rectangles) = rectangles
-                    .context("input region exceeds X11 coordinate limits")
-                    .log_err()
-                else {
-                    return;
-                };
-                shape::rectangles(
-                    xcb,
-                    shape::SO::SET,
-                    shape::SK::INPUT,
-                    xproto::ClipOrdering::UNSORTED,
-                    window,
-                    0,
-                    0,
-                    &rectangles,
-                )
-            }
-        };
-        check_reply(|| "X11 setting the window input shape failed", request).log_err();
+        self.apply_input_region(InputRegion::from_bounds(region), scale_factor);
     }
 
     fn set_client_inset(&self, inset: Pixels) {
@@ -3867,43 +3862,6 @@ mod tests {
         assert_eq!(min_size_hint(min_size, 1.), (400, 300));
         assert_eq!(min_size_hint(min_size, 1.5), (600, 450));
         assert_eq!(min_size_hint(min_size, 2.), (800, 600));
-    }
-
-    #[test]
-    fn adjacent_input_rectangles_share_their_device_edges() {
-        for scale in [1., 1.25, 1.5, 2.] {
-            for start in [1., 2., -6.] {
-                let rect = |x, y| {
-                    input_region_bounds(
-                        Bounds::new(point(px(x), px(y)), size(px(5.), px(5.))),
-                        scale,
-                    )
-                };
-                let first = rect(start, start);
-                let next_column = rect(start + 5., start);
-                let next_row = rect(start, start + 5.);
-                assert_eq!(
-                    first.right(),
-                    next_column.left(),
-                    "x at {start}, scale {scale}"
-                );
-                assert_eq!(
-                    first.bottom(),
-                    next_row.top(),
-                    "y at {start}, scale {scale}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn empty_input_rectangles_stay_empty_at_fractional_scales() {
-        for scale in [1.25, 1.5] {
-            for (width, height) in [(0., 8.), (8., 0.), (-1., 8.), (8., -1.)] {
-                let rect = Bounds::new(point(px(-1.), px(5.)), size(px(width), px(height)));
-                assert!(input_region_bounds(rect, scale).is_empty());
-            }
-        }
     }
 
     #[test]

@@ -223,6 +223,8 @@ struct WindowsWindowState {
     hwnd: HWND,
     a11y: A11yState,
     mouse_position: Cell<Point<Pixels>>,
+    input_region: RefCell<InputRegion>,
+    added_layered_for_input_region: Cell<bool>,
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
     pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
@@ -336,6 +338,8 @@ impl WindowsWindowState {
             direct_manipulation,
             a11y: A11yState::default(),
             mouse_position: Cell::new(Point::default()),
+            input_region: RefCell::default(),
+            added_layered_for_input_region: Cell::new(false),
             pending_external_drag: RefCell::new(None),
         })
     }
@@ -862,6 +866,45 @@ impl WindowsWindowInner {
             return None;
         }
         self.resources.registry.blocking_dialog(self.hwnd)
+    }
+
+    pub(crate) fn apply_click_through(&self, click_through: bool) {
+        let current = WINDOW_EX_STYLE(get_window_long(self.hwnd, GWL_EXSTYLE) as u32);
+        let mut desired = current;
+        let mut configure_layered_alpha = false;
+        if click_through {
+            desired |= WS_EX_TRANSPARENT;
+            if !current.contains(WS_EX_LAYERED) {
+                desired |= WS_EX_LAYERED;
+                self.state.added_layered_for_input_region.set(true);
+                configure_layered_alpha = !current.contains(WS_EX_NOREDIRECTIONBITMAP);
+            }
+        } else {
+            desired &= !WS_EX_TRANSPARENT;
+            if self.state.added_layered_for_input_region.replace(false) {
+                desired &= !WS_EX_LAYERED;
+            }
+        }
+        if desired == current {
+            return;
+        }
+        // SAFETY: `self.hwnd` is a live window owned by this UI thread.
+        unsafe {
+            set_window_long(self.hwnd, GWL_EXSTYLE, desired.0 as isize);
+            if configure_layered_alpha {
+                SetLayeredWindowAttributes(self.hwnd, COLORREF(0), u8::MAX, LWA_ALPHA).log_err();
+            }
+            SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+            .log_err();
+        }
     }
 
     pub(crate) fn activate(self: &Rc<Self>, activation: Activation) {
@@ -1595,6 +1638,16 @@ impl PlatformWindow for WindowsWindow {
 
     fn is_fullscreen(&self) -> bool {
         self.state.is_fullscreen()
+    }
+
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        if self.destroyed.get() {
+            return;
+        }
+        let region = InputRegion::from_bounds(region);
+        let click_through = region.is_empty();
+        *self.state.input_region.borrow_mut() = region;
+        self.inner.apply_click_through(click_through);
     }
 
     fn callbacks(&self) -> Rc<WindowCallbacks> {
@@ -5109,6 +5162,158 @@ pub(crate) mod tests {
             hits[1]
         );
         Ok(())
+    }
+
+    #[test]
+    fn input_region_empty_makes_window_click_through_and_resets() -> anyhow::Result<()> {
+        use gpui::{AppContext, Bounds, Empty, WindowBounds, WindowOptions, point, px, size};
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT},
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{
+                GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, SW_SHOWNA, SendMessageW, ShowWindow,
+                WINDOW_EX_STYLE, WM_NCHITTEST, WS_EX_TRANSPARENT, WindowFromPoint,
+            },
+        };
+
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform,
+            WindowBounds::Windowed,
+            None,
+            async |cx, _, _| -> anyhow::Result<()> {
+                let bounds = WindowBounds::Windowed(Bounds::new(
+                    point(px(120.), px(120.)),
+                    size(px(240.), px(180.)),
+                ));
+                let options = || WindowOptions {
+                    window_bounds: Some(bounds),
+                    show: false,
+                    ..Default::default()
+                };
+                let bottom = cx.open_window(options(), |_, cx| cx.new(|_| Empty)).await?;
+                let top = cx.open_window(options(), |_, cx| cx.new(|_| Empty)).await?;
+                let bottom_hwnd = bottom.update(cx, |_, window, _| window_hwnd(window))?;
+                let top_hwnd = top.update(cx, |_, window, _| window_hwnd(window))?;
+
+                let ex_style =
+                    |hwnd| WINDOW_EX_STYLE(super::get_window_long(hwnd, GWL_EXSTYLE) as u32);
+                let pack = |p: POINT| LPARAM((p.x as u16 as u32 | (p.y as u32) << 16) as isize);
+
+                // SAFETY: Both HWNDs belong to this test thread on the private desktop.
+                let center = unsafe {
+                    let _ = ShowWindow(bottom_hwnd, SW_SHOWNA);
+                    let _ = ShowWindow(top_hwnd, SW_SHOWNA);
+                    let mut center = POINT { x: 60, y: 60 };
+                    anyhow::ensure!(ClientToScreen(top_hwnd, &mut center).as_bool());
+                    center
+                };
+                let initial_style = ex_style(top_hwnd);
+                anyhow::ensure!(!initial_style.contains(WS_EX_TRANSPARENT));
+                // SAFETY: `top_hwnd` is live on this thread.
+                unsafe {
+                    anyhow::ensure!(
+                        SendMessageW(top_hwnd, WM_NCHITTEST, None, Some(pack(center))).0
+                            == HTCLIENT as isize
+                    );
+                    anyhow::ensure!(WindowFromPoint(center) == top_hwnd);
+                }
+
+                top.update(cx, |_, window, _| window.set_input_region(Some(&[])))?;
+                anyhow::ensure!(ex_style(top_hwnd).contains(WS_EX_TRANSPARENT));
+                // SAFETY: Both HWNDs are live on this thread.
+                unsafe {
+                    anyhow::ensure!(
+                        SendMessageW(top_hwnd, WM_NCHITTEST, None, Some(pack(center))).0
+                            == HTTRANSPARENT as isize
+                    );
+                    anyhow::ensure!(WindowFromPoint(center) == bottom_hwnd);
+                }
+
+                top.update(cx, |_, window, _| window.set_input_region(None))?;
+                anyhow::ensure!(ex_style(top_hwnd) == initial_style);
+                // SAFETY: `top_hwnd` is live on this thread.
+                unsafe {
+                    anyhow::ensure!(
+                        SendMessageW(top_hwnd, WM_NCHITTEST, None, Some(pack(center))).0
+                            == HTCLIENT as isize
+                    );
+                    anyhow::ensure!(WindowFromPoint(center) == top_hwnd);
+                }
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn input_region_rects_filter_hit_testing() -> anyhow::Result<()> {
+        use gpui::{AppContext, Bounds, Empty, WindowBounds, WindowOptions, point, px, size};
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT},
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{
+                GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, SendMessageW, WINDOW_EX_STYLE, WM_NCHITTEST,
+                WS_EX_TRANSPARENT,
+            },
+        };
+
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform,
+            WindowBounds::Windowed,
+            None,
+            async |cx, _, _| -> anyhow::Result<()> {
+                let handle = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                point(px(100.), px(100.)),
+                                size(px(240.), px(180.)),
+                            ))),
+                            show: false,
+                            ..Default::default()
+                        },
+                        |_, cx| cx.new(|_| Empty),
+                    )
+                    .await?;
+                let (hwnd, scale) = handle.update(cx, |_, window, _| {
+                    (window_hwnd(window), window.scale_factor())
+                })?;
+                let hit = |logical_x: f32, logical_y: f32| -> anyhow::Result<isize> {
+                    let mut p = POINT {
+                        x: (logical_x * scale).round() as i32,
+                        y: (logical_y * scale).round() as i32,
+                    };
+                    // SAFETY: `hwnd` is live on this thread and `p` is valid stack storage.
+                    unsafe {
+                        anyhow::ensure!(ClientToScreen(hwnd, &mut p).as_bool());
+                        let lparam = LPARAM((p.x as u16 as u32 | (p.y as u32) << 16) as isize);
+                        Ok(SendMessageW(hwnd, WM_NCHITTEST, None, Some(lparam)).0)
+                    }
+                };
+                let ex_style = || WINDOW_EX_STYLE(super::get_window_long(hwnd, GWL_EXSTYLE) as u32);
+
+                let rect = Bounds::new(point(px(20.), px(15.)), size(px(60.), px(40.)));
+                handle.update(cx, |_, window, _| window.set_input_region(Some(&[rect])))?;
+                anyhow::ensure!(!ex_style().contains(WS_EX_TRANSPARENT));
+                anyhow::ensure!(hit(20., 15.)? == HTCLIENT as isize);
+                anyhow::ensure!(hit(50., 35.)? == HTCLIENT as isize);
+                anyhow::ensure!(hit(10., 10.)? == HTTRANSPARENT as isize);
+                anyhow::ensure!(hit(80., 35.)? == HTTRANSPARENT as isize);
+
+                let degenerate = Bounds::new(point(px(20.), px(15.)), size(px(0.), px(40.)));
+                handle.update(cx, |_, window, _| {
+                    window.set_input_region(Some(&[degenerate]))
+                })?;
+                anyhow::ensure!(ex_style().contains(WS_EX_TRANSPARENT));
+                anyhow::ensure!(hit(20., 15.)? == HTTRANSPARENT as isize);
+
+                handle.update(cx, |_, window, _| window.set_input_region(None))?;
+                anyhow::ensure!(!ex_style().contains(WS_EX_TRANSPARENT));
+                anyhow::ensure!(hit(10., 10.)? == HTCLIENT as isize);
+                Ok(())
+            },
+        )?
     }
 
     #[test]

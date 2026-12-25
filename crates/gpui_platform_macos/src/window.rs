@@ -12,10 +12,10 @@ use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId,
     ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
-    KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, SharedString, Size, SystemWindowTab, Task, WindowAppearance,
+    InputRegion, KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent,
+    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, Task, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowKind, WindowParams,
     WindowVisibility, point, px, size,
 };
@@ -721,6 +721,7 @@ struct MacWindowState {
     last_visibility: Option<WindowVisibility>,
     input_handler: Option<PlatformInputHandler>,
     input_handler_generation: u64,
+    input_region: InputRegion,
     last_key_equivalent: Option<KeyDownEvent>,
     // Whether the input context has yet to see the "key down" of `last_key_equivalent`.
     key_equivalent_skipped_input_context: bool,
@@ -1270,6 +1271,7 @@ impl MacWindow {
                     last_visibility: None,
                     input_handler: None,
                     input_handler_generation: 0,
+                    input_region: InputRegion::default(),
                     last_key_equivalent: None,
                     key_equivalent_skipped_input_context: false,
                     last_left_mouse_down_event: None,
@@ -2167,6 +2169,19 @@ impl PlatformWindow for MacWindow {
     }
 
     fn set_app_id(&mut self, _app_id: &str) {}
+
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        let mut this = self.0.lock();
+        this.input_region = InputRegion::from_bounds(region);
+        if this.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let ignores = this.input_region.is_empty();
+        // SAFETY: `native_window` is a live `NSWindow` on the main thread.
+        unsafe {
+            let _: () = msg_send![this.native_window, setIgnoresMouseEvents: ignores.to_objc()];
+        }
+    }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         let mut this = self.0.as_ref().lock();
