@@ -8143,6 +8143,53 @@ impl Window {
         id
     }
 
+    /// Like [`Self::request_keyed_measure`], with default layout style (`Style::default()`),
+    /// a classified reuse check, and a fast hash of `K` for O(1) lookup when unnamed elements
+    /// shift or scroll within a layout scope.
+    pub(crate) fn request_default_hashed_measure<K, F>(
+        &mut self,
+        key: K,
+        reuse: fn(&mut K, &mut K) -> crate::taffy::MeasureReuse,
+        hash_key: fn(&K) -> u64,
+        measure: F,
+    ) -> LayoutId
+    where
+        K: 'static,
+        F: FnMut(
+                &K,
+                Size<Option<Pixels>>,
+                Size<AvailableSpace>,
+                bool,
+                &mut Window,
+                &mut App,
+            ) -> LeafMeasurement
+            + 'static,
+    {
+        self.invalidator.debug_assert_prepaint();
+
+        let rem_size = self.rem_size();
+        let scale_factor = self.scale_factor();
+        let scope = self
+            .element_id_stack
+            .hash()
+            .mix_depth(self.rendered_frame.records.depth());
+        let layout_engine = self.layout_engine.as_mut().unwrap();
+        let scopes_before = layout_engine.requested_scope_count();
+        let id = layout_engine.request_default_hashed_measure(
+            scope,
+            rem_size,
+            scale_factor,
+            key,
+            reuse,
+            hash_key,
+            measure,
+        );
+        if layout_engine.requested_scope_count() > scopes_before {
+            self.rendered_frame.records.push_layout_scope(scope);
+        }
+        id
+    }
+
     pub(crate) fn with_layout_measure_key_mut<K, F, R>(
         &mut self,
         id: LayoutId,
