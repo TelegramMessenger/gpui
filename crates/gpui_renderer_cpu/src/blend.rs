@@ -189,6 +189,21 @@ impl Layers {
         self.keep.push([layer.keep; 4]);
     }
 
+    /// Replaces the layers by `color`, each as strong as `strengths` say, where `u16::MAX` is the
+    /// full color. They look the same as with [`blend_mask`].
+    pub(crate) fn replace(&mut self, color: Color, strengths: &[u16]) {
+        let (channels, alpha) = (channels(color), weight(color[3]));
+        self.source.clear();
+        self.keep.clear();
+        for strength in strengths {
+            let weight = upper_half(*strength, alpha);
+            self.push(Layer {
+                source: channels.map(|channel| upper_half(channel, weight) + ROUND),
+                keep: FULL - weight,
+            });
+        }
+    }
+
     /// Blends the layers from the one at `first` on over a row.
     pub(crate) fn blend(&self, row: &mut [u32], first: usize) {
         blend_row(row, &self.source[first..], &self.keep[first..]);
@@ -456,6 +471,27 @@ mod tests {
             blend_mask(&mut masked, color, &vec![weight(0.5); length]);
             assert_eq!(washed, masked);
             assert_blended(before, &washed, color, 0.5);
+        }
+    }
+
+    #[test]
+    fn layers_of_a_color_look_like_a_mask() {
+        let before = pixels();
+        let mut layers = Layers::default();
+        for strength in (0..=u16::MAX).step_by(51) {
+            // The last block is not always full.
+            let length = before.len() - usize::from(strength) % 4;
+            for color in [[0.0, 1.0, 0.7371, 1.0], [0.2, 0.4, 0.6, 0.35]] {
+                let [mut masked, mut layered] = [before; 2];
+                let weight = upper_half(strength, weight(color[3]));
+                blend_mask(&mut masked[..length], color, &[weight; 256][..length]);
+                layers.replace(color, &[strength; 256][..length]);
+                layers.blend(&mut layered[..length], 0);
+                assert!(
+                    layered == masked,
+                    "strength {strength} of {color:?} differs"
+                );
+            }
         }
     }
 

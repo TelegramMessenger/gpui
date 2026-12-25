@@ -524,7 +524,7 @@ impl Painter {
         largest
     }
 
-    /// Finds what hides a part of the quad or image at `place`, or of what is drawn after it.
+    /// Finds what hides a part of the primitive at `place`, or of what is drawn after it.
     fn covers(
         &mut self,
         frame: &Frame<'_>,
@@ -594,6 +594,30 @@ impl Painter {
         without_covers(area, covers.iter().filter(is_later))
     }
 
+    /// The largest part of the shadow at `place` that one of `covers` hides. This is usually the
+    /// card or the bubble that casts it.
+    fn hidden(
+        &mut self,
+        frame: &Frame<'_>,
+        covers: &mut Option<Vec<Cover>>,
+        place: (usize, usize),
+        shadow: &Shadow,
+        part: DamageRegion,
+    ) -> DamageRegion {
+        let area = covered(&shadow.bounds, &shadow.content_mask, part);
+        if area.is_empty() || pixels(&area) < COVERED {
+            return DamageRegion::default();
+        }
+        let covers = covers.get_or_insert_with(|| self.covers(frame, place, part));
+        covers
+            .iter()
+            .filter(|cover| (cover.batch, cover.index) > place)
+            .map(|cover| cover.inside.intersect(area))
+            .filter(|hidden| !hidden.is_empty())
+            .max_by_key(pixels)
+            .unwrap_or_default()
+    }
+
     /// Draws a part of the rows of `region` that `canvas` has. `cover` hides everything behind it
     /// in this part.
     fn draw_part(
@@ -617,8 +641,11 @@ impl Painter {
             }
             match batch.primitives {
                 Primitives::Shadows(shadows) => {
-                    for shadow in shadows {
-                        self.shadows.draw(shadow, &mut self.shapes, canvas, part);
+                    for (index, shadow) in shadows.iter().enumerate() {
+                        let place = (number, index);
+                        let hidden = self.hidden(frame, &mut covers, place, shadow, part);
+                        self.shadows
+                            .draw(shadow, hidden, &mut self.shapes, canvas, part);
                     }
                 }
                 // Quads and paths get the whole region, whose first row their patterns start at.

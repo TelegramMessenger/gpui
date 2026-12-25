@@ -23,7 +23,7 @@ use gpui_renderer_wgpu::WgpuHeadlessRenderer;
 use super::CpuHeadlessRenderer;
 use crate::{
     Canvas, CpuRenderer, DamageRegion,
-    frame::{COSTLY, Plan},
+    frame::{COVERED, Plan},
 };
 
 /// How many scenes each test draws, and the width and height of each.
@@ -723,7 +723,7 @@ fn large(random: &mut Random, scale: f32, tiles: &[AtlasTile]) -> Primitive {
     }
 }
 
-/// A band of fewer than [`COSTLY`] pixels leaves out nothing that is hidden.
+/// A band of fewer than [`COVERED`] pixels leaves out nothing that is hidden.
 #[test]
 fn backgrounds_look_the_same_without_their_hidden_parts() -> Result<()> {
     const SIDE: usize = 320;
@@ -746,7 +746,7 @@ fn backgrounds_look_the_same_without_their_hidden_parts() -> Result<()> {
             });
         }
         scene.finish();
-        let [whole, bands] = [usize::MAX, (COSTLY as usize - 1) / SIDE].map(|rows| {
+        let [whole, bands] = [usize::MAX, (COVERED as usize - 1) / SIDE].map(|rows| {
             let mut pixels = vec![0x8080_8080; SIDE * SIDE];
             let canvas = Canvas::new(&mut pixels, SIDE, SIDE);
             renderer.draw_regions(&scene, canvas, &[everything], Plan { threads: 1, rows });

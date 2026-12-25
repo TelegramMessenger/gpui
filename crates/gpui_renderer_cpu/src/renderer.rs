@@ -205,7 +205,7 @@ pub(crate) fn first_center(position: f32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gradient::COMPUTED_RAMPS;
+    use crate::{gradient::COMPUTED_RAMPS, shadow::HIDDEN_PIXELS};
     use anyhow::{Context as _, Result};
     use gpui::{
         AtlasKey, AtlasTile, Background, ColorSpace, DevicePixels, FontId, GlyphId, Hsla, ImageId,
@@ -877,6 +877,70 @@ mod tests {
         assert_eq!(pixels[SIDE * SIDE - 1], 0xffff_ffff);
         let strength = pixels[(SIDE + 1) * SIDE / 2] >> 24;
         assert!(strength.abs_diff(128) < 16, "{strength} on the edge");
+    }
+
+    #[test]
+    fn shadows_are_not_drawn_where_a_box_hides_them() {
+        let whole = square(0.0, 0.0, SIDE as f32);
+        let region = DamageRegion {
+            left: 0,
+            top: 0,
+            right: SIDE as i32,
+            bottom: SIDE as i32,
+        };
+        let shape_bounds = square(14.0, 14.0, 100.0);
+        let corner_radii = gpui::Corners::all(8.0.into());
+        let shadow = Shadow {
+            order: 0,
+            blur_radius: 6.0.into(),
+            bounds: shape_bounds.dilate(14.0.into()),
+            corner_radii: Default::default(),
+            content_mask: ContentMask { bounds: whole },
+            color: gpui::black().opacity(0.4),
+            shape_bounds,
+            shape_corner_radii: corner_radii,
+            inset: false.into(),
+            #[cfg(gpui_corner_curve)]
+            corner_curve: Default::default(),
+            pad: 0,
+        };
+        let gradient = |alpha| {
+            let [from, to] = [gpui::red(), gpui::blue().opacity(alpha)];
+            let (from, to) = (linear_color_stop(from, 0.0), linear_color_stop(to, 1.0));
+            linear_gradient(30.0, from, to)
+        };
+        let card = square(14.0, 12.0, 100.0);
+        for (bounds, background, is_hidden) in [
+            (card, gpui::white().into(), true),
+            (card, gradient(1.0), true),
+            (card, gpui::white().opacity(0.9).into(), false),
+            (card, gradient(0.9), false),
+            // These are beside the middle of the shadow.
+            (square(-72.0, 12.0, 100.0), gradient(1.0), false),
+            (square(100.0, 12.0, 100.0), gpui::white().into(), false),
+        ] {
+            let cover = Quad {
+                bounds,
+                content_mask: ContentMask { bounds: whole },
+                background,
+                corner_radii,
+                ..Quad::default()
+            };
+            let scene = scene([quad(whole, gpui::green()), shadow.into(), cover.into()]);
+            // The small bands don't look for what the box hides.
+            let [(shown, left_out), (expected, none)] = [SIDE, 15].map(|rows| {
+                let mut pixels = vec![0; SIDE * SIDE];
+                let canvas = Canvas::new(&mut pixels, SIDE, SIDE);
+                let plan = Plan { threads: 1, rows };
+                HIDDEN_PIXELS.set(0);
+                CpuRenderer::default().draw_regions(&scene, canvas, &[region], plan);
+                (pixels, HIDDEN_PIXELS.get())
+            });
+            assert!(shown == expected, "{bounds:?} with {background:?}");
+            // The card has 10,000 pixels.
+            assert_eq!(left_out > 7000, is_hidden, "{left_out} pixels left out");
+            assert_eq!(none, 0);
+        }
     }
 
     #[test]
