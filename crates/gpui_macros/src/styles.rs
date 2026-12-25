@@ -38,8 +38,8 @@ impl Parse for StyleableMacroInput {
 }
 
 pub(crate) fn style_helpers(input: TokenStream) -> TokenStream {
-    let _ = parse_macro_input!(input as StyleableMacroInput);
-    let methods = generate_methods();
+    let input = parse_macro_input!(input as StyleableMacroInput);
+    let methods = generate_methods(input.method_visibility);
     let output = quote! {
         #(#methods)*
     };
@@ -161,7 +161,7 @@ pub(crate) fn cursor_style_methods(input: TokenStream) -> TokenStream {
     let visibility = input.method_visibility;
     let output = quote! {
         /// Set the cursor style when hovering over this element
-        #visibility fn cursor(mut self, cursor: CursorStyle) -> Self {
+        #visibility fn cursor(mut self, cursor: ::gpui::CursorStyle) -> Self {
             self.style().mouse_cursor = Some(cursor);
             self
         }
@@ -586,8 +586,7 @@ fn generate_box_style_methods(
     methods
 }
 
-fn generate_methods() -> Vec<TokenStream2> {
-    let visibility = Visibility::Inherited;
+fn generate_methods(visibility: Visibility) -> Vec<TokenStream2> {
     let mut methods =
         generate_box_style_methods(box_prefixes(), box_style_suffixes(), visibility.clone());
 
