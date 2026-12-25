@@ -245,8 +245,21 @@ fn reaches(
         && top + size.height.as_f32() >= region.top as f32
 }
 
+trait GlyphTexel: Texel {
+    const FAST_UNIFORM_COLUMNS: bool;
+}
+
+impl GlyphTexel for u8 {
+    const FAST_UNIFORM_COLUMNS: bool = true;
+}
+
+impl GlyphTexel for u32 {
+    // Packed subpixel masks already mix consecutive columns efficiently.
+    const FAST_UNIFORM_COLUMNS: bool = false;
+}
+
 /// Finds out which pixels a sprite covers, and makes a tile with their coverage.
-fn place<'a, T: Texel>(
+fn place<'a, T: GlyphTexel>(
     tile: Tile<'a, T>,
     bounds: &Bounds<ScaledPixels>,
     mask: &ContentMask<ScaledPixels>,
@@ -312,20 +325,85 @@ fn place<'a, T: Texel>(
         });
         return Some((area, scaled));
     }
-    let columns = Position::along(columns, left, width, tile.width);
     if let Some(start) = consecutive_texels(rows.clone(), top, height, tile.height) {
-        let columns = Columns::new(columns, tile.width);
+        if T::FAST_UNIFORM_COLUMNS
+            && let Some(columns) = UniformColumns::new(columns.clone(), left, width, tile.width)
+        {
+            let scaled = Tile::build(buffer, across, down, |y, row| {
+                columns.mix_row(row, tile.row(start + y));
+            });
+            return Some((area, scaled));
+        }
+        let columns = Columns::new(
+            Position::along(columns, left, width, tile.width),
+            tile.width,
+        );
         let scaled = Tile::build(buffer, across, down, |y, row| {
             T::mix_columns(row, tile.row(start + y), &columns);
         });
         return Some((area, scaled));
     }
+    let columns = Position::along(columns, left, width, tile.width);
     let mut scaler = Scaler::new(columns, tile.width);
     let rows = Position::along(rows, top, height, tile.height).collect::<Vec<_>>();
     let scaled = Tile::build(buffer, across, down, |y, row| {
         scaler.sample_row(&tile, rows[y], row);
     });
     Some((area, scaled))
+}
+
+/// A horizontally shifted glyph with uniform sampling weights except at the edges.
+struct UniformColumns {
+    first: Position,
+    middle: Position,
+    last: Position,
+}
+
+impl UniformColumns {
+    fn new(pixels: Range<i32>, origin: f32, length: f32, texels: usize) -> Option<Self> {
+        let count = pixels.len();
+        if count < 3 || length != texels as f32 {
+            return None;
+        }
+        let mut positions = Position::along(pixels, origin, length, texels);
+        let first = positions.next()?;
+        let middle = positions.next()?;
+        if middle.second != middle.first + 1 {
+            return None;
+        }
+        let mut previous = middle;
+        for position in positions.by_ref().take(count - 3) {
+            if position.first != previous.first + 1
+                || position.second != position.first + 1
+                || position.weight != middle.weight
+            {
+                return None;
+            }
+            previous = position;
+        }
+        let last = positions.next()?;
+        Some(Self {
+            first,
+            middle,
+            last,
+        })
+    }
+
+    fn mix_row<T: Texel>(&self, row: &mut [T], texels: &[T]) {
+        let mix = |position: Position| {
+            texels[position.first as usize].mix(texels[position.second as usize], position.weight)
+        };
+        let last = row.len() - 1;
+        row[0] = mix(self.first);
+        row[last] = mix(self.last);
+        let start = self.middle.first as usize;
+        T::mix_rows(
+            &mut row[1..last],
+            &texels[start..],
+            &texels[start + 1..],
+            self.middle.weight,
+        );
+    }
 }
 
 fn consecutive_texels(
@@ -448,6 +526,60 @@ pub(crate) fn transformed_bounds(
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    #[test]
+    fn horizontally_shifted_columns_match_independent_samples() {
+        let mut compared = 0;
+        for width in (1usize..=128).chain([255, 256, 257, 511, 512, 1920, 3840]) {
+            let mono: Vec<u8> = (0..width).map(|x| ((x * 37 + x / 7) % 256) as u8).collect();
+            let subpixel: Vec<u32> = (0..width)
+                .map(|x| (x as u32).wrapping_mul(0x2916_fa83))
+                .collect();
+            for offset in [
+                -1.25f32, -0.5, -0.125, 0.0, 0.125, 0.33, 0.5, 0.875, 1.75, 65536.25,
+            ] {
+                let origin = offset.floor() as i32;
+                let length = width as f32;
+                for clip in [0, width / 3, width.saturating_sub(3)] {
+                    for end_clip in [0, width / 4] {
+                        let range = origin + clip as i32..origin + (width - end_clip) as i32;
+                        let Some(columns) =
+                            UniformColumns::new(range.clone(), offset, length, width)
+                        else {
+                            continue;
+                        };
+                        compared += range.len();
+                        let positions = Position::along(range.clone(), offset, length, width);
+                        let expected_mono: Vec<_> = positions
+                            .map(|p| mono[p.first as usize].mix(mono[p.second as usize], p.weight))
+                            .collect();
+                        let positions = Position::along(range.clone(), offset, length, width);
+                        let expected_subpixel: Vec<_> = positions
+                            .map(|p| {
+                                subpixel[p.first as usize]
+                                    .mix(subpixel[p.second as usize], p.weight)
+                            })
+                            .collect();
+                        let mut output_mono = vec![0; range.len()];
+                        let mut output_subpixel = vec![0; range.len()];
+                        columns.mix_row(&mut output_mono, &mono);
+                        columns.mix_row(&mut output_subpixel, &subpixel);
+                        assert_eq!(output_mono, expected_mono, "{width}, {offset}, {range:?}");
+                        assert_eq!(
+                            output_subpixel, expected_subpixel,
+                            "{width}, {offset}, {range:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(compared > 100_000);
+        assert!(UniformColumns::new(0..10, 0.25, 10.0, 10).is_some());
+        assert!(UniformColumns::new(0..10, 0.25, 12.5, 10).is_none());
+        assert!(UniformColumns::new(0..10, 10.25, -10.0, 10).is_none());
+        assert!(UniformColumns::new(0..2, 0.25, 10.0, 10).is_none());
+        assert!(UniformColumns::new(33_554_432..33_554_440, 33_554_432.0, 8.0, 8).is_none());
+    }
 
     #[test]
     fn scrolling_clipped_glyphs_matches_sampling_both_axes() {
