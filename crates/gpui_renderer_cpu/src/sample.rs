@@ -125,13 +125,22 @@ impl Texel for u32 {
 
     fn mix_columns(row: &mut [Self], texels: &[Self], columns: &Columns) {
         match &columns.layout {
-            PairLayout::Overlapping if row.len() == columns.first.len() => {
+            PairLayout::Overlapping(weight) if row.len() == columns.first.len() => {
                 let last = row.len() - 1;
                 for index in [0, last] {
                     let [a, b] = pair(texels, columns.first[index]);
                     row[index] = a.mix(b, columns.weights[index][0]);
                 }
                 let start = columns.first[1] as usize;
+                if let Some(weight) = weight {
+                    Self::mix_rows(
+                        &mut row[1..last],
+                        &texels[start..],
+                        &texels[start + 1..],
+                        *weight,
+                    );
+                    return;
+                }
                 mix_pairs(
                     &mut row[1..last],
                     &texels[start..],
@@ -204,7 +213,7 @@ impl Texel for u32 {
                     return;
                 }
             }
-            PairLayout::Overlapping | PairLayout::Scattered => {}
+            PairLayout::Overlapping(_) | PairLayout::Scattered => {}
         }
 
         /// How many texels are looked up before the first of them are mixed. A processor waits
@@ -364,7 +373,7 @@ pub(crate) struct Columns {
 enum PairLayout {
     /// Each pair starts one texel after the last one, as in a picture that is moved by a part of a
     /// pixel. The first and the last pair can be cut off by the edges of the picture.
-    Overlapping,
+    Overlapping(Option<u16>),
     /// Each pair starts two texels after the last one, as in a picture at half its width.
     Disjoint {
         /// Positions whose weight is not 128, when at most one eighth of the row differs.
@@ -408,7 +417,13 @@ impl Columns {
                 .windows(2)
                 .all(|p| p[1] == p[0] + 1)
         {
-            PairLayout::Overlapping
+            let weight = weights[1][0];
+            PairLayout::Overlapping(
+                weights[1..weights.len() - 1]
+                    .iter()
+                    .all(|w| w[0] == weight)
+                    .then_some(weight),
+            )
         } else if !first.is_empty() && width > 1 && first.windows(2).all(|p| p[1] == p[0] + 2) {
             let mut exceptions = Vec::new();
             let mut sparse = true;
@@ -680,6 +695,35 @@ mod tests {
                                     .mix(pixels[position.second as usize], position.weight)
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_rows_match_sampling_even_when_one_weight_differs() {
+        let pixels = (0..64 * 3)
+            .map(|i: u32| i.wrapping_mul(0x926b_f453))
+            .collect::<Vec<_>>();
+        let tile = Tile {
+            texels: &pixels,
+            width: 64,
+            stride: 64,
+            height: 3,
+            is_padded: false,
+        };
+        for offset in [0.0, 0.125, 0.5, -0.75] {
+            let mut columns = Position::along(0..64, offset, 64., 64).collect::<Vec<_>>();
+            for change in [0, 1] {
+                columns[37].weight ^= change;
+                let mut scaler = Scaler::new(columns.iter().copied(), tile.width);
+                for y in [0.5, 1., 1.5, 2.5, 1.5, 0.5] {
+                    let y = Position::new(y / 3., 3);
+                    let mut row = [0; 64];
+                    scaler.sample_row(&tile, y, &mut row);
+                    for (pixel, x) in row.into_iter().zip(&columns) {
+                        assert_eq!(pixel, tile.sample(*x, y));
                     }
                 }
             }
