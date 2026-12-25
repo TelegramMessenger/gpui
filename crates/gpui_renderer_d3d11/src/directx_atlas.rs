@@ -1,5 +1,4 @@
 use anyhow::Context as _;
-use etagere::AtlasAllocator;
 use std::cell::RefCell;
 use windows::Win32::Graphics::{
     Direct3D11::{
@@ -13,10 +12,10 @@ use windows::Win32::Graphics::{
 };
 
 use gpui::{
-    AtlasBackend, AtlasChanges, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId,
-    AtlasTextureKind, AtlasTextureStorage, AtlasTile, Bounds, DEFAULT_ATLAS_SIZE, DevicePixels,
-    INITIAL_NON_IMAGE_ATLAS_SIZE, MAX_PACKED_TILES_PER_TEXTURE, PlatformAtlas, Size,
-    device_size_to_etagere, etagere_point_to_device, is_dedicated_atlas_size,
+    AtlasBackend, AtlasChanges, AtlasInvalidationFlag, AtlasKey, AtlasPage, AtlasState,
+    AtlasTextureId, AtlasTextureKind, AtlasTextureStorage, AtlasTile, Bounds, DEFAULT_ATLAS_SIZE,
+    DevicePixels, HALF_WIDTH_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE, PlatformAtlas, Size,
+    atlas_texture_byte_size, is_dedicated_atlas_size, is_valid_atlas_tile_size,
     validate_atlas_tile_upload,
 };
 
@@ -50,12 +49,8 @@ struct DirectXAtlasTextures {
 }
 
 struct DirectXAtlasTexture {
-    id: AtlasTextureId,
-    dedicated: bool,
-    is_image: bool,
-    allocator: AtlasAllocator,
+    page: AtlasPage,
     backing: AtlasBacking,
-    live_atlas_keys: u32,
 }
 
 struct AtlasBacking {
@@ -135,7 +130,7 @@ impl DirectXAtlas {
         self.state.borrow_mut().clear(|textures| {
             textures.device = device.clone();
             textures.device_context = device_context.clone();
-            textures.storage = AtlasTextureStorage::default();
+            textures.storage.clear();
             textures.max_size = max_texture_size(device);
             textures.changes = AtlasChanges::Everything;
             textures.image_strip = None;
@@ -234,8 +229,8 @@ impl AtlasBackend for DirectXAtlasTextures {
         let Some(texture) = self.storage.get_mut(id) else {
             return;
         };
-        texture.deallocate(tile);
-        if texture.is_unreferenced() {
+        texture.page.deallocate(tile.tile_id);
+        if texture.page.is_unreferenced() {
             if self.image_strip.is_some_and(|(target, _)| target == id) {
                 self.image_strip = None;
             }
@@ -249,8 +244,7 @@ impl AtlasBackend for DirectXAtlasTextures {
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
         self.storage.get(texture_id).map_or(0, |texture| {
-            let size = texture.backing.size;
-            size.width.0 as usize * size.height.0 as usize * texture_id.kind.bytes_per_pixel()
+            atlas_texture_byte_size(texture_id.kind, texture.backing.size)
         })
     }
 }
@@ -324,10 +318,7 @@ impl DirectXAtlasTextures {
         is_image: bool,
     ) -> anyhow::Result<AtlasTile> {
         anyhow::ensure!(
-            size.width.0 > 0
-                && size.height.0 > 0
-                && size.width <= self.max_size.width
-                && size.height <= self.max_size.height,
+            is_valid_atlas_tile_size(size, self.max_size),
             "invalid atlas tile size: {size:?}"
         );
         let dedicated = is_dedicated_atlas_size(size);
@@ -335,16 +326,16 @@ impl DirectXAtlasTextures {
             for texture in self.storage[texture_kind]
                 .iter_mut()
                 .rev()
-                .filter(|texture| !texture.dedicated && texture.is_image == is_image)
+                .filter(|texture| texture.page.can_pack(is_image))
             {
-                let Some(tile) = texture.allocate(size) else {
+                let Some(tile) = texture.page.allocate(size) else {
                     continue;
                 };
                 if tile.bounds.bottom() > texture.backing.size.height {
                     texture
                         .backing
                         .grow(&self.device, &self.device_context, texture_kind)
-                        .inspect_err(|_| texture.deallocate(tile))?;
+                        .inspect_err(|_| texture.page.deallocate(tile.tile_id))?;
                 }
                 return Ok(tile);
             }
@@ -360,23 +351,17 @@ impl DirectXAtlasTextures {
         tile_width: DevicePixels,
     ) -> Size<DevicePixels> {
         let mut pages = self.storage[kind]
-            .textures
             .iter()
-            .flatten()
-            .filter(|texture| !texture.dedicated && texture.is_image == is_image);
+            .filter(|texture| texture.page.can_pack(is_image));
         if !is_image && pages.next().is_none() {
             return INITIAL_NON_IMAGE_ATLAS_SIZE;
         }
-        let half_width = DEFAULT_ATLAS_SIZE.width.0 / 2;
         if is_image
             && tile_width.0 >= 16
-            && half_width % tile_width.0 == 0
+            && HALF_WIDTH_ATLAS_SIZE.width.0 % tile_width.0 == 0
             && pages.nth(1).is_none()
         {
-            return Size {
-                width: DevicePixels(half_width),
-                ..DEFAULT_ATLAS_SIZE
-            };
+            return HALF_WIDTH_ATLAS_SIZE;
         }
         DEFAULT_ATLAS_SIZE
     }
@@ -404,22 +389,18 @@ impl DirectXAtlasTextures {
         {
             backing_size.height = INITIAL_GLYPH_ROWS;
         }
-        let index = self.storage[kind].next_index();
+        let backing = AtlasBacking::new(&self.device, kind, backing_size)?;
         let mut texture = DirectXAtlasTexture {
-            id: AtlasTextureId {
-                index: index as u32,
-                kind,
-            },
-            dedicated,
-            is_image,
-            allocator: AtlasAllocator::new(device_size_to_etagere(size)),
-            backing: AtlasBacking::new(&self.device, kind, backing_size)?,
-            live_atlas_keys: 0,
+            page: self
+                .storage
+                .new_page(kind, size, dedicated, is_image, false),
+            backing,
         };
         let tile = texture
+            .page
             .allocate(min_size)
             .context("tile did not fit a new atlas page")?;
-        self.changes.add_texture(texture.id);
+        self.changes.add_texture(texture.page.id);
         self.storage[kind].insert_at_next_index(texture);
         Ok(tile)
     }
@@ -484,24 +465,6 @@ impl AtlasBacking {
 }
 
 impl DirectXAtlasTexture {
-    fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
-        if !self.dedicated && self.live_atlas_keys >= MAX_PACKED_TILES_PER_TEXTURE {
-            return None;
-        }
-        let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
-        let tile = AtlasTile {
-            texture_id: self.id,
-            tile_id: allocation.id.into(),
-            bounds: Bounds {
-                origin: etagere_point_to_device(allocation.rectangle.min),
-                size,
-            },
-            padding: 0,
-        };
-        self.live_atlas_keys += 1;
-        Some(tile)
-    }
-
     fn upload(
         &self,
         device_context: &ID3D11DeviceContext,
@@ -512,7 +475,7 @@ impl DirectXAtlasTexture {
         let width = bounds
             .size
             .width
-            .to_bytes(self.id.kind.bytes_per_pixel() as u8);
+            .to_bytes(self.page.id.kind.bytes_per_pixel() as u8);
         assert!(row_pitch >= width);
         assert!(
             bytes.len()
@@ -537,15 +500,6 @@ impl DirectXAtlasTexture {
                 0,
             );
         }
-    }
-
-    fn deallocate(&mut self, tile: AtlasTile) {
-        self.allocator.deallocate(tile.tile_id.into());
-        self.live_atlas_keys -= 1;
-    }
-
-    fn is_unreferenced(&self) -> bool {
-        self.live_atlas_keys == 0
     }
 }
 

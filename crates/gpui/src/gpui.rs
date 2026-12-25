@@ -175,11 +175,15 @@ pub use assets::{
 pub use atlas::{AtlasChanges, AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
 #[doc(hidden)]
 pub use atlas::{
-    DEDICATED_TEXTURE_THRESHOLD, DEFAULT_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE,
-    ITEM_SPLIT_THRESHOLD, MAX_PACKED_TILES_PER_TEXTURE, MAX_SPARE_TEXTURE_BYTES,
-    MAX_SPARE_TEXTURES, SpareAtlasPool, device_size_to_etagere, etagere_point_to_device,
-    is_dedicated_atlas_size, validate_atlas_tile_upload,
+    AtlasPage, DEDICATED_TEXTURE_THRESHOLD, DEFAULT_ATLAS_SIZE, HALF_WIDTH_ATLAS_SIZE,
+    INITIAL_NON_IMAGE_ATLAS_SIZE, ITEM_SPLIT_THRESHOLD, MAX_PACKED_TILES_PER_TEXTURE,
+    MAX_SPARE_TEXTURE_BYTES, MAX_SPARE_TEXTURES, SpareAtlasPool, atlas_texture_byte_size,
+    device_size_to_etagere, etagere_allocator_options, etagere_point_to_device,
+    is_dedicated_atlas_size, is_large_atlas_image, is_valid_atlas_tile_size, page_of_whole_tiles,
+    validate_atlas_tile_upload,
 };
+#[doc(hidden)]
+pub use buffer_retention::{BufferRetention, MAX_IDLE_BUFFER_BYTES, SHRINK_FRAMES};
 pub use color::{
     Background, BackgroundKind, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard,
     green, hsla, linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,

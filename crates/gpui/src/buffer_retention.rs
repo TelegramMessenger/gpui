@@ -9,9 +9,9 @@ use std::{
 /// A frame counts as low usage when it fills at most `1 / SHRINK_DIVISOR` of the capacity.
 pub(crate) const SHRINK_DIVISOR: usize = 4;
 /// How many low-usage frames in a row it takes to shrink a buffer.
-pub(crate) const SHRINK_FRAMES: u32 = 64;
+pub const SHRINK_FRAMES: u32 = 64;
 /// Buffers up to this size keep their memory.
-pub(crate) const MAX_IDLE_BUFFER_BYTES: usize = 16 * 1024;
+pub const MAX_IDLE_BUFFER_BYTES: usize = 16 * 1024;
 
 /// The capacity up to which a buffer of `T` keeps its memory.
 pub(crate) fn min_capacity_for<T>() -> usize {
@@ -19,8 +19,8 @@ pub(crate) fn min_capacity_for<T>() -> usize {
 }
 
 /// Remembers how long a buffer has been nearly empty.
-#[derive(Debug, Default)]
-pub(crate) struct BufferRetention {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BufferRetention {
     low_usage_frames: u32,
     peak_low_usage: usize,
 }
@@ -29,7 +29,7 @@ impl BufferRetention {
     /// Records one frame that used `used` of `capacity` elements, and returns the capacity to
     /// shrink to when the last [`SHRINK_FRAMES`] frames were all low usage. The target holds twice
     /// the most that any of them used.
-    pub(crate) fn shrink_target(
+    pub fn shrink_target(
         &mut self,
         used: usize,
         capacity: usize,
@@ -50,7 +50,7 @@ impl BufferRetention {
     }
 
     /// Forgets the frames so far, for a buffer that was replaced.
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         *self = Self::default();
     }
 }

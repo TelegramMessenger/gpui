@@ -2444,8 +2444,7 @@ impl AtlasInvalidationFlag {
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasEntry>,
-    low_usage_draws: u8,
-    peak_low_usage: usize,
+    tile_index_retention: crate::buffer_retention::BufferRetention,
     glyphs_invalidated: AtlasInvalidationFlag,
     pub backend: Backend,
 }
@@ -2454,8 +2453,7 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
-            low_usage_draws: 0,
-            peak_low_usage: 0,
+            tile_index_retention: crate::buffer_retention::BufferRetention::default(),
             glyphs_invalidated: AtlasInvalidationFlag::default(),
             backend,
         }
@@ -2472,21 +2470,12 @@ impl<Backend> AtlasState<Backend> {
     /// Keep room for scrolling through full pages, but release a gallery's
     /// high-water allocation once the smaller working set has settled.
     pub fn trim_tile_index(&mut self) {
-        let capacity = self.tiles_by_key.capacity();
         let used = self.tiles_by_key.len();
-        if capacity <= 16 * 1024 / size_of::<(AtlasKey, AtlasEntry)>() || used > capacity / 4 {
-            self.low_usage_draws = 0;
-            self.peak_low_usage = 0;
-            return;
-        }
-
-        self.peak_low_usage = self.peak_low_usage.max(used);
-        self.low_usage_draws += 1;
-        if self.low_usage_draws == 64 {
-            self.tiles_by_key.shrink_to(2 * self.peak_low_usage);
-            self.low_usage_draws = 0;
-            self.peak_low_usage = 0;
-        }
+        crate::buffer_retention::shrink_map(
+            &mut self.tiles_by_key,
+            &mut self.tile_index_retention,
+            used,
+        );
     }
 
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
@@ -2639,13 +2628,7 @@ impl AtlasBackend for HeadlessAtlasBackend {
         };
         self.next_id += 1;
         let tile_id = self.next_id;
-        let bytes_per_pixel = match kind {
-            AtlasTextureKind::Monochrome => 1,
-            AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
-        };
-        let bytes = (size.width.0.max(0) as usize)
-            .saturating_mul(size.height.0.max(0) as usize)
-            .saturating_mul(bytes_per_pixel);
+        let bytes = crate::atlas::atlas_texture_byte_size(kind, size);
         self.texture_bytes.insert(texture_id, bytes);
         Ok(AtlasTile {
             texture_id,
@@ -2740,6 +2723,11 @@ impl<T> AtlasTextureList<T> {
         self.textures.drain(..)
     }
 
+    /// Iterates over every live texture in slot order.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &T> {
+        self.textures.iter().flatten()
+    }
+
     #[allow(dead_code)]
     pub fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut T> {
         self.textures.iter_mut().flatten()
@@ -2787,11 +2775,17 @@ impl<T> AtlasTextureList<T> {
 
 /// Per-kind atlas texture lists indexed by [`AtlasTextureKind`] or [`AtlasTextureId`].
 #[doc(hidden)]
-pub struct AtlasTextureStorage<T>([AtlasTextureList<T>; 3]);
+pub struct AtlasTextureStorage<T> {
+    lists: [AtlasTextureList<T>; 3],
+    next_generation: u64,
+}
 
 impl<T> Default for AtlasTextureStorage<T> {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| AtlasTextureList::default()))
+        Self {
+            lists: std::array::from_fn(|_| AtlasTextureList::default()),
+            next_generation: 0,
+        }
     }
 }
 
@@ -2799,13 +2793,13 @@ impl<T> ops::Index<AtlasTextureKind> for AtlasTextureStorage<T> {
     type Output = AtlasTextureList<T>;
 
     fn index(&self, kind: AtlasTextureKind) -> &Self::Output {
-        &self.0[kind as usize]
+        &self.lists[kind as usize]
     }
 }
 
 impl<T> ops::IndexMut<AtlasTextureKind> for AtlasTextureStorage<T> {
     fn index_mut(&mut self, kind: AtlasTextureKind) -> &mut Self::Output {
-        &mut self.0[kind as usize]
+        &mut self.lists[kind as usize]
     }
 }
 
@@ -2825,16 +2819,41 @@ impl<T> AtlasTextureStorage<T> {
         self[id.kind].remove_slot(id.index as usize)
     }
 
+    /// Drops all live textures and resets slot indices while preserving the monotonic generation
+    /// counter so textures created after a clear or device reset never collide with prior ones.
+    pub fn clear(&mut self) {
+        self.lists = std::array::from_fn(|_| AtlasTextureList::default());
+    }
+
+    /// Creates an [`crate::AtlasPage`] bound to the next available slot for `kind` and a new
+    /// monotonic generation.
+    pub fn new_page(
+        &mut self,
+        kind: AtlasTextureKind,
+        size: Size<DevicePixels>,
+        dedicated: bool,
+        is_image: bool,
+        vertical_shelves: bool,
+    ) -> crate::AtlasPage {
+        let id = AtlasTextureId {
+            index: self[kind].next_index() as u32,
+            kind,
+        };
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        crate::AtlasPage::new(id, generation, size, dedicated, is_image, vertical_shelves)
+    }
+
     /// Returns whether any slot across all texture kinds holds a live texture.
     pub fn has_live_textures(&self) -> bool {
-        self.0
+        self.lists
             .iter()
             .any(|list| list.textures.iter().any(Option::is_some))
     }
 
     /// Returns the total number of freed slots waiting for reuse across all texture kinds.
     pub fn free_slot_count(&self) -> usize {
-        self.0.iter().map(|list| list.free_list.len()).sum()
+        self.lists.iter().map(|list| list.free_list.len()).sum()
     }
 }
 
@@ -5280,7 +5299,34 @@ mod tests {
             list.textures,
             [Some("a2"), Some("b"), Some("c2"), Some("d")]
         );
+        assert_eq!(
+            list.iter().copied().collect::<Vec<_>>(),
+            ["a2", "b", "c2", "d"]
+        );
         assert!(list.free_list.is_empty());
+
+        let page_size = crate::size(DevicePixels(64), DevicePixels(64));
+        let first_page = storage.new_page(Polychrome, page_size, false, true, true);
+        assert_eq!(
+            first_page.id,
+            AtlasTextureId {
+                index: 4,
+                kind: Polychrome
+            }
+        );
+        assert_eq!(first_page.generation, 0);
+        storage.clear();
+        assert!(!storage.has_live_textures());
+        assert_eq!(storage.free_slot_count(), 0);
+        let after_clear = storage.new_page(Polychrome, page_size, false, true, false);
+        assert_eq!(
+            after_clear.id,
+            AtlasTextureId {
+                index: 0,
+                kind: Polychrome
+            }
+        );
+        assert_eq!(after_clear.generation, 1);
     }
 }
 

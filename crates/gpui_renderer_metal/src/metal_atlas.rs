@@ -1,13 +1,13 @@
 mod shared_texture;
 
 use anyhow::{Context as _, Result, ensure};
-use etagere::AtlasAllocator;
 use gpui::{
-    AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
-    AtlasTextureStorage, AtlasTile, Bounds, DEDICATED_TEXTURE_THRESHOLD, DEFAULT_ATLAS_SIZE,
-    DevicePixels, ITEM_SPLIT_THRESHOLD, MAX_PACKED_TILES_PER_TEXTURE, PlatformAtlas, Point,
-    RenderImageParams, Size, SpareAtlasPool, TileId, device_size_to_etagere,
-    etagere_point_to_device, is_dedicated_atlas_size, validate_atlas_tile_upload,
+    AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasPage, AtlasState, AtlasTextureId,
+    AtlasTextureKind, AtlasTextureStorage, AtlasTile, DEDICATED_TEXTURE_THRESHOLD,
+    DEFAULT_ATLAS_SIZE, DevicePixels, HALF_WIDTH_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE,
+    ITEM_SPLIT_THRESHOLD, PlatformAtlas, Point, RenderImageParams, Size, SpareAtlasPool, TileId,
+    atlas_texture_byte_size, is_dedicated_atlas_size, is_large_atlas_image,
+    is_valid_atlas_tile_size, validate_atlas_tile_upload,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
@@ -58,7 +58,6 @@ impl MetalAtlas {
             device,
             supports_shared_storage,
             storage: AtlasTextureStorage::default(),
-            next_texture_generation: 0,
             next_frame_id: 0,
             in_flight_frames: Arc::default(),
             oldest_at_last_reclaim: None,
@@ -152,7 +151,6 @@ struct MetalAtlasTextures {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     supports_shared_storage: bool,
     storage: AtlasTextureStorage<MetalAtlasTexture>,
-    next_texture_generation: u64,
     next_frame_id: u64,
     in_flight_frames: Arc<Mutex<Vec<u64>>>,
     oldest_at_last_reclaim: Option<u64>,
@@ -252,14 +250,14 @@ impl AtlasBackend for MetalAtlasTextures {
         let Some(texture) = self.storage.get_mut(id) else {
             return;
         };
-        if texture.id != id {
+        if texture.page.id != id {
             return;
         }
-        texture.decrement_ref_count();
-        if texture.is_unreferenced() {
+        texture.page.decrement_ref_count();
+        if texture.page.is_unreferenced() {
             // The last key still owns one allocation. Only other allocations can be pending.
-            if texture.allocated_tiles > 1 {
-                let generation = texture.generation;
+            if texture.page.allocated_tiles() > 1 {
+                let generation = texture.page.generation;
                 self.pending_deallocations.retain(|entry| {
                     entry.texture_id != id || entry.texture_generation != generation
                 });
@@ -275,11 +273,11 @@ impl AtlasBackend for MetalAtlasTextures {
             self.pending_deallocations.push(PendingTileDeallocation {
                 required_frame,
                 texture_id: id,
-                texture_generation: texture.generation,
+                texture_generation: texture.page.generation,
                 tile_id: tile.tile_id,
             });
         } else {
-            texture.deallocate_tile(tile.tile_id);
+            texture.page.deallocate_tile(tile.tile_id);
         }
     }
 
@@ -300,10 +298,7 @@ impl MetalAtlasTextures {
         // Other GPUs have memory of their own, or keep a second copy of managed textures.
         if !self.supports_shared_storage
             || !is_dedicated_atlas_size(size)
-            || size.width.0 <= 0
-            || size.height.0 <= 0
-            || size.width > MAX_TEXTURE_SIZE.width
-            || size.height > MAX_TEXTURE_SIZE.height
+            || !is_valid_atlas_tile_size(size, MAX_TEXTURE_SIZE)
         {
             return Ok(None);
         }
@@ -312,7 +307,10 @@ impl MetalAtlasTextures {
             return Ok(None);
         }
         let texture = self.push_texture(size, kind, true, true, Some(pixels))?;
-        let tile = texture.allocate(size).context("allocating atlas tile")?;
+        let tile = texture
+            .page
+            .allocate(size)
+            .context("allocating atlas tile")?;
         if !texture.shares_pixels {
             texture.upload(tile.bounds.origin, &upload)?;
         }
@@ -322,12 +320,12 @@ impl MetalAtlasTextures {
     /// Keeps the texture of a released image for the next one of its size.
     fn spare(&mut self, texture: MetalAtlasTexture) {
         if self.supports_shared_storage
-            && texture.is_large_image()
+            && texture.page.is_large_image()
             && !texture.is_kept_by_scene.get()
             && !texture.shares_pixels
         {
             self.spare_textures.push(
-                texture.size,
+                texture.page.size(),
                 texture.byte_size,
                 SpareTexture {
                     required_frame: self.in_flight_frames.lock().last().copied(),
@@ -347,9 +345,9 @@ impl MetalAtlasTextures {
             oldest.is_none_or(|frame| entry.required_frame < frame)
         }) {
             if let Some(texture) = self.storage.get_mut(entry.texture_id)
-                && texture.generation == entry.texture_generation
+                && texture.page.generation == entry.texture_generation
             {
-                texture.deallocate_tile(entry.tile_id);
+                texture.page.deallocate_tile(entry.tile_id);
             }
         }
     }
@@ -361,10 +359,7 @@ impl MetalAtlasTextures {
         is_image: bool,
     ) -> Result<AtlasTile> {
         ensure!(
-            size.width.0 > 0
-                && size.height.0 > 0
-                && size.width <= MAX_TEXTURE_SIZE.width
-                && size.height <= MAX_TEXTURE_SIZE.height,
+            is_valid_atlas_tile_size(size, MAX_TEXTURE_SIZE),
             "atlas tile dimensions {size:?} exceed maximum texture size {MAX_TEXTURE_SIZE:?}"
         );
         assert!(!matches!(texture_kind, AtlasTextureKind::Subpixel));
@@ -375,8 +370,8 @@ impl MetalAtlasTextures {
             if let Some(tile) = textures
                 .iter_mut()
                 .rev()
-                .filter(|texture| !texture.dedicated && texture.is_image == is_image)
-                .find_map(|texture| texture.allocate(size))
+                .filter(|texture| texture.page.can_pack(is_image))
+                .find_map(|texture| texture.page.allocate(size))
             {
                 return Ok(tile);
             }
@@ -385,21 +380,23 @@ impl MetalAtlasTextures {
             if texture_kind == AtlasTextureKind::Polychrome
                 && !is_image
                 && DEFAULT_ATLAS_SIZE.width.0 / size.width.0 % 2 == 1
-                && textures
-                    .iter_mut()
-                    .all(|texture| texture.dedicated || texture.is_image)
+                && textures.iter().all(|texture| !texture.page.can_pack(false))
             {
-                let side = DevicePixels(DEDICATED_TEXTURE_THRESHOLD);
                 // Request an exact size, then allow other glyphs to share the page.
-                let texture =
-                    self.push_texture(gpui::size(side, side), texture_kind, true, false, None)?;
-                texture.dedicated = false;
-                return texture.allocate(size).context("allocating atlas tile");
+                let texture = self.push_texture(
+                    INITIAL_NON_IMAGE_ATLAS_SIZE,
+                    texture_kind,
+                    true,
+                    false,
+                    None,
+                )?;
+                texture.page.dedicated = false;
+                return texture.page.allocate(size).context("allocating atlas tile");
             }
         }
 
         let texture = self.push_texture(size, texture_kind, dedicated, is_image, None)?;
-        texture.allocate(size).context("allocating atlas tile")
+        texture.page.allocate(size).context("allocating atlas tile")
     }
 
     fn push_texture(
@@ -418,13 +415,11 @@ impl MetalAtlasTextures {
             && min_size.height.0 <= SMALL_IMAGE_SIDE
         {
             let mut pages = texture_list
-                .textures
                 .iter()
-                .flatten()
-                .filter(|texture| !texture.dedicated && texture.is_image);
+                .filter(|texture| texture.page.can_pack(true));
             let full = DEFAULT_ATLAS_SIZE.height.0;
             let first = DEDICATED_TEXTURE_THRESHOLD + SMALL_IMAGE_SIDE;
-            let height = match pages.next().map(|page| page.allocator.size().height) {
+            let height = match pages.next().map(|page| page.page.size().height.0) {
                 None => first,
                 Some(used) if (used == first || used == full - first) && pages.next().is_none() => {
                     full - used
@@ -437,26 +432,19 @@ impl MetalAtlasTextures {
             }
         } else if is_image {
             texture_list
-                .textures
                 .iter()
-                .flatten()
-                .find_map(|texture| texture.page_for_grid(min_size))
+                .find_map(|texture| texture.page.page_for_grid(min_size))
                 .unwrap_or(DEFAULT_ATLAS_SIZE)
         } else if min_size.width.0 > ITEM_SPLIT_THRESHOLD
             && DEFAULT_ATLAS_SIZE.width.0 / min_size.width.0 % 2 == 0
             && texture_list
-                .textures
                 .iter()
-                .flatten()
-                .filter(|texture| !texture.dedicated && !texture.is_image)
+                .filter(|texture| texture.page.can_pack(false))
                 .nth(1)
                 .is_none()
         {
             // Two half-width pages keep the same number of columns for tiles of this width.
-            Size {
-                width: DevicePixels(DEFAULT_ATLAS_SIZE.width.0 / 2),
-                ..DEFAULT_ATLAS_SIZE
-            }
+            HALF_WIDTH_ATLAS_SIZE
         } else {
             DEFAULT_ATLAS_SIZE
         };
@@ -472,9 +460,7 @@ impl MetalAtlasTextures {
             AtlasTextureKind::Subpixel => unreachable!(),
         };
         let bytes_per_pixel = kind.bytes_per_pixel();
-        let pixel_bytes = (size.width.0 as usize)
-            .saturating_mul(size.height.0 as usize)
-            .saturating_mul(bytes_per_pixel);
+        let pixel_bytes = atlas_texture_byte_size(kind, size);
         texture_descriptor.setPixelFormat(pixel_format);
         texture_descriptor.setUsage(MTLTextureUsage::ShaderRead);
         // Shared memory mode can be used only on Apple GPU families
@@ -491,7 +477,7 @@ impl MetalAtlasTextures {
             (texture, None)
         } else {
             let linear = if is_image && self.supports_shared_storage {
-                let spare = if dedicated && kind == AtlasTextureKind::Polychrome {
+                let spare = if is_large_atlas_image(kind, is_image, min_size) {
                     self.spare_textures.record_large_image(size);
                     let oldest = self.in_flight_frames.lock().first().copied();
                     self.spare_textures
@@ -523,33 +509,19 @@ impl MetalAtlasTextures {
         };
         let byte_size = metal_texture.allocatedSize().max(pixel_bytes);
 
-        let texture_list = &mut self.storage[kind];
-        let index = texture_list.next_index();
-
-        let generation = self.next_texture_generation;
-        self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
-
+        let page = self
+            .storage
+            .new_page(kind, size, dedicated, is_image, false);
         let atlas_texture = MetalAtlasTexture {
-            id: AtlasTextureId {
-                index: index as u32,
-                kind,
-            },
-            generation,
-            dedicated,
-            is_image,
-            size,
+            page,
             byte_size,
-            allocator: AtlasAllocator::new(device_size_to_etagere(size)),
-            image_grid: None,
             metal_texture,
             linear_backing,
             is_kept_by_scene: Cell::new(false),
             shares_pixels,
-            live_atlas_keys: 0,
-            allocated_tiles: 0,
         };
 
-        Ok(texture_list.insert_at_next_index(atlas_texture))
+        Ok(self.storage[kind].insert_at_next_index(atlas_texture))
     }
 
     fn texture(&self, id: AtlasTextureId) -> Option<&MetalAtlasTexture> {
@@ -597,81 +569,26 @@ fn linear_texture(
 }
 
 struct MetalAtlasTexture {
-    id: AtlasTextureId,
-    generation: u64,
-    dedicated: bool,
-    is_image: bool,
-    size: Size<DevicePixels>,
+    page: AtlasPage,
     byte_size: usize,
-    allocator: AtlasAllocator,
-    image_grid: Option<(Size<DevicePixels>, etagere::Size)>,
     metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     linear_backing: Option<LinearBacking>,
     is_kept_by_scene: Cell<bool>,
     /// Whether this draws from the pixels of an image, so that nothing else may be written to it.
     shares_pixels: bool,
-    live_atlas_keys: u32,
-    allocated_tiles: u32,
 }
 
 impl MetalAtlasTexture {
-    fn is_large_image(&self) -> bool {
-        self.dedicated && self.is_image && self.id.kind == AtlasTextureKind::Polychrome
-    }
-
-    fn page_for_grid(&self, size: Size<DevicePixels>) -> Option<Size<DevicePixels>> {
-        let (tile, cell) = self.image_grid?;
-        if tile != size || tile.width.0 <= ITEM_SPLIT_THRESHOLD {
-            return None;
-        }
-        let whole = |side: DevicePixels, step: i32| DevicePixels(side.0 / step * step);
-        Some(Size {
-            width: whole(DEFAULT_ATLAS_SIZE.width, cell.width),
-            height: whole(DEFAULT_ATLAS_SIZE.height, cell.height),
-        })
-    }
-
-    fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
-        if !self.dedicated && self.allocated_tiles >= MAX_PACKED_TILES_PER_TEXTURE {
-            return None;
-        }
-        let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
-        if self.is_image && !self.dedicated {
-            if self.allocated_tiles == 0 {
-                // The first allocation includes etagere's shelf padding without any end-of-row slack.
-                self.image_grid = Some((size, allocation.rectangle.size()));
-            } else if self.image_grid.is_some_and(|(tile, _)| tile != size) {
-                self.image_grid = None;
-            }
-        }
-        let tile = AtlasTile {
-            texture_id: self.id,
-            tile_id: allocation.id.into(),
-            bounds: Bounds {
-                origin: etagere_point_to_device(allocation.rectangle.min),
-                size,
-            },
-            padding: 0,
-        };
-        self.live_atlas_keys += 1;
-        self.allocated_tiles += 1;
-        Some(tile)
-    }
-
-    fn deallocate_tile(&mut self, tile_id: TileId) {
-        self.allocator.deallocate(tile_id.into());
-        self.allocated_tiles -= 1;
-    }
-
     fn upload(&self, origin: Point<DevicePixels>, upload: &AtlasUpload<'_>) -> Result<()> {
         ensure!(
-            self.id.kind == upload.kind,
+            self.page.id.kind == upload.kind,
             "atlas upload kind does not match texture"
         );
         ensure!(
             !self.shares_pixels,
             "cannot upload into a texture that shares image pixels"
         );
+        let size = self.page.size();
         let width = upload.size.width.0 as usize;
         let height = upload.size.height.0 as usize;
         ensure!(
@@ -679,10 +596,10 @@ impl MetalAtlasTexture {
                 && origin.y.0 >= 0
                 && (origin.x.0 as usize)
                     .checked_add(width)
-                    .is_some_and(|end| end <= self.size.width.0 as usize)
+                    .is_some_and(|end| end <= size.width.0 as usize)
                 && (origin.y.0 as usize)
                     .checked_add(height)
-                    .is_some_and(|end| end <= self.size.height.0 as usize),
+                    .is_some_and(|end| end <= size.height.0 as usize),
             "atlas upload is outside texture bounds"
         );
         if let Some(backing) = &self.linear_backing {
@@ -739,14 +656,6 @@ impl MetalAtlasTexture {
         }
         Ok(())
     }
-
-    fn decrement_ref_count(&mut self) {
-        self.live_atlas_keys -= 1;
-    }
-
-    fn is_unreferenced(&mut self) -> bool {
-        self.live_atlas_keys == 0
-    }
 }
 
 struct AtlasUpload<'a> {
@@ -779,7 +688,7 @@ impl<'a> AtlasUpload<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{PlatformAtlas, point, size};
+    use gpui::{Bounds, PlatformAtlas, point, size};
     use objc2::rc::autoreleasepool;
     use objc2_metal::{
         MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
@@ -1726,12 +1635,13 @@ mod tests {
                 None,
             )?;
             assert!(page.linear_backing.is_some());
-            let page_width = page.size.width.0 as usize;
-            let page_height = page.size.height.0 as usize;
+            let page_size = page.page.size();
+            let page_width = page_size.width.0 as usize;
+            let page_height = page_size.height.0 as usize;
             let mut expected = vec![0u8; page_width * page_height * 4];
             page.upload(
                 Point::default(),
-                &AtlasUpload::new(AtlasTextureKind::Polychrome, page.size, &expected)?,
+                &AtlasUpload::new(AtlasTextureKind::Polychrome, page_size, &expected)?,
             )?;
 
             // Contiguous full-width band at y = 16 (`dst_x == 0 && row_bytes == backing.row_bytes`).
@@ -1801,7 +1711,7 @@ mod tests {
             );
             assert!(
                 page.upload(
-                    point(DevicePixels(page.size.width.0), DevicePixels(0)),
+                    point(DevicePixels(page_size.width.0), DevicePixels(0)),
                     &AtlasUpload::new(
                         AtlasTextureKind::Polychrome,
                         size(DevicePixels(1), DevicePixels(1)),

@@ -158,7 +158,7 @@ impl<'a> Tiles<'a> {
         }
         // The part that a moving crop shows changes all the time.
         let index = index_of(sprite.tile.bounds.origin);
-        let stored = self.0.polychrome.tiles.get(index)?.as_ref()?;
+        let stored = self.0.polychrome.slots.get(index)?;
         if tile.width != stored.width || tile.height != stored.height {
             return None;
         }

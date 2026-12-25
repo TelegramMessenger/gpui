@@ -3,8 +3,9 @@ use std::{borrow::Cow, cell::RefCell, ops::Deref, sync::Arc};
 use anyhow::{Result, ensure};
 use gpui::{
     AtlasBackend, AtlasEntry, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId,
-    AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, RenderImageParams,
-    RenderSvgParams, Size, SpareAtlasPool, SvgAlphaMask, TileId, is_dedicated_atlas_size, point,
+    AtlasTextureKind, AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point,
+    RenderImageParams, RenderSvgParams, Size, SpareAtlasPool, SvgAlphaMask, TileId,
+    atlas_texture_byte_size, is_large_atlas_image, is_valid_atlas_tile_size, point,
 };
 
 #[cfg(gpui_frame_damage)]
@@ -18,10 +19,10 @@ pub(crate) use thumbnails::Thumbnail;
 /// The largest side of an image. There is no hardware limit, but callers scale down what doesn't
 /// fit, and nothing on a screen needs more.
 const MAX_TEXTURE_SIZE: DevicePixels = DevicePixels(16384);
-
-fn is_large_image(kind: AtlasTextureKind, is_image: bool, size: Size<DevicePixels>) -> bool {
-    is_image && kind == AtlasTextureKind::Polychrome && is_dedicated_atlas_size(size)
-}
+const MAX_TEXTURE_EXTENT: Size<DevicePixels> = Size {
+    width: MAX_TEXTURE_SIZE,
+    height: MAX_TEXTURE_SIZE,
+};
 
 /// Glyphs and images in ordinary memory, each in an allocation of its own.
 ///
@@ -53,8 +54,7 @@ struct Textures {
 }
 
 struct TileList<T> {
-    tiles: Vec<Option<StoredTile<T>>>,
-    free: Vec<usize>,
+    slots: AtlasTextureList<StoredTile<T>>,
     bytes: usize,
 }
 
@@ -91,8 +91,7 @@ struct StoredTile<T> {
 impl<T> Default for TileList<T> {
     fn default() -> Self {
         Self {
-            tiles: Vec::new(),
-            free: Vec::new(),
+            slots: AtlasTextureList::default(),
             bytes: 0,
         }
     }
@@ -247,24 +246,14 @@ fn index_of(origin: Point<DevicePixels>) -> usize {
 impl<T: Texel> TileList<T> {
     fn insert(&mut self, tile: StoredTile<T>) -> Point<DevicePixels> {
         self.bytes += size_of_val(&*tile.texels);
-        let index = match self.free.pop() {
-            Some(index) => {
-                self.tiles[index] = Some(tile);
-                index
-            }
-            None => {
-                self.tiles.push(Some(tile));
-                self.tiles.len() - 1
-            }
-        };
+        let index = self.slots.next_index();
+        self.slots.insert_at_next_index(tile);
         origin_of(index)
     }
 
     fn remove(&mut self, origin: Point<DevicePixels>) -> Option<StoredTile<T>> {
-        let index = index_of(origin);
-        let tile = self.tiles.get_mut(index)?.take()?;
+        let tile = self.slots.remove_slot(index_of(origin))?;
         self.bytes -= size_of_val(&*tile.texels);
-        self.free.push(index);
         Some(tile)
     }
 
@@ -272,23 +261,25 @@ impl<T: Texel> TileList<T> {
     fn trim(&mut self) {
         /// How many places are kept for the next tiles.
         const ROOM: usize = 256;
-        if self.tiles.len() <= ROOM || self.free.len() < self.tiles.len() / 4 * 3 {
+        let tiles = &mut self.slots.textures;
+        let free = &mut self.slots.free_list;
+        if tiles.len() <= ROOM || free.len() < tiles.len() / 4 * 3 {
             return;
         }
-        let used = self.tiles.iter().rposition(Option::is_some);
+        let used = tiles.iter().rposition(Option::is_some);
         let used = used.map_or(0, |last| last + 1);
-        if used < self.tiles.len() {
-            self.tiles.truncate(used);
-            self.tiles.shrink_to(used + ROOM);
-            self.free.retain(|index| *index < used);
-            self.free.shrink_to(used + ROOM);
+        if used < tiles.len() {
+            tiles.truncate(used);
+            tiles.shrink_to(used + ROOM);
+            free.retain(|index| *index < used);
+            free.shrink_to(used + ROOM);
         }
     }
 
     /// The part of a tile that a sprite shows and whether it is opaque, unless the tile was
     /// removed. A cached view can still paint such a tile once.
     fn get(&self, bounds: &Bounds<DevicePixels>) -> Option<(Tile<'_, T>, bool)> {
-        let stored = self.tiles.get(index_of(bounds.origin))?.as_ref()?;
+        let stored = self.slots.get(index_of(bounds.origin))?;
         let left = (bounds.origin.x.0 % CELL) as usize;
         let top = (bounds.origin.y.0 % CELL) as usize;
         let width = bounds.size.width.0.max(0) as usize;
@@ -437,12 +428,10 @@ impl Textures {
         pixels: &Arc<Vec<u8>>,
         is_premultiplied: bool,
     ) -> Option<AtlasTile> {
-        let (width, height) = (size.width.0, size.height.0);
-        if !(1..=MAX_TEXTURE_SIZE.0).contains(&width) || !(1..=MAX_TEXTURE_SIZE.0).contains(&height)
-        {
+        if !is_valid_atlas_tile_size(size, MAX_TEXTURE_EXTENT) {
             return None;
         }
-        let tile = StoredTile::share(width as usize, height as usize, pixels)?;
+        let tile = StoredTile::share(size.width.0 as usize, size.height.0 as usize, pixels)?;
         if !tile.is_opaque && !is_premultiplied {
             return None;
         }
@@ -478,14 +467,10 @@ impl AtlasBackend for Textures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
-        let bytes_per_pixel = kind.bytes_per_pixel();
         let (width, height) = (size.width.0, size.height.0);
         ensure!(
-            width > 0
-                && height > 0
-                && width <= MAX_TEXTURE_SIZE.0
-                && height <= MAX_TEXTURE_SIZE.0
-                && bytes.len() == width as usize * height as usize * bytes_per_pixel,
+            is_valid_atlas_tile_size(size, MAX_TEXTURE_EXTENT)
+                && bytes.len() == atlas_texture_byte_size(kind, size),
             "{} bytes don't make a tile of {width} by {height} pixels",
             bytes.len()
         );
@@ -497,7 +482,7 @@ impl AtlasBackend for Textures {
             }
             AtlasTextureKind::Polychrome => {
                 let pixels = bytes.as_chunks().0;
-                let large = is_large_image(kind, is_image, size);
+                let large = is_large_atlas_image(kind, is_image, size);
                 if large {
                     self.spare_polychrome.record_large_image(size);
                 }
@@ -575,7 +560,10 @@ mod tests {
         };
         let places = || {
             let state = atlas.state.borrow();
-            let TileList { tiles, free, .. } = &state.backend.polychrome;
+            let AtlasTextureList {
+                textures: tiles,
+                free_list: free,
+            } = &state.backend.polychrome.slots;
             (tiles.capacity(), free.capacity())
         };
         let kept = insert(0)?.context("the atlas has no tile")?;
@@ -729,7 +717,7 @@ mod tests {
     fn stored_tile(atlas: &CpuAtlas, tile: &AtlasTile) -> (Vec<u32>, usize, bool) {
         let state = atlas.state.borrow();
         let index = index_of(tile.bounds.origin);
-        let stored = state.backend.polychrome.tiles[index]
+        let stored = state.backend.polychrome.slots[index]
             .as_ref()
             .expect("the tile is stored");
         (stored.texels.to_vec(), stored.stride, stored.is_opaque)
@@ -738,7 +726,7 @@ mod tests {
     fn stored_texels_ptr(atlas: &CpuAtlas, tile: &AtlasTile) -> *const u32 {
         let state = atlas.state.borrow();
         let index = index_of(tile.bounds.origin);
-        state.backend.polychrome.tiles[index]
+        state.backend.polychrome.slots[index]
             .as_ref()
             .expect("the tile is stored")
             .texels

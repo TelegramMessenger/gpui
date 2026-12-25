@@ -1,11 +1,11 @@
 use anyhow::{Context as _, Result};
-use etagere::AtlasAllocator;
 use gpui::{
-    AtlasBackend, AtlasChanges, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId,
-    AtlasTextureKind, AtlasTextureStorage, AtlasTile, Bounds, DEFAULT_ATLAS_SIZE, DevicePixels,
-    INITIAL_NON_IMAGE_ATLAS_SIZE, ITEM_SPLIT_THRESHOLD, MAX_PACKED_TILES_PER_TEXTURE,
-    PlatformAtlas, Point, Size, SpareAtlasPool, device_size_to_etagere, etagere_point_to_device,
-    is_dedicated_atlas_size, validate_atlas_tile_upload,
+    AtlasBackend, AtlasChanges, AtlasInvalidationFlag, AtlasKey, AtlasPage, AtlasState,
+    AtlasTextureId, AtlasTextureKind, AtlasTextureStorage, AtlasTile, Bounds, BufferRetention,
+    DEFAULT_ATLAS_SIZE, DevicePixels, HALF_WIDTH_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE,
+    MAX_IDLE_BUFFER_BYTES, PlatformAtlas, Point, Size, SpareAtlasPool, atlas_texture_byte_size,
+    is_dedicated_atlas_size, is_large_atlas_image, is_valid_atlas_tile_size, page_of_whole_tiles,
+    validate_atlas_tile_upload,
 };
 #[cfg(not(target_family = "wasm"))]
 use parking_lot::Mutex;
@@ -26,9 +26,6 @@ const MAX_SHELF_STRIP_PITCH: usize = 8 * ROW_BYTES_ALIGNMENT;
 const MAX_SHELF_STRIP_HEIGHT: i32 = 128;
 const MAX_SHELF_STAGING_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_UPLOAD_BYTES: usize = 256 * 1024;
-const MIN_STAGING_SHRINK_CAPACITY_BYTES: usize = 16 * 1024;
-const STAGING_SHRINK_DIVISOR: usize = 4;
-const STAGING_SHRINK_FRAMES: u32 = 64;
 /// wgpu keeps the staging memory and destination textures of queued writes until the
 /// next submit, and no frame is submitted while a window is hidden, so the atlas submits
 /// past this much.
@@ -37,35 +34,6 @@ const MAX_STAGED_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 /// that is released this soon leaves its texture to the images that are added until the next
 /// frame is drawn.
 const SPARE_TEXTURE_FRAMES: u64 = 8;
-
-fn allocator_options(vertical_shelves: bool) -> etagere::AllocatorOptions {
-    etagere::AllocatorOptions {
-        vertical_shelves,
-        ..etagere::DEFAULT_OPTIONS
-    }
-}
-
-/// Returns the part of a default page that whole images of this size fill, so that a page
-/// for equal images has no empty edge. It holds as many of them as a default page.
-fn page_of_whole_tiles(tile: Size<DevicePixels>) -> Size<DevicePixels> {
-    if tile.height.0 <= ITEM_SPLIT_THRESHOLD {
-        return DEFAULT_ATLAS_SIZE;
-    }
-    // Etagere makes a shelf wider than its tiles, and the rectangle includes that.
-    AtlasAllocator::with_options(
-        device_size_to_etagere(DEFAULT_ATLAS_SIZE),
-        &allocator_options(true),
-    )
-    .allocate(device_size_to_etagere(tile))
-    .map_or(DEFAULT_ATLAS_SIZE, |allocation| {
-        let cell = allocation.rectangle.size();
-        let whole = |page: DevicePixels, cell: i32| DevicePixels(page.0 / cell * cell);
-        Size {
-            width: whole(DEFAULT_ATLAS_SIZE.width, cell.width),
-            height: whole(DEFAULT_ATLAS_SIZE.height, cell.height),
-        }
-    })
-}
 
 #[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
@@ -126,7 +94,6 @@ struct WgpuAtlasTextures {
     live_image_bytes: usize,
     live_textures: usize,
     peak_bytes: usize,
-    next_texture_generation: u64,
     dropped_textures: bool,
     /// The tiles that were written or cleared since the last frame.
     changes: AtlasChanges,
@@ -176,7 +143,6 @@ impl WgpuAtlas {
             live_image_bytes: 0,
             live_textures: 0,
             peak_bytes: 0,
-            next_texture_generation: 0,
             dropped_textures: false,
             changes: AtlasChanges::default(),
             dropped_texture_count: 0,
@@ -343,7 +309,7 @@ impl WgpuAtlas {
     }
 
     pub(crate) fn texture_generation(&self, id: AtlasTextureId) -> Option<u64> {
-        Some(self.state.borrow().backend.storage.get(id)?.generation)
+        Some(self.state.borrow().backend.storage.get(id)?.page.generation)
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -356,7 +322,7 @@ impl WgpuAtlas {
         let texture = state.backend.storage.get(id)?;
         Some(WgpuTextureInfo {
             view: texture.view.clone(),
-            generation: texture.generation,
+            generation: texture.page.generation,
         })
     }
 
@@ -365,15 +331,7 @@ impl WgpuAtlas {
     pub fn clear(&self) {
         self.state.borrow_mut().clear(|textures| {
             textures.dropped_textures |= textures.storage.has_live_textures();
-            textures.changes = AtlasChanges::Everything;
-            textures.storage = WgpuAtlasStorage::default();
-            textures.spare_textures.clear();
-            textures.reset_queued_bytes();
-            textures.reset_staging_retention();
-            textures.live_packed_bytes = 0;
-            textures.live_dedicated_bytes = 0;
-            textures.live_image_bytes = 0;
-            textures.live_textures = 0;
+            textures.reset_storage();
         });
     }
 
@@ -386,22 +344,46 @@ impl WgpuAtlas {
             textures.queue = context.queue.clone();
             textures.max_texture_size = textures.device.limits().max_texture_dimension_2d;
             textures.color_texture_format = context.color_texture_format();
-            textures.storage = WgpuAtlasStorage::default();
-            textures.spare_textures.clear();
-            textures.reset_queued_bytes();
-            textures.reset_staging_retention();
-            textures.live_packed_bytes = 0;
-            textures.live_dedicated_bytes = 0;
-            textures.live_image_bytes = 0;
-            textures.live_textures = 0;
+            textures.reset_storage();
             textures.dropped_textures = false;
-            textures.changes = AtlasChanges::Everything;
             #[cfg(not(target_family = "wasm"))]
             {
                 textures.reclaim_poll.lock().stopped = true;
                 textures.reclaim_poll = Arc::new(Mutex::new(ReclaimPollState::default()));
             }
         });
+    }
+
+    fn remove_tiles(&self, label: &str, remove: impl FnOnce(&mut AtlasState<WgpuAtlasTextures>)) {
+        if self.device_lost() {
+            return;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let reclaim_targets = {
+            let mut state = self.state.borrow_mut();
+            let dropped_before = state.backend.dropped_texture_count;
+            remove(&mut state);
+            (state.backend.dropped_texture_count != dropped_before).then(|| {
+                (
+                    Arc::clone(&state.backend.device),
+                    Arc::clone(&state.backend.queue),
+                    Arc::clone(&state.backend.reclaim_poll),
+                )
+            })
+        };
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = label;
+            remove(&mut self.state.borrow_mut());
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some((device, queue, reclaim_poll)) = reclaim_targets {
+            match device.poll(wgpu::PollType::Poll) {
+                Ok(wgpu::PollStatus::QueueEmpty) => {}
+                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
+                Err(error) => log::debug!("wgpu atlas {label} poll skipped: {error}"),
+            }
+        }
     }
 
     fn device_lost(&self) -> bool {
@@ -442,61 +424,11 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
-        if self.device_lost() {
-            return;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        let reclaim_targets = {
-            let mut state = self.state.borrow_mut();
-            let dropped_before = state.backend.dropped_texture_count;
-            state.remove(key);
-            (state.backend.dropped_texture_count != dropped_before).then(|| {
-                (
-                    Arc::clone(&state.backend.device),
-                    Arc::clone(&state.backend.queue),
-                    Arc::clone(&state.backend.reclaim_poll),
-                )
-            })
-        };
-        #[cfg(target_family = "wasm")]
-        self.state.borrow_mut().remove(key);
-        #[cfg(not(target_family = "wasm"))]
-        if let Some((device, queue, reclaim_poll)) = reclaim_targets {
-            match device.poll(wgpu::PollType::Poll) {
-                Ok(wgpu::PollStatus::QueueEmpty) => {}
-                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
-                Err(error) => log::debug!("wgpu atlas remove poll skipped: {error}"),
-            }
-        }
+        self.remove_tiles("remove", |state| state.remove(key));
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        if self.device_lost() {
-            return;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        let reclaim_targets = {
-            let mut state = self.state.borrow_mut();
-            let dropped_before = state.backend.dropped_texture_count;
-            state.remove_where(predicate);
-            (state.backend.dropped_texture_count != dropped_before).then(|| {
-                (
-                    Arc::clone(&state.backend.device),
-                    Arc::clone(&state.backend.queue),
-                    Arc::clone(&state.backend.reclaim_poll),
-                )
-            })
-        };
-        #[cfg(target_family = "wasm")]
-        self.state.borrow_mut().remove_where(predicate);
-        #[cfg(not(target_family = "wasm"))]
-        if let Some((device, queue, reclaim_poll)) = reclaim_targets {
-            match device.poll(wgpu::PollType::Poll) {
-                Ok(wgpu::PollStatus::QueueEmpty) => {}
-                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
-                Err(error) => log::debug!("wgpu atlas remove_where poll skipped: {error}"),
-            }
-        }
+        self.remove_tiles("remove_where", |state| state.remove_where(predicate));
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
@@ -555,18 +487,15 @@ impl AtlasBackend for WgpuAtlasTextures {
         let Some(texture) = self.storage.get_mut(id) else {
             return;
         };
-        texture.allocator.deallocate(tile.tile_id.into());
-        texture.decrement_ref_count();
-        if !texture.is_unreferenced() {
+        texture.page.deallocate(tile.tile_id);
+        if !texture.page.is_unreferenced() {
             return;
         }
         let Some(texture) = self.storage.remove_slot(id) else {
             return;
         };
         if let Some(bounds) = self.image_strip.discard(id) {
-            let image_bytes = (bounds.size.width.0 as usize)
-                .saturating_mul(bounds.size.height.0 as usize)
-                .saturating_mul(id.kind.bytes_per_pixel());
+            let image_bytes = atlas_texture_byte_size(id.kind, bounds.size);
             self.pending_upload_bytes = self.pending_upload_bytes.saturating_sub(image_bytes);
             self.pending_upload_padding_bytes = self
                 .pending_upload_padding_bytes
@@ -577,12 +506,12 @@ impl AtlasBackend for WgpuAtlasTextures {
         self.pending_upload_padding_bytes = self
             .pending_upload_padding_bytes
             .saturating_sub(discarded_padding);
-        if texture.dedicated {
+        if texture.page.dedicated {
             self.live_dedicated_bytes = self.live_dedicated_bytes.saturating_sub(texture.byte_size);
         } else {
             self.live_packed_bytes = self.live_packed_bytes.saturating_sub(texture.byte_size);
         }
-        if texture.is_image {
+        if texture.page.is_image {
             self.live_image_bytes = self.live_image_bytes.saturating_sub(texture.byte_size);
         }
         self.live_textures = self.live_textures.saturating_sub(1);
@@ -597,15 +526,10 @@ impl AtlasBackend for WgpuAtlasTextures {
                 self.submit_uploads();
             }
         }
-        if texture.dedicated
-            && texture.is_image
-            && self.frame - texture.created_in <= SPARE_TEXTURE_FRAMES
+        if texture.page.is_large_image() && self.frame - texture.created_in <= SPARE_TEXTURE_FRAMES
         {
-            let size = Size::new(
-                DevicePixels(texture.texture.width() as i32),
-                DevicePixels(texture.texture.height() as i32),
-            );
-            self.spare_textures.push(size, texture.byte_size, texture);
+            self.spare_textures
+                .push(texture.page.size(), texture.byte_size, texture);
         }
     }
 
@@ -617,18 +541,30 @@ impl AtlasBackend for WgpuAtlasTextures {
 }
 
 impl WgpuAtlasTextures {
+    fn reset_storage(&mut self) {
+        self.storage.clear();
+        self.spare_textures.clear();
+        self.reset_queued_bytes();
+        self.reset_staging_retention();
+        self.live_packed_bytes = 0;
+        self.live_dedicated_bytes = 0;
+        self.live_image_bytes = 0;
+        self.live_textures = 0;
+        self.changes = AtlasChanges::Everything;
+    }
+
+    fn max_atlas_size(&self) -> Size<DevicePixels> {
+        let side = DevicePixels(self.max_texture_size as i32);
+        Size::new(side, side)
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
         is_image: bool,
     ) -> Option<(AtlasTile, DevicePixels)> {
-        let max_texture_size = self.max_texture_size as i32;
-        if size.width.0 <= 0
-            || size.height.0 <= 0
-            || size.width.0 > max_texture_size
-            || size.height.0 > max_texture_size
-        {
+        if !is_valid_atlas_tile_size(size, self.max_atlas_size()) {
             return None;
         }
         let dedicated = is_dedicated_atlas_size(size);
@@ -638,15 +574,15 @@ impl WgpuAtlasTextures {
             if let Some(allocated) = textures
                 .iter_mut()
                 .rev()
-                .filter(|texture| !texture.dedicated && texture.is_image == is_image)
-                .find_map(|texture| texture.allocate(size))
+                .filter(|texture| texture.page.can_pack(is_image))
+                .find_map(|texture| texture.page.allocate_with_shelf_height(size))
             {
                 return Some(allocated);
             }
         }
 
         let texture = self.push_texture(size, texture_kind, dedicated, is_image)?;
-        texture.allocate(size)
+        texture.page.allocate_with_shelf_height(size)
     }
 
     fn packed_page_size(
@@ -657,10 +593,8 @@ impl WgpuAtlasTextures {
     ) -> Size<DevicePixels> {
         let tile_width = tile_size.width;
         let mut pages = self.storage[kind]
-            .textures
             .iter()
-            .flatten()
-            .filter(|texture| !texture.dedicated && texture.is_image == is_image);
+            .filter(|texture| texture.page.can_pack(is_image));
         if !is_image && pages.next().is_none() {
             return INITIAL_NON_IMAGE_ATLAS_SIZE;
         }
@@ -670,7 +604,7 @@ impl WgpuAtlasTextures {
                 return DEFAULT_ATLAS_SIZE;
             }
             let full_width = DEFAULT_ATLAS_SIZE.width.0;
-            let width = match first.map(|page| page.texture.width() as i32) {
+            let width = match first.map(|page| page.page.size().width.0) {
                 Some(used) if full_width - used >= tile_width.0 => full_width - used,
                 _ => full_width / 4,
             };
@@ -679,7 +613,6 @@ impl WgpuAtlasTextures {
                 ..DEFAULT_ATLAS_SIZE
             };
         }
-        let half_width = DEFAULT_ATLAS_SIZE.width.0 / 2;
         let shelf_alignment = if tile_width.0 < 128 { 16 } else { 32 };
         if is_image
             && tile_width.0 >= 16
@@ -687,20 +620,15 @@ impl WgpuAtlasTextures {
             && DEFAULT_ATLAS_SIZE.width.0 / tile_width.0 % 2 == 0
             && pages.nth(1).is_none()
         {
-            return Size {
-                width: DevicePixels(half_width),
-                ..DEFAULT_ATLAS_SIZE
-            };
+            return HALF_WIDTH_ATLAS_SIZE;
         }
         if is_image
-            && self.storage[kind]
-                .textures
-                .iter()
-                .flatten()
-                .any(|texture| texture.is_image && texture.only_tile_size == Some(tile_size))
+            && self.storage[kind].iter().any(|texture| {
+                texture.page.is_image && texture.page.uniform_tile_size() == Some(tile_size)
+            })
         {
             // Images of this size alone have filled a page, as in a grid of thumbnails.
-            return page_of_whole_tiles(tile_size);
+            return page_of_whole_tiles(tile_size, true);
         }
         DEFAULT_ATLAS_SIZE
     }
@@ -712,12 +640,7 @@ impl WgpuAtlasTextures {
         dedicated: bool,
         is_image: bool,
     ) -> Option<&mut WgpuAtlasTexture> {
-        let max_texture_size = self.max_texture_size as i32;
-        let max_atlas_size = Size {
-            width: DevicePixels(max_texture_size),
-            height: DevicePixels(max_texture_size),
-        };
-
+        let max_atlas_size = self.max_atlas_size();
         let size = if dedicated {
             min_size.min(&max_atlas_size)
         } else {
@@ -728,11 +651,9 @@ impl WgpuAtlasTextures {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
         };
-        let byte_size = (size.width.0 as usize)
-            .saturating_mul(size.height.0 as usize)
-            .saturating_mul(kind.bytes_per_pixel());
+        let byte_size = atlas_texture_byte_size(kind, size);
 
-        let spare = (dedicated && is_image)
+        let spare = is_large_atlas_image(kind, is_image, min_size)
             .then(|| {
                 self.spare_textures
                     .take_where(size, |spare| spare.format == format)
@@ -745,30 +666,16 @@ impl WgpuAtlasTextures {
         };
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let texture_list = &mut self.storage[kind];
-        let index = texture_list.next_index();
-        let generation = self.next_texture_generation;
-        self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
-
+        let page = self
+            .storage
+            .new_page(kind, size, dedicated, is_image, is_image && !dedicated);
         let atlas_texture = WgpuAtlasTexture {
-            id: AtlasTextureId {
-                index: index as u32,
-                kind,
-            },
-            generation,
+            page,
             created_in: self.frame,
-            dedicated,
-            is_image,
             byte_size,
-            only_tile_size: Some(min_size),
-            allocator: AtlasAllocator::with_options(
-                device_size_to_etagere(size),
-                &allocator_options(is_image && !dedicated),
-            ),
             format,
             texture,
             view,
-            live_atlas_keys: 0,
         };
 
         if dedicated {
@@ -787,7 +694,7 @@ impl WgpuAtlasTextures {
             self.peak_bytes = total;
         }
 
-        Some(texture_list.insert_at_next_index(atlas_texture))
+        Some(self.storage[kind].insert_at_next_index(atlas_texture))
     }
 
     fn create_texture(
@@ -853,9 +760,9 @@ impl WgpuAtlasTextures {
         let padding_bytes = texture.upload_padding_bytes(bounds.size);
         let format = texture.format;
         let pixel_bytes = id.kind.bytes_per_pixel();
-        let texture_width = texture.texture.width() as usize;
-        let dedicated = texture.dedicated;
-        let is_image = texture.is_image;
+        let texture_width = texture.page.size().width.0 as usize;
+        let dedicated = texture.page.dedicated;
+        let is_image = texture.page.is_image;
         let row_bytes = bounds.size.width.0 as usize * pixel_bytes;
         let height = bounds.size.height.0 as usize;
         let can_batch = !dedicated && bytes.len() == row_bytes * height;
@@ -1011,43 +918,12 @@ fn write_shelf_tile_rows(
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct StagingBufferRetention {
-    low_usage_frames: u32,
-    peak_low_bytes: usize,
-}
-
-impl StagingBufferRetention {
-    fn shrink_target_bytes(
-        &mut self,
-        frame_peak_bytes: usize,
-        capacity_bytes: usize,
-    ) -> Option<usize> {
-        if capacity_bytes > MIN_STAGING_SHRINK_CAPACITY_BYTES
-            && frame_peak_bytes <= capacity_bytes / STAGING_SHRINK_DIVISOR
-        {
-            self.peak_low_bytes = self.peak_low_bytes.max(frame_peak_bytes);
-            self.low_usage_frames += 1;
-            if self.low_usage_frames >= STAGING_SHRINK_FRAMES {
-                let target = self
-                    .peak_low_bytes
-                    .saturating_mul(2)
-                    .checked_next_power_of_two()
-                    .unwrap_or(usize::MAX)
-                    .max(MIN_STAGING_SHRINK_CAPACITY_BYTES);
-                self.reset();
-                return (target < capacity_bytes).then_some(target);
-            }
-        } else {
-            self.reset();
-        }
-        None
-    }
-
-    fn reset(&mut self) {
-        self.low_usage_frames = 0;
-        self.peak_low_bytes = 0;
-    }
+fn rounded_shrink_target(target_bytes: usize, capacity_bytes: usize) -> Option<usize> {
+    let target = target_bytes
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX)
+        .max(MAX_IDLE_BUFFER_BYTES);
+    (target < capacity_bytes).then_some(target)
 }
 
 #[derive(Default)]
@@ -1055,7 +931,7 @@ struct ImageUploadStrip {
     region: Option<(AtlasTextureId, Bounds<DevicePixels>)>,
     pixels: Vec<[u8; 4]>,
     frame_peak_bytes: usize,
-    retention: StagingBufferRetention,
+    retention: BufferRetention,
 }
 
 impl ImageUploadStrip {
@@ -1108,15 +984,14 @@ impl ImageUploadStrip {
         debug_assert!(self.region.is_none() && self.pixels.is_empty());
         let frame_peak = std::mem::take(&mut self.frame_peak_bytes);
         let capacity_bytes = self.capacity_bytes();
-        let release_all = self.retention.peak_low_bytes == 0 && frame_peak == 0;
-        if let Some(target_bytes) = self
-            .retention
-            .shrink_target_bytes(frame_peak, capacity_bytes)
+        if let Some(target_bytes) =
+            self.retention
+                .shrink_target(frame_peak, capacity_bytes, MAX_IDLE_BUFFER_BYTES)
         {
-            if release_all {
+            if target_bytes == 0 {
                 self.pixels = Vec::new();
-            } else {
-                self.pixels = Vec::with_capacity(target_bytes / size_of::<[u8; 4]>());
+            } else if let Some(target) = rounded_shrink_target(target_bytes, capacity_bytes) {
+                self.pixels = Vec::with_capacity(target / size_of::<[u8; 4]>());
             }
         }
     }
@@ -1204,7 +1079,7 @@ struct ShelfUploadStaging {
     bytes: Vec<u8>,
     used_len: usize,
     frame_peak_bytes: usize,
-    retention: StagingBufferRetention,
+    retention: BufferRetention,
     tick: u64,
 }
 
@@ -1215,7 +1090,7 @@ impl Default for ShelfUploadStaging {
             bytes: Vec::new(),
             used_len: 0,
             frame_peak_bytes: 0,
-            retention: StagingBufferRetention::default(),
+            retention: BufferRetention::default(),
             tick: 0,
         }
     }
@@ -1491,11 +1366,12 @@ impl ShelfUploadStaging {
         debug_assert!(!self.has_active_slots() && self.used_len == 0);
         let frame_peak = std::mem::take(&mut self.frame_peak_bytes);
         let capacity_bytes = self.bytes.capacity();
-        if let Some(target_bytes) = self
-            .retention
-            .shrink_target_bytes(frame_peak, capacity_bytes)
+        if let Some(target_bytes) =
+            self.retention
+                .shrink_target(frame_peak, capacity_bytes, MAX_IDLE_BUFFER_BYTES)
+            && let Some(target) = rounded_shrink_target(target_bytes, capacity_bytes)
         {
-            self.bytes = Vec::with_capacity(target_bytes);
+            self.bytes = Vec::with_capacity(target);
         }
     }
 
@@ -1508,20 +1384,13 @@ impl ShelfUploadStaging {
 type WgpuAtlasStorage = AtlasTextureStorage<WgpuAtlasTexture>;
 
 struct WgpuAtlasTexture {
-    id: AtlasTextureId,
-    generation: u64,
+    page: AtlasPage,
     /// The frame that it was added for.
     created_in: u64,
-    dedicated: bool,
-    is_image: bool,
-    /// The size of every tile added so far, or `None` once two sizes were mixed.
-    only_tile_size: Option<Size<DevicePixels>>,
     byte_size: usize,
-    allocator: AtlasAllocator,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     format: wgpu::TextureFormat,
-    live_atlas_keys: u32,
 }
 
 impl WgpuAtlasTexture {
@@ -1559,43 +1428,13 @@ impl WgpuAtlasTexture {
         );
     }
 
-    fn allocate(&mut self, size: Size<DevicePixels>) -> Option<(AtlasTile, DevicePixels)> {
-        if !self.dedicated && self.live_atlas_keys >= MAX_PACKED_TILES_PER_TEXTURE {
-            return None;
-        }
-        let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
-        let shelf_height = DevicePixels(allocation.rectangle.height());
-        let tile = AtlasTile {
-            texture_id: self.id,
-            tile_id: allocation.id.into(),
-            padding: 0,
-            bounds: Bounds {
-                origin: etagere_point_to_device(allocation.rectangle.min),
-                size,
-            },
-        };
-        if self.only_tile_size != Some(size) {
-            self.only_tile_size = None;
-        }
-        self.live_atlas_keys += 1;
-        Some((tile, shelf_height))
-    }
-
     fn upload_padding_bytes(&self, size: Size<DevicePixels>) -> usize {
         // wgpu выравнивает строки во временном буфере, а шаг выравнивания
         // очереди зависит от бэкенда и недоступен через публичный API.
         let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-        let row_bytes = (size.width.0 as usize).saturating_mul(self.id.kind.bytes_per_pixel());
+        let row_bytes = (size.width.0 as usize).saturating_mul(self.page.id.kind.bytes_per_pixel());
         let padding_per_row = (alignment - row_bytes % alignment) % alignment;
         padding_per_row.saturating_mul(size.height.0 as usize)
-    }
-
-    fn decrement_ref_count(&mut self) {
-        self.live_atlas_keys -= 1;
-    }
-
-    fn is_unreferenced(&self) -> bool {
-        self.live_atlas_keys == 0
     }
 }
 
@@ -2483,11 +2322,11 @@ mod tests {
     #[test]
     fn a_page_of_whole_tiles_holds_as_many_as_a_default_page() {
         let capacity = |page: Size<DevicePixels>, tile: Size<DevicePixels>| {
-            let mut allocator = AtlasAllocator::with_options(
-                device_size_to_etagere(page),
-                &allocator_options(true),
+            let mut allocator = etagere::AtlasAllocator::with_options(
+                gpui::device_size_to_etagere(page),
+                &gpui::etagere_allocator_options(true),
             );
-            std::iter::from_fn(|| allocator.allocate(device_size_to_etagere(tile))).count()
+            std::iter::from_fn(|| allocator.allocate(gpui::device_size_to_etagere(tile))).count()
         };
         for height in (1..=24)
             .chain((25..=512).step_by(13))
@@ -2495,7 +2334,7 @@ mod tests {
         {
             for width in (1..=512).step_by(37).chain([341, 356, 512]) {
                 let tile = gpui::size(DevicePixels(width), DevicePixels(height));
-                let page = page_of_whole_tiles(tile);
+                let page = page_of_whole_tiles(tile, true);
                 assert_eq!(
                     capacity(page, tile),
                     capacity(DEFAULT_ATLAS_SIZE, tile),
@@ -3547,7 +3386,7 @@ mod tests {
         }
 
         // Brief dip (< 64 frames) followed by a high-usage frame must preserve warm capacity.
-        for _ in 0..(STAGING_SHRINK_FRAMES - 1) {
+        for _ in 0..(gpui::SHRINK_FRAMES - 1) {
             atlas.before_frame();
         }
         {
@@ -3561,7 +3400,7 @@ mod tests {
         }
         let third_burst = stage_burst(&atlas, 3)?;
         atlas.before_frame();
-        for _ in 0..(STAGING_SHRINK_FRAMES - 1) {
+        for _ in 0..(gpui::SHRINK_FRAMES - 1) {
             atlas.before_frame();
         }
         {
@@ -3574,10 +3413,7 @@ mod tests {
         atlas.before_frame();
         {
             let backend = &atlas.state.borrow().backend;
-            assert_eq!(
-                backend.shelf_strips.bytes.capacity(),
-                MIN_STAGING_SHRINK_CAPACITY_BYTES
-            );
+            assert_eq!(backend.shelf_strips.bytes.capacity(), MAX_IDLE_BUFFER_BYTES);
             assert_eq!(backend.image_strip.capacity_bytes(), 0);
         }
 
@@ -3602,7 +3438,7 @@ mod tests {
         };
         let small_image = [0x3Cu8; 64 * 64 * 4];
 
-        for frame in 0..STAGING_SHRINK_FRAMES {
+        for frame in 0..gpui::SHRINK_FRAMES {
             let glyph_tile = atlas.state.borrow_mut().backend.insert(
                 AtlasTextureKind::Monochrome,
                 false,
@@ -3619,7 +3455,7 @@ mod tests {
             atlas.state.borrow_mut().backend.remove(glyph_tile);
             atlas.state.borrow_mut().backend.remove(image_tile);
 
-            if frame + 1 < STAGING_SHRINK_FRAMES {
+            if frame + 1 < gpui::SHRINK_FRAMES {
                 let backend = &atlas.state.borrow().backend;
                 assert_eq!(backend.shelf_strips.bytes.capacity(), warm_shelf_cap);
                 assert!(backend.image_strip.capacity_bytes() >= 192 * 1024);
