@@ -3138,6 +3138,10 @@ impl HitboxId {
         self.0 >> 32 == other.0 >> 32
     }
 
+    pub(crate) fn sequence(self) -> u32 {
+        self.0 as u32
+    }
+
     /// A placeholder for tests where the identity of the hitbox does not matter.
     #[cfg(any(test, feature = "test-support"))]
     pub const fn placeholder() -> Self {

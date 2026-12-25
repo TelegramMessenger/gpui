@@ -711,20 +711,10 @@ impl HitboxId {
 
     /// See [`Hitbox::is_hovered_at`].
     pub(crate) fn is_hovered_at(self, position: Point<Pixels>, window: &Window) -> bool {
-        let mut hovered = false;
-        window.rendered_frame.records.hitboxes_rev(|hitbox| {
-            // На наведение влияют только сама цель и перекрывающие её преграды.
-            let blocks_hover = match hitbox.behavior {
-                HitboxBehavior::Normal => false,
-                HitboxBehavior::BlockMouse | HitboxBehavior::BlockMouseExceptScroll => true,
-            };
-            if (hitbox.id == self || blocks_hover) && hitbox.contains(position) {
-                hovered = hitbox.id == self;
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        });
-        hovered
+        window
+            .rendered_frame
+            .records
+            .is_hitbox_hovered_at(self, position)
     }
 
     fn hit_test(self, window: &Window) -> bool {
@@ -857,6 +847,9 @@ impl Hitbox {
     /// Checks whether this hitbox would be hovered at `position`, regardless of the current input
     /// modality or mouse position.
     pub fn is_hovered_at(&self, position: Point<Pixels>, window: &Window) -> bool {
+        if !self.bounds.contains(&position) {
+            return false;
+        }
         self.id.is_hovered_at(position, window)
     }
 
@@ -8416,7 +8409,7 @@ impl Window {
             clip,
             behavior,
         };
-        self.rendered_frame.records.current().hitboxes.push(hitbox);
+        self.rendered_frame.records.push_hitbox(hitbox);
         hitbox
     }
 
