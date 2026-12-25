@@ -25,6 +25,10 @@ impl TouchIds {
         self.active.get(&pointer_id).copied()
     }
 
+    pub(crate) fn is_single(&self) -> bool {
+        self.active.len() == 1
+    }
+
     pub(crate) fn end(&mut self, pointer_id: i32) -> Option<TouchId> {
         self.active.remove(&pointer_id)
     }
@@ -400,10 +404,12 @@ mod tests {
         assert_eq!(touch_ids.active(7), Some(first));
         assert_eq!(touch_ids.end(7), Some(first));
         assert_eq!(touch_ids.active(7), None);
+        assert!(touch_ids.is_single());
 
         let reused = touch_ids.start(7).expect("reused pointer touch id");
         assert_ne!(reused, first);
         assert_ne!(reused, concurrent);
+        assert!(!touch_ids.is_single());
     }
 
     #[test]

@@ -228,10 +228,9 @@ impl WebWindowInner {
                 };
                 this.state.borrow_mut().mouse_position = position;
                 this.report_pointer_modifiers(modifiers_from_mouse_event(&event, this.is_mac));
-                if this.touch_tap_candidate.get().is_none() {
-                    this.touch_tap_candidate
-                        .set(Some((event.pointer_id(), position)));
-                }
+                let single = this.touch_ids.borrow().is_single();
+                this.touch_tap_candidate
+                    .set(single.then_some((event.pointer_id(), position)));
                 this.dispatch_input(PlatformInput::Touch(TouchEvent {
                     id: touch_id,
                     phase: TouchPhase::Started,

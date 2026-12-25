@@ -208,18 +208,18 @@ fn a_window_behind_a_dialog_gets_no_new_fingers_but_the_last_of_the_old() {
 // GPUI turns the touches into clicks and scrolls itself, in `Window::dispatch_event`, for every
 // platform. Here the touches that a compositor sends reach a window of the test platform.
 #[gpui::test]
-fn a_tap_and_a_pan_on_the_touchscreen_click_and_scroll(cx: &mut gpui::TestAppContext) {
+fn a_tap_a_pan_and_a_pinch_on_the_touchscreen_reach_their_element(cx: &mut gpui::TestAppContext) {
     use gpui::{
         Context, InteractiveElement as _, IntoElement, Render, StatefulInteractiveElement as _,
         Styled as _, Window, div,
     };
     use std::cell::Cell;
 
-    struct Target(Rc<Cell<usize>>, Rc<Cell<f32>>);
+    struct Target(Rc<Cell<usize>>, Rc<Cell<f32>>, Rc<Cell<f32>>);
 
     impl Render for Target {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let (clicks, scrolled) = (self.0.clone(), self.1.clone());
+            let (clicks, scrolled, zoom) = (self.0.clone(), self.1.clone(), self.2.clone());
             div()
                 .id("target")
                 .size_full()
@@ -230,6 +230,7 @@ fn a_tap_and_a_pan_on_the_touchscreen_click_and_scroll(cx: &mut gpui::TestAppCon
                         .pixel_delta(gpui::px(20.), gpui::size(gpui::px(1.), gpui::px(1.)));
                     scrolled.set(scrolled.get() + f32::from(delta.y));
                 })
+                .on_pinch(move |event, _, _| zoom.set(zoom.get() * (1. + event.delta)))
         }
     }
 
@@ -244,9 +245,10 @@ fn a_tap_and_a_pan_on_the_touchscreen_click_and_scroll(cx: &mut gpui::TestAppCon
         }
     }));
     let (clicks, scrolled) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0.)));
+    let zoom = Rc::new(Cell::new(1.));
     let window = cx.add_window({
-        let (clicks, scrolled) = (clicks.clone(), scrolled.clone());
-        move |_, _| Target(clicks, scrolled)
+        let (clicks, scrolled, zoom) = (clicks.clone(), scrolled.clone(), zoom.clone());
+        move |_, _| Target(clicks, scrolled, zoom)
     });
     let mut handle = |touches: &Rc<RefCell<Vec<PlatformInput>>>| {
         for input in touches.take() {
@@ -269,6 +271,18 @@ fn a_tap_and_a_pan_on_the_touchscreen_click_and_scroll(cx: &mut gpui::TestAppCon
     handle(&touches);
     assert_eq!(clicks.get(), 1);
     assert!(scrolled.get() != 0., "the pan did not scroll");
+
+    scrolled.set(0.);
+    screen.down(&wayland_window, 2, 3000, (30., 40.));
+    screen.down(&wayland_window, 3, 3010, (60., 80.));
+    screen.motion(3, 3026, (150., 200.));
+    screen.motion(2, 3042, (90., 120.));
+    screen.up(3, 3058);
+    screen.motion(2, 3074, (90., 20.));
+    screen.up(2, 3090);
+    handle(&touches);
+    assert_eq!((clicks.get(), scrolled.get()), (1, 0.));
+    assert!((zoom.get() - 2.).abs() < 1e-5, "zoom: {}", zoom.get());
 }
 
 #[test]
@@ -283,6 +297,13 @@ fn a_tap_ends_a_composition_and_a_pan_leaves_it() {
     screen.motion(0, 16, (10., 60.));
     screen.motion(0, 32, (10., 20.));
     screen.up(0, 48);
+    assert_eq!(screen.client.state().pre_edit_text.as_deref(), Some("´"));
+
+    // So do two fingers that pinch.
+    screen.down(&window, 0, 60, (10., 20.));
+    screen.down(&window, 1, 64, (50., 20.));
+    screen.up(0, 80);
+    screen.up(1, 90);
     assert_eq!(screen.client.state().pre_edit_text.as_deref(), Some("´"));
 
     // A tap puts it in the text, as a click does.

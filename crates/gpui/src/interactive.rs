@@ -702,8 +702,8 @@ impl Default for ScrollDelta {
     }
 }
 
-/// A pinch gesture event from the platform, generated when the user performs
-/// a pinch-to-zoom gesture (typically on a trackpad).
+/// A pinch gesture event, generated when the user performs a pinch-to-zoom
+/// gesture on a trackpad or with two fingers on a touchscreen.
 ///
 #[derive(Clone, Debug, Default)]
 pub struct PinchEvent {

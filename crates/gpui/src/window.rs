@@ -3406,6 +3406,10 @@ impl Window {
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);
                         if !active {
+                            window.long_press_timer.take();
+                            if let Some(gesture) = window.touch_gestures.cancel_touches(None) {
+                                window.dispatch_recognized_touch_gesture(gesture, cx);
+                            }
                             // The release of a key that is down goes to another window.
                             window.focus_generation.advance();
                             window.mouse_press_generation =
@@ -9382,6 +9386,16 @@ impl Window {
                 if ended {
                     self.finish_long_press();
                 }
+            }
+            RecognizedTouchGesture::Pinch {
+                start_position,
+                event: mut pinch,
+            } => {
+                self.mouse_position = start_position;
+                pinch.modifiers = self.modifiers;
+                cx.propagate();
+                self.default_prevented = false;
+                self.dispatch_mouse_event(&pinch, cx);
             }
         }
     }
@@ -16761,18 +16775,114 @@ mod tests {
     }
 
     #[gpui::test]
+    fn two_fingers_zoom_the_element_that_they_land_on(cx: &mut TestAppContext) {
+        use crate::Modifiers;
+
+        type Heard = Rc<RefCell<Vec<(&'static str, TouchPhase)>>>;
+
+        struct Photos(Heard);
+
+        impl Render for Photos {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let photo = |name: &'static str| {
+                    let (pinches, scrolls, clicks) =
+                        (self.0.clone(), self.0.clone(), self.0.clone());
+                    div()
+                        .id(name)
+                        .size(px(100.))
+                        .on_pinch(move |event, _, _| {
+                            assert!(event.modifiers.control);
+                            pinches.borrow_mut().push((name, event.phase))
+                        })
+                        .on_scroll(move |event, _, _| {
+                            scrolls.borrow_mut().push(("scroll", event.touch_phase))
+                        })
+                        .on_click(move |_, _, _| {
+                            clicks.borrow_mut().push(("click", TouchPhase::Ended))
+                        })
+                };
+                div().flex().child(photo("left")).child(photo("right"))
+            }
+        }
+
+        let heard = Heard::default();
+        let (_, mut cx) = cx.add_window_view(|_, _| Photos(heard.clone()));
+        let cx = &mut cx;
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_modifiers_change(Modifiers::control());
+        for (id, phase, x, expected) in [
+            (1, TouchPhase::Started, 10., &[][..]),
+            (
+                1,
+                TouchPhase::Moved,
+                30.,
+                &[("scroll", TouchPhase::Started)],
+            ),
+            (
+                2,
+                TouchPhase::Started,
+                70.,
+                &[
+                    ("scroll", TouchPhase::Cancelled),
+                    ("left", TouchPhase::Started),
+                ],
+            ),
+            (2, TouchPhase::Moved, 190., &[("left", TouchPhase::Moved)]),
+            (2, TouchPhase::Ended, 190., &[("left", TouchPhase::Ended)]),
+            (1, TouchPhase::Moved, 90., &[]),
+            (1, TouchPhase::Ended, 90., &[]),
+        ] {
+            cx.simulate_event(TouchEvent {
+                id: TouchId(id),
+                phase,
+                position: point(px(x), px(50.)),
+                ..Default::default()
+            });
+            assert_eq!(heard.take(), expected, "touch {id} {phase:?}");
+        }
+        for (id, phase, x) in [
+            (3, TouchPhase::Started, 80.),
+            (4, TouchPhase::Started, 180.),
+            (3, TouchPhase::Moved, 10.),
+        ] {
+            cx.simulate_event(TouchEvent {
+                id: TouchId(id),
+                phase,
+                position: point(px(x), px(50.)),
+                ..Default::default()
+            });
+        }
+        cx.deactivate_window();
+        assert_eq!(
+            heard.take(),
+            [
+                ("right", TouchPhase::Started),
+                ("right", TouchPhase::Moved),
+                ("right", TouchPhase::Cancelled),
+            ]
+        );
+        cx.advance_clock(Duration::from_secs(1));
+        assert!(heard.take().is_empty());
+    }
+
+    #[gpui::test]
     fn a_resting_finger_does_not_multiply_momentum_ticks(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| crate::Empty);
         let start = cx.executor().now() - Duration::from_millis(100);
         let events = [
             (1, TouchPhase::Started, 100.),
             (2, TouchPhase::Started, 200.),
-            (1, TouchPhase::Moved, 70.),
-            (1, TouchPhase::Moved, 40.),
-            (1, TouchPhase::Ended, 40.),
-            (2, TouchPhase::Moved, 201.),
-            (2, TouchPhase::Moved, 202.),
-            (2, TouchPhase::Ended, 202.),
+            (3, TouchPhase::Started, 300.),
+            (1, TouchPhase::Ended, 100.),
+            (2, TouchPhase::Ended, 200.),
+            (4, TouchPhase::Started, 100.),
+            (4, TouchPhase::Moved, 70.),
+            (4, TouchPhase::Moved, 40.),
+            (4, TouchPhase::Ended, 40.),
+            (3, TouchPhase::Moved, 301.),
+            (3, TouchPhase::Moved, 302.),
+            (3, TouchPhase::Ended, 302.),
         ];
 
         window
@@ -17422,10 +17532,11 @@ mod tests {
 
     #[gpui::test]
     fn resolved_touch_cancels_scheduled_long_press(cx: &mut TestAppContext) {
-        for (phase, position) in [
-            (TouchPhase::Ended, 0.),
-            (TouchPhase::Cancelled, 0.),
-            (TouchPhase::Moved, 20.),
+        for (id, phase, position) in [
+            (1, TouchPhase::Ended, 0.),
+            (1, TouchPhase::Cancelled, 0.),
+            (1, TouchPhase::Moved, 20.),
+            (2, TouchPhase::Started, 20.),
         ] {
             let phases = Rc::new(RefCell::new(Vec::new()));
             let window = cx.add_window({
@@ -17436,7 +17547,7 @@ mod tests {
                 }
             });
             dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.);
-            dispatch_touch(window, cx, TouchId(1), phase, position);
+            dispatch_touch(window, cx, TouchId(id), phase, position);
             cx.advance_clock(Duration::from_millis(501));
             cx.run_until_parked();
 

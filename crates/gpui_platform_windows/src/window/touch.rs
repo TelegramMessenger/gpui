@@ -279,6 +279,16 @@ mod tests {
                 inner.follow_touch(hwnd, up);
                 assert_eq!(inner.state.ime_composing.get(), id == 1);
             }
+            inner.state.ime_composing.set(true);
+            for (id, flags) in [
+                (1, POINTER_FLAG_DOWN),
+                (2, POINTER_FLAG_DOWN),
+                (1, POINTER_FLAG_UP),
+                (2, POINTER_FLAG_UP),
+            ] {
+                inner.follow_touch(hwnd, sample(id, flags, 2));
+                assert!(inner.state.ime_composing.get());
+            }
         })
     }
 }
