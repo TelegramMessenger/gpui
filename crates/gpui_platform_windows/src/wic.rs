@@ -25,6 +25,14 @@ pub(crate) struct Frame {
     bgra: Vec<u8>,
 }
 
+impl Frame {
+    /// Returns whether any pixel in this frame is transparent or semi-transparent.
+    pub(crate) fn has_transparency(&self) -> bool {
+        let (pixels, _) = self.bgra.as_chunks::<4>();
+        pixels.iter().any(|[_, _, _, a]| *a < 255)
+    }
+}
+
 /// Decodes the first frame with the WIC codecs installed on this machine.
 pub(crate) fn decode_first_frame(bytes: &[u8], limits: ImageDecodeLimits) -> Result<Frame> {
     let ImageDecodeLimits {
@@ -195,6 +203,37 @@ pub(crate) fn encode_png(frame: &Frame, limits: ImageDecodeLimits) -> Result<Vec
         IStream_Read(&output, png.as_mut_ptr().cast(), len)?;
         Ok(png)
     }
+}
+
+/// Encodes a frame as `CF_DIBV5`: a 124-byte `BITMAPV5HEADER` and straight BGRA rows from
+/// bottom to top, preserving alpha transparency.
+pub(crate) fn encode_dibv5(frame: &Frame) -> Vec<u8> {
+    const HEADER_SIZE: u32 = 124;
+    const PLANES_AND_BIT_COUNT: u32 = 1 | 32 << 16;
+    const BI_BITFIELDS: u32 = 3;
+    const LCS_SRGB: u32 = 0x7352_4742;
+    const LCS_GM_IMAGES: u32 = 4;
+
+    let mut header = [0u32; HEADER_SIZE as usize / 4];
+    header[0] = HEADER_SIZE;
+    header[1] = frame.width;
+    header[2] = frame.height;
+    header[3] = PLANES_AND_BIT_COUNT;
+    header[4] = BI_BITFIELDS;
+    header[5] = frame.bgra.len() as u32;
+    header[10] = 0x00FF_0000; // bV5RedMask
+    header[11] = 0x0000_FF00; // bV5GreenMask
+    header[12] = 0x0000_00FF; // bV5BlueMask
+    header[13] = 0xFF00_0000; // bV5AlphaMask
+    header[14] = LCS_SRGB; // bV5CSType
+    header[27] = LCS_GM_IMAGES; // bV5Intent
+
+    let mut dib = Vec::with_capacity(HEADER_SIZE as usize + frame.bgra.len());
+    dib.extend(header.into_iter().flat_map(u32::to_le_bytes));
+    for row in frame.bgra.chunks_exact(frame.width as usize * 4).rev() {
+        dib.extend_from_slice(row);
+    }
+    dib
 }
 
 /// Encodes a frame as `CF_DIB`: a header and the rows from bottom to top.
