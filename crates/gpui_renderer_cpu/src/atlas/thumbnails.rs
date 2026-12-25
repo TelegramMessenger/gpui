@@ -12,13 +12,16 @@ use crate::{
 };
 
 // At most 4 MiB of pixels per atlas. Bands of a frame can use the same picture.
-const SLOTS: usize = 64;
+const BUCKETS: usize = 32;
+const SLOTS: usize = BUCKETS * 8;
+const BUCKET_PIXELS: usize = 1024 * 1024 / BUCKETS;
+type Bucket = [Option<Entry>; SLOTS / BUCKETS];
 const SIDE: usize = 128;
 
 #[derive(Default)]
 pub(super) struct Thumbnails {
     pub(super) frame: u64,
-    slots: OnceLock<Box<[Mutex<Option<Entry>>]>>,
+    slots: OnceLock<Box<[Mutex<Bucket>]>>,
     retained_bytes: AtomicUsize,
 }
 
@@ -30,6 +33,10 @@ struct Entry {
 }
 
 impl Entry {
+    fn area(&self) -> usize {
+        self.size[0] * self.size[1]
+    }
+
     fn bytes(&self) -> usize {
         self.pixels
             .as_ref()
@@ -41,9 +48,10 @@ impl Thumbnails {
     pub(super) fn remove(&mut self, origin: Point<DevicePixels>) {
         if let Some(slots) = self.slots.get_mut() {
             let index = index_of(origin);
-            let slot = slots[index % SLOTS]
+            let bucket = slots[index % BUCKETS]
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner);
+            let slot = &mut bucket[index % SLOTS / BUCKETS];
             if let Some(entry) = slot.take_if(|entry| entry.index == index) {
                 *self.retained_bytes.get_mut() -= entry.bytes();
             }
@@ -90,12 +98,16 @@ impl Tiles<'_> {
         }
         let size = [width as usize, height as usize];
         let thumbnails = &self.0.thumbnails;
-        let slots = thumbnails
-            .slots
-            .get_or_init(|| std::iter::repeat_with(Mutex::default).take(SLOTS).collect());
-        let mut slot = slots[index % SLOTS]
+        let slots = thumbnails.slots.get_or_init(|| {
+            std::iter::repeat_with(Mutex::default)
+                .take(BUCKETS)
+                .collect()
+        });
+        let mut bucket = slots[index % BUCKETS]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let way = index % SLOTS / BUCKETS;
+        let slot = &mut bucket[way];
         if let Some(entry) = slot.as_mut()
             && entry.index == index
             && entry.size == size
@@ -138,16 +150,32 @@ impl Tiles<'_> {
             return None;
         }
         // Wait for a second use. A single video frame or a changing zoom need no copy.
-        if let Some(previous) = slot.replace(Entry {
-            index,
-            size,
-            last_frame: thumbnails.frame,
-            pixels: None,
-        }) && let Some(pixels) = previous.pixels
-        {
+        if let Some(old) = slot.take() {
             thumbnails
                 .retained_bytes
-                .fetch_sub(size_of_val(pixels.as_slice()), Ordering::Relaxed);
+                .fetch_sub(old.bytes(), Ordering::Relaxed);
+        }
+        let mut used = size[0] * size[1] + bucket.iter().flatten().map(Entry::area).sum::<usize>();
+        if used > BUCKET_PIXELS {
+            for other in bucket.iter_mut() {
+                if let Some(old) = other.take_if(|entry| entry.last_frame != thumbnails.frame) {
+                    thumbnails
+                        .retained_bytes
+                        .fetch_sub(old.bytes(), Ordering::Relaxed);
+                    used -= old.area();
+                    if used <= BUCKET_PIXELS {
+                        break;
+                    }
+                }
+            }
+        }
+        if used <= BUCKET_PIXELS {
+            bucket[way] = Some(Entry {
+                index,
+                size,
+                last_frame: thumbnails.frame,
+                pixels: None,
+            });
         }
         None
     }
@@ -260,6 +288,23 @@ mod tests {
             atlas.texture_bytes(texture),
             source_bytes - 2 * (source_bytes / photos.len()) + 25 * 25 * 4
         );
+        let small: [_; 8] = std::array::from_fn(|i| (1 + i * BUCKETS, 64));
+        frame(&small, &[false; 8])?;
+        frame(&small, &[true; 8])?;
+        let sources = source_bytes - 2 * (source_bytes / photos.len());
+        assert_eq!(atlas.texture_bytes(texture), sources + BUCKET_PIXELS * 4);
+
+        let large = small.map(|(id, _)| (id, 96));
+        frame(&large, &[false; 8])?;
+        frame(
+            &large,
+            &[true, true, true, false, false, false, false, false],
+        )?;
+        assert_eq!(atlas.texture_bytes(texture), sources + 3 * 96 * 96 * 4);
+        frame(&large[3..], &[false; 5])?;
+        frame(&large[3..], &[true, true, true, false, false])?;
+        assert_eq!(atlas.texture_bytes(texture), sources + 3 * 96 * 96 * 4);
+
         for id in 1..SLOTS {
             atlas.remove(&key(id));
         }
