@@ -37,7 +37,9 @@ pub(crate) trait Texel: Default + bytemuck::Pod {
 impl Texel for u8 {
     #[inline(always)]
     fn mix(self, other: Self, weight: u16) -> Self {
-        ((u16::from(self) * (256 - weight) + u16::from(other) * weight + 128) >> 8) as u8
+        let [first, second] = [self, other].map(u16::from);
+        let change = second.wrapping_sub(first).wrapping_mul(weight);
+        ((first << 8).wrapping_add(change).wrapping_add(128) >> 8) as u8
     }
 
     /// The same with 16 bits per texel, which makes a loop of these several times faster.
@@ -204,7 +206,12 @@ impl Texel for u32 {
                     return;
                 }
             }
-            PairLayout::Overlapping | PairLayout::Scattered => {}
+            PairLayout::Grouped(groups) if row.len() == columns.first.len() => {
+                if mix_groups(row, texels, groups, &columns.weights).is_some() {
+                    return;
+                }
+            }
+            PairLayout::Overlapping | PairLayout::Grouped(_) | PairLayout::Scattered => {}
         }
 
         /// How many texels are looked up before the first of them are mixed. A processor waits
@@ -252,6 +259,23 @@ impl Texel for u32 {
             mix_rows_le127(row, below, above, (256 - weight) as i16);
         }
     }
+}
+
+/// Mixes a row in groups of columns, whose texels stay in registers from the lookup on. Returns
+/// `None` if one of them reaches past the end of `texels`.
+#[inline(never)]
+fn mix_groups(
+    row: &mut [u32],
+    texels: &[u32],
+    groups: &[ColumnGroup],
+    weights: &[Channels],
+) -> Option<()> {
+    let blocks = row.as_chunks_mut().0.iter_mut();
+    for ((pixels, weights), group) in blocks.zip(weights.as_chunks().0).zip(groups) {
+        *pixels = group.mix(texels, weights)?;
+    }
+    *row.last_chunk_mut()? = groups.last()?.mix(texels, weights.last_chunk()?)?;
+    Some(())
 }
 
 /// Mixes each texel of a row with another one.
@@ -379,7 +403,62 @@ enum PairLayout {
         /// Positions whose weight is neither 0 nor 256, when at most one eighth of the row differs.
         exceptions: SmallVec<[(u32, u16); 16]>,
     },
+    /// Neighboring pairs are close to each other, as in a picture at two thirds of its width. The
+    /// last group has the last columns once more, so that none is left over.
+    Grouped(Vec<ColumnGroup>),
     Scattered,
+}
+
+/// How many columns are mixed at once.
+const GROUP: usize = 8;
+
+/// The pairs of a group start within this many texels.
+const REACH: usize = 64;
+
+/// Where the pairs of [`GROUP`] columns are.
+struct ColumnGroup {
+    start: u32,
+    /// How far each pair is from `start`, less than [`REACH`].
+    offsets: [u8; GROUP],
+}
+
+impl ColumnGroup {
+    /// The groups of a row in a tile that is `width` texels wide, or `None` if one of the two is too
+    /// narrow or the pairs of a group are too far apart.
+    fn split(first: &[u32], width: usize) -> Option<Vec<Self>> {
+        let last = width.checked_sub(REACH + 1)? as u32;
+        let groups = first.as_chunks().0.iter().chain([first.last_chunk()?]);
+        groups
+            .map(|first| {
+                let start = first.iter().fold(last, |start, first| start.min(*first));
+                let offsets = first.map(|first| first - start);
+                let is_near = offsets.iter().all(|offset| *offset < REACH as u32);
+                is_near.then(|| Self {
+                    start,
+                    offsets: offsets.map(|offset| offset as u8),
+                })
+            })
+            .collect()
+    }
+
+    /// The remainder of an offset is the offset itself, but spares the check of each index.
+    #[inline(always)]
+    fn mix(&self, texels: &[u32], weights: &[Channels; GROUP]) -> Option<[u32; GROUP]> {
+        let texels = texels.get(self.start as usize..)?;
+        let texels = texels.first_chunk::<{ REACH + 1 }>()?;
+        let mut bytes = [[0; 4]; GROUP];
+        let mut others = bytes;
+        for ((first, second), offset) in bytes.iter_mut().zip(&mut others).zip(self.offsets) {
+            let offset = usize::from(offset) % REACH;
+            *first = texels[offset].to_le_bytes();
+            *second = texels[offset + 1].to_le_bytes();
+        }
+        let others = others.as_flattened().iter().zip(weights.as_flattened());
+        for (byte, (other, weight)) in bytes.as_flattened_mut().iter_mut().zip(others) {
+            *byte = byte.mix(*other, *weight);
+        }
+        Some(bytes.map(u32::from_le_bytes))
+    }
 }
 
 impl Columns {
@@ -461,6 +540,8 @@ impl Columns {
                     _ => None,
                 };
                 PairLayout::Exact { stride, exceptions }
+            } else if let Some(groups) = ColumnGroup::split(&first, width) {
+                PairLayout::Grouped(groups)
             } else {
                 PairLayout::Scattered
             }
@@ -790,6 +871,52 @@ mod tests {
                 let mut row = vec![0; length];
                 mix(&mut row, &first, &second, &weights[..length]);
                 assert_eq!(row, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn columns_at_any_distance_match_per_pixel_mix() {
+        for (texels, length, is_near) in [
+            (1280, 920., true),
+            (512, 192., true),
+            (320, 401., true),
+            (600, 70., true),
+            (65, 90., true),
+            (64, 90., false),
+            (1280, 140., false),
+        ] {
+            let pixels = (0..texels)
+                .map(|i| (i as u32).wrapping_mul(0x2916_fa83))
+                .collect::<Vec<_>>();
+            for (width, start, length) in [
+                (7, 0., length),
+                (8, 0., length),
+                (length as usize, 0., length),
+                (length as usize + 5, 2.4, length),
+                (length as usize, length, -length),
+            ] {
+                let case = format!("{texels} -> {length}, {width} columns from {start}");
+                let columns = Position::along(0..width as i32, start, length, texels);
+                let columns = Columns::new(columns, texels);
+                let mixed = match &columns.layout {
+                    PairLayout::Grouped(groups) => {
+                        mix_groups(&mut vec![0; width], &pixels, groups, &columns.weights)
+                    }
+                    _ => None,
+                };
+                assert_eq!(mixed.is_some(), is_near && width >= GROUP, "{case}");
+                for (width, texels) in [(width, texels), (width - 1, texels), (width, texels - 1)] {
+                    let pixels = &pixels[..texels];
+                    let mut row = vec![0; width];
+                    u32::mix_columns(&mut row, pixels, &columns);
+                    let columns = columns.first.iter().zip(&columns.weights);
+                    let expected = columns.take(width).map(|(first, weights)| {
+                        let [first, second] = pair(pixels, *first);
+                        first.mix(second, weights[0])
+                    });
+                    assert!(row.into_iter().eq(expected), "{case} of {texels}");
+                }
             }
         }
     }
