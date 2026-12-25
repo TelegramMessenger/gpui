@@ -3,26 +3,233 @@ use gpui::ImageDecodeLimits;
 use std::ptr;
 use windows::{
     Win32::{
+        Foundation::RPC_E_CHANGED_MODE,
         Graphics::Imaging::{
             CLSID_WICImagingFactory, GUID_ContainerFormatGif, GUID_ContainerFormatPng,
-            GUID_WICPixelFormat32bppBGRA, IWICBitmapFrameDecode, IWICBitmapSource,
-            IWICImagingFactory, IWICMetadataQueryReader, IWICPixelFormatInfo, WICBitmapCacheOnLoad,
-            WICBitmapEncoderNoCache, WICBitmapTransformFlipHorizontal,
+            GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode,
+            IWICBitmapSource, IWICImagingFactory, IWICMetadataQueryReader, IWICPixelFormatInfo,
+            WICBitmapCacheOnLoad, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
+            WICBitmapInterpolationModeHighQualityCubic, WICBitmapTransformFlipHorizontal,
             WICBitmapTransformFlipVertical, WICBitmapTransformOptions, WICBitmapTransformRotate0,
             WICBitmapTransformRotate90, WICBitmapTransformRotate180, WICBitmapTransformRotate270,
             WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
         },
-        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, StructuredStorage::PROPVARIANT},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+            StructuredStorage::PROPVARIANT,
+        },
         UI::Shell::{IStream_Read, IStream_Reset, IStream_Size, SHCreateMemStream},
     },
     core::{Interface as _, PCWSTR, w},
 };
+
+use crate::util::ComApartment;
 
 /// The first frame of an image, in straight BGRA.
 pub(crate) struct Frame {
     width: u32,
     height: u32,
     bgra: Vec<u8>,
+}
+
+/// An image decoded or scaled in premultiplied BGRA.
+pub(crate) struct PremultipliedFrame {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pbgra: Vec<u8>,
+}
+
+fn ensure_com_apartment() -> Result<Option<ComApartment>> {
+    // Use STA so uninitializing on return never tears down the process-wide MTA that WinRT
+    // `FactoryCache` statics (such as `GlobalizationPreferences::Languages`) may be using.
+    match ComApartment::new(COINIT_APARTMENTTHREADED) {
+        Ok(apartment) => Ok(Some(apartment)),
+        Err(error) if error.code() == RPC_E_CHANGED_MODE => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Decodes the first frame of a color glyph image (`PNG`, `JPEG`, `TIFF`) as premultiplied BGRA,
+/// optionally scaling it to `target_size` in premultiplied space so transparent edges avoid halos.
+pub(crate) fn decode_first_frame_pbgra(
+    bytes: &[u8],
+    target_size: Option<(u32, u32)>,
+    max_bytes: u64,
+    max_dim: u32,
+) -> Result<PremultipliedFrame> {
+    ensure!(
+        !bytes.is_empty() && bytes.len() as u64 <= max_bytes && u32::try_from(bytes.len()).is_ok(),
+        "invalid glyph bitmap length"
+    );
+
+    // Keep `_com` first so all COM objects drop before `CoUninitialize`.
+    let _com = ensure_com_apartment()?;
+    // SAFETY: COM is initialized on this thread for the duration of this call, and all COM
+    // objects remain local to this apartment. `SHCreateMemStream` copies the bounded input, and
+    // the stream outlives its decoder.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let input = SHCreateMemStream(Some(bytes)).context("creating WIC glyph input stream")?;
+        let decoder =
+            factory.CreateDecoderFromStream(&input, ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height)?;
+        let info: IWICPixelFormatInfo = factory
+            .CreateComponentInfo(&frame.GetPixelFormat()?)?
+            .cast()?;
+        let pixel_bytes = info.GetBitsPerPixel()?.div_ceil(8).max(4);
+        ensure!(
+            width > 0
+                && height > 0
+                && width <= max_dim
+                && height <= max_dim
+                && u64::from(width) * u64::from(height) <= max_bytes / u64::from(pixel_bytes),
+            "glyph bitmap exceeds the decode limit"
+        );
+
+        let transform = orientation(&frame);
+        if transform.0 & WICBitmapTransformRotate90.0 != 0 {
+            (width, height) = (height, width);
+        }
+        let mut source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)?;
+        if transform != WICBitmapTransformRotate0 {
+            source = transformed(&factory, &source, transform)?;
+        }
+        let (out_width, out_height) = match target_size {
+            Some((target_width, target_height))
+                if (target_width, target_height) != (width, height) =>
+            {
+                source = scale_bitmap_source(
+                    &factory,
+                    &source,
+                    (width, height),
+                    (target_width, target_height),
+                    max_dim,
+                    max_bytes,
+                )?;
+                (target_width, target_height)
+            }
+            _ => (width, height),
+        };
+        copy_pbgra_frame(&source, out_width, out_height, max_bytes)
+    }
+}
+
+/// Scales a tightly packed premultiplied BGRA bitmap to `(target_width, target_height)`.
+pub(crate) fn scale_pbgra(
+    src_width: u32,
+    src_height: u32,
+    src_pbgra: &[u8],
+    target_width: u32,
+    target_height: u32,
+    max_dim: u32,
+    max_bytes: u64,
+) -> Result<PremultipliedFrame> {
+    let src_stride = src_width
+        .checked_mul(4)
+        .context("glyph bitmap stride overflow")?;
+    let required = u64::from(src_stride)
+        .checked_mul(u64::from(src_height))
+        .context("glyph bitmap size overflow")?;
+    ensure!(
+        src_width > 0
+            && src_height > 0
+            && src_width <= max_dim
+            && src_height <= max_dim
+            && required <= max_bytes
+            && src_pbgra.len() as u64 >= required,
+        "invalid source glyph bitmap dimensions"
+    );
+
+    // Keep `_com` first so all COM objects drop before `CoUninitialize`.
+    let _com = ensure_com_apartment()?;
+    // SAFETY: COM is initialized on this thread for the duration of this call. `src_pbgra`
+    // outlives the WIC bitmap and scaler created below.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let source: IWICBitmapSource = factory
+            .CreateBitmapFromMemory(
+                src_width,
+                src_height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                src_stride,
+                &src_pbgra[..required as usize],
+            )?
+            .cast()?;
+        let scaled = scale_bitmap_source(
+            &factory,
+            &source,
+            (src_width, src_height),
+            (target_width, target_height),
+            max_dim,
+            max_bytes,
+        )?;
+        copy_pbgra_frame(&scaled, target_width, target_height, max_bytes)
+    }
+}
+
+/// # Safety
+/// `factory` and `source` must belong to the calling thread's COM apartment.
+unsafe fn scale_bitmap_source(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmapSource,
+    (src_width, src_height): (u32, u32),
+    (target_width, target_height): (u32, u32),
+    max_dim: u32,
+    max_bytes: u64,
+) -> Result<IWICBitmapSource> {
+    let area = u64::from(target_width)
+        .checked_mul(u64::from(target_height))
+        .context("scaled glyph bitmap area overflow")?;
+    ensure!(
+        target_width > 0
+            && target_height > 0
+            && target_width <= max_dim
+            && target_height <= max_dim
+            && area <= max_bytes / 4,
+        "scaled glyph bitmap exceeds the decode limit"
+    );
+    let mode = if target_width < src_width || target_height < src_height {
+        WICBitmapInterpolationModeFant
+    } else {
+        WICBitmapInterpolationModeHighQualityCubic
+    };
+    // SAFETY: Caller guarantees `factory` and `source` belong to the current COM apartment.
+    unsafe {
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(source, target_width, target_height, mode)?;
+        Ok(scaler.cast()?)
+    }
+}
+
+/// # Safety
+/// `source` must be a valid `32bppPBGRA` bitmap of dimensions `(width, height)` in the current
+/// COM apartment.
+unsafe fn copy_pbgra_frame(
+    source: &IWICBitmapSource,
+    width: u32,
+    height: u32,
+    max_bytes: u64,
+) -> Result<PremultipliedFrame> {
+    let stride = width
+        .checked_mul(4)
+        .context("glyph bitmap stride overflow")?;
+    let total = u64::from(stride)
+        .checked_mul(u64::from(height))
+        .context("glyph bitmap size overflow")?;
+    ensure!(total <= max_bytes, "glyph bitmap exceeds the decode limit");
+    let mut pbgra = vec![0u8; usize::try_from(total)?];
+    // SAFETY: Caller guarantees `source` is `width x height` in `32bppPBGRA`, and `pbgra` has
+    // exact capacity `stride * height`.
+    unsafe { source.CopyPixels(ptr::null(), stride, &mut pbgra)? };
+    Ok(PremultipliedFrame {
+        width,
+        height,
+        pbgra,
+    })
 }
 
 /// Decodes the first frame with the WIC codecs installed on this machine.

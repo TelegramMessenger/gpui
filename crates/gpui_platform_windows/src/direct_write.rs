@@ -1531,6 +1531,106 @@ impl DirectWriteState {
         })
     }
 
+    fn color_glyph(
+        &self,
+        components: &DirectWriteComponents,
+        params: &RenderGlyphParams,
+    ) -> Result<Option<ColorGlyph>> {
+        let (rendering_mode, grid_fit_mode) = self.rendering_mode(params)?;
+        let glyph_ids = [params.glyph_id.0 as u16];
+        self.with_glyph_run(params, &glyph_ids, |glyph_run, origin| {
+            let color_runs = match unsafe {
+                components.factory.TranslateColorGlyphRun(
+                    origin,
+                    glyph_run,
+                    None,
+                    COLOR_GLYPH_FORMATS,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                    None,
+                    0,
+                )
+            } {
+                Ok(color_runs) => color_runs,
+                Err(error) if error.code() == DWRITE_E_NOCOLOR => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let mut layers = Vec::new();
+            let mut bitmap = None;
+            let em_size = glyph_run.fontEmSize;
+            while unsafe { color_runs.MoveNext() }?.as_bool() {
+                let color_run = unsafe { &*color_runs.GetCurrentRun()? };
+                let image_format = strip_outline_formats(color_run.glyphImageFormat);
+                if image_format == DWRITE_GLYPH_IMAGE_FORMATS_COLR {
+                    let layer = &color_run.Base;
+                    let analysis = unsafe {
+                        components.factory.CreateGlyphRunAnalysis(
+                            &layer.glyphRun,
+                            None,
+                            rendering_mode,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                            grid_fit_mode,
+                            DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                            layer.baselineOriginX,
+                            layer.baselineOriginY,
+                        )?
+                    };
+                    // A layer in the text color has no `runColor`, and color glyphs are
+                    // rasterized without a text color.
+                    let color = if u32::from(layer.paletteIndex) == DWRITE_NO_PALETTE_INDEX {
+                        Rgba {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        }
+                    } else {
+                        Rgba {
+                            r: layer.runColor.r,
+                            g: layer.runColor.g,
+                            b: layer.runColor.b,
+                            a: layer.runColor.a,
+                        }
+                    };
+                    layers.push(ColorLayer { color, analysis });
+                } else if layers.is_empty()
+                    && bitmap.is_none()
+                    && let Some(format) = bitmap_image_format(image_format)
+                {
+                    let layer = &color_run.Base;
+                    let run_glyph_id = if layer.glyphRun.glyphCount > 0
+                        && !layer.glyphRun.glyphIndices.is_null()
+                    {
+                        // SAFETY: DirectWrite guarantees `glyphCount` valid entries.
+                        unsafe { *layer.glyphRun.glyphIndices }
+                    } else {
+                        params.glyph_id.0 as u16
+                    };
+                    let font_face = (*layer.glyphRun.fontFace)
+                        .as_ref()
+                        .context("color bitmap glyph run has no font face")?
+                        .cast::<IDWriteFontFace4>()?;
+                    let baseline_origin =
+                        Vector2::new(layer.baselineOriginX, layer.baselineOriginY);
+                    bitmap = decode_bitmap_glyph(
+                        &font_face,
+                        run_glyph_id,
+                        format,
+                        em_size,
+                        baseline_origin,
+                    )?;
+                }
+            }
+            if !layers.is_empty() {
+                Ok(Some(ColorGlyph::Layers(layers)))
+            } else if let Some((bounds, pixels)) = bitmap {
+                Ok(Some(ColorGlyph::Bitmap { bounds, pixels }))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    #[cfg(test)]
     fn color_layers(
         &self,
         components: &DirectWriteComponents,
@@ -1583,7 +1683,6 @@ impl DirectWriteState {
     ) -> Result<()> {
         let glyph_ids = [params.glyph_id.0 as u16];
         self.with_glyph_run(params, &glyph_ids, |glyph_run, origin| {
-            // todo: support formats other than COLR
             let color_runs = match unsafe {
                 components.factory.TranslateColorGlyphRun(
                     origin,
@@ -1601,8 +1700,7 @@ impl DirectWriteState {
             };
             while unsafe { color_runs.MoveNext() }?.as_bool() {
                 let color_run = unsafe { &*color_runs.GetCurrentRun()? };
-                let image_format =
-                    color_run.glyphImageFormat & !DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE;
+                let image_format = strip_outline_formats(color_run.glyphImageFormat);
                 if image_format == DWRITE_GLYPH_IMAGE_FORMATS_COLR {
                     f(&color_run.Base)?;
                 }
@@ -1621,10 +1719,32 @@ impl DirectWriteState {
             log::debug!("Failed to rasterize glyphs together: {error:#}");
         }
         let color_layers = if params.is_emoji {
-            self.color_layers(components, params)
-                .context("Failed to measure color glyph layers")
+            match self
+                .color_glyph(components, params)
+                .context("Failed to measure color glyph")
                 .log_err()
-                .unwrap_or_default()
+                .flatten()
+            {
+                Some(ColorGlyph::Bitmap { bounds, pixels }) => {
+                    const MAX_HANDOFF_PIXELS: i64 = 256 * 256;
+                    let pixel_count =
+                        i64::from(bounds.size.width.0) * i64::from(bounds.size.height.0);
+                    let mut next =
+                        (1..=MAX_HANDOFF_PIXELS)
+                            .contains(&pixel_count)
+                            .then(|| MeasuredGlyph {
+                                params: params.clone(),
+                                bounds,
+                                analysis: GlyphAnalysis::ColorBitmap(pixels),
+                            });
+                    if let Some(mut slot) = self.measured.try_lock() {
+                        std::mem::swap(&mut *slot, &mut next);
+                    }
+                    return Ok(bounds);
+                }
+                Some(ColorGlyph::Layers(layers)) => layers,
+                None => Vec::new(),
+            }
         } else {
             Vec::new()
         };
@@ -1699,14 +1819,31 @@ impl DirectWriteState {
         let analysis = measured.map(|entry| entry.analysis);
         let glyph_ids = [params.glyph_id.0 as u16];
         if params.is_emoji {
-            let layers = match analysis {
-                Some(GlyphAnalysis::Color(layers)) => layers,
-                _ => self.color_layers(components, params).unwrap_or_default(),
-            };
-            if !layers.is_empty()
-                && let Ok(bitmap) = self.rasterize_color(layers, glyph_bounds)
-            {
-                return Ok((glyph_bounds.size, bitmap));
+            match analysis {
+                Some(GlyphAnalysis::ColorBitmap(pixels)) => {
+                    return Ok((glyph_bounds.size, pixels));
+                }
+                Some(GlyphAnalysis::Color(layers)) => {
+                    if !layers.is_empty()
+                        && let Ok(bitmap) = self.rasterize_color(layers, glyph_bounds)
+                    {
+                        return Ok((glyph_bounds.size, bitmap));
+                    }
+                }
+                _ => match self.color_glyph(components, params) {
+                    Ok(Some(ColorGlyph::Bitmap { bounds, pixels })) if bounds == glyph_bounds => {
+                        return Ok((glyph_bounds.size, pixels));
+                    }
+                    Ok(Some(ColorGlyph::Layers(layers))) => {
+                        if let Ok(bitmap) = self.rasterize_color(layers, glyph_bounds) {
+                            return Ok((glyph_bounds.size, bitmap));
+                        }
+                    }
+                    Ok(Some(ColorGlyph::Bitmap { .. })) | Ok(None) => {}
+                    Err(error) => {
+                        log::debug!("Failed to rasterize color glyph: {error:#}");
+                    }
+                },
             }
             let analysis = self.glyph_analysis(components, params, &glyph_ids)?;
             let mask = self.rasterize_monochrome(analysis, params, glyph_bounds)?;
@@ -1912,11 +2049,274 @@ struct MeasuredGlyph {
 enum GlyphAnalysis {
     Monochrome(IDWriteGlyphRunAnalysis),
     Color(Vec<ColorLayer>),
+    ColorBitmap(Vec<u8>),
+}
+
+enum ColorGlyph {
+    Layers(Vec<ColorLayer>),
+    Bitmap {
+        bounds: Bounds<DevicePixels>,
+        pixels: Vec<u8>,
+    },
 }
 
 struct ColorLayer {
     color: Rgba,
     analysis: IDWriteGlyphRunAnalysis,
+}
+
+const COLOR_GLYPH_FORMATS: DWRITE_GLYPH_IMAGE_FORMATS = DWRITE_GLYPH_IMAGE_FORMATS(
+    DWRITE_GLYPH_IMAGE_FORMATS_COLR.0
+        | DWRITE_GLYPH_IMAGE_FORMATS_PNG.0
+        | DWRITE_GLYPH_IMAGE_FORMATS_JPEG.0
+        | DWRITE_GLYPH_IMAGE_FORMATS_TIFF.0
+        | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8.0,
+);
+
+const MAX_BITMAP_GLYPH_DIM: u32 = 4096;
+const MAX_BITMAP_GLYPH_BYTES: u64 = 16 * 1024 * 1024;
+
+fn strip_outline_formats(format: DWRITE_GLYPH_IMAGE_FORMATS) -> DWRITE_GLYPH_IMAGE_FORMATS {
+    DWRITE_GLYPH_IMAGE_FORMATS(
+        format.0 & !(DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE.0 | DWRITE_GLYPH_IMAGE_FORMATS_CFF.0),
+    )
+}
+
+fn bitmap_image_format(format: DWRITE_GLYPH_IMAGE_FORMATS) -> Option<DWRITE_GLYPH_IMAGE_FORMATS> {
+    match strip_outline_formats(format) {
+        DWRITE_GLYPH_IMAGE_FORMATS_PNG
+        | DWRITE_GLYPH_IMAGE_FORMATS_JPEG
+        | DWRITE_GLYPH_IMAGE_FORMATS_TIFF
+        | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8 => Some(strip_outline_formats(format)),
+        _ => None,
+    }
+}
+
+/// Borrowed image bytes and metrics returned by `IDWriteFontFace4::GetGlyphImageData`.
+struct GlyphImageData<'a> {
+    font_face: &'a IDWriteFontFace4,
+    data: DWRITE_GLYPH_IMAGE_DATA,
+    context: *mut c_void,
+}
+
+impl<'a> GlyphImageData<'a> {
+    fn get(
+        font_face: &'a IDWriteFontFace4,
+        glyph_id: u16,
+        pixels_per_em: u32,
+        format: DWRITE_GLYPH_IMAGE_FORMATS,
+    ) -> Result<Self> {
+        let mut data = DWRITE_GLYPH_IMAGE_DATA::default();
+        let mut context = ptr::null_mut();
+        // SAFETY: `data` and `context` are valid out pointers for the call. Any returned context
+        // is released on drop via `ReleaseGlyphImageData`.
+        unsafe {
+            font_face.GetGlyphImageData(
+                glyph_id,
+                pixels_per_em,
+                format,
+                &mut data,
+                &mut context,
+            )?;
+        }
+        Ok(Self {
+            font_face,
+            data,
+            context,
+        })
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        if self.data.imageData.is_null() || self.data.imageDataSize == 0 {
+            return None;
+        }
+        // SAFETY: DirectWrite keeps `imageDataSize` bytes alive until `ReleaseGlyphImageData`.
+        Some(unsafe {
+            slice::from_raw_parts(self.data.imageData.cast(), self.data.imageDataSize as usize)
+        })
+    }
+}
+
+impl Drop for GlyphImageData<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `context` came from `GetGlyphImageData` on this face and is released only here.
+        unsafe { self.font_face.ReleaseGlyphImageData(self.context) };
+    }
+}
+
+/// Computes the scaled raster bounds of a bitmap glyph from DirectWrite's strike metrics.
+///
+/// `horizontal_left_origin` gives the baseline origin in the bitmap's top-down pixel coordinates,
+/// so the unscaled bitmap starts at `(-horizontal_left_origin.x, -horizontal_left_origin.y)`
+/// relative to `baseline_origin`.
+fn scale_bitmap_bounds(
+    src_width: u32,
+    src_height: u32,
+    horizontal_left_origin: POINT,
+    strike_ppem: u32,
+    em_size: f32,
+    baseline_origin: Vector2,
+) -> Option<Bounds<DevicePixels>> {
+    if src_width == 0 || src_height == 0 || !em_size.is_finite() || em_size <= 0.0 {
+        return None;
+    }
+    let scale = if strike_ppem > 0 {
+        em_size / strike_ppem as f32
+    } else {
+        1.0
+    };
+    let width = (src_width as f32 * scale).round();
+    let height = (src_height as f32 * scale).round();
+    if width < 1.0
+        || height < 1.0
+        || width > MAX_BITMAP_GLYPH_DIM as f32
+        || height > MAX_BITMAP_GLYPH_DIM as f32
+    {
+        return None;
+    }
+    let origin_x = (baseline_origin.X - horizontal_left_origin.x as f32 * scale).round();
+    let origin_y = (baseline_origin.Y - horizontal_left_origin.y as f32 * scale).round();
+    if !origin_x.is_finite()
+        || !origin_y.is_finite()
+        || origin_x < i32::MIN as f32
+        || origin_x > i32::MAX as f32
+        || origin_y < i32::MIN as f32
+        || origin_y > i32::MAX as f32
+    {
+        return None;
+    }
+    Some(bounds(
+        point(DevicePixels(origin_x as i32), DevicePixels(origin_y as i32)),
+        size(DevicePixels(width as i32), DevicePixels(height as i32)),
+    ))
+}
+
+fn decode_bitmap_glyph(
+    font_face: &IDWriteFontFace4,
+    glyph_id: u16,
+    format: DWRITE_GLYPH_IMAGE_FORMATS,
+    em_size: f32,
+    baseline_origin: Vector2,
+) -> Result<Option<(Bounds<DevicePixels>, Vec<u8>)>> {
+    if !em_size.is_finite() || em_size <= 0.0 {
+        return Ok(None);
+    }
+    let requested_ppem = em_size.round().clamp(1.0, u32::MAX as f32) as u32;
+    let image = GlyphImageData::get(font_face, glyph_id, requested_ppem, format)?;
+    let Some(bytes) = image.bytes() else {
+        return Ok(None);
+    };
+    let strike_ppem = image.data.pixelsPerEm;
+    let origin = image.data.horizontalLeftOrigin;
+    let pixel_size = image.data.pixelSize;
+
+    let (bounds, mut pbgra) = if format == DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8 {
+        let Some(bounds) = scale_bitmap_bounds(
+            pixel_size.width,
+            pixel_size.height,
+            origin,
+            strike_ppem,
+            em_size,
+            baseline_origin,
+        ) else {
+            return Ok(None);
+        };
+        let byte_len = u64::from(pixel_size.width)
+            .checked_mul(u64::from(pixel_size.height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .context("bitmap glyph byte size overflow")?;
+        anyhow::ensure!(
+            byte_len <= MAX_BITMAP_GLYPH_BYTES && bytes.len() as u64 >= byte_len,
+            "raw bitmap glyph data is truncated or exceeds the decode limit"
+        );
+        let raw = &bytes[..byte_len as usize];
+        let target_width = bounds.size.width.0 as u32;
+        let target_height = bounds.size.height.0 as u32;
+        let pixels = if (target_width, target_height) != (pixel_size.width, pixel_size.height) {
+            crate::wic::scale_pbgra(
+                pixel_size.width,
+                pixel_size.height,
+                raw,
+                target_width,
+                target_height,
+                MAX_BITMAP_GLYPH_DIM,
+                MAX_BITMAP_GLYPH_BYTES,
+            )?
+            .pbgra
+        } else {
+            raw.to_vec()
+        };
+        (bounds, pixels)
+    } else {
+        let hinted_bounds = scale_bitmap_bounds(
+            pixel_size.width,
+            pixel_size.height,
+            origin,
+            strike_ppem,
+            em_size,
+            baseline_origin,
+        );
+        let target_size =
+            hinted_bounds.map(|bounds| (bounds.size.width.0 as u32, bounds.size.height.0 as u32));
+        let frame = crate::wic::decode_first_frame_pbgra(
+            bytes,
+            target_size,
+            MAX_BITMAP_GLYPH_BYTES,
+            MAX_BITMAP_GLYPH_DIM,
+        )?;
+        let Some(bounds) = hinted_bounds else {
+            let Some(bounds) = scale_bitmap_bounds(
+                frame.width,
+                frame.height,
+                origin,
+                strike_ppem,
+                em_size,
+                baseline_origin,
+            ) else {
+                return Ok(None);
+            };
+            let target_width = bounds.size.width.0 as u32;
+            let target_height = bounds.size.height.0 as u32;
+            let mut pixels = if (target_width, target_height) != (frame.width, frame.height) {
+                crate::wic::scale_pbgra(
+                    frame.width,
+                    frame.height,
+                    &frame.pbgra,
+                    target_width,
+                    target_height,
+                    MAX_BITMAP_GLYPH_DIM,
+                    MAX_BITMAP_GLYPH_BYTES,
+                )?
+                .pbgra
+            } else {
+                frame.pbgra
+            };
+            premultiplied_to_straight_bgra(&mut pixels);
+            return Ok(Some((bounds, pixels)));
+        };
+        (bounds, frame.pbgra)
+    };
+    premultiplied_to_straight_bgra(&mut pbgra);
+    Ok(Some((bounds, pbgra)))
+}
+
+/// Converts premultiplied BGRA pixels to straight BGRA in place.
+fn premultiplied_to_straight_bgra(pixels: &mut [u8]) {
+    let (pixels, _) = pixels.as_chunks_mut::<4>();
+    for pixel in pixels {
+        let alpha = u32::from(pixel[3]);
+        if alpha == 0 {
+            pixel[0] = 0;
+            pixel[1] = 0;
+            pixel[2] = 0;
+        } else if alpha < 255 {
+            let half = alpha / 2;
+            for channel in &mut pixel[..3] {
+                let value = u32::from(*channel).min(alpha);
+                *channel = ((value * 255 + half) / alpha) as u8;
+            }
+        }
+    }
 }
 
 struct ColorGlyphBitmap {
@@ -3163,11 +3563,11 @@ fn get_system_ui_font_name() -> SharedString {
     }
 }
 
-/// The glyphs DirectWrite draws in color: `color_layers` asks it only for `COLR` version 0
-/// layers.
+/// The glyphs DirectWrite draws in color: `COLR` version 0 layers and color bitmaps (`CBDT` and
+/// `sbix`: `PNG`, `JPEG`, `TIFF`, and `PREMULTIPLIED_B8G8R8A8`).
 const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
     colr: ColrSupport::Layers,
-    bitmaps: ColorBitmapSupport::NotDrawn,
+    bitmaps: ColorBitmapSupport::Drawn,
 };
 
 fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
@@ -3264,6 +3664,8 @@ fn is_line_separator(character: char) -> bool {
 
 #[cfg(test)]
 mod batch_tests;
+#[cfg(test)]
+mod color_bitmap_tests;
 #[cfg(test)]
 mod emoji_line_tests;
 #[cfg(test)]
