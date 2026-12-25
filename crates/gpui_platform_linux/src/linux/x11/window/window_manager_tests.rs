@@ -125,6 +125,15 @@ impl WindowManager {
         self.set_atoms(root, "_NET_SUPPORTED", &["_GTK_FRAME_EXTENTS"]);
     }
 
+    /// Leaves the display without a compositor.
+    fn stop_compositing(&self) {
+        self.0
+            .set_selection_owner(x11rb::NONE, self.atom("_NET_WM_CM_S0"), x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
     fn root(&self) -> XWindow {
         self.0.setup().roots[0].root
     }
@@ -302,6 +311,78 @@ fn isolated_display_drags_windows_only_while_a_button_is_pressed() {
             assert_eq!(drag(cx), 0);
         },
     );
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_decorations_follow_the_compositor() {
+    let _display = DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+    let manager = WindowManager::connect();
+    manager.support_client_decorations();
+    run(manager, async |manager, window, seen, cx| {
+        let (id, decorations) = window
+            .update(cx, |_, window, _| {
+                (x_window(window), window.window_decorations())
+            })
+            .unwrap();
+        let client = Decorations::Client {
+            tiling: Tiling::default(),
+        };
+        assert_eq!(decorations, client);
+        // The third number tells the window manager whether to draw decorations.
+        let decorated = || manager.values(id, "_MOTIF_WM_HINTS").map(|hints| hints[2]);
+        assert_eq!(decorated(), Some(0));
+
+        manager.stop_compositing();
+        wait_for(Seen::Frame(Decorations::Server), seen).await;
+        assert_eq!(decorated(), Some(1));
+
+        manager.support_client_decorations();
+        wait_for(Seen::Frame(client), seen).await;
+        assert_eq!(decorated(), Some(0));
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_hidden_windows_keep_the_state_they_open_in() {
+    let _display = DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+    run(WindowManager::connect(), async |manager, _, _, cx| {
+        let bounds = Bounds::new(Default::default(), size(px(400.), px(300.)));
+        for (show, bounds, states) in [
+            (true, WindowBounds::Maximized(bounds), &MAXIMIZED[..]),
+            (false, WindowBounds::Maximized(bounds), &MAXIMIZED),
+            (
+                false,
+                WindowBounds::Fullscreen(bounds),
+                &["_NET_WM_STATE_FULLSCREEN"],
+            ),
+            (false, WindowBounds::Windowed(bounds), &[]),
+        ] {
+            let options = WindowOptions {
+                window_bounds: Some(bounds),
+                show,
+                ..Default::default()
+            };
+            let window = cx
+                .open_window(options, |_, cx| cx.new(|_| Probe(unbounded().0)))
+                .await
+                .unwrap();
+            let id = window
+                .update(cx, |_, window, _| {
+                    window.activate_window();
+                    x_window(window)
+                })
+                .unwrap();
+            // The window manager reads the property when the window is mapped.
+            let opened_in = manager.values(id, "_NET_WM_STATE").unwrap_or_default();
+            let states = states.iter().map(|name| manager.atom(name));
+            assert_eq!(opened_in, states.collect::<Vec<_>>(), "{bounds:?} {show}");
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+    });
 }
 
 #[test]

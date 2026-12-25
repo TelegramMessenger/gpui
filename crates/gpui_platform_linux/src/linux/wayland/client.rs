@@ -8152,6 +8152,56 @@ mod tests {
     }
 
     #[test]
+    fn a_button_pressed_before_a_dialog_opened_is_released() {
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let buttons = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let buttons = buttons.clone();
+            move |input| {
+                match input {
+                    PlatformInput::MouseDown(event) => {
+                        buttons.borrow_mut().push((event.button, true));
+                    }
+                    PlatformInput::MouseUp(event) => {
+                        buttons.borrow_mut().push((event.button, false));
+                    }
+                    _ => {}
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        let press = |button| {
+            window
+                .0
+                .handle_input(PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button,
+                    ..Default::default()
+                }));
+        };
+        let release = |button| {
+            window
+                .0
+                .handle_input(PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button,
+                    ..Default::default()
+                }));
+        };
+
+        press(MouseButton::Left);
+        window.0.add_child(window.0.surface().id(), true);
+        // The window got neither this press nor its release.
+        press(MouseButton::Right);
+        release(MouseButton::Right);
+        release(MouseButton::Left);
+        release(MouseButton::Left);
+        assert_eq!(
+            *buttons.borrow(),
+            [(MouseButton::Left, true), (MouseButton::Left, false)]
+        );
+    }
+
+    #[test]
     fn a_file_drag_ends_in_a_window_that_a_dialog_blocks() {
         let client = TestClient::connect();
         let window = client.open_window();

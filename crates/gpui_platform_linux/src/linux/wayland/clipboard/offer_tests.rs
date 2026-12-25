@@ -87,6 +87,44 @@ fn an_empty_text_gives_way_to_an_image() {
 }
 
 #[test]
+fn text_with_damaged_utf8_is_pasted_without_a_better_type() {
+    struct Source;
+
+    impl ReceiveData for Source {
+        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+            let bytes: &[u8] = match mime_type.as_str() {
+                "UTF8_STRING" => "naïve\r\n".as_bytes(),
+                "image/png" => b"png",
+                _ => b"na\xefve\r\nend",
+            };
+            File::from(fd.try_clone_to_owned().unwrap())
+                .write_all(bytes)
+                .unwrap();
+        }
+    }
+
+    let (client, _server) = UnixStream::pair().unwrap();
+    let connection = Connection::from_socket(client).unwrap();
+    let preferences = ClipboardImagePreferences::new(&[]);
+    let text = |text: &str| Some(ClipboardItem::new_string(text.into()));
+    let image: ClipboardItem = Image::from_bytes(ImageFormat::PNG, b"png".to_vec()).into();
+    let damaged = "text/plain;charset=utf-8";
+    for (mime_types, expected) in [
+        (&["text/plain"][..], text("na\u{fffd}ve\nend")),
+        (&[damaged], text("na\u{fffd}ve\nend")),
+        (&[damaged, "UTF8_STRING"], text("naïve\n")),
+        (&[damaged, "image/png"], Some(image)),
+    ] {
+        let mut offer = DataOffer::new(Source);
+        for &mime_type in mime_types {
+            offer.add_mime_type(mime_type.into());
+        }
+        let pasted = offer.read_text_or_image(&connection, &preferences);
+        assert_eq!(pasted, expected, "{mime_types:?}");
+    }
+}
+
+#[test]
 fn only_the_drag_offer_can_authorize_a_file_transfer() {
     #[derive(PartialEq)]
     struct Source(u32);

@@ -7,7 +7,7 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::{
     ImeInput, Renderer, RendererContext, TitlebarDoubleClick, X11ClientStatePtr,
-    reaches_blocked_window,
+    platform::PressedButtons, reaches_blocked_window,
 };
 use gpui::{
     AnyWindowHandle, BackdropEffect, Bounds, Decorations, DevicePixels, DisplayId, EffectBuild,
@@ -581,10 +581,13 @@ pub(crate) struct X11WindowState {
     /// The window was opened with `show: false` and is mapped when it is activated.
     hidden_until_activated: bool,
     hovered: bool,
+    pressed_buttons: PressedButtons,
     /// Window managers don't manage pop-ups, so these get the focus only from the app.
     override_redirect: bool,
     redraw_requested: bool,
     client_side_decorations_supported: bool,
+    /// What the app asked for, which the window gets while it is supported.
+    requested_decorations: Option<WindowDecorations>,
     supports_net_moveresize_window: bool,
     is_movable: bool,
     is_resizable: bool,
@@ -1262,6 +1265,7 @@ impl X11WindowState {
                 focused: false,
                 hidden_until_activated: !params.show,
                 hovered: false,
+                pressed_buttons: PressedButtons::default(),
                 override_redirect: params.kind == WindowKind::PopUp,
                 redraw_requested: false,
                 appearance,
@@ -1269,6 +1273,7 @@ impl X11WindowState {
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 opaque_region: None,
                 client_side_decorations_supported,
+                requested_decorations: None,
                 supports_net_moveresize_window,
                 is_movable: params.is_movable,
                 is_resizable: params.is_resizable,
@@ -2038,8 +2043,13 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn handle_input(&self, input: PlatformInput) {
+        let is_blocked = self.is_blocked();
+        let ends_press = {
+            let mut state = self.state.borrow_mut();
+            state.pressed_buttons.follow(&input, is_blocked)
+        };
         let input = match input {
-            input if !self.is_blocked() => input,
+            input if !is_blocked || ends_press => input,
             input if reaches_blocked_window(&input, self.state.borrow().focused) => input,
             // A file drag can still leave a blocked window, which has to end the drag.
             PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => input,
@@ -2388,6 +2398,69 @@ impl X11WindowStatePtr {
             ),
         };
         result.log_err();
+    }
+
+    /// Gives the window the decorations that the app asked for if they work now, or else those of
+    /// the window manager.
+    pub(super) fn set_client_side_decorations_supported(&self, supported: bool) {
+        let mut state = self.state.borrow_mut();
+        state.client_side_decorations_supported = supported;
+        let requested = state.requested_decorations;
+        drop(state);
+        if let Some(requested) = requested {
+            self.request_decorations(requested);
+        }
+    }
+
+    fn request_decorations(&self, mut decorations: gpui::WindowDecorations) {
+        let mut state = self.state.borrow_mut();
+        state.requested_decorations = Some(decorations);
+
+        if matches!(decorations, gpui::WindowDecorations::Client)
+            && !state.client_side_decorations_supported
+        {
+            log::info!(
+                "x11: no compositor present, falling back to server-side window decorations"
+            );
+            decorations = gpui::WindowDecorations::Server;
+        }
+
+        let hints_data = motif_hints(decorations, state.is_movable, state.is_minimizable);
+
+        let success = check_reply(
+            || "X11 ChangeProperty for _MOTIF_WM_HINTS failed.",
+            self.xcb.change_property(
+                xproto::PropMode::REPLACE,
+                self.x_window,
+                state.atoms._MOTIF_WM_HINTS,
+                state.atoms._MOTIF_WM_HINTS,
+                size_of::<u32>() as u8 * 8,
+                5,
+                bytemuck::cast_slice::<u32, u8>(&hints_data),
+            ),
+        )
+        .log_err();
+
+        let Some(()) = success else {
+            return;
+        };
+
+        if state.decorations != decorations {
+            state.decorations = decorations;
+            state.update_transparency();
+            state.redraw_requested = true;
+            self.schedule_frame();
+        }
+
+        drop(state);
+        let callback = self.callbacks.borrow_mut().appearance_changed.take();
+        if let Some(mut appearance_changed) = callback {
+            appearance_changed();
+            self.callbacks
+                .borrow_mut()
+                .appearance_changed
+                .get_or_insert(appearance_changed);
+        }
     }
 
     pub(crate) fn set_button_layout(&self) {
@@ -3137,55 +3210,8 @@ impl PlatformWindow for X11Window {
         self.0.update_client_inset(&mut state);
     }
 
-    fn request_decorations(&self, mut decorations: gpui::WindowDecorations) {
-        let mut state = self.0.state.borrow_mut();
-
-        if matches!(decorations, gpui::WindowDecorations::Client)
-            && !state.client_side_decorations_supported
-        {
-            log::info!(
-                "x11: no compositor present, falling back to server-side window decorations"
-            );
-            decorations = gpui::WindowDecorations::Server;
-        }
-
-        let hints_data = motif_hints(decorations, state.is_movable, state.is_minimizable);
-
-        let success = check_reply(
-            || "X11 ChangeProperty for _MOTIF_WM_HINTS failed.",
-            self.0.xcb.change_property(
-                xproto::PropMode::REPLACE,
-                self.0.x_window,
-                state.atoms._MOTIF_WM_HINTS,
-                state.atoms._MOTIF_WM_HINTS,
-                size_of::<u32>() as u8 * 8,
-                5,
-                bytemuck::cast_slice::<u32, u8>(&hints_data),
-            ),
-        )
-        .log_err();
-
-        let Some(()) = success else {
-            return;
-        };
-
-        if state.decorations != decorations {
-            state.decorations = decorations;
-            state.update_transparency();
-            state.redraw_requested = true;
-            self.0.schedule_frame();
-        }
-
-        drop(state);
-        let callback = self.0.callbacks.borrow_mut().appearance_changed.take();
-        if let Some(mut appearance_changed) = callback {
-            appearance_changed();
-            self.0
-                .callbacks
-                .borrow_mut()
-                .appearance_changed
-                .get_or_insert(appearance_changed);
-        }
+    fn request_decorations(&self, decorations: WindowDecorations) {
+        self.0.request_decorations(decorations);
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -3445,6 +3471,55 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn isolated_display_a_button_pressed_before_a_dialog_opened_is_released() {
+        let (window, state) = x11_window();
+        let buttons = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let buttons = buttons.clone();
+            move |input| {
+                match input {
+                    PlatformInput::MouseDown(event) => {
+                        buttons.borrow_mut().push((event.button, true));
+                    }
+                    PlatformInput::MouseUp(event) => {
+                        buttons.borrow_mut().push((event.button, false));
+                    }
+                    _ => {}
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        let press = |button| {
+            state.handle_input(PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button,
+                ..Default::default()
+            }));
+        };
+        let release = |button| {
+            state.handle_input(PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button,
+                ..Default::default()
+            }));
+        };
+
+        press(gpui::MouseButton::Left);
+        state.add_child(state.x_window + 1);
+        // The window got neither this press nor its release.
+        press(gpui::MouseButton::Right);
+        release(gpui::MouseButton::Right);
+        release(gpui::MouseButton::Left);
+        release(gpui::MouseButton::Left);
+        assert_eq!(
+            *buttons.borrow(),
+            [
+                (gpui::MouseButton::Left, true),
+                (gpui::MouseButton::Left, false)
+            ]
+        );
     }
 
     #[test]

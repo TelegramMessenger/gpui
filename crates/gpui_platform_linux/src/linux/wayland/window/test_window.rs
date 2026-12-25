@@ -83,6 +83,7 @@ impl WaylandWindow {
             handle: WindowHandle::<Empty>::new(WindowId::from(id)).into(),
             active: false,
             hovered: false,
+            pressed_buttons: PressedButtons::default(),
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
@@ -347,6 +348,25 @@ fn a_window_opens_no_larger_than_the_space_for_it() {
     bounds(&window, 1000, 500);
     send_toplevel_configure(&window, 700, 550, &[], 5);
     assert_eq!(window.bounds().size, size(px(700.), px(550.)));
+}
+
+#[test]
+fn a_window_that_opens_hidden_is_no_larger_than_the_space_for_it() {
+    let client = TestClient::connect();
+    let window = client.open_window();
+    window.0.frame_loop.set(FrameLoop::UnconfiguredHidden);
+    window
+        .0
+        .handle_toplevel_event(xdg_toplevel::Event::ConfigureBounds {
+            width: 1000,
+            height: 500,
+        });
+    window.0.prepare_configure();
+    send_toplevel_configure(&window, 0, 0, &[], 1);
+    assert_eq!(window.bounds().size, size(px(800.), px(500.)));
+
+    window.0.show();
+    assert_eq!(window.bounds().size, size(px(800.), px(500.)));
 }
 
 #[test]

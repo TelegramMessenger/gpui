@@ -261,6 +261,8 @@ pub(crate) struct X11ClientState {
     pub(crate) renderer_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
+    /// The selection that a compositing manager owns while it runs.
+    compositor_selection: Option<xproto::Atom>,
     /// Whether each X screen's window manager supports `_NET_MOVERESIZE_WINDOW`,
     /// indexed by screen. Each screen can have its own window manager.
     net_moveresize_supported_by_screen: Rc<[bool]>,
@@ -588,7 +590,8 @@ impl X11Connection {
         }
 
         let root = xcb_connection.setup().roots[0].root;
-        let compositor_present = check_compositor_present(&xcb_connection, x_root_index);
+        let compositor_selection = watch_compositor(&xcb_connection, x_root_index);
+        let compositor_present = check_compositor_present(&xcb_connection, compositor_selection);
         let supported_atoms = read_net_supported(&xcb_connection, &atoms, root);
         let gtk_frame_extents_supported = supported_atoms.contains(&atoms._GTK_FRAME_EXTENTS);
         let net_moveresize_supported_by_screen: Rc<[bool]> = xcb_connection
@@ -745,6 +748,7 @@ impl X11Connection {
                 renderer_connection: Rc::new(renderer_connection),
                 xkb_device_id,
                 client_side_decorations_supported,
+                compositor_selection,
                 net_moveresize_supported_by_screen,
                 detectable_auto_repeat,
                 x_root_index,
@@ -1552,6 +1556,11 @@ impl X11Client {
                 // The input method started, restarted or ended.
                 self.disconnect_xim();
                 self.connect_xim();
+                return Some(());
+            }
+            if state.compositor_selection == Some(event.selection) {
+                drop(state);
+                self.follow_compositor();
                 return Some(());
             }
             if state.xsettings_selection == Some(event.selection) {
@@ -2637,6 +2646,25 @@ impl X11Client {
             .log_err();
     }
 
+    /// Follows a compositor that starts or ends. Without one, nothing blends the shadow that a window
+    /// draws around itself.
+    fn follow_compositor(&self) {
+        let mut state = self.0.borrow_mut();
+        let root = state.xcb_connection.setup().roots[0].root;
+        let supported = check_compositor_present(&state.xcb_connection, state.compositor_selection)
+            && read_net_supported(&state.xcb_connection, &state.atoms, root)
+                .contains(&state.atoms._GTK_FRAME_EXTENTS);
+        if std::mem::replace(&mut state.client_side_decorations_supported, supported) == supported {
+            return;
+        }
+        let windows = state.windows.values().map(|window| window.window.clone());
+        let windows = windows.collect::<Vec<_>>();
+        drop(state);
+        for window in windows {
+            window.set_client_side_decorations_supported(supported);
+        }
+    }
+
     /// Follows the scale factor and the mouse cursors when the desktop's settings change them.
     /// They rewrite the whole database for any change, so mostly both stay the same.
     fn reload_resource_database(&self) -> anyhow::Result<()> {
@@ -3259,13 +3287,8 @@ impl X11ClientState {
                 self.run_refresh_loop(x_window, refresh_rate);
             }
             (true, None) => {
-                if self
-                    .query_monitor_refresh_rates(x_window)
-                    .log_err()
-                    .is_none()
-                {
-                    return;
-                }
+                // Without the rates of the monitors, the window refreshes at a common one.
+                self.query_monitor_refresh_rates(x_window).log_err();
                 let Some(window_ref) = self.windows.get(&x_window) else {
                     return;
                 };
@@ -3788,19 +3811,36 @@ fn watch_xsettings_of(
     .is_some_and(|property| property.type_ != x11rb::NONE)
 }
 
-/// EWMH requires a compositing manager to own this selection while it runs.
-fn check_compositor_present(xcb_connection: &XCBConnection, screen_index: usize) -> bool {
-    let atom_name = format!("_NET_WM_CM_S{screen_index}");
+/// Returns the selection that EWMH requires a compositing manager to own while it runs, and asks for
+/// an event whenever the owner changes.
+fn watch_compositor(xcb_connection: &XCBConnection, screen_index: usize) -> Option<xproto::Atom> {
+    let name = format!("_NET_WM_CM_S{screen_index}");
+    let reply = get_reply(
+        || format!("Failed to intern {name}"),
+        xcb_connection.intern_atom(false, name.as_bytes()),
+    );
+    let selection = reply.log_with_level(Level::Debug)?.atom;
+    let root = xcb_connection.setup().roots[screen_index].root;
+    let events = xfixes::SelectionEventMask::SET_SELECTION_OWNER
+        | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
+        | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE;
+    let watch = xfixes::query_version(xcb_connection, 1, 0)
+        .and_then(|_| xfixes::select_selection_input(xcb_connection, root, selection, events));
+    check_reply(|| "Failed to watch the X11 compositor", watch).log_err();
+    Some(selection)
+}
+
+fn check_compositor_present(
+    xcb_connection: &XCBConnection,
+    selection: Option<xproto::Atom>,
+) -> bool {
+    let Some(selection) = selection else {
+        return false;
+    };
     get_reply(
-        || format!("Failed to intern {atom_name}"),
-        xcb_connection.intern_atom(false, atom_name.as_bytes()),
+        || "Failed to get the owner of the X11 compositor's selection",
+        xcb_connection.get_selection_owner(selection),
     )
-    .and_then(|reply| {
-        get_reply(
-            || format!("Failed to get {atom_name} owner"),
-            xcb_connection.get_selection_owner(reply.atom),
-        )
-    })
     .log_with_level(Level::Debug)
     .is_some_and(|reply| reply.owner != x11rb::NONE)
 }

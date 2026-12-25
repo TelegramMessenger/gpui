@@ -132,6 +132,12 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
+        let bytes = self.read_text_bytes(connection)?;
+        Some(text_item(String::from_utf8(bytes).ok()?))
+    }
+
+    /// The bytes of the offered text. They are only damaged if no UTF-8 type has better ones.
+    fn read_text_bytes(&self, connection: &Connection) -> Option<Vec<u8>> {
         // Сохраняем прежний выбор, если источник предлагает несколько форматов.
         let mime_type = self
             .mime_types
@@ -148,23 +154,17 @@ impl<T: ReceiveData> DataOffer<T> {
                     .find(|mime_type| mime_type.trim().eq_ignore_ascii_case("text/plain"))
             })?;
         let bytes = self.read_bytes(connection, mime_type)?;
-        let text_content = match String::from_utf8(bytes) {
-            Ok(content) => content,
-            Err(_) => {
-                // Retry a bad encoding, never a stalled transfer. The source may
-                // advertise the same type repeatedly, so probe each at most once.
-                let fallback = ["text/plain;charset=utf-8", "UTF8_STRING"]
-                    .into_iter()
-                    .find(|other| *other != mime_type && self.has_mime_type(other))?;
-                String::from_utf8(self.read_bytes(connection, fallback)?).ok()?
-            }
-        };
-
-        // Normalize the text to unix line endings, otherwise
-        // copying from eg: firefox inserts a lot of blank
-        // lines, and that is super annoying.
-        let result = text_content.replace("\r\n", "\n");
-        Some(ClipboardItem::new_string(result))
+        if std::str::from_utf8(&bytes).is_ok() {
+            return Some(bytes);
+        }
+        // Retry a bad encoding, never a stalled transfer. The source may
+        // advertise the same type repeatedly, so probe each at most once.
+        let better = ["text/plain;charset=utf-8", "UTF8_STRING"]
+            .into_iter()
+            .find(|other| *other != mime_type && self.has_mime_type(other))
+            .and_then(|other| self.read_bytes(connection, other))
+            .filter(|other| std::str::from_utf8(other).is_ok());
+        Some(better.unwrap_or(bytes))
     }
 
     fn read_image(
@@ -198,7 +198,15 @@ impl<T: ReceiveData> DataOffer<T> {
         connection: &Connection,
         preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
-        let text = self.read_text(connection);
+        let (text, damaged_text) = match self.read_text_bytes(connection).map(String::from_utf8) {
+            Some(Ok(text)) => (Some(text_item(text)), None),
+            // A terminal can copy bytes of another encoding. They don't spoil the rest.
+            Some(Err(error)) => (
+                None,
+                Some(String::from_utf8_lossy(error.as_bytes()).into_owned()),
+            ),
+            None => (None, None),
+        };
         let has_text = text
             .iter()
             .flat_map(ClipboardItem::entries)
@@ -207,9 +215,17 @@ impl<T: ReceiveData> DataOffer<T> {
             return text;
         }
         // The caller keeps the result for the next paste, which has to ask a stalled source again.
-        self.read_image(connection, preferences)
-            .or_else(|| text.filter(|_| !self.stalled.get()))
+        self.read_image(connection, preferences).or_else(|| {
+            text.or_else(|| damaged_text.map(text_item))
+                .filter(|_| !self.stalled.get())
+        })
     }
+}
+
+/// Normalizes the text to unix line endings, otherwise copying from eg: firefox inserts a lot of
+/// blank lines, and that is super annoying.
+fn text_item(text: String) -> ClipboardItem {
+    ClipboardItem::new_string(text.replace("\r\n", "\n"))
 }
 
 /// Tracks a newly announced offer. Returns the oldest one when there are more than two,

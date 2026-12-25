@@ -146,6 +146,31 @@ fn xdotool(args: &[&str]) {
     assert!(status.success());
 }
 
+// A server whose RandR is older than 1.3 refuses to list its modes, as it does for a window that is
+// gone.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_windows_refresh_without_the_modes_of_the_monitors() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let mut state = display.client.0.0.borrow_mut();
+    state.stop_refresh_loop(window.id);
+    let destroy = state.xcb_connection.destroy_window(window.id).unwrap();
+    destroy.check().unwrap();
+    assert!(state.query_monitor_refresh_rates(window.id).is_err());
+
+    state.monitor_refresh_rates.clear();
+    state.windows.get_mut(&window.id).unwrap().refresh_state = None;
+    state.update_refresh_loop(window.id);
+    let refresh_state = &state.windows[&window.id].refresh_state;
+    let sixty_hertz = Duration::from_micros(1_000_000 / 60);
+    assert!(
+        matches!(refresh_state, Some(RefreshState::PeriodicRefresh { refresh_rate, .. })
+            if *refresh_rate == sixty_hertz)
+    );
+    drop(state);
+}
+
 // Programs that type text for the user change the keymap for each character, so it can change
 // again while it is read. A keyboard that doesn't exist can't be read either.
 #[test]

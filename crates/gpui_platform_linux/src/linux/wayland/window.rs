@@ -37,7 +37,7 @@ use super::cpu_surface::WaylandCpuSurface;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, Renderer, RendererContext, TitlebarDoubleClick,
-    WaylandClientStatePtr, get_window, reaches_blocked_window,
+    WaylandClientStatePtr, get_window, platform::PressedButtons, reaches_blocked_window,
 };
 use gpui::{
     AnyWindowHandle, BackdropEffect, Bounds, Capslock, Corners, Decorations, DevicePixels,
@@ -222,6 +222,7 @@ pub(super) struct WaylandWindowState {
     handle: AnyWindowHandle,
     active: bool,
     hovered: bool,
+    pressed_buttons: PressedButtons,
     redraw_requested: bool,
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
@@ -922,6 +923,7 @@ impl WaylandWindowState {
             handle,
             active: false,
             hovered: false,
+            pressed_buttons: PressedButtons::default(),
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
@@ -1756,7 +1758,11 @@ impl WaylandWindowStatePtr {
             }
             if !configure.fullscreen && !configure.maximized {
                 if state.surface_state.xdg_surface().is_some() {
-                    if configure.size.is_none() && self.frame_loop.get() == FrameLoop::Unconfigured
+                    if configure.size.is_none()
+                        && matches!(
+                            self.frame_loop.get(),
+                            FrameLoop::Unconfigured | FrameLoop::Hidden
+                        )
                     {
                         configure.size = state.limited_opening_geometry();
                     }
@@ -2342,8 +2348,13 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn handle_input(&self, input: PlatformInput) {
+        let is_blocked = self.is_blocked();
+        let ends_press = {
+            let mut state = self.state.borrow_mut();
+            state.pressed_buttons.follow(&input, is_blocked)
+        };
         let input = match input {
-            input if !self.is_blocked() => input,
+            input if !is_blocked || ends_press => input,
             input if reaches_blocked_window(&input, self.state.borrow().active) => input,
             // A file drag can still leave a blocked window, which has to end the drag.
             PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => input,

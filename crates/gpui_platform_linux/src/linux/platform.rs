@@ -928,20 +928,10 @@ impl Platform for LinuxPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
-        let window_bounds = options.window_bounds;
         let appearance = self.window_appearance();
-        let connection = self.connection.borrow();
-        let window = connection.open_window(handle, options, appearance)?;
-        if connection.opens_windows_in_requested_state() {
-            return Ok(window);
-        }
-        drop(connection);
-        match window_bounds {
-            gpui::WindowBounds::Maximized(_) => window.zoom(),
-            gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
-            gpui::WindowBounds::Windowed(_) => {}
-        }
-        Ok(window)
+        self.connection
+            .borrow()
+            .open_window(handle, options, appearance)
     }
 
     fn open_url(&self, url: &str) {
@@ -1585,6 +1575,36 @@ impl ClickState {
     }
 }
 
+/// The mouse buttons that went down in a window.
+///
+/// A dialog can open before they are up again. The window needs the release then, as with a finger:
+/// it ends a selection or the drag of a scrollbar, which would go on once the dialog has closed.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+#[derive(Default)]
+pub(super) struct PressedButtons(SmallVec<[MouseButton; 2]>);
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+impl PressedButtons {
+    /// Follows an input that the window gets unless a dialog blocks it. Returns whether it is the
+    /// release of a button that went down in the window.
+    pub(super) fn follow(&mut self, input: &PlatformInput, is_blocked: bool) -> bool {
+        match input {
+            PlatformInput::MouseDown(event) if !is_blocked => {
+                if !self.0.contains(&event.button) {
+                    self.0.push(event.button);
+                }
+                false
+            }
+            PlatformInput::MouseUp(event) => {
+                let pressed = self.0.len();
+                self.0.retain(|button| *button != event.button);
+                self.0.len() < pressed
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Whether a window gets this input while a dialog blocks it. The pointer and the keyboard can still
 /// leave the window, which ends its hover and releases its modifiers.
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -1891,10 +1911,7 @@ pub(super) fn paths_from_uri_list(uri_list: &str) -> SmallVec<[PathBuf; 2]> {
         .lines()
         .filter_map(|uri| Url::parse(uri).log_err())
         .filter_map(|url| {
-            // `Url::to_file_path` ignores the scheme and would turn `trash:///a.txt` into `/a.txt`.
-            let path = (url.scheme() == "file")
-                .then(|| url.to_file_path().ok())
-                .flatten();
+            let path = crate::linux::copied_files::local_file_path(&url);
             if path.is_none() {
                 log::error!("Failed to turn {url:?} into a file path");
             }

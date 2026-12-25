@@ -38,6 +38,7 @@ wayland = [
     "wayland-protocols-plasma",
     "wayland-protocols-wlr",
     "filedescriptor",
+    "gethostname",
     "memmap2",
     "xkbcommon",
     "open",
