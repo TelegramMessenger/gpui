@@ -5,7 +5,7 @@
 //! that posted a notification replace or close it, and removes it when that connection ends.
 
 use gpui_util::collections::FxHashMap;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::{Either, select};
 use gpui::{
     BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
-    SystemNotificationResponse, Task,
+    SystemNotificationResponse, SystemNotificationResponses, Task,
 };
 use oo7::zbus::{self, Connection, MatchRule, Message, MessageStream, Variant, fdo, message};
 use parking_lot::Mutex;
@@ -31,7 +31,6 @@ const BUS: &str = "org.freedesktop.DBus";
 /// rather than a specific action button.
 const DEFAULT_ACTION: &str = "default";
 
-type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
 /// What the user chose, and the server's token that lets the app take the focus for it.
 type Response = (SystemNotificationResponse, Option<String>);
 
@@ -134,12 +133,9 @@ pub(crate) struct SystemNotificationState {
     /// Goes to the task that talks to the notification server. It is closed until the first post,
     /// so apps that never post a notification don't connect to the session bus.
     requests: mpsc::UnboundedSender<Request>,
-    response_sender: mpsc::UnboundedSender<Response>,
-    response_receiver: Option<mpsc::UnboundedReceiver<Response>>,
-    callback: ResponseCallback,
+    responses: SystemNotificationResponses<Response>,
     /// The token of the last response, and when the app got it.
     activation_token: Rc<Cell<Option<(String, Instant)>>>,
-    _response_task: Option<Task<()>>,
 }
 
 enum Request {
@@ -190,15 +186,11 @@ impl NotifyArguments {
 
 impl SystemNotificationState {
     pub(crate) fn new() -> Self {
-        let (response_sender, response_receiver) = mpsc::unbounded();
         Self {
             posted: Arc::default(),
             requests: mpsc::unbounded().0,
-            response_sender,
-            response_receiver: Some(response_receiver),
-            callback: Rc::new(RefCell::new(None)),
+            responses: SystemNotificationResponses::default(),
             activation_token: Rc::default(),
-            _response_task: None,
         }
     }
 
@@ -237,7 +229,7 @@ impl SystemNotificationState {
         let (requests, pending_requests) = mpsc::unbounded();
         self.requests = requests;
         self.posted = Arc::default();
-        let connection = ServerConnection::open(self.posted.clone(), self.response_sender.clone());
+        let connection = ServerConnection::open(self.posted.clone(), self.responses.sender());
         executor
             .spawn(async move {
                 match connection.await {
@@ -266,26 +258,13 @@ impl SystemNotificationState {
         executor: &ForegroundExecutor,
         callback: Box<dyn FnMut(SystemNotificationResponse)>,
     ) {
-        *self.callback.borrow_mut() = Some(callback);
-
-        // Responses arrive from the task that talks to the server; this one hands
-        // them to the registered callback on the main thread.
-        if let Some(mut receiver) = self.response_receiver.take() {
-            let callback = self.callback.clone();
-            let activation_token = self.activation_token.clone();
-            self._response_task = Some(executor.spawn(async move {
-                while let Some((response, token)) = receiver.next().await {
-                    activation_token.set(token.map(|token| (token, Instant::now())));
-                    // Take the callback out for the call: it may re-enter the
-                    // platform or replace itself.
-                    let taken = callback.borrow_mut().take();
-                    if let Some(mut taken) = taken {
-                        taken(response);
-                        callback.borrow_mut().get_or_insert(taken);
-                    }
-                }
-            }));
-        }
+        let activation_token = self.activation_token.clone();
+        self.responses.set_callback(callback);
+        self.responses
+            .start_with(executor, move |(response, token)| {
+                activation_token.set(token.map(|token| (token, Instant::now())));
+                response
+            });
     }
 
     /// Returns the token that lets a window take the focus, if the user has just clicked a
@@ -593,6 +572,7 @@ mod tests {
     use crate::linux::LinuxPlatform;
     use futures::FutureExt as _;
     use gpui::{Platform as _, SystemNotificationAction, WindowingModes, WindowingRequest};
+    use std::cell::RefCell;
     use std::pin::pin;
 
     #[test]
@@ -1010,7 +990,7 @@ mod tests {
             let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
             let executor = platform.foreground_executor().background_executor();
             let mut notifications = SystemNotificationState::new();
-            let mut responses = notifications.response_receiver.take().expect("a receiver");
+            let mut responses = notifications.responses.take_receiver().expect("a receiver");
             let (server, mut received) = Server::start().await;
             let response = |action_id: &'static str, token: Option<&str>| {
                 let response = SystemNotificationResponse {
@@ -1063,7 +1043,7 @@ mod tests {
                 tag: "chat".into(),
                 action_id: Some(action_id.into()),
             };
-            let sender = notifications.borrow().response_sender.clone();
+            let sender = notifications.borrow().responses.sender();
             sender
                 .unbounded_send((response, token.map(String::from)))
                 .expect("send the response");
@@ -1121,7 +1101,7 @@ mod tests {
 
             let mut connection = ServerConnection::open(
                 notifications.posted.clone(),
-                notifications.response_sender.clone(),
+                notifications.responses.sender(),
             )
             .await
             .expect("connect to the bus");
@@ -1193,7 +1173,7 @@ mod tests {
             let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
             let executor = platform.foreground_executor().background_executor();
             let mut notifications = SystemNotificationState::new();
-            let mut responses = notifications.response_receiver.take().expect("a receiver");
+            let mut responses = notifications.responses.take_receiver().expect("a receiver");
             let (old_server, mut received) = Server::start().await;
             notifications.show(&executor, None, notification("chat", "Alice"));
             assert_eq!(received.next().await, notify("Alice", 0));

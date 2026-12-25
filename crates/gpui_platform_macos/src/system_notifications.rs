@@ -10,15 +10,13 @@
 //! preserving the order of posting and dismissing notifications.
 
 use gpui_util::collections::FxHashMap;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 use block2::RcBlock;
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
 use gpui::{
     ForegroundExecutor, SharedString, SystemNotification, SystemNotificationAction,
-    SystemNotificationResponse, Task,
+    SystemNotificationResponse, SystemNotificationResponses, Task,
 };
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{Bool, ProtocolObject};
@@ -32,8 +30,6 @@ use objc2_user_notifications::{
     UNUserNotificationCenterDelegate,
 };
 
-type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
-
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum NotificationCommand {
     Show(SystemNotification),
@@ -43,11 +39,10 @@ pub(crate) enum NotificationCommand {
 pub(crate) struct SystemNotificationState {
     initialized: bool,
     commands: Option<mpsc::UnboundedSender<(NotificationCommand, oneshot::Sender<()>)>>,
-    callback: ResponseCallback,
+    responses: SystemNotificationResponses,
     /// The center's `delegate` property is weak; keeping the delegate retained
     /// here keeps response handling alive for the app's lifetime.
     _delegate: Option<Retained<NotificationResponseDelegate>>,
-    _response_task: Option<Task<()>>,
 }
 
 impl SystemNotificationState {
@@ -55,9 +50,8 @@ impl SystemNotificationState {
         Self {
             initialized: false,
             commands: None,
-            callback: Rc::new(RefCell::new(None)),
+            responses: SystemNotificationResponses::default(),
             _delegate: None,
-            _response_task: None,
         }
     }
 
@@ -90,7 +84,7 @@ impl SystemNotificationState {
         callback: Box<dyn FnMut(SystemNotificationResponse)>,
     ) {
         self.initialize(executor);
-        *self.callback.borrow_mut() = Some(callback);
+        self.responses.set_callback(callback);
     }
 
     fn initialize(&mut self, executor: &ForegroundExecutor) {
@@ -106,13 +100,12 @@ impl SystemNotificationState {
             return;
         }
 
-        let (sender, mut receiver) = mpsc::unbounded();
         // Install the delegate before returning so a response delivered right
         // after registration (e.g. the click that launched the app) has
         // somewhere to go. Setting the delegate doesn't wait on the
         // notification service, unlike the calls handled by the worker.
         let delegate = autoreleasepool(|_| {
-            let delegate = NotificationResponseDelegate::new(sender);
+            let delegate = NotificationResponseDelegate::new(self.responses.sender());
             UNUserNotificationCenter::currentNotificationCenter()
                 .setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             delegate
@@ -139,22 +132,7 @@ impl SystemNotificationState {
             })
             .detach();
         self.commands = Some(commands);
-
-        // Responses arrive from the delegate on an arbitrary thread; this task
-        // hands them to the registered callback on the main thread.
-        let callback = self.callback.clone();
-        self._response_task = Some(executor.spawn(async move {
-            while let Some(response) = receiver.next().await {
-                // Take the callback out for the call: it may re-enter the
-                // platform (e.g. to dismiss the notification it was told
-                // about) or replace itself.
-                let taken = callback.borrow_mut().take();
-                if let Some(mut taken) = taken {
-                    taken(response);
-                    callback.borrow_mut().get_or_insert(taken);
-                }
-            }
-        }));
+        self.responses.start(executor);
     }
 }
 

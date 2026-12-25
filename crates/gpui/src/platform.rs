@@ -93,7 +93,8 @@ use anyhow::Context as _;
 use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
-use futures::channel::oneshot;
+use futures::StreamExt as _;
+use futures::channel::{mpsc, oneshot};
 use gpui_scheduler::{Instant, Runnable, RunnableMeta};
 use gpui_util::collections::FxHashMap;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -808,6 +809,71 @@ pub struct SystemNotificationResponse {
     /// The pressed action button's [`SystemNotificationAction::id`], or
     /// `None` when the user activated the notification body itself.
     pub action_id: Option<SharedString>,
+}
+
+/// Dispatches background system notification responses to a foreground callback.
+#[doc(hidden)]
+pub struct SystemNotificationResponses<T = SystemNotificationResponse> {
+    sender: mpsc::UnboundedSender<T>,
+    receiver: Option<mpsc::UnboundedReceiver<T>>,
+    callback: Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>,
+    task: Option<Task<()>>,
+}
+
+impl<T> Default for SystemNotificationResponses<T> {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::unbounded();
+        Self {
+            sender,
+            receiver: Some(receiver),
+            callback: Rc::default(),
+            task: None,
+        }
+    }
+}
+
+impl<T> SystemNotificationResponses<T> {
+    pub fn sender(&self) -> mpsc::UnboundedSender<T> {
+        self.sender.clone()
+    }
+
+    pub fn take_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<T>> {
+        self.receiver.take()
+    }
+
+    pub fn set_callback(&mut self, callback: Box<dyn FnMut(SystemNotificationResponse)>) {
+        *self.callback.borrow_mut() = Some(callback);
+    }
+
+    pub fn start(&mut self, executor: &ForegroundExecutor)
+    where
+        T: Into<SystemNotificationResponse> + 'static,
+    {
+        self.start_with(executor, Into::into);
+    }
+
+    pub fn start_with(
+        &mut self,
+        executor: &ForegroundExecutor,
+        mut on_item: impl FnMut(T) -> SystemNotificationResponse + 'static,
+    ) where
+        T: 'static,
+    {
+        let Some(mut receiver) = self.receiver.take() else {
+            return;
+        };
+        let callback = self.callback.clone();
+        self.task = Some(executor.spawn(async move {
+            while let Some(item) = receiver.next().await {
+                let response = on_item(item);
+                let taken = callback.borrow_mut().take();
+                if let Some(mut taken) = taken {
+                    taken(response);
+                    callback.borrow_mut().get_or_insert(taken);
+                }
+            }
+        }));
+    }
 }
 
 /// The operating system's preference for energy use versus performance.
@@ -4949,5 +5015,99 @@ mod tests {
             [Some("a2"), Some("b"), Some("c2"), Some("d")]
         );
         assert!(list.free_list.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod system_notification_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn system_notification_responses_queue_restore_replace_and_drain(
+        cx: &mut crate::TestAppContext,
+    ) {
+        let resp = |tag: &'static str, action: Option<&'static str>| SystemNotificationResponse {
+            tag: tag.into(),
+            action_id: action.map(Into::into),
+        };
+        let state = Rc::new(RefCell::new(SystemNotificationResponses::default()));
+        let sender = state.borrow().sender();
+        for tag in ["first", "second"] {
+            sender.unbounded_send(resp(tag, None)).unwrap();
+        }
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let executor = cx.foreground_executor().clone();
+        let cb1 = {
+            let (state, seen, executor) = (state.clone(), seen.clone(), executor.clone());
+            move |response: SystemNotificationResponse| {
+                seen.borrow_mut().push(("cb1", response.tag.clone()));
+                if response.tag == "second" {
+                    let seen = seen.clone();
+                    let mut state = state.borrow_mut();
+                    state.set_callback(Box::new(move |r| seen.borrow_mut().push(("cb2", r.tag))));
+                    state.start(&executor);
+                }
+            }
+        };
+        state.borrow_mut().set_callback(Box::new(cb1));
+        state.borrow_mut().start(&executor);
+        cx.run_until_parked();
+        sender.unbounded_send(resp("third", None)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            *seen.borrow(),
+            [
+                ("cb1", "first".into()),
+                ("cb1", "second".into()),
+                ("cb2", "third".into()),
+            ]
+        );
+
+        let mut silent = SystemNotificationResponses::default();
+        let silent_tx = silent.sender();
+        silent.start(&executor);
+        silent_tx.unbounded_send(resp("dropped", None)).unwrap();
+        cx.run_until_parked();
+        let later = Rc::new(RefCell::new(Vec::new()));
+        let out = later.clone();
+        silent.set_callback(Box::new(move |r| out.borrow_mut().push(r.tag)));
+        silent_tx.unbounded_send(resp("after", None)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(*later.borrow(), ["after"]);
+
+        let mut hooked =
+            SystemNotificationResponses::<(SystemNotificationResponse, Option<&str>)>::default();
+        let hook_tx = hooked.sender();
+        hook_tx
+            .unbounded_send((resp("chat", Some("reply")), Some("tok1")))
+            .unwrap();
+        hook_tx.unbounded_send((resp("chat", None), None)).unwrap();
+        let token = Rc::new(Cell::new(None));
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let (tok_cb, got_cb, tok_hook) = (token.clone(), got.clone(), token.clone());
+        hooked.set_callback(Box::new(move |r| {
+            got_cb
+                .borrow_mut()
+                .push((r.tag, r.action_id, tok_cb.take()))
+        }));
+        hooked.start_with(&executor, move |(r, tok)| {
+            tok_hook.set(tok);
+            r
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *got.borrow(),
+            [
+                ("chat".into(), Some("reply".into()), Some("tok1")),
+                ("chat".into(), None, None),
+            ]
+        );
+
+        let mut direct = SystemNotificationResponses::default();
+        direct.sender().unbounded_send(resp("raw", None)).unwrap();
+        let mut rx = direct.take_receiver().expect("receiver");
+        assert!(direct.take_receiver().is_none());
+        assert_eq!(rx.try_recv().unwrap(), resp("raw", None));
     }
 }

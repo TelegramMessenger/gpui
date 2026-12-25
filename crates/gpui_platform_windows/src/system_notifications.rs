@@ -10,10 +10,8 @@
 mod buttons;
 
 use gpui_util::collections::FxHashMap;
-use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
-use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -23,7 +21,7 @@ use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
 use gpui::{
     BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
-    SystemNotificationResponse, Task,
+    SystemNotificationResponse, SystemNotificationResponses, Task,
 };
 use gpui_util::ResultExt as _;
 use windows::Data::Xml::Dom::XmlDocument;
@@ -37,17 +35,12 @@ use windows::core::{HSTRING, IInspectable, Interface as _, h};
 
 use crate::util::ComApartment;
 
-type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
-
 pub(crate) struct SystemNotificationState {
     background_executor: BackgroundExecutor,
     /// Started on the first command, so apps that never post a notification
     /// don't get a thread for it.
     toast_commands: Option<mpsc::UnboundedSender<ToastCommand>>,
-    response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
-    response_receiver: Option<mpsc::UnboundedReceiver<SystemNotificationResponse>>,
-    callback: ResponseCallback,
-    _response_task: Option<Task<()>>,
+    responses: SystemNotificationResponses,
 }
 
 enum ToastCommand {
@@ -93,14 +86,10 @@ fn is_gone(reason: ToastDismissalReason) -> bool {
 
 impl SystemNotificationState {
     pub(crate) fn new(background_executor: BackgroundExecutor) -> Self {
-        let (response_sender, response_receiver) = mpsc::unbounded();
         Self {
             background_executor,
             toast_commands: None,
-            response_sender,
-            response_receiver: Some(response_receiver),
-            callback: Rc::new(RefCell::new(None)),
-            _response_task: None,
+            responses: SystemNotificationResponses::default(),
         }
     }
 
@@ -134,7 +123,7 @@ impl SystemNotificationState {
             let toasts = Toasts {
                 notifier: None,
                 active_toasts: FxHashMap::default(),
-                response_sender: self.response_sender.clone(),
+                response_sender: self.responses.sender(),
             };
             // The task ends once this state drops its command sender.
             self.background_executor
@@ -154,23 +143,8 @@ impl SystemNotificationState {
         executor: &ForegroundExecutor,
         callback: Box<dyn FnMut(SystemNotificationResponse)>,
     ) {
-        *self.callback.borrow_mut() = Some(callback);
-
-        if let Some(mut receiver) = self.response_receiver.take() {
-            let callback = self.callback.clone();
-            self._response_task = Some(executor.spawn(async move {
-                while let Some(response) = receiver.next().await {
-                    // Take the callback out for the call: it may re-enter the
-                    // platform (e.g. to dismiss the notification it was told
-                    // about) or replace itself.
-                    let taken = callback.borrow_mut().take();
-                    if let Some(mut taken) = taken {
-                        taken(response);
-                        callback.borrow_mut().get_or_insert(taken);
-                    }
-                }
-            }));
-        }
+        self.responses.set_callback(callback);
+        self.responses.start(executor);
     }
 }
 
