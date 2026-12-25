@@ -4446,6 +4446,101 @@ impl From<String> for ClipboardString {
     }
 }
 
+/// Single-threaded slot for a platform callback or handler that may re-enter the window or
+/// application while running.
+///
+/// [`Self::with`] takes the stored value before invoking user code so re-entrant updates never
+/// borrow-conflict, tracks mutations with a generation counter so a replacement or withdrawal made
+/// during dispatch is never overwritten or resurrected, and restores an unmodified value even if
+/// user code unwinds.
+#[doc(hidden)]
+pub struct CallbackSlot<T> {
+    value: RefCell<Option<T>>,
+    generation: Cell<u64>,
+}
+
+impl<T> Default for CallbackSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> CallbackSlot<T> {
+    /// Creates an empty callback slot.
+    pub const fn new() -> Self {
+        Self {
+            value: RefCell::new(None),
+            generation: Cell::new(0),
+        }
+    }
+
+    fn bump_generation(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
+    /// Stores `value`, invalidating any in-flight [`Self::with`] restore and dropping any previous
+    /// value outside the slot's borrow.
+    pub fn set(&self, value: T) {
+        drop(self.replace(Some(value)));
+    }
+
+    /// Replaces the stored option, invalidating any in-flight [`Self::with`] restore and returning
+    /// the previous value outside the slot's borrow.
+    pub fn replace(&self, value: Option<T>) -> Option<T> {
+        self.bump_generation();
+        self.value.replace(value)
+    }
+
+    /// Removes and returns the stored value, invalidating any in-flight [`Self::with`] restore
+    /// even when the slot is already empty.
+    pub fn take(&self) -> Option<T> {
+        self.replace(None)
+    }
+
+    /// Removes any stored value, invalidating any in-flight [`Self::with`] restore and dropping
+    /// the removed value outside the slot's borrow.
+    pub fn clear(&self) {
+        drop(self.take());
+    }
+
+    /// Returns whether a value is currently stored in the slot.
+    pub fn is_some(&self) -> bool {
+        self.value.borrow().is_some()
+    }
+
+    /// Temporarily takes the stored value and passes it to `callback`.
+    ///
+    /// Returns `None` if the slot is empty (including during nested dispatch). Restores the value
+    /// when `callback` returns or unwinds unless the slot was mutated in the meantime.
+    pub fn with<R>(&self, callback: impl FnOnce(&mut T) -> R) -> Option<R> {
+        struct RestoreGuard<'a, T> {
+            slot: &'a CallbackSlot<T>,
+            generation: u64,
+            value: Option<T>,
+        }
+
+        impl<T> Drop for RestoreGuard<'_, T> {
+            fn drop(&mut self) {
+                if self.slot.generation.get() == self.generation {
+                    // Drop any displaced value outside the RefCell borrow.
+                    let previous = self.slot.value.replace(self.value.take());
+                    drop(previous);
+                }
+            }
+        }
+
+        let value = self.value.borrow_mut().take()?;
+        let mut guard = RestoreGuard {
+            slot: self,
+            generation: self.generation.get(),
+            value: Some(value),
+        };
+        Some(callback(
+            guard.value.as_mut().expect("guard holds checked-out value"),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod clipboard_tests {
     use crate::{App, ClipboardEntry, ClipboardItem, ClipboardKind, ExternalPaths};
@@ -4784,6 +4879,158 @@ mod frame_signal_tests {
         let signal = PlatformFrameSignal::new();
         signal.record(Instant::now(), FrameRequestSource::LocalSchedule);
         assert_eq!(signal.take(), None);
+    }
+}
+
+#[cfg(test)]
+mod callback_slot_tests {
+    use super::CallbackSlot;
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
+
+    #[test]
+    fn unavailable_during_dispatch_and_restored_afterward() {
+        let slot = CallbackSlot::new();
+        assert!(!slot.is_some());
+        assert_eq!(slot.with(|_: &mut i32| 0), None);
+
+        slot.set(1);
+        assert!(slot.is_some());
+        assert_eq!(
+            slot.with(|value| {
+                assert!(!slot.is_some());
+                *value += 1;
+                assert!(slot.with(|_| panic!("reentered active slot")).is_none());
+                *value
+            }),
+            Some(2)
+        );
+        assert!(slot.is_some());
+        assert_eq!(slot.with(|value| *value), Some(2));
+
+        let hits = Rc::new(Cell::new(0));
+        let callbacks: CallbackSlot<Box<dyn FnMut(u32)>> = CallbackSlot::default();
+        callbacks.set(Box::new({
+            let hits = hits.clone();
+            move |delta| hits.set(hits.get() + delta)
+        }));
+        fn call_dyn(f: &mut dyn FnMut(u32)) {
+            f(3);
+        }
+        callbacks.with(|cb| {
+            cb(2);
+            call_dyn(cb.as_mut());
+        });
+        assert_eq!(hits.get(), 5);
+
+        let notified: CallbackSlot<Box<dyn FnMut()>> = CallbackSlot::default();
+        notified.set(Box::new({
+            let hits = hits.clone();
+            move || hits.set(hits.get() + 1)
+        }));
+        notified.with(|cb| cb());
+        assert_eq!(hits.get(), 6);
+    }
+
+    #[test]
+    fn reentrant_replacement_and_withdrawal_govern_restore() {
+        let slot = CallbackSlot::default();
+        slot.set(1);
+        slot.with(|_| {
+            slot.set(2);
+            slot.with(|value| *value += 1);
+        });
+        assert_eq!(slot.take(), Some(3));
+
+        slot.set(1);
+        slot.with(|_| assert!(slot.take().is_none()));
+        assert!(!slot.is_some());
+        assert!(slot.with(|_| panic!("resurrected taken handler")).is_none());
+
+        slot.set(1);
+        slot.with(|_| slot.clear());
+        assert!(!slot.is_some());
+
+        slot.set(1);
+        slot.with(|_| {
+            slot.set(2);
+            assert_eq!(slot.take(), Some(2));
+        });
+        assert!(slot.take().is_none());
+
+        assert_eq!(slot.replace(Some(10)), None);
+        assert_eq!(slot.replace(Some(20)), Some(10));
+        assert_eq!(slot.replace(None), Some(20));
+        assert!(!slot.is_some());
+    }
+
+    #[test]
+    fn unwind_restores_unchanged_slot_and_skips_mutated_slot() {
+        let slot = CallbackSlot::default();
+        slot.set(1);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                slot.with(|value| {
+                    *value = 2;
+                    panic!("expected unwind");
+                });
+            }))
+            .is_err()
+        );
+        assert_eq!(slot.with(|value| *value), Some(2));
+
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                slot.with(|_| {
+                    slot.set(9);
+                    panic!("expected unwind");
+                });
+            }))
+            .is_err()
+        );
+        assert_eq!(slot.with(|value| *value), Some(9));
+
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                slot.with(|_| {
+                    slot.clear();
+                    panic!("expected unwind");
+                });
+            }))
+            .is_err()
+        );
+        assert!(!slot.is_some());
+    }
+
+    #[test]
+    fn dropping_displaced_value_can_reenter_slot() {
+        enum Entry {
+            ReenterOnDrop(Rc<CallbackSlot<Entry>>, Rc<Cell<bool>>),
+            Marker(u8),
+        }
+
+        impl Drop for Entry {
+            fn drop(&mut self) {
+                if let Self::ReenterOnDrop(slot, saw_new) = self {
+                    saw_new.set(slot.is_some());
+                    slot.set(Entry::Marker(2));
+                }
+            }
+        }
+
+        let slot = Rc::new(CallbackSlot::new());
+        let saw_new = Rc::new(Cell::new(false));
+        slot.set(Entry::ReenterOnDrop(slot.clone(), saw_new.clone()));
+        slot.set(Entry::Marker(1));
+        assert!(saw_new.get());
+        assert!(matches!(slot.take(), Some(Entry::Marker(2))));
+
+        saw_new.set(true);
+        slot.set(Entry::ReenterOnDrop(slot.clone(), saw_new.clone()));
+        slot.clear();
+        assert!(!saw_new.get());
+        assert!(matches!(slot.take(), Some(Entry::Marker(2))));
     }
 }
 

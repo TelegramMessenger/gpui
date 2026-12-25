@@ -143,15 +143,15 @@ struct WindowsPlatformState {
 
 #[derive(Default)]
 struct PlatformCallbacks {
-    open_urls: Cell<Option<Box<dyn FnMut(Vec<String>)>>>,
-    quit: Cell<Option<Box<dyn FnMut() -> bool>>>,
-    reopen: Cell<Option<Box<dyn FnMut()>>>,
-    app_menu_action: Cell<Option<Box<dyn FnMut(&dyn Action)>>>,
-    keyboard_layout_change: Cell<Option<Box<dyn FnMut()>>>,
-    system_sleep: Cell<Option<Box<dyn FnMut()>>>,
-    system_wake: Cell<Option<Box<dyn FnMut()>>>,
-    power_mode_change: Cell<Option<Box<dyn FnMut()>>>,
-    displays_changed: Cell<Option<Box<dyn FnMut()>>>,
+    open_urls: CallbackSlot<Box<dyn FnMut(Vec<String>)>>,
+    quit: CallbackSlot<Box<dyn FnMut() -> bool>>,
+    reopen: CallbackSlot<Box<dyn FnMut()>>,
+    app_menu_action: CallbackSlot<Box<dyn FnMut(&dyn Action)>>,
+    keyboard_layout_change: CallbackSlot<Box<dyn FnMut()>>,
+    system_sleep: CallbackSlot<Box<dyn FnMut()>>,
+    system_wake: CallbackSlot<Box<dyn FnMut()>>,
+    power_mode_change: CallbackSlot<Box<dyn FnMut()>>,
+    displays_changed: CallbackSlot<Box<dyn FnMut()>>,
 }
 
 impl WindowsPlatformState {
@@ -674,7 +674,7 @@ impl Platform for WindowsPlatform {
             .state
             .callbacks
             .keyboard_layout_change
-            .set(Some(callback));
+            .set(callback);
     }
 
     fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
@@ -823,11 +823,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
-        self.inner
-            .state
-            .callbacks
-            .displays_changed
-            .set(Some(callback));
+        self.inner.state.callbacks.displays_changed.set(callback);
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
@@ -925,7 +921,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
-        self.inner.state.callbacks.open_urls.set(Some(callback));
+        self.inner.state.callbacks.open_urls.set(callback);
     }
 
     fn prompt_for_paths(
@@ -982,19 +978,19 @@ impl Platform for WindowsPlatform {
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.inner.state.callbacks.quit.set(Some(callback));
+        self.inner.state.callbacks.quit.set(callback);
     }
 
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
-        self.inner.state.callbacks.reopen.set(Some(callback));
+        self.inner.state.callbacks.reopen.set(callback);
     }
 
     fn on_system_sleep(&self, callback: Box<dyn FnMut()>) {
-        self.inner.state.callbacks.system_sleep.set(Some(callback));
+        self.inner.state.callbacks.system_sleep.set(callback);
     }
 
     fn on_system_wake(&self, callback: Box<dyn FnMut()>) {
-        self.inner.state.callbacks.system_wake.set(Some(callback));
+        self.inner.state.callbacks.system_wake.set(callback);
         let mut notification = self.suspend_resume_notification.borrow_mut();
         if notification.is_none() {
             *notification = unsafe {
@@ -1107,11 +1103,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
-        self.inner
-            .state
-            .callbacks
-            .app_menu_action
-            .set(Some(callback));
+        self.inner.state.callbacks.app_menu_action.set(callback);
     }
 
     fn app_path(&self) -> Result<PathBuf> {
@@ -1389,22 +1381,6 @@ impl WindowsPlatformInner {
             .is_some_and(|window| window.offer_key(msg.wParam, msg.lParam))
     }
 
-    /// Restores the callback unless it registered a replacement during dispatch.
-    fn with_callback<T>(
-        &self,
-        project: impl Fn(&PlatformCallbacks) -> &Cell<Option<T>>,
-        f: impl FnOnce(&mut T),
-    ) {
-        let slot = project(&self.state.callbacks);
-        if let Some(mut callback) = slot.take() {
-            f(&mut callback);
-            match slot.take() {
-                Some(replacement) => slot.set(Some(replacement)),
-                None => slot.set(Some(callback)),
-            }
-        }
-    }
-
     fn handle_msg(
         self: &Rc<Self>,
         handle: HWND,
@@ -1475,21 +1451,22 @@ impl WindowsPlatformInner {
         self.foreground
             .executor()
             .spawn(async move {
-                this.with_callback(
-                    |callbacks| &callbacks.displays_changed,
-                    |callback| callback(),
-                )
+                this.state
+                    .callbacks
+                    .displays_changed
+                    .with(|callback| callback());
             })
             .detach();
         Some(0)
     }
 
     fn handle_end_session(&self) -> Option<isize> {
-        let mut shutdown_completed = false;
-        self.with_callback(
-            |callbacks| &callbacks.quit,
-            |callback| shutdown_completed = callback(),
-        );
+        let shutdown_completed = self
+            .state
+            .callbacks
+            .quit
+            .with(|callback| callback())
+            .unwrap_or(false);
         log::logger().flush();
         if shutdown_completed {
             std::process::exit(0);
@@ -1569,12 +1546,7 @@ impl WindowsPlatformInner {
 
     fn shutdown(&self) {
         self.shutting_down.set(true);
-        self.with_callback(
-            |callbacks| &callbacks.quit,
-            |callback| {
-                callback();
-            },
-        );
+        self.state.callbacks.quit.with(|callback| callback());
 
         // A native dialog can synchronously message its owner while cancelling.
         // Keep servicing those messages until the foreground tasks destroy their HWNDs.
@@ -1628,18 +1600,18 @@ impl WindowsPlatformInner {
             log::error!("Dock menu for index {action_idx} not found");
             return Some(1);
         };
-        self.with_callback(
-            |callbacks| &callbacks.app_menu_action,
-            |callback| callback(&*action),
-        );
+        self.state
+            .callbacks
+            .app_menu_action
+            .with(|callback| callback(&*action));
         Some(0)
     }
 
     fn handle_keyboard_layout_change(&self) -> Option<isize> {
-        self.with_callback(
-            |callbacks| &callbacks.keyboard_layout_change,
-            |callback| callback(),
-        );
+        self.state
+            .callbacks
+            .keyboard_layout_change
+            .with(|callback| callback());
         Some(0)
     }
 
@@ -1669,10 +1641,10 @@ impl WindowsPlatformInner {
             while let Some(mode) = changes.next().await {
                 let Some(this) = this.upgrade() else { break };
                 this.state.power_mode.set(mode);
-                this.with_callback(
-                    |callbacks| &callbacks.power_mode_change,
-                    |callback| callback(),
-                );
+                this.state
+                    .callbacks
+                    .power_mode_change
+                    .with(|callback| callback());
             }
         });
         self.state
@@ -1688,14 +1660,14 @@ impl WindowsPlatformInner {
         self.state
             .callbacks
             .power_mode_change
-            .set(Some(Box::new(move || {
+            .set(Box::new(move || {
                 let Some(this) = this.upgrade() else { return };
                 let mode = this.state.power_mode.get();
                 if last_mode != mode {
                     last_mode = mode;
                     callback();
                 }
-            })));
+            }));
     }
 
     fn handle_power_broadcast(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
@@ -1712,7 +1684,7 @@ impl WindowsPlatformInner {
             self.wake_vsync();
             return Some(1);
         }
-        let project: fn(&PlatformCallbacks) -> &Cell<Option<Box<dyn FnMut()>>> = match event {
+        let project: fn(&PlatformCallbacks) -> &CallbackSlot<Box<dyn FnMut()>> = match event {
             PBT_APMSUSPEND => |callbacks| &callbacks.system_sleep,
             PBT_APMRESUMEAUTOMATIC => |callbacks| &callbacks.system_wake,
             // The setting behind `lparam` is only valid during this broadcast,
@@ -1735,7 +1707,9 @@ impl WindowsPlatformInner {
         let this = self.clone();
         self.foreground
             .executor()
-            .spawn(async move { this.with_callback(project, |callback| callback()) })
+            .spawn(async move {
+                project(&this.state.callbacks).with(|callback| callback());
+            })
             .detach();
         Some(1)
     }
@@ -1824,7 +1798,7 @@ unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
 
 impl Drop for WindowsPlatform {
     fn drop(&mut self) {
-        self.inner.state.callbacks.power_mode_change.take();
+        self.inner.state.callbacks.power_mode_change.clear();
         self.inner.state.effective_power.borrow_mut().take();
         self.text_scale_listener.get_mut().take();
         self.inner.replace_vsync(None);
@@ -2750,7 +2724,7 @@ mod tests {
             (&callbacks.displays_changed, "displays"),
         ] {
             let events = events.clone();
-            callback.set(Some(Box::new(move || events.borrow_mut().push(name))));
+            callback.set(Box::new(move || events.borrow_mut().push(name)));
         }
 
         let send = |message: u32, wparam: usize, lparam: isize| unsafe {

@@ -458,10 +458,7 @@ impl WindowsWindowState {
     }
 
     fn notify_moved(&self) {
-        if let Some(mut callback) = self.callbacks.moved.take() {
-            callback();
-            self.callbacks.moved.set(Some(callback));
-        }
+        self.callbacks.moved.with(|callback| callback());
     }
 
     fn placement(&self) -> Result<WINDOWPLACEMENT> {
@@ -560,10 +557,10 @@ impl WindowsWindowInner {
             return;
         }
         configure_dwm_dark_mode(self.hwnd, appearance, self.resources.windows_build_number);
-        if let Some(mut callback) = self.state.callbacks.appearance_changed.take() {
-            callback();
-            self.state.callbacks.appearance_changed.set(Some(callback));
-        }
+        self.state
+            .callbacks
+            .appearance_changed
+            .with(|callback| callback());
     }
 
     pub(crate) fn is_hovered(&self) -> bool {
@@ -917,14 +914,13 @@ impl WindowsWindowInner {
                 SW_NORMAL
             };
         }
-        if let Some(mut request_frame) = self.state.callbacks.request_frame.take() {
+        self.state.callbacks.request_frame.with(|request_frame| {
             request_frame(RequestFrameOptions {
                 require_presentation: true,
                 ..Default::default()
             });
-            self.redraw_held_frame(&mut request_frame);
-            self.state.callbacks.request_frame.set(Some(request_frame));
-        }
+            self.redraw_held_frame(request_frame.as_mut());
+        });
         if !self.is_registered() {
             return;
         }
@@ -959,18 +955,18 @@ impl WindowsWindowInner {
 
 #[derive(Default)]
 struct Callbacks {
-    request_frame: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
-    input: Cell<Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>>,
-    active_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
-    visibility_change: Cell<Option<Box<dyn FnMut(WindowVisibility)>>>,
-    hovered_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
-    resize: Cell<Option<Box<dyn FnMut(Size<Pixels>, f32)>>>,
-    moved: Cell<Option<Box<dyn FnMut()>>>,
-    display_changed: Cell<Option<Box<dyn FnMut()>>>,
-    should_close: Cell<Option<Box<dyn FnMut() -> bool>>>,
-    close: Cell<Option<Box<dyn FnOnce()>>>,
-    hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
-    appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
+    request_frame: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
+    input: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
+    active_status_change: CallbackSlot<Box<dyn FnMut(bool)>>,
+    visibility_change: CallbackSlot<Box<dyn FnMut(WindowVisibility)>>,
+    hovered_status_change: CallbackSlot<Box<dyn FnMut(bool)>>,
+    resize: CallbackSlot<Box<dyn FnMut(Size<Pixels>, f32)>>,
+    moved: CallbackSlot<Box<dyn FnMut()>>,
+    display_changed: CallbackSlot<Box<dyn FnMut()>>,
+    should_close: CallbackSlot<Box<dyn FnMut() -> bool>>,
+    close: CallbackSlot<Box<dyn FnOnce()>>,
+    hit_test_window_control: CallbackSlot<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+    appearance_changed: CallbackSlot<Box<dyn FnMut()>>,
 }
 
 struct WindowCreateContext {
@@ -1230,11 +1226,11 @@ impl Drop for WindowsWindow {
         self.inner.unregister();
         // Hiding the HWND can report deactivation, visibility changes and a
         // leaving pointer after the GPUI window is gone.
-        self.inner.state.callbacks.hovered_status_change.take();
-        self.inner.state.callbacks.input.take();
-        self.inner.state.callbacks.active_status_change.take();
-        self.inner.state.callbacks.visibility_change.take();
-        self.inner.state.callbacks.request_frame.take();
+        self.inner.state.callbacks.hovered_status_change.clear();
+        self.inner.state.callbacks.input.clear();
+        self.inner.state.callbacks.active_status_change.clear();
+        self.inner.state.callbacks.visibility_change.clear();
+        self.inner.state.callbacks.request_frame.clear();
         self.inner.dialog_owner.close();
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
         let this = self.inner.clone();
@@ -1618,11 +1614,11 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.state.callbacks.request_frame.set(Some(callback));
+        self.state.callbacks.request_frame.set(callback);
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
-        self.state.callbacks.input.set(Some(callback));
+        self.state.callbacks.input.set(callback);
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
@@ -1630,7 +1626,7 @@ impl PlatformWindow for WindowsWindow {
             .state
             .callbacks
             .active_status_change
-            .set(Some(callback));
+            .set(callback);
     }
 
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
@@ -1638,11 +1634,7 @@ impl PlatformWindow for WindowsWindow {
             .state
             .last_visibility
             .set(Some(self.inner.visibility()));
-        self.inner
-            .state
-            .callbacks
-            .visibility_change
-            .set(Some(callback));
+        self.inner.state.callbacks.visibility_change.set(callback);
     }
 
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
@@ -1650,27 +1642,27 @@ impl PlatformWindow for WindowsWindow {
             .state
             .callbacks
             .hovered_status_change
-            .set(Some(callback));
+            .set(callback);
     }
 
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.state.callbacks.resize.set(Some(callback));
+        self.state.callbacks.resize.set(callback);
     }
 
     fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
-        self.state.callbacks.display_changed.set(Some(callback));
+        self.state.callbacks.display_changed.set(callback);
     }
 
     fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.state.callbacks.moved.set(Some(callback));
+        self.state.callbacks.moved.set(callback);
     }
 
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.state.callbacks.should_close.set(Some(callback));
+        self.state.callbacks.should_close.set(callback);
     }
 
     fn on_close(&self, callback: Box<dyn FnOnce()>) {
-        self.state.callbacks.close.set(Some(callback));
+        self.state.callbacks.close.set(callback);
     }
 
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
@@ -1678,15 +1670,11 @@ impl PlatformWindow for WindowsWindow {
             .state
             .callbacks
             .hit_test_window_control
-            .set(Some(callback));
+            .set(callback);
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
-        self.inner
-            .state
-            .callbacks
-            .appearance_changed
-            .set(Some(callback));
+        self.inner.state.callbacks.appearance_changed.set(callback);
     }
 
     fn draw_if_changed(&self, scene: &Scene) -> gpui::DrawOutcome {
@@ -1934,10 +1922,7 @@ impl WindowsDragDropHandler {
     }
 
     fn handle_drag_drop(&self, input: PlatformInput) {
-        if let Some(mut func) = self.0.state.callbacks.input.take() {
-            func(input);
-            self.0.state.callbacks.input.set(Some(func));
-        }
+        self.0.state.callbacks.input.with(|func| func(input));
     }
 
     fn enabled(&self) -> bool {
@@ -3703,15 +3688,19 @@ pub(crate) mod tests {
             async move |cx, _, _| {
                 let (_handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
                 let window = platform.window_for_test(hwnd).unwrap();
-                let callback = &window.state.callbacks.request_frame;
-                let mut request_frame = callback.take().unwrap();
-                // Exercise the same present-only path as sustained high-rate input
-                // without racing the input tracker's clock.
-                request_frame(RequestFrameOptions {
-                    require_presentation: true,
-                    ..Default::default()
-                });
-                callback.set(Some(request_frame));
+                window
+                    .state
+                    .callbacks
+                    .request_frame
+                    .with(|request_frame| {
+                        // Exercise the same present-only path as sustained high-rate input
+                        // without racing the input tracker's clock.
+                        request_frame(RequestFrameOptions {
+                            require_presentation: true,
+                            ..Default::default()
+                        });
+                    })
+                    .unwrap();
                 anyhow::ensure!(
                     request_frames(&vsync, &worker) && is_invalidated(hwnd),
                     "presentation did not request a follow-up frame"
@@ -4859,14 +4848,10 @@ pub(crate) mod tests {
             async move |cx, hwnd, _| {
                 let inner = platform.window_for_test(hwnd).unwrap();
                 let notified = Rc::new(Cell::new(false));
-                inner
-                    .state
-                    .callbacks
-                    .active_status_change
-                    .set(Some(Box::new({
-                        let notified = notified.clone();
-                        move |_| notified.set(true)
-                    })));
+                inner.state.callbacks.active_status_change.set(Box::new({
+                    let notified = notified.clone();
+                    move |_| notified.set(true)
+                }));
                 // SAFETY: Both the scalar activation message and destruction target this
                 // thread's live window before its queued focus notification can run.
                 unsafe {
@@ -4907,13 +4892,12 @@ pub(crate) mod tests {
                 let hover_changes = Rc::new(Cell::new(0));
                 let mouse_exits = Rc::new(Cell::new(0));
                 let callbacks = &inner.state.callbacks;
-                callbacks.hovered_status_change.set(Some(Box::new({
+                callbacks.hovered_status_change.set(Box::new({
                     let hover_changes = hover_changes.clone();
                     move |_| hover_changes.update(|count| count + 1)
-                })));
-                // Close from the input callback, as a click handler does. The
-                // platform puts the callback back after the window is dropped.
-                callbacks.input.set(Some(Box::new({
+                }));
+                // Close from the input callback, as a click handler does.
+                callbacks.input.set(Box::new({
                     let mut cx = cx.clone();
                     let closed = closed.clone();
                     let mouse_exits = mouse_exits.clone();
@@ -4928,7 +4912,7 @@ pub(crate) mod tests {
                         }
                         Default::default()
                     }
-                })));
+                }));
                 // SAFETY: The messages carry no pointers and target this thread's window.
                 // Its queued destruction can't run before this task yields.
                 unsafe {
@@ -5012,17 +4996,13 @@ pub(crate) mod tests {
             async move |cx, hwnd, _| {
                 let inner = platform.window_for_test(hwnd).unwrap();
                 let hit_tests = Rc::new(Cell::new(0));
-                inner
-                    .state
-                    .callbacks
-                    .hit_test_window_control
-                    .set(Some(Box::new({
-                        let hit_tests = hit_tests.clone();
-                        move || {
-                            hit_tests.update(|count| count + 1);
-                            Some(WindowControlArea::Close)
-                        }
-                    })));
+                inner.state.callbacks.hit_test_window_control.set(Box::new({
+                    let hit_tests = hit_tests.clone();
+                    move || {
+                        hit_tests.update(|count| count + 1);
+                        Some(WindowControlArea::Close)
+                    }
+                }));
                 // SAFETY: The message carries coordinates and targets this thread's live window.
                 unsafe {
                     SendMessageW(hwnd, WM_NCHITTEST, None, Some(LPARAM(0)));
@@ -5127,7 +5107,7 @@ pub(crate) mod tests {
                 with_custom_title_bar(move |_, hwnd, _, platform| {
                     let inner = platform.window_for_test(hwnd).unwrap();
                     let releases = Rc::new(Cell::new(0));
-                    inner.state.callbacks.input.set(Some(Box::new({
+                    inner.state.callbacks.input.set(Box::new({
                         let releases = releases.clone();
                         move |event| {
                             if let PlatformInput::MouseUp(event) = event
@@ -5140,7 +5120,7 @@ pub(crate) mod tests {
                                 default_prevented: false,
                             }
                         }
-                    })));
+                    }));
                     // SAFETY: Both HWNDs are live on this UI thread. The messages carry no pointers.
                     unsafe {
                         SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCLOSE as usize)), None);
@@ -5254,7 +5234,7 @@ pub(crate) mod tests {
                     .state
                     .callbacks
                     .hit_test_window_control
-                    .set(Some(Box::new(|| Some(WindowControlArea::Close))));
+                    .set(Box::new(|| Some(WindowControlArea::Close)));
                 let border = SendMessageW(hwnd, WM_NCHITTEST, None, Some(pack(edge))).0;
                 ScreenToClient(hwnd, &mut edge).ok().unwrap();
                 (down, edge, border)
@@ -5269,15 +5249,11 @@ pub(crate) mod tests {
             ]
             .map(|(position, area, propagate)| {
                 let hit = Rc::new(Cell::new(Some(WindowControlArea::Close)));
-                inner
-                    .state
-                    .callbacks
-                    .hit_test_window_control
-                    .set(Some(Box::new({
-                        let hit = hit.clone();
-                        move || hit.get()
-                    })));
-                inner.state.callbacks.input.set(Some(Box::new(move |event| {
+                inner.state.callbacks.hit_test_window_control.set(Box::new({
+                    let hit = hit.clone();
+                    move || hit.get()
+                }));
+                inner.state.callbacks.input.set(Box::new(move |event| {
                     if matches!(event, PlatformInput::MouseUp(_)) {
                         hit.set(area);
                     }
@@ -5285,7 +5261,7 @@ pub(crate) mod tests {
                         propagate: propagate || !matches!(event, PlatformInput::MouseDown(_)),
                         default_prevented: false,
                     }
-                })));
+                }));
                 // SAFETY: Send coordinates to this live HWND and remove only its close requests.
                 unsafe {
                     SendMessageW(
@@ -5350,7 +5326,7 @@ pub(crate) mod tests {
                 .double_click_interval
                 .set(Duration::MAX);
             let counts = Rc::new(RefCell::new(Vec::new()));
-            inner.state.callbacks.input.set(Some(Box::new({
+            inner.state.callbacks.input.set(Box::new({
                 let counts = counts.clone();
                 move |event| {
                     if let PlatformInput::MouseUp(event) = event {
@@ -5362,7 +5338,7 @@ pub(crate) mod tests {
                         default_prevented: true,
                     }
                 }
-            })));
+            }));
             send(hwnd);
             counts.take()
         })
@@ -5422,10 +5398,10 @@ pub(crate) mod tests {
                 .state
                 .callbacks
                 .input
-                .set(Some(Box::new(|_| DispatchEventResult {
+                .set(Box::new(|_| DispatchEventResult {
                     propagate: false,
                     default_prevented: true,
-                })));
+                }));
             let mut message = MSG::default();
             // SAFETY: The test owns this window and its thread, the message carries only button
             // flags and coordinates, and `message` is writable.
@@ -5558,7 +5534,7 @@ pub(crate) mod tests {
             let inner = platform.window_for_test(hwnd).unwrap();
             let moves = Rc::new(Cell::new(0));
             let count = moves.clone();
-            inner.state.callbacks.input.set(Some(Box::new(move |event| {
+            inner.state.callbacks.input.set(Box::new(move |event| {
                 if matches!(event, PlatformInput::MouseMove(_)) {
                     count.set(count.get() + 1);
                 }
@@ -5566,7 +5542,7 @@ pub(crate) mod tests {
                     propagate: false,
                     default_prevented: false,
                 }
-            })));
+            }));
             let client = LPARAM(0x0040_0010);
             // SAFETY: The messages target the live test window and carry only coordinates and a hit code.
             unsafe {
@@ -7020,7 +6996,7 @@ pub(crate) mod tests {
                 let result = inner.handle_msg(hwnd, msg, WPARAM(key), LPARAM(flags));
                 (msg, key, result, expected)
             });
-            inner.state.callbacks.input.set(input);
+            inner.state.callbacks.input.replace(input);
             results
         })?;
         for (msg, key, result, expected) in results {
@@ -7088,7 +7064,7 @@ pub(crate) mod tests {
         let events = with_custom_title_bar(|_, hwnd, _, platform| {
             let inner = platform.window_for_test(hwnd).unwrap();
             let events = Rc::new(RefCell::new(Vec::new()));
-            inner.state.callbacks.input.set(Some(Box::new({
+            inner.state.callbacks.input.set(Box::new({
                 let events = events.clone();
                 move |event| {
                     match event {
@@ -7106,7 +7082,7 @@ pub(crate) mod tests {
                         default_prevented: true,
                     }
                 }
-            })));
+            }));
             // Windows reports the second of two quick presses as a double click.
             for message in [
                 WM_NCRBUTTONDOWN,
@@ -7176,7 +7152,7 @@ pub(crate) mod tests {
                         .state
                         .callbacks
                         .input
-                        .set(Some(Box::new(move |_| result.clone())));
+                        .set(Box::new(move |_| result.clone()));
                     let caption = Some(WPARAM(HTCAPTION as usize));
                     // SAFETY: Both mouse messages carry coordinates, not pointers.
                     unsafe {
@@ -8129,12 +8105,12 @@ pub(crate) mod tests {
                 let close_result = Rc::new(super::Cell::new(None));
                 let result = close_result.clone();
                 let close = inner.state.callbacks.close.take();
-                inner.state.callbacks.close.set(Some(Box::new(move || {
+                inner.state.callbacks.close.set(Box::new(move || {
                     result.set(Some(request_root()));
                     if let Some(close) = close {
                         close();
                     }
-                })));
+                }));
 
                 // SAFETY: The test owns the hidden HWND on this thread.
                 unsafe { DestroyWindow(hwnd)? };
@@ -8325,8 +8301,8 @@ pub(crate) mod tests {
                     }
                     log.take()
                 });
-                callbacks.input.set(input);
-                callbacks.request_frame.set(request_frame);
+                callbacks.input.replace(input);
+                callbacks.request_frame.replace(request_frame);
                 result
             },
         )?

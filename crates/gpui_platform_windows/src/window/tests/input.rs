@@ -89,7 +89,7 @@ fn handled_keys_end_the_pending_dead_key() -> anyhow::Result<()> {
                     cx.clone(),
                     Box::new(Commit(send.clone())),
                 )));
-            inner.state.callbacks.input.set(Some(Box::new(move |event| {
+            inner.state.callbacks.input.set(Box::new(move |event| {
                 let mut propagate = true;
                 if let PlatformInput::KeyDown(event) = event
                     && let key @ ("a" | "backspace" | "enter" | "escape" | "left" | "q" | "f8") =
@@ -110,7 +110,7 @@ fn handled_keys_end_the_pending_dead_key() -> anyhow::Result<()> {
                     propagate,
                     default_prevented: false,
                 }
-            })));
+            }));
 
             let mut saved = [0; 256];
             // SAFETY: The array has 256 entries.
@@ -185,7 +185,7 @@ fn function_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
         async move |_, hwnd, _| {
             let (send, mut received) = mpsc::unbounded();
             let inner = platform.window_for_test(hwnd).unwrap();
-            inner.state.callbacks.input.set(Some(Box::new(move |event| {
+            inner.state.callbacks.input.set(Box::new(move |event| {
                 if matches!(event, PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_)) {
                     let _ = send.unbounded_send(event);
                 }
@@ -193,7 +193,7 @@ fn function_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
                     propagate: false,
                     default_prevented: false,
                 }
-            })));
+            }));
             // Key down goes through the message loop's accelerator translation.
             let key = WPARAM(VK_F8.0.into());
             let down = 1 | (0x42 << 16);
@@ -224,7 +224,7 @@ fn a_key_reaches_the_app_once_from_any_message_loop() -> anyhow::Result<()> {
             [(true, true), (true, false), (false, true), (false, false)].map(
                 |(foreign, handled)| {
                     let keys = Rc::new(RefCell::new(Vec::new()));
-                    inner.state.callbacks.input.set(Some(Box::new({
+                    inner.state.callbacks.input.set(Box::new({
                         let keys = keys.clone();
                         move |event| {
                             if let PlatformInput::KeyDown(event) = event {
@@ -235,7 +235,7 @@ fn a_key_reaches_the_app_once_from_any_message_loop() -> anyhow::Result<()> {
                                 default_prevented: false,
                             }
                         }
-                    })));
+                    }));
                     let mut msg = MSG::default();
                     let mut take = |message| {
                         // SAFETY: This only takes messages of the live test HWND from this thread's queue.
@@ -281,7 +281,7 @@ fn handled_side_button_messages_return_true() -> anyhow::Result<()> {
     let (events, results) = with_custom_title_bar(|_, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();
         let events = Rc::new(RefCell::new(Vec::new()));
-        inner.state.callbacks.input.set(Some(Box::new({
+        inner.state.callbacks.input.set(Box::new({
             let events = events.clone();
             move |event| {
                 match event {
@@ -294,7 +294,7 @@ fn handled_side_button_messages_return_true() -> anyhow::Result<()> {
                     default_prevented: true,
                 }
             }
-        })));
+        }));
         let mut results = Vec::new();
         for (button, flag) in [(XBUTTON1, MK_XBUTTON1), (XBUTTON2, MK_XBUTTON2)] {
             let id = (button as usize) << 16;
@@ -423,7 +423,7 @@ fn returning_to_the_same_position_delivers_one_mouse_move() -> anyhow::Result<()
     let moves = with_custom_title_bar(|_, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();
         let moves = Rc::new(RefCell::new(Vec::new()));
-        inner.state.callbacks.input.set(Some(Box::new({
+        inner.state.callbacks.input.set(Box::new({
             let moves = moves.clone();
             move |event| {
                 match event {
@@ -433,7 +433,7 @@ fn returning_to_the_same_position_delivers_one_mouse_move() -> anyhow::Result<()
                 }
                 DispatchEventResult::default()
             }
-        })));
+        }));
         let position = LPARAM(16 | (32 << 16));
         // SAFETY: The test owns this hidden window. No message carries pointers.
         unsafe {
@@ -459,7 +459,7 @@ fn a_repeated_title_bar_move_is_ignored_unless_a_press_came_before() -> anyhow::
     let steps = with_custom_title_bar(|_, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();
         let moves = Rc::new(Cell::new(0));
-        inner.state.callbacks.input.set(Some(Box::new({
+        inner.state.callbacks.input.set(Box::new({
             let moves = moves.clone();
             move |event| {
                 if matches!(event, PlatformInput::MouseMove(_)) {
@@ -470,7 +470,7 @@ fn a_repeated_title_bar_move_is_ignored_unless_a_press_came_before() -> anyhow::
                     default_prevented: false,
                 }
             }
-        })));
+        }));
         let send = |message, x: isize| {
             let position = LPARAM(x | (16 << 16));
             inner.handle_msg(hwnd, message, WPARAM(HTCAPTION as usize), position)
@@ -596,14 +596,14 @@ fn caption_drag_starts_while_the_left_button_is_held() -> anyhow::Result<()> {
             let mut dispatch = inner.state.callbacks.input.take().unwrap();
             let exits = Rc::new(RefCell::new(Vec::new()));
             let observed = exits.clone();
-            inner.state.callbacks.input.set(Some(Box::new(move |event| {
+            inner.state.callbacks.input.set(Box::new(move |event| {
                 if let PlatformInput::MouseExited(exit) = &event {
                     observed.borrow_mut().push(exit.pressed_button);
                 }
                 let mut result = dispatch(event);
                 result.propagate = false;
                 result
-            })));
+            }));
 
             let caption = Some(WPARAM(HTCAPTION as usize));
             let screen = |x| {
@@ -645,7 +645,7 @@ fn title_bar_reports_the_back_and_forward_buttons() -> anyhow::Result<()> {
     let events = with_custom_title_bar(|_, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();
         let events = Rc::new(RefCell::new(Vec::new()));
-        inner.state.callbacks.input.set(Some(Box::new({
+        inner.state.callbacks.input.set(Box::new({
             let events = events.clone();
             move |event| {
                 events.borrow_mut().extend(match event {
@@ -658,7 +658,7 @@ fn title_bar_reports_the_back_and_forward_buttons() -> anyhow::Result<()> {
                     default_prevented: false,
                 }
             }
-        })));
+        }));
         for (message, button) in [
             (WM_NCXBUTTONDOWN, XBUTTON1),
             (WM_NCXBUTTONUP, XBUTTON1),
@@ -718,7 +718,7 @@ fn a_windows_key_release_has_the_name_of_its_press() -> anyhow::Result<()> {
             })?;
             let inner = platform.window_for_test(hwnd).unwrap();
             let events = Rc::new(RefCell::new(Vec::new()));
-            inner.state.callbacks.input.set(Some(Box::new({
+            inner.state.callbacks.input.set(Box::new({
                 let events = events.clone();
                 move |event| {
                     match event {
@@ -741,7 +741,7 @@ fn a_windows_key_release_has_the_name_of_its_press() -> anyhow::Result<()> {
                         default_prevented: false,
                     }
                 }
-            })));
+            }));
 
             struct RestoreKeyboard([u8; 256]);
             impl Drop for RestoreKeyboard {
@@ -805,7 +805,7 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
                 .wheel_scroll_chars
                 .set(WheelScrollAmount::Units(3));
             let events = Rc::new(RefCell::new(Vec::new()));
-            inner.state.callbacks.input.set(Some(Box::new({
+            inner.state.callbacks.input.set(Box::new({
                 let events = events.clone();
                 move |event| {
                     events.borrow_mut().push(event);
@@ -814,7 +814,7 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
                         default_prevented: false,
                     }
                 }
-            })));
+            }));
             let coords = |x: i32, y: i32| LPARAM(((x & 0xffff) | (y << 16)) as isize);
             let mut screen = POINT { x: 64, y: 80 };
             // SAFETY: The HWND belongs to this UI thread. The messages contain only
@@ -885,7 +885,7 @@ fn wheel_messages_use_the_wheel_settings_and_modifiers() -> anyhow::Result<()> {
         let settings = &inner.system_settings().mouse_wheel_settings;
         settings.wheel_scroll_chars.set(WheelScrollAmount::Units(5));
         let events = Rc::new(RefCell::new(Vec::new()));
-        inner.state.callbacks.input.set(Some(Box::new({
+        inner.state.callbacks.input.set(Box::new({
             let events = events.clone();
             move |event| {
                 if let PlatformInput::Scroll(event) = event {
@@ -900,7 +900,7 @@ fn wheel_messages_use_the_wheel_settings_and_modifiers() -> anyhow::Result<()> {
                     default_prevented: false,
                 }
             }
-        })));
+        }));
         for (message, setting, delta, flags) in [
             (WM_MOUSEWHEEL, WheelScrollAmount::Page, 120i16, 0),
             (WM_MOUSEWHEEL, WheelScrollAmount::Page, -60, 0),
@@ -990,7 +990,7 @@ fn page_scroll_wheel_setting_scrolls_one_page() -> anyhow::Result<()> {
     let (up, down) = with_custom_title_bar(|_, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();
         let delta = Rc::new(Cell::new(None));
-        inner.state.callbacks.input.set(Some(Box::new({
+        inner.state.callbacks.input.set(Box::new({
             let delta = delta.clone();
             move |event| {
                 if let PlatformInput::Scroll(event) = event {
@@ -1001,7 +1001,7 @@ fn page_scroll_wheel_setting_scrolls_one_page() -> anyhow::Result<()> {
                     default_prevented: false,
                 }
             }
-        })));
+        }));
         inner
             .system_settings()
             .mouse_wheel_settings
@@ -1063,7 +1063,7 @@ fn client_mouse_events_use_message_modifiers() -> anyhow::Result<()> {
     let modifiers = with_custom_title_bar(|_, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();
         let modifiers = Rc::new(RefCell::new(Vec::new()));
-        inner.state.callbacks.input.set(Some(Box::new({
+        inner.state.callbacks.input.set(Box::new({
             let modifiers = modifiers.clone();
             move |event| {
                 let keys = match event {
@@ -1075,7 +1075,7 @@ fn client_mouse_events_use_message_modifiers() -> anyhow::Result<()> {
                 modifiers.borrow_mut().push((keys.shift, keys.control));
                 DispatchEventResult::default()
             }
-        })));
+        }));
         let back = u32::from(XBUTTON1) << 16;
         for (msg, flags) in [
             (WM_LBUTTONDOWN, MK_LBUTTON.0 | MK_SHIFT.0),
@@ -1161,7 +1161,7 @@ fn crossing_the_title_bar_reports_one_exit() -> anyhow::Result<()> {
     let exits = with_custom_title_bar(|_, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();
         let exits = Rc::new(RefCell::new(0));
-        inner.state.callbacks.input.set(Some(Box::new({
+        inner.state.callbacks.input.set(Box::new({
             let exits = exits.clone();
             move |event| {
                 if let PlatformInput::MouseExited(_) = event {
@@ -1169,7 +1169,7 @@ fn crossing_the_title_bar_reports_one_exit() -> anyhow::Result<()> {
                 }
                 DispatchEventResult::default()
             }
-        })));
+        }));
         // A fast exit through the frame can queue both leave messages before
         // either is dispatched. The pointer is outside this hidden window.
         // SAFETY: The moves and leaves target only the test HWND and carry integers.
@@ -1295,7 +1295,7 @@ fn disabled_windows_refuse_file_drops() -> anyhow::Result<()> {
         let files = FileDragPaths::new([(std::path::PathBuf::from(r"C:\Temp\file.txt"), false)]);
         let data = file_drag_data(drop_files_global(&files)?)?;
         let events = Rc::new(RefCell::new(Vec::new()));
-        inner.state.callbacks.input.set(Some(Box::new({
+        inner.state.callbacks.input.set(Box::new({
             let events = events.clone();
             move |input| {
                 if let PlatformInput::FileDrop(event) = input {
@@ -1303,7 +1303,7 @@ fn disabled_windows_refuse_file_drops() -> anyhow::Result<()> {
                 }
                 DispatchEventResult::default()
             }
-        })));
+        }));
         let pos = POINTL { x: 64, y: 80 };
         let mut results = Vec::new();
         // Block the window at each step, then try a fresh drag with it enabled.
@@ -1836,7 +1836,7 @@ fn drag_over_window(
             target.DragLeave()?;
         }
     }
-    inner.state.callbacks.input.set(previous);
+    inner.state.callbacks.input.replace(previous);
     Ok((effects, events.take()))
 }
 
@@ -1984,7 +1984,7 @@ fn losing_capture_cancels_held_client_buttons_without_duplicates() -> anyhow::Re
                 .unwrap();
             let inner = platform.window_for_test(first).unwrap();
             let releases = Rc::new(RefCell::new(Vec::new()));
-            inner.state.callbacks.input.set(Some(Box::new({
+            inner.state.callbacks.input.set(Box::new({
                 let releases = releases.clone();
                 move |event| {
                     if let PlatformInput::MouseUp(up) = event {
@@ -1992,7 +1992,7 @@ fn losing_capture_cancels_held_client_buttons_without_duplicates() -> anyhow::Re
                     }
                     DispatchEventResult::default()
                 }
-            })));
+            }));
             let left = Some(WPARAM(MK_LBUTTON.0 as usize));
             let both = Some(WPARAM((MK_LBUTTON | MK_RBUTTON).0 as usize));
             // The cancellation is already queued, so it runs first.

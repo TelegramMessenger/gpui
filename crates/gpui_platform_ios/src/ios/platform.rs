@@ -8,8 +8,7 @@
 //! - Touch-based input instead of mouse
 //! - System keyboard handling differs significantly
 
-use super::{CallbackSlot, application::IosApplicationState, pasteboard};
-use super::{IosDisplay, IosWindow};
+use super::{IosDisplay, IosWindow, application::IosApplicationState, pasteboard};
 use anyhow::anyhow;
 use block2::RcBlock;
 use futures::{
@@ -17,7 +16,7 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
+    AnyWindowHandle, AppLifecyclePhase, CallbackSlot, ClipboardItem, ClipboardKind, CursorStyle,
     ForegroundExecutor, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
     PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
     WindowParams,

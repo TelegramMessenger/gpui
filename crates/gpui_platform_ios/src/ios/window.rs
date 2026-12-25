@@ -11,15 +11,15 @@
 
 use super::events::*;
 use super::text_input::TextInputView;
-use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
+use super::{IosDisplay, platform::IosPlatformState};
 use gpui::{
-    AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
-    DispatchEventResult, DisplayId, Edges, GpuSpecs, Modifiers, ModifiersChangedEvent, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration,
-    TextInputStateChange, TouchEvent, TouchId, TouchPhase, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowInsets, WindowParams, WindowVisibility, px,
-    size,
+    AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, CallbackSlot, Capslock, Corners,
+    DevicePixels, DispatchEventResult, DisplayId, Edges, GpuSpecs, Modifiers,
+    ModifiersChangedEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    Scene, Size, TextInputConfiguration, TextInputStateChange, TouchEvent, TouchId, TouchPhase,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowInsets, WindowParams,
+    WindowVisibility, px, size,
 };
 use gpui_platform_apple::main_thread_marker;
 use gpui_renderer_metal::{Context as MetalContext, MetalRenderer};
@@ -1119,61 +1119,5 @@ impl PlatformWindow for IosWindow {
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
         self.text_input_view.set_configuration(&configuration);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::CallbackSlot;
-
-    #[test]
-    fn callback_is_unavailable_during_dispatch_and_restored_afterward() {
-        let slot = CallbackSlot::default();
-        slot.set(1);
-        assert_eq!(
-            slot.with(|value| {
-                *value += 1;
-                assert!(
-                    slot.with(|_| panic!("reentered the same handler"))
-                        .is_none()
-                );
-                *value
-            }),
-            Some(2)
-        );
-        assert_eq!(slot.with(|value| *value), Some(2));
-    }
-
-    #[test]
-    fn callback_replacement_during_dispatch_is_preserved() {
-        let slot = CallbackSlot::default();
-        slot.set(1);
-        slot.with(|_| {
-            slot.set(2);
-            slot.with(|value| *value += 1);
-        });
-        assert_eq!(slot.take(), Some(3));
-    }
-
-    #[test]
-    fn withdrawing_an_in_flight_handler_does_not_restore_it() {
-        let slot = CallbackSlot::default();
-        slot.set(1);
-        slot.with(|_| assert!(slot.take().is_none()));
-        assert!(
-            slot.with(|_| panic!("restored a withdrawn handler"))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn removing_a_replacement_does_not_resurrect_the_previous_handler() {
-        let slot = CallbackSlot::default();
-        slot.set(1);
-        slot.with(|_| {
-            slot.set(2);
-            assert_eq!(slot.take(), Some(2));
-        });
-        assert!(slot.take().is_none());
     }
 }
