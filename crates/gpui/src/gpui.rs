@@ -201,6 +201,11 @@ pub use effect::{
     EffectFormat, EffectImage, EffectProgram, EffectShader, EffectState, EffectStep, EffectTarget,
     EffectTexture, PlacedEffect, effect_scissor, effect_texture_aliases,
 };
+#[doc(hidden)]
+pub use effect::{
+    CROWDED_EFFECT_POOL_BYTES, EFFECT_POOL_BYTES, EffectPoolKey, EffectPoolScope,
+    EffectTexturePool, PooledEffectTexture, effect_groups,
+};
 pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,
     RenderOnce,

@@ -1,0 +1,1 @@
+gpui_renderer_wgpu, gpui_renderer_d3d11: Raise the backdrop-effect texture pool budget to 128 MiB while recently evicted textures are requested again, matching Metal and avoiding per-frame texture reallocation.

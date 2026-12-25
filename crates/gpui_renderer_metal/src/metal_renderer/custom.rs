@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{AtlasTile, CustomPass, PaintCustom};
+use gpui::{AtlasTile, CustomPass, PaintCustom, effect_groups};
 use objc2_metal::{MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -246,7 +246,7 @@ pub(super) fn groups(run: &[PaintCustom]) -> impl Iterator<Item = &[PaintCustom]
     } else {
         (Some(run), &run[..0])
     };
-    whole.into_iter().chain(effect::groups(split, samples))
+    whole.into_iter().chain(effect_groups(split, samples))
 }
 
 /// Whether the backdrop blur `item` samples pixels which the backdrop blur `other` draws.

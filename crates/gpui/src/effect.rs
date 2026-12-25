@@ -1,3 +1,13 @@
+mod pool;
+#[cfg(test)]
+mod pool_tests;
+
+#[doc(hidden)]
+pub use pool::{
+    CROWDED_EFFECT_POOL_BYTES, EFFECT_POOL_BYTES, EffectPoolKey, EffectPoolScope,
+    EffectTexturePool, PooledEffectTexture, effect_groups,
+};
+
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,

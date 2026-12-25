@@ -3225,7 +3225,7 @@ impl WgpuRendererCore {
                                     &self.resources.queue,
                                     encoder,
                                     &frame,
-                                    &group,
+                                    group,
                                 )?;
                             }
                             pass = begin_scene_pass(
