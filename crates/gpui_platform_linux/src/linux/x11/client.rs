@@ -55,8 +55,8 @@ use super::{
 use crate::linux::SystemTextRenderingMode;
 use crate::linux::finger_scroll::{FingerScroll, PIXELS_PER_UNIT};
 use crate::linux::{
-    ClickState, ComposeLoader, DEFAULT_CURSOR_ICON_NAME, TitlebarDoubleClick, apply_composed_text,
-    capslock_from_xkb, cursor_style_to_icon_names, keystroke_from_xkb,
+    ClickState, ComposeLoader, DEFAULT_CURSOR_ICON_NAME, DRAG_LIST_MAX_BYTES, TitlebarDoubleClick,
+    apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names, keystroke_from_xkb,
     keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, paths_from_uri_list,
     platform::{SCROLL_LINES, pinch_delta},
@@ -91,7 +91,6 @@ const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 /// can arrive as fast as it is handled, and then the queue never gets empty.
 const EVENT_TIME_SLICE: Duration = Duration::from_millis(4);
 const XDND_TIMEOUT: Duration = Duration::from_secs(5);
-const XDND_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) struct WindowRef {
     window: X11WindowStatePtr,
@@ -1571,7 +1570,7 @@ impl X11Client {
         let remaining = request
             .incremental
             .as_ref()
-            .map(|incr| XDND_MAX_BYTES - incr.bytes.len());
+            .map(|incr| DRAG_LIST_MAX_BYTES - incr.bytes.len());
         let limit = remaining.map_or(u32::MAX / 4, |bytes| bytes.div_ceil(4) as u32);
         let reply = xdnd_read_property(&connection, window, property, limit)
             .filter(|reply| reply.bytes_after == 0);
@@ -1594,7 +1593,7 @@ impl X11Client {
             {
                 if reply.value.is_empty() {
                     Some(std::mem::take(&mut incr.bytes))
-                } else if reply.value.len() <= XDND_MAX_BYTES - incr.bytes.len()
+                } else if reply.value.len() <= DRAG_LIST_MAX_BYTES - incr.bytes.len()
                     && incr.bytes.try_reserve(reply.value.len()).is_ok()
                 {
                     incr.property_type = Some(reply.type_);
