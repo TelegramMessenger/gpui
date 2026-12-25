@@ -42,6 +42,6 @@ fn listeners_are_released_when_a_screen_reader_disconnects(cx: &mut TestAppConte
     assert_eq!(Rc::strong_count(&captured), 2);
     cx.update(|window, _| {
         assert!(window.a11y.focus_ids.is_empty());
-        assert!(window.a11y.node_bounds.is_empty());
+        assert!(window.a11y.node_geometry.is_empty());
     });
 }

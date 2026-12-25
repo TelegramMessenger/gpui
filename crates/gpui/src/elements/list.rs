@@ -3146,7 +3146,7 @@ mod test {
             for (id, top) in children.iter().zip([-10., 10., 30., 50.]) {
                 let item = nodes[id];
                 assert_eq!(item.role(), Role::ListItem);
-                assert_eq!(window.a11y.node_bounds[id].top(), px(top));
+                assert_eq!(window.a11y.node_geometry[id].bounds.top(), px(top));
                 assert_eq!(
                     item.bounds().unwrap().y0,
                     (top * window.scale_factor()) as f64

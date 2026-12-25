@@ -212,9 +212,7 @@ struct A11yRetention {
     focus_ids: BufferRetention,
     undo_log: BufferRetention,
     undo_log_peak: usize,
-    node_bounds: BufferRetention,
-    node_content_masks: BufferRetention,
-    node_hitboxes: BufferRetention,
+    node_geometry: BufferRetention,
     action_listeners: BufferRetention,
 }
 
@@ -259,11 +257,8 @@ pub(crate) struct A11y {
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     transaction_depth: usize,
     undo_log: Vec<A11yUndo>,
-    pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
-    /// The content mask each node in [`Self::node_bounds`] was prepainted under.
-    pub(crate) node_content_masks: FxHashMap<NodeId, ContentMask<Pixels>>,
-    /// The hitbox of each node whose element has one.
-    pub(crate) node_hitboxes: FxHashMap<NodeId, NodeHitbox>,
+    /// Per-node bounds, content mask, and optional hitbox recorded during prepaint/paint.
+    pub(crate) node_geometry: FxHashMap<NodeId, NodeGeometry>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
     retention: A11yRetention,
     /// The window's title, used to label the root node so assistive
@@ -280,6 +275,14 @@ pub(crate) struct A11y {
     /// Maps a view's [`EntityId`] to its `Render` type name
     #[cfg(debug_assertions)]
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
+}
+
+/// The bounds, content mask, and optional hitbox of an accessibility node.
+#[derive(Clone, Copy)]
+pub(crate) struct NodeGeometry {
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) content_mask: ContentMask<Pixels>,
+    pub(crate) hitbox: Option<NodeHitbox>,
 }
 
 /// The hitbox of an element with a node.
@@ -322,9 +325,7 @@ impl A11y {
             focus_ids: FxHashMap::default(),
             transaction_depth: 0,
             undo_log: Vec::new(),
-            node_bounds: FxHashMap::default(),
-            node_content_masks: FxHashMap::default(),
-            node_hitboxes: FxHashMap::default(),
+            node_geometry: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
             retention: A11yRetention::default(),
             window_title,
@@ -389,22 +390,31 @@ impl A11y {
         }
         // Only a new node can add bounds. A rejected duplicate must never
         // overwrite the bounds of a node from before the transaction.
-        self.node_bounds.insert(id, bounds);
-        self.node_content_masks.insert(id, content_mask);
+        self.node_geometry.insert(
+            id,
+            NodeGeometry {
+                bounds,
+                content_mask,
+                hitbox: None,
+            },
+        );
         true
     }
 
     /// Records the hitbox of the element being prepainted if it has a node.
     pub(crate) fn set_hitbox_if_current(&mut self, node_id: NodeId, hitbox_id: HitboxId) {
-        if self.nodes.ids_stack.last() == Some(&node_id) {
-            self.node_hitboxes
-                .insert(node_id, NodeHitbox::Prepainted(hitbox_id));
+        if self.nodes.ids_stack.last() == Some(&node_id)
+            && let Some(geometry) = self.node_geometry.get_mut(&node_id)
+        {
+            geometry.hitbox = Some(NodeHitbox::Prepainted(hitbox_id));
         }
     }
 
     /// Records that the node's element is painted, with its mouse listeners.
     pub(crate) fn mark_hitbox_painted(&mut self, node_id: NodeId) {
-        if let Some(hitbox) = self.node_hitboxes.get_mut(&node_id) {
+        if let Some(geometry) = self.node_geometry.get_mut(&node_id)
+            && let Some(hitbox) = geometry.hitbox.as_mut()
+        {
             let (NodeHitbox::Prepainted(id) | NodeHitbox::Painted(id)) = *hitbox;
             *hitbox = NodeHitbox::Painted(id);
         }
@@ -456,9 +466,7 @@ impl A11y {
         debug_assert_eq!(nodes.ids_stack.len(), checkpoint.stack_depth);
         for (id, _) in nodes.all_nodes.drain(checkpoint.node_count..) {
             nodes.seen_ids.remove(&id);
-            self.node_bounds.remove(&id);
-            self.node_content_masks.remove(&id);
-            self.node_hitboxes.remove(&id);
+            self.node_geometry.remove(&id);
             #[cfg(debug_assertions)]
             nodes.node_info.remove(&id);
         }
@@ -559,16 +567,12 @@ impl A11y {
     /// frame. NVDA looks for a status bar at the bottom-left corner.
     pub(crate) fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
         let used_focus_ids = self.focus_ids.len();
-        let used_node_bounds = self.node_bounds.len();
-        let used_content_masks = self.node_content_masks.len();
-        let used_hitboxes = self.node_hitboxes.len();
+        let used_node_geometry = self.node_geometry.len();
         let used_listeners = self.action_listeners.len();
         let used_undo_log =
             std::mem::take(&mut self.retention.undo_log_peak).max(self.undo_log.len());
         self.focus_ids.clear();
-        self.node_bounds.clear();
-        self.node_content_masks.clear();
-        self.node_hitboxes.clear();
+        self.node_geometry.clear();
         self.action_listeners.clear();
         shrink_map(
             &mut self.focus_ids,
@@ -576,19 +580,9 @@ impl A11y {
             used_focus_ids,
         );
         shrink_map(
-            &mut self.node_bounds,
-            &mut self.retention.node_bounds,
-            used_node_bounds,
-        );
-        shrink_map(
-            &mut self.node_content_masks,
-            &mut self.retention.node_content_masks,
-            used_content_masks,
-        );
-        shrink_map(
-            &mut self.node_hitboxes,
-            &mut self.retention.node_hitboxes,
-            used_hitboxes,
+            &mut self.node_geometry,
+            &mut self.retention.node_geometry,
+            used_node_geometry,
         );
         shrink_map(
             &mut self.action_listeners,
@@ -609,7 +603,7 @@ impl A11y {
     /// connection to assistive technology.
     pub(crate) fn clear_frame(&mut self) {
         self.focus_ids = FxHashMap::default();
-        self.node_bounds = FxHashMap::default();
+        self.node_geometry = FxHashMap::default();
         self.action_listeners = FxHashMap::default();
     }
 
@@ -738,6 +732,7 @@ pub(crate) struct A11yNodeBuilder {
     /// This is the exact type required by accesskit, so we can't just make it a
     /// `FxHashMap<NodeId, Node>` to remove the need for `seen_ids`
     all_nodes: Vec<(NodeId, accesskit::Node)>,
+    last_node_count: usize,
     seen_ids: FxHashSet<NodeId>,
     /// The node that GPUI considers focused. Note that this may be different to
     /// what is reported to accesskit - see [`Self::active_descendant`]
@@ -761,6 +756,7 @@ impl A11yNodeBuilder {
             ids_stack: SmallVec::new(),
             nodes_stack: SmallVec::new(),
             all_nodes: Vec::new(),
+            last_node_count: 0,
             seen_ids: FxHashSet::default(),
             focus: None,
             active_descendant: None,
@@ -930,6 +926,10 @@ impl A11yNodeBuilder {
 
         self.ids_stack.push(ROOT_NODE_ID);
         self.nodes_stack.push(root_node);
+        if self.all_nodes.capacity() < self.last_node_count {
+            self.all_nodes
+                .reserve(self.last_node_count - self.all_nodes.len());
+        }
         self.focus = None;
         self.active_descendant = None;
         self.focus_inherited = false;
@@ -1001,7 +1001,8 @@ impl A11yNodeBuilder {
         debug_assert_eq!(self.ids_stack.len(), 1);
         debug_assert_eq!(self.ids_stack[0], ROOT_NODE_ID);
 
-        if self.ids_stack.len() != 1 {
+        let stack_imbalanced = self.ids_stack.len() != 1;
+        if stack_imbalanced {
             log::error!(
                 "a11y: Stack imbalance at end of frame: expected 1 (root), got {}. \
                  Some elements may have pushed without popping.",
@@ -1031,6 +1032,7 @@ impl A11yNodeBuilder {
         };
 
         let nodes = std::mem::take(&mut self.all_nodes);
+        self.last_node_count = nodes.len();
         let update = TreeUpdate {
             nodes,
             tree: Some(accesskit::TreeInfo::new(ROOT_NODE_ID)),
@@ -1038,12 +1040,12 @@ impl A11yNodeBuilder {
             focus,
         };
 
-        self.repair_tree_update(update)
+        self.repair_tree_update(update, stack_imbalanced)
     }
 
     /// Accesskit panics on invalid [`TreeUpdate`]s. This function defensively
     /// checks invariants that accesskit panics on, and tries to fix them.
-    fn repair_tree_update(&self, mut update: TreeUpdate) -> TreeUpdate {
+    fn repair_tree_update(&self, mut update: TreeUpdate, check_children: bool) -> TreeUpdate {
         // Focus must point to a node in the tree.
         if !self.has_node(update.focus) {
             log::error!(
@@ -1055,30 +1057,32 @@ impl A11yNodeBuilder {
             update.focus = ROOT_NODE_ID;
         }
 
-        // Every child reference must point to a node in the update.
-        for (id, node) in &mut update.nodes {
-            let has_invalid_child = node
-                .children()
-                .iter()
-                .any(|child_id| !self.has_node(*child_id));
-            if has_invalid_child {
-                let children = node.children();
-                let invalid_count = children
+        if check_children || cfg!(debug_assertions) {
+            // Every child reference must point to a node in the update.
+            for (id, node) in &mut update.nodes {
+                let has_invalid_child = node
+                    .children()
                     .iter()
-                    .filter(|child_id| !self.has_node(**child_id))
-                    .count();
-                log::error!(
-                    "a11y: Node {:?} references {} children not present in the tree. \
-                     Stripping invalid child references.",
-                    id,
-                    invalid_count
-                );
-                let valid: Vec<NodeId> = children
-                    .iter()
-                    .copied()
-                    .filter(|child_id| self.has_node(*child_id))
-                    .collect();
-                node.set_children(valid);
+                    .any(|child_id| !self.has_node(*child_id));
+                if has_invalid_child {
+                    let children = node.children();
+                    let invalid_count = children
+                        .iter()
+                        .filter(|child_id| !self.has_node(**child_id))
+                        .count();
+                    log::error!(
+                        "a11y: Node {:?} references {} children not present in the tree. \
+                         Stripping invalid child references.",
+                        id,
+                        invalid_count
+                    );
+                    let valid: Vec<NodeId> = children
+                        .iter()
+                        .copied()
+                        .filter(|child_id| self.has_node(*child_id))
+                        .collect();
+                    node.set_children(valid);
+                }
             }
         }
 
@@ -1488,7 +1492,7 @@ mod tests {
         assert!(!a11y.push_node(id, test_node(), moved, ContentMask::default()));
         a11y.rollback(checkpoint);
         a11y.end_transaction();
-        assert_eq!(a11y.node_bounds[&id], original);
+        assert_eq!(a11y.node_geometry[&id].bounds, original);
     }
 
     #[test]
@@ -1541,7 +1545,7 @@ mod tests {
             Bounds::default(),
             ContentMask::default(),
         ));
-        assert!(!a11y.node_bounds.contains_key(&ROOT_NODE_ID));
+        assert!(!a11y.node_geometry.contains_key(&ROOT_NODE_ID));
 
         let update = a11y.end_frame(Default::default());
         assert_eq!(update.nodes.len(), 1);
@@ -1591,7 +1595,7 @@ mod tests {
         assert_eq!(listeners[0].0, accesskit::Action::Click);
         assert_eq!(a11y.focus_ids[&without_role], original);
         assert!(!a11y.focus_ids.contains_key(&item));
-        assert!(!a11y.node_bounds.contains_key(&item));
+        assert!(!a11y.node_geometry.contains_key(&item));
         assert!(!a11y.nodes.has_node(item));
         let update = a11y.end_frame(Default::default());
         assert_eq!(update.focus, ROOT_NODE_ID);
@@ -1642,9 +1646,7 @@ mod tests {
 
         a11y.focus_ids.capacity() * size_of::<(NodeId, FocusId)>()
             + a11y.undo_log.capacity() * size_of::<A11yUndo>()
-            + a11y.node_bounds.capacity() * size_of::<(NodeId, Bounds<Pixels>)>()
-            + a11y.node_content_masks.capacity() * size_of::<(NodeId, ContentMask<Pixels>)>()
-            + a11y.node_hitboxes.capacity() * size_of::<(NodeId, NodeHitbox)>()
+            + a11y.node_geometry.capacity() * size_of::<(NodeId, super::NodeGeometry)>()
             + a11y.action_listeners.capacity()
                 * size_of::<(NodeId, Vec<(Action, A11yActionListener)>)>()
             + a11y.nodes.seen_ids.capacity() * size_of::<NodeId>()
@@ -1667,8 +1669,14 @@ mod tests {
             let id = NodeId(i);
             let focus = handles.insert(());
             a11y.set_focusable(id, focus);
-            a11y.node_bounds.insert(id, bounds);
-            a11y.node_content_masks.insert(id, mask);
+            a11y.node_geometry.insert(
+                id,
+                super::NodeGeometry {
+                    bounds,
+                    content_mask: mask,
+                    hitbox: None,
+                },
+            );
             a11y.add_action_listener(id, accesskit::Action::Click, Box::new(|_, _, _| {}));
             let node = accesskit::Node::new(accesskit::Role::Button);
             assert!(a11y.nodes.push(id, node));
@@ -1706,5 +1714,33 @@ mod tests {
             shrunk_bytes < peak_bytes / 10,
             "expected buffers to shrink from {peak_bytes}, got {shrunk_bytes}"
         );
+    }
+
+    #[test]
+    fn all_nodes_preallocates_previous_frame_count_and_clear_frame_drops_geometry() {
+        let mut a11y = new_a11y();
+        let rect = accesskit::Rect::default();
+        let bounds = Bounds::default();
+        let mask = ContentMask { bounds };
+
+        a11y.begin_frame(rect);
+        for i in 1..=256u64 {
+            let id = NodeId(i);
+            assert!(a11y.push_node(id, accesskit::Node::new(Role::Button), bounds, mask));
+            a11y.set_hitbox_if_current(id, crate::HitboxId::placeholder());
+            a11y.nodes.pop();
+            a11y.mark_hitbox_painted(id);
+        }
+        let update = a11y.end_frame(Default::default());
+        assert_eq!(update.nodes.len(), 257);
+        assert!(matches!(
+            a11y.node_geometry.get(&NodeId(1)).and_then(|g| g.hitbox),
+            Some(super::NodeHitbox::Painted(_))
+        ));
+
+        a11y.begin_frame(rect);
+        assert!(a11y.nodes.all_nodes.capacity() >= 257);
+        a11y.clear_frame();
+        assert!(a11y.node_geometry.is_empty());
     }
 }

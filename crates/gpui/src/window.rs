@@ -10761,18 +10761,15 @@ impl Window {
         // Fall back to built-in action handling.
         match requested_action {
             accesskit::Action::Click => {
-                let visible_bounds = self
-                    .a11y
-                    .node_bounds
-                    .get(&request.target_node)
-                    .zip(self.a11y.node_content_masks.get(&request.target_node))
-                    .map(|(bounds, content_mask)| bounds.intersect(&content_mask.bounds))
+                let geometry = self.a11y.node_geometry.get(&request.target_node);
+                let visible_bounds = geometry
+                    .map(|geometry| geometry.bounds.intersect(&geometry.content_mask.bounds))
                     .filter(|bounds| !bounds.is_empty());
                 if let Some(bounds) = visible_bounds {
                     let center = bounds.center();
                     // Something in front of the node, such as the backdrop of a dialog, or
                     // behind it when it is invisible would receive the click in its place.
-                    match self.a11y.node_hitboxes.get(&request.target_node) {
+                    match geometry.and_then(|geometry| geometry.hitbox.as_ref()) {
                         Some(a11y::NodeHitbox::Painted(hitbox_id)) => {
                             let hit_test = self.rendered_frame.hit_test(center);
                             if !hit_test.ids[..hit_test.hover_hitbox_count].contains(hitbox_id) {
@@ -10838,15 +10835,13 @@ impl Window {
     /// part of it is visible because it is in an invisible element.
     #[cfg(not(target_family = "wasm"))]
     fn is_a11y_node_covered(&self, node_id: accesskit::NodeId) -> bool {
-        let Some(hitbox) = self.a11y.node_hitboxes.get(&node_id) else {
+        let Some(geometry) = self.a11y.node_geometry.get(&node_id) else {
             return false;
         };
-        let visible_bounds = self
-            .a11y
-            .node_bounds
-            .get(&node_id)
-            .zip(self.a11y.node_content_masks.get(&node_id))
-            .map(|(bounds, content_mask)| bounds.intersect(&content_mask.bounds))
+        let Some(hitbox) = geometry.hitbox.as_ref() else {
+            return false;
+        };
+        let visible_bounds = Some(geometry.bounds.intersect(&geometry.content_mask.bounds))
             .filter(|bounds| !bounds.is_empty());
         match (visible_bounds, hitbox) {
             (
@@ -15145,13 +15140,13 @@ mod tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let focused = window.last_a11y_tree_update().unwrap().focus;
-            assert_eq!(window.a11y.node_bounds[&focused].size.width, px(80.));
+            assert_eq!(window.a11y.node_geometry[&focused].bounds.size.width, px(80.));
             assert_eq!(window.modifiers(), crate::Modifiers::shift());
             click_accessible_button(window, cx);
             assert_eq!(clicked.get(), Some(crate::Modifiers::none()));
             window.draw(cx).clear(cx);
             assert_eq!(window.last_a11y_tree_update().unwrap().focus, focused);
-            assert_eq!(window.a11y.node_bounds[&focused].size.width, px(80.));
+            assert_eq!(window.a11y.node_geometry[&focused].bounds.size.width, px(80.));
             assert_eq!(window.modifiers(), crate::Modifiers::shift());
         });
     }
