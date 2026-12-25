@@ -96,7 +96,7 @@ impl WaylandWindow {
             window_controls: WindowControls::default(),
             client_inset: None,
             client_corner_radii: Corners::default(),
-            accesskit_adapter: None,
+            a11y: LinuxA11yAdapter::default(),
         };
         Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(state)),
@@ -157,7 +157,7 @@ fn a_closed_window_leaves_the_accessibility_tree_while_one_opened_from_it_is_ope
     let second = client.open_window_of_kind(WindowKind::Normal, Some(&first));
     let is_accessible = |window: &WaylandWindowStatePtr| {
         let state = window.state.borrow();
-        state.accesskit_adapter.is_some()
+        state.a11y.is_initialized()
     };
     assert!(is_accessible(&first.0));
 
@@ -165,6 +165,63 @@ fn a_closed_window_leaves_the_accessibility_tree_while_one_opened_from_it_is_ope
 
     let first = second.borrow().parent.clone().expect("the closed window");
     assert!(!is_accessible(&first));
+}
+
+#[test]
+fn a11y_init_syncs_existing_focus_and_updates_focus_before_callbacks() {
+    let client = TestClient::connect();
+    let window = client.open_window();
+    window.0.set_focused(true);
+
+    window.a11y_init(gpui::A11yCallbacks {
+        activation: Box::new(|| None),
+        action: Box::new(|_| {}),
+        deactivation: Box::new(|| {}),
+    });
+    assert_eq!(window.borrow().a11y.last_focus(), Some(true));
+
+    let observed_in_callback = Rc::new(RefCell::new(Vec::new()));
+    let state_ptr = window.0.clone();
+    window.on_active_status_change(Box::new({
+        let observed = observed_in_callback.clone();
+        move |active| {
+            let a11y_focus = state_ptr.state.borrow().a11y.last_focus();
+            observed.borrow_mut().push((active, a11y_focus));
+            if !active {
+                state_ptr.set_focused(true);
+            }
+        }
+    }));
+
+    window.0.set_focused(false);
+    assert_eq!(*observed_in_callback.borrow(), vec![(false, Some(false))]);
+    assert!(window.borrow().active);
+    assert_eq!(window.borrow().a11y.last_focus(), Some(true));
+}
+
+#[test]
+fn a11y_update_window_bounds_reports_scaled_wayland_size_with_zero_origin() {
+    let client = TestClient::connect();
+    let window = client.open_window();
+    // Simulate a caller-supplied origin that Wayland compositors do not expose.
+    window.borrow_mut().bounds.origin = point(px(120.), px(80.));
+    window.a11y_init(gpui::A11yCallbacks {
+        activation: Box::new(|| None),
+        action: Box::new(|_| {}),
+        deactivation: Box::new(|| {}),
+    });
+
+    for (scale, expected) in [
+        (1.0_f32, accesskit::Rect::new(0.0, 0.0, 800.0, 600.0)),
+        (1.5_f32, accesskit::Rect::new(0.0, 0.0, 1200.0, 900.0)),
+        (2.0_f32, accesskit::Rect::new(0.0, 0.0, 1600.0, 1200.0)),
+    ] {
+        window
+            .0
+            .set_size_and_scale(Some(size(px(800.), px(600.))), Some(scale));
+        window.a11y_update_window_bounds();
+        assert_eq!(window.borrow().a11y.last_bounds(), Some(expected));
+    }
 }
 
 #[test]

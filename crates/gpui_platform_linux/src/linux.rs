@@ -1,4 +1,6 @@
 #[cfg(any(feature = "wayland", feature = "x11"))]
+mod a11y;
+#[cfg(any(feature = "wayland", feature = "x11"))]
 mod copied_files;
 mod dispatcher;
 mod display_connection;
@@ -31,6 +33,8 @@ mod x11;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod xdg_desktop_portal;
 
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) use a11y::LinuxA11yAdapter;
 pub(crate) use dispatcher::*;
 pub(crate) use display_connection::{Backend, DisplayConnection, fallback_backend, select_backend};
 #[cfg(any(feature = "wayland", feature = "x11"))]

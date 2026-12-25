@@ -36,8 +36,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 use super::cpu_surface::WaylandCpuSurface;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
-    ComposeField, Globals, ImeInput, InputHandlerSlot, Output, PendingActivation, Renderer,
-    RendererContext, TitlebarDoubleClick, WaylandClientStatePtr, get_window,
+    ComposeField, Globals, ImeInput, InputHandlerSlot, LinuxA11yAdapter, Output, PendingActivation,
+    Renderer, RendererContext, TitlebarDoubleClick, WaylandClientStatePtr, get_window,
     platform::PressedButtons, reaches_blocked_window,
 };
 use gpui::{
@@ -218,7 +218,7 @@ pub(super) struct WaylandWindowState {
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
     client_corner_radii: Corners<Pixels>,
-    accesskit_adapter: Option<accesskit_unix::Adapter>,
+    a11y: LinuxA11yAdapter,
 }
 
 const MAX_UNANSWERED_RESIZES: usize = 16;
@@ -917,7 +917,7 @@ impl WaylandWindowState {
             window_controls: WindowControls::default(),
             client_inset: None,
             client_corner_radii: Corners::default(),
-            accesskit_adapter: None,
+            a11y: LinuxA11yAdapter::default(),
         })
     }
 
@@ -1233,7 +1233,7 @@ impl Drop for WaylandWindow {
         state.renderer.take();
         state.buffer_release = None;
         // A window that was opened from this one keeps the state alive.
-        state.accesskit_adapter.take();
+        state.a11y.clear();
 
         // Destroy blur first, this has no dependencies.
         if let Some(blur) = &state.kde_blur {
@@ -2459,10 +2459,14 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn set_focused(&self, focus: bool) {
-        if self.state.borrow().active == focus {
-            return;
+        {
+            let mut state = self.state.borrow_mut();
+            if state.active == focus {
+                return;
+            }
+            state.active = focus;
+            state.a11y.update_focus(focus);
         }
-        self.state.borrow_mut().active = focus;
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
@@ -2470,9 +2474,6 @@ impl WaylandWindowStatePtr {
                 .borrow_mut()
                 .active_status_change
                 .get_or_insert(fun);
-        }
-        if let Some(adapter) = self.state.borrow_mut().accesskit_adapter.as_mut() {
-            adapter.update_window_focus_state(focus);
         }
     }
 
@@ -3321,21 +3322,23 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
-        let (activation_handler, action_handler, deactivation_handler) = callbacks.into_handlers();
-        let adapter =
-            accesskit_unix::Adapter::new(activation_handler, action_handler, deactivation_handler);
-        self.borrow_mut().accesskit_adapter = Some(adapter);
+        let mut state = self.borrow_mut();
+        let active = state.active;
+        state.a11y.init(callbacks, active);
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
-        let mut state = self.borrow_mut();
-        if let Some(adapter) = state.accesskit_adapter.as_mut() {
-            adapter.update_if_active(|| tree_update);
-        }
+        self.borrow_mut().a11y.update_tree(tree_update);
     }
 
     fn a11y_update_window_bounds(&self) {
-        // Wayland doesn't expose window position, so this is a no-op
+        let mut state = self.borrow_mut();
+        let (size, scale) = (state.bounds.size, state.scale);
+        // Wayland does not expose global window position, so keep the origin at (0, 0)
+        // while reporting the scaled window size so AT-SPI root extents are non-empty.
+        state
+            .a11y
+            .update_bounds(Bounds::new(Point::default(), size), scale);
     }
 }
 

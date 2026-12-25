@@ -6,8 +6,8 @@ use calloop::{
 use x11rb::connection::RequestConnection;
 
 use crate::linux::{
-    ComposeField, ImeInput, InputHandlerSlot, Renderer, RendererContext, TitlebarDoubleClick,
-    X11ClientStatePtr,
+    ComposeField, ImeInput, InputHandlerSlot, LinuxA11yAdapter, Renderer, RendererContext,
+    TitlebarDoubleClick, X11ClientStatePtr,
     platform::{PressedButtons, file_uri_list},
     reaches_blocked_window,
 };
@@ -603,7 +603,7 @@ pub(crate) struct X11WindowState {
     input_region: Option<(Vec<Bounds<Pixels>>, f32)>,
     /// What `_KDE_NET_WM_BLUR_BEHIND_REGION` holds, or `None` without the property.
     blur_region: Option<Vec<u32>>,
-    accesskit_adapter: Option<accesskit_unix::Adapter>,
+    a11y: LinuxA11yAdapter,
 }
 
 impl X11WindowState {
@@ -1293,7 +1293,7 @@ impl X11WindowState {
                 input_region: None,
                 blur_region: None,
                 edge_constraints: None,
-                accesskit_adapter: None,
+                a11y: LinuxA11yAdapter::default(),
                 counter_id: sync_request_counter,
                 last_sync_counter: None,
                 sync_counter_after_frame: None,
@@ -1365,7 +1365,7 @@ impl Drop for X11Window {
         // The window can be dropped during the frame that its window manager waits for.
         state.sync_counter_after_frame.take();
         // A dialog that was opened from this window keeps the state alive.
-        state.accesskit_adapter.take();
+        state.a11y.clear();
 
         maybe!({
             check_reply(
@@ -2371,7 +2371,11 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn set_active(&self, focus: bool) {
-        self.state.borrow_mut().focused = focus;
+        {
+            let mut state = self.state.borrow_mut();
+            state.focused = focus;
+            state.a11y.update_focus(focus);
+        }
         // The urgency hint has no withdrawal signal of its own; ICCCM leaves that to
         // the client, and focus is the conventional means for the user to zero it.
         if focus {
@@ -2384,9 +2388,6 @@ impl X11WindowStatePtr {
                 .borrow_mut()
                 .active_status_change
                 .get_or_insert(fun);
-        }
-        if let Some(adapter) = self.state.borrow_mut().accesskit_adapter.as_mut() {
-            adapter.update_window_focus_state(focus);
         }
     }
 
@@ -3356,41 +3357,19 @@ impl PlatformWindow for X11Window {
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
-        let (activation_handler, action_handler, deactivation_handler) = callbacks.into_handlers();
-        let adapter =
-            accesskit_unix::Adapter::new(activation_handler, action_handler, deactivation_handler);
-        self.0.state.borrow_mut().accesskit_adapter = Some(adapter);
+        let mut state = self.0.state.borrow_mut();
+        let focused = state.focused;
+        state.a11y.init(callbacks, focused);
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
-        let mut state = self.0.state.borrow_mut();
-        if let Some(adapter) = state.accesskit_adapter.as_mut() {
-            adapter.update_if_active(|| tree_update);
-        }
+        self.0.state.borrow_mut().a11y.update_tree(tree_update);
     }
 
     fn a11y_update_window_bounds(&self) {
         let mut state = self.0.state.borrow_mut();
-        let scale = state.scale_factor;
-        let bounds = state.bounds;
-
-        let x = f32::from(bounds.origin.x);
-        let y = f32::from(bounds.origin.y);
-        let width = f32::from(bounds.size.width);
-        let height = f32::from(bounds.size.height);
-
-        let window_rect = accesskit::Rect {
-            x0: (x * scale) as f64,
-            y0: (y * scale) as f64,
-            x1: ((x + width) * scale) as f64,
-            y1: ((y + height) * scale) as f64,
-        };
-
-        if let Some(adapter) = state.accesskit_adapter.as_mut() {
-            // Node bounds start at the X window's origin, so client-side insets
-            // are already part of them and must not move the inner rect.
-            adapter.set_root_window_bounds(window_rect, window_rect);
-        }
+        let (bounds, scale) = (state.bounds, state.scale_factor);
+        state.a11y.update_bounds(bounds, scale);
     }
 }
 
@@ -4484,10 +4463,41 @@ mod tests {
             action: Box::new(|_| {}),
             deactivation: Box::new(|| {}),
         });
-        assert!(state.state.borrow().accesskit_adapter.is_some());
+        assert!(state.state.borrow().a11y.is_initialized());
 
         drop(window);
         // The dialog holds its parent like this.
-        assert!(state.state.borrow().accesskit_adapter.is_none());
+        assert!(!state.state.borrow().a11y.is_initialized());
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn isolated_display_x11_a11y_syncs_initial_focus_and_updates_focus_before_callbacks() {
+        let (window, state) = x11_window();
+        state.set_active(true);
+        window.a11y_init(gpui::A11yCallbacks {
+            activation: Box::new(|| None),
+            action: Box::new(|_| {}),
+            deactivation: Box::new(|| {}),
+        });
+        assert_eq!(state.state.borrow().a11y.last_focus(), Some(true));
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let state_ptr = state.clone();
+        window.on_active_status_change(Box::new({
+            let observed = observed.clone();
+            move |active| {
+                let a11y_focus = state_ptr.state.borrow().a11y.last_focus();
+                observed.borrow_mut().push((active, a11y_focus));
+                if !active {
+                    state_ptr.set_active(true);
+                }
+            }
+        }));
+
+        state.set_active(false);
+        assert_eq!(*observed.borrow(), vec![(false, Some(false))]);
+        assert!(state.state.borrow().focused);
+        assert_eq!(state.state.borrow().a11y.last_focus(), Some(true));
     }
 }
