@@ -23,7 +23,7 @@ workspace = true
 [features]
 default = ["font-kit", "wayland", "x11", "image"]
 image = [
-    "dep:image", "image/bmp", "image/dds", "image/exr", "image/ff",
+    "dep:image", "dep:tiff", "image/bmp", "image/dds", "image/exr", "image/ff",
     "image/gif", "image/hdr", "image/ico", "image/jpeg", "image/png",
     "image/pnm", "image/qoi", "image/rayon", "image/tga", "image/tiff",
     "image/webp", "resvg/raster-images",
@@ -121,6 +121,7 @@ taffy = { workspace = true, features = [
     "block_layout",
 ] }
 thiserror.workspace = true
+tiff = { workspace = true, optional = true }
 unicode-segmentation.workspace = true
 gpui_util.workspace = true
 hdrhistogram = { workspace = true, optional = true }

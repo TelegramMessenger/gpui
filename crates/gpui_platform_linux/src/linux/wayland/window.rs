@@ -1054,11 +1054,17 @@ impl WaylandWindowState {
         if fixed_sizes.contains_key(&self.surface.id()) {
             return None;
         }
-        let geometry = inset_by_tiling(self.bounds, self.inset(), self.tiling).size;
+        // The minimum, unlike the geometry, includes the shadow around the window.
+        let geometry = |size| {
+            let bounds = Bounds::new(Point::default(), size);
+            inset_by_tiling(bounds, self.inset(), self.tiling).size
+        };
+        let min_size = geometry(xdg.min_size);
+        let geometry = geometry(self.bounds.size);
         let limited = xdg
             .configure_bounds
             .map_or(geometry, |bounds| geometry.min(&bounds))
-            .max(&xdg.min_size);
+            .max(&min_size);
         (limited != geometry).then_some(limited)
     }
 

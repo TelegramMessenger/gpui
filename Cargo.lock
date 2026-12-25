@@ -2211,6 +2211,7 @@ dependencies = [
  "subsecond",
  "taffy",
  "thiserror 2.0.21",
+ "tiff",
  "tiny-skia-path",
  "unicode-segmentation",
  "url",

@@ -33,6 +33,7 @@ use gpui_util::{
 };
 use itertools::Itertools;
 use parking_lot::{Mutex, MutexGuard, RwLock};
+use skrifa::bitmap::{BitmapFormat, BitmapStrikes};
 use smallvec::SmallVec;
 use std::{
     borrow::Cow,
@@ -149,7 +150,15 @@ impl Rasterizer {
                     .normalized_coords(&raster_font.coords)
                     .build();
 
-                if scaler.has_bitmaps() {
+                let pixel_size = f32::from(params.font_size) * params.scale_factor;
+                let bitmap_width = scaler
+                    .has_bitmaps()
+                    .then(|| bitmap_width(&raster_font.font, glyph_id, pixel_size))
+                    .flatten();
+                if bitmap_width == Some(0) {
+                    return Ok(Bounds::default());
+                }
+                if bitmap_width.is_some() {
                     self.scratch_image.clear();
                     if scaler.scale_bitmap_into(
                         glyph_id,
@@ -358,6 +367,24 @@ impl Rasterizer {
 fn outline_key(params: &RenderGlyphParams) -> OutlineKey {
     let pixel_size = f32::from(params.font_size) * params.scale_factor;
     OutlineKey::new(params.font_id, params.glyph_id, pixel_size)
+}
+
+/// The width of the bitmap that swash takes for [`StrikeWith::ExactSize`], or `None` if the font has
+/// none for this glyph and size. This expects a single set of bitmaps for each size.
+///
+/// Swash [panics][1] when it decodes a bitmap of width 0, as Anonymous Pro has for its space. For a
+/// glyph without a bitmap, it takes [the one of the next glyph][2].
+///
+/// [1]: https://github.com/dfrg/swash/issues/139
+/// [2]: https://github.com/dfrg/swash/pull/157
+fn bitmap_width(font: &CosmicTextFont, glyph_id: u16, pixel_size: f32) -> Option<u32> {
+    let font = skrifa::FontRef::from_index(font.data(), font.as_peniko().index).ok()?;
+    let strikes = BitmapStrikes::with_format(&font, BitmapFormat::Ebdt)?;
+    let bitmap = strikes
+        .iter()
+        .filter(|strike| strike.ppem() == pixel_size.trunc())
+        .find_map(|strike| strike.get(glyph_id.into()))?;
+    Some(bitmap.width)
 }
 
 #[inline]
@@ -6916,6 +6943,70 @@ mod tests {
         }
         let (system, letter) = only_letter(&with_bitmaps, 13.6)?;
         assert_eq!(system.glyph_raster_size(&letter), letter.font_size);
+        Ok(())
+    }
+
+    /// Fonts such as Anonymous Pro have bitmaps of width 0 for spaces.
+    #[test]
+    fn bitmaps_without_columns_draw_nothing() -> Result<()> {
+        let (_, letter) = only_letter(IBM_PLEX, 12.)?;
+        let glyph = u16::try_from(letter.glyph_id.0)?;
+        let glyphs = [glyph, glyph + 1].map(u16::to_be_bytes);
+        // The height and width of the bitmaps for the letter and the next glyph, then the width that
+        // the letter gets.
+        for (bitmaps, bitmap_width) in [
+            ([Some([0, 0]), None], Some(0)),
+            ([Some([1, 0]), None], Some(0)),
+            ([Some([1, 2]), None], Some(2)),
+            // Without a bitmap, the letter gets its outline.
+            ([None, Some([1, 0])], None),
+            ([None, Some([1, 2])], None),
+        ] {
+            // The version, then small metrics and rows of whole bytes for each bitmap.
+            let mut images = vec![0, 2, 0, 0];
+            let ends = bitmaps.map(|bitmap| {
+                if let Some([height, width]) = bitmap {
+                    images.extend([height, width, 0, 1, 0]);
+                    images.extend(vec![0b1100_0000; (width.min(1) * height).into()]);
+                }
+                [0, images.len() as u8 - 4]
+            });
+            let sizes = [
+                // One size, whose table of glyphs starts behind it and is 24 bytes long.
+                &[0, 2, 0, 0, 0, 0, 0, 1][..],
+                &[0, 0, 0, 56, 0, 0, 0, 24, 0, 0, 0, 1, 0, 0, 0, 0],
+                &[0; 24],
+                // The first and the last glyph, 12 by 12 pixels per em, one bit per pixel.
+                &[glyphs[0], glyphs[1], [12, 12], [1, 1]].concat(),
+                &[glyphs[0], glyphs[1], [0, 0], [0, 8]].concat(),
+                // The bitmaps start behind the version. Each one ends where the next one starts.
+                &[0, 3, 0, 1, 0, 0, 0, 4],
+                &[[0, 0], ends[0], ends[1], [0, 0]].concat(),
+            ]
+            .concat();
+            let mut font = IBM_PLEX.to_vec();
+            for (tag, bitmap_tag, table) in [(b"DSIG", b"EBDT", images), (b"GDEF", b"EBLC", sizes)]
+            {
+                let mut tags = font.windows(4);
+                let record = tags.position(|bytes| bytes == tag).context("no table")?;
+                let location = [font.len() as u32, table.len() as u32].map(u32::to_be_bytes);
+                font[record..record + 4].copy_from_slice(bitmap_tag);
+                font[record + 8..record + 16].copy_from_slice(location.as_flattened());
+                font.extend(table);
+            }
+
+            // Only the first two sizes have bitmaps.
+            for (font_size, bitmap_width) in
+                [(12., bitmap_width), (12.9, bitmap_width), (13., None)]
+            {
+                let width = |font| -> Result<i32> {
+                    let (system, letter) = only_letter(font, font_size)?;
+                    Ok(system.glyph_raster_bounds(&letter)?.size.width.0)
+                };
+                let expected = bitmap_width.map_or_else(|| width(IBM_PLEX), Ok)?;
+                assert_eq!(width(&font)?, expected, "{bitmaps:?}, {font_size}");
+            }
+        }
         Ok(())
     }
 

@@ -1,3 +1,4 @@
+use super::ImageData;
 use crate::{
     BgraImage, DefaultImageDecoder, ImageCacheError, ImageDecodeLimits, ImageDecoder, ImageFormat,
     ImageFrame, RenderImage, size,
@@ -11,6 +12,7 @@ use smallvec::SmallVec;
 use std::io::Cursor;
 use std::sync::LazyLock;
 use std::time::Duration;
+use tiff::tags::{ExtraSamples, SampleFormat, Tag};
 
 impl BgraImage {
     /// Converts an owned RGBA image to BGRA in place.
@@ -176,6 +178,11 @@ impl ImageDecoder for DefaultImageDecoder {
                 }
             }
             format => {
+                if format == image::ImageFormat::Tiff
+                    && let Some(image) = decode_tiff_with_alpha(bytes, max_image_bytes)?
+                {
+                    return Ok(Some(image));
+                }
                 let Some(decoder) = static_decoder(bytes, format)? else {
                     return Ok(None);
                 };
@@ -489,6 +496,108 @@ fn rotated_rgb_frame(rgb: &image::RgbImage, orientation: Orientation) -> Result<
     )
 }
 
+/// Decodes RGB and gray TIFF images with alpha. `image` 0.25 gets two kinds of them wrong, and Mac
+/// apps put both on the clipboard:
+///
+/// - If the colors are multiplied by the alpha, `image` returns them [as they are][1].
+/// - It rejects gray images with alpha, because `tiff` doesn't call them gray.
+///
+/// [1]: https://github.com/image-rs/image/pull/3149
+fn decode_tiff_with_alpha(bytes: &[u8], max_image_bytes: u64) -> Result<Option<RenderImage>> {
+    // `image` reports the errors of damaged files.
+    let Ok(mut tiff) = tiff::decoder::Decoder::new(Cursor::new(bytes)) else {
+        return Ok(None);
+    };
+    let extra_samples = tiff.find_tag_unsigned_vec::<u16>(Tag::ExtraSamples);
+    let Ok(Some(extra_samples)) = extra_samples else {
+        return Ok(None);
+    };
+    let premultiplied = match extra_samples
+        .first()
+        .copied()
+        .and_then(ExtraSamples::from_u16)
+    {
+        Some(ExtraSamples::AssociatedAlpha) => true,
+        Some(ExtraSamples::UnassociatedAlpha) => false,
+        _ => return Ok(None),
+    };
+    let color_type = match tiff.colortype() {
+        Ok(tiff::ColorType::Multiband {
+            bit_depth: 8,
+            num_samples: 2,
+        }) => image::ColorType::La8,
+        Ok(tiff::ColorType::Multiband {
+            bit_depth: 16,
+            num_samples: 2,
+        }) => image::ColorType::La16,
+        Ok(tiff::ColorType::RGBA(8)) => image::ColorType::Rgba8,
+        Ok(tiff::ColorType::RGBA(16)) => image::ColorType::Rgba16,
+        _ => return Ok(None),
+    };
+    let (Ok(dimensions), Ok(layout)) = (tiff.dimensions(), tiff.image_buffer_layout()) else {
+        return Ok(None);
+    };
+    if layout.planes != 1 || layout.sample_format != SampleFormat::Uint {
+        return Ok(None);
+    }
+
+    let mut limits = tiff::decoder::Limits::default();
+    // This one is for the encoded strips, which are in memory already. `decode_static_image` checks
+    // the size of the image.
+    limits.intermediate_buffer_size = usize::MAX;
+    let decoder = TiffAlphaDecoder {
+        tiff: tiff.with_limits(limits),
+        dimensions,
+        color_type,
+    };
+    let mut image = decode_static_image(decoder, max_image_bytes)?;
+    if premultiplied && let ImageData::Frames(frames) = &mut image.data {
+        for ImageFrame { image, .. } in frames {
+            let (width, height) = (image.size.width.0 as u32, image.size.height.0 as u32);
+            let pixels = std::mem::take(&mut image.pixels);
+            *image = BgraImage::from_premultiplied_bgra(width, height, pixels)?;
+        }
+    }
+    Ok(Some(image))
+}
+
+struct TiffAlphaDecoder<'a> {
+    tiff: tiff::decoder::Decoder<Cursor<&'a [u8]>>,
+    dimensions: (u32, u32),
+    color_type: image::ColorType,
+}
+
+impl image::ImageDecoder for TiffAlphaDecoder<'_> {
+    fn dimensions(&self) -> (u32, u32) {
+        self.dimensions
+    }
+
+    fn color_type(&self) -> image::ColorType {
+        self.color_type
+    }
+
+    fn orientation(&mut self) -> image::ImageResult<Orientation> {
+        let value = self.tiff.find_tag_unsigned::<u8>(Tag::Orientation);
+        let value = value.map_err(tiff_error)?;
+        Ok(value
+            .and_then(Orientation::from_exif)
+            .unwrap_or(Orientation::NoTransforms))
+    }
+
+    fn read_image(mut self, buf: &mut [u8]) -> image::ImageResult<()> {
+        self.tiff.read_image_bytes(buf).map_err(tiff_error)
+    }
+
+    fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> image::ImageResult<()> {
+        (*self).read_image(buf)
+    }
+}
+
+fn tiff_error(error: tiff::TiffError) -> image::ImageError {
+    let format = image::ImageFormat::Tiff.into();
+    image::ImageError::Decoding(image::error::DecodingError::new(format, error))
+}
+
 /// The GIF decoder can get stuck and return the same error forever.
 const MAX_CONSECUTIVE_FRAME_ERRORS: usize = 64;
 
@@ -558,6 +667,7 @@ fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DevicePixels;
 
     #[test]
     fn rgb8_png_expands_in_the_decoders_output_buffer() -> Result<()> {
@@ -625,6 +735,170 @@ mod tests {
             assert_eq!(frame.size(), expected.size());
             assert_eq!(frame.as_bytes(), expected.as_bytes());
         }
+    }
+
+    fn tiff_with_alpha<C: tiff::encoder::colortype::ColorType<Inner: Copy>>(
+        size: (u32, u32),
+        extra_samples: &[ExtraSamples],
+        orientation: u16,
+        samples: &[C::Inner],
+    ) -> Vec<u8>
+    where
+        [C::Inner]: tiff::encoder::TiffValue,
+    {
+        let mut bytes = Cursor::new(Vec::new());
+        let mut encoder = tiff::encoder::TiffEncoder::new(&mut bytes).unwrap();
+        let mut image = encoder.new_image::<C>(size.0, size.1).unwrap();
+        image.extra_samples(extra_samples).unwrap();
+        image
+            .encoder()
+            .write_tag(Tag::Orientation, orientation)
+            .unwrap();
+        image.write_data(samples).unwrap();
+        bytes.into_inner()
+    }
+
+    fn decode_tiff(bytes: &[u8]) -> Result<RenderImage> {
+        let limits = ImageDecodeLimits::default();
+        let image = DefaultImageDecoder.decode(bytes, Some(&ImageFormat::TIFF), limits)?;
+        image.context("TIFF is supported")
+    }
+
+    #[test]
+    fn tiff_colors_are_divided_by_the_alpha_they_were_multiplied_by() -> Result<()> {
+        use ExtraSamples::{AssociatedAlpha, UnassociatedAlpha};
+        use tiff::encoder::colortype::{RGB8, RGB16};
+
+        let pixels = [[100, 50, 0, 128], [10, 20, 40, 255]];
+        let divided = [0, 100, 199, 128, 40, 20, 10, 255];
+        let unchanged = [0, 50, 100, 128, 40, 20, 10, 255];
+        for (extra_samples, expected) in [
+            (&[AssociatedAlpha][..], divided),
+            (&[UnassociatedAlpha], unchanged),
+            // The alpha comes first.
+            (&[AssociatedAlpha, UnassociatedAlpha], divided),
+            (&[UnassociatedAlpha, AssociatedAlpha], unchanged),
+        ] {
+            let samples = pixels.map(|pixel| {
+                let more = std::iter::repeat_n(7, extra_samples.len() - 1);
+                pixel.into_iter().chain(more).collect::<Vec<u8>>()
+            });
+            let samples = samples.concat();
+            let bytes = tiff_with_alpha::<RGB8>((2, 1), extra_samples, 1, &samples);
+            assert_eq!(decode_tiff(&bytes)?.as_bytes(0), Some(&expected[..]));
+            let deep = samples.iter().map(|sample| u16::from(*sample) * 257);
+            let deep = deep.collect::<Vec<_>>();
+            let bytes = tiff_with_alpha::<RGB16>((2, 1), extra_samples, 1, &deep);
+            let image = decode_tiff(&bytes)?;
+            assert_eq!(image.as_bytes(0), Some(&expected[..]), "16 bits");
+            assert!(!image.is_premultiplied(0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gray_tiff_with_alpha_is_decoded() -> Result<()> {
+        use tiff::encoder::colortype::{Gray8, Gray16};
+
+        let samples = [100, 128, 40, 255];
+        for (alpha, translucent) in [
+            (ExtraSamples::AssociatedAlpha, 199),
+            (ExtraSamples::UnassociatedAlpha, 100),
+        ] {
+            let first = [translucent, translucent, translucent, 128];
+            let second = [40, 40, 40, 255];
+            // Orientation 6 turns the row of two pixels into a column, 2 mirrors it.
+            for (orientation, size, expected) in [
+                (1, (2, 1), [first, second]),
+                (2, (2, 1), [second, first]),
+                (6, (1, 2), [first, second]),
+            ] {
+                let bytes = tiff_with_alpha::<Gray8>((2, 1), &[alpha], orientation, &samples);
+                let deep = samples.map(|sample| u16::from(sample) * 257);
+                let deep = tiff_with_alpha::<Gray16>((2, 1), &[alpha], orientation, &deep);
+                for bytes in [bytes, deep] {
+                    let image = decode_tiff(&bytes)?;
+                    assert_eq!(
+                        image.size(0),
+                        crate::size(DevicePixels(size.0), DevicePixels(size.1))
+                    );
+                    assert_eq!(image.as_bytes(0), Some(expected.as_flattened()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gray_tiff_with_an_unknown_layout_is_refused() -> Result<()> {
+        use tiff::encoder::colortype::{Gray8, GrayI16};
+
+        // The second sample can be something else than alpha.
+        let bytes = tiff_with_alpha::<Gray8>((1, 1), &[ExtraSamples::Unspecified], 1, &[100, 128]);
+        assert!(decode_tiff(&bytes).is_err());
+
+        let alpha = [ExtraSamples::UnassociatedAlpha];
+        let bytes = tiff_with_alpha::<GrayI16>((1, 1), &alpha, 1, &[100, 128]);
+        assert!(decode_tiff(&bytes).is_err(), "signed samples");
+
+        // Two strips, first the gray samples of both rows, then their alpha.
+        let mut bytes = Cursor::new(Vec::new());
+        let mut encoder = tiff::encoder::TiffEncoder::new(&mut bytes)?;
+        let mut image = encoder.new_image::<Gray8>(2, 2)?;
+        image.extra_samples(&alpha)?;
+        image.rows_per_strip(1)?;
+        image.encoder().write_tag(Tag::PlanarConfiguration, 2_u16)?;
+        image.encoder().write_tag(Tag::RowsPerStrip, 2_u32)?;
+        image.write_data(&[10, 20, 30, 40, 255, 128, 128, 255])?;
+        let bytes = bytes.into_inner();
+        let mut planes = tiff::decoder::Decoder::new(Cursor::new(&bytes))?;
+        assert_eq!(planes.image_buffer_layout()?.planes, 2);
+        assert!(planes.read_image().is_ok());
+        assert!(decode_tiff(&bytes).is_err(), "planes");
+        Ok(())
+    }
+
+    #[test]
+    fn tiff_size_is_only_limited_by_the_caller() -> Result<()> {
+        use tiff::encoder::colortype::{Gray8, RGB8};
+
+        for alpha in [
+            ExtraSamples::Unspecified,
+            ExtraSamples::UnassociatedAlpha,
+            ExtraSamples::AssociatedAlpha,
+        ] {
+            let gray = tiff_with_alpha::<Gray8>((1, 1), &[alpha], 1, &[9, 255]);
+            let color = tiff_with_alpha::<RGB8>((1, 1), &[alpha], 1, &[9, 9, 9, 255]);
+            for mut bytes in [gray, color] {
+                if decode_tiff(&bytes).is_err() {
+                    // Gray and something else than alpha.
+                    assert_eq!(alpha, ExtraSamples::Unspecified);
+                    continue;
+                }
+                let too_small = ImageDecodeLimits {
+                    max_image_bytes: 3,
+                    ..Default::default()
+                };
+                let error = DefaultImageDecoder.decode(&bytes, None, too_small);
+                let error = error.unwrap_err().to_string();
+                assert!(error.contains("exceeds the limit"), "{error}");
+
+                // `StripByteCounts`, one number of 32 bits. An encoded strip can be larger than the
+                // image, and `tiff` itself refuses more than 128 MiB.
+                let tag = [0x17, 0x01, 4, 0, 1, 0, 0, 0];
+                let position = bytes.windows(tag.len()).position(|bytes| bytes == tag);
+                let position = position.context("no size of the strip")? + tag.len();
+                bytes[position..position + 4].copy_from_slice(&(200_u32 << 20).to_le_bytes());
+                let just_enough = ImageDecodeLimits {
+                    max_image_bytes: 4,
+                    ..Default::default()
+                };
+                let image = DefaultImageDecoder.decode(&bytes, None, just_enough)?;
+                let image = image.context("TIFF is supported")?;
+                assert_eq!(image.as_bytes(0), Some(&[9, 9, 9, 255][..]), "{alpha:?}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

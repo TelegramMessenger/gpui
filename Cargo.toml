@@ -101,7 +101,7 @@ heapless = "0.9.2"
 heck = "0.5"
 http = "1.1"
 http-body = "1.0"
-icu_segmenter = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 image = { version = "0.25.10", default-features = false }
 indexmap = "2.14"
 inventory = "0.3.19"
@@ -152,6 +152,8 @@ swash = "0.2.6"
 syn = { version = "2.0", default-features = false, features = ["proc-macro"] }
 taffy = { version = "=0.16.1", default-features = false }
 thiserror = "2.0.12"
+# `image` reads TIFF pictures with it.
+tiff = { version = "0.11.3", default-features = false }
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data"] }
 unicode-script = "0.5.7"
 unicode-segmentation = "1.10"

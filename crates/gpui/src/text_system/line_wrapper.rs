@@ -2,8 +2,14 @@ use crate::{
     FontId, FontRun, LineWrapperHandle, Pixels, SharedString, TextRun, TextSystem, WrappedLine, px,
 };
 use gpui_util::collections::FxHashMap;
+use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
 use smallvec::SmallVec;
-use std::{borrow::Cow, iter, ops::Range, sync::Arc};
+use std::{
+    borrow::Cow,
+    iter,
+    ops::Range,
+    sync::{Arc, LazyLock},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Determines whether to truncate text from the start or end.
@@ -898,8 +904,57 @@ impl LineWrapper {
 
     /// The byte offsets in `text` at which a line break is allowed.
     pub(crate) fn break_indices(text: &str) -> impl Iterator<Item = usize> {
-        icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default())
+        // Thai, Lao, Khmer and Burmese put no spaces between words, so finding the words takes a
+        // dictionary. It adds 1 MB to the program, too much for a page to download.
+        static SEGMENTER: LazyLock<LineSegmenterBorrowed<'static>> = LazyLock::new(|| {
+            if cfg!(target_family = "wasm") {
+                LineSegmenter::new_for_non_complex_scripts(Default::default())
+            } else {
+                LineSegmenter::new_dictionary(Default::default())
+            }
+        });
+        SEGMENTER
             .segment_str(text)
+            .filter(|&index| !Self::splits_syllable(text, index))
+    }
+
+    /// Whether a line break that the dictionary allows at `index` cuts a syllable, or a sign off
+    /// its word. The dictionary cuts a word that it doesn't know [after every letter][1], and most
+    /// words [before a sign][2] of repetition or abbreviation.
+    ///
+    /// [1]: https://github.com/unicode-org/icu4x/issues/8599
+    /// [2]: https://github.com/unicode-org/icu4x/issues/8582
+    fn splits_syllable(text: &str, index: usize) -> bool {
+        let (before, after) = text.split_at(index);
+        // The dictionary only breaks between letters of these languages.
+        if !before.ends_with(|letter| {
+            matches!(letter, '\u{e00}'..='\u{eff}' | '\u{1000}'..='\u{109f}'
+                | '\u{1780}'..='\u{17ff}' | '\u{a9e0}'..='\u{a9ff}' | '\u{aa60}'..='\u{aa7f}')
+        }) {
+            return false;
+        }
+        let before = before.graphemes(true).next_back().unwrap_or_default();
+        // A consonant always follows these vowels: one that is spoken before them, or, for the
+        // short a, the one that ends the syllable. A tone mark can stand between them.
+        if before.contains(|vowel| {
+            matches!(vowel, '\u{e40}'..='\u{e44}' | '\u{ec0}'..='\u{ec4}' | '\u{e31}' | '\u{eb1}')
+        }) {
+            return true;
+        }
+        let after = after.graphemes(true).next().unwrap_or_default();
+        // Signs that Unicode counts as letters of their own.
+        after.starts_with(|sign| {
+            matches!(sign, '\u{e2f}' | '\u{e30}' | '\u{e32}' | '\u{e46}' // Thai
+                | '\u{eaf}' | '\u{eb0}' | '\u{eb2}' | '\u{ebd}' | '\u{ec6}' // Lao
+                | '\u{17d7}' // Khmer
+                | '\u{102b}' | '\u{102c}' | '\u{1038}' // Burmese
+                // Shan, Karen and others
+                | '\u{1062}'..='\u{1064}' | '\u{1067}'..='\u{106d}' | '\u{1083}'
+                | '\u{1087}'..='\u{108c}' | '\u{108f}' | '\u{109a}'..='\u{109c}'
+                | '\u{a9e6}' | '\u{aa70}' | '\u{aa7b}' | '\u{aa7d}')
+        })
+        // A consonant that is silent or ends a syllable.
+        || after.contains(['\u{e4c}', '\u{ecc}', '\u{17cd}', '\u{1039}', '\u{103a}'])
     }
 
     #[inline(always)]
@@ -2125,6 +2180,126 @@ mod tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    /// These languages put no spaces between words.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn thai_lao_khmer_and_burmese_wrap_between_words() {
+        let mut wrapper = build_wrapper();
+        for words in [
+            &["สวัสดี", "ครับ", "ยินดี", "ต้อนรับ", "สู่", "ประเทศไทย"][..],
+            &["ສະບາຍດີ", "ຍິນດີ", "ຕ້ອນຮັບ", "ສູ່", "ປະເທດ", "ລາວ"],
+            &["មនុស្ស", "ទាំងអស់", "កើតមក", "មាន", "សេរីភាព"],
+            &["မြန်မာနိုင်ငံ", "မှ", "ကြိုဆို", "ပါ", "တယ်"],
+        ] {
+            let text = words.concat();
+            let ends = words.iter().scan(0, |end, word| {
+                *end += word.len();
+                Some(*end)
+            });
+            let ends = ends.collect::<Vec<_>>();
+            assert_eq!(
+                LineWrapper::break_indices(&text)
+                    .skip(1)
+                    .collect::<Vec<_>>(),
+                ends,
+                "{text}"
+            );
+
+            // One more letter would fit into the first row.
+            let row = words[..2].concat();
+            let width = wrapper.width_for_text(&row) + px(12.);
+            let rest = &text[row.len()..];
+            assert!(wrapper.width_for_text(&rest[..words[2].len()]) > px(12.));
+            let fragments = [LineFragment::text(&text)];
+            let first = wrapper
+                .wrap_line(&fragments, width, IndentAdjustment::NoIndent)
+                .next();
+            assert_eq!(first.map(|boundary| boundary.ix), Some(row.len()), "{text}");
+        }
+    }
+
+    /// The dictionary alone cuts each of these texts at more places.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn lines_do_not_break_inside_syllables() {
+        for rows in [
+            // Thai: Gambe, Breton, Mikmaq, Faroe, Altai, Manipur, Bangla, Qatar.
+            "กัมเบ",
+            "เบรตัน",
+            "มิ|กแมก",
+            "แฟโร",
+            "อัลไตใต้",
+            "มณี|ปุระ",
+            "บัง|กลา",
+            "กา|ตาร์",
+            // Others, the project (abbreviated), and so on.
+            "อื่นๆ",
+            "โครงการฯ",
+            // Lao: Faroe Islands, Dominican, Paraguay, Nigeria, pound, good (repeated), Bangkok
+            // (abbreviated).
+            "ຫມູ່ເກາະ|ແຟໂຣ",
+            "ໂດມິນິກັນ",
+            "ພາ|ຣາ|ກວຍ",
+            "ໄນ|ຈີ|ຣຽ",
+            "ພາວດ໌",
+            "ດີໆ",
+            "ກຸງເທບຯ",
+            // Khmer: large (repeated), Basque.
+            "ធំៗ",
+            "បាសខ៍",
+            // Burmese: Botswana, Facebook, Mexico.
+            "ဘော့|ဆွာ|နာ",
+            "ဖေ့စ်|ဘုတ်",
+            "မက္က|ဆီ|ကို",
+        ] {
+            let text = rows.replace('|', "");
+            let breaks = LineWrapper::break_indices(&text).collect::<Vec<_>>();
+            let actual = breaks.windows(2).map(|row| &text[row[0]..row[1]]);
+            assert_eq!(actual.collect::<Vec<_>>().join("|"), rows);
+        }
+
+        for (letter, signs) in [
+            ("ក", "\u{17d7}"),
+            (
+                "က",
+                "\u{102b}\u{1038}\u{1062}\u{1063}\u{1064}\u{1067}\u{1068}\u{1069}\u{106a}",
+            ),
+            (
+                "က",
+                "\u{106b}\u{106c}\u{106d}\u{1083}\u{1087}\u{1088}\u{1089}\u{108a}\u{108b}",
+            ),
+            (
+                "က",
+                "\u{108c}\u{108f}\u{109a}\u{109b}\u{109c}\u{a9e6}\u{aa70}\u{aa7b}\u{aa7d}",
+            ),
+            ("\u{a9e3}", "\u{1083}"),
+            ("\u{aa61}", "\u{1083}"),
+        ] {
+            for sign in signs.chars() {
+                let text = format!("{letter}{sign}{letter}");
+                let mut breaks = LineWrapper::break_indices(&text);
+                assert!(!breaks.any(|index| index == letter.len()), "{sign:?}");
+            }
+        }
+        for vowel in ('\u{e40}'..='\u{e44}').chain('\u{ec0}'..='\u{ec4}') {
+            let letter = if vowel < '\u{e80}' { "ก" } else { "ກ" };
+            let text = format!("{letter}{vowel}{letter}");
+            let mut breaks = LineWrapper::break_indices(&text);
+            assert!(!breaks.any(|index| index == 2 * letter.len()), "{vowel:?}");
+        }
+        // The short a, also with a tone mark.
+        for (syllable, consonant) in [("ฆั", "ฆ"), ("ฆั่", "ฆ"), ("ຣັ", "ຣ"), ("ຣັ່", "ຣ")]
+        {
+            let text = format!("{syllable}{consonant}");
+            let mut breaks = LineWrapper::break_indices(&text);
+            assert!(!breaks.any(|index| index == syllable.len()), "{text:?}");
+        }
+
+        // The abbreviation for "and so on" begins with such a sign.
+        let mut breaks = LineWrapper::break_indices("และ ฯลฯ");
+        assert!(breaks.any(|index| index == "และ ".len()));
     }
 
     #[test]

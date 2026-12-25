@@ -359,10 +359,10 @@ fn a_window_opens_no_smaller_than_its_minimum() {
     // Compositors leave the first size to the window, also when it is below the minimum.
     let window = open(size(px(1000.), px(300.)));
     send_toplevel_configure(&window, 0, 0, &[], 1);
-    assert_eq!(window.bounds().size, size(px(1020.), px(600.)));
+    assert_eq!(window.bounds().size, size(px(1000.), px(600.)));
     assert_eq!(
         window.window_bounds().get_bounds().size,
-        size(px(1020.), px(600.))
+        size(px(1000.), px(600.))
     );
 
     // The minimum also counts where the space is smaller.
@@ -374,7 +374,12 @@ fn a_window_opens_no_smaller_than_its_minimum() {
             height: 500,
         });
     send_toplevel_configure(&window, 0, 0, &[], 2);
-    assert_eq!(window.bounds().size, size(px(620.), px(720.)));
+    assert_eq!(window.bounds().size, size(px(620.), px(700.)));
+
+    // A window that has exactly its minimum size keeps it.
+    let window = open(size(px(800.), px(600.)));
+    send_toplevel_configure(&window, 0, 0, &[], 3);
+    assert_eq!(window.bounds().size, size(px(800.), px(600.)));
 }
 
 fn send_toplevel_configure(
