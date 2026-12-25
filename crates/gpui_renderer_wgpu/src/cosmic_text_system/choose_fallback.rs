@@ -17,7 +17,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 /// Parts of a word of at least this many bytes get their fallback font before they are shaped.
 /// Shorter ones gain nothing from it.
-pub(super) const LONG_PART: usize = 64;
+const LONG_PART: usize = 64;
 
 impl CosmicTextSystemState {
     /// Gives the letters of long words that the font of the text lacks the font that cosmic-text
@@ -201,13 +201,27 @@ fn first_font(font_system: &mut FontSystem, attrs: &Attrs<'_>) -> Option<cosmic_
 }
 
 /// Whether `text` has a part of at least `LONG_PART` bytes without an ASCII character.
-fn has_long_part(text: &str) -> bool {
+pub(super) fn has_long_part(text: &str) -> bool {
     let mut len = 0;
     text.len() >= LONG_PART
         && text.bytes().any(|byte| {
             len = if byte.is_ascii() { 0 } else { len + 1 };
             len == LONG_PART
         })
+}
+
+/// Whether `offset` is within a word that [`CosmicTextSystemState::choose_fallback_fonts`] chooses a
+/// font for, so that the parts around it can't be shaped apart.
+pub(super) fn is_in_long_word(text: &str, offset: usize) -> bool {
+    let (before, after) = text.split_at(offset);
+    if after.is_empty() || before.ends_with(ends_word) || after.starts_with(ends_word) {
+        return false;
+    }
+    let start = before.rfind(ends_word).map_or(0, |start| {
+        start + before[start..].chars().next().map_or(0, char::len_utf8)
+    });
+    let end = after.find(ends_word).map_or(text.len(), |end| offset + end);
+    has_long_part(&text[start..end])
 }
 
 /// Whether a word ends at `ch`, since a line can break there.

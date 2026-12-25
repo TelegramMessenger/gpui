@@ -9,7 +9,7 @@ use std::{cmp::Reverse, ops::Range, slice};
 
 use super::{
     CosmicTextSystemState,
-    choose_fallback::LONG_PART,
+    choose_fallback::{has_long_part, is_in_long_word},
     has_several_scripts, shaped_levels,
     simple_line::{
         FontGlyphs, FontWords, FontsOfText, PreviousPart, SimpleWord, is_simple, punctuation_around,
@@ -45,6 +45,8 @@ struct TextFonts<'a> {
     next_runs: slice::Iter<'a, FontRun>,
     run_end: usize,
     previous: Option<PreviousPart>,
+    /// Whether `choose_fallback_fonts` looks at words of the line.
+    has_long_words: bool,
 }
 
 impl CosmicTextSystemState {
@@ -69,6 +71,14 @@ impl CosmicTextSystemState {
         } else {
             (vec![Level::ltr(); text.len()], false)
         };
+        // The fallback font of a long word is chosen for all of it, though a line can break within
+        // it, its direction can change, and a no-break space at its end is shaped apart.
+        let has_long_words = has_long_part(text);
+        if has_long_words
+            && (text.contains('\u{a0}') || levels.iter().any(|&level| level != levels[0]))
+        {
+            return None;
+        }
         let of_words = FontsOfText::new(font_runs);
         let mut text_fonts = TextFonts {
             of_pairs: of_words.clone(),
@@ -76,6 +86,7 @@ impl CosmicTextSystemState {
             next_runs: font_runs.iter(),
             run_end: 0,
             previous: None,
+            has_long_words,
         };
         // The glyphs of each word from left to right, and the words in reading order.
         let mut glyphs: Vec<PlacedGlyph> = Vec::with_capacity(text.len());
@@ -178,6 +189,9 @@ impl CosmicTextSystemState {
         let mut start = span.start;
         for (end, _) in linebreaks(&text[span.clone()]) {
             let end = span.start + end;
+            if text_fonts.has_long_words && is_in_long_word(text, end) {
+                return None;
+            }
             if end < span.end
                 && let Some(pair) = punctuation_around(text, end)
             {
@@ -284,7 +298,7 @@ impl CosmicTextSystemState {
         level: Level,
     ) -> Option<FontGlyphs> {
         let len = word.len();
-        if has_several_scripts(word) || (len >= LONG_PART && !self.covers(word, font_id)) {
+        if has_several_scripts(word) {
             return None;
         }
         let shape = |state: &mut Self, attrs_list: &AttrsList| ShapeSpan {
@@ -292,7 +306,13 @@ impl CosmicTextSystemState {
             words: vec![state.shape_with_attributes(word, attrs_list, level)],
             decoration_spans: Vec::new(),
         };
-        let mut attrs_list = self.text_attributes(word, &[FontRun { len, font_id }]);
+        let font_runs = [FontRun { len, font_id }];
+        let mut attrs_list = self.text_attributes(word, &font_runs);
+        let promoted_faces = self.promoted_system_faces.len();
+        self.choose_fallback_fonts(word, &font_runs, &mut attrs_list);
+        if self.promoted_system_faces.len() != promoted_faces {
+            return None;
+        }
         let mut span = shape(self, &attrs_list);
         let spans = slice::from_ref(&span);
         if self.promote_missing_system_fallbacks(word, len, &attrs_list, spans) {
@@ -457,6 +477,21 @@ mod tests {
     }
 
     #[test]
+    fn long_words_have_the_layout_of_cosmic_text() {
+        let text_system = text_system(&[PLEX, PLEX_SEMIBOLD, HEBREW, TOFU]);
+        let plex = font("IBM Plex Sans");
+        for word in ["ש", "ก", "ภาษาไทย", "น้ำ"] {
+            let word = word.repeat(40);
+            for text in [&word, &format!("{word} {word}!")] {
+                for font in [&plex, &plex.clone().bold()] {
+                    let is_simple = check(&text_system, text, 14.0, &[(font, text.len())]);
+                    assert!(is_simple, "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn words_that_are_read_from_right_to_left_are_placed_from_the_right() {
         let text_system = text_system(&[PLEX, HEBREW]);
         let plex = font("IBM Plex Sans");
@@ -595,7 +630,8 @@ mod tests {
             "ܫܠܡܐ",
             "a \u{301}",
             "שלוםسلام",
-            &"ש".repeat(40),
+            // The fallback font is chosen for both parts together.
+            &format!("{0}?{0}", "ש".repeat(40)),
         ] {
             assert!(
                 !check(&text_system, text, 14.0, &[(&plex, text.len())]),
