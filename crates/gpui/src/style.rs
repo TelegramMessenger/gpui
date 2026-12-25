@@ -1334,57 +1334,23 @@ impl From<AlignContent> for taffy::style::AlignContent {
     }
 }
 
-impl From<Display> for taffy::style::Display {
-    fn from(value: Display) -> Self {
-        match value {
-            Display::Block => Self::Block,
-            Display::Flex => Self::Flex,
-            Display::Grid => Self::Grid,
-            Display::None => Self::None,
+macro_rules! into_taffy_style {
+    ($name:ident, $($variant:ident),+) => {
+        impl From<$name> for taffy::style::$name {
+            fn from(value: $name) -> Self {
+                match value {
+                    $($name::$variant => Self::$variant,)+
+                }
+            }
         }
-    }
+    };
 }
 
-impl From<FlexWrap> for taffy::style::FlexWrap {
-    fn from(value: FlexWrap) -> Self {
-        match value {
-            FlexWrap::NoWrap => Self::NoWrap,
-            FlexWrap::Wrap => Self::Wrap,
-            FlexWrap::WrapReverse => Self::WrapReverse,
-        }
-    }
-}
-
-impl From<FlexDirection> for taffy::style::FlexDirection {
-    fn from(value: FlexDirection) -> Self {
-        match value {
-            FlexDirection::Row => Self::Row,
-            FlexDirection::Column => Self::Column,
-            FlexDirection::RowReverse => Self::RowReverse,
-            FlexDirection::ColumnReverse => Self::ColumnReverse,
-        }
-    }
-}
-
-impl From<Overflow> for taffy::style::Overflow {
-    fn from(value: Overflow) -> Self {
-        match value {
-            Overflow::Visible => Self::Visible,
-            Overflow::Clip => Self::Clip,
-            Overflow::Hidden => Self::Hidden,
-            Overflow::Scroll => Self::Scroll,
-        }
-    }
-}
-
-impl From<Position> for taffy::style::Position {
-    fn from(value: Position) -> Self {
-        match value {
-            Position::Relative => Self::Relative,
-            Position::Absolute => Self::Absolute,
-        }
-    }
-}
+into_taffy_style!(Display, Block, Flex, Grid, None);
+into_taffy_style!(FlexWrap, NoWrap, Wrap, WrapReverse);
+into_taffy_style!(FlexDirection, Row, Column, RowReverse, ColumnReverse);
+into_taffy_style!(Overflow, Visible, Clip, Hidden, Scroll);
+into_taffy_style!(Position, Relative, Absolute);
 
 #[cfg(test)]
 mod tests {
