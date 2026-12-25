@@ -939,7 +939,7 @@ impl WindowsWindowInner {
             button,
             position,
             modifiers: current_modifiers(),
-            click_count: self.state.click_state.count(button).get(),
+            click_count: self.state.click_state.clicks.borrow().release_count(button),
         }));
         self.state.callbacks.input.set(Some(func));
         Some(result)

@@ -249,6 +249,8 @@ pub use input::{ElementInputHandler, EntityInputHandler};
 pub use inspector::InspectorElementId;
 #[cfg(any(feature = "inspector", debug_assertions))]
 pub use inspector::{Inspector, InspectorElementPath, InspectorRenderer, inspector_reflection};
+#[doc(hidden)]
+pub use interactive::ClickCounter;
 #[expect(deprecated)]
 pub use interactive::ScrollWheelEvent;
 pub use interactive::{

@@ -45,8 +45,8 @@ use gpui::{
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{
-    BackgroundExecutor, FileDropEvent, Modifiers, MouseButton, Pixels, PlatformInput, Point,
-    TouchPhase, WindowId, px,
+    BackgroundExecutor, ClickCounter, FileDropEvent, Modifiers, MouseButton, Pixels, PlatformInput,
+    Point, TouchPhase, WindowId, px,
 };
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -1546,20 +1546,16 @@ pub(super) fn reveal_path_internal(
 #[cfg(any(feature = "wayland", feature = "x11"))]
 #[derive(Default)]
 pub(super) struct ClickState {
-    last_press: Option<MousePress>,
-    current_count: usize,
-    /// The count of the last press of each button, for its release. Another button can be
-    /// pressed before then.
-    press_counts: gpui_util::collections::FxHashMap<MouseButton, usize>,
+    clicks: ClickCounter<MousePress>,
     /// How long a second press can follow the first and how far from it, where the desktop says.
     interval: Option<Duration>,
     distance: Option<Pixels>,
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
+#[derive(Default)]
 struct MousePress {
     window: WindowId,
-    button: MouseButton,
     position: Point<Pixels>,
     time: u32,
 }
@@ -1580,36 +1576,23 @@ impl ClickState {
         position: Point<Pixels>,
         time: u32,
     ) -> usize {
-        if self.last_press.as_ref().is_some_and(|last| {
-            let elapsed = Duration::from_millis(time.wrapping_sub(last.time).into());
-            last.window == window
-                && last.button == button
-                && elapsed < self.interval.unwrap_or(DOUBLE_CLICK_INTERVAL)
-                && is_within_distance(
-                    last.position,
-                    position,
-                    self.distance.unwrap_or(DOUBLE_CLICK_DISTANCE),
-                )
-        }) {
-            self.current_count += 1;
-        } else {
-            self.current_count = 1;
-        }
-        self.last_press = Some(MousePress {
+        let interval = self.interval.unwrap_or(DOUBLE_CLICK_INTERVAL);
+        let distance = self.distance.unwrap_or(DOUBLE_CLICK_DISTANCE);
+        let press = MousePress {
             window,
-            button,
             position,
             time,
-        });
-        self.press_counts.insert(button, self.current_count);
-        self.current_count
+        };
+        self.clicks.press(button, press, |last| {
+            let elapsed = Duration::from_millis(time.wrapping_sub(last.time).into());
+            last.window == window
+                && elapsed < interval
+                && is_within_distance(last.position, position, distance)
+        })
     }
 
     pub(super) fn release_count(&self, button: MouseButton) -> usize {
-        self.press_counts
-            .get(&button)
-            .copied()
-            .unwrap_or(self.current_count)
+        self.clicks.release_count(button)
     }
 }
 

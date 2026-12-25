@@ -1,6 +1,6 @@
 use gpui::{
-    Bounds, CursorStyle, Modifiers, MouseButton, Pixels, Point, ScrollDelta, TouchId, point, px,
-    size,
+    Bounds, ClickCounter, CursorStyle, Modifiers, MouseButton, Pixels, Point, ScrollDelta, TouchId,
+    point, px, size,
 };
 use gpui_util::collections::FxHashMap;
 use unicode_script::{Script, UnicodeScript};
@@ -309,27 +309,8 @@ pub(crate) fn ime_mirror_bounds(caret: Bounds<Pixels>, canvas: Bounds<Pixels>) -
     )
 }
 
-pub(crate) struct ClickState {
-    last_button: MouseButton,
-    last_position: Point<Pixels>,
-    last_time: f64,
-    current_count: usize,
-    /// The count of the last press of each button, for its release. Another button can be
-    /// pressed before then.
-    press_counts: FxHashMap<MouseButton, usize>,
-}
-
-impl Default for ClickState {
-    fn default() -> Self {
-        Self {
-            last_button: MouseButton::Left,
-            last_position: Point::default(),
-            last_time: 0.0,
-            current_count: 0,
-            press_counts: FxHashMap::default(),
-        }
-    }
-}
+#[derive(Default)]
+pub(crate) struct ClickState(ClickCounter<(Point<Pixels>, f64)>);
 
 impl ClickState {
     pub(crate) fn register_click(
@@ -338,32 +319,17 @@ impl ClickState {
         position: Point<Pixels>,
         time: f64,
     ) -> usize {
-        let distance = ((f32::from(position.x) - f32::from(self.last_position.x)).powi(2)
-            + (f32::from(position.y) - f32::from(self.last_position.y)).powi(2))
-        .sqrt();
-
-        if self.current_count > 0
-            && button == self.last_button
-            && (0.0..400.0).contains(&(time - self.last_time))
-            && distance < 5.0
-        {
-            self.current_count += 1;
-        } else {
-            self.current_count = 1;
-        }
-
-        self.last_button = button;
-        self.last_position = position;
-        self.last_time = time;
-        self.press_counts.insert(button, self.current_count);
-        self.current_count
+        self.0
+            .press(button, (position, time), |&(last_position, last_time)| {
+                let distance = ((f32::from(position.x) - f32::from(last_position.x)).powi(2)
+                    + (f32::from(position.y) - f32::from(last_position.y)).powi(2))
+                .sqrt();
+                (0.0..400.0).contains(&(time - last_time)) && distance < 5.0
+            })
     }
 
     pub(crate) fn release_count(&self, button: MouseButton) -> usize {
-        self.press_counts
-            .get(&button)
-            .copied()
-            .unwrap_or(self.current_count)
+        self.0.release_count(button)
     }
 }
 

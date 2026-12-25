@@ -4,6 +4,9 @@ use crate::{
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
 
+mod click_counter;
+pub use click_counter::ClickCounter;
+
 /// An event from a platform input source.
 pub trait InputEvent: Sealed + 'static {
     /// Convert this event into the platform input enum.

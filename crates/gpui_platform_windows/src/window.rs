@@ -2206,14 +2206,11 @@ impl CaptionButtonPress {
 
 #[derive(Debug, Clone)]
 struct ClickState {
-    button: Cell<MouseButton>,
-    /// When Windows received the press, in milliseconds since it started.
-    last_click: Cell<u32>,
-    last_position: Cell<Point<DevicePixels>>,
+    /// Each press keeps when Windows received it, in milliseconds since it started, and where.
+    clicks: RefCell<ClickCounter<(u32, Point<DevicePixels>)>>,
     double_click_spatial_tolerance_width: Cell<i32>,
     double_click_spatial_tolerance_height: Cell<i32>,
     double_click_interval: Cell<Duration>,
-    counts: [Cell<usize>; 5],
 }
 
 impl ClickState {
@@ -2223,41 +2220,20 @@ impl ClickState {
         let double_click_interval = Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
 
         ClickState {
-            button: Cell::new(MouseButton::Left),
-            last_click: Cell::new(0),
-            last_position: Cell::new(Point::default()),
+            clicks: RefCell::default(),
             double_click_spatial_tolerance_width: Cell::new(double_click_spatial_tolerance_width),
             double_click_spatial_tolerance_height: Cell::new(double_click_spatial_tolerance_height),
             double_click_interval: Cell::new(double_click_interval),
-            counts: Default::default(),
         }
-    }
-
-    // Another button can start a new click sequence before this one is released.
-    fn count(&self, button: MouseButton) -> &Cell<usize> {
-        &self.counts[match button {
-            MouseButton::Left => 0,
-            MouseButton::Right => 1,
-            MouseButton::Middle => 2,
-            MouseButton::Navigate(NavigationDirection::Back) => 3,
-            MouseButton::Navigate(NavigationDirection::Forward) => 4,
-        }]
     }
 
     /// Counts a press that Windows received at `time`, the time of its message. A slow frame can
     /// delay handling it.
     fn update(&self, button: MouseButton, new_position: Point<DevicePixels>, time: u32) -> usize {
-        let count = self.count(button);
-        if self.button.get() == button && self.is_double_click(new_position, time) {
-            count.update(|it| it + 1);
-        } else {
-            count.set(1);
-        }
-        self.last_click.set(time);
-        self.last_position.set(new_position);
-        self.button.set(button);
-
-        count.get()
+        let press = (time, new_position);
+        self.clicks.borrow_mut().press(button, press, |&last| {
+            self.is_double_click(last, new_position, time)
+        })
     }
 
     fn system_update(&self, wparam: usize) {
@@ -2279,14 +2255,19 @@ impl ClickState {
     }
 
     #[inline]
-    fn is_double_click(&self, new_position: Point<DevicePixels>, time: u32) -> bool {
+    fn is_double_click(
+        &self,
+        (last_time, last_position): (u32, Point<DevicePixels>),
+        new_position: Point<DevicePixels>,
+        time: u32,
+    ) -> bool {
         // SM_CXDOUBLECLK and SM_CYDOUBLECLK give the full size of a rectangle centered
         // on the first click. As in Win32 RECT, the right and bottom edges are excluded.
         let inside = |offset: i32, size: i32| (0..size).contains(&(offset + size / 2));
-        let offset = new_position - self.last_position.get();
+        let offset = new_position - last_position;
 
         // The clock starts again at zero every 49.7 days.
-        let elapsed = Duration::from_millis(time.wrapping_sub(self.last_click.get()).into());
+        let elapsed = Duration::from_millis(time.wrapping_sub(last_time).into());
 
         elapsed < self.double_click_interval.get()
             && inside(offset.x.0, self.double_click_spatial_tolerance_width.get())
@@ -5442,7 +5423,8 @@ pub(crate) mod tests {
                 assert!(found.as_bool());
                 DispatchMessageW(&message);
             }
-            (inner.state.click_state.last_click.get(), message.time)
+            let last = inner.state.click_state.clicks.borrow().last;
+            (last.map(|(_, press)| press.0), Some(message.time))
         })?;
         assert_eq!(counted, made);
         Ok(())
