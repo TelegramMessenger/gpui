@@ -528,43 +528,45 @@ impl Modifiers {
         Default::default()
     }
 
+    fn platform_key() -> Self {
+        Self {
+            platform: true,
+            ..Self::default()
+        }
+    }
+
+    fn combine(self, other: Self, op: impl Fn(bool, bool) -> bool) -> Self {
+        Self {
+            control: op(self.control, other.control),
+            alt: op(self.alt, other.alt),
+            shift: op(self.shift, other.shift),
+            platform: op(self.platform, other.platform),
+            function: op(self.function, other.function),
+        }
+    }
+
     /// Returns [`Modifiers`] with just the command key.
     pub fn command() -> Modifiers {
-        Modifiers {
-            platform: true,
-            ..Default::default()
-        }
+        Self::platform_key()
     }
 
     /// Returns [`Modifiers`] with just the secondary key pressed.
     pub fn secondary_key(cx: &crate::App) -> Modifiers {
         if cx.platform_info().is_mac() {
-            Modifiers {
-                platform: true,
-                ..Default::default()
-            }
+            Self::platform_key()
         } else {
-            Modifiers {
-                control: true,
-                ..Default::default()
-            }
+            Self::control()
         }
     }
 
     /// Returns [`Modifiers`] with just the windows key.
     pub fn windows() -> Modifiers {
-        Modifiers {
-            platform: true,
-            ..Default::default()
-        }
+        Self::platform_key()
     }
 
     /// Returns [`Modifiers`] with just the super key.
     pub fn super_key() -> Modifiers {
-        Modifiers {
-            platform: true,
-            ..Default::default()
-        }
+        Self::platform_key()
     }
 
     /// Returns [`Modifiers`] with just control.
@@ -601,20 +603,12 @@ impl Modifiers {
 
     /// Returns [`Modifiers`] with command + shift.
     pub fn command_shift() -> Modifiers {
-        Modifiers {
-            shift: true,
-            platform: true,
-            ..Default::default()
-        }
+        Self::command() | Self::shift()
     }
 
     /// Returns [`Modifiers`] with command + shift.
     pub fn control_shift() -> Modifiers {
-        Modifiers {
-            shift: true,
-            control: true,
-            ..Default::default()
-        }
+        Self::control() | Self::shift()
     }
 
     /// Checks if this [`Modifiers`] is a subset of another [`Modifiers`].
@@ -634,11 +628,7 @@ impl std::ops::BitOr for Modifiers {
 
 impl std::ops::BitOrAssign for Modifiers {
     fn bitor_assign(&mut self, other: Self) {
-        self.control |= other.control;
-        self.alt |= other.alt;
-        self.shift |= other.shift;
-        self.platform |= other.platform;
-        self.function |= other.function;
+        *self = self.combine(other, std::ops::BitOr::bitor);
     }
 }
 
@@ -652,11 +642,7 @@ impl std::ops::BitXor for Modifiers {
 
 impl std::ops::BitXorAssign for Modifiers {
     fn bitxor_assign(&mut self, other: Self) {
-        self.control ^= other.control;
-        self.alt ^= other.alt;
-        self.shift ^= other.shift;
-        self.platform ^= other.platform;
-        self.function ^= other.function;
+        *self = self.combine(other, std::ops::BitXor::bitxor);
     }
 }
 
@@ -670,11 +656,7 @@ impl std::ops::BitAnd for Modifiers {
 
 impl std::ops::BitAndAssign for Modifiers {
     fn bitand_assign(&mut self, other: Self) {
-        self.control &= other.control;
-        self.alt &= other.alt;
-        self.shift &= other.shift;
-        self.platform &= other.platform;
-        self.function &= other.function;
+        *self = self.combine(other, std::ops::BitAnd::bitand);
     }
 }
 
