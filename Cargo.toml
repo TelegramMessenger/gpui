@@ -94,6 +94,7 @@ flume = { version = "0.12", default-features = false, features = ["async"] }
 foreign-types = "0.5"
 futures = "0.3.34"
 futures-concurrency = "7.7.1"
+gif = "0.14.2"
 hashbrown = { version = "0.17.2", default-features = false }
 hashlink = "0.12.2"
 hdrhistogram = { version = "7", default-features = false }
@@ -103,6 +104,7 @@ http = "1.1"
 http-body = "1.0"
 icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 image = { version = "0.25.10", default-features = false }
+image-webp = "0.2.5"
 indexmap = "2.14"
 inventory = "0.3.19"
 itertools = "0.14.0"

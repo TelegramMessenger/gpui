@@ -1,16 +1,23 @@
 use crate::{
     AnyElement, AnyImageCache, App, AvailableSpace, Bounds, DefiniteLength, Element, ElementId,
     Entity, GlobalElementId, Hitbox, ImageCache, ImageId, ImageSource, InspectorElementId,
-    InteractiveElement, Interactivity, LayoutId, Length, ObjectFit, Pixels, Stateful,
+    InteractiveElement, Interactivity, LayoutId, Length, ObjectFit, Pixels, RenderImage, Stateful,
     StatefulInteractiveElement, Style, StyleRefinement, Styled, Task, Window,
+    assets::AnimationPlayer,
     element::ElementBox,
     elements::animation::{NextFrame, render_at},
     px, size,
 };
+use futures::{
+    FutureExt as _,
+    future::{OptionFuture, Shared},
+};
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
+use parking_lot::Mutex;
 use std::{
     ops::{Deref, DerefMut},
+    sync::Arc,
     time::Duration,
 };
 
@@ -164,11 +171,120 @@ struct ImgState {
     started_loading: Option<(Instant, Option<Task<()>>)>,
     /// The re-render that shows the next frame, and when it is due.
     next_frame: Option<(Instant, Task<()>)>,
+    /// Set for an animation that isn't kept decoded.
+    playback: Option<Playback>,
+}
+
+impl ImgState {
+    /// How long the current frame of `data` is shown.
+    fn frame_duration(&self, data: &RenderImage) -> Duration {
+        match self.decoded_frame() {
+            Some(frame) => frame.frame_duration(0),
+            None => data.frame_duration(self.frame_index),
+        }
+    }
+
+    /// The frame to show instead of the one that the image keeps.
+    fn decoded_frame(&self) -> Option<&Arc<RenderImage>> {
+        self.playback.as_ref()?.shown.as_ref()
+    }
+
+    /// Moves on to the next frame. Returns `false` if it isn't decoded yet or there is none.
+    fn show_next_frame(&mut self, frame_count: usize) -> bool {
+        let was_last = match &mut self.playback {
+            None => self.frame_index + 1 >= frame_count,
+            Some(playback) => {
+                let next = playback.next.clone();
+                let Some(next) = next.and_then(|next| next.now_or_never()) else {
+                    return false;
+                };
+                playback.next = None;
+                // The other frames can all be damaged, which leaves a still image.
+                if next.is_none() && (self.remaining_repeats == Some(0) || self.frame_index == 0) {
+                    playback.player = None;
+                    return false;
+                }
+                let old = std::mem::replace(&mut playback.shown, next);
+                if let Some(old) = old
+                    && let Ok(mut old) = Arc::try_unwrap(old)
+                {
+                    playback.spare_buffer = Some(old.take_first_frame_pixels());
+                }
+                playback.shown.is_none()
+            }
+        };
+        if was_last {
+            self.frame_index = 0;
+            if let Some(left) = &mut self.remaining_repeats {
+                *left -= 1;
+            }
+        } else {
+            self.frame_index += 1;
+        }
+        true
+    }
+
+    /// Whether the current frame stays on screen.
+    fn is_finished(&self, frame_count: usize) -> bool {
+        match &self.playback {
+            None => self.remaining_repeats == Some(0) && self.frame_index == frame_count - 1,
+            Some(playback) => playback.player.is_none(),
+        }
+    }
+
+    /// Completes as soon as the next frame can be shown.
+    fn next_frame_ready(&mut self, cx: &App) -> impl Future<Output = ()> + use<> {
+        let playback = self.playback.as_mut();
+        OptionFuture::from(playback.and_then(|playback| playback.decode_next(cx))).map(drop)
+    }
+}
+
+/// Decodes the frames of a long animation in the background, one ahead of the one on screen.
+struct Playback {
+    /// `None` once the last frame stays on screen.
+    player: Option<Arc<Mutex<Box<dyn AnimationPlayer>>>>,
+    /// The frame on screen as an image of its own. `None` for the first frame.
+    shown: Option<Arc<RenderImage>>,
+    next: Option<DecodedFrame>,
+    spare_buffer: Option<Vec<u8>>,
+}
+
+/// Completes with `None` when the first frame comes next.
+type DecodedFrame = Shared<Task<Option<Arc<RenderImage>>>>;
+
+impl Playback {
+    fn new(player: Box<dyn AnimationPlayer>) -> Self {
+        Self {
+            player: Some(Arc::new(Mutex::new(player))),
+            shown: None,
+            next: None,
+            spare_buffer: None,
+        }
+    }
+
+    /// Starts to decode the next frame, unless it was started before.
+    fn decode_next(&mut self, cx: &App) -> Option<DecodedFrame> {
+        let player = self.player.as_ref()?;
+        if self.next.is_none() {
+            let player = player.clone();
+            let output = self.spare_buffer.take().unwrap_or_default();
+            self.next = Some(
+                cx.spawn_animation_decode(async move {
+                    let frame = player.lock().next_frame(output)?;
+                    Some(Arc::new(RenderImage::from_frames([frame])))
+                })
+                .shared(),
+            );
+        }
+        Some(self.next.as_ref()?.clone())
+    }
 }
 
 /// The image layout state between frames
 pub struct ImgLayoutState {
     frame_index: usize,
+    /// The frame to paint, and the animation that it was decoded from.
+    decoded_frame: Option<(ImageId, Arc<RenderImage>)>,
     next_frame: NextFrame,
     pending_next_frame: Option<(Instant, Task<()>)>,
     replacement: Option<AnyElement>,
@@ -333,6 +449,7 @@ impl Element for Img {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut layout_state = ImgLayoutState {
             frame_index: 0,
+            decoded_frame: None,
             next_frame: NextFrame::Done,
             pending_next_frame: None,
             replacement: None,
@@ -362,6 +479,7 @@ impl Element for Img {
                                     state.remaining_repeats = data.repeat_count;
                                     state.last_frame_time = None;
                                     state.next_frame = None;
+                                    state.playback = data.play().map(Playback::new);
                                 }
                                 if frame_count > 1 && !cx.reduce_motion() {
                                     if window.is_window_active() {
@@ -369,22 +487,15 @@ impl Element for Img {
                                         if let Some(last_frame_time) = state.last_frame_time {
                                             let elapsed = current_time
                                                 .saturating_duration_since(last_frame_time);
-                                            let frame_duration =
-                                                data.frame_duration(state.frame_index);
+                                            let frame_duration = state.frame_duration(&data);
 
-                                            if elapsed >= frame_duration {
-                                                state.frame_index =
-                                                    (state.frame_index + 1) % frame_count;
-                                                if state.frame_index == 0
-                                                    && let Some(left) = &mut state.remaining_repeats
-                                                {
-                                                    *left -= 1;
-                                                }
+                                            if elapsed >= frame_duration
+                                                && state.show_next_frame(frame_count)
+                                            {
                                                 // Carry a late redraw into the next frame, but
                                                 // don't replay the time lost in a stall.
                                                 let late = elapsed - frame_duration;
-                                                let next_duration =
-                                                    data.frame_duration(state.frame_index);
+                                                let next_duration = state.frame_duration(&data);
                                                 state.last_frame_time =
                                                     Some(if late < next_duration {
                                                         current_time - late
@@ -401,14 +512,19 @@ impl Element for Img {
                                 } else {
                                     state.last_frame_time = None;
                                 }
-                                if state.remaining_repeats == Some(0)
-                                    && state.frame_index == frame_count - 1
-                                {
+                                if state.is_finished(frame_count) {
                                     state.last_frame_time = None;
                                 }
                                 state.started_loading = None;
                                 frame_index = state.frame_index;
+                                if let Some(frame) = state.decoded_frame() {
+                                    layout_state.decoded_frame = Some((data.id, frame.clone()));
+                                }
                             }
+                            let (data, frame_index) = match &layout_state.decoded_frame {
+                                Some((_, frame)) => (frame.clone(), 0),
+                                None => (data, frame_index),
+                            };
 
                             let image_size = data.render_size(frame_index);
                             let image_ratio = image_size.width / image_size.height;
@@ -666,7 +782,8 @@ impl Element for Img {
                             global_id,
                             |state, window| {
                                 if let Some(state) = state {
-                                    render_at(&mut pending_next_frame, due, window, cx);
+                                    let ready = state.next_frame_ready(cx);
+                                    render_at(&mut pending_next_frame, due, ready, window, cx);
                                     state.next_frame = pending_next_frame;
                                 }
                             },
@@ -705,7 +822,10 @@ impl Element for Img {
                 if let Some(Ok(data)) = self.source.use_data(cache, window, cx)
                     && let Some(last_frame) = data.frame_count().checked_sub(1)
                 {
-                    let frame_index = layout_state.frame_index.min(last_frame);
+                    let (data, frame_index) = match layout_state.decoded_frame.take() {
+                        Some((image_id, frame)) if image_id == data.id => (frame, 0),
+                        _ => (data, layout_state.frame_index.min(last_frame)),
+                    };
                     let new_bounds = self
                         .style
                         .object_fit
@@ -965,12 +1085,16 @@ fn fit_within(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RenderImage;
     use crate::{
-        AppContext as _, Context, Corners, DevicePixels, IntoElement, ParentElement as _, Render,
-        Size, TestAppContext, canvas, div, point, px, relative, size,
+        AppContext as _, Context, Corners, DevicePixels, ImageFrame, IntoElement,
+        ParentElement as _, Render, Size, TestAppContext, VisualTestContext,
+        assets::EncodedAnimation, canvas, div, point, px, relative, size,
     };
-    use std::sync::Arc;
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     const TEST_IMG_ID: &str = "test-img";
 
@@ -3404,6 +3528,238 @@ mod tests {
         window.run_frame();
         window.run_until_parked();
         assert_eq!(renders.get(), 1);
+    }
+
+    /// An animation of single pixels that aren't kept decoded. Each is as blue as its index.
+    struct LongAnimation {
+        first: ImageFrame,
+        delays: Vec<Duration>,
+        decodable: usize,
+        decodes: Arc<AtomicUsize>,
+    }
+
+    struct LongAnimationPlayer {
+        index: usize,
+        delays: Vec<Duration>,
+        decodable: usize,
+        decodes: Arc<AtomicUsize>,
+    }
+
+    impl EncodedAnimation for LongAnimation {
+        fn delays(&self) -> &[Duration] {
+            &self.delays
+        }
+
+        fn frame(&self, index: usize) -> Option<&ImageFrame> {
+            assert_eq!(index, 0, "a later frame would be kept");
+            Some(&self.first)
+        }
+
+        fn play(&self) -> Box<dyn AnimationPlayer> {
+            Box::new(LongAnimationPlayer {
+                index: 0,
+                delays: self.delays.clone(),
+                decodable: self.decodable,
+                decodes: self.decodes.clone(),
+            })
+        }
+    }
+
+    impl AnimationPlayer for LongAnimationPlayer {
+        fn next_frame(&mut self, _output: Vec<u8>) -> Option<ImageFrame> {
+            self.decodes.fetch_add(1, Ordering::SeqCst);
+            self.index = (self.index + 1) % self.decodable;
+            (self.index > 0).then(|| pixel_frame(self.index, self.delays[self.index]))
+        }
+    }
+
+    fn pixel_frame(index: usize, delay: Duration) -> ImageFrame {
+        ImageFrame::from_bgra(1, 1, vec![index as u8, 0, 0, 255], delay).expect("frame")
+    }
+
+    struct LongAnimationView {
+        image: Arc<RenderImage>,
+        left: Pixels,
+        shown: Rc<RefCell<Option<Arc<RenderImage>>>>,
+    }
+
+    impl Render for LongAnimationView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let image = img(self.image.clone())
+                .id(TEST_IMG_ID)
+                .absolute()
+                .left(self.left)
+                .size(px(10.));
+            let shown = self.shown.clone();
+            let record_shown_frame = canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    window.with_global_id(TEST_IMG_ID.into(), |id, window| {
+                        window.with_element_state::<ImgState, _>(id, |state, _| {
+                            let state = state.expect("img state should be initialized");
+                            shown.replace(state.decoded_frame().cloned());
+                            ((), state)
+                        });
+                    });
+                },
+            );
+            div()
+                .child(div().size(px(20.)).overflow_hidden().child(image))
+                .child(record_shown_frame)
+        }
+    }
+
+    /// A window with a long animation that shows each frame for [`Self::DELAY`].
+    struct LongAnimationWindow {
+        view: Entity<LongAnimationView>,
+        window: VisualTestContext,
+        decodes: Arc<AtomicUsize>,
+    }
+
+    impl LongAnimationWindow {
+        const DELAY: Duration = Duration::from_millis(100);
+
+        /// Only the first `decodable` of the `frame_count` frames aren't damaged.
+        fn new(
+            frame_count: usize,
+            decodable: usize,
+            repeat_count: Option<u32>,
+            left: Pixels,
+            cx: &mut TestAppContext,
+        ) -> Self {
+            let decodes = Arc::new(AtomicUsize::new(0));
+            let animation = LongAnimation {
+                first: pixel_frame(0, Self::DELAY),
+                delays: vec![Self::DELAY; frame_count],
+                decodable,
+                decodes: decodes.clone(),
+            };
+            let (view, mut window) = cx.add_window_view(|_, _| LongAnimationView {
+                image: Arc::new(RenderImage::from_encoded(animation, repeat_count)),
+                left,
+                shown: Rc::default(),
+            });
+            window.update(|window, _| window.activate_window());
+            window.run_until_parked();
+            Self {
+                view,
+                window,
+                decodes,
+            }
+        }
+
+        /// Draws the window and returns the frame that the image shows, and its index.
+        fn draw(&mut self) -> (ImageId, u8) {
+            self.window.update(|window, cx| window.draw(cx).clear(cx));
+            let view = &self.view;
+            self.window.update(|window, cx| {
+                let view = view.read(cx);
+                let shown = view.shown.borrow();
+                let frame = shown.as_ref().unwrap_or(&view.image);
+                assert!(window.has_image_frame_atlas_entry(frame.id, 0));
+                (frame.id, frame.as_bytes(0).expect("pixels")[0])
+            })
+        }
+
+        fn decodes(&self) -> usize {
+            self.decodes.load(Ordering::SeqCst)
+        }
+    }
+
+    #[gpui::test]
+    fn long_animation_plays_while_decoding_one_frame_ahead(cx: &mut TestAppContext) {
+        let mut test = LongAnimationWindow::new(3, 3, None, px(0.), cx);
+        let mut shown = None;
+        for step in 0..7 {
+            let (frame, index) = test.draw();
+            assert_eq!(usize::from(index), step % 3);
+            // The image keeps its first frame, and with it the tile in the atlas.
+            if let Some((replaced, 1..)) = shown.replace((frame, index)) {
+                test.window.update(|window, _| {
+                    assert!(!window.has_image_frame_atlas_entry(replaced, 0));
+                });
+            }
+            test.window.run_until_parked();
+            assert_eq!(test.decodes(), step + 1);
+            test.window.advance_clock(LongAnimationWindow::DELAY);
+        }
+    }
+
+    #[gpui::test]
+    fn finite_long_animation_stops_on_the_last_frame(cx: &mut TestAppContext) {
+        let mut test = LongAnimationWindow::new(3, 3, Some(1), px(0.), cx);
+        for expected in [0, 1, 2, 0, 1, 2, 2, 2, 2] {
+            assert_eq!(test.draw().1, expected);
+            test.window.advance_clock(LongAnimationWindow::DELAY);
+        }
+        // Each round decodes two frames and then finds the end.
+        assert_eq!(test.decodes(), 6);
+    }
+
+    #[gpui::test]
+    fn long_animation_keeps_its_frame_until_the_next_one_is_decoded(cx: &mut TestAppContext) {
+        let mut test = LongAnimationWindow::new(3, 3, None, px(0.), cx);
+        test.draw();
+        test.window.advance_clock(LongAnimationWindow::DELAY);
+        assert_eq!(test.draw().1, 1);
+
+        // Move only the clock, so that no background task runs before the next frame is due.
+        test.window
+            .scheduler()
+            .clock()
+            .advance(LongAnimationWindow::DELAY);
+        assert_eq!(test.draw().1, 1);
+        test.window.run_until_parked();
+        assert_eq!(test.draw().1, 2);
+    }
+
+    #[gpui::test]
+    fn long_animation_skips_damaged_frames(cx: &mut TestAppContext) {
+        let mut test = LongAnimationWindow::new(4, 2, None, px(0.), cx);
+        for expected in [0, 1, 0, 1, 0] {
+            assert_eq!(test.draw().1, expected);
+            test.window.advance_clock(LongAnimationWindow::DELAY);
+        }
+
+        let mut test = LongAnimationWindow::new(4, 1, None, px(0.), cx);
+        for _ in 0..4 {
+            assert_eq!(test.draw().1, 0);
+            test.window.advance_clock(LongAnimationWindow::DELAY);
+        }
+        assert_eq!(test.decodes(), 1, "a still image has nothing to decode");
+    }
+
+    #[gpui::test]
+    fn long_animation_decodes_nothing_while_it_is_clipped(cx: &mut TestAppContext) {
+        let mut test = LongAnimationWindow::new(3, 3, None, px(50.), cx);
+        for _ in 0..3 {
+            test.window.update(|window, cx| window.draw(cx).clear(cx));
+            test.window.advance_clock(LongAnimationWindow::DELAY);
+        }
+        assert_eq!(test.decodes(), 0);
+
+        test.view.update(&mut test.window, |view, cx| {
+            view.left = px(0.);
+            cx.notify();
+        });
+        assert_eq!(test.draw().1, 0);
+        test.window.run_until_parked();
+        assert_eq!(test.draw().1, 1);
+    }
+
+    #[gpui::test]
+    fn image_that_replaces_a_long_animation_is_shown_at_once(cx: &mut TestAppContext) {
+        let mut test = LongAnimationWindow::new(3, 3, None, px(0.), cx);
+        test.draw();
+        test.window.advance_clock(LongAnimationWindow::DELAY);
+        assert_eq!(test.draw().1, 1);
+
+        let still = test_image(1);
+        test.view.update(&mut test.window, |view, cx| {
+            view.image = still.clone();
+            cx.notify();
+        });
+        assert_eq!(test.draw(), (still.id, 0));
     }
 
     #[gpui::test]

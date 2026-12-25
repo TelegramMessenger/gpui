@@ -78,14 +78,15 @@ use crate::subscription::{SingleSubscriberSet, SubscriberSet};
 use crate::{
     Action, ActionBuildError, ActivityGuard, AnyView, AnyWindowHandle, AppContext,
     AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
-    ClipboardKind, ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId,
-    EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap,
-    Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
-    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
-    Reservation, SharedString, Subscription, SvgRenderer, SystemNotification,
-    SystemNotificationResponse, Task, TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle,
-    Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
+    ClipboardKind, ClipboardReadError, DedicatedExecutor, DispatchPhase, DisplayChanges,
+    DisplayEvent, DisplayId, EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global,
+    KeyBinding, KeyContext, Keymap, Keystroke, LayoutId, Menu, MenuItem, MissingGlyph,
+    PathPromptOptions, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, Point, PowerMode, Priority, PromptButton, PromptHandle, PromptLevel,
+    Render, RenderImage, RenderablePromptHandle, Reservation, SharedString, Subscription,
+    SvgRenderer, SystemNotification, SystemNotificationResponse, Task, TextRenderingMode,
+    TextSystem, ThermalState, WeakFocusHandle, Window, WindowAppearance, WindowButtonLayout,
+    WindowHandle, WindowId, WindowingRequest,
     action::ActionRegistry,
     arena::{Arena, ArenaBox},
     colors::{Colors, GlobalColors},
@@ -464,6 +465,7 @@ struct MissingGlyphCallbackSlot {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.animation_decoder.borrow_mut().take();
         if let Some(entry) = self.missing_glyph_callback.entry.take() {
             self.text_system().disable_missing_glyph_reporting();
             drop(entry);
@@ -1003,6 +1005,7 @@ pub struct App {
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
     pub(crate) platform: Rc<dyn Platform>,
     resources: AppResources,
+    animation_decoder: RefCell<Option<DedicatedExecutor>>,
 
     pub(crate) actions: Rc<ActionRegistry>,
     drag: DragState,
@@ -1160,6 +1163,7 @@ impl App {
                 this: this.clone(),
                 platform: platform.clone(),
                 resources,
+                animation_decoder: RefCell::new(None),
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
@@ -1394,6 +1398,7 @@ impl App {
     /// [`SHUTDOWN_TIMEOUT`] to complete. WebAssembly runs them asynchronously as best-effort cleanup
     /// because its event-loop thread cannot block.
     pub fn shutdown(&mut self) {
+        self.animation_decoder.borrow_mut().take();
         // Requested first so the final hang poll overlaps with the quit
         // handlers. It's awaited alongside them, within `SHUTDOWN_TIMEOUT`.
         #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
@@ -2895,6 +2900,25 @@ impl App {
     /// Obtains a reference to the executor, which can be used to spawn futures.
     pub fn background_executor(&self) -> &BackgroundExecutor {
         &self.resources.background_executor
+    }
+
+    pub(crate) fn spawn_animation_decode<R>(
+        &self,
+        future: impl Future<Output = R> + Send + 'static,
+    ) -> Task<R>
+    where
+        R: Send + 'static,
+    {
+        let background_executor = &self.resources.background_executor;
+        self.animation_decoder
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                background_executor
+                    .dedicated()
+                    .name("gpui-animation-decoder")
+                    .executor()
+            })
+            .spawn(future)
     }
 
     /// Whether this app runs on the deterministic test scheduler. See

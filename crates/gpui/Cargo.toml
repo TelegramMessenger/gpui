@@ -26,7 +26,7 @@ image = [
     "dep:image", "dep:tiff", "image/bmp", "image/dds", "image/exr", "image/ff",
     "image/gif", "image/hdr", "image/ico", "image/jpeg", "image/png",
     "image/pnm", "image/qoi", "image/rayon", "image/tga", "image/tiff",
-    "image/webp", "resvg/raster-images",
+    "image/webp", "resvg/raster-images", "dep:gif", "dep:image-webp",
 ]
 test-support = [
     "headless-renderer",
@@ -80,6 +80,7 @@ env_logger = { workspace = true, optional = true }
 etagere.workspace = true
 futures.workspace = true
 futures-concurrency = { workspace = true, optional = true }
+gif = { workspace = true, optional = true }
 gpui_macros.workspace = true
 gpui_shared_string.workspace = true
 hashbrown.workspace = true
@@ -87,6 +88,7 @@ hashlink.workspace = true
 http_client.workspace = true
 icu_segmenter.workspace = true
 image = { workspace = true, optional = true }
+image-webp = { workspace = true, optional = true }
 inventory.workspace = true
 itertools.workspace = true
 jiff.workspace = true

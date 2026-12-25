@@ -60,6 +60,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "animated_image"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "atlas_cleanup"
 harness = false
 required-features = ["bench-support"]

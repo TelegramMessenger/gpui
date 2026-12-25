@@ -297,9 +297,11 @@ struct AnimationState {
 }
 
 /// Re-renders the current view at `instant`, unless a re-render is already due by then.
+/// The re-render waits for `ready` if that takes longer.
 pub(super) fn render_at(
     wake: &mut Option<(Instant, Task<()>)>,
     instant: Instant,
+    ready: impl Future<Output = ()> + 'static,
     window: &Window,
     cx: &App,
 ) {
@@ -312,6 +314,7 @@ pub(super) fn render_at(
     }
     let view = window.current_view();
     let task = window.spawn(cx, async move |cx| {
+        ready.await;
         // A timer can fire early, and a render before `instant` would repeat the last one.
         loop {
             let delay = instant.saturating_duration_since(cx.background_executor().now());
@@ -568,7 +571,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 global_id.unwrap(),
                 |state, window| {
                     if let Some(state) = state {
-                        render_at(&mut state.wake, deadline, window, cx);
+                        render_at(&mut state.wake, deadline, async {}, window, cx);
                     }
                 },
             ),

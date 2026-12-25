@@ -1,4 +1,7 @@
-use super::ImageData;
+use super::{
+    ImageData,
+    encoded_animation::{AnimationFormat, LongAnimation, MAX_DECODED_ANIMATION_BYTES},
+};
 use crate::{
     BgraImage, DefaultImageDecoder, ImageCacheError, ImageDecodeLimits, ImageDecoder, ImageFormat,
     ImageFrame, RenderImage, size,
@@ -172,7 +175,13 @@ impl ImageDecoder for DefaultImageDecoder {
                         LoopCount::Infinite => None,
                         LoopCount::Finite(count) => Some(count.get() - 1),
                     };
-                    decode_animated_frames(decoder, "WebP", max_frame_bytes, repeats)?
+                    decode_animation(
+                        decoder,
+                        AnimationFormat::WebP,
+                        bytes,
+                        max_frame_bytes,
+                        repeats,
+                    )?
                 } else {
                     decode_static_image(decoder, max_image_bytes)?
                 }
@@ -193,7 +202,7 @@ impl ImageDecoder for DefaultImageDecoder {
     }
 }
 
-fn rgba_bytes(width: u32, height: u32) -> u64 {
+pub(super) fn rgba_bytes(width: u32, height: u32) -> u64 {
     (u64::from(width) * u64::from(height)).saturating_mul(4)
 }
 
@@ -599,15 +608,42 @@ fn tiff_error(error: tiff::TiffError) -> image::ImageError {
 }
 
 /// The GIF decoder can get stuck and return the same error forever.
-const MAX_CONSECUTIVE_FRAME_ERRORS: usize = 64;
+pub(super) const MAX_CONSECUTIVE_FRAME_ERRORS: usize = 64;
 
-fn decode_animated_frames<'a>(
+/// Encoders write 0 or 10 ms for "unspecified"; browsers show those for 100 ms.
+pub(super) fn frame_delay(delay: Duration) -> Duration {
+    if delay <= Duration::from_millis(10) {
+        Duration::from_millis(100)
+    } else {
+        delay
+    }
+}
+
+fn decode_animation<'a>(
     decoder: impl image::AnimationDecoder<'a> + image::ImageDecoder,
-    format_name: &str,
+    format: AnimationFormat,
+    bytes: &[u8],
     max_frame_bytes: u64,
     repeat_count: Option<u32>,
 ) -> Result<RenderImage> {
     check_decoded_size(&decoder, max_frame_bytes)?;
+    let data = match LongAnimation::new(
+        format,
+        bytes,
+        decoder.dimensions(),
+        max_frame_bytes,
+        MAX_DECODED_ANIMATION_BYTES,
+    ) {
+        Some(animation) => ImageData::Encoded(Box::new(animation)),
+        None => ImageData::Frames(decode_all_frames(decoder, format.name())?),
+    };
+    Ok(RenderImage::from_data(data, repeat_count))
+}
+
+fn decode_all_frames<'a>(
+    decoder: impl image::AnimationDecoder<'a>,
+    format_name: &str,
+) -> Result<SmallVec<[ImageFrame; 1]>> {
     let mut frames = SmallVec::new();
     let mut consecutive_errors = 0;
 
@@ -615,11 +651,7 @@ fn decode_animated_frames<'a>(
         match frame {
             Ok(frame) => {
                 consecutive_errors = 0;
-                let mut delay = Duration::from(frame.delay());
-                // Encoders write 0 or 10 ms for "unspecified"; browsers show those for 100 ms.
-                if delay <= Duration::from_millis(10) {
-                    delay = Duration::from_millis(100);
-                }
+                let delay = frame_delay(frame.delay().into());
                 frames.push(ImageFrame::from_rgba(frame.into_buffer(), delay)?);
             }
             // Fail the whole image instead of showing an animation with frames missing.
@@ -640,7 +672,7 @@ fn decode_animated_frames<'a>(
         anyhow::bail!("{format_name} could not be decoded: all frames failed");
     }
 
-    Ok(RenderImage::from_frame_data(frames, repeat_count))
+    Ok(frames)
 }
 
 fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
@@ -661,7 +693,13 @@ fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
         LoopCount::Infinite => None,
         LoopCount::Finite(count) => Some(count.get()),
     };
-    decode_animated_frames(decoder, "GIF", max_frame_bytes, repeats)
+    decode_animation(
+        decoder,
+        AnimationFormat::Gif,
+        bytes,
+        max_frame_bytes,
+        repeats,
+    )
 }
 
 #[cfg(test)]

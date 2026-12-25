@@ -1,3 +1,5 @@
+#[cfg(feature = "image")]
+mod encoded_animation;
 #[cfg(test)]
 mod failed_image_tests;
 mod image;
@@ -34,7 +36,7 @@ use std::{
 pub struct ImageDecodeLimits {
     /// Maximum bytes for either the decoder output or the BGRA copy of a still image.
     pub max_image_bytes: u64,
-    /// Maximum bytes per animation frame, since all frames are retained.
+    /// Maximum bytes per animation frame. A short animation keeps all of its frames decoded.
     pub max_frame_bytes: u64,
 }
 
@@ -249,6 +251,25 @@ impl ImageFrame {
     }
 }
 
+/// An animation that is too large to keep decoded.
+pub(crate) trait EncodedAnimation: Send + Sync {
+    /// How long each frame is shown.
+    fn delays(&self) -> &[Duration];
+
+    /// Decodes a frame and keeps it, since the caller borrows it. The first one is always kept.
+    fn frame(&self, index: usize) -> Option<&ImageFrame>;
+
+    /// Decodes the frames each time they are shown.
+    fn play(&self) -> Box<dyn AnimationPlayer>;
+}
+
+/// Decodes the frames of an [`EncodedAnimation`] one at a time.
+pub(crate) trait AnimationPlayer: Send {
+    /// Returns the frames in order from the second one on, `None` after the last one, and then
+    /// all of that again.
+    fn next_frame(&mut self, output: Vec<u8>) -> Option<ImageFrame>;
+}
+
 pub(crate) enum ImageLayoutSize {
     RasterScale(f32),
     Logical(Size<Pixels>),
@@ -269,6 +290,14 @@ pub struct RenderImage {
 
 enum ImageData {
     Frames(SmallVec<[ImageFrame; 1]>),
+    #[cfg_attr(
+        not(any(feature = "image", test)),
+        expect(
+            dead_code,
+            reason = "only the built-in decoder keeps animations encoded"
+        )
+    )]
+    Encoded(Box<dyn EncodedAnimation>),
     /// The bitmap of a vector image. Painting rasterizes the document at the painted
     /// size instead, so most images never need this one.
     Svg {
@@ -308,18 +337,28 @@ impl RenderImage {
         IMAGE_DROPS.load(Ordering::Acquire)
     }
 
-    /// Create a still image or animation in playback order.
-    pub fn from_frames(data: impl IntoIterator<Item = ImageFrame>) -> Self {
-        Self::from_frame_data(data.into_iter().collect(), None)
+    pub(crate) fn take_first_frame_pixels(&mut self) -> Vec<u8> {
+        match &mut self.data {
+            ImageData::Frames(frames) => frames
+                .first_mut()
+                .map(|frame| std::mem::take(&mut frame.image.pixels))
+                .unwrap_or_default(),
+            ImageData::Encoded(_) | ImageData::Svg { .. } => Vec::new(),
+        }
     }
 
-    fn from_frame_data(data: SmallVec<[ImageFrame; 1]>, repeat_count: Option<u32>) -> Self {
+    /// Create a still image or animation in playback order.
+    pub fn from_frames(data: impl IntoIterator<Item = ImageFrame>) -> Self {
+        Self::from_data(ImageData::Frames(data.into_iter().collect()), None)
+    }
+
+    fn from_data(data: ImageData, repeat_count: Option<u32>) -> Self {
         Self {
             id: ImageId::next(),
             layout_size: ImageLayoutSize::RasterScale(1.0),
             svg: None,
             repeat_count,
-            data: ImageData::Frames(data),
+            data,
         }
     }
 
@@ -351,12 +390,30 @@ impl RenderImage {
         Self::from_frames(std::iter::repeat_n(frame, frame_count))
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_encoded(
+        animation: impl EncodedAnimation + 'static,
+        repeat_count: Option<u32>,
+    ) -> Self {
+        Self::from_data(ImageData::Encoded(Box::new(animation)), repeat_count)
+    }
+
+    /// Decodes the later frames of an animation that isn't kept decoded.
+    pub(crate) fn play(&self) -> Option<Box<dyn AnimationPlayer>> {
+        match &self.data {
+            ImageData::Encoded(animation) => Some(animation.play()),
+            ImageData::Frames(_) | ImageData::Svg { .. } => None,
+        }
+    }
+
     /// Convert this image into a byte slice.
     ///
-    /// The bitmap of a vector SVG is rasterized by the first call.
+    /// The bitmap of a vector SVG is rasterized by the first call. A long animation keeps the
+    /// frames that were read with this method, and decodes a new one along with those before it.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
         match &self.data {
             ImageData::Frames(frames) => frames.get(frame_index).map(ImageFrame::as_bytes),
+            ImageData::Encoded(animation) => animation.frame(frame_index).map(ImageFrame::as_bytes),
             ImageData::Svg {
                 document,
                 raster_scale,
@@ -376,13 +433,19 @@ impl RenderImage {
             ImageData::Frames(frames) => frames
                 .get(frame_index)
                 .is_some_and(|frame| frame.image.premultiplied),
-            ImageData::Svg { .. } => false,
+            ImageData::Encoded(_) | ImageData::Svg { .. } => false,
         }
     }
 
     fn frame_size(&self, frame_index: usize) -> Option<Size<DevicePixels>> {
         match &self.data {
             ImageData::Frames(frames) => frames.get(frame_index).map(ImageFrame::size),
+            // Each frame is as large as the canvas.
+            ImageData::Encoded(animation) => animation
+                .delays()
+                .get(frame_index)
+                .and(animation.frame(0))
+                .map(ImageFrame::size),
             ImageData::Svg { size, .. } => (frame_index == 0).then_some(*size),
         }
     }
@@ -409,6 +472,7 @@ impl RenderImage {
     pub fn frame_duration(&self, frame_index: usize) -> Duration {
         let delay = match &self.data {
             ImageData::Frames(frames) => frames.get(frame_index).map(|frame| frame.delay),
+            ImageData::Encoded(animation) => animation.delays().get(frame_index).copied(),
             ImageData::Svg { .. } => (frame_index == 0).then_some(Duration::ZERO),
         };
         delay.unwrap_or(Duration::from_millis(100))
@@ -418,6 +482,7 @@ impl RenderImage {
     pub fn frame_count(&self) -> usize {
         match &self.data {
             ImageData::Frames(frames) => frames.len(),
+            ImageData::Encoded(animation) => animation.delays().len(),
             ImageData::Svg { .. } => 1,
         }
     }
