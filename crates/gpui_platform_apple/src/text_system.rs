@@ -37,12 +37,12 @@ use font_kit::{
     sources::mem::MemSource,
 };
 use gpui::{
-    Bounds, ColorBitmapSupport, ColorGlyphSupport, ColrSupport, DevicePixels, FallbackFontClass,
-    Font, FontData, FontFaceInfo, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
-    FontStyle, FontWeight, GenericFontFamily, GlyphId, LineLayout, MissingGlyph, MissingGlyphSink,
-    Pixels, PlatformTextSystem, RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X, ShapedGlyph,
-    ShapedGlyphs, ShapedRun, SharedString, Size, TextRenderingMode, UNSMOOTHED_GLYPH, point, px,
-    size, swap_rgba_pa_to_bgra,
+    Bounds, ColorBitmapSupport, ColorGlyphSupport, ColorSvgSupport, ColrSupport, DevicePixels,
+    FallbackFontClass, Font, FontData, FontFaceInfo, FontFallbacks, FontFeatures, FontId,
+    FontMetrics, FontRun, FontStyle, FontWeight, GenericFontFamily, GlyphId, LineLayout,
+    MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, Result,
+    SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun, SharedString, Size,
+    TextRenderingMode, UNSMOOTHED_GLYPH, point, px, size, swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use gpui_util::font_data_cache::FontDataCache;
@@ -2049,6 +2049,7 @@ impl<'a> StringIndexConverter<'a> {
 const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
     colr: ColrSupport::LayersAndPaintGraphs,
     bitmaps: ColorBitmapSupport::DrawnAndMirrored,
+    svg: ColorSvgSupport::NotDrawn,
 };
 
 fn has_required_font_traits(traits: &CTFontTraits) -> bool {

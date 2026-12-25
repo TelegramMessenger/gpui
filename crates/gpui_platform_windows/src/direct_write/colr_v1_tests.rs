@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows_numerics::Vector2;
 
 use super::{
-    DirectWriteTextSystem, GlyphAnalysis, MAX_BITMAP_GLYPH_DIM,
-    colr_v1::{self, paint_bounds_from_rect, trim_transparent_pbgra},
+    DirectWriteTextSystem, GlyphAnalysis, MAX_BITMAP_GLYPH_DIM, colr_v1,
+    d2d_color_glyph::{paint_bounds_from_rect, trim_transparent_pbgra},
 };
 
 const COLOR_V1_FONT: &[u8] = include_bytes!("../../../gpui/test_fonts/GpuiTestColorV1.ttf");

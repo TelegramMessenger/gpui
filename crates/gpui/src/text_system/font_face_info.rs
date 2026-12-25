@@ -43,6 +43,15 @@ pub enum ColorBitmapSupport {
     NotDrawn,
 }
 
+/// Whether a text system's rasterizer draws OpenType `SVG ` color glyphs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColorSvgSupport {
+    /// `SVG ` documents are drawn, so glyphs with one are color glyphs.
+    Drawn,
+    /// `SVG ` documents are not drawn, so glyphs with one are drawn from their outlines, as text.
+    NotDrawn,
+}
+
 /// The color glyph formats a text system's rasterizer draws in color.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ColorGlyphSupport {
@@ -50,6 +59,8 @@ pub struct ColorGlyphSupport {
     pub colr: ColrSupport,
     /// Whether `CBDT` and `sbix` color images are drawn.
     pub bitmaps: ColorBitmapSupport,
+    /// Whether OpenType `SVG ` color glyphs are drawn.
+    pub svg: ColorSvgSupport,
 }
 
 /// What a text system needs to know about a font face to shape with it, read from the face's
@@ -81,7 +92,7 @@ impl FontFaceInfo {
         mut table: impl FnMut([u8; 4]) -> Option<T>,
         support: ColorGlyphSupport,
     ) -> Self {
-        let ColorGlyphSupport { colr, bitmaps } = support;
+        let ColorGlyphSupport { colr, bitmaps, svg } = support;
         let (Some(head), Some(hhea), Some(maxp)) =
             (table(*b"head"), table(*b"hhea"), table(*b"maxp"))
         else {
@@ -139,7 +150,15 @@ impl FontFaceInfo {
                 outlines,
                 bitmaps,
             });
-        if layers.is_none() && strike.is_none() && cbdt.is_none() {
+        let svg_ranges = if svg == ColorSvgSupport::Drawn {
+            table(*b"SVG ")
+                .as_deref()
+                .map(|data| valid_svg_glyph_ranges(data, count))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if layers.is_none() && strike.is_none() && cbdt.is_none() && svg_ranges.is_empty() {
             return Self {
                 fallback_class,
                 color_glyphs: Box::default(),
@@ -168,6 +187,13 @@ impl FontFaceInfo {
             color_glyphs[byte] |= 1 << (id % 8);
             len = byte + 1;
         }
+        for (start, end) in svg_ranges {
+            for id in start..=end {
+                let byte = usize::from(id / 8);
+                color_glyphs[byte] |= 1 << (id % 8);
+                len = len.max(byte + 1);
+            }
+        }
         color_glyphs.truncate(len);
         Self {
             color_glyphs: color_glyphs.into_boxed_slice(),
@@ -192,6 +218,85 @@ impl FontFaceInfo {
 
 fn read<'a, T: FontRead<'a, Args = ()>>(bytes: Option<&'a [u8]>) -> Option<T> {
     T::read(bytes?.into()).ok()
+}
+
+fn valid_svg_glyph_ranges(table: &[u8], num_glyphs: u16) -> Vec<(u16, u16)> {
+    // OpenType `SVG ` header is 10 bytes: `uint16 version`, `Offset32 svgDocumentListOffset`,
+    // `uint32 reserved`. (Parsed directly because `read-fonts 0.47` defines `reserved` as `u16`.)
+    const SVG_HEADER_LEN: usize = 10;
+    const SVG_RECORD_LEN: usize = 12;
+
+    if table.len() < SVG_HEADER_LEN {
+        return Vec::new();
+    }
+    let version = u16::from_be_bytes([table[0], table[1]]);
+    let list_offset = u32::from_be_bytes([table[2], table[3], table[4], table[5]]);
+    let Ok(list_offset) = usize::try_from(list_offset) else {
+        return Vec::new();
+    };
+    if version != 0 || list_offset < SVG_HEADER_LEN {
+        return Vec::new();
+    }
+    let Some(list_bytes) = table.get(list_offset..) else {
+        return Vec::new();
+    };
+    if list_bytes.len() < 2 {
+        return Vec::new();
+    }
+    let num_entries = usize::from(u16::from_be_bytes([list_bytes[0], list_bytes[1]]));
+    let Some(records_len) = num_entries.checked_mul(SVG_RECORD_LEN) else {
+        return Vec::new();
+    };
+    let Some(header_end) = 2usize.checked_add(records_len) else {
+        return Vec::new();
+    };
+    let Some(records_bytes) = list_bytes.get(2..header_end) else {
+        return Vec::new();
+    };
+    if num_entries == 0 {
+        return Vec::new();
+    }
+
+    let max_glyph_id = num_glyphs - 1;
+    let mut ranges = Vec::new();
+    for record in records_bytes.chunks_exact(SVG_RECORD_LEN) {
+        let start = u16::from_be_bytes([record[0], record[1]]);
+        let end = u16::from_be_bytes([record[2], record[3]]);
+        let Ok(doc_offset) = usize::try_from(u32::from_be_bytes([
+            record[4], record[5], record[6], record[7],
+        ])) else {
+            continue;
+        };
+        let Ok(doc_len) = usize::try_from(u32::from_be_bytes([
+            record[8], record[9], record[10], record[11],
+        ])) else {
+            continue;
+        };
+        let has_valid_doc = doc_len > 0
+            && doc_offset >= header_end
+            && doc_offset
+                .checked_add(doc_len)
+                .is_some_and(|doc_end| doc_end <= list_bytes.len());
+        if start <= end && start <= max_glyph_id && has_valid_doc {
+            ranges.push((start, end.min(max_glyph_id)));
+        }
+    }
+    if ranges.len() > 1 {
+        ranges.sort_unstable();
+        let mut merged: Vec<(u16, u16)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        merged
+    } else {
+        ranges
+    }
 }
 
 fn has_palettes(cpal: Cpal<'_>) -> bool {
@@ -313,10 +418,17 @@ mod tests {
     const LAYERS: ColorGlyphSupport = ColorGlyphSupport {
         colr: ColrSupport::Layers,
         bitmaps: ColorBitmapSupport::Drawn,
+        svg: ColorSvgSupport::NotDrawn,
     };
     const PAINT_GRAPHS: ColorGlyphSupport = ColorGlyphSupport {
         colr: ColrSupport::LayersAndPaintGraphs,
         bitmaps: ColorBitmapSupport::Drawn,
+        svg: ColorSvgSupport::NotDrawn,
+    };
+    const SVG: ColorGlyphSupport = ColorGlyphSupport {
+        colr: ColrSupport::Layers,
+        bitmaps: ColorBitmapSupport::NotDrawn,
+        svg: ColorSvgSupport::Drawn,
     };
 
     fn glyph(data: &[u8], character: char) -> GlyphId {
@@ -591,6 +703,160 @@ mod tests {
             );
             assert!(!info.is_color_glyph(glyph(COLOR_FONT, 'A')), "{case}");
         }
+    }
+
+    fn build_svg_table(
+        version: u16,
+        list_offset: u32,
+        records: &[(u16, u16, u32, u32)],
+        docs: &[u8],
+    ) -> Vec<u8> {
+        let mut table = Vec::new();
+        table.extend(version.to_be_bytes());
+        table.extend(list_offset.to_be_bytes());
+        table.extend(0u32.to_be_bytes()); // reserved (uint32 per OpenType SVG spec)
+        if list_offset as usize > table.len() {
+            table.resize(list_offset as usize, 0);
+        }
+        table.extend((records.len() as u16).to_be_bytes());
+        for &(start, end, offset, len) in records {
+            table.extend(start.to_be_bytes());
+            table.extend(end.to_be_bytes());
+            table.extend(offset.to_be_bytes());
+            table.extend(len.to_be_bytes());
+        }
+        table.extend(docs);
+        table
+    }
+
+    fn info_with_svg(svg_table: Option<&[u8]>, support: ColorGlyphSupport) -> FontFaceInfo {
+        let face = FontRef::new(COLOR_FONT).unwrap();
+        FontFaceInfo::from_tables(
+            |tag| match &tag {
+                b"SVG " => svg_table,
+                b"COLR" | b"CPAL" => None,
+                b"CBDT" | b"CBLC" | b"sbix" => None,
+                _ => face.table_data(Tag::new(&tag)).map(|data| data.as_bytes()),
+            },
+            support,
+        )
+    }
+
+    #[test]
+    fn svg_glyphs_are_color_glyphs_only_where_drawn() {
+        let face = FontRef::new(COLOR_FONT).unwrap();
+        let num_glyphs = Maxp::read(
+            face.table_data(Tag::new(b"maxp"))
+                .unwrap()
+                .as_bytes()
+                .into(),
+        )
+        .unwrap()
+        .num_glyphs();
+        assert!(num_glyphs >= 3);
+        let doc = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
+        let header_end = 2 + 12 * 2;
+        let svg_table = build_svg_table(
+            0,
+            10,
+            &[
+                // Single glyph and multi-glyph range (unsorted + overlapping).
+                (2, 2, header_end, doc.len() as u32),
+                (1, 2, header_end, doc.len() as u32),
+            ],
+            doc,
+        );
+        let drawn = info_with_svg(Some(&svg_table), SVG);
+        assert!(!drawn.is_color_glyph(GlyphId(0)));
+        assert!(drawn.is_color_glyph(GlyphId(1)));
+        assert!(drawn.is_color_glyph(GlyphId(2)));
+        assert!(!drawn.is_color_glyph(GlyphId(u32::from(num_glyphs))));
+
+        let not_drawn = info_with_svg(Some(&svg_table), LAYERS);
+        assert!(!not_drawn.is_color_glyph(GlyphId(1)));
+        assert!(!not_drawn.is_color_glyph(GlyphId(2)));
+
+        // When SVG is disabled, the table must not even be read.
+        let info = FontFaceInfo::from_tables(
+            |tag| match &tag {
+                b"SVG " => panic!("SVG table lookup is disabled"),
+                _ => face.table_data(Tag::new(&tag)).map(|data| data.as_bytes()),
+            },
+            ColorGlyphSupport {
+                svg: ColorSvgSupport::NotDrawn,
+                bitmaps: ColorBitmapSupport::NotDrawn,
+                ..LAYERS
+            },
+        );
+        assert!(info.is_color_glyph(glyph(COLOR_FONT, 'A')));
+    }
+
+    #[test]
+    fn svg_table_guards_malformed_and_out_of_range_records() {
+        let face = FontRef::new(COLOR_FONT).unwrap();
+        let num_glyphs = Maxp::read(
+            face.table_data(Tag::new(b"maxp"))
+                .unwrap()
+                .as_bytes()
+                .into(),
+        )
+        .unwrap()
+        .num_glyphs();
+        let doc = b"<svg/>";
+        let doc_offset = 2 + 12;
+
+        // Invalid table versions, offsets, empty lists, truncated records, and short buffers.
+        let bad_version = build_svg_table(1, 10, &[(1, 1, doc_offset, doc.len() as u32)], doc);
+        let zero_list_offset = build_svg_table(0, 0, &[], &[]);
+        let header_list_offset = build_svg_table(0, 8, &[], &[]);
+        let empty_list = build_svg_table(0, 10, &[], &[]);
+        let truncated_list = &bad_version[..12];
+        let truncated_records = {
+            let mut t = build_svg_table(0, 10, &[(1, 1, doc_offset, doc.len() as u32)], doc);
+            t.truncate(10 + 2 + 6);
+            t
+        };
+        let huge_list_offset = build_svg_table(0, u32::MAX, &[], &[]);
+        for (case, table) in [
+            ("short header", &b"\0\0\0"[..]),
+            ("version 1", bad_version.as_slice()),
+            ("zero list offset", zero_list_offset.as_slice()),
+            ("list offset inside header", header_list_offset.as_slice()),
+            ("huge list offset", huge_list_offset.as_slice()),
+            ("empty list", empty_list.as_slice()),
+            ("truncated list", truncated_list),
+            ("truncated records", truncated_records.as_slice()),
+        ] {
+            let info = info_with_svg(Some(table), SVG);
+            assert!(
+                (0..u32::from(num_glyphs)).all(|id| !info.is_color_glyph(GlyphId(id))),
+                "{case}"
+            );
+        }
+
+        // Mixed valid + invalid records: only the valid glyph range is marked, and out-of-range
+        // endGlyphID is clamped strictly below num_glyphs.
+        let rec_count = 6;
+        let base = 2 + 12 * rec_count;
+        let mixed = build_svg_table(
+            0,
+            10,
+            &[
+                (1, 0, base, doc.len() as u32),                       // start > end
+                (1, 1, base, 0),                                      // zero length
+                (1, 1, 2, doc.len() as u32),                          // offset inside record array
+                (1, 1, u32::MAX, 10),                                 // offset + len overflow
+                (num_glyphs, num_glyphs + 2, base, doc.len() as u32), // start >= num_glyphs
+                (num_glyphs - 1, u16::MAX, base, doc.len() as u32),   // valid, clamped to max glyph
+            ],
+            doc,
+        );
+        let info = info_with_svg(Some(&mixed), SVG);
+        assert!(!info.is_color_glyph(GlyphId(0)));
+        assert!(!info.is_color_glyph(GlyphId(1)));
+        assert!(info.is_color_glyph(GlyphId(u32::from(num_glyphs - 1))));
+        assert!(!info.is_color_glyph(GlyphId(u32::from(num_glyphs))));
+        assert!(!info.is_color_glyph(GlyphId(u32::from(u16::MAX))));
     }
 
     #[test]

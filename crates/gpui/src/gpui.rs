@@ -404,16 +404,17 @@ pub use test::{
     run_test, run_test_once, seed_strategy,
 };
 pub use text_system::{
-    Boundary, ColorBitmapSupport, ColorGlyphSupport, ColrSupport, DecorationRun, FallbackFontClass,
-    Font, FontFaceInfo, FontFallbacks, FontFamilyId, FontFeatureTag, FontFeatures, FontId,
-    FontMetrics, FontRun, FontStyle, FontWeight, GlyphId, GlyphRasterData, IndentAdjustment,
-    InvalidFontFeatureTag, LineFragment, LineLayout, LineWrapper, LineWrapperHandle, MissingGlyph,
-    MissingGlyphSink, PlacedLine, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
-    ShapedGlyph, ShapedGlyphs, ShapedLine, ShapedLineCursor, ShapedRun, StrikethroughStyle,
-    StrikethroughStyleRefinement, TextAlign, TextRun, TextSystem, TruncateFrom, UNSMOOTHED_GLYPH,
-    UnderlineStyle, UnderlineStyleRefinement, VisualCaretDirection, VisualRow, WindowTextSystem,
-    WrapAffinity, WrapBoundary, WrappedLine, WrappedLineLayout, WritingDirection, font,
-    font_name_with_fallbacks, font_name_with_fallbacks_shared, underline_y_offset,
+    Boundary, ColorBitmapSupport, ColorGlyphSupport, ColorSvgSupport, ColrSupport, DecorationRun,
+    FallbackFontClass, Font, FontFaceInfo, FontFallbacks, FontFamilyId, FontFeatureTag,
+    FontFeatures, FontId, FontMetrics, FontRun, FontStyle, FontWeight, GlyphId, GlyphRasterData,
+    IndentAdjustment, InvalidFontFeatureTag, LineFragment, LineLayout, LineWrapper,
+    LineWrapperHandle, MissingGlyph, MissingGlyphSink, PlacedLine, RenderGlyphParams,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph, ShapedGlyphs, ShapedLine,
+    ShapedLineCursor, ShapedRun, StrikethroughStyle, StrikethroughStyleRefinement, TextAlign,
+    TextRun, TextSystem, TruncateFrom, UNSMOOTHED_GLYPH, UnderlineStyle, UnderlineStyleRefinement,
+    VisualCaretDirection, VisualRow, WindowTextSystem, WrapAffinity, WrapBoundary, WrappedLine,
+    WrappedLineLayout, WritingDirection, font, font_name_with_fallbacks,
+    font_name_with_fallbacks_shared, underline_y_offset,
 };
 #[doc(hidden)]
 pub use text_system::{has_emoji_presentation, is_emoji_by_default, starts_or_requests_emoji};

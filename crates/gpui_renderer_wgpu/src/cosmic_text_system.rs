@@ -21,12 +21,12 @@ use cosmic_text::{
     },
 };
 use gpui::{
-    Bounds, ColorBitmapSupport, ColorGlyphSupport, ColrSupport, DevicePixels, FallbackFontClass,
-    Font, FontData, FontFaceInfo, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
-    GenericFontFamily, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels,
-    PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph,
-    ShapedRun, SharedString, Size, TextRenderingMode, has_emoji_presentation, point, px, size,
-    starts_or_requests_emoji, swap_rgba_pa_to_bgra,
+    Bounds, ColorBitmapSupport, ColorGlyphSupport, ColorSvgSupport, ColrSupport, DevicePixels,
+    FallbackFontClass, Font, FontData, FontFaceInfo, FontFallbacks, FontFeatures, FontId,
+    FontMetrics, FontRun, GenericFontFamily, GlyphId, IsZero as _, LineLayout, MissingGlyph,
+    MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ShapedGlyph, ShapedRun, SharedString, Size, TextRenderingMode,
+    has_emoji_presentation, point, px, size, starts_or_requests_emoji, swap_rgba_pa_to_bgra,
 };
 
 use gpui_util::{
@@ -3614,6 +3614,7 @@ fn color_glyph_support(data: &[u8], face_index: u32) -> ColorGlyphSupport {
     ColorGlyphSupport {
         colr,
         bitmaps: ColorBitmapSupport::Drawn,
+        svg: ColorSvgSupport::NotDrawn,
     }
 }
 

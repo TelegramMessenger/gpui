@@ -1,4 +1,5 @@
 mod colr_v1;
+mod d2d_color_glyph;
 mod fallback_fonts;
 mod glyph_batches;
 mod plain_emoji;
@@ -6,6 +7,7 @@ mod plain_text;
 mod shaped_words;
 mod shaping_locale;
 mod simple_text;
+mod svg_glyph;
 
 use std::{
     borrow::Cow,
@@ -1573,6 +1575,21 @@ impl DirectWriteState {
                     layers.push(self.color_layer(components, params, &color_run.Base)?);
                 } else if layers.is_empty()
                     && bitmap.is_none()
+                    && image_format == DWRITE_GLYPH_IMAGE_FORMATS_SVG
+                {
+                    if let Some(renderer) = svg_glyph::renderer() {
+                        let layer = &color_run.Base;
+                        let run_glyph_id = color_run_glyph_id(layer, params.glyph_id);
+                        let baseline_origin =
+                            Vector2::new(layer.baselineOriginX, layer.baselineOriginY);
+                        bitmap = renderer.render_glyph(
+                            &layer.glyphRun,
+                            run_glyph_id,
+                            baseline_origin,
+                        )?;
+                    }
+                } else if layers.is_empty()
+                    && bitmap.is_none()
                     && let Some(format) = bitmap_image_format(image_format)
                 {
                     let layer = &color_run.Base;
@@ -1636,6 +1653,8 @@ impl DirectWriteState {
                 let color_run = unsafe { &*color_runs.GetCurrentRun()? };
                 let image_format = strip_outline_formats(color_run.glyphImageFormat);
                 if image_format == DWRITE_GLYPH_IMAGE_FORMATS_COLR
+                    || (image_format == DWRITE_GLYPH_IMAGE_FORMATS_SVG
+                        && svg_glyph::renderer().is_some())
                     || bitmap_image_format(image_format).is_some()
                 {
                     return Ok(true);
@@ -2096,6 +2115,7 @@ struct ColorLayer {
 
 const COLOR_GLYPH_FORMATS: DWRITE_GLYPH_IMAGE_FORMATS = DWRITE_GLYPH_IMAGE_FORMATS(
     DWRITE_GLYPH_IMAGE_FORMATS_COLR.0
+        | DWRITE_GLYPH_IMAGE_FORMATS_SVG.0
         | DWRITE_GLYPH_IMAGE_FORMATS_PNG.0
         | DWRITE_GLYPH_IMAGE_FORMATS_JPEG.0
         | DWRITE_GLYPH_IMAGE_FORMATS_TIFF.0
@@ -3559,8 +3579,9 @@ fn get_system_ui_font_name() -> SharedString {
 }
 
 /// The glyphs DirectWrite draws in color: `COLR` version 0 layers, `COLR` version 1 paint graphs
-/// (when supported by Direct2D on this Windows version), and color bitmaps (`CBDT` and `sbix`:
-/// `PNG`, `JPEG`, `TIFF`, and `PREMULTIPLIED_B8G8R8A8`).
+/// (when supported by Direct2D on this Windows version), OpenType `SVG ` color glyphs (when
+/// `ID2D1DeviceContext4` is available), and color bitmaps (`CBDT` and `sbix`: `PNG`, `JPEG`,
+/// `TIFF`, and `PREMULTIPLIED_B8G8R8A8`).
 fn color_glyph_support() -> ColorGlyphSupport {
     ColorGlyphSupport {
         colr: if colr_v1::renderer().is_some() {
@@ -3569,6 +3590,11 @@ fn color_glyph_support() -> ColorGlyphSupport {
             ColrSupport::Layers
         },
         bitmaps: ColorBitmapSupport::Drawn,
+        svg: if svg_glyph::renderer().is_some() {
+            ColorSvgSupport::Drawn
+        } else {
+            ColorSvgSupport::NotDrawn
+        },
     }
 }
 
@@ -3676,6 +3702,8 @@ mod emoji_line_tests;
 mod font_bounds_tests;
 #[cfg(test)]
 mod parallel_tests;
+#[cfg(test)]
+mod svg_glyph_tests;
 
 #[cfg(test)]
 mod tests {
