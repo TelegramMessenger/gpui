@@ -199,10 +199,7 @@ impl Point<Pixels> {
     /// assert_eq!(scaled_p, Point { x: ScaledPixels::from(15.0), y: ScaledPixels::from(30.0) });
     /// ```
     pub fn scale(&self, factor: f32) -> Point<ScaledPixels> {
-        Point {
-            x: self.x.scale(factor),
-            y: self.y.scale(factor),
-        }
+        self.map(|value| value.scale(factor))
     }
 
     /// Calculates the Euclidean distance from the origin (0, 0) to this point.
@@ -494,10 +491,7 @@ impl Size<Pixels> {
     /// assert_eq!(scaled_size, Size { width: ScaledPixels::from(200.0), height: ScaledPixels::from(100.0) });
     /// ```
     pub fn scale(&self, factor: f32) -> Size<ScaledPixels> {
-        Size {
-            width: self.width.scale(factor),
-            height: self.height.scale(factor),
-        }
+        self.map(|value| value.scale(factor))
     }
 }
 
@@ -1665,20 +1659,14 @@ impl<T: Clone + Debug + Default + PartialEq + Display + Add<T, Output = T>> Disp
 impl Size<DevicePixels> {
     /// Converts the size from physical to logical pixels.
     pub fn to_pixels(self, scale_factor: f32) -> Size<Pixels> {
-        size(
-            px(self.width.0 as f32 / scale_factor),
-            px(self.height.0 as f32 / scale_factor),
-        )
+        self.map(|value| value.to_pixels(scale_factor))
     }
 }
 
 impl Size<Pixels> {
     /// Converts the size from logical to physical pixels.
     pub fn to_device_pixels(self, scale_factor: f32) -> Size<DevicePixels> {
-        size(
-            DevicePixels((self.width.0 * scale_factor).round() as i32),
-            DevicePixels((self.height.0 * scale_factor).round() as i32),
-        )
+        self.map(|value| value.to_device_pixels(scale_factor))
     }
 }
 
@@ -1720,34 +1708,19 @@ impl Bounds<Pixels> {
     /// });
     /// ```
     pub fn scale(&self, factor: f32) -> Bounds<ScaledPixels> {
-        Bounds {
-            origin: self.origin.scale(factor),
-            size: self.size.scale(factor),
-        }
+        self.map(|value| value.scale(factor))
     }
 
     /// Convert the bounds from logical pixels to physical pixels
     pub fn to_device_pixels(self, factor: f32) -> Bounds<DevicePixels> {
-        Bounds {
-            origin: point(
-                DevicePixels((self.origin.x.0 * factor).round() as i32),
-                DevicePixels((self.origin.y.0 * factor).round() as i32),
-            ),
-            size: self.size.to_device_pixels(factor),
-        }
+        self.map(|value| value.to_device_pixels(factor))
     }
 }
 
 impl Bounds<DevicePixels> {
     /// Convert the bounds from physical pixels to logical pixels
     pub fn to_pixels(self, scale_factor: f32) -> Bounds<Pixels> {
-        Bounds {
-            origin: point(
-                px(self.origin.x.0 as f32 / scale_factor),
-                px(self.origin.y.0 as f32 / scale_factor),
-            ),
-            size: self.size.to_pixels(scale_factor),
-        }
+        self.map(|value| value.to_pixels(scale_factor))
     }
 }
 
@@ -2128,12 +2101,7 @@ impl Edges<AbsoluteLength> {
     /// assert_eq!(edges_in_pixels.left, px(32.0)); // 2 rems converted to pixels
     /// ```
     pub fn to_pixels(self, rem_size: Pixels) -> Edges<Pixels> {
-        Edges {
-            top: self.top.to_pixels(rem_size),
-            right: self.right.to_pixels(rem_size),
-            bottom: self.bottom.to_pixels(rem_size),
-            left: self.left.to_pixels(rem_size),
-        }
+        self.map(|value| value.to_pixels(rem_size))
     }
 }
 
@@ -2167,12 +2135,7 @@ impl Edges<Pixels> {
     /// assert_eq!(scaled_edges.left, ScaledPixels::from(80.0));
     /// ```
     pub fn scale(&self, factor: f32) -> Edges<ScaledPixels> {
-        Edges {
-            top: self.top.scale(factor),
-            right: self.right.scale(factor),
-            bottom: self.bottom.scale(factor),
-            left: self.left.scale(factor),
-        }
+        self.map(|value| value.scale(factor))
     }
 
     /// Returns the maximum value of any edge.
@@ -2474,12 +2437,7 @@ impl Corners<AbsoluteLength> {
     /// assert_eq!(corners_in_pixels.bottom_left, Pixels::from(32.0)); // 2 rems converted to pixels
     /// ```
     pub fn to_pixels(self, rem_size: Pixels) -> Corners<Pixels> {
-        Corners {
-            top_left: self.top_left.to_pixels(rem_size),
-            top_right: self.top_right.to_pixels(rem_size),
-            bottom_right: self.bottom_right.to_pixels(rem_size),
-            bottom_left: self.bottom_left.to_pixels(rem_size),
-        }
+        self.map(|value| value.to_pixels(rem_size))
     }
 }
 
@@ -2514,12 +2472,7 @@ impl Corners<Pixels> {
     /// ```
     #[must_use]
     pub fn scale(&self, factor: f32) -> Corners<ScaledPixels> {
-        Corners {
-            top_left: self.top_left.scale(factor),
-            top_right: self.top_right.scale(factor),
-            bottom_right: self.bottom_right.scale(factor),
-            bottom_left: self.bottom_left.scale(factor),
-        }
+        self.map(|value| value.scale(factor))
     }
 
     /// Returns the maximum value of any corner.
@@ -2959,6 +2912,10 @@ impl Pixels {
     /// The minimum value that can be represented by `Pixels`.
     pub const MIN: Pixels = Pixels(f32::MIN);
 
+    fn to_device_pixels(self, factor: f32) -> DevicePixels {
+        DevicePixels((self.0 * factor).round() as i32)
+    }
+
     /// Returns the raw `f32` value of this `Pixels`.
     pub fn as_f32(self) -> f32 {
         self.0
@@ -3207,6 +3164,10 @@ impl From<usize> for Pixels {
 pub struct DevicePixels(pub i32);
 
 impl DevicePixels {
+    fn to_pixels(self, factor: f32) -> Pixels {
+        px(self.0 as f32 / factor)
+    }
+
     /// Converts the `DevicePixels` value to the number of bytes needed to represent it in memory.
     ///
     /// This function is useful when working with graphical data that needs to be stored in a buffer,
@@ -4361,6 +4322,19 @@ mod tests {
         ] {
             assert_eq!(px(value).to_i32(), expected);
         }
+
+        let bounds = Bounds::new(point(px(-2.), px(6.)), size(px(10.), px(14.)));
+        let scaled = bounds.scale(1.25);
+        assert_eq!(scaled.origin, point(ScaledPixels(-2.5), ScaledPixels(7.5)));
+        assert_eq!(scaled.size, size(ScaledPixels(12.5), ScaledPixels(17.5)));
+        let device = bounds.to_device_pixels(1.25);
+        assert_eq!(device.origin, point(DevicePixels(-3), DevicePixels(8)));
+        assert_eq!(device.size, size(DevicePixels(13), DevicePixels(18)));
+        let logical = device.to_pixels(2.);
+        assert_eq!(logical.origin, point(px(-1.5), px(4.)));
+        assert_eq!(logical.size, size(px(6.5), px(9.)));
+        assert_eq!(device.size, bounds.size.to_device_pixels(1.25));
+        assert_eq!(logical.size, device.size.to_pixels(2.));
     }
 
     #[test]
