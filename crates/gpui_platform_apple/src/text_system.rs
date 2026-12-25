@@ -52,14 +52,18 @@ use objc2_core_text::{
 use parking_lot::{RwLock, RwLockReadGuard, RwLockUpgradableReadGuard};
 use pathfinder_geometry::{rect::RectF, vector::Vector2F};
 use smallvec::SmallVec;
-use std::{borrow::Cow, char, convert::TryFrom, ops::Range, ptr::NonNull, sync::Arc};
+use std::{
+    borrow::Cow,
+    char,
+    convert::TryFrom,
+    ops::Range,
+    ptr::NonNull,
+    sync::{Arc, OnceLock},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(target_os = "macos")]
-use {
-    gpui::{Hsla, Rgba},
-    std::sync::OnceLock,
-};
+use gpui::{Hsla, Rgba};
 
 use crate::open_type::{
     AddedFace, WeightAxis, apply_features_and_fallbacks, find_fallback, normalized_weight,
@@ -166,6 +170,15 @@ pub(crate) struct LoadedFont {
     pub(crate) metrics: font_kit::metrics::Metrics,
     pub(crate) has_custom_features: bool,
     weight_axis: Option<WeightAxis>,
+    scales_linearly: OnceLock<bool>,
+}
+
+impl LoadedFont {
+    pub(crate) fn scales_linearly(&self) -> bool {
+        *self
+            .scales_linearly
+            .get_or_init(|| crate::shaped_words::font_scales_linearly(&self.font.native_font()))
+    }
 }
 
 /// The source font, the size and the name of a font that Core Text chose.
@@ -200,6 +213,12 @@ pub(crate) struct SizedFonts(RwLock<FxHashMap<(FontId, u32), CTFont>>);
 /// Font sizes can animate, so the cache is cleared rather than left to grow.
 pub(crate) const MAX_SIZED_FONTS: usize = 256;
 
+/// Sentinel size bits used for unit-em entries of linearly scalable fonts.
+pub(crate) const LINEAR_CACHE_SIZE_BITS: u32 = 0;
+
+/// Minimum font size eligible for unit-em linear cache normalization.
+pub(crate) const MIN_LINEAR_FONT_SIZE: f32 = 1.0;
+
 /// Shaped ASCII font runs, shared by the lines they appear in. Highlighted code repeats most of
 /// its runs, and an edited line keeps all but one.
 ///
@@ -212,7 +231,8 @@ struct ShapedRunCache {
 
 #[derive(Default)]
 struct ShapedRunGeneration {
-    /// Runs by font and exact size, then by text. `None` marks a run that depends on its line.
+    /// Runs by font and cache size key (`LINEAR_CACHE_SIZE_BITS` for unit-em linear fonts, or
+    /// exact size bits otherwise), then by text. `None` marks a run that depends on its line.
     runs: FxHashMap<(FontId, u32), FxHashMap<Box<str>, Option<ShapedFontRun>>>,
     text_len: usize,
 }
@@ -224,11 +244,12 @@ const MAX_SHAPED_RUN_TEXT: usize = 16 * 1024;
 const MAX_LINE_FROM_SHAPED_RUNS: usize = MAX_SHAPED_RUN_TEXT / 4;
 
 /// A font run of an ASCII line.
+#[derive(Clone, Copy)]
 struct AsciiRun<'a> {
     text: &'a str,
     font_id: FontId,
     font_size: Pixels,
-    base_font: CTFont,
+    scales_linearly: bool,
 }
 
 /// The glyphs of a font run, with positions and indices relative to its start.
@@ -247,7 +268,7 @@ struct ShapedRunGlyph {
 impl ShapedRunCache {
     /// Marks the run as used. Returns whether it is cached.
     fn touch(&mut self, run: &AsciiRun) -> bool {
-        let font = run.sized_font();
+        let font = run.cache_key();
         if self.get(run).is_some() {
             return true;
         }
@@ -277,7 +298,7 @@ impl ShapedRunCache {
     }
 
     fn get(&self, run: &AsciiRun) -> Option<&Option<ShapedFontRun>> {
-        self.current.runs.get(&run.sized_font())?.get(run.text)
+        self.current.runs.get(&run.cache_key())?.get(run.text)
     }
 
     /// Makes room for another line. The runs of a line are never dropped while it is laid out.
@@ -289,8 +310,18 @@ impl ShapedRunCache {
 }
 
 impl AsciiRun<'_> {
-    fn sized_font(&self) -> (FontId, u32) {
-        (self.font_id, f32::from(self.font_size).to_bits())
+    #[inline]
+    fn uses_linear_cache(&self) -> bool {
+        self.scales_linearly && f32::from(self.font_size) >= MIN_LINEAR_FONT_SIZE
+    }
+
+    #[inline]
+    fn cache_key(&self) -> (FontId, u32) {
+        if self.uses_linear_cache() {
+            (self.font_id, LINEAR_CACHE_SIZE_BITS)
+        } else {
+            (self.font_id, f32::from(self.font_size).to_bits())
+        }
     }
 }
 
@@ -658,6 +689,7 @@ impl AppleTextSystemState {
                 font,
                 has_custom_features: false,
                 weight_axis,
+                scales_linearly: OnceLock::new(),
             });
         }
         Ok(font_ids)
@@ -715,6 +747,7 @@ impl AppleTextSystemState {
                     face_info: source.face_info.clone(),
                     has_custom_features: source.has_custom_features,
                     weight_axis: Some(axis),
+                    scales_linearly: OnceLock::new(),
                 });
                 id
             })
@@ -754,6 +787,7 @@ impl AppleTextSystemState {
                 font,
                 has_custom_features: false,
                 weight_axis: None,
+                scales_linearly: OnceLock::new(),
             });
             font_id
         }
@@ -778,6 +812,26 @@ impl AppleTextSystemState {
         }
         self.fallback_ids.insert(key, (font, font_id));
         font_id
+    }
+
+    /// Resolves a Core Text fallback `CTFont` to its `FontId` and whether it is `LastResort`.
+    pub(crate) fn resolve_fallback_font(
+        state: &RwLock<Self>,
+        fonts: &mut RwLockReadGuard<'_, Self>,
+        source_font: Option<FontId>,
+        font_size: Pixels,
+        font: CTFont,
+    ) -> (FontId, bool) {
+        let name = font
+            .get_string_by_name_key(CTFontNameSpecifier::PostScript)
+            .unwrap_or_default();
+        let is_last_resort = name == LAST_RESORT_POSTSCRIPT_NAME;
+        let key = (source_font, font_size, name);
+        let font_id = match fonts.known_fallback(&key, &font) {
+            Some(font_id) => font_id,
+            None => RwLockReadGuard::unlocked(fonts, || state.write().id_for_fallback(key, font)),
+        };
+        (font_id, is_last_resort)
     }
 
     fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
@@ -1091,7 +1145,7 @@ impl AppleTextSystemState {
                     } else {
                         font_size
                     },
-                    base_font: loaded.font.native_font(),
+                    scales_linearly: loaded.scales_linearly(),
                 });
             }
             // Cached runs need no cache mutation while the generation has room.
@@ -1118,7 +1172,7 @@ impl AppleTextSystemState {
             }
         }
 
-        let shape_groups = {
+        let missing_runs: SmallVec<[AsciiRun<'_>; 16]> = {
             let mut state = state.write();
             state.shaped_runs.start_line();
             let mut first_missing = None;
@@ -1142,17 +1196,20 @@ impl AppleTextSystemState {
                 );
             };
 
-            let missing: SmallVec<[usize; 16]> = (ix..line_runs.len())
-                .filter(|&ix| !state.shaped_runs.touch(&line_runs[ix]))
-                .collect();
-            let mut shape_groups = SmallVec::<[Range<usize>; 16]>::new();
-            // One Core Text line costs less than many short ones.
-            if missing.len() * 2 > line_runs.len() {
-                shape_groups.push(0..line_runs.len());
-            } else {
-                shape_groups.extend(missing.into_iter().map(|ix| ix..ix + 1));
+            let mut missing = SmallVec::<[AsciiRun<'_>; 16]>::new();
+            for &run in &line_runs[ix..] {
+                if state.shaped_runs.touch(&run) {
+                    continue;
+                }
+                let key = run.cache_key();
+                if !missing
+                    .iter()
+                    .any(|existing| existing.cache_key() == key && existing.text == run.text)
+                {
+                    missing.push(run);
+                }
             }
-            if shape_groups.is_empty() {
+            if missing.is_empty() {
                 let mut resolved = SmallVec::<[_; 16]>::new();
                 for run in &line_runs {
                     resolved.push((run, state.shaped_runs.get(run)?));
@@ -1165,21 +1222,58 @@ impl AppleTextSystemState {
                     text.len(),
                 );
             }
-            shape_groups
+            missing
         };
 
-        let shaped_groups: SmallVec<[(Range<usize>, SmallVec<[Option<ShapedFontRun>; 16]>); 16]> =
-            shape_groups
-                .into_iter()
-                .map(|group| {
-                    let shaped = Self::shape_ascii_runs(&line_runs[group.clone()], sized_fonts);
-                    (group, shaped)
-                })
-                .collect();
+        // Pack deduplicated missing runs into as few `CTLine`s as possible while ensuring no two
+        // adjacent runs in the same `CTLine` share `(font_id, shaping_size)` so Core Text never
+        // merges or kerns across them. Linearly scalable runs can freely alternate between
+        // `font_size` and `font_size.next_up()` so they always fit in one batch.
+        let mut batches = SmallVec::<[SmallVec<[AsciiRun<'_>; 16]>; 4]>::new();
+        let alt_size = px(f32::from(font_size).next_up());
+        for mut run in missing_runs {
+            let placed = batches.iter_mut().any(|batch| {
+                let last = batch.last().unwrap();
+                if last.font_id == run.font_id && last.font_size == run.font_size {
+                    if run.uses_linear_cache() {
+                        run.font_size = if last.font_size == font_size {
+                            alt_size
+                        } else {
+                            font_size
+                        };
+                        batch.push(run);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    batch.push(run);
+                    true
+                }
+            });
+            if !placed {
+                let mut batch = SmallVec::new();
+                batch.push(run);
+                batches.push(batch);
+            }
+        }
+
+        let shaped_batches: SmallVec<
+            [(
+                SmallVec<[AsciiRun<'_>; 16]>,
+                SmallVec<[Option<ShapedFontRun>; 16]>,
+            ); 4],
+        > = batches
+            .into_iter()
+            .map(|batch| {
+                let shaped = Self::shape_ascii_runs(state, &batch, sized_fonts);
+                (batch, shaped)
+            })
+            .collect();
 
         let mut state = state.write();
-        for (group, shaped) in shaped_groups {
-            state.insert_shaped_ascii_runs(&line_runs[group], shaped);
+        for (batch, shaped) in shaped_batches {
+            state.insert_shaped_ascii_runs(&batch, shaped);
         }
         let mut resolved = SmallVec::<[_; 16]>::new();
         for run in &line_runs {
@@ -1205,16 +1299,35 @@ impl AppleTextSystemState {
             let mut glyphs = ShapedGlyphs::with_capacity(count);
             for (run, shaped) in group {
                 let shaped = shaped.as_ref()?;
-                for glyph in &shaped.glyphs {
-                    let position = glyph.position;
-                    glyphs.push(ShapedGlyph {
-                        id: GlyphId(glyph.id.into()),
-                        position: point((width + position.x) as f32, -position.y as f32).map(px),
-                        index: start + usize::from(glyph.index),
-                        is_emoji: glyph.is_emoji,
-                    });
+                if run.uses_linear_cache() {
+                    let scale = CGFloat::from(f32::from(run.font_size));
+                    for glyph in &shaped.glyphs {
+                        let position = glyph.position;
+                        glyphs.push(ShapedGlyph {
+                            id: GlyphId(glyph.id.into()),
+                            position: point(
+                                (width + position.x * scale) as f32,
+                                -(position.y * scale) as f32,
+                            )
+                            .map(px),
+                            index: start + usize::from(glyph.index),
+                            is_emoji: glyph.is_emoji,
+                        });
+                    }
+                    width += shaped.width * scale;
+                } else {
+                    for glyph in &shaped.glyphs {
+                        let position = glyph.position;
+                        glyphs.push(ShapedGlyph {
+                            id: GlyphId(glyph.id.into()),
+                            position: point((width + position.x) as f32, -position.y as f32)
+                                .map(px),
+                            index: start + usize::from(glyph.index),
+                            is_emoji: glyph.is_emoji,
+                        });
+                    }
+                    width += shaped.width;
                 }
-                width += shaped.width;
                 start += run.text.len();
             }
             runs.push(ShapedRun {
@@ -1245,13 +1358,14 @@ impl AppleTextSystemState {
                 }
             }
             self.shaped_runs
-                .insert(run.sized_font(), run.text.into(), shaped);
+                .insert(run.cache_key(), run.text.into(), shaped);
         }
     }
 
     /// Shapes adjacent runs of a line in one Core Text line. Runs that need a fallback font are
     /// cached as `None`, since the fallback is up to the whole line.
     fn shape_ascii_runs(
+        state: &RwLock<Self>,
         runs: &[AsciiRun],
         sized_fonts: &SizedFonts,
     ) -> SmallVec<[Option<ShapedFontRun>; 16]> {
@@ -1266,6 +1380,7 @@ impl AppleTextSystemState {
             font: CTFont,
             glyphs: Vec<ShapedRunGlyph>,
             width: CGFloat,
+            inv_scale: CGFloat,
             is_complete: bool,
         }
         let mut start = 0;
@@ -1274,17 +1389,25 @@ impl AppleTextSystemState {
             .map(|run| {
                 let range = start..start + run.text.len();
                 start = range.end;
-                let font = sized_fonts.get(run.font_id, run.font_size, || run.base_font.clone());
+                let font = sized_fonts.get(run.font_id, run.font_size, || {
+                    state.read().fonts[run.font_id.0].font.native_font()
+                });
                 let cf_range = CFRange::init(range.start as CFIndex, range.len() as CFIndex);
                 // SAFETY: the range covers this run in the attributed string.
                 unsafe {
                     string.set_attribute(cf_range, kCTFontAttributeName, &font);
                 }
+                let inv_scale = if run.uses_linear_cache() {
+                    1.0 / CGFloat::from(f32::from(run.font_size))
+                } else {
+                    1.0
+                };
                 Source {
                     glyphs: Vec::with_capacity(range.len()),
                     range,
                     font,
                     width: 0.0,
+                    inv_scale,
                     is_complete: true,
                 }
             })
@@ -1310,6 +1433,7 @@ impl AppleTextSystemState {
             });
             source.is_complete &= uses_requested_font;
             let source_x = line_x - source.width;
+            let inv_scale = source.inv_scale;
             for ((&id, position), &index) in glyph_run
                 .glyphs()
                 .iter()
@@ -1321,7 +1445,10 @@ impl AppleTextSystemState {
                     id,
                     index: (index as usize - source.range.start) as u16,
                     is_emoji: false,
-                    position: CGPoint::new(position.x - source_x, position.y),
+                    position: CGPoint::new(
+                        (position.x - source_x) * inv_scale,
+                        position.y * inv_scale,
+                    ),
                 });
             }
             source.width += run_width;
@@ -1332,7 +1459,7 @@ impl AppleTextSystemState {
             .map(|source| {
                 source.is_complete.then(|| ShapedFontRun {
                     glyphs: source.glyphs.into(),
-                    width: source.width,
+                    width: source.width * source.inv_scale,
                 })
             })
             .collect()
@@ -1605,20 +1732,10 @@ impl AppleTextSystemState {
             {
                 (font_runs[source].font_id, false)
             } else {
-                let name = font
-                    .get_string_by_name_key(CTFontNameSpecifier::PostScript)
-                    .unwrap_or_default();
-                let is_last_resort =
-                    missing_glyph_sink.is_some() && name == LAST_RESORT_POSTSCRIPT_NAME;
                 let source_font = font_runs.get(source).map(|run| run.font_id);
-                let key = (source_font, font_size, name);
-                let font_id = match fonts.known_fallback(&key, &font) {
-                    Some(font_id) => font_id,
-                    None => RwLockReadGuard::unlocked(&mut fonts, || {
-                        state.write().id_for_fallback(key, font)
-                    }),
-                };
-                (font_id, is_last_resort)
+                let (font_id, is_last_resort) =
+                    Self::resolve_fallback_font(state, &mut fonts, source_font, font_size, font);
+                (font_id, missing_glyph_sink.is_some() && is_last_resort)
             };
 
             let glyphs = match runs.last_mut() {
@@ -1717,10 +1834,21 @@ impl AppleTextSystemState {
     }
 }
 
-fn is_right_to_left(run: &CTRun) -> bool {
+pub(crate) fn is_right_to_left(run: &CTRun) -> bool {
     // SAFETY: Both types stand for the same Core Text object, which `run` keeps alive.
     let status = unsafe { (*run.as_concrete_TypeRef().cast::<objc2_core_text::CTRun>()).status() };
     status.contains(CTRunStatus::RightToLeft)
+}
+
+/// Whether any character across `[first_utf8_ix..=last_utf8_ix]` (including the full character
+/// at `last_utf8_ix`) may join with an adjacent character.
+#[inline]
+pub(crate) fn run_span_may_join(text: &str, first_utf8_ix: usize, last_utf8_ix: usize) -> bool {
+    let last_end = text[last_utf8_ix..]
+        .chars()
+        .next()
+        .map_or(last_utf8_ix, |ch| last_utf8_ix + ch.len_utf8());
+    text[first_utf8_ix..last_end].chars().any(may_join_another)
 }
 
 /// Whether a character may form one letter with the one before or after it. Most text has none, and
@@ -1759,7 +1887,7 @@ fn is_mark(text: &str, index: usize) -> bool {
 /// index than the letter then, and Indic scripts draw some characters before the ones they follow
 /// in the text, such as the vowel sign of हि. Carets and hits need whole letters in the order in
 /// which the run reads.
-fn join_clusters(
+pub(crate) fn join_clusters(
     text: &str,
     letter_starts: &[usize],
     glyphs: &mut [ShapedGlyph],
@@ -3023,7 +3151,15 @@ mod tests {
             assert_ne!(line.runs[0].font_id, color);
             let state = fonts.state.read();
             let current = &state.shaped_runs.current;
-            assert!(current.runs[&(color, 16f32.to_bits())]["ab"].is_none());
+            let key = (
+                color,
+                if state.fonts[color.0].scales_linearly() {
+                    super::LINEAR_CACHE_SIZE_BITS
+                } else {
+                    16f32.to_bits()
+                },
+            );
+            assert!(current.runs[&key]["ab"].is_none());
             assert_eq!(current.text_len, 4);
         }
     }
@@ -3032,6 +3168,11 @@ mod tests {
     fn test_shaped_runs_are_kept_while_used_and_bounded() {
         let fonts = AppleTextSystem::new();
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        let cache_size_key = if fonts.state.read().fonts[font_id.0].scales_linearly() {
+            super::LINEAR_CACHE_SIZE_BITS
+        } else {
+            16f32.to_bits()
+        };
         let mut kept = None;
         for step in 0..MAX_SHAPED_RUN_TEXT {
             let runs = [FontRun { font_id, len: 3 }, FontRun { font_id, len: 5 }];
@@ -3046,7 +3187,7 @@ mod tests {
                 .find_map(|generation| {
                     generation
                         .runs
-                        .get(&(font_id, 16f32.to_bits()))?
+                        .get(&(font_id, cache_size_key))?
                         .get("let")?
                         .as_ref()
                 })
@@ -3401,5 +3542,127 @@ mod tests {
         // The letter of the mark is in another run.
         assert_eq!(clusters("a\u{301}b", &[1, 3], false), [(0, 1), (1, 3)]);
         assert_eq!(clusters("", &[], false), []);
+    }
+
+    #[test]
+    fn test_linear_shaped_runs_share_cache_across_sizes_and_match_core_text() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![
+                Cow::Borrowed(include_bytes!(
+                    "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+                )),
+                Cow::Borrowed(include_bytes!(
+                    "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+                )),
+            ])
+            .unwrap();
+        let lilex = fonts.font_id(&font("Lilex")).unwrap();
+        let plex = fonts.font_id(&font("IBM Plex Sans")).unwrap();
+        let system = fonts.font_id(&font(".SystemUIFont")).unwrap();
+
+        let zoom_sizes = [11.0f32, 11.0997, 13.4925, 16.0, 20.0, 27.5];
+        for (label, font_id, expect_linear) in [
+            ("Lilex", lilex, true),
+            ("IBM Plex Sans", plex, true),
+            (".SystemUIFont", system, false),
+        ] {
+            let line_a = "fn layout_line(text: &str, font_size: Pixels) -> LineLayout {";
+            let runs_a = [
+                FontRun { font_id, len: 3 },
+                FontRun { font_id, len: 11 },
+                FontRun { font_id, len: 1 },
+                FontRun { font_id, len: 12 },
+                FontRun { font_id, len: 18 },
+                FontRun {
+                    font_id,
+                    len: line_a.len() - 45,
+                },
+            ];
+            // Partial-hit line sharing several runs with `line_a` and adding multiple new runs
+            // (including duplicates) to exercise missing-run deduplication and batching.
+            let line_b = "fn fresh_one(text: &str, fresh_two: Pixels) -> fresh_one {";
+            let runs_b = [
+                FontRun { font_id, len: 3 },
+                FontRun { font_id, len: 9 },
+                FontRun { font_id, len: 1 },
+                FontRun { font_id, len: 12 },
+                FontRun { font_id, len: 9 },
+                FontRun { font_id, len: 13 },
+                FontRun { font_id, len: 9 },
+                FontRun {
+                    font_id,
+                    len: line_b.len() - 56,
+                },
+            ];
+
+            for &size in &zoom_sizes {
+                let font_size = px(size);
+                for (text, runs) in [(line_a, &runs_a[..]), (line_b, &runs_b[..])] {
+                    let actual = fonts.layout_line(text, font_size, runs);
+                    // Append a non-ASCII char so the whole line shapes directly through Core Text.
+                    let mut ref_runs = runs.to_vec();
+                    ref_runs.push(FontRun {
+                        font_id,
+                        len: "é".len(),
+                    });
+                    let whole = fonts.layout_line(&format!("{text}é"), font_size, &ref_runs);
+                    let actual_glyphs: Vec<_> = actual
+                        .runs
+                        .iter()
+                        .flat_map(|r| r.glyphs.iter().map(|g| (r.font_id, g.clone())))
+                        .collect();
+                    let mut expected_glyphs: Vec<_> = whole
+                        .runs
+                        .iter()
+                        .flat_map(|r| r.glyphs.iter().map(|g| (r.font_id, g.clone())))
+                        .collect();
+                    let (_, end_glyph) = expected_glyphs.pop().unwrap();
+                    assert_eq!(
+                        actual_glyphs.len(),
+                        expected_glyphs.len(),
+                        "{label} {size}px {text:?}"
+                    );
+                    for ((af, ag), (ef, eg)) in actual_glyphs.iter().zip(&expected_glyphs) {
+                        assert_eq!(af, ef, "{label} {size}px");
+                        assert_eq!(ag.id, eg.id, "{label} {size}px");
+                        assert_eq!(ag.index, eg.index, "{label} {size}px");
+                        assert_eq!(ag.is_emoji, eg.is_emoji, "{label} {size}px");
+                        let diff = ag.position - eg.position;
+                        assert!(
+                            diff.x.abs() < px(0.001) && diff.y.abs() < px(0.001),
+                            "{label} {size}px: {ag:?} vs {eg:?}"
+                        );
+                    }
+                    assert!(
+                        (actual.width - end_glyph.position.x).abs() < px(0.001),
+                        "{label} {size}px width {} vs {}",
+                        f32::from(actual.width),
+                        f32::from(end_glyph.position.x)
+                    );
+                }
+            }
+
+            let size_buckets = fonts
+                .state
+                .read()
+                .shaped_runs
+                .current
+                .runs
+                .keys()
+                .filter(|&&(fid, _)| fid == font_id)
+                .count();
+            if expect_linear {
+                assert_eq!(
+                    size_buckets, 1,
+                    "{label} should share a single unit-em ShapedRunCache bucket across all zoom sizes"
+                );
+            } else {
+                assert!(
+                    size_buckets > 1,
+                    "{label} must keep separate per-size ShapedRunCache buckets"
+                );
+            }
+        }
     }
 }

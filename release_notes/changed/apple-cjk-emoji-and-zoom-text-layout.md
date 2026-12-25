@@ -1,0 +1,1 @@
+gpui_platform_apple: Reuse shaped words for Chinese, Japanese, Korean, symbol, and emoji text and scale cached runs and words across font sizes for linearly scalable fonts on macOS and iOS, speeding up chat message layout and font zooming.
