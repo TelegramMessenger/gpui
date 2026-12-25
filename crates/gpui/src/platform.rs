@@ -4,6 +4,7 @@ mod keyboard;
 mod keystroke;
 mod platform_callbacks;
 mod platform_info;
+mod timer_queue;
 mod window_callbacks;
 
 cfg_select! {
@@ -79,6 +80,7 @@ pub(crate) use test::TestPlatform;
 pub use test::{TestPlatform, TestWindow};
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
+pub use timer_queue::TimerQueue;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 pub use visual_test::VisualTestPlatform;
 pub use window_callbacks::{CallbackSlot, WindowCallbacks};

@@ -1,16 +1,11 @@
-use std::{
-    collections::BinaryHeap,
-    sync::Arc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, thread, time::Duration};
 
 use parking_lot::{Condvar, Mutex};
 
 #[cfg(not(target_family = "wasm"))]
 use crate::platform::run_blocking;
 use crate::{
-    PlatformDispatcher, Priority, RunnableVariant, ThreadPriority, profiler,
+    PlatformDispatcher, Priority, RunnableVariant, ThreadPriority, TimerQueue, profiler,
     queue::{PriorityQueueReceiver, PriorityQueueSender},
 };
 
@@ -72,49 +67,6 @@ impl IdleTracker {
     }
 }
 
-struct TimerQueue {
-    state: Mutex<TimerQueueState>,
-    condvar: Condvar,
-}
-
-struct TimerQueueState {
-    heap: BinaryHeap<TimerEntry>,
-    next_seq: u64,
-}
-
-struct TimerEntry {
-    due: Instant,
-    seq: u64,
-    runnable: RunnableVariant,
-}
-
-impl PartialEq for TimerEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for TimerEntry {}
-
-impl PartialOrd for TimerEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for TimerEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Reversed so that the entry with the earliest due time (breaking ties
-        // by insertion order) is at the top of the max-heap.
-        let Self {
-            due,
-            seq,
-            runnable: _,
-        } = self;
-        other.due.cmp(due).then_with(|| other.seq.cmp(seq))
-    }
-}
-
 impl Default for ThreadedDispatcher {
     fn default() -> Self {
         Self::new()
@@ -152,51 +104,25 @@ impl ThreadedDispatcher {
         }
         drop(background_receiver);
 
-        let timers = Arc::new(TimerQueue {
-            state: Mutex::new(TimerQueueState {
-                heap: BinaryHeap::new(),
-                next_seq: 0,
-            }),
-            condvar: Condvar::new(),
-        });
+        let timers = Arc::new(TimerQueue::new());
         {
             let timers = timers.clone();
             let idle = idle.clone();
             thread::Builder::new()
                 .name("ThreadedDispatcherTimer".to_owned())
                 .spawn(move || {
-                    let mut state = timers.state.lock();
-                    loop {
-                        let Some(entry) = state.heap.peek() else {
-                            timers.condvar.wait(&mut state);
-                            continue;
-                        };
-                        let due = entry.due;
-                        if due > Instant::now() {
-                            timers.condvar.wait_until(&mut state, due);
-                            continue;
-                        }
-                        let Some(entry) = state.heap.pop() else {
-                            continue;
-                        };
-                        // Count the firing timer as in-flight before releasing
-                        // the lock so it can spawn follow-up work that
-                        // `run_until_idle` will wait for. Lock order is always
-                        // timer state, then in-flight count; `run_until_idle`
-                        // never takes them in the opposite order.
-                        idle.increment();
-                        drop(state);
-
-                        {
-                            let _decrement = idle.decrement_on_drop();
-                            let location = entry.runnable.metadata().location;
-                            let spawned = entry.runnable.metadata().spawned;
-                            profiler::update_running_task(spawned, location);
-                            entry.runnable.run();
-                            profiler::save_task_timing();
-                        }
-
-                        state = timers.state.lock();
+                    // Count the firing timer as in-flight before releasing the
+                    // timer queue lock so it can spawn follow-up work that
+                    // `run_until_idle` will wait for. Lock order is always
+                    // timer state, then in-flight count; `run_until_idle` never
+                    // takes them in the opposite order.
+                    while let Some(runnable) = timers.wait_next(|| idle.increment()) {
+                        let _decrement = idle.decrement_on_drop();
+                        let location = runnable.metadata().location;
+                        let spawned = runnable.metadata().spawned;
+                        profiler::update_running_task(spawned, location);
+                        runnable.run();
+                        profiler::save_task_timing();
                     }
                 })
                 .expect("failed to spawn threaded dispatcher timer");
@@ -237,7 +163,7 @@ impl ThreadedDispatcher {
 
             // Checked before taking the in-flight lock; the timer thread
             // locks them in the opposite order, so nesting would deadlock.
-            if self.has_due_timer() {
+            if self.timers.has_due() {
                 // Poll briefly: a firing timer leaves the heap just before it
                 // registers as in-flight.
                 let mut inflight = self.idle.inflight.lock();
@@ -375,22 +301,14 @@ impl ThreadedDispatcher {
     /// awaiting the timer. Call [`Self::run_until_idle`] after this method to
     /// drain any work that cancellation unblocks.
     pub fn cancel_pending_timers(&self) -> usize {
-        let timers = {
-            let mut state = self.timers.state.lock();
-            let timers: Vec<_> = state.heap.drain().collect();
-            self.timers.condvar.notify_all();
-            timers
-        };
-        let canceled = timers.len();
-        drop(timers);
-        canceled
+        self.timers.cancel_pending()
     }
 
     /// Describes the dispatcher's idle-tracking state, for diagnosing
     /// workloads that fail to reach quiescence.
     pub fn debug_state(&self) -> String {
         let inflight = *self.idle.inflight.lock();
-        let timers = self.timers.state.lock().heap.len();
+        let timers = self.timers.len();
         let main_queue_has_work = self.main_queue_has_work();
         format!(
             "ThreadedDispatcher {{ inflight: {inflight}, pending_timers: {timers}, \
@@ -403,15 +321,7 @@ impl ThreadedDispatcher {
     /// that aren't due yet are ignored, as in [`Self::run_until_idle`].
     #[cfg(any(test, feature = "bench-support"))]
     pub(crate) fn is_idle(&self) -> bool {
-        !self.main_queue_has_work() && !self.has_due_timer() && *self.idle.inflight.lock() == 0
-    }
-
-    fn has_due_timer(&self) -> bool {
-        let state = self.timers.state.lock();
-        state
-            .heap
-            .peek()
-            .is_some_and(|entry| entry.due <= Instant::now())
+        !self.main_queue_has_work() && !self.timers.has_due() && *self.idle.inflight.lock() == 0
     }
 
     fn main_queue_has_work(&self) -> bool {
@@ -477,17 +387,7 @@ impl PlatformDispatcher for ThreadedDispatcher {
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
-        // A timer past the end of the clock is due after the process is long gone.
-        const FAR_FUTURE: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
-        let now = Instant::now();
-        let due = now
-            .checked_add(duration)
-            .unwrap_or_else(|| now + FAR_FUTURE);
-        let mut state = self.timers.state.lock();
-        let seq = state.next_seq;
-        state.next_seq += 1;
-        state.heap.push(TimerEntry { due, seq, runnable });
-        self.timers.condvar.notify_one();
+        self.timers.schedule_after(duration, runnable);
     }
 
     fn spawn_dedicated_thread(
