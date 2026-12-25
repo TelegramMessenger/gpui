@@ -208,7 +208,7 @@ impl Element for NativeViewElement {
         // occurrence in paint order blocks mouse input. An occurrence that is
         // clipped away paints nothing and doesn't count as the first.
         let is_visible = !bounds.intersect(&window.content_mask().bounds).is_empty();
-        let hitbox_index = window.rendered_frame.records.current().hitboxes.len();
+        let hitbox_index = window.rendered_frame.records.current_hitbox_count();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         if is_visible {
             window

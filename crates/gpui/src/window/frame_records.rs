@@ -8,6 +8,8 @@
 //! `window_control_hitboxes`, `native_view_hitboxes`, `debug_bounds`) live in
 //! [`FxHashMap`]s so empty views pay zero bytes and absent lanes skip in O(1).
 
+mod hover_index;
+
 #[cfg(any(test, feature = "inspector", debug_assertions))]
 use super::Hitbox;
 use super::{
@@ -16,24 +18,25 @@ use super::{
     painted_lines::PaintedLines,
     tab_stop::{TabStopMap, TabStopOperation},
 };
+#[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+use crate::Bounds;
 use crate::{
-    App, AtlasTextureId, EntityId, MonochromeSprite, NativeViewId, Scene, SharedString, TileId,
-    Window, WindowControlArea,
+    App, AtlasTextureId, EntityId, HitboxBehavior, MonochromeSprite, NativeViewId, Pixels, Point,
+    Scene, SharedString, TileId, Window, WindowControlArea,
     element::PathHash,
     elements::GroupHitbox,
     key_dispatch::DispatchNodeId,
     scene::{GlyphSprite, OpenLayer, PaintOperations, Primitive, SpriteAnimation, SpriteRecorder},
     text_system::LineLayoutIndex,
 };
-#[cfg(any(test, all(debug_assertions, feature = "test-support")))]
-use crate::{Bounds, Pixels};
 use gpui_util::collections::{FxBuildHasher, FxHashMap, FxHashSet};
+use hover_index::HoverIndex;
 
 type SparseMap<V> = FxHashMap<FrameRecordId, V>;
 use smallvec::SmallVec;
 use std::{
     any::TypeId,
-    cell::Cell,
+    cell::{Cell, RefCell},
     mem,
     ops::{ControlFlow, Range},
     rc::Rc,
@@ -326,14 +329,14 @@ struct RecordedLineLayouts {
 /// Hot per-subtree frame output owned by a cached view, deferred draw, or window root.
 #[derive(Default)]
 pub(crate) struct FrameRecord {
-    pub(crate) hitboxes: Vec<RecordedHitbox>,
+    hitboxes: Vec<RecordedHitbox>,
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
     /// Primitives, layers, and markers for child records in exact paint order.
     pub(crate) paint_operations: PaintOperations<FrameRecordId>,
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
     pub(crate) element_states: Vec<ElementStateId>,
     pub(crate) layout_scopes: Vec<PathHash>,
-    pub(crate) prepaint_children: Vec<Child>,
+    prepaint_children: Vec<Child>,
     pub(crate) paint_children: Vec<Child>,
     /// The lines of text of a view that is painted again. A refresh of the window has none.
     pub(super) painted_lines: Option<Box<PaintedLines>>,
@@ -608,6 +611,8 @@ pub(crate) struct FrameRecordsCheckpoint {
 /// Cap on pooled non-root [`FrameRecord`]s retained for buffer capacity reuse across frames.
 const MAX_RECORD_POOL: usize = 2048;
 const RECORD_POOL_SWEEP_INTERVAL: u64 = 64;
+const HOVER_SCAN_BUDGET_UNSET: usize = usize::MAX;
+const MIN_HOVER_SCAN_BUDGET: usize = 64;
 
 /// All [`FrameRecord`]s alive for a window's persistent [`super::Frame`].
 pub(crate) struct FrameRecords {
@@ -634,6 +639,9 @@ pub(crate) struct FrameRecords {
     reused_in_tx_retention: BufferRetention,
     touched_states_in_tx_retention: BufferRetention,
     taken_input_handler: Option<(FrameRecordId, usize)>,
+    hover_index: RefCell<HoverIndex>,
+    hover_index_valid: Cell<bool>,
+    hover_scan_budget: Cell<usize>,
 
     // Rare lanes stored sparsely so empty views pay zero bytes and absent lanes skip in O(1).
     // Items that must interleave with children store `after_child` = parent's child count
@@ -682,6 +690,9 @@ impl Default for FrameRecords {
             reused_in_tx_retention: BufferRetention::default(),
             touched_states_in_tx_retention: BufferRetention::default(),
             taken_input_handler: None,
+            hover_index: RefCell::new(HoverIndex::default()),
+            hover_index_valid: Cell::new(false),
+            hover_scan_budget: Cell::new(HOVER_SCAN_BUDGET_UNSET),
             line_layouts: SparseMap::with_hasher(FxBuildHasher),
             tooltip_requests: SparseMap::with_hasher(FxBuildHasher),
             deferred_draws: SparseMap::with_hasher(FxBuildHasher),
@@ -781,6 +792,36 @@ impl FrameRecords {
     #[inline]
     pub(crate) fn current(&mut self) -> &mut FrameRecord {
         &mut self.records[self.current]
+    }
+
+    #[inline]
+    fn invalidate_hover_index(&mut self) {
+        *self.hover_index_valid.get_mut() = false;
+        *self.hover_scan_budget.get_mut() = HOVER_SCAN_BUDGET_UNSET;
+    }
+
+    #[inline]
+    pub(crate) fn current_hitbox_count(&self) -> usize {
+        self.records[self.current].hitboxes.len()
+    }
+
+    #[inline]
+    pub(crate) fn push_hitbox(&mut self, hitbox: RecordedHitbox) {
+        self.invalidate_hover_index();
+        self.records[self.current].hitboxes.push(hitbox);
+    }
+
+    pub(crate) fn clear_hitbox_blocking(&mut self, from_index: usize, id: HitboxId) {
+        let hitboxes = &mut self.records[self.current].hitboxes;
+        if let Some(hitbox) = hitboxes
+            .iter_mut()
+            .skip(from_index)
+            .find(|hitbox| hitbox.id == id)
+            && hitbox.behavior != HitboxBehavior::Normal
+        {
+            hitbox.behavior = HitboxBehavior::Normal;
+            self.invalidate_hover_index();
+        }
     }
 
     pub(crate) fn get(&self, id: FrameRecordId) -> Option<&FrameRecord> {
@@ -994,6 +1035,8 @@ impl FrameRecords {
     /// [`CompactSlotMap`] so clean cached views can be reused in O(1). Returns the previous
     /// root to sweep at end-of-frame via [`Self::finish_frame`].
     pub(crate) fn begin_frame(&mut self) -> FrameRecordId {
+        self.hover_index.get_mut().on_begin_frame();
+        self.invalidate_hover_index();
         let prev_root = self.root;
         self.frame_generation = self.frame_generation.wrapping_add(1).max(1);
         // LIFO reuse can leave large buffers at the bottom of the pool indefinitely.
@@ -1326,7 +1369,8 @@ impl FrameRecords {
     /// Attaches an already-prepared record to `current.prepaint_children` (used to
     /// attach deferred draw records to the root in priority order).
     pub(crate) fn attach_prepaint_child(&mut self, id: FrameRecordId) {
-        let parent = self.current();
+        self.invalidate_hover_index();
+        let parent = &mut self.records[self.current];
         let offset = parent.hitboxes.len() as u32;
         parent.prepaint_children.push(Child { record: id, offset });
     }
@@ -1596,6 +1640,7 @@ impl FrameRecords {
             .frame_peak_touched_states_in_tx
             .max(self.touched_states_in_tx.len());
         self.tx_depth = self.tx_depth.saturating_sub(1);
+        self.invalidate_hover_index();
         let record_id = checkpoint.record;
         let mut freed = FreedRecords::default();
         if let Some(record) = self.records.get_mut(record_id) {
@@ -1685,6 +1730,76 @@ impl FrameRecords {
         mut visit: impl FnMut(&'a RecordedHitbox) -> ControlFlow<()>,
     ) {
         let _ = self.walk_hitboxes_rev(self.root, &mut visit);
+    }
+
+    #[inline]
+    pub(crate) fn is_hitbox_hovered_at(&self, id: HitboxId, position: Point<Pixels>) -> bool {
+        if self.hover_index_valid.get() {
+            if let Some(hovered) = self.hover_index.borrow().is_hovered_at(id, position) {
+                return hovered;
+            }
+            return self.is_hitbox_hovered_at_linear(id, position).0;
+        }
+        self.is_hitbox_hovered_at_cold(id, position)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_hitbox_hovered_at_cold(&self, id: HitboxId, position: Point<Pixels>) -> bool {
+        let Some(root) = self.records.get(self.root) else {
+            return false;
+        };
+        if root.hitboxes.is_empty() && root.prepaint_children.is_empty() {
+            return false;
+        }
+
+        let mut remaining = self.hover_scan_budget.get();
+        if remaining == HOVER_SCAN_BUDGET_UNSET {
+            remaining = self.estimated_hitbox_count(root).max(MIN_HOVER_SCAN_BUDGET);
+        }
+
+        if remaining > 0 {
+            let (hovered, compared) = self.is_hitbox_hovered_at_linear(id, position);
+            self.hover_scan_budget
+                .set(remaining.saturating_sub(compared));
+            return hovered;
+        }
+
+        let capacity_hint = self.estimated_hitbox_count(root);
+        let mut index = self.hover_index.borrow_mut();
+        index.build(self, capacity_hint);
+        self.hover_index_valid.set(true);
+        let result = index.is_hovered_at(id, position);
+        drop(index);
+        result.unwrap_or_else(|| self.is_hitbox_hovered_at_linear(id, position).0)
+    }
+
+    fn estimated_hitbox_count(&self, root: &FrameRecord) -> usize {
+        let mut count = root.hitboxes.len();
+        for child in root.prepaint_children.iter().take(32) {
+            if let Some(record) = self.records.get(child.record) {
+                count = count.saturating_add(record.hitboxes.len());
+            }
+        }
+        count
+    }
+
+    fn is_hitbox_hovered_at_linear(&self, id: HitboxId, position: Point<Pixels>) -> (bool, usize) {
+        let mut hovered = false;
+        let mut compared = 0usize;
+        self.hitboxes_rev(|hitbox| {
+            compared += 1;
+            let blocks_hover = match hitbox.behavior {
+                HitboxBehavior::Normal => false,
+                HitboxBehavior::BlockMouse | HitboxBehavior::BlockMouseExceptScroll => true,
+            };
+            if (hitbox.id == id || blocks_hover) && hitbox.contains(position) {
+                hovered = hitbox.id == id;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        (hovered, compared)
     }
 
     fn walk_hitboxes_rev<'a>(
@@ -1966,18 +2081,24 @@ impl FrameRecords {
             },
         );
         let mut seen = FxHashSet::default();
+        let mut changed = false;
         for (record_id, native_id, hitbox_ix) in ordered {
             if let Some(hitbox) = self
                 .records
                 .get_mut(record_id)
                 .and_then(|record| record.hitboxes.get_mut(hitbox_ix))
             {
-                hitbox.behavior = if seen.insert(native_id) {
+                let behavior = if seen.insert(native_id) {
                     crate::HitboxBehavior::BlockMouse
                 } else {
                     crate::HitboxBehavior::Normal
                 };
+                changed |= hitbox.behavior != behavior;
+                hitbox.behavior = behavior;
             }
+        }
+        if changed {
+            self.invalidate_hover_index();
         }
     }
 
@@ -2013,6 +2134,9 @@ impl FrameRecords {
                 changed |= hitbox.behavior != behavior;
                 hitbox.behavior = behavior;
             }
+        }
+        if changed {
+            self.invalidate_hover_index();
         }
         changed
     }

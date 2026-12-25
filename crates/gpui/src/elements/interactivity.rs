@@ -2664,7 +2664,7 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
     ) -> R {
-        let first_hitbox = window.rendered_frame.records.current().hitboxes.len();
+        let first_hitbox = window.rendered_frame.records.current_hitbox_count();
         let mut own_hidden_hitbox = None;
         let result = self.prepaint_contents::<MOVE_TEXT_STYLE, R>(
             global_id,
@@ -2678,11 +2678,10 @@ impl Interactivity {
             f,
         );
         if let Some(id) = own_hidden_hitbox {
-            let hitboxes = &mut window.rendered_frame.records.current().hitboxes;
-            let mut added = hitboxes.iter_mut().skip(first_hitbox);
-            if let Some(hitbox) = added.find(|hitbox| hitbox.id == id) {
-                hitbox.behavior = HitboxBehavior::Normal;
-            }
+            window
+                .rendered_frame
+                .records
+                .clear_hitbox_blocking(first_hitbox, id);
         }
         result
     }
