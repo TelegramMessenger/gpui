@@ -214,6 +214,18 @@ impl<S: CpuSurface> Renderer<S> {
         Ok(Self::Cpu(window))
     }
 
+    #[cfg(all(test, feature = "wayland"))]
+    pub(crate) fn new_cpu(surface: S, size: Size<DevicePixels>, transparent: bool) -> Self {
+        let mut window = CpuWindow {
+            renderer: CpuRenderer::default(),
+            surface,
+            size: Size::default(),
+            transparent,
+        };
+        window.configure(size, transparent);
+        Self::Cpu(window)
+    }
+
     /// The memory of the window, if it is drawn on the processor.
     pub(crate) fn cpu_surface(&mut self) -> Option<&mut S> {
         match self {

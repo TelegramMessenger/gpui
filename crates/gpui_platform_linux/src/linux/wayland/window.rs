@@ -213,6 +213,7 @@ pub(super) struct WaylandWindowState {
     maximized: bool,
     /// `Hidden` while the `xdg_toplevel` `suspended` state (xdg-shell v6) is set.
     visibility: WindowVisibility,
+    buffer_release: Option<Task<()>>,
     tiling: Tiling,
     /// The last bounds the window had while neither tiled, maximized nor fullscreen.
     window_bounds: Bounds<Pixels>,
@@ -256,6 +257,8 @@ fn toplevel_scale(numerator: u32) -> f32 {
 
 /// How long a window has to keep its size until its buffers get that size again.
 const RESIZE_PAUSE: Duration = Duration::from_millis(300);
+
+const HIDDEN_WINDOW_KEEPS_BUFFERS: Duration = Duration::from_secs(30);
 
 fn set_crop(
     viewport: Option<&wp_viewport::WpViewport>,
@@ -912,6 +915,7 @@ impl WaylandWindowState {
             fullscreen: false,
             maximized: false,
             visibility: WindowVisibility::Visible,
+            buffer_release: None,
             tiling: Tiling::default(),
             window_bounds: bounds,
             was_untiled: false,
@@ -939,6 +943,13 @@ impl WaylandWindowState {
     pub(super) fn is_transparent(&self) -> bool {
         self.decorations == WindowDecorations::Client
             || self.background_appearance != WindowBackgroundAppearance::Opaque
+    }
+
+    fn release_buffers(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_buffers();
+            self.redraw_requested = true;
+        }
     }
 
     /// Follows the subpixels of the window's output. Returns whether their order changed.
@@ -1239,6 +1250,7 @@ impl Drop for WaylandWindow {
         }
 
         state.renderer.take();
+        state.buffer_release = None;
         // A window that was opened from this one keeps the state alive.
         state.accesskit_adapter.take();
 
@@ -1332,6 +1344,7 @@ impl WaylandWindow {
 
         // A popup belongs to a visible window and is not activated on its own.
         let is_popup = matches!(surface_state, WaylandSurfaceState::Popup(_));
+        let starts_hidden = !params.show && !is_popup;
         let frame_loop = if params.show || is_popup {
             FrameLoop::Unconfigured
         } else {
@@ -1371,6 +1384,11 @@ impl WaylandWindow {
             WindowBounds::Maximized(_) => this.zoom(),
             WindowBounds::Fullscreen(_) => this.toggle_fullscreen(),
             WindowBounds::Windowed(_) => {}
+        }
+
+        if starts_hidden {
+            this.0
+                .release_buffers_after(HIDDEN_WINDOW_KEEPS_BUFFERS, &mut this.borrow_mut());
         }
 
         // Kick things off
@@ -1670,8 +1688,37 @@ impl WaylandWindowStatePtr {
         self.state.borrow().limit_size();
     }
 
+    fn keep_buffers_while(&self, visibility: WindowVisibility, state: &mut WaylandWindowState) {
+        if visibility.is_visible() {
+            state.buffer_release = None;
+        } else {
+            self.release_buffers_after(HIDDEN_WINDOW_KEEPS_BUFFERS, state);
+        }
+    }
+
+    fn release_buffers_after(&self, delay: Duration, state: &mut WaylandWindowState) {
+        let window = self.clone();
+        let executor = &state.globals.executor;
+        let delay = executor.background_executor().timer(delay);
+        state.buffer_release = Some(executor.spawn(async move {
+            delay.await;
+            let mut state = window.state.borrow_mut();
+            state.release_buffers();
+            if let Some(backend) = state.surface.backend().upgrade() {
+                let connection = wayland_client::Connection::from_backend(backend);
+                connection.flush().ok();
+            }
+        }));
+    }
+
     /// Draws the first frame of a window that was opened with `show: false`.
     fn show(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.visibility.is_visible() {
+                state.buffer_release = None;
+            }
+        }
         match self.frame_loop.get() {
             FrameLoop::UnconfiguredHidden => self.frame_loop.set(FrameLoop::Unconfigured),
             FrameLoop::Hidden => {
@@ -1809,6 +1856,9 @@ impl WaylandWindowStatePtr {
                 || visibility_changed
                 || configure.resizing
                 || !matches!(state.surface_state, WaylandSurfaceState::Xdg(_));
+            if visibility_changed {
+                self.keep_buffers_while(configure.visibility, &mut state);
+            }
             drop(state);
             if visibility_changed {
                 self.report_visibility(configure.visibility);
@@ -2990,17 +3040,18 @@ impl PlatformWindow for WaylandWindow {
             return gpui::DrawOutcome::Presented;
         };
 
+        let raw_window = RawWindow {
+            window: state.surface.id().as_ptr().cast::<std::ffi::c_void>(),
+            display: state
+                .surface
+                .backend()
+                .upgrade()
+                .unwrap()
+                .display_ptr()
+                .cast::<std::ffi::c_void>(),
+        };
+
         if renderer.device_lost() {
-            let raw_window = RawWindow {
-                window: state.surface.id().as_ptr().cast::<std::ffi::c_void>(),
-                display: state
-                    .surface
-                    .backend()
-                    .upgrade()
-                    .unwrap()
-                    .display_ptr()
-                    .cast::<std::ffi::c_void>(),
-            };
             if let Err(error) = renderer.recover(&raw_window) {
                 crate::linux::gpu_recovery::GpuRecovery::log_attempt_error(&error);
                 state.redraw_requested = false;
@@ -3023,28 +3074,35 @@ impl PlatformWindow for WaylandWindow {
         }
         // Presenting commits the buffer together with the part of it that the frame covers. Without
         // a new buffer, the old one keeps its part: one outside of the buffer is a protocol error.
-        let shown_crop = state.crop;
-        let crop = renderer.frame_crop();
-        set_crop(state.viewport.as_ref(), &mut state.crop, crop);
-        let presented = renderer.draw(scene);
-        if !presented {
-            set_crop(state.viewport.as_ref(), &mut state.crop, shown_crop);
+        let presented = if renderer.restore_surface(&raw_window) {
+            let shown_crop = state.crop;
+            let crop = renderer.frame_crop();
+            set_crop(state.viewport.as_ref(), &mut state.crop, crop);
+            let presented = renderer.draw(scene);
+            if !presented {
+                set_crop(state.viewport.as_ref(), &mut state.crop, shown_crop);
+            }
+            presented
+        } else {
+            false
+        };
+        let is_cpu = renderer.cpu_surface().is_some();
+        if renderer.needs_redraw() {
+            state.redraw_requested = true;
         }
         if presented {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+            self.0.keep_buffers_while(state.visibility, state);
+            gpui::DrawOutcome::Presented
         } else {
             state.presentation = state.presentation.failed();
             self.0.frame_loop.set(FrameLoop::PresentationFailed);
-        }
-
-        if renderer.needs_redraw() {
-            state.redraw_requested = true;
-        }
-        if !presented && renderer.cpu_surface().is_some() {
-            gpui::DrawOutcome::Deferred
-        } else {
-            gpui::DrawOutcome::Presented
+            if is_cpu {
+                gpui::DrawOutcome::Deferred
+            } else {
+                gpui::DrawOutcome::Presented
+            }
         }
     }
 

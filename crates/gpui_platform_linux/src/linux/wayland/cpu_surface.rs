@@ -9,6 +9,7 @@ use std::{
 use anyhow::Context as _;
 use gpui::{Bounds, DevicePixels, Scene, Size};
 use gpui_renderer_cpu::{Canvas, CpuRenderer, MAX_DAMAGE_REGIONS};
+use raw_window_handle::HasWindowHandle;
 use smallvec::{SmallVec, smallvec};
 use wayland_client::{
     Proxy,
@@ -16,7 +17,7 @@ use wayland_client::{
 };
 
 use super::client::Globals;
-use crate::linux::{CpuSurface, SharedMemory};
+use crate::linux::{CpuSurface, Renderer, SharedMemory};
 
 const MAX_BUFFERS: usize = 3;
 
@@ -186,6 +187,29 @@ impl WaylandCpuSurface {
         }
     }
 
+    pub(super) fn release_memory(&mut self) {
+        self.buffers.clear();
+        self.presented = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_buffers(&self) -> bool {
+        !self.buffers.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffer_ids(&self) -> Vec<(u32, u32)> {
+        self.buffers
+            .iter()
+            .map(|buffer| {
+                (
+                    buffer.proxy.id().protocol_id(),
+                    buffer.pool.id().protocol_id(),
+                )
+            })
+            .collect()
+    }
+
     /// Finds or makes a buffer for the next frame that the compositor doesn't read, unless it
     /// reads all of them.
     fn slot_to_draw(&mut self) -> anyhow::Result<Option<usize>> {
@@ -292,6 +316,23 @@ impl CpuSurface for WaylandCpuSurface {
 
     fn is_intact(&self) -> bool {
         self.presented.is_some()
+    }
+}
+
+impl Renderer<WaylandCpuSurface> {
+    pub(super) fn release_buffers(&mut self) {
+        if let Self::Wgpu(renderer) = self {
+            renderer.unconfigure_surface();
+        } else if let Some(surface) = self.cpu_surface() {
+            surface.release_memory();
+        }
+    }
+
+    pub(super) fn restore_surface<W: HasWindowHandle>(&mut self, window: &W) -> bool {
+        match self {
+            Self::Wgpu(renderer) => renderer.restore_surface(window),
+            Self::Cpu(_) => true,
+        }
     }
 }
 
@@ -493,6 +534,38 @@ mod tests {
                 assert!(resized.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn releasing_memory_drops_buffers_and_the_next_frame_redraws() {
+        let client = TestClient::connect();
+        let mut window = TestWindow::new(&client);
+        window.configure(80, 60, false);
+        let square = [(4, 5, gpui::red())];
+        assert!(window.draw(&square));
+        assert!(window.surface.is_intact());
+        let (buffer_id, pool_id) = window.surface.buffer_ids()[0];
+        let old_availability = window.surface.buffers[0].availability.clone();
+
+        window.surface.release_memory();
+        assert!(!window.surface.has_buffers());
+        assert!(!window.surface.is_intact());
+        assert_eq!(client.requests(buffer_id, REQ_DESTROY_OPCODE).len(), 1);
+        assert_eq!(
+            client
+                .requests(pool_id, wl_shm_pool::REQ_DESTROY_OPCODE)
+                .len(),
+            1
+        );
+        old_availability.released();
+
+        assert!(window.draw(&square));
+        assert!(window.surface.has_buffers());
+        assert!(window.surface.is_intact());
+        let (new_buffer_id, new_pool_id) = window.surface.buffer_ids()[0];
+        assert_ne!(new_buffer_id, buffer_id);
+        assert_ne!(new_pool_id, pool_id);
+        window.close(&client);
     }
 
     #[test]

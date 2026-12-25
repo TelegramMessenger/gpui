@@ -76,6 +76,7 @@ impl WaylandWindow {
             fullscreen: false,
             maximized: false,
             visibility: WindowVisibility::Visible,
+            buffer_release: None,
             tiling: Tiling::default(),
             window_bounds: bounds,
             was_untiled: false,
@@ -1039,4 +1040,128 @@ fn a_frame_has_the_size_that_came_with_its_callback() {
     client.dispatch();
     let expected = [size(px(800.), px(600.)), size(px(900.), px(700.))];
     assert_eq!(*sizes.borrow(), expected);
+}
+
+#[test]
+fn a_hidden_window_gives_back_its_buffers() {
+    use wayland_client::protocol::{wl_buffer, wl_shm_pool};
+
+    let mut client = TestClient::connect_with_foreground_executor(&[]);
+    let window = client.open_window();
+    let surface_id = window.0.surface().id().protocol_id();
+    {
+        let mut state = window.borrow_mut();
+        let cpu_surface = WaylandCpuSurface::new(state.surface.clone(), state.globals.clone());
+        let device_size = state.bounds.to_device_pixels(state.scale).size;
+        state.renderer = Some(Renderer::new_cpu(cpu_surface, device_size, true));
+    }
+
+    let waits = || window.borrow().buffer_release.is_some();
+    let has_buffers = || {
+        let mut state = window.borrow_mut();
+        state
+            .renderer
+            .as_mut()
+            .and_then(Renderer::cpu_surface)
+            .as_deref()
+            .is_some_and(WaylandCpuSurface::has_buffers)
+    };
+    let buffer_ids = || {
+        let mut state = window.borrow_mut();
+        state
+            .renderer
+            .as_mut()
+            .and_then(Renderer::cpu_surface)
+            .as_deref()
+            .map(WaylandCpuSurface::buffer_ids)
+            .unwrap_or_default()
+    };
+    let mut wait_until = |done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline);
+            client.dispatch();
+            std::thread::yield_now();
+        }
+    };
+    let mut scene = Scene::default();
+    scene.finish();
+
+    send_toplevel_configure(&window, 800, 600, &[], 1);
+    assert!(window.visibility().is_visible());
+    assert!(!waits());
+    window.draw(&scene);
+    assert!(has_buffers());
+    assert!(!waits());
+
+    send_toplevel_configure(&window, 800, 600, &[xdg_toplevel::State::Suspended], 2);
+    assert!(!window.visibility().is_visible());
+    assert!(waits());
+    assert!(has_buffers());
+
+    send_toplevel_configure(&window, 800, 600, &[], 3);
+    assert!(window.visibility().is_visible());
+    assert!(!waits());
+    assert!(has_buffers());
+
+    send_toplevel_configure(&window, 800, 600, &[xdg_toplevel::State::Suspended], 4);
+    assert!(!window.visibility().is_visible());
+    assert!(waits());
+    assert!(has_buffers());
+    let (buffer_id, pool_id) = buffer_ids()[0];
+
+    window.borrow_mut().redraw_requested = false;
+    window
+        .0
+        .release_buffers_after(Duration::ZERO, &mut window.borrow_mut());
+    wait_until(&|| !has_buffers());
+    assert!(window.0.redraws());
+    assert_eq!(
+        client
+            .requests(buffer_id, wl_buffer::REQ_DESTROY_OPCODE)
+            .len(),
+        1
+    );
+    assert_eq!(
+        client
+            .requests(pool_id, wl_shm_pool::REQ_DESTROY_OPCODE)
+            .len(),
+        1
+    );
+    let attaches = client.requests(surface_id, wl_surface::REQ_ATTACH_OPCODE);
+    assert!(!attaches.is_empty());
+    assert!(attaches.iter().all(|arguments| arguments[0] != 0));
+
+    window.borrow_mut().buffer_release = None;
+    window.draw_if_changed(&scene);
+    assert!(has_buffers());
+    assert!(waits());
+    let (restored_buffer_id, restored_pool_id) = buffer_ids()[0];
+    assert_ne!(restored_buffer_id, buffer_id);
+    assert_ne!(restored_pool_id, pool_id);
+    let attaches = client.requests(surface_id, wl_surface::REQ_ATTACH_OPCODE);
+    assert!(attaches.iter().all(|arguments| arguments[0] != 0));
+
+    let state = Rc::downgrade(&window.0.state);
+    let ptr = window.0.clone();
+    drop(window);
+    assert!(ptr.state.borrow().buffer_release.is_none());
+    drop(ptr);
+    client.dispatch();
+    assert!(state.upgrade().is_none());
+}
+
+#[test]
+fn show_cancels_buffer_release_for_a_hidden_window() {
+    let client = TestClient::connect_with_foreground_executor(&[]);
+    let window = client.open_window();
+    window.0.frame_loop.set(FrameLoop::Hidden);
+    window
+        .0
+        .release_buffers_after(HIDDEN_WINDOW_KEEPS_BUFFERS, &mut window.borrow_mut());
+    assert!(window.borrow().buffer_release.is_some());
+
+    window.0.show();
+    assert!(window.borrow().buffer_release.is_none());
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Scheduled);
 }
