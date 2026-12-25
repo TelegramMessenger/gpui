@@ -2,6 +2,7 @@ mod fallback_fonts;
 mod glyph_batches;
 mod plain_text;
 mod shaped_words;
+mod shaping_locale;
 mod simple_text;
 
 use std::{
@@ -104,6 +105,7 @@ struct FontInfo {
     font_collection: IDWriteFontCollection1,
     tab_interval_em: OnceLock<f32>,
     simple_text_needs_no_typography: OnceLock<bool>,
+    language_drops_features: OnceLock<bool>,
     draws_own_face: AtomicBool,
     shaped_words: Mutex<ShapedWords>,
 }
@@ -497,6 +499,7 @@ impl DirectWriteState {
                 font_collection,
                 tab_interval_em: OnceLock::new(),
                 simple_text_needs_no_typography: OnceLock::new(),
+                language_drops_features: OnceLock::new(),
                 draws_own_face: AtomicBool::new(false),
                 shaped_words: Mutex::default(),
             },
@@ -538,6 +541,7 @@ impl DirectWriteState {
             font_collection,
             tab_interval_em: OnceLock::new(),
             simple_text_needs_no_typography: OnceLock::new(),
+            language_drops_features: OnceLock::new(),
             draws_own_face: AtomicBool::new(false),
             shaped_words: Mutex::default(),
         })
@@ -853,6 +857,7 @@ impl DirectWriteState {
                     font_collection: collection.clone(),
                     tab_interval_em: OnceLock::new(),
                     simple_text_needs_no_typography: OnceLock::new(),
+                    language_drops_features: OnceLock::new(),
                     draws_own_face: AtomicBool::new(false),
                     shaped_words: Mutex::default(),
                 };
@@ -1117,6 +1122,7 @@ impl DirectWriteState {
                 self.set_fallback_fonts(components, &text_layout, text, text_wide, font_runs)?;
             }
             named.set_fonts(&text_layout)?;
+            self.leave_out_languages(components, &text_layout, text, font_runs)?;
             // A right-to-left line already has a width, measured with the typography.
             if needs_typography && !right_to_left {
                 for range in named.without_typography(text_wide) {

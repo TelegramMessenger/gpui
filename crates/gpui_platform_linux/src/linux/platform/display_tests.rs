@@ -44,7 +44,8 @@ fn isolated_display_input_and_clipboard() {
     }
     run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
         Box::pin(async move {
-            let timeout = cx.background_executor().timer(Duration::from_secs(30));
+            // All checks together take more than 30 seconds on a busy computer.
+            let timeout = cx.background_executor().timer(Duration::from_secs(120));
             let exercise = async {
                 #[cfg(feature = "x11")]
                 check_rapid_key_taps(cx).await;

@@ -7,7 +7,7 @@ use gpui_util::ResultExt as _;
 use smallvec::SmallVec;
 use windows::{
     Win32::Graphics::DirectWrite::*,
-    core::{BOOL, Interface as _, PCWSTR, Result},
+    core::{BOOL, HSTRING, Interface as _, PCWSTR, Result},
 };
 
 use super::{
@@ -49,7 +49,7 @@ fn script(character: char) -> Option<Script> {
 }
 
 pub(super) struct PlainTextAnalyzer {
-    analyzer: IDWriteTextAnalyzer1,
+    analyzer: IDWriteTextAnalyzer2,
     common: Option<DWRITE_SCRIPT_ANALYSIS>,
     latin: Option<DWRITE_SCRIPT_ANALYSIS>,
     cyrillic: Option<DWRITE_SCRIPT_ANALYSIS>,
@@ -58,7 +58,7 @@ pub(super) struct PlainTextAnalyzer {
 impl PlainTextAnalyzer {
     pub(super) fn new(factory: &IDWriteFactory5) -> Result<Self> {
         // SAFETY: `factory` is a live COM object.
-        let analyzer: IDWriteTextAnalyzer1 = unsafe { factory.CreateTextAnalyzer()? }.cast()?;
+        let analyzer: IDWriteTextAnalyzer2 = unsafe { factory.CreateTextAnalyzer()? }.cast()?;
         let script = |code: &[u8; 4]| {
             (0..512)
                 .map(|script| DWRITE_SCRIPT_ANALYSIS {
@@ -81,6 +81,35 @@ impl PlainTextAnalyzer {
             latin,
             cyrillic,
         })
+    }
+
+    /// Returns the features that Latin text can get in a locale, or none if there was an error.
+    pub(super) fn latin_features(
+        &self,
+        font_face: &IDWriteFontFace3,
+        locale: &HSTRING,
+    ) -> Vec<DWRITE_FONT_FEATURE_TAG> {
+        /// More than OpenType has registered.
+        const MAX_FEATURES: usize = 512;
+
+        let Some(latin) = self.latin else {
+            return Vec::new();
+        };
+        let mut features = vec![DWRITE_FONT_FEATURE_TAG::default(); MAX_FEATURES];
+        let mut count = 0;
+        // SAFETY: The analyzer, the face and the locale are live, and the out pointers are valid
+        // for the call. DirectWrite writes no more tags than `features` has elements.
+        let result = unsafe {
+            self.analyzer.GetTypographicFeatures(
+                font_face,
+                latin,
+                locale,
+                &mut count,
+                &mut features,
+            )
+        };
+        features.truncate(result.log_err().map_or(0, |()| count as usize));
+        features
     }
 
     fn nominal_glyphs(&self, text: &[u16], font: &FontInfo, glyphs: &mut [u16]) -> Option<bool> {
@@ -239,7 +268,7 @@ impl PlainTextScratch {
         first_start: usize,
     ) -> Option<()> {
         let analyzer = &components.plain_text;
-        let locale = &components.locale;
+        let locale = font.shaping_locale(components);
         let script = match script {
             Script::Latin => analyzer.latin.as_ref()?,
             Script::Cyrillic => analyzer.cyrillic.as_ref()?,

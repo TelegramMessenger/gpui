@@ -637,8 +637,8 @@ fn stands_alone(character: char) -> bool {
     }
 }
 
-/// Whether the font of a character depends on [`HanForms`].
-fn is_east_asian_character(character: char) -> bool {
+/// Whether a character is Chinese or Japanese, so that its form depends on the language.
+pub(super) fn is_east_asian_character(character: char) -> bool {
     is_han(character) || is_kana(character)
 }
 
@@ -678,7 +678,7 @@ fn start_of(text: &str, utf16_len: u32) -> Option<&str> {
     (left == 0 && !start.is_empty()).then_some(start)
 }
 
-fn utf16_len(text: &str) -> u32 {
+pub(super) fn utf16_len(text: &str) -> u32 {
     text.chars()
         .map(|character| character.len_utf16() as u32)
         .sum()

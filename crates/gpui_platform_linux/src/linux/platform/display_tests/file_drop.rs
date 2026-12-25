@@ -291,7 +291,7 @@ fn drag_over(target: u32) -> (RustConnection, u32) {
     send(&connection, target, "XdndEnter", enter);
     let position = [source, 0, position, 0, copy];
     send(&connection, target, "XdndPosition", position);
-    let mut has_data = false;
+    let (mut has_data, mut moved_with_data) = (false, false);
     loop {
         match connection.wait_for_event().unwrap() {
             Event::SelectionRequest(request) => {
@@ -300,11 +300,13 @@ fn drag_over(target: u32) -> (RustConnection, u32) {
                 has_data = true;
             }
             Event::ClientMessage(message) if message.type_ == status => {
-                // The first answer can come before the window has read the files.
-                if has_data {
+                // The window has read the files once it answers a move that came after them. The
+                // first answer after them can be to an earlier move.
+                if moved_with_data {
                     return (connection, source);
                 }
                 send(&connection, target, "XdndPosition", position);
+                moved_with_data = has_data;
             }
             _ => {}
         }
