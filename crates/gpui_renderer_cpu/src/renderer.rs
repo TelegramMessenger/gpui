@@ -3,7 +3,7 @@ use std::rc::Rc;
 #[cfg(not(gpui_frame_damage))]
 use crate::damage::FrameDamage;
 use crate::{DamageRegion, MAX_DAMAGE_REGIONS};
-use gpui::{Bounds, ContentMask, ScaledPixels, Scene};
+use gpui::{Bounds, ContentMask, ScaledPixels, Scene, Size};
 #[cfg(gpui_frame_damage)]
 use gpui::{FrameDamage, FrameTarget, PaintedFrame};
 use smallvec::SmallVec;
@@ -144,7 +144,9 @@ impl CpuRenderer {
         if !scene.customs.is_empty() && !std::mem::replace(&mut self.skipped_custom_passes, true) {
             log::warn!("custom passes need a GPU, so they are not drawn");
         }
-        self.atlas.with_tiles(|tiles| {
+        let Size { width, height } = canvas.size();
+        let pixels = width.0 as usize * height.0 as usize;
+        self.atlas.with_tiles(pixels, |tiles| {
             let frame = Frame {
                 batches: Batches::new(scene),
                 regions,
@@ -503,6 +505,91 @@ mod tests {
         assert_eq!(atlas.texture_bytes(tile.texture_id), bytes, "cropping");
         assert_eq!(draw(other, 1.), second);
         assert_eq!(atlas.texture_bytes(tile.texture_id), bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn pictures_that_move_look_as_if_they_were_scaled_again() -> Result<()> {
+        let mut state = 0x5eed_u32;
+        let mut random = move |below: u32| {
+            state = state.wrapping_mul(0x0801_6385).wrapping_add(1);
+            (state >> 16) % below
+        };
+        let sources = [(100, 90, true), (150, 200, false), (31, 40, true)].map(|source| {
+            let (width, height, is_opaque) = source;
+            let texels = std::iter::repeat_with(|| random(1 << 16) << 16 | random(1 << 16));
+            let alpha = if is_opaque { 0xff00_0000 } else { 0 };
+            let texels = texels.map(|texel| (texel | alpha).to_le_bytes());
+            let pixels = texels.take(width * height).flatten().collect::<Vec<_>>();
+            let extent = size(DevicePixels(width as i32), DevicePixels(height as i32));
+            (extent, pixels)
+        });
+        let upload = |renderer: &CpuRenderer| {
+            let tiles = sources.iter().enumerate().map(|(id, (extent, pixels))| {
+                let mut build = || Ok(Some((*extent, pixels.as_slice().into())));
+                let atlas = renderer.sprite_atlas();
+                let tile = atlas.get_or_insert_with(image_key(id), &mut build)?;
+                tile.context("the atlas has no tile")
+            });
+            tiles.collect::<Result<Vec<_>>>()
+        };
+        let mut renderer = CpuRenderer::default();
+        let tiles = upload(&renderer)?;
+        let mut sprites = Vec::new();
+        for index in 0..18 {
+            let tile = tiles[index % tiles.len()];
+            let sides = [tile.bounds.size.width, tile.bounds.size.height];
+            // From two fifths of the size to a bit more than all of it.
+            let [width, height] =
+                sides.map(|side| side.0 as u32 * 2 / 5 + random(side.0 as u32 * 4 / 5));
+            sprites.push(PolychromeSprite {
+                order: 0,
+                #[cfg(gpui_corner_curve)]
+                corner_curve: Default::default(),
+                pad: random(2) as u16,
+                tile,
+                grayscale: (random(4) == 0).into(),
+                opacity: [1.0, 1.0, 0.6][random(3) as usize],
+                bounds: Bounds {
+                    origin: point((random(120) as f32 - 30.0).into(), 0.0.into()),
+                    size: size((width as f32).into(), (height as f32).into()),
+                },
+                content_mask: ContentMask {
+                    bounds: square(4.0, 7.0, 100.0),
+                },
+                corner_radii: gpui::Corners::all((random(3) as f32 * 7.5).into()),
+            });
+        }
+        let original = renderer.sprite_atlas().texture_bytes(tiles[0].texture_id);
+        for frame in 0..80 {
+            // Some frames show the pictures between two pixels, only a part or not all of them.
+            let part = if frame % 11 == 10 { 0.25 } else { 0.0 };
+            for (index, sprite) in sprites.iter_mut().enumerate() {
+                let y = (index * 23 + frame * (1 + index % 3)) % 160;
+                sprite.bounds.origin.y = (y as f32 - 40.0 + part).into();
+            }
+            let region = DamageRegion {
+                left: if frame % 5 == 0 { 40 } else { 0 },
+                top: 0,
+                right: if frame % 7 == 0 { 60 } else { SIDE as i32 },
+                bottom: SIDE as i32,
+            };
+            let shown = &sprites[..sprites.len() - frame / 10];
+            let scene = scene(shown.iter().cloned().map(Primitive::from));
+            let draw = |renderer: &mut CpuRenderer, threads| {
+                let mut pixels = vec![0; SIDE * SIDE];
+                let canvas = Canvas::new(&mut pixels, SIDE, SIDE);
+                let plan = Plan { threads, rows: 16 };
+                renderer.draw_regions(&scene, canvas, &[region], plan);
+                pixels
+            };
+            // This one has never drawn the pictures before.
+            let mut other = CpuRenderer::default();
+            assert_eq!(upload(&other)?, tiles);
+            let expected = draw(&mut other, 1);
+            assert!(draw(&mut renderer, 3) == expected, "frame {frame} differs");
+        }
+        assert!(renderer.sprite_atlas().texture_bytes(tiles[0].texture_id) > original);
         Ok(())
     }
 
@@ -1115,7 +1202,7 @@ mod tests {
                 ]);
                 let changed = renderer.draw(&scene, Canvas::new(&mut shown, SIDE, SIDE), 1);
                 for part in changed {
-                    let found = renderer.atlas.with_tiles(|tiles| {
+                    let found = renderer.atlas.with_tiles(0, |tiles| {
                         let frame = Frame {
                             batches: Batches::new(&scene),
                             regions: &[],

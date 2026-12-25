@@ -13,6 +13,7 @@ use gpui::AtlasChanges;
 use crate::sample::{BLOCK, Texel, Tile};
 
 mod thumbnails;
+pub(crate) use thumbnails::Thumbnail;
 
 /// The largest side of an image. There is no hardware limit, but callers scale down what doesn't
 /// fit, and nothing on a screen needs more.
@@ -420,11 +421,10 @@ impl CpuAtlas {
         !self.state.borrow().backend.changes.is_empty()
     }
 
-    /// Calls `draw` with the tiles.
-    pub(crate) fn with_tiles<T>(&self, draw: impl FnOnce(Tiles<'_>) -> T) -> T {
+    /// Calls `draw` with the tiles for the next frame of a window with this many `pixels`.
+    pub(crate) fn with_tiles<T>(&self, pixels: usize, draw: impl FnOnce(Tiles<'_>) -> T) -> T {
         let mut state = self.state.borrow_mut();
-        let thumbnails = &mut state.backend.thumbnails;
-        thumbnails.frame = thumbnails.frame.wrapping_add(1);
+        state.backend.thumbnails.begin_frame(pixels);
         draw(Tiles(&state.backend))
     }
 }
@@ -659,7 +659,7 @@ mod tests {
         assert_eq!(insert(0)?, Some(kept));
         for id in 5000..5010 {
             let tile = insert(id)?.context("the atlas has no tile")?;
-            atlas.with_tiles(|tiles| {
+            atlas.with_tiles(0, |tiles| {
                 for (tile, texel) in [(tile, id as u32), (kept, 0)] {
                     let (shown, _) = tiles.polychrome(&tile).context("the tile has no pixels")?;
                     assert_eq!(shown.texels[0], texel);
@@ -762,7 +762,7 @@ mod tests {
             let atlas = CpuAtlas::default();
             let bytes = picture(width, 2, 7);
             let tile = insert_picture(&atlas, 0, width, 2, &bytes)?;
-            atlas.with_tiles(|tiles| {
+            atlas.with_tiles(0, |tiles| {
                 let (_, is_opaque) = tiles.polychrome(&tile).context("the tile has no pixels")?;
                 assert!(is_opaque, "width {width}");
                 anyhow::Ok(())
@@ -770,7 +770,7 @@ mod tests {
             let mut transparent = bytes;
             transparent[(width * 2 / 2 + width / 2) * 4 + 3] = 0xfe;
             let tile = insert_picture(&atlas, 1, width, 2, &transparent)?;
-            atlas.with_tiles(|tiles| {
+            atlas.with_tiles(0, |tiles| {
                 let (_, is_opaque) = tiles.polychrome(&tile).context("the tile has no pixels")?;
                 assert!(!is_opaque, "width {width}");
                 anyhow::Ok(())

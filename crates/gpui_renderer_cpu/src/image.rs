@@ -3,7 +3,7 @@ use gpui::{Corners, PolychromeSprite};
 
 use crate::{
     Canvas,
-    atlas::Tiles,
+    atlas::{Thumbnail, Tiles},
     blend::{self, FULL, four_or_fewer, upper_half, widen},
     corner::StraightEdges,
     paint::Paint,
@@ -27,18 +27,8 @@ pub(crate) fn draw(
     let Some((tile, is_opaque)) = tiles.polychrome(&sprite.tile) else {
         return;
     };
-    let pixels = tiles.thumbnail(sprite, tile, area);
-    let tile = pixels.as_ref().map_or(tile, |texels| {
-        let width = sprite.bounds.size.width.as_f32() as usize;
-        Tile {
-            texels,
-            width,
-            height: sprite.bounds.size.height.as_f32() as usize,
-            stride: width,
-            is_padded: false,
-        }
-    });
-    let mut paint = ImagePaint::new(sprite, tile, opacity, is_opaque, area);
+    let thumbnail = tiles.thumbnail(sprite, tile, area);
+    let mut paint = ImagePaint::new(sprite, tile, thumbnail, opacity, is_opaque, area);
     if has_sharp_edges(sprite) {
         for (y, row) in canvas.rows(area) {
             paint.fill(row, area.left, y);
@@ -99,6 +89,8 @@ pub(crate) fn opaque_part(
 
 struct ImagePaint<'a> {
     tile: Tile<'a, u32>,
+    /// A copy at the size of the image, which is drawn instead of the tile.
+    thumbnail: Option<Thumbnail<'a>>,
     opacity: f32,
     is_grayscale: bool,
     is_premultiplied: bool,
@@ -127,6 +119,7 @@ impl<'a> ImagePaint<'a> {
     fn new(
         sprite: &PolychromeSprite,
         tile: Tile<'a, u32>,
+        thumbnail: Option<Thumbnail<'a>>,
         opacity: f32,
         is_opaque: bool,
         area: DamageRegion,
@@ -142,7 +135,12 @@ impl<'a> ImagePaint<'a> {
         origin.y -= top * size.height / tile.height as f32;
         let x_aligned = origin.x.fract() == 0.0 && size.width == tile.width as f32;
         let y_aligned = origin.y.fract() == 0.0 && size.height == tile.height as f32;
-        let placement = if x_aligned && y_aligned {
+        let placement = if let Some(thumbnail) = &thumbnail {
+            Placement::Aligned {
+                left: thumbnail.left,
+                top: thumbnail.top,
+            }
+        } else if x_aligned && y_aligned {
             Placement::Aligned {
                 left: origin.x as i32,
                 top: origin.y as i32,
@@ -168,6 +166,7 @@ impl<'a> ImagePaint<'a> {
         };
         Self {
             tile,
+            thumbnail,
             opacity,
             is_grayscale: sprite.grayscale.as_bool(),
             is_premultiplied: sprite.pad != 0,
@@ -179,12 +178,26 @@ impl<'a> ImagePaint<'a> {
         }
     }
 
+    /// A row of what [`Placement::Aligned`] places.
+    #[inline]
+    fn aligned_row<'t>(
+        tile: &'t Tile<'_, u32>,
+        thumbnail: &'t mut Option<Thumbnail<'_>>,
+        y: i32,
+    ) -> &'t [u32] {
+        match thumbnail {
+            Some(thumbnail) => thumbnail.row(y as usize),
+            None => tile.row(y as usize),
+        }
+    }
+
     /// The pixels of row `y` from column `x` on, before opacity.
     fn pixels(&mut self, x: i32, y: i32) -> &[u32] {
         if let Placement::Aligned { left, top } = self.placement
             && !self.is_grayscale
         {
-            return &self.tile.row((y - top) as usize)[(x - left) as usize..];
+            let row = Self::aligned_row(&self.tile, &mut self.thumbnail, y - top);
+            return &row[(x - left) as usize..];
         }
         if let Placement::ScaledY { left, top, height } = self.placement
             && !self.is_grayscale
@@ -200,9 +213,9 @@ impl<'a> ImagePaint<'a> {
                 Placement::Aligned { left, top } => {
                     let columns =
                         (self.area.left - left) as usize..(self.area.right - left) as usize;
+                    let row = Self::aligned_row(&self.tile, &mut self.thumbnail, y - top);
                     self.row.clear();
-                    self.row
-                        .extend_from_slice(&self.tile.row((y - top) as usize)[columns]);
+                    self.row.extend_from_slice(&row[columns]);
                 }
                 Placement::ScaledY { left, top, height } => {
                     let pos = Position::new((y as f32 + 0.5 - top) / height, self.tile.height);
@@ -241,7 +254,8 @@ impl Paint for ImagePaint<'_> {
         {
             match &mut self.placement {
                 Placement::Aligned { left, top } => {
-                    let src = &self.tile.row((y - *top) as usize)[(x - *left) as usize..];
+                    let src = Self::aligned_row(&self.tile, &mut self.thumbnail, y - *top);
+                    let src = &src[(x - *left) as usize..];
                     if self.is_grayscale {
                         gray_copy(row, &src[..row.len()]);
                     } else {
@@ -290,7 +304,8 @@ impl Paint for ImagePaint<'_> {
             && !is_opaque
             && let Placement::Aligned { left, top } = self.placement
         {
-            let src = &self.tile.row((y - top) as usize)[(x - left) as usize..][..row.len()];
+            let src = Self::aligned_row(&self.tile, &mut self.thumbnail, y - top);
+            let src = &src[(x - left) as usize..][..row.len()];
             let weight = blend::weight(opacity);
             let mut scratch = [0u32; 256];
             for (dst_chunk, src_chunk) in row.chunks_mut(256).zip(src.chunks(256)) {
@@ -792,7 +807,7 @@ mod tests {
 
         // Aligned opaque grayscale.
         let aligned_opaque = make_sprite([0.0, 0.0], [tile_w as f32, tile_h as f32], 1.0);
-        let mut paint = ImagePaint::new(&aligned_opaque, src_tile, 1.0, true, area);
+        let mut paint = ImagePaint::new(&aligned_opaque, src_tile, None, 1.0, true, area);
         let mut row = vec![0u32; tile_w as usize];
         paint.fill(&mut row, 0, 2);
         let expected: Vec<u32> = src_tile
@@ -805,7 +820,7 @@ mod tests {
 
         // Aligned translucent grayscale wider than 256 px (exercises chunking + tail).
         let aligned_trans = make_sprite([0.0, 0.0], [tile_w as f32, tile_h as f32], 0.5);
-        let mut paint = ImagePaint::new(&aligned_trans, src_tile, 0.5, false, area);
+        let mut paint = ImagePaint::new(&aligned_trans, src_tile, None, 0.5, false, area);
         let mut row = vec![0xff10_2030u32; tile_w as usize];
         paint.fill(&mut row, 0, 3);
         let weight = blend::weight(0.5);
@@ -819,11 +834,12 @@ mod tests {
         // ScaledY opaque grayscale: exact row and interpolated row.
         let scaled_y = make_sprite([0.0, 0.0], [tile_w as f32, 16.0], 1.0);
         let scaled_y_area = DamageRegion { bottom: 16, ..area };
-        let mut paint = ImagePaint::new(&scaled_y, src_tile, 1.0, true, scaled_y_area);
+        let mut paint = ImagePaint::new(&scaled_y, src_tile, None, 1.0, true, scaled_y_area);
         for y in [0, 1, 2, 7] {
             let mut fast = vec![0u32; tile_w as usize];
             paint.fill(&mut fast, 0, y);
-            let mut ref_paint = ImagePaint::new(&scaled_y, src_tile, 1.0, true, scaled_y_area);
+            let mut ref_paint =
+                ImagePaint::new(&scaled_y, src_tile, None, 1.0, true, scaled_y_area);
             let expected = ref_paint.pixels(0, y)[..tile_w as usize].to_vec();
             assert_eq!(fast, expected, "ScaledY row {y}");
         }
@@ -834,10 +850,10 @@ mod tests {
             bottom: 100,
             ..area
         };
-        let mut paint = ImagePaint::new(&exact_y, src_tile, 1.0, true, exact_y_area);
+        let mut paint = ImagePaint::new(&exact_y, src_tile, None, 1.0, true, exact_y_area);
         let mut fast = vec![0u32; tile_w as usize];
         paint.fill(&mut fast, 0, 0);
-        let mut ref_paint = ImagePaint::new(&exact_y, src_tile, 1.0, true, exact_y_area);
+        let mut ref_paint = ImagePaint::new(&exact_y, src_tile, None, 1.0, true, exact_y_area);
         assert_eq!(fast, ref_paint.pixels(0, 0)[..tile_w as usize]);
 
         // Scaled opaque grayscale.
@@ -848,10 +864,10 @@ mod tests {
             bottom: 6,
         };
         let scaled = make_sprite([0.0, 0.0], [120.0, 6.0], 1.0);
-        let mut paint = ImagePaint::new(&scaled, src_tile, 1.0, true, scaled_area);
+        let mut paint = ImagePaint::new(&scaled, src_tile, None, 1.0, true, scaled_area);
         let mut fast = vec![0u32; 120];
         paint.fill(&mut fast, 0, 2);
-        let mut ref_paint = ImagePaint::new(&scaled, src_tile, 1.0, true, scaled_area);
+        let mut ref_paint = ImagePaint::new(&scaled, src_tile, None, 1.0, true, scaled_area);
         assert_eq!(fast, ref_paint.pixels(0, 2)[..120]);
 
         // End-to-end CpuRenderer::draw check.
