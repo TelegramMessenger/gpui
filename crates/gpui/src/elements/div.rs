@@ -18,8 +18,7 @@
 use crate::{
     AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, Hitbox,
     ImageCacheProvider, InspectorElementId, InteractiveElement, Interactivity, LayoutId, Overflow,
-    ParentElement, Pixels, Size, Style, StyleRefinement, Styled, TextStyleRefinement, Visibility,
-    Window,
+    ParentElement, Pixels, Size, StyleRefinement, Styled, TextStyleRefinement, Visibility, Window,
     element::{ElementBox, element_box},
     point,
     window::ClipBounds,
@@ -121,6 +120,14 @@ impl DivChildLayouts {
 pub struct DivFrameState {
     child_layout_ids: DivChildLayouts,
     plain_has_text_style: bool,
+    plain_pure_visual: bool,
+}
+
+impl DivFrameState {
+    #[inline]
+    pub(crate) fn is_pure_visual(&self) -> bool {
+        self.plain_pure_visual
+    }
 }
 
 #[inline]
@@ -139,17 +146,24 @@ fn prepaint_plain_scoped(
     invisible: bool,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> bool {
+    let mut pure_visual = true;
     let mut run_vis = |window: &mut Window| {
         if invisible {
             window.with_invisible_contents(true, |window| {
                 for child in &mut *children {
                     child.prepaint(window, cx);
+                    if pure_visual {
+                        pure_visual = child.is_pure_visual();
+                    }
                 }
             });
         } else {
             for child in &mut *children {
                 child.prepaint(window, cx);
+                if pure_visual {
+                    pure_visual = child.is_pure_visual();
+                }
             }
         }
     };
@@ -165,6 +179,7 @@ fn prepaint_plain_scoped(
     } else {
         run_opacity(window);
     }
+    pure_visual
 }
 
 impl Styled for Div {
@@ -255,18 +270,15 @@ impl Element for Div {
                     for child in &mut self.children {
                         child_layout_ids.push(child.request_layout(window, cx));
                     }
-                    if let Some(popped) = window.pop_text_style() {
-                        self.interactivity.base_style.text = popped;
-                    }
+                    window.pop_text_style_into(&mut self.interactivity.base_style.text);
                 } else {
                     for child in &mut self.children {
                         child_layout_ids.push(child.request_layout(window, cx));
                     }
                 }
             }
-            let layout_style = Style::for_layout(&self.interactivity.base_style);
             let layout_id = window.request_layout_with_style(
-                &layout_style,
+                &self.interactivity.base_style,
                 child_layout_ids.iter().copied(),
                 cx,
             );
@@ -280,6 +292,7 @@ impl Element for Div {
                 DivFrameState {
                     child_layout_ids: stored_ids,
                     plain_has_text_style,
+                    plain_pure_visual: false,
                 },
             );
         }
@@ -333,6 +346,7 @@ impl Element for Div {
             DivFrameState {
                 child_layout_ids: stored_ids,
                 plain_has_text_style: false,
+                plain_pure_visual: false,
             },
         )
     }
@@ -359,9 +373,11 @@ impl Element for Div {
             let base = &mut self.interactivity.base_style;
             if base.display == Some(Display::None) {
                 self.children.clear();
+                request_layout.plain_pure_visual = true;
                 return None;
             }
             if self.children.is_empty() {
+                request_layout.plain_pure_visual = true;
                 return None;
             }
             let invisible = base.visibility == Some(Visibility::Hidden);
@@ -377,16 +393,22 @@ impl Element for Div {
             if has_text_style {
                 window.push_text_style(mem::take(&mut base.text));
             }
-            if clip.is_none() && opacity.is_none() && !invisible {
+            let pure_visual = if clip.is_none() && opacity.is_none() && !invisible {
+                let mut pure_visual = true;
                 for child in &mut self.children {
                     child.prepaint(window, cx);
+                    if pure_visual {
+                        pure_visual = child.is_pure_visual();
+                    }
                 }
+                pure_visual
             } else {
-                prepaint_plain_scoped(&mut self.children, clip, opacity, invisible, window, cx);
+                prepaint_plain_scoped(&mut self.children, clip, opacity, invisible, window, cx)
+            };
+            if has_text_style {
+                window.pop_text_style_into(&mut self.interactivity.base_style.text);
             }
-            if has_text_style && let Some(popped) = window.pop_text_style() {
-                self.interactivity.base_style.text = popped;
-            }
+            request_layout.plain_pure_visual = pure_visual;
             return None;
         }
 
@@ -587,7 +609,7 @@ impl Element for Div {
                         }
                     }
                     if pushed_text {
-                        let _ = window.pop_text_style();
+                        window.pop_text_style_discard();
                     }
                 });
             };

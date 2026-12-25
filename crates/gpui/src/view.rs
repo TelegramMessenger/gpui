@@ -1,11 +1,10 @@
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, Context, Element, ElementId, Entity,
     EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Render,
-    RenderOnce, Style, StyleRefinement, WeakEntity, window::PrepaintedView,
+    RenderOnce, StyleRefinement, WeakEntity, window::PrepaintedView,
 };
 use crate::{Empty, Window};
 use anyhow::Result;
-use refineable::Refineable;
 use std::{
     any::{TypeId, type_name},
     fmt,
@@ -460,9 +459,7 @@ fn request_layout_view(
         let caching_disabled = window.is_inspector_picking(cx);
         match cached_style {
             Some(style) if !caching_disabled => {
-                let mut root_style = Style::default();
-                root_style.refine(style);
-                let layout_id = window.request_layout(root_style, None, cx);
+                let layout_id = window.request_layout_with_style(style, None, cx);
                 (layout_id, None)
             }
             _ => {

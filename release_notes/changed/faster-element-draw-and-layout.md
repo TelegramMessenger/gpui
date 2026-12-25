@@ -1,0 +1,1 @@
+gpui: Draw and lay out elements faster across full frames by updating draw phases in place, matching plain div and cached view styles directly in Taffy, reusing text style stack slots, and skipping clipped-out pure-visual subtrees during paint.

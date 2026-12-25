@@ -239,11 +239,7 @@ fn request_intrinsic_image_layout(
     let intrinsic = fallback.map(|d| px(round_to_device_pixel(d.0, scale) / scale));
     let depends_on_parent_height = !by_width && [set, min, max].into_iter().any(is_percentage);
     window.request_keyed_measure(
-        LayoutRequest {
-            style,
-            is_replaced: true,
-            sides_follow_ratio: false,
-        },
+        LayoutRequest::replaced(style, false),
         (intrinsic, ratio, by_width, depends_on_parent_height),
         // В ComputeSize Taffy сравнивает только ширину родителя. Одинаковая
         // высота может быть как результатом stretch, так и вычисленным процентом.
@@ -546,11 +542,9 @@ impl Element for Img {
                                 layout_style.size.width = width;
                                 layout_style.size.height = height;
                                 return window.request_layout_with_style(
-                                    crate::taffy::LayoutRequest {
-                                        style: &layout_style,
-                                        is_replaced: false,
-                                        sides_follow_ratio: true,
-                                    },
+                                    crate::taffy::LayoutRequest::with_sides_following_ratio(
+                                        &layout_style,
+                                    ),
                                     None,
                                     cx,
                                 );
@@ -822,11 +816,7 @@ fn request_limited_image_layout(
     let mut layout_style = style.clone();
     layout_style.min_size = min_size;
     window.request_keyed_measure(
-        LayoutRequest {
-            style: &layout_style,
-            is_replaced: true,
-            sides_follow_ratio: false,
-        },
+        LayoutRequest::replaced(&layout_style, false),
         (image_size, min_size, has_fixed_height),
         // Taffy looks up a measured size without comparing the height of the parent.
         |key, previous| key.2 && key == previous,
@@ -890,11 +880,7 @@ fn request_natural_image_layout(
     layout_style.min_size = without_automatic_minimum(limit_both(style.min_size));
     layout_style.max_size = limit_both(style.max_size);
     window.request_keyed_measure(
-        LayoutRequest {
-            style: &layout_style,
-            is_replaced: true,
-            sides_follow_ratio: false,
-        },
+        LayoutRequest::replaced(&layout_style, false),
         (image_size, ratio),
         |key, previous| key == previous,
         |&(image_size, ratio), _, available_space, _, window, _| {

@@ -26,6 +26,19 @@ impl Window {
         self.text_style_stack.pop()
     }
 
+    /// Pops the top `TextStyleRefinement` directly into `dest`, avoiding returning the
+    /// large refinement value through an `Option` wrapper.
+    #[inline]
+    pub(crate) fn pop_text_style_into(&mut self, dest: &mut TextStyleRefinement) {
+        self.text_style_stack.pop_into(dest);
+    }
+
+    /// Pops and discards the top `TextStyleRefinement` without moving it back to the caller.
+    #[inline]
+    pub(crate) fn pop_text_style_discard(&mut self) {
+        self.text_style_stack.pop_discard();
+    }
+
     #[inline]
     pub(crate) fn overflow_clip_for_refinement(
         &self,

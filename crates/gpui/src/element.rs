@@ -34,16 +34,16 @@
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::InspectorElementPath;
 use crate::{
-    A11ySubtreeBuilder, App, AvailableSpace, Bounds, Context, Div, ElementId, FocusHandle,
-    InspectorElementId, LayoutId, Pixels, Point, SharedString, Size, Stateful, Style, StyledText,
-    Svg, Window, arena::ArenaBox, key_dispatch::DispatchNodeId, util::FluentBuilder,
+    A11ySubtreeBuilder, App, AvailableSpace, Bounds, Context, Div, DivFrameState, ElementId,
+    FocusHandle, InspectorElementId, LayoutId, Pixels, Point, SharedString, Size, Stateful, Style,
+    StyledText, Svg, Window, arena::ArenaBox, key_dispatch::DispatchNodeId, util::FluentBuilder,
     window::with_element_arena,
 };
 use gpui_util::collections::FxHasher;
 use std::{
     any::Any,
     fmt::{self, Debug, Display},
-    mem, panic,
+    panic,
     sync::Arc,
 };
 
@@ -386,6 +386,8 @@ trait ElementObject {
 
     fn paint(&mut self, window: &mut Window, cx: &mut App);
 
+    fn is_pure_visual(&self) -> bool;
+
     fn layout_as_root(
         &mut self,
         available_space: Size<AvailableSpace>,
@@ -395,36 +397,34 @@ trait ElementObject {
 }
 
 /// A wrapper around an implementer of [`Element`] that allows it to be drawn in a window.
+///
+/// Keeping `global_id`, `inspector_id`, `request_layout`, and `prepaint` in separate slots
+/// alongside the small copyable [`DrawPhase`] lets phase transitions mutate state in place
+/// instead of moving the whole phase enum out and back via `mem::take`.
 pub struct Drawable<E: Element> {
     /// The drawn element.
     pub element: E,
-    phase: ElementDrawPhase<E::RequestLayoutState, E::PrepaintState>,
+    phase: DrawPhase,
+    global_id: Option<GlobalElementId>,
+    inspector_id: Option<InspectorElementId>,
+    request_layout: Option<E::RequestLayoutState>,
+    prepaint: Option<E::PrepaintState>,
 }
 
-#[derive(Default)]
-enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
+#[derive(Clone, Copy, Default)]
+enum DrawPhase {
     #[default]
     Start,
     RequestLayout {
         layout_id: LayoutId,
-        global_id: Option<GlobalElementId>,
-        inspector_id: Option<InspectorElementId>,
-        request_layout: RequestLayoutState,
     },
     LayoutComputed {
         layout_id: LayoutId,
-        global_id: Option<GlobalElementId>,
-        inspector_id: Option<InspectorElementId>,
         available_space: Size<AvailableSpace>,
-        request_layout: RequestLayoutState,
     },
     Prepaint {
         node_id: DispatchNodeId,
-        global_id: Option<GlobalElementId>,
-        inspector_id: Option<InspectorElementId>,
         bounds: Bounds<Pixels>,
-        request_layout: RequestLayoutState,
-        prepaint: PrepaintState,
     },
     Painted,
 }
@@ -434,14 +434,18 @@ impl<E: Element> Drawable<E> {
     pub(crate) fn new(element: E) -> Self {
         Drawable {
             element,
-            phase: ElementDrawPhase::Start,
+            phase: DrawPhase::Start,
+            global_id: None,
+            inspector_id: None,
+            request_layout: None,
+            prepaint: None,
         }
     }
 
     /// Whether the element can track focus or handle keys or actions. Any type that isn't listed
     /// here might, because it gets the window in every phase.
     #[inline]
-    fn needs_dispatch_node(&self) -> bool {
+    fn needs_dispatch_node(element: &E) -> bool {
         #[inline]
         fn downcast<T: 'static>(element: &dyn Any) -> Option<&T> {
             element.downcast_ref().or_else(|| {
@@ -451,7 +455,7 @@ impl<E: Element> Drawable<E> {
             })
         }
 
-        let element: &dyn Any = &self.element;
+        let element: &dyn Any = element;
         if let Some(div) = downcast::<Div>(element) {
             div.needs_dispatch_node()
         } else if let Some(svg) = downcast::<Svg>(element) {
@@ -459,13 +463,36 @@ impl<E: Element> Drawable<E> {
         } else {
             !(element.is::<SharedString>()
                 || element.is::<&'static str>()
-                || element.is::<StyledText>())
+                || element.is::<StyledText>()
+                || element.is::<Empty>())
+        }
+    }
+
+    /// Whether this element and all of its descendants can only emit clipped visual
+    /// primitives during `paint` (no element or inspector IDs, no listeners, no callbacks,
+    /// no hitboxes, and no custom paint side effects).
+    #[inline]
+    fn is_pure_visual(&self) -> bool {
+        if self.global_id.is_some() || self.inspector_id.is_some() {
+            return false;
+        }
+        let element: &dyn Any = &self.element;
+        if element.is::<Div>() {
+            self.request_layout
+                .as_ref()
+                .and_then(|state| (state as &dyn Any).downcast_ref::<DivFrameState>())
+                .is_some_and(DivFrameState::is_pure_visual)
+        } else {
+            element.is::<SharedString>()
+                || element.is::<&'static str>()
+                || element.is::<StyledText>()
+                || element.is::<Empty>()
         }
     }
 
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
-        match mem::take(&mut self.phase) {
-            ElementDrawPhase::Start => {
+        match self.phase {
+            DrawPhase::Start => {
                 let global_id = self
                     .element
                     .id()
@@ -498,176 +525,181 @@ impl<E: Element> Drawable<E> {
                     window.element_id_stack.pop();
                 }
 
-                self.phase = ElementDrawPhase::RequestLayout {
-                    layout_id,
-                    global_id,
-                    inspector_id,
-                    request_layout,
-                };
+                self.global_id = global_id;
+                self.inspector_id = inspector_id;
+                self.request_layout = Some(request_layout);
+                self.phase = DrawPhase::RequestLayout { layout_id };
                 layout_id
             }
-            ElementDrawPhase::RequestLayout { .. }
-            | ElementDrawPhase::LayoutComputed { .. }
-            | ElementDrawPhase::Prepaint { .. }
-            | ElementDrawPhase::Painted => panic!("must call request_layout only once"),
+            DrawPhase::RequestLayout { .. }
+            | DrawPhase::LayoutComputed { .. }
+            | DrawPhase::Prepaint { .. }
+            | DrawPhase::Painted => panic!("must call request_layout only once"),
         }
     }
 
     pub(crate) fn prepaint(&mut self, window: &mut Window, cx: &mut App) {
-        match mem::take(&mut self.phase) {
-            ElementDrawPhase::RequestLayout {
-                layout_id,
-                global_id,
-                inspector_id,
-                mut request_layout,
+        let layout_id = match self.phase {
+            DrawPhase::RequestLayout { layout_id }
+            | DrawPhase::LayoutComputed { layout_id, .. } => layout_id,
+            DrawPhase::Start | DrawPhase::Prepaint { .. } | DrawPhase::Painted => {
+                panic!("must call request_layout before prepaint")
             }
-            | ElementDrawPhase::LayoutComputed {
-                layout_id,
-                global_id,
-                inspector_id,
-                mut request_layout,
-                ..
-            } => {
-                if let Some(id) = &global_id {
-                    id.push_id(window);
-                }
+        };
+        // Reset phase before calling into the element so a panic leaves the drawable unusable.
+        self.phase = DrawPhase::Start;
 
-                let bounds = window.layout_bounds(layout_id);
-                let mut pushed_a11y_node = false;
-                if window.a11y.is_active() {
-                    if let Some(global_id) = global_id.as_ref() {
-                        if let Some(role) = self.element.a11y_role() {
-                            let node_id = global_id.accesskit_node_id();
-                            let mut node = accesskit::Node::new(role);
-                            let scale = window.scale_factor();
-                            node.set_bounds(a11y_device_rect(bounds, scale));
-                            self.element.write_a11y_info(&mut node);
-                            let content_mask = window.content_mask();
-                            pushed_a11y_node =
-                                window.a11y.push_node(node_id, node, bounds, content_mask);
-                            #[cfg(debug_assertions)]
-                            if pushed_a11y_node {
-                                let view = window
-                                    .a11y
-                                    .view_type_names
-                                    .get(&window.current_view())
-                                    .copied();
-                                let source_location = self.element.source_location();
-                                window.a11y.nodes.record_node_info(
-                                    node_id,
-                                    crate::window::a11y::debug::NodeDebugInfo {
-                                        synthetic: false,
-                                        view,
-                                        element_id: global_id.last().map(|id| format!("{id:?}")),
-                                        source_location,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
+        let global_id = self.global_id.as_ref();
+        let inspector_id = self.inspector_id.as_ref();
+        if let Some(id) = global_id {
+            id.push_id(window);
+        }
 
-                let needs_node = self.needs_dispatch_node();
-                let (node_id, mut prepaint) =
-                    window.prepaint_dispatch_node(layout_id, needs_node, |window| {
-                        self.element.prepaint(
-                            global_id.as_ref(),
-                            inspector_id.as_ref(),
-                            bounds,
-                            &mut request_layout,
-                            window,
-                            cx,
-                        )
-                    });
-
-                if pushed_a11y_node {
-                    if let Some(global_id) = global_id.as_ref() {
-                        #[cfg(debug_assertions)]
-                        let creator = crate::window::a11y::debug::NodeCreator {
-                            view: window
-                                .a11y
-                                .view_type_names
-                                .get(&window.current_view())
-                                .copied(),
-                            element_id: global_id.last().map(|id| format!("{id:?}")),
-                            source_location: self.element.source_location(),
-                        };
-                        let mut builder = A11ySubtreeBuilder::new(
-                            global_id.accesskit_node_id(),
-                            &mut window.a11y.nodes,
+        let bounds = window.layout_bounds(layout_id);
+        let mut pushed_a11y_node = false;
+        if window.a11y.is_active() {
+            if let Some(global_id) = global_id {
+                if let Some(role) = self.element.a11y_role() {
+                    let node_id = global_id.accesskit_node_id();
+                    let mut node = accesskit::Node::new(role);
+                    let scale = window.scale_factor();
+                    node.set_bounds(a11y_device_rect(bounds, scale));
+                    self.element.write_a11y_info(&mut node);
+                    let content_mask = window.content_mask();
+                    pushed_a11y_node = window.a11y.push_node(node_id, node, bounds, content_mask);
+                    #[cfg(debug_assertions)]
+                    if pushed_a11y_node {
+                        let view = window
+                            .a11y
+                            .view_type_names
+                            .get(&window.current_view())
+                            .copied();
+                        let source_location = self.element.source_location();
+                        window.a11y.nodes.record_node_info(
+                            node_id,
+                            crate::window::a11y::debug::NodeDebugInfo {
+                                synthetic: false,
+                                view,
+                                element_id: global_id.last().map(|id| format!("{id:?}")),
+                                source_location,
+                            },
                         );
-                        #[cfg(debug_assertions)]
-                        {
-                            builder = builder.with_creator(creator);
-                        }
-                        self.element
-                            .a11y_synthetic_children(&mut prepaint, &mut builder);
                     }
-                    window.a11y.nodes.pop();
                 }
-
-                if global_id.is_some() {
-                    window.element_id_stack.pop();
-                }
-
-                self.phase = ElementDrawPhase::Prepaint {
-                    node_id,
-                    global_id,
-                    inspector_id,
-                    bounds,
-                    request_layout,
-                    prepaint,
-                };
             }
-            ElementDrawPhase::Start
-            | ElementDrawPhase::Prepaint { .. }
-            | ElementDrawPhase::Painted => panic!("must call request_layout before prepaint"),
+        }
+
+        let needs_node = Self::needs_dispatch_node(&self.element);
+        let request_layout = self
+            .request_layout
+            .as_mut()
+            .expect("request_layout state missing");
+        let (node_id, mut prepaint) =
+            window.prepaint_dispatch_node(layout_id, needs_node, |window| {
+                self.element
+                    .prepaint(global_id, inspector_id, bounds, request_layout, window, cx)
+            });
+
+        if pushed_a11y_node {
+            if let Some(global_id) = global_id {
+                #[cfg(debug_assertions)]
+                let creator = crate::window::a11y::debug::NodeCreator {
+                    view: window
+                        .a11y
+                        .view_type_names
+                        .get(&window.current_view())
+                        .copied(),
+                    element_id: global_id.last().map(|id| format!("{id:?}")),
+                    source_location: self.element.source_location(),
+                };
+                let mut builder =
+                    A11ySubtreeBuilder::new(global_id.accesskit_node_id(), &mut window.a11y.nodes);
+                #[cfg(debug_assertions)]
+                {
+                    builder = builder.with_creator(creator);
+                }
+                self.element
+                    .a11y_synthetic_children(&mut prepaint, &mut builder);
+            }
+            window.a11y.nodes.pop();
+        }
+
+        if global_id.is_some() {
+            window.element_id_stack.pop();
+        }
+
+        self.prepaint = Some(prepaint);
+        self.phase = DrawPhase::Prepaint { node_id, bounds };
+    }
+
+    fn paint_inner(&mut self, window: &mut Window, cx: &mut App) {
+        let DrawPhase::Prepaint { node_id, bounds } = self.phase else {
+            panic!("must call prepaint before paint")
+        };
+        self.phase = DrawPhase::Painted;
+
+        // When painting directly into the root scene under an empty content clip, a
+        // pure-visual subtree cannot emit any visible primitive or run any callback.
+        if self.is_pure_visual()
+            && window.rendered_frame.records.is_at_root()
+            && !window.rendered_frame.scene.composite_recording()
+            && window.content_mask().bounds.is_empty()
+        {
+            return;
+        }
+
+        let global_id = self.global_id.as_ref();
+        let inspector_id = self.inspector_id.as_ref();
+        let request_layout = self
+            .request_layout
+            .as_mut()
+            .expect("request_layout state missing");
+        let prepaint = self.prepaint.as_mut().expect("prepaint state missing");
+
+        if let Some(id) = global_id {
+            id.push_id(window);
+        }
+
+        window.paint_dispatch_node(node_id, |window| {
+            self.element.paint(
+                global_id,
+                inspector_id,
+                bounds,
+                request_layout,
+                prepaint,
+                window,
+                cx,
+            );
+        });
+
+        if global_id.is_some() {
+            window.element_id_stack.pop();
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn paint(
         &mut self,
         window: &mut Window,
         cx: &mut App,
     ) -> (E::RequestLayoutState, E::PrepaintState) {
-        match mem::take(&mut self.phase) {
-            ElementDrawPhase::Prepaint {
-                node_id,
-                global_id,
-                inspector_id,
-                bounds,
-                mut request_layout,
-                mut prepaint,
-                ..
-            } => {
-                if let Some(id) = &global_id {
-                    id.push_id(window);
-                }
+        self.paint_inner(window, cx);
+        self.global_id = None;
+        self.inspector_id = None;
+        (
+            self.request_layout
+                .take()
+                .expect("request_layout state missing"),
+            self.prepaint.take().expect("prepaint state missing"),
+        )
+    }
 
-                window.paint_dispatch_node(node_id, |window| {
-                    self.element.paint(
-                        global_id.as_ref(),
-                        inspector_id.as_ref(),
-                        bounds,
-                        &mut request_layout,
-                        &mut prepaint,
-                        window,
-                        cx,
-                    );
-                });
-
-                if global_id.is_some() {
-                    window.element_id_stack.pop();
-                }
-
-                self.phase = ElementDrawPhase::Painted;
-                (request_layout, prepaint)
-            }
-            ElementDrawPhase::Start
-            | ElementDrawPhase::RequestLayout { .. }
-            | ElementDrawPhase::LayoutComputed { .. }
-            | ElementDrawPhase::Painted => panic!("must call prepaint before paint"),
-        }
+    fn paint_in_place(&mut self, window: &mut Window, cx: &mut App) {
+        self.paint_inner(window, cx);
+        self.global_id = None;
+        self.inspector_id = None;
+        self.request_layout = None;
+        self.prepaint = None;
     }
 
     pub(crate) fn layout_as_root(
@@ -676,49 +708,35 @@ impl<E: Element> Drawable<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> Size<Pixels> {
-        if matches!(&self.phase, ElementDrawPhase::Start) {
+        if matches!(self.phase, DrawPhase::Start) {
             self.request_layout(window, cx);
         }
 
-        let layout_id = match mem::take(&mut self.phase) {
-            ElementDrawPhase::RequestLayout {
-                layout_id,
-                global_id,
-                inspector_id,
-                request_layout,
-            } => {
+        let layout_id = match self.phase {
+            DrawPhase::RequestLayout { layout_id } => {
                 window.compute_layout(layout_id, available_space, cx);
-                self.phase = ElementDrawPhase::LayoutComputed {
+                self.phase = DrawPhase::LayoutComputed {
                     layout_id,
-                    global_id,
-                    inspector_id,
                     available_space,
-                    request_layout,
                 };
                 layout_id
             }
-            ElementDrawPhase::LayoutComputed {
+            DrawPhase::LayoutComputed {
                 layout_id,
-                global_id,
-                inspector_id,
                 available_space: prev_available_space,
-                request_layout,
             } => {
                 if available_space != prev_available_space {
                     window.compute_layout(layout_id, available_space, cx);
+                    self.phase = DrawPhase::LayoutComputed {
+                        layout_id,
+                        available_space,
+                    };
                 }
-                self.phase = ElementDrawPhase::LayoutComputed {
-                    layout_id,
-                    global_id,
-                    inspector_id,
-                    available_space,
-                    request_layout,
-                };
                 layout_id
             }
-            ElementDrawPhase::Start
-            | ElementDrawPhase::Prepaint { .. }
-            | ElementDrawPhase::Painted => panic!("cannot measure after painting"),
+            DrawPhase::Start | DrawPhase::Prepaint { .. } | DrawPhase::Painted => {
+                panic!("cannot measure after painting")
+            }
         };
 
         window.layout_root_size(layout_id)
@@ -746,7 +764,12 @@ where
 
     #[inline]
     fn paint(&mut self, window: &mut Window, cx: &mut App) {
-        Drawable::paint(self, window, cx);
+        Drawable::paint_in_place(self, window, cx);
+    }
+
+    #[inline]
+    fn is_pure_visual(&self) -> bool {
+        Drawable::is_pure_visual(self)
     }
 
     #[inline]
@@ -863,6 +886,11 @@ impl AnyElement {
     /// Paints the element stored in this `AnyElement`.
     pub fn paint(&mut self, window: &mut Window, cx: &mut App) {
         self.0.paint(window, cx);
+    }
+
+    #[inline]
+    pub(crate) fn is_pure_visual(&self) -> bool {
+        self.0.is_pure_visual()
     }
 
     /// Performs layout for this element within the given available space and returns the
@@ -1623,5 +1651,347 @@ mod any_element_storage_tests {
         assert!(painted.get());
         assert!(dropped.get());
         assert_eq!(thread_local_arena_state(), arena_before);
+    }
+
+    #[crate::test]
+    fn empty_clip_skips_only_pure_visual_subtrees_and_preserves_all_guards(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{
+            AppContext as _, InteractiveElement as _, KeyDownEvent, Styled as _, canvas, px, red,
+            size,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Guard 1 & 2: Pure-visual subtrees (plain Div, SharedString, &str, StyledText, Empty)
+        // under an empty clip produce an identical empty scene, while the same subtree inside a
+        // visible clip still paints.
+        let paint_clipped = |cx: &mut TestAppContext, y_offset: f32| {
+            let mut window = cx.add_empty_window();
+            window.draw(
+                crate::point(px(0.), px(0.)),
+                size(px(100.), px(100.)),
+                |_, _| {
+                    div().size(px(100.)).overflow_hidden().child(
+                        div()
+                            .mt(px(y_offset))
+                            .size(px(80.))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .size(px(60.))
+                                    .bg(red())
+                                    .underline()
+                                    .child("static str")
+                                    .child(SharedString::from("shared"))
+                                    .child(StyledText::new("styled"))
+                                    .child(Empty),
+                            ),
+                    )
+                },
+            );
+            window.update(|window, _| {
+                let scene = &window.rendered_frame.scene;
+                (scene.quads.len(), scene.underlines.len())
+            })
+        };
+        let (offscreen_quads, offscreen_underlines) = paint_clipped(cx, 200.);
+        assert_eq!(offscreen_quads, 0);
+        assert_eq!(offscreen_underlines, 0);
+        let (visible_quads, visible_underlines) = paint_clipped(cx, 0.);
+        assert!(visible_quads > 0, "visible pure-visual subtree must paint");
+        assert!(
+            visible_underlines > 0,
+            "visible pure-visual text must paint"
+        );
+
+        // Guard 3: A Canvas paint callback inside an off-screen plain Div must still run.
+        let canvas_paints = Rc::new(Cell::new(0usize));
+        {
+            let canvas_paints_view = canvas_paints.clone();
+            let mut window = cx.add_empty_window();
+            window.draw(
+                crate::point(px(0.), px(0.)),
+                size(px(100.), px(100.)),
+                move |_, _| {
+                    div().size(px(100.)).overflow_hidden().child(
+                        div()
+                            .mt(px(200.))
+                            .size(px(50.))
+                            .overflow_hidden()
+                            .child(div().child(canvas(
+                                |_, _, _| (),
+                                move |_, _, _, _| {
+                                    canvas_paints_view.set(canvas_paints_view.get() + 1);
+                                },
+                            ))),
+                    )
+                },
+            );
+        }
+        assert_eq!(
+            canvas_paints.get(),
+            1,
+            "canvas callback inside empty clip must still run"
+        );
+
+        // Guard 4: A focusable Div with on_key_down inside an empty clip must not be skipped
+        // so its keyboard listener still receives dispatched key events.
+        let key_hits = Rc::new(Cell::new(0usize));
+        {
+            struct OffscreenKeyView {
+                focus: FocusHandle,
+                key_hits: Rc<Cell<usize>>,
+            }
+            impl Render for OffscreenKeyView {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    let hits = self.key_hits.clone();
+                    div().size(px(100.)).overflow_hidden().child(
+                        div()
+                            .mt(px(200.))
+                            .size(px(50.))
+                            .overflow_hidden()
+                            .child(div().child(div().track_focus(&self.focus).on_key_down(
+                                move |_: &KeyDownEvent, _, _| {
+                                    hits.set(hits.get() + 1);
+                                },
+                            ))),
+                    )
+                }
+            }
+            let hits_for_view = key_hits.clone();
+            let (view, mut window_cx) = cx.add_window_view(|_, cx| OffscreenKeyView {
+                focus: cx.focus_handle(),
+                key_hits: hits_for_view,
+            });
+            window_cx.update(|window, cx| {
+                let focus = view.read(cx).focus.clone();
+                window.focus(&focus, cx);
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            window_cx.simulate_keystrokes("a");
+        }
+        assert_eq!(
+            key_hits.get(),
+            1,
+            "focusable key listener inside empty clip must remain active"
+        );
+
+        // Guard 5: A Stateful<Div> (.id(...)) wrapping a callback inside an empty clip must not
+        // be marked pure visual.
+        let stateful_paints = Rc::new(Cell::new(0usize));
+        {
+            let paints = stateful_paints.clone();
+            let mut window = cx.add_empty_window();
+            window.draw(
+                crate::point(px(0.), px(0.)),
+                size(px(100.), px(100.)),
+                move |_, _| {
+                    div().size(px(100.)).overflow_hidden().child(
+                        div().mt(px(200.)).size(px(50.)).overflow_hidden().child(
+                            div().id("stateful-offscreen").child(canvas(
+                                |_, _, _| (),
+                                move |_, _, _, _| {
+                                    paints.set(paints.get() + 1);
+                                },
+                            )),
+                        ),
+                    )
+                },
+            );
+        }
+        assert_eq!(stateful_paints.get(), 1);
+
+        // Guard 6: Cached view recording (`!is_at_root()`) under an empty clip MUST still paint
+        // into its view record so scrolling the unchanged view into view later shows its quads.
+        {
+            struct CachedTile;
+            impl Render for CachedTile {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    div().size(px(40.)).bg(red())
+                }
+            }
+            struct ScrollHost {
+                tile: crate::Entity<CachedTile>,
+                offset: f32,
+            }
+            impl Render for ScrollHost {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    div().size(px(100.)).overflow_hidden().child(
+                        div()
+                            .mt(px(self.offset))
+                            .size(px(40.))
+                            .overflow_hidden()
+                            .child(self.tile.clone()),
+                    )
+                }
+            }
+            let (host, mut window_cx) = cx.add_window_view(|_, cx| ScrollHost {
+                tile: cx.new(|_| CachedTile),
+                offset: 200.,
+            });
+            // Frame 1: tile is clipped off-screen while its cached record is recorded.
+            window_cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                assert_eq!(window.rendered_frame.scene.quads.len(), 0);
+            });
+            // Frame 2: scroll host moves tile on-screen WITHOUT notifying `tile`; replaying
+            // the cached record must emit its red quad.
+            window_cx.update(|window, cx| {
+                host.update(cx, |host, cx| {
+                    host.offset = 0.;
+                    cx.notify();
+                });
+                window.refresh();
+                window.draw(cx).clear(cx);
+                assert_eq!(
+                    window.rendered_frame.scene.quads.len(),
+                    1,
+                    "cached view recorded while clipped off-screen must still paint when scrolled in"
+                );
+            });
+        }
+
+        // Guard 7: Under an empty clip, `composite_recording() == false` takes the fast skip
+        // (0 culled quads recorded), whereas `composite_recording() == true` must NOT skip.
+        for record_composite in [false, true] {
+            let mut window = cx.add_empty_window();
+            let pure_flag = Rc::new(Cell::new(false));
+            let pure_flag_for_canvas = pure_flag.clone();
+            window.draw(
+                crate::point(px(0.), px(0.)),
+                size(px(100.), px(100.)),
+                move |_, _| {
+                    let pure_flag_for_canvas = pure_flag_for_canvas.clone();
+                    canvas(
+                        move |bounds, window, cx| {
+                            let mut inner = div().size(px(40.)).bg(red()).into_any_element();
+                            inner.prepaint_as_root(
+                                bounds.origin,
+                                size(
+                                    AvailableSpace::Definite(px(40.)),
+                                    AvailableSpace::Definite(px(40.)),
+                                ),
+                                window,
+                                cx,
+                            );
+                            pure_flag_for_canvas.set(inner.is_pure_visual());
+                            inner
+                        },
+                        move |_, mut inner, window, cx| {
+                            window
+                                .rendered_frame
+                                .scene
+                                .set_composite_recording(record_composite);
+                            window.with_content_mask(
+                                Some(crate::ContentMask {
+                                    bounds: Bounds::default(),
+                                }),
+                                |window| {
+                                    inner.paint(window, cx);
+                                },
+                            );
+                        },
+                    )
+                    .size_full()
+                },
+            );
+            assert!(pure_flag.get());
+            let culled = window.update(|window, _| window.rendered_frame.scene.culled_primitives());
+            assert_eq!(
+                culled,
+                usize::from(record_composite),
+                "composite_recording={record_composite}: unexpected culled_primitives"
+            );
+        }
+
+        // Guard 8: Drop timing of RequestLayoutState / PrepaintState inside AnyElement::paint
+        // runs immediately during paint, before the next sibling paints.
+        {
+            struct DropCounter(Rc<AtomicUsize>);
+            impl Drop for DropCounter {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            struct DropStateElement {
+                drops: Rc<AtomicUsize>,
+            }
+            impl Element for DropStateElement {
+                type RequestLayoutState = DropCounter;
+                type PrepaintState = DropCounter;
+
+                fn id(&self) -> Option<ElementId> {
+                    None
+                }
+                fn source_location(&self) -> Option<&'static panic::Location<'static>> {
+                    None
+                }
+                fn request_layout(
+                    &mut self,
+                    _: Option<&GlobalElementId>,
+                    _: Option<&InspectorElementId>,
+                    window: &mut Window,
+                    cx: &mut App,
+                ) -> (LayoutId, Self::RequestLayoutState) {
+                    (
+                        window.request_layout(Style::default(), None, cx),
+                        DropCounter(self.drops.clone()),
+                    )
+                }
+                fn prepaint(
+                    &mut self,
+                    _: Option<&GlobalElementId>,
+                    _: Option<&InspectorElementId>,
+                    _: Bounds<Pixels>,
+                    _: &mut Self::RequestLayoutState,
+                    _: &mut Window,
+                    _: &mut App,
+                ) -> Self::PrepaintState {
+                    DropCounter(self.drops.clone())
+                }
+                fn paint(
+                    &mut self,
+                    _: Option<&GlobalElementId>,
+                    _: Option<&InspectorElementId>,
+                    _: Bounds<Pixels>,
+                    _: &mut Self::RequestLayoutState,
+                    _: &mut Self::PrepaintState,
+                    _: &mut Window,
+                    _: &mut App,
+                ) {
+                }
+            }
+
+            let drops = Rc::new(AtomicUsize::new(0));
+            let seen_before_second_sibling = Rc::new(Cell::new(usize::MAX));
+            let drops_for_first = drops.clone();
+            let drops_for_second = drops;
+            let seen_for_second = seen_before_second_sibling.clone();
+            let mut window = cx.add_empty_window();
+            window.draw(
+                crate::point(px(0.), px(0.)),
+                size(px(100.), px(100.)),
+                move |_, _| {
+                    div()
+                        .child(DropStateElement {
+                            drops: drops_for_first,
+                        })
+                        .child(canvas(
+                            |_, _, _| (),
+                            move |_, _, _, _| {
+                                seen_for_second.set(drops_for_second.load(Ordering::Relaxed));
+                            },
+                        ))
+                },
+            );
+            assert_eq!(
+                seen_before_second_sibling.get(),
+                2,
+                "RequestLayoutState and PrepaintState must drop during AnyElement::paint"
+            );
+        }
     }
 }

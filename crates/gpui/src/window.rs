@@ -1027,32 +1027,66 @@ impl std::ops::Deref for ElementIdStack {
     }
 }
 
+/// Resolved prefix cache for [`TextStyleStack`].
+///
+/// Only `styles[..valid_len]` reflects the current `refinements` stack. Entries in
+/// `styles[valid_len..]` are kept allocated so sibling push/pop cycles overwrite them in place
+/// via [`TextStyle::assign_refined_from`] instead of dropping and re-cloning on every pop.
+struct ResolvedTextStyles {
+    styles: Vec<TextStyle>,
+    valid_len: usize,
+}
+
 struct TextStyleStack {
     refinements: Vec<TextStyleRefinement>,
-    resolved: RefCell<Vec<TextStyle>>,
+    resolved: RefCell<ResolvedTextStyles>,
 }
 
 impl TextStyleStack {
     fn new() -> Self {
         Self {
             refinements: Vec::new(),
-            resolved: RefCell::new(Vec::new()),
+            resolved: RefCell::new(ResolvedTextStyles {
+                styles: Vec::new(),
+                valid_len: 0,
+            }),
         }
     }
 
+    #[inline]
     fn push(&mut self, style: TextStyleRefinement) {
         self.refinements.push(style);
     }
 
+    #[inline]
     fn pop(&mut self) -> Option<TextStyleRefinement> {
         let popped = self.refinements.pop();
-        self.resolved.get_mut().truncate(self.refinements.len());
+        let resolved = self.resolved.get_mut();
+        resolved.valid_len = resolved.valid_len.min(self.refinements.len());
         popped
+    }
+
+    #[inline]
+    fn pop_into(&mut self, dest: &mut TextStyleRefinement) {
+        if let Some(popped) = self.refinements.pop() {
+            *dest = popped;
+        }
+        let resolved = self.resolved.get_mut();
+        resolved.valid_len = resolved.valid_len.min(self.refinements.len());
+    }
+
+    #[inline]
+    fn pop_discard(&mut self) {
+        self.refinements.pop();
+        let resolved = self.resolved.get_mut();
+        resolved.valid_len = resolved.valid_len.min(self.refinements.len());
     }
 
     fn clear(&mut self) {
         self.refinements.clear();
-        self.resolved.get_mut().clear();
+        let resolved = self.resolved.get_mut();
+        resolved.styles.clear();
+        resolved.valid_len = 0;
     }
 
     fn clone(&self) -> Vec<TextStyleRefinement> {
@@ -1062,14 +1096,32 @@ impl TextStyleStack {
     fn clone_from(&mut self, source: &[TextStyleRefinement]) {
         self.refinements.clear();
         self.refinements.extend_from_slice(source);
-        self.resolved.get_mut().clear();
+        self.resolved.get_mut().valid_len = 0;
     }
 
-    fn ensure_resolved(&self, resolved: &mut Vec<TextStyle>) {
-        while resolved.len() < self.refinements.len() {
-            let mut next = resolved.last().cloned().unwrap_or_default();
-            next.refine(&self.refinements[resolved.len()]);
-            resolved.push(next);
+    fn ensure_resolved(&self, resolved: &mut ResolvedTextStyles) {
+        let target_len = self.refinements.len();
+        while resolved.valid_len < target_len {
+            let idx = resolved.valid_len;
+            let refinement = &self.refinements[idx];
+            if idx < resolved.styles.len() {
+                if idx == 0 {
+                    let default_style = TextStyle::default();
+                    resolved.styles[0].assign_refined_from(&default_style, refinement);
+                } else {
+                    let (prev, rest) = resolved.styles.split_at_mut(idx);
+                    rest[0].assign_refined_from(&prev[idx - 1], refinement);
+                }
+            } else {
+                let mut next = if idx == 0 {
+                    TextStyle::default()
+                } else {
+                    resolved.styles[idx - 1].clone()
+                };
+                next.refine(refinement);
+                resolved.styles.push(next);
+            }
+            resolved.valid_len = idx + 1;
         }
     }
 
@@ -1079,18 +1131,20 @@ impl TextStyleStack {
         }
         let mut resolved = self.resolved.borrow_mut();
         self.ensure_resolved(&mut resolved);
-        resolved.last().cloned().unwrap_or_default()
+        resolved
+            .styles
+            .get(resolved.valid_len.saturating_sub(1))
+            .cloned()
+            .unwrap_or_default()
     }
 
+    #[inline]
     fn text_align(&self) -> crate::TextAlign {
-        if self.refinements.is_empty() {
-            return crate::TextAlign::default();
-        }
-        let mut resolved = self.resolved.borrow_mut();
-        self.ensure_resolved(&mut resolved);
-        resolved
-            .last()
-            .map_or(crate::TextAlign::default(), |style| style.text_align)
+        self.refinements
+            .iter()
+            .rev()
+            .find_map(|refinement| refinement.text_align)
+            .unwrap_or_default()
     }
 }
 
@@ -6416,7 +6470,7 @@ impl Window {
         if let Some(style) = style {
             self.text_style_stack.push(style);
             let result = f(self);
-            self.text_style_stack.pop();
+            self.text_style_stack.pop_discard();
             result
         } else {
             f(self)
