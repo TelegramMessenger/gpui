@@ -1043,6 +1043,21 @@ impl<T: Item> SumTree<T> {
         large: &mut Self,
         cx: <<T as Item>::Summary as Summary>::Context<'_>,
     ) -> Option<SumTree<T>> {
+        type Entries<E> = ArrayVec<E, { 2 * TREE_BASE }, u8>;
+
+        fn prepend<E: Clone>(left: &Entries<E>, right: &mut Entries<E>) {
+            let mut merged = left.clone();
+            merged.extend(right.drain(..));
+            *right = merged;
+        }
+
+        fn split<E: Clone>(left: &Entries<E>, right: &mut Entries<E>, at: usize) -> Entries<E> {
+            let mut merged = left.iter().chain(right.iter()).cloned();
+            let prefix = merged.by_ref().take(at).collect();
+            *right = merged.collect();
+            prefix
+        }
+
         debug_assert_eq!(small.0.height(), large.0.height());
         match (small.0.as_ref(), Arc::make_mut(&mut large.0)) {
             (
@@ -1061,32 +1076,16 @@ impl<T: Item> SumTree<T> {
             ) => {
                 let total_child_count = child_trees.len() + small_child_trees.len();
                 if total_child_count <= 2 * TREE_BASE {
-                    let mut all_trees = small_child_trees.clone();
-                    all_trees.extend(child_trees.drain(..));
-                    *child_trees = all_trees;
-
-                    let mut all_summaries = small_child_summaries.clone();
-                    all_summaries.extend(child_summaries.drain(..));
-                    *child_summaries = all_summaries;
-
+                    prepend(small_child_trees, child_trees);
+                    prepend(small_child_summaries, child_summaries);
                     let mut full_summary = small_summary.clone();
                     Summary::add_summary(&mut full_summary, summary, cx);
                     *summary = full_summary;
                     None
                 } else {
                     let midpoint = total_child_count.div_ceil(2);
-                    let mut all_trees = small_child_trees.iter().chain(child_trees.iter()).cloned();
-                    let left_trees = all_trees.by_ref().take(midpoint).collect();
-                    *child_trees = all_trees.collect();
-
-                    let mut all_summaries = small_child_summaries
-                        .iter()
-                        .chain(child_summaries.iter())
-                        .cloned();
-                    let left_summaries: ArrayVec<_, { 2 * TREE_BASE }, u8> =
-                        all_summaries.by_ref().take(midpoint).collect();
-                    *child_summaries = all_summaries.collect();
-
+                    let left_trees = split(small_child_trees, child_trees, midpoint);
+                    let left_summaries = split(small_child_summaries, child_summaries, midpoint);
                     *summary = sum(child_summaries.iter(), cx);
                     Some(SumTree(Arc::new(Node::Internal {
                         height: *height,
@@ -1110,32 +1109,16 @@ impl<T: Item> SumTree<T> {
             ) => {
                 let total_child_count = small_items.len() + items.len();
                 if total_child_count <= 2 * TREE_BASE {
-                    let mut all_items = small_items.clone();
-                    all_items.extend(items.drain(..));
-                    *items = all_items;
-
-                    let mut all_summaries = small_item_summaries.clone();
-                    all_summaries.extend(item_summaries.drain(..));
-                    *item_summaries = all_summaries;
-
+                    prepend(small_items, items);
+                    prepend(small_item_summaries, item_summaries);
                     let mut full_summary = small_summary.clone();
                     Summary::add_summary(&mut full_summary, summary, cx);
                     *summary = full_summary;
                     None
                 } else {
                     let midpoint = total_child_count.div_ceil(2);
-                    let mut all_items = small_items.iter().chain(items.iter()).cloned();
-                    let left_items = all_items.by_ref().take(midpoint).collect();
-                    *items = all_items.collect();
-
-                    let mut all_summaries = small_item_summaries
-                        .iter()
-                        .chain(item_summaries.iter())
-                        .cloned();
-                    let left_summaries: ArrayVec<_, { 2 * TREE_BASE }, u8> =
-                        all_summaries.by_ref().take(midpoint).collect();
-                    *item_summaries = all_summaries.collect();
-
+                    let left_items = split(small_items, items, midpoint);
+                    let left_summaries = split(small_item_summaries, item_summaries, midpoint);
                     *summary = sum(item_summaries.iter(), cx);
                     Some(SumTree(Arc::new(Node::Leaf {
                         items: left_items,
@@ -1893,6 +1876,18 @@ mod tests {
 
                 assert_eq!(summary.0, slice.summary().sum);
             }
+        }
+    }
+
+    #[test]
+    fn prepend_keeps_the_order_and_summaries_across_splits() {
+        for end in 5..=64u8 {
+            let right = SumTree::from_iter(1..=end, ());
+            let mut tree = SumTree::from_item(0, ());
+            tree.append(right.clone(), ());
+            assert_eq!(tree.items(()), (0..=end).collect::<Vec<_>>());
+            assert_eq!(tree.summary(), SumTree::from_iter(0..=end, ()).summary());
+            assert_eq!(right.items(()), (1..=end).collect::<Vec<_>>());
         }
     }
 
