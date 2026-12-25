@@ -191,6 +191,33 @@ pub struct CompositorGpuHint {
     pub device_id: u32,
 }
 
+#[cfg(not(target_family = "wasm"))]
+static X_SERVER_WITHOUT_GLX: AtomicBool = AtomicBool::new(false);
+
+/// Says whether the X server that windows are opened on has the GLX extension. Without it,
+/// NVIDIA's proprietary Vulkan driver can crash when it is asked about a window, so X11 windows
+/// are drawn without that driver. Call this before the first window opens.
+#[cfg(not(target_family = "wasm"))]
+pub fn set_x_server_has_glx(has_glx: bool) {
+    X_SERVER_WITHOUT_GLX.store(!has_glx, Ordering::Relaxed);
+}
+
+/// Whether `info` must not be asked about a window on `display`. NVK, which Mesa ships for the
+/// same cards, has another driver name.
+#[cfg(not(target_family = "wasm"))]
+fn crashes_on_window(
+    info: &wgpu::AdapterInfo,
+    display: Option<raw_window_handle::RawDisplayHandle>,
+    x_server_has_glx: bool,
+) -> bool {
+    use raw_window_handle::RawDisplayHandle::{Xcb, Xlib};
+
+    !x_server_has_glx
+        && matches!(display, Some(Xcb(_) | Xlib(_)))
+        && info.backend == wgpu::Backend::Vulkan
+        && info.driver == "NVIDIA"
+}
+
 impl WgpuContext {
     #[cfg(not(target_family = "wasm"))]
     pub fn new(
@@ -199,7 +226,7 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_options(instance, surface, config, compositor_gpu, false)
+        Self::new_with_options(instance, surface, config, compositor_gpu, false, None)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -209,7 +236,7 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_options(instance, surface, config, compositor_gpu, true)
+        Self::new_with_options(instance, surface, config, compositor_gpu, true, None)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -219,6 +246,7 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
         reject_software: bool,
+        display: Option<raw_window_handle::RawDisplayHandle>,
     ) -> anyhow::Result<Self> {
         let device_id_filter = Self::device_id_filter();
 
@@ -232,6 +260,7 @@ impl WgpuContext {
                 config,
                 compositor_gpu.as_ref(),
                 reject_software,
+                display,
             ))?;
 
         Ok(Self::from_native_adapter_and_device(
@@ -654,14 +683,18 @@ impl WgpuContext {
         W: raw_window_handle::HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
         let backends = requested_backends();
+        let display = window.display_handle().ok().map(|handle| handle.as_raw());
         let with_requested_backends = || {
             let instance = Self::instance_with_backends(Some(Box::new(window.clone())), backends);
             let surface = create_surface(&instance)?;
-            let context = if reject_software {
-                Self::new_rejecting_software(instance, &surface, config, compositor_gpu)?
-            } else {
-                Self::new(instance, &surface, config, compositor_gpu)?
-            };
+            let context = Self::new_with_options(
+                instance,
+                &surface,
+                config,
+                compositor_gpu,
+                reject_software,
+                display,
+            )?;
             anyhow::Ok((surface, context))
         };
         if backends != WINDOW_BACKENDS {
@@ -681,6 +714,7 @@ impl WgpuContext {
                     config,
                     compositor_gpu,
                     reject_software || gpu_possible,
+                    display,
                 )?;
                 Ok((surface, context))
             });
@@ -735,6 +769,7 @@ impl WgpuContext {
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<&CompositorGpuHint>,
         reject_software: bool,
+        display: Option<raw_window_handle::RawDisplayHandle>,
     ) -> anyhow::Result<(
         wgpu::Adapter,
         wgpu::Device,
@@ -782,6 +817,16 @@ impl WgpuContext {
                     "\n- {} ({:?}): skipped because it is a software renderer",
                     info.name, info.backend
                 ));
+                continue;
+            }
+
+            // Before any question about the surface, because the crash is in the answer.
+            let x_server_has_glx = !X_SERVER_WITHOUT_GLX.load(Ordering::Relaxed);
+            if crashes_on_window(&info, display, x_server_has_glx) {
+                let reason = "left out because the X server has no GLX extension, without which \
+                     NVIDIA's proprietary driver can crash";
+                log::warn!("Adapter {} ({:?}) {reason}", info.name, info.backend);
+                rejections.push_str(&format!("\n- {} ({:?}): {reason}", info.name, info.backend));
                 continue;
             }
 
@@ -1246,12 +1291,49 @@ fn is_gpu(device_type: wgpu::DeviceType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CompositorGpuHint, DeviceErrorState, WgpuContext, gl_supports_instance_buffers, is_gpu,
-        parse_pci_id, required_limits, vulkan_choice_is_final,
+        CompositorGpuHint, DeviceErrorState, WgpuContext, crashes_on_window,
+        gl_supports_instance_buffers, is_gpu, parse_pci_id, required_limits,
+        vulkan_choice_is_final,
     };
     use crate::WgpuSurfaceConfig;
     use gpui::{DevicePixels, size};
     use raw_window_handle::{RawDisplayHandle, RawWindowHandle, WebDisplayHandle, WebWindowHandle};
+
+    #[test]
+    fn nvidias_proprietary_driver_is_left_out_only_on_x_without_glx() {
+        use raw_window_handle::{
+            RawDisplayHandle, WaylandDisplayHandle, XcbDisplayHandle, XlibDisplayHandle,
+        };
+        use wgpu::Backend::{Gl, Vulkan};
+
+        let adapter = |driver: &str, backend| {
+            let mut info = adapter_info(wgpu::DeviceType::DiscreteGpu, 0x10de, 0x2882);
+            info.driver = driver.into();
+            info.backend = backend;
+            info
+        };
+        let proprietary = adapter("NVIDIA", Vulkan);
+        let xcb = Some(RawDisplayHandle::Xcb(XcbDisplayHandle::new(None, 0)));
+        let xlib = Some(RawDisplayHandle::Xlib(XlibDisplayHandle::new(None, 0)));
+        let wayland = Some(RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+            std::ptr::NonNull::dangling(),
+        )));
+
+        for x11 in [xcb, xlib] {
+            assert!(crashes_on_window(&proprietary, x11, false));
+            assert!(!crashes_on_window(&proprietary, x11, true));
+        }
+        assert!(!crashes_on_window(&proprietary, wayland, false));
+        assert!(!crashes_on_window(&proprietary, None, false));
+        for other in [
+            adapter("NVK", Vulkan),
+            adapter("", Gl),
+            adapter("Intel open-source Mesa driver", Vulkan),
+            adapter("llvmpipe", Vulkan),
+        ] {
+            assert!(!crashes_on_window(&other, xcb, false), "{}", other.driver);
+        }
+    }
 
     #[test]
     fn only_software_adapters_do_not_count_as_a_gpu() {

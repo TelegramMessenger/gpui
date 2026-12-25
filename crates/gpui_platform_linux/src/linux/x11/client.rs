@@ -737,6 +737,9 @@ impl X11Connection {
             .context("X11: Failed to watch the clipboard")
             .log_err();
         let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);
+        // A failed question counts as a server with GLX, which changes nothing.
+        let has_glx = !matches!(xcb_connection.extension_information("GLX"), Ok(None));
+        gpui_renderer_wgpu::set_x_server_has_glx(has_glx);
 
         let xcb_connection = Rc::new(xcb_connection);
 
