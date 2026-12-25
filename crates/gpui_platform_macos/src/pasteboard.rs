@@ -86,6 +86,27 @@ impl Pasteboard {
                         paths.push(PathBuf::from(path));
                     }
                 }
+                if let Some(urls) = self
+                    .inner
+                    .readObjectsForClasses_options(&NSArray::from_slice(&[class!(NSURL)]), None)
+                {
+                    let files = urls
+                        .iter()
+                        .filter_map(|value| {
+                            value
+                                .downcast::<objc2_foundation::NSURL>()
+                                .ok()
+                                .filter(|url| url.isFileURL())
+                        })
+                        .collect::<Vec<_>>();
+                    if files.iter().any(|url| !is_local_file(url)) {
+                        paths = files
+                            .iter()
+                            .filter(|url| is_local_file(url))
+                            .filter_map(|url| url.to_file_path())
+                            .collect();
+                    }
+                }
                 if !paths.is_empty() {
                     let mut entries = vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths))];
 
@@ -331,6 +352,11 @@ fn image_format_for_type(kind: &NSString) -> Option<ImageFormat> {
     let kind = UTType::typeWithIdentifier(kind)?;
     let mime = kind.preferredMIMEType()?.to_string();
     ImageFormat::from_mime_type(&mime)
+}
+
+fn is_local_file(url: &objc2_foundation::NSURL) -> bool {
+    url.host()
+        .is_none_or(|host| host.is_empty() || host.to_string().eq_ignore_ascii_case("localhost"))
 }
 
 fn pasteboard_type_for_image(format: &ImageFormat) -> Retained<NSString> {
@@ -735,6 +761,51 @@ mod tests {
                 assert_eq!(ep.paths(), &[PathBuf::from("/some file with spaces.txt")]);
             }
             other => panic!("expected ExternalPaths, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn copied_files_keep_local_paths_without_reinterpreting_remote_hosts() {
+        use objc2::runtime::ProtocolObject;
+        use objc2_app_kit::NSPasteboardWriting;
+
+        let board = TestPasteboard::unique();
+        for (urls, expected) in [
+            (vec!["file://example.org/tmp/photo.png"], vec![]),
+            (
+                vec![
+                    "file:///tmp/one%20photo",
+                    "file://example.org/tmp/photo.png",
+                    "file://localhost/tmp/two",
+                ],
+                vec![PathBuf::from("/tmp/one photo"), PathBuf::from("/tmp/two")],
+            ),
+        ] {
+            let items = urls
+                .into_iter()
+                .map(|url| {
+                    let item =
+                        objc2_foundation::NSURL::URLWithString(&NSString::from_str(url)).unwrap();
+                    ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item)
+                })
+                .collect::<Vec<_>>();
+            board.0.inner.clearContents();
+            assert!(
+                board
+                    .0
+                    .inner
+                    .writeObjects(&NSArray::from_retained_slice(&items))
+            );
+            let paths = board
+                .read()
+                .and_then(|item| {
+                    item.entries.into_iter().find_map(|entry| match entry {
+                        ClipboardEntry::ExternalPaths(files) => Some(files.paths().to_vec()),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_default();
+            assert_eq!(paths, expected);
         }
     }
 

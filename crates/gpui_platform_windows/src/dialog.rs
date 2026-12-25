@@ -250,6 +250,27 @@ pub(crate) fn prompt_for_paths(
     })
 }
 
+fn set_suggested_name(dialog: &IFileSaveDialog, name: &str) -> Result<()> {
+    anyhow::ensure!(
+        !name.contains('\0'),
+        "The suggested file name contains a NUL"
+    );
+    // SAFETY: SetFileName copies the supplied null-terminated string.
+    unsafe { dialog.SetFileName(&HSTRING::from(name)) }.context("failed to set file name")
+}
+
+#[test]
+fn save_dialog_rejects_a_truncated_suggestion() -> Result<()> {
+    let _apartment = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+    // SAFETY: COM is initialized on this thread, and the dialog is never shown.
+    let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
+    set_suggested_name(&dialog, "Фото & video 🐈.png")?;
+    for name in ["invoice\0.pdf", "\0empty", "photo.jpg\0"] {
+        assert!(set_suggested_name(&dialog, name).is_err(), "{name:?}");
+    }
+    Ok(())
+}
+
 pub(crate) fn prompt_for_new_path(
     owner: Option<Rc<DialogOwner>>,
     executor: &ForegroundExecutor,
@@ -337,13 +358,7 @@ fn file_save_dialog(
     }
 
     if let Some(suggested_name) = suggested_name {
-        // SAFETY: SetFileName copies the supplied null-terminated string.
-        unsafe {
-            dialog
-                .SetFileName(&HSTRING::from(suggested_name))
-                .context("failed to set file name")
-                .log_err()
-        };
+        set_suggested_name(&dialog, &suggested_name)?;
     }
 
     let filters = [COMDLG_FILTERSPEC {

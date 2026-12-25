@@ -1,0 +1,1 @@
+gpui_platform_macos: Pasting files from another host no longer selects a local file with the same path. Local files in the same paste stay in order. On Windows, the Save dialog rejects suggestions with an embedded NUL instead of silently cutting off the rest of the filename.
