@@ -26,7 +26,7 @@ const CHUNK: usize = 64;
 /// The colors from one stop to the other in equal steps, without dithering.
 pub(crate) struct Ramp {
     colors: Box<[Channels; RAMP]>,
-    weights: Box<[Channels; RAMP]>,
+    weights: Option<Box<[Channels; RAMP]>>,
 }
 
 /// Computed when it is needed.
@@ -153,11 +153,11 @@ impl<'a> Gradient<'a> {
             let steps = &mut steps[..pixels.len()];
             self.steps(steps, x, y);
             look_up(&mut colors, &ramp.colors, steps);
-            if self.is_opaque {
-                dither.replace(pixels, &colors);
-            } else {
-                look_up(&mut weights, &ramp.weights, steps);
+            if let Some(table) = &ramp.weights {
+                look_up(&mut weights, table, steps);
                 dither.blend(pixels, &colors, &weights);
+            } else {
+                dither.replace(pixels, &colors);
             }
         }
     }
@@ -178,20 +178,17 @@ impl<'a> Gradient<'a> {
         COMPUTED_RAMPS.set(COMPUTED_RAMPS.get() + 1);
         let mut ramp = Ramp {
             colors: Box::new([Channels::default(); RAMP]),
-            weights: Box::new([Channels::default(); RAMP]),
+            weights: (!self.is_opaque).then(|| Box::new([Channels::default(); RAMP])),
         };
         // The channels of opaque pixels only have to be rounded to 8 bits.
         let full = if self.is_opaque { 65280.0 } else { 65535.0 };
-        for (index, (channels, weights)) in ramp
-            .colors
-            .iter_mut()
-            .zip(ramp.weights.iter_mut())
-            .enumerate()
-        {
+        for (index, channels) in ramp.colors.iter_mut().enumerate() {
             let [b, g, r, alpha] = self.color(index as f32 / (RAMP - 1) as f32);
             *channels =
                 [b, g, r, 1.0].map(|channel| blend::round(channel.clamp(0.0, 1.0) * full) as u16);
-            *weights = [blend::weight(alpha); 4];
+            if let Some(weights) = &mut ramp.weights {
+                weights[index] = [blend::weight(alpha); 4];
+            }
         }
         ramp
     }
@@ -476,6 +473,10 @@ mod tests {
                 .map(|(&pixel, x)| expected(&gradient, x, y, pixel))
                 .collect();
             gradient.fill_diagonal(ramp, &mut row, x, y);
+            if !row.is_empty() {
+                let table = ramp.get().expect("a diagonal row needs its ramp");
+                assert_eq!(table.weights.is_none(), gradient.is_opaque);
+            }
             assert!(
                 row == expected,
                 "{length} pixels from ({x}, {y}), {angle} degrees, stops {stops:?}"
