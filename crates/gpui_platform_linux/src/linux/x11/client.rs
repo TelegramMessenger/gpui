@@ -47,8 +47,9 @@ use super::{
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     file_drag::FileDrag,
-    get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
-    pressed_button_from_mask, rewrite_message, xcb_flush,
+    get_reply, get_valuator_axis_index, handle_connection_error,
+    input_order::{InputOrder, Turn},
+    modifiers_from_state, pressed_button_from_mask, rewrite_message, xcb_flush,
 };
 
 use crate::linux::SystemTextRenderingMode;
@@ -345,6 +346,9 @@ pub(crate) struct X11ClientState {
     drop_target: Option<xproto::Window>,
     /// Whether the event loop is about to handle the events that didn't fit in a time slice.
     resumes_events: bool,
+    input_order: InputOrder,
+    /// Whether a timer will deliver what the input order holds.
+    times_input_order: bool,
 }
 
 #[derive(Clone)]
@@ -422,6 +426,8 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+        state.input_order.forget(x_window);
+        let holds_input = state.input_order.is_holding();
         let X11ClientState {
             ximc, xim_handler, ..
         } = &mut *state;
@@ -444,6 +450,10 @@ impl X11ClientStatePtr {
             client.end_xdnd(false);
         }
         client.forget_file_drag(x_window);
+        // The app is closing the window, so it gets the input once it has done that.
+        if holds_input {
+            client.resume_events_later();
+        }
     }
 
     pub(super) fn update_ime_position(
@@ -825,6 +835,8 @@ impl X11Connection {
                 dragged_files: None,
                 drop_target: None,
                 resumes_events: false,
+                input_order: InputOrder::default(),
+                times_input_order: false,
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
@@ -1099,72 +1111,22 @@ impl X11Client {
                 }
             });
             if should_stop {
+                // The queue is empty, so no answer of the input method is still in it.
+                if self.give_up_input_method() {
+                    continue;
+                }
                 break;
             }
 
-            for mut event in events.into_iter() {
-                if self.handle_file_drag_out(&event) {
-                    continue;
-                }
+            for event in events.into_iter() {
                 let mut state = self.0.borrow_mut();
-                if !state.has_xim() {
-                    drop(state);
-                    self.handle_event(event);
-                    continue;
-                }
-
-                let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
-                    continue;
-                };
-                let xim_connected = xim_handler.connected;
-                if let Event::ClientMessage(message) = &mut event
-                    && message.type_ == state.atoms._XIM_PROTOCOL
-                    && message.format == 32
-                {
-                    xim_handler
-                        .messages
-                        .separate(message, &state.xcb_connection)
-                        .log_err();
-                }
+                let turn = input_turn(&event, &state.atoms);
+                let event = state.input_order.take_in(turn, event);
                 drop(state);
-
-                if let Event::ClientMessage(message) = &mut event {
-                    let state = self.0.borrow();
-                    if message.type_ == state.atoms._XIM_PROTOCOL {
-                        rewrite_message(message, &state.xcb_connection).log_err();
-                    }
+                if let Some(event) = event {
+                    self.dispatch_event(event);
                 }
-                let xim_filtered = ximc.filter_event(&event, &mut xim_handler);
-                let xim_callback_event = xim_handler.last_callback_event.take();
-
-                let mut state = self.0.borrow_mut();
-                state.restore_xim(ximc, xim_handler);
-                drop(state);
-
-                if let Some(event) = xim_callback_event {
-                    self.handle_xim_callback_event(event);
-                }
-
-                match xim_filtered {
-                    Ok(handled) => {
-                        if handled {
-                            continue;
-                        }
-                        if xim_connected {
-                            if let Event::KeyPress(key) = &event {
-                                self.send_ime_position(key.event);
-                            }
-                            self.xim_handle_event(event);
-                        } else {
-                            self.handle_event(event);
-                        }
-                    }
-                    Err(err) => {
-                        log::error!("XIMClientError: {}", err);
-                        self.disconnect_xim();
-                        self.handle_event(event);
-                    }
-                }
+                self.deliver_held_input();
             }
 
             for x_window in windows_to_refresh {
@@ -1185,6 +1147,119 @@ impl X11Client {
             }
         }
         Ok(())
+    }
+
+    fn dispatch_event(&self, mut event: Event) {
+        if self.handle_file_drag_out(&event) {
+            return;
+        }
+        let mut state = self.0.borrow_mut();
+        if !state.has_xim() {
+            drop(state);
+            self.handle_event(event);
+            return;
+        }
+
+        let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
+            return;
+        };
+        let xim_connected = xim_handler.connected;
+        if let Event::ClientMessage(message) = &mut event
+            && message.type_ == state.atoms._XIM_PROTOCOL
+            && message.format == 32
+        {
+            xim_handler
+                .messages
+                .separate(message, &state.xcb_connection)
+                .log_err();
+        }
+        drop(state);
+
+        if let Event::ClientMessage(message) = &mut event {
+            let state = self.0.borrow();
+            if message.type_ == state.atoms._XIM_PROTOCOL {
+                rewrite_message(message, &state.xcb_connection).log_err();
+            }
+        }
+        let xim_filtered = ximc.filter_event(&event, &mut xim_handler);
+        let xim_callback_event = xim_handler.last_callback_event.take();
+
+        let mut state = self.0.borrow_mut();
+        state.restore_xim(ximc, xim_handler);
+        drop(state);
+
+        if let Some(event) = xim_callback_event {
+            self.handle_xim_callback_event(event);
+        }
+
+        match xim_filtered {
+            Ok(handled) => {
+                if handled {
+                    return;
+                }
+                if xim_connected {
+                    if let Event::KeyPress(key) = &event {
+                        self.send_ime_position(key.event);
+                    }
+                    self.xim_handle_event(event);
+                } else {
+                    self.handle_event(event);
+                }
+            }
+            Err(err) => {
+                log::error!("XIMClientError: {}", err);
+                self.disconnect_xim();
+                self.handle_event(event);
+            }
+        }
+    }
+
+    /// Delivers the input that waits for an input method that has been silent for too long.
+    fn give_up_input_method(&self) -> bool {
+        let mut state = self.0.borrow_mut();
+        if !state.input_order.is_holding() {
+            return false;
+        }
+        state.input_order.give_up(Instant::now());
+        drop(state);
+        self.deliver_held_input()
+    }
+
+    /// Delivers the input that waited for the input method, as far as its answers allow.
+    fn deliver_held_input(&self) -> bool {
+        let mut delivered = false;
+        loop {
+            let event = self.0.borrow_mut().input_order.next();
+            let Some(event) = event else {
+                break;
+            };
+            self.dispatch_event(event);
+            delivered = true;
+        }
+
+        let mut state = self.0.borrow_mut();
+        if !state.input_order.is_holding() || state.times_input_order {
+            return delivered;
+        }
+        let Some(time_left) = state.input_order.time_left(Instant::now()) else {
+            return delivered;
+        };
+        let this = state.this.clone();
+        let timer =
+            state
+                .loop_handle
+                .insert_source(Timer::from_duration(time_left), move |_, (), _| {
+                    if let Some(client) = this.get_client() {
+                        let mut state = client.0.borrow_mut();
+                        state.times_input_order = false;
+                        let xcb_connection = state.xcb_connection.clone();
+                        drop(state);
+                        client.process_x11_events(&xcb_connection).log_err();
+                    }
+                    TimeoutAction::Drop
+                });
+        state.times_input_order = timer.map_err(|err| err.error).log_err().is_some();
+        delivered
     }
 
     /// Handles more events once the event loop has run what else is due. The connection may have
@@ -1276,6 +1351,7 @@ impl X11Client {
     fn disconnect_xim(&self) {
         let mut state = self.0.borrow_mut();
         state.ximc = None;
+        state.input_order.forget_all();
         let Some(xim_handler) = state.xim_handler.take() else {
             return;
         };
@@ -2512,6 +2588,12 @@ impl X11Client {
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
         match event {
             XimCallbackEvent::XimXEvent(event) => {
+                if let Event::KeyPress(key) | Event::KeyRelease(key) = &event {
+                    self.0
+                        .borrow_mut()
+                        .input_order
+                        .answered(key, Instant::now());
+                }
                 self.handle_event(event);
             }
             XimCallbackEvent::XimCommitEvent(window, text) => {
@@ -2619,6 +2701,7 @@ impl X11Client {
                 .context("X11: Failed to forward XIM event")
                 .log_err();
                 let mut state = self.0.borrow_mut();
+                state.input_order.sent(&key, Instant::now());
                 state.restore_xim(ximc, xim_handler);
                 drop(state);
             }
@@ -3809,6 +3892,68 @@ pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     }
     log::info!("Refreshing every {}ms", micros / 1_000);
     Duration::from_micros(micros)
+}
+
+fn input_turn(event: &Event, atoms: &XcbAtoms) -> Turn {
+    let turns_wheel = |detail| {
+        matches!(
+            button_or_scroll_from_event_detail(detail),
+            Some(ButtonOrScroll::Scroll(_))
+        )
+    };
+    match event {
+        // Scrolling types nothing and leaves the focus where it is.
+        Event::XinputButtonPress(button) | Event::XinputButtonRelease(button)
+            if turns_wheel(button.detail) =>
+        {
+            Turn::Follows
+        }
+        Event::XinputButtonPress(_)
+        | Event::XinputButtonRelease(_)
+        | Event::XinputTouchBegin(_)
+        | Event::XinputTouchUpdate(_)
+        | Event::XinputTouchEnd(_)
+        | Event::FocusOut(_) => Turn::Waits,
+        Event::ClientMessage(message)
+            if message.type_ == atoms.XdndDrop
+                || (message.type_ == atoms.WM_PROTOCOLS
+                    && message.data.as_data32()[0] == atoms.WM_DELETE_WINDOW) =>
+        {
+            Turn::Waits
+        }
+        Event::ClientMessage(message)
+            if [atoms.XdndEnter, atoms.XdndPosition, atoms.XdndLeave].contains(&message.type_) =>
+        {
+            Turn::Follows
+        }
+        Event::KeyPress(_)
+        | Event::KeyRelease(_)
+        | Event::XinputMotion(_)
+        | Event::XinputEnter(_)
+        | Event::XinputLeave(_)
+        | Event::XinputGesturePinchBegin(_)
+        | Event::XinputGesturePinchUpdate(_)
+        | Event::XinputGesturePinchEnd(_)
+        | Event::FocusIn(_)
+        // Tells which keys are held after `FocusIn`.
+        | Event::KeymapNotify(_)
+        | Event::XkbStateNotify(_) => Turn::Follows,
+        _ => Turn::Passes,
+    }
+}
+
+#[test]
+fn the_wheel_and_the_held_keys_wait_only_behind_what_waits() {
+    let atoms = XcbAtoms::default();
+    let button = |detail| {
+        Event::XinputButtonPress(xinput::ButtonPressEvent {
+            detail,
+            ..Default::default()
+        })
+    };
+    assert!(input_turn(&button(1), &atoms) == Turn::Waits);
+    assert!(input_turn(&button(4), &atoms) == Turn::Follows);
+    assert!(input_turn(&Event::KeymapNotify(Default::default()), &atoms) == Turn::Follows);
 }
 
 /// Whether only the second of two consecutive motions matters. The axes after the first two are

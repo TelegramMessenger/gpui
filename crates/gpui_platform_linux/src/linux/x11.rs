@@ -8,6 +8,7 @@ mod display_tests;
 mod event;
 mod file_drag;
 mod ime_text;
+mod input_order;
 mod window;
 mod xim_handler;
 mod xim_messages;
@@ -17,6 +18,8 @@ pub(crate) use clipboard::wait_for_clipboard_handovers;
 pub(crate) use compound_text::rewrite_message;
 pub(crate) use display::*;
 pub(crate) use event::*;
+#[cfg(test)]
+pub(crate) use input_order::ANSWER_LIMIT;
 pub(crate) use window::*;
 pub(crate) use xim_handler::*;
 

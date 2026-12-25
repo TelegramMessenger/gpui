@@ -1,5 +1,6 @@
 //! What X11 windows do with the answers of an input method.
 use super::{LinuxPlatform, open_window, press_keys, run_app, x11_window};
+use crate::linux::x11::ANSWER_LIMIT;
 use async_process::Command;
 use futures::{
     FutureExt, StreamExt,
@@ -14,9 +15,12 @@ use std::{
     cell::{Cell, RefCell},
     ops::Range,
     rc::Rc,
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use x11rb::{
     connection::Connection as _,
@@ -56,6 +60,155 @@ fn isolated_display_click_keeps_composed_text_once() {
             assert_eq!(text.committed, "11");
         })
     });
+}
+
+// The app is busy while the user types and clicks, so all of it waits in the queue.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_click_waits_for_the_keys_before_it() {
+    let received = Arc::<AtomicUsize>::default();
+    let input_method = InputMethod::start_passing_keys_on(received.clone());
+    RECEIVED.set(received);
+    run_with(input_method, |cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            connect(window, &mut field, cx).await;
+            let mut clicks = watch_clicks(window, &field, cx).await;
+            send_at_once(&["key", "a", "b", "click", "1", "key", "c"]);
+            assert_eq!(clicks.next().await.as_deref(), Some("ab"));
+            field.wait_for(|text| text.committed == "abc").await;
+        })
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_click_does_not_wait_long_for_a_silent_input_method() {
+    let received = Arc::<AtomicUsize>::default();
+    let input_method = InputMethod::start_silent(received.clone());
+    RECEIVED.set(received);
+    run_with(input_method, |cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            connect(window, &mut field, cx).await;
+            let mut clicks = watch_clicks(window, &field, cx).await;
+            let typed = Instant::now();
+            send_at_once(&["key", "a", "click", "1"]);
+            assert_eq!(clicks.next().await.as_deref(), Some(""));
+            assert!(typed.elapsed() >= ANSWER_LIMIT);
+        })
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_click_arrives_when_the_input_method_ends() {
+    let received = Arc::<AtomicUsize>::default();
+    let input_method = InputMethod::start_silent(received.clone());
+    RECEIVED.set(received);
+    run_with(input_method, |cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            connect(window, &mut field, cx).await;
+            let mut clicks = watch_clicks(window, &field, cx).await;
+            send_at_once(&["key", "a", "click", "1"]);
+            pause(cx, ANSWER_LIMIT / 10).await;
+            assert!(clicks.try_recv().is_err());
+            let ended = Instant::now();
+            InputMethod::end();
+            clicks.next().await.unwrap();
+            assert!(ended.elapsed() < ANSWER_LIMIT / 2);
+        })
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_click_arrives_when_the_window_of_the_keys_closes() {
+    let received = Arc::<AtomicUsize>::default();
+    let input_method = InputMethod::start_silent(received.clone());
+    RECEIVED.set(received);
+    run_with(input_method, |cx| {
+        Box::pin(async move {
+            let beside = point(px(500.), px(40.));
+            let (other_window, other_field) = open_field_at(beside, cx).await;
+            let mut clicks = watch_clicks(other_window, &other_field, cx).await;
+            let (window, mut field) = open_field(cx).await;
+            connect(window, &mut field, cx).await;
+            let other = x11_window(other_window, cx);
+            send_at_once(&[
+                "key",
+                "a",
+                "mousemove",
+                "--window",
+                &other,
+                "60",
+                "60",
+                "click",
+                "1",
+            ]);
+            pause(cx, ANSWER_LIMIT / 10).await;
+            assert!(clicks.try_recv().is_err());
+            let closed = Instant::now();
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            clicks.next().await.unwrap();
+            assert!(closed.elapsed() < ANSWER_LIMIT / 2);
+        })
+    });
+}
+
+thread_local! {
+    static RECEIVED: RefCell<Arc<AtomicUsize>> = RefCell::default();
+}
+
+/// Types letters until the input method of the test receives them.
+async fn connect(window: WindowHandle<TextField>, field: &mut Field, cx: &mut AsyncApp) {
+    let received = RECEIVED.with_borrow(Arc::clone);
+    while received.load(Ordering::SeqCst) == 0 {
+        press_keys(window, &["z"], cx).await;
+        pause(cx, Duration::from_millis(100)).await;
+    }
+    pause(cx, ANSWER_LIMIT).await;
+    while field.changes.try_recv().is_ok() {}
+    field.text.borrow_mut().committed.clear();
+}
+
+async fn pause(cx: &mut AsyncApp, time: Duration) {
+    cx.background_executor().timer(time).await;
+}
+
+/// Reports the text that the field has at each click.
+async fn watch_clicks(
+    window: WindowHandle<TextField>,
+    field: &Field,
+    cx: &mut AsyncApp,
+) -> mpsc::UnboundedReceiver<String> {
+    let (clicked, clicks) = mpsc::unbounded();
+    let text = field.text.clone();
+    window
+        .update(cx, |field, _, cx| {
+            field.on_click = Some(Rc::new(move || {
+                let _ = clicked.unbounded_send(text.borrow().committed.clone());
+            }));
+            cx.notify();
+        })
+        .unwrap();
+    wait_for_frame(window, cx).await;
+    let id = x11_window(window, cx);
+    let moved = Command::new("xdotool")
+        .args(["mousemove", "--window", &id, "60", "60"])
+        .status();
+    assert!(moved.await.unwrap().success());
+    clicks
+}
+
+/// Blocks until the events are sent, so the app finds all of them in its queue.
+#[allow(clippy::disallowed_methods)]
+fn send_at_once(args: &[&str]) {
+    let status = std::process::Command::new("xdotool").args(args).status();
+    assert!(status.unwrap().success());
 }
 
 #[test]
@@ -468,12 +621,20 @@ impl InputHandler for Editor {
 struct TextField {
     focus: FocusHandle,
     editor: Editor,
+    on_click: Option<Rc<dyn Fn()>>,
 }
 
 impl Render for TextField {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let (focus, editor) = (self.focus.clone(), self.editor.clone());
-        div().size_full().track_focus(&self.focus).child(
+        let on_click = self.on_click.clone();
+        let field = div().size_full().track_focus(&self.focus);
+        let field = field.on_any_mouse_down(move |_, _, _| {
+            if let Some(on_click) = &on_click {
+                on_click();
+            }
+        });
+        field.child(
             canvas(
                 |_, _, _| (),
                 move |_, _, window, cx| window.handle_input(&focus, editor, cx),
@@ -507,9 +668,20 @@ impl Field {
 }
 
 async fn open_field(cx: &mut AsyncApp) -> (WindowHandle<TextField>, Field) {
+    open_field_at(point(px(40.), px(40.)), cx).await
+}
+
+async fn open_field_at(
+    origin: Point<Pixels>,
+    cx: &mut AsyncApp,
+) -> (WindowHandle<TextField>, Field) {
     let (editor, field) = Editor::new();
-    let origin = point(px(40.), px(40.));
-    let window = open_window(cx, origin, move |focus| TextField { focus, editor }).await;
+    let window = open_window(cx, origin, move |focus| TextField {
+        focus,
+        editor,
+        on_click: None,
+    })
+    .await;
     (window, field)
 }
 
@@ -519,17 +691,31 @@ struct InputMethod(Option<JoinHandle<()>>);
 
 impl InputMethod {
     fn start() -> Self {
-        Self::serve(true)
+        Self::serve(Reply::Compose {
+            commit_on_reset: true,
+        })
     }
 
     /// Like fcitx 5, it only ends the composition when the window resets it.
     fn start_without_commit_on_reset() -> Self {
-        Self::serve(false)
+        Self::serve(Reply::Compose {
+            commit_on_reset: false,
+        })
     }
 
-    fn serve(commit_on_reset: bool) -> Self {
+    /// Like IBus with a plain layout, it sends every key back.
+    fn start_passing_keys_on(received: Arc<AtomicUsize>) -> Self {
+        Self::serve(Reply::PassOn(received))
+    }
+
+    /// It takes every key and never answers, like an input method that hangs.
+    fn start_silent(received: Arc<AtomicUsize>) -> Self {
+        Self::serve(Reply::Nothing(received))
+    }
+
+    fn serve(reply: Reply) -> Self {
         let (started, ready) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || serve(started, commit_on_reset).unwrap());
+        let thread = std::thread::spawn(move || serve(started, reply).unwrap());
         ready.recv().unwrap();
         Self(Some(thread))
     }
@@ -594,7 +780,13 @@ fn commit(input_context_id: u16, text: String) -> Request {
     }
 }
 
-fn serve(started: std::sync::mpsc::Sender<()>, commit_on_reset: bool) -> anyhow::Result<()> {
+enum Reply {
+    Compose { commit_on_reset: bool },
+    PassOn(Arc<AtomicUsize>),
+    Nothing(Arc<AtomicUsize>),
+}
+
+fn serve(started: std::sync::mpsc::Sender<()>, reply: Reply) -> anyhow::Result<()> {
     let (connection, screen) = x11rb::connect(None)?;
     let atom = |name: &[u8]| {
         let cookie = connection.intern_atom(false, name)?;
@@ -660,8 +852,22 @@ fn serve(started: std::sync::mpsc::Sender<()>, commit_on_reset: bool) -> anyhow:
         {
             let _ = resets.unbounded_send(());
         }
+        let commit_on_reset = matches!(
+            reply,
+            Reply::Compose {
+                commit_on_reset: true
+            }
+        );
         let sends_text = commit_on_reset || !matches!(request, Request::ResetIc { .. });
         let replies = match request {
+            Request::ForwardEvent { .. } if let Reply::PassOn(received) = &reply => {
+                received.fetch_add(1, Ordering::SeqCst);
+                vec![request]
+            }
+            Request::ForwardEvent { .. } if let Reply::Nothing(received) = &reply => {
+                received.fetch_add(1, Ordering::SeqCst);
+                continue;
+            }
             Request::Connect { .. } => vec![Request::ConnectReply {
                 server_major_protocol_version: 1,
                 server_minor_protocol_version: 0,
