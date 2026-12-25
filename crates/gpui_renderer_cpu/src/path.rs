@@ -201,29 +201,33 @@ impl Paths {
             first_winding += self.left.first_steps[index];
             let pixels = index * width..(index + 1) * width;
             let mut winding_left = first_winding;
-            self.coverage.clear();
-            self.coverage
-                .extend(pixels.zip(&mut self.winding_up).map(|(pixel, winding_up)| {
-                    winding_left += self.left.steps[pixel];
-                    *winding_up += self.up.steps[pixel];
-                    coverage(
-                        [winding_left, *winding_up],
-                        [self.left.closeness[pixel], self.up.closeness[pixel]],
-                        is_even_odd,
-                    )
-                }));
+            let left = &mut self.left.steps[pixels.clone()];
+            for step in left.iter_mut() {
+                winding_left += *step;
+                *step = winding_left;
+            }
+            let up = &self.up.steps[pixels.clone()];
+            let left_closeness = &self.left.closeness[pixels.clone()];
+            let up_closeness = &self.up.closeness[pixels];
+            let coverage = self.winding_up.iter_mut().enumerate().map(|(x, winding)| {
+                *winding += up[x];
+                coverage(
+                    [left[x], *winding],
+                    [left_closeness[x], up_closeness[x]],
+                    is_even_odd,
+                )
+            });
             let row = canvas.pixels_from(area.left, y);
             match paint {
                 BackgroundPaint::Solid { color, .. } => {
                     self.weights.clear();
-                    self.weights.extend(
-                        self.coverage
-                            .iter()
-                            .map(|coverage| blend::weight(coverage * color[3])),
-                    );
+                    self.weights
+                        .extend(coverage.map(|value| blend::weight(value * color[3])));
                     blend::blend_mask(row, *color, &self.weights);
                 }
                 BackgroundPaint::Varied(_) => {
+                    self.coverage.clear();
+                    self.coverage.extend(coverage);
                     blend_covered(row, &self.coverage, paint, area.left, y);
                 }
             }
@@ -282,4 +286,48 @@ fn root(a: f32, b: f32, c: f32, direction: f32) -> f32 {
         return 0.0;
     }
     (-2.0 * c / denominator).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_rows_carry_vertical_winding_and_restart_horizontal_winding() {
+        let area = DamageRegion {
+            left: 1,
+            top: 0,
+            right: 6,
+            bottom: 2,
+        };
+        let mut paths = Paths::default();
+        for even_odd in [true, false] {
+            paths.left.reset(10, 2);
+            paths.up.reset(10, 5);
+            paths
+                .left
+                .steps
+                .copy_from_slice(&[0., 1., 1., -1., 0., 1., 0., -1., 0., 1.]);
+            paths
+                .up
+                .steps
+                .copy_from_slice(&[0., 1., 2., 1., 1., 1., 0., -2., -1., 0.]);
+            let mut pixels = [0; 14];
+            paths.fill(
+                0.,
+                even_odd,
+                &mut BackgroundPaint::solid(gpui::white()),
+                &mut Canvas::new(&mut pixels, 7, 2),
+                area,
+            );
+            let white = u32::MAX;
+            let center = if even_odd { 0 } else { white };
+            assert_eq!(
+                pixels,
+                [
+                    0, 0, white, center, white, white, 0, 0, white, white, 0, 0, white, 0
+                ]
+            );
+        }
+    }
 }
