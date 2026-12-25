@@ -176,8 +176,8 @@ pub use atlas::{AtlasChanges, AtlasTextureId, AtlasTextureKind, AtlasTile, TileI
 pub use atlas::{
     DEDICATED_TEXTURE_THRESHOLD, DEFAULT_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE,
     ITEM_SPLIT_THRESHOLD, MAX_PACKED_TILES_PER_TEXTURE, MAX_SPARE_TEXTURE_BYTES,
-    MAX_SPARE_TEXTURES, device_size_to_etagere, etagere_point_to_device, is_dedicated_atlas_size,
-    validate_atlas_tile_upload,
+    MAX_SPARE_TEXTURES, SpareAtlasPool, device_size_to_etagere, etagere_point_to_device,
+    is_dedicated_atlas_size, validate_atlas_tile_upload,
 };
 pub use color::{
     Background, BackgroundKind, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard,

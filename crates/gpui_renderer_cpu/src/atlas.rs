@@ -1,11 +1,10 @@
-use std::{borrow::Cow, cell::RefCell, mem, ops::Deref, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, ops::Deref, sync::Arc};
 
 use anyhow::{Result, ensure};
 use gpui::{
     AtlasBackend, AtlasEntry, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId,
-    AtlasTextureKind, AtlasTile, Bounds, DevicePixels, MAX_SPARE_TEXTURE_BYTES, MAX_SPARE_TEXTURES,
-    PlatformAtlas, Point, RenderImageParams, RenderSvgParams, Size, SvgAlphaMask, TileId,
-    is_dedicated_atlas_size, point,
+    AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, RenderImageParams,
+    RenderSvgParams, Size, SpareAtlasPool, SvgAlphaMask, TileId, is_dedicated_atlas_size, point,
 };
 
 #[cfg(gpui_frame_damage)]
@@ -48,68 +47,9 @@ struct Textures {
     /// How much a glyph covers of the blue, green and red subpixels, in the same format.
     subpixel: TileList<u32>,
     /// The storage of large pictures that were removed, for the next picture of the same size.
-    spare_polychrome: Vec<SpareTile>,
-    /// The sizes of large pictures that were added since the last frame.
-    large_images_since_frame: Vec<Size<DevicePixels>>,
+    spare_polychrome: SpareAtlasPool<Vec<u32>>,
     #[cfg(gpui_frame_damage)]
     changes: AtlasChanges,
-}
-
-/// The storage of a removed large picture. A video releases its last picture and adds one of the
-/// same size for every frame, and a new allocation costs more time than overwriting it.
-struct SpareTile {
-    width: usize,
-    height: usize,
-    texels: Vec<u32>,
-}
-
-impl SpareTile {
-    fn byte_size(&self) -> usize {
-        size_of_val(self.texels.as_slice())
-    }
-
-    fn has_size(&self, size: Size<DevicePixels>) -> bool {
-        self.width == size.width.0 as usize && self.height == size.height.0 as usize
-    }
-}
-
-impl Textures {
-    fn spare_polychrome(&mut self, tile: StoredTile<u32>) {
-        // Shared pixels belong to an image, so nothing can be written over them.
-        let Texels::Owned(texels) = tile.texels else {
-            return;
-        };
-        let spare_bytes: usize = self.spare_polychrome.iter().map(SpareTile::byte_size).sum();
-        let bytes = size_of_val(texels.as_slice());
-        if self.spare_polychrome.len() < MAX_SPARE_TEXTURES
-            && spare_bytes.saturating_add(bytes) <= MAX_SPARE_TEXTURE_BYTES
-        {
-            self.spare_polychrome.push(SpareTile {
-                width: tile.width,
-                height: tile.height,
-                texels,
-            });
-        }
-    }
-
-    fn take_spare_polychrome(&mut self, width: usize, height: usize) -> Option<Vec<u32>> {
-        let index = self
-            .spare_polychrome
-            .iter()
-            .position(|spare| spare.width == width && spare.height == height)?;
-        Some(self.spare_polychrome.remove(index).texels)
-    }
-
-    /// Expects as many new pictures as were added since the last frame, and frees the other spare
-    /// storage. So nothing is kept once a video stops or changes its size.
-    fn trim_spare_textures(&mut self) {
-        let added = mem::take(&mut self.large_images_since_frame);
-        let mut expected = added;
-        self.spare_polychrome.retain(|spare| {
-            let index = expected.iter().position(|&size| spare.has_size(size));
-            index.map(|index| expected.swap_remove(index)).is_some()
-        });
-    }
 }
 
 struct TileList<T> {
@@ -471,16 +411,18 @@ impl PlatformAtlas for CpuAtlas {
         let mut state = self.state.borrow_mut();
         state.trim_tile_index();
         let textures = &mut state.backend;
-        textures.trim_spare_textures();
+        textures.spare_polychrome.trim();
         textures.monochrome.trim();
         textures.polychrome.trim();
         textures.subpixel.trim();
     }
 
     fn release_spare_textures(&self) {
-        let spares = &mut self.state.borrow_mut().backend.spare_polychrome;
-        spares.clear();
-        spares.shrink_to_fit();
+        self.state
+            .borrow_mut()
+            .backend
+            .spare_polychrome
+            .clear_and_shrink();
     }
 
     fn take_glyphs_invalidated(&self) -> bool {
@@ -557,11 +499,9 @@ impl AtlasBackend for Textures {
                 let pixels = bytes.as_chunks().0;
                 let large = is_large_image(kind, is_image, size);
                 if large {
-                    self.large_images_since_frame.push(size);
+                    self.spare_polychrome.record_large_image(size);
                 }
-                let spare = large
-                    .then(|| self.take_spare_polychrome(width, height))
-                    .flatten();
+                let spare = large.then(|| self.spare_polychrome.take(size)).flatten();
                 let mut tile = StoredTile::from_bgra(spare, width, height, pixels);
                 tile.is_large_image = large;
                 self.polychrome.insert(tile)
@@ -584,9 +524,12 @@ impl AtlasBackend for Textures {
             AtlasTextureKind::Polychrome => {
                 self.thumbnails.remove(origin);
                 match self.polychrome.remove(origin) {
-                    Some(tile) => {
-                        if tile.is_large_image {
-                            self.spare_polychrome(tile);
+                    Some(stored) => {
+                        if stored.is_large_image
+                            && let Texels::Owned(texels) = stored.texels
+                        {
+                            let bytes = size_of_val(texels.as_slice());
+                            self.spare_polychrome.push(tile.bounds.size, bytes, texels);
                         }
                         true
                     }
@@ -780,14 +723,7 @@ mod tests {
     }
 
     fn spare_bytes(atlas: &CpuAtlas) -> usize {
-        atlas
-            .state
-            .borrow()
-            .backend
-            .spare_polychrome
-            .iter()
-            .map(SpareTile::byte_size)
-            .sum()
+        atlas.state.borrow().backend.spare_polychrome.total_bytes()
     }
 
     fn stored_tile(atlas: &CpuAtlas, tile: &AtlasTile) -> (Vec<u32>, usize, bool) {
@@ -977,7 +913,7 @@ mod tests {
                 atlas.remove(&image_key(id));
             }
             assert_eq!(spare_count(&atlas), expected, "{width} by {height}");
-            assert!(spare_bytes(&atlas) <= MAX_SPARE_TEXTURE_BYTES);
+            assert!(spare_bytes(&atlas) <= gpui::MAX_SPARE_TEXTURE_BYTES);
             atlas.trim_tile_index();
             assert_eq!(spare_count(&atlas), expected, "{width} by {height}");
             atlas.trim_tile_index();

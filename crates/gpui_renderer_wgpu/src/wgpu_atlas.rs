@@ -4,8 +4,8 @@ use gpui::{
     AtlasBackend, AtlasChanges, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId,
     AtlasTextureKind, AtlasTextureStorage, AtlasTile, Bounds, DEFAULT_ATLAS_SIZE, DevicePixels,
     INITIAL_NON_IMAGE_ATLAS_SIZE, ITEM_SPLIT_THRESHOLD, MAX_PACKED_TILES_PER_TEXTURE,
-    MAX_SPARE_TEXTURE_BYTES, PlatformAtlas, Point, Size, device_size_to_etagere,
-    etagere_point_to_device, is_dedicated_atlas_size, validate_atlas_tile_upload,
+    PlatformAtlas, Point, Size, SpareAtlasPool, device_size_to_etagere, etagere_point_to_device,
+    is_dedicated_atlas_size, validate_atlas_tile_upload,
 };
 #[cfg(not(target_family = "wasm"))]
 use parking_lot::Mutex;
@@ -113,7 +113,7 @@ struct WgpuAtlasTextures {
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
     /// Dedicated textures of images that were released since the last frame.
-    spare_textures: Vec<WgpuAtlasTexture>,
+    spare_textures: SpareAtlasPool<WgpuAtlasTexture>,
     frame: u64,
     image_strip: ImageUploadStrip,
     shelf_strips: ShelfUploadStaging,
@@ -164,7 +164,7 @@ impl WgpuAtlas {
             max_texture_size,
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
-            spare_textures: Vec::new(),
+            spare_textures: SpareAtlasPool::new(None),
             frame: 0,
             image_strip: ImageUploadStrip::default(),
             shelf_strips: ShelfUploadStaging::default(),
@@ -597,8 +597,15 @@ impl AtlasBackend for WgpuAtlasTextures {
                 self.submit_uploads();
             }
         }
-        if self.can_spare(&texture) {
-            self.spare_textures.push(texture);
+        if texture.dedicated
+            && texture.is_image
+            && self.frame - texture.created_in <= SPARE_TEXTURE_FRAMES
+        {
+            let size = Size::new(
+                DevicePixels(texture.texture.width() as i32),
+                DevicePixels(texture.texture.height() as i32),
+            );
+            self.spare_textures.push(size, texture.byte_size, texture);
         }
     }
 
@@ -610,31 +617,6 @@ impl AtlasBackend for WgpuAtlasTextures {
 }
 
 impl WgpuAtlasTextures {
-    fn can_spare(&self, texture: &WgpuAtlasTexture) -> bool {
-        let spare_bytes: usize = self
-            .spare_textures
-            .iter()
-            .map(|spare| spare.byte_size)
-            .sum();
-        texture.dedicated
-            && texture.is_image
-            && self.frame - texture.created_in <= SPARE_TEXTURE_FRAMES
-            && spare_bytes.saturating_add(texture.byte_size) <= MAX_SPARE_TEXTURE_BYTES
-    }
-
-    fn take_spare_texture(
-        &mut self,
-        size: Size<DevicePixels>,
-        format: wgpu::TextureFormat,
-    ) -> Option<wgpu::Texture> {
-        let index = self.spare_textures.iter().position(|spare| {
-            spare.format == format
-                && spare.texture.width() == size.width.0 as u32
-                && spare.texture.height() == size.height.0 as u32
-        })?;
-        Some(self.spare_textures.swap_remove(index).texture)
-    }
-
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
@@ -751,7 +733,11 @@ impl WgpuAtlasTextures {
             .saturating_mul(kind.bytes_per_pixel());
 
         let spare = (dedicated && is_image)
-            .then(|| self.take_spare_texture(size, format))
+            .then(|| {
+                self.spare_textures
+                    .take_where(size, |spare| spare.format == format)
+                    .map(|spare| spare.texture)
+            })
             .flatten();
         let texture = match spare {
             Some(texture) => texture,
@@ -2204,7 +2190,7 @@ mod tests {
         for id in 100..130 {
             atlas.remove(&key(id));
         }
-        assert_eq!(spares(), MAX_SPARE_TEXTURE_BYTES / (1000 * 360 * 4));
+        assert_eq!(spares(), gpui::MAX_SPARE_TEXTURE_BYTES / (1000 * 360 * 4));
 
         // An idle window draws no next frame.
         atlas.release_spare_textures();

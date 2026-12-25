@@ -27,6 +27,111 @@ pub const MAX_SPARE_TEXTURES: usize = 4;
 /// Maximum total byte size of released large-image textures retained for reuse across frames.
 pub const MAX_SPARE_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Pool of recently released large-image atlas textures kept for reuse by matching allocations.
+pub struct SpareAtlasPool<T> {
+    entries: Vec<(Size<DevicePixels>, usize, T)>,
+    large_images_since_frame: Vec<Size<DevicePixels>>,
+    max_count: Option<usize>,
+}
+
+impl<T> Default for SpareAtlasPool<T> {
+    fn default() -> Self {
+        Self::new(Some(MAX_SPARE_TEXTURES))
+    }
+}
+
+#[expect(missing_docs)]
+impl<T> SpareAtlasPool<T> {
+    pub const fn new(max_count: Option<usize>) -> Self {
+        Self {
+            entries: Vec::new(),
+            large_images_since_frame: Vec::new(),
+            max_count,
+        }
+    }
+
+    pub fn push(&mut self, size: Size<DevicePixels>, byte_size: usize, value: T) -> bool {
+        if self.max_count.is_some_and(|max| self.entries.len() >= max)
+            || self.total_bytes().saturating_add(byte_size) > MAX_SPARE_TEXTURE_BYTES
+        {
+            return false;
+        }
+        self.entries.push((size, byte_size, value));
+        true
+    }
+
+    pub fn record_large_image(&mut self, size: Size<DevicePixels>) {
+        self.large_images_since_frame.push(size);
+    }
+
+    pub fn take(&mut self, size: Size<DevicePixels>) -> Option<T> {
+        self.take_where(size, |_| true)
+    }
+
+    pub fn take_where(
+        &mut self,
+        size: Size<DevicePixels>,
+        mut predicate: impl FnMut(&T) -> bool,
+    ) -> Option<T> {
+        let index = self
+            .entries
+            .iter()
+            .position(|(entry_size, _, value)| *entry_size == size && predicate(value))?;
+        Some(self.entries.remove(index).2)
+    }
+
+    pub fn trim(&mut self) {
+        self.trim_with(|_| false);
+    }
+
+    pub fn trim_with(&mut self, mut is_in_use: impl FnMut(&T) -> bool) {
+        if self.entries.is_empty() {
+            self.large_images_since_frame.clear();
+            return;
+        }
+        let added = std::mem::take(&mut self.large_images_since_frame);
+        let mut expected = added.clone();
+        self.entries.retain(|(size, _, value)| {
+            if is_in_use(value) {
+                return added.contains(size);
+            }
+            expected
+                .iter()
+                .position(|expected_size| expected_size == size)
+                .map(|index| expected.swap_remove(index))
+                .is_some()
+        });
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn clear_and_shrink(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|(_, byte_size, _)| *byte_size)
+            .sum()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter().map(|(_, _, value)| value)
+    }
+}
+
 /// Returns whether a tile of `size` should be placed in a dedicated texture instead of a packed page.
 pub fn is_dedicated_atlas_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
@@ -518,5 +623,64 @@ mod tests {
             );
         }
         assert!(validate_atlas_tile_upload(Polychrome, px(i32::MAX, i32::MAX), &[]).is_err());
+    }
+
+    #[test]
+    fn spare_atlas_pool_caps_take_trim_and_clear() {
+        let px = |w, h| size(DevicePixels(w), DevicePixels(h));
+        let (a, b) = (px(800, 600), px(1024, 768));
+
+        let mut capped = SpareAtlasPool::default();
+        for i in 0..MAX_SPARE_TEXTURES {
+            assert!(capped.push(a, 1024, i));
+        }
+        assert!(!capped.push(a, 1024, 99));
+        assert_eq!(capped.len(), MAX_SPARE_TEXTURES);
+        assert_eq!(capped.total_bytes(), MAX_SPARE_TEXTURES * 1024);
+        assert_eq!(capped.take_where(a, |&v| v % 2 == 1), Some(1));
+        assert_eq!(capped.take(a), Some(0));
+        assert_eq!(capped.iter().copied().collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(capped.take(b), None);
+
+        let mut unbounded = SpareAtlasPool::new(None);
+        let chunk = MAX_SPARE_TEXTURE_BYTES / 8;
+        for i in 0..8 {
+            assert!(unbounded.push(a, chunk, i));
+        }
+        assert!(!unbounded.push(a, 1, 8));
+        assert_eq!(unbounded.len(), 8);
+        assert_eq!(unbounded.total_bytes(), MAX_SPARE_TEXTURE_BYTES);
+        unbounded.clear_and_shrink();
+        assert!(unbounded.is_empty());
+        assert_eq!(unbounded.total_bytes(), 0);
+        assert!(unbounded.push(a, 16, 0));
+        assert!(!unbounded.push(a, usize::MAX, 1));
+        unbounded.clear();
+        assert!(unbounded.is_empty());
+
+        let mut pool = SpareAtlasPool::new(None);
+        pool.record_large_image(a);
+        pool.trim();
+        assert!(pool.push(a, 1024, (0, false)));
+        pool.trim();
+        assert!(pool.is_empty());
+
+        for item in [
+            (a, (1, true)),
+            (a, (2, false)),
+            (a, (3, false)),
+            (a, (4, false)),
+            (b, (5, true)),
+            (b, (6, false)),
+        ] {
+            assert!(pool.push(item.0, 1024, item.1));
+        }
+        pool.record_large_image(a);
+        pool.record_large_image(a);
+        pool.trim_with(|&(_, in_use)| in_use);
+        assert_eq!(
+            pool.iter().copied().collect::<Vec<_>>(),
+            vec![(1, true), (2, false), (3, false)]
+        );
     }
 }

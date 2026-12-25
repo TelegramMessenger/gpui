@@ -5,10 +5,9 @@ use etagere::AtlasAllocator;
 use gpui::{
     AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
     AtlasTextureStorage, AtlasTile, Bounds, DEDICATED_TEXTURE_THRESHOLD, DEFAULT_ATLAS_SIZE,
-    DevicePixels, ITEM_SPLIT_THRESHOLD, MAX_PACKED_TILES_PER_TEXTURE, MAX_SPARE_TEXTURE_BYTES,
-    MAX_SPARE_TEXTURES, PlatformAtlas, Point, RenderImageParams, Size, TileId,
-    device_size_to_etagere, etagere_point_to_device, is_dedicated_atlas_size,
-    validate_atlas_tile_upload,
+    DevicePixels, ITEM_SPLIT_THRESHOLD, MAX_PACKED_TILES_PER_TEXTURE, PlatformAtlas, Point,
+    RenderImageParams, Size, SpareAtlasPool, TileId, device_size_to_etagere,
+    etagere_point_to_device, is_dedicated_atlas_size, validate_atlas_tile_upload,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
@@ -20,7 +19,6 @@ use shared_texture::{is_opaque, shared_texture};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    mem,
     ptr::{self, NonNull},
     sync::Arc,
 };
@@ -65,8 +63,7 @@ impl MetalAtlas {
             in_flight_frames: Arc::default(),
             oldest_at_last_reclaim: None,
             pending_deallocations: Vec::new(),
-            spare_textures: Vec::new(),
-            large_images_since_frame: Vec::new(),
+            spare_textures: SpareAtlasPool::default(),
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         MetalAtlas {
@@ -91,7 +88,9 @@ impl MetalAtlas {
             frame,
         };
         backend.reclaim_tiles(Some(oldest));
-        backend.trim_spare_textures(Some(oldest));
+        backend
+            .spare_textures
+            .trim_with(|spare| spare.is_read(Some(oldest)));
         guard
     }
 
@@ -137,8 +136,6 @@ struct PendingTileDeallocation {
 struct SpareTexture {
     metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     linear_backing: Option<LinearBacking>,
-    size: Size<DevicePixels>,
-    byte_size: usize,
     /// The last frame that may read the texture on the GPU.
     required_frame: Option<u64>,
 }
@@ -148,10 +145,6 @@ impl SpareTexture {
         oldest_frame
             .zip(self.required_frame)
             .is_some_and(|(oldest, required)| oldest <= required)
-    }
-
-    fn has_size(&self, size: Size<DevicePixels>) -> bool {
-        self.size == size
     }
 }
 
@@ -164,9 +157,7 @@ struct MetalAtlasTextures {
     in_flight_frames: Arc<Mutex<Vec<u64>>>,
     oldest_at_last_reclaim: Option<u64>,
     pending_deallocations: Vec<PendingTileDeallocation>,
-    spare_textures: Vec<SpareTexture>,
-    /// The sizes of the images with a texture of their own that were added since the last frame.
-    large_images_since_frame: Vec<Size<DevicePixels>>,
+    spare_textures: SpareAtlasPool<SpareTexture>,
 }
 
 impl PlatformAtlas for MetalAtlas {
@@ -330,62 +321,21 @@ impl MetalAtlasTextures {
 
     /// Keeps the texture of a released image for the next one of its size.
     fn spare(&mut self, texture: MetalAtlasTexture) {
-        let spare_bytes: usize = self
-            .spare_textures
-            .iter()
-            .map(|spare| spare.byte_size)
-            .sum();
         if self.supports_shared_storage
             && texture.is_large_image()
             && !texture.is_kept_by_scene.get()
             && !texture.shares_pixels
-            && self.spare_textures.len() < MAX_SPARE_TEXTURES
-            && spare_bytes.saturating_add(texture.byte_size) <= MAX_SPARE_TEXTURE_BYTES
         {
-            self.spare_textures.push(SpareTexture {
-                required_frame: self.in_flight_frames.lock().last().copied(),
-                size: texture.size,
-                byte_size: texture.byte_size,
-                metal_texture: texture.metal_texture,
-                linear_backing: texture.linear_backing,
-            });
+            self.spare_textures.push(
+                texture.size,
+                texture.byte_size,
+                SpareTexture {
+                    required_frame: self.in_flight_frames.lock().last().copied(),
+                    metal_texture: texture.metal_texture,
+                    linear_backing: texture.linear_backing,
+                },
+            );
         }
-    }
-
-    /// Takes a texture that the GPU doesn't read anymore.
-    fn take_spare_texture(
-        &mut self,
-        size: Size<DevicePixels>,
-    ) -> Option<(
-        Retained<ProtocolObject<dyn MTLTexture>>,
-        Option<LinearBacking>,
-    )> {
-        let oldest = self.in_flight_frames.lock().first().copied();
-        let index = self
-            .spare_textures
-            .iter()
-            .position(|spare| spare.has_size(size) && !spare.is_read(oldest))?;
-        let spare = self.spare_textures.remove(index);
-        Some((spare.metal_texture, spare.linear_backing))
-    }
-
-    /// Expects as many new images as were added since the last frame, and frees the other spare
-    /// textures. So nothing is kept once a video stops or changes its size.
-    fn trim_spare_textures(&mut self, oldest: Option<u64>) {
-        if self.spare_textures.is_empty() {
-            self.large_images_since_frame.clear();
-            return;
-        }
-        let added = mem::take(&mut self.large_images_since_frame);
-        let mut expected = added.clone();
-        self.spare_textures.retain(|spare| {
-            if spare.is_read(oldest) {
-                // The GPU keeps its memory anyway.
-                return added.iter().any(|&size| spare.has_size(size));
-            }
-            let index = expected.iter().position(|&size| spare.has_size(size));
-            index.map(|index| expected.swap_remove(index)).is_some()
-        });
     }
 
     fn reclaim_tiles(&mut self, oldest: Option<u64>) {
@@ -542,8 +492,11 @@ impl MetalAtlasTextures {
         } else {
             let linear = if is_image && self.supports_shared_storage {
                 let spare = if dedicated && kind == AtlasTextureKind::Polychrome {
-                    self.large_images_since_frame.push(size);
-                    self.take_spare_texture(size)
+                    self.spare_textures.record_large_image(size);
+                    let oldest = self.in_flight_frames.lock().first().copied();
+                    self.spare_textures
+                        .take_where(size, |spare| !spare.is_read(oldest))
+                        .map(|spare| (spare.metal_texture, spare.linear_backing))
                 } else {
                     None
                 };
@@ -1353,11 +1306,11 @@ mod tests {
         assert!(!std::ptr::eq(&*shown, &*last));
         for ix in 5..9 {
             let next_frame = atlas.begin_frame();
-            drop(mem::replace(&mut frame, next_frame));
+            drop(std::mem::replace(&mut frame, next_frame));
             atlas.remove(&make_image_key(ix - 1, 0));
             let next = picture_texture(&atlas, ix, video);
             assert!(std::ptr::eq(&*next, &*last));
-            last = mem::replace(&mut shown, next);
+            last = std::mem::replace(&mut shown, next);
         }
 
         // Both frames may read the picture, so the end of the first one doesn't release it.
