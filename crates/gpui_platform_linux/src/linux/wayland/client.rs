@@ -41,7 +41,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -99,6 +99,7 @@ use crate::linux::{
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, paths_from_uri_list, pinch_delta, read_fd_with_timeout,
     reveal_path_internal, take_compose_state,
+    touch::Touches,
     wayland::{
         clipboard::{
             Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer, remove_offer,
@@ -133,6 +134,8 @@ const MIN_KEYCODE: u32 = 8;
 const UNKNOWN_KEYBOARD_LAYOUT_NAME: SharedString = SharedString::new_static("unknown");
 const XDG_ACTIVATION_TOKEN_ENV_VAR: &str = "XDG_ACTIVATION_TOKEN";
 
+#[cfg(test)]
+mod touch_tests;
 #[cfg(test)]
 mod window_shape_tests;
 
@@ -498,6 +501,9 @@ pub(crate) struct WaylandClientState {
     pinch_scale: f32,
     pinch_target: Option<(ObjectId, Point<Pixels>)>,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
+    wl_touch: Option<wl_touch::WlTouch>,
+    /// The fingers on the touchscreen, with the surface each one landed on.
+    touches: Touches<ObjectId>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
@@ -962,6 +968,12 @@ impl WaylandClientStatePtr {
                 .callbacks
                 .displays_changed
                 .get_or_insert(callback);
+        }
+    }
+
+    fn set_double_click_interval(&self, interval: Duration) {
+        if let Some(client) = self.0.upgrade() {
+            client.borrow_mut().click.set_limits(Some(interval), None);
         }
     }
 
@@ -1602,6 +1614,8 @@ impl WaylandConnection {
             wl_seat: seat,
             wl_seat_global: Some(seat_global),
             wl_pointer: None,
+            wl_touch: None,
+            touches: Touches::new(),
             wl_keyboard: None,
             hold_gesture: None,
             pinch_gesture: None,
@@ -1699,6 +1713,9 @@ impl WaylandConnection {
                 move |event, _, _| match event {
                     XDPEvent::WindowAppearance(appearance) => {
                         client.set_appearance(appearance);
+                    }
+                    XDPEvent::DoubleClickInterval(interval) => {
+                        client.set_double_click_interval(interval);
                     }
                     XDPEvent::ButtonLayout(layout_str) => {
                         if let Some(client) = client.0.upgrade() {
@@ -2706,6 +2723,17 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_keyboard = Some(keyboard);
             }
+            if !capabilities.contains(wl_seat::Capability::Touch) {
+                if let Some(wl_touch) = state.wl_touch.take() {
+                    drop(state);
+                    // The compositor sends nothing more to this touchscreen, not even a cancel.
+                    this.cancel_touches();
+                    wl_touch.release();
+                    state = client.borrow_mut();
+                }
+            } else if state.wl_touch.is_none() {
+                state.wl_touch = Some(seat.get_touch(qh, ()));
+            }
             if !capabilities.contains(wl_seat::Capability::Pointer) {
                 if let Some(wl_pointer) = state.wl_pointer.take() {
                     if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
@@ -2787,6 +2815,89 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_pointer = Some(pointer);
             }
+        }
+    }
+}
+
+impl WaylandClientStatePtr {
+    /// Ends the fingers on the touchscreen without lifting them.
+    fn cancel_touches(&self) {
+        let client = self.get_client();
+        let fingers = client.borrow_mut().touches.cancel_all();
+        for (surface, event) in fingers {
+            let window = get_window(&mut client.borrow_mut(), &surface);
+            if let Some(window) = window {
+                window.handle_input(PlatformInput::Touch(event));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        wl_touch: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        // The events of a released touchscreen can still be queued.
+        if state.wl_touch.as_ref() != Some(wl_touch) {
+            return;
+        }
+        let at = |x: f64, y: f64| point(px(x as f32), px(y as f32));
+        let (target, event) = match event {
+            wl_touch::Event::Down {
+                serial,
+                time,
+                surface,
+                id,
+                x,
+                y,
+            } => {
+                let Some(window) = get_window(&mut state, &surface.id()) else {
+                    return;
+                };
+                if window.is_blocked() {
+                    return;
+                }
+                // A press that a window move or a popup can name.
+                state.serial_tracker.update_with_focused_surface(
+                    SerialKind::MousePress,
+                    serial,
+                    Some(surface.clone()),
+                );
+                let event =
+                    state
+                        .touches
+                        .down(id as u64, surface.id(), at(x, y), time, Instant::now());
+                (Some(window), event)
+            }
+            wl_touch::Event::Motion { time, id, x, y } => {
+                let Some((surface, event)) = state.touches.moved(id as u64, at(x, y), time) else {
+                    return;
+                };
+                (get_window(&mut state, &surface), event)
+            }
+            wl_touch::Event::Up { time, id, .. } => {
+                let Some((surface, event)) = state.touches.up(id as u64, None, time) else {
+                    return;
+                };
+                (get_window(&mut state, &surface), event)
+            }
+            wl_touch::Event::Cancel => {
+                drop(state);
+                this.cancel_touches();
+                return;
+            }
+            _ => return,
+        };
+        drop(state);
+        if let Some(window) = target {
+            window.handle_input(PlatformInput::Touch(event));
         }
     }
 }
@@ -7170,6 +7281,56 @@ mod tests {
         }
 
         assert_eq!(*counts.borrow(), [1, 1, 2]);
+    }
+
+    #[test]
+    fn the_desktop_decides_how_long_a_double_click_takes() {
+        use wl_pointer::ButtonState::{Pressed, Released};
+        const BTN_LEFT: u32 = 0x110;
+
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let counts = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let counts = counts.clone();
+            move |input| {
+                if let PlatformInput::MouseDown(event) = input {
+                    counts.borrow_mut().push(event.click_count);
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 30.0,
+                surface_y: 40.0,
+            },
+        );
+        let click_at = |times: [u32; 3]| {
+            for time in times {
+                for state in [Pressed, Released] {
+                    client.send(
+                        &pointer,
+                        wl_pointer::Event::Button {
+                            serial: 2,
+                            time,
+                            button: BTN_LEFT,
+                            state: WEnum::Value(state),
+                        },
+                    );
+                }
+            }
+        };
+
+        click_at([0, 800, 1500]);
+        WaylandClientStatePtr(Rc::downgrade(&client.wayland.0))
+            .set_double_click_interval(Duration::from_millis(1000));
+        click_at([10_000, 10_800, 11_500]);
+        assert_eq!(*counts.borrow(), [1, 1, 1, 1, 2, 3]);
     }
 
     #[test]

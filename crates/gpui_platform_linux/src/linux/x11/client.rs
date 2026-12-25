@@ -58,6 +58,7 @@ use crate::linux::{
     paths_from_uri_list,
     platform::{SCROLL_LINES, pinch_delta},
     reveal_path_internal, take_compose_state,
+    touch::Touches,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use crate::linux::{
@@ -243,6 +244,8 @@ pub(crate) struct X11ClientState {
     graphical_environment: GraphicalEnvironment,
 
     click: ClickState,
+    /// What the desktop's settings manager says that GPUI follows.
+    desktop_settings: DesktopSettings,
     pub(crate) pinch_scale: f32,
 
     pub(crate) renderer_context: RendererContext,
@@ -307,6 +310,11 @@ pub(crate) struct X11ClientState {
     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
 
     pub(crate) supports_xinput_gestures: bool,
+    pub(crate) supports_xinput_touch: bool,
+    /// The fingers on touchscreens, with the window each one landed on.
+    touches: Touches<xproto::Window>,
+    /// Which input devices are touchscreens, as far as they have been asked.
+    touch_devices: BTreeMap<xinput::DeviceId, bool>,
 
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
     pub(crate) clipboard: Clipboard,
@@ -517,11 +525,15 @@ impl X11Connection {
         );
         let supports_xinput_gestures = xinput_version.major_version > 2
             || (xinput_version.major_version == 2 && xinput_version.minor_version >= 4);
+        // XInput 2.2 added the events of touchscreens.
+        let supports_xinput_touch = xinput_version.major_version > 2
+            || (xinput_version.major_version == 2 && xinput_version.minor_version >= 2);
         log::info!(
-            "XInput version: {}.{}, gesture support: {}",
+            "XInput version: {}.{}, gesture support: {}, touch support: {}",
             xinput_version.major_version,
             xinput_version.minor_version,
             supports_xinput_gestures,
+            supports_xinput_touch,
         );
 
         let pointer_device_states =
@@ -643,7 +655,13 @@ impl X11Connection {
         let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
             .context("Failed to create resource database")?;
         let scale_factor = get_scale_factor(&xcb_connection, &resource_database, x_root_index);
-        if xft_asks_for_grayscale(&resource_database) {
+        let desktop_settings = desktop_settings(&xcb_connection, x_root_index);
+        let mut click = ClickState::default();
+        click.set_limits(
+            desktop_settings.double_click_interval,
+            desktop_settings.double_click_distance,
+        );
+        if xft_asks_for_grayscale(&resource_database, &desktop_settings) {
             common
                 .borrow()
                 .text_system
@@ -680,7 +698,8 @@ impl X11Connection {
                 reported_modifiers: None,
                 loop_handle: handle.clone(),
                 common,
-                click: ClickState::default(),
+                click,
+                desktop_settings,
                 pinch_scale: 1.0,
                 renderer_context: RendererContext::new(Default::default()),
                 compositor_gpu,
@@ -726,6 +745,9 @@ impl X11Connection {
                 pointer_device_states,
 
                 supports_xinput_gestures,
+                supports_xinput_touch,
+                touches: Touches::new(),
+                touch_devices: BTreeMap::new(),
 
                 clipboard,
                 clipboard_item: None,
@@ -830,6 +852,9 @@ impl X11Client {
                                     window.window.request_redraw();
                                 }
                             }
+                        }
+                        XDPEvent::DoubleClickInterval(_) => {
+                            // The settings manager says it, as it does for the X resources.
                         }
                         XDPEvent::TextScaleFactor(_) => {
                             // noop, the desktop already folds this into `Xft.dpi`, which
@@ -2136,6 +2161,7 @@ impl X11Client {
             }
             Event::XinputHierarchy(event) => {
                 let mut state = self.0.borrow_mut();
+                state.touch_devices.clear();
                 // Temporarily use `state.pointer_device_states` to only store pointers that still have valid scroll values.
                 // Any change to a device invalidates its scroll values.
                 for info in event.infos {
@@ -2153,6 +2179,43 @@ impl X11Client {
             Event::XinputDeviceChanged(event) => {
                 let mut state = self.0.borrow_mut();
                 device_changed(&event, &mut state.pointer_device_states);
+            }
+            Event::XinputTouchBegin(event) => {
+                let window = self.get_window(event.event)?;
+                let mut state = self.0.borrow_mut();
+                // A touchpad already sends its fingers as scrolls and pinches.
+                if window.is_blocked() || !state.is_touchscreen(event.sourceid) {
+                    return Some(());
+                }
+                let position =
+                    xinput_event_position(event.event_x, event.event_y, state.scale_factor);
+                let finger = touch_key(event.sourceid, event.detail);
+                let touch =
+                    state
+                        .touches
+                        .down(finger, event.event, position, event.time, Instant::now());
+                drop(state);
+                window.handle_input(PlatformInput::Touch(touch));
+            }
+            Event::XinputTouchUpdate(event) => {
+                let mut state = self.0.borrow_mut();
+                let position =
+                    xinput_event_position(event.event_x, event.event_y, state.scale_factor);
+                let finger = touch_key(event.sourceid, event.detail);
+                let (target, touch) = state.touches.moved(finger, position, event.time)?;
+                drop(state);
+                self.get_window(target)?
+                    .handle_input(PlatformInput::Touch(touch));
+            }
+            Event::XinputTouchEnd(event) => {
+                let mut state = self.0.borrow_mut();
+                let position =
+                    xinput_event_position(event.event_x, event.event_y, state.scale_factor);
+                let finger = touch_key(event.sourceid, event.detail);
+                let (target, touch) = state.touches.up(finger, Some(position), event.time)?;
+                drop(state);
+                self.get_window(target)?
+                    .handle_input(PlatformInput::Touch(touch));
             }
             Event::XinputGesturePinchBegin(event) => {
                 let window = self.get_window(event.event)?;
@@ -2516,8 +2579,14 @@ impl X11Client {
         let cursors_changed = ["Xcursor.theme", "Xcursor.size"].iter().any(|name| {
             database.get_string(name, "") != state.resource_database.get_string(name, "")
         });
-        let grayscale = xft_asks_for_grayscale(&database);
-        let grayscale_changed = grayscale != xft_asks_for_grayscale(&state.resource_database);
+        let desktop = desktop_settings(&state.xcb_connection, state.x_root_index);
+        let grayscale = xft_asks_for_grayscale(&database, &desktop);
+        let grayscale_changed =
+            grayscale != xft_asks_for_grayscale(&state.resource_database, &state.desktop_settings);
+        state
+            .click
+            .set_limits(desktop.double_click_interval, desktop.double_click_distance);
+        state.desktop_settings = desktop;
         state.resource_database = database;
         if grayscale_changed {
             let mode = if grayscale {
@@ -2598,6 +2667,7 @@ impl X11Client {
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu;
         let supports_xinput_gestures = state.supports_xinput_gestures;
+        let supports_xinput_touch = state.supports_xinput_touch;
         let is_bgr = state
             .resource_database
             .get_string("Xft.rgba", "Xft.Rgba")
@@ -2621,6 +2691,7 @@ impl X11Client {
             appearance,
             parent_window,
             supports_xinput_gestures,
+            supports_xinput_touch,
             is_bgr,
         )?;
         check_reply(
@@ -2864,6 +2935,18 @@ impl X11ClientState {
                 .map_or(XdndData::Failed, XdndData::Requested);
         }
         self.xdnd_state = Some(drag);
+    }
+
+    fn is_touchscreen(&mut self, device: xinput::DeviceId) -> bool {
+        let connection = &self.xcb_connection;
+        *self.touch_devices.entry(device).or_insert_with(|| {
+            let devices = get_reply(
+                || "Failed to query an XInput touch device",
+                connection.xinput_xi_query_device(device),
+            );
+            let infos = devices.log_err().map(|devices| devices.infos);
+            infos.is_some_and(|infos| infos.iter().any(|info| has_direct_touch(&info.classes)))
+        })
     }
 
     /// Whether a dialog keeps `window` from getting input.
@@ -3517,6 +3600,19 @@ fn xinput_event_position(x: xinput::Fp1616, y: xinput::Fp1616, scale_factor: f32
     )
 }
 
+/// The server numbers the touches of each device on its own.
+fn touch_key(device: xinput::DeviceId, touch: u32) -> u64 {
+    u64::from(device) << 32 | u64::from(touch)
+}
+
+/// Whether a finger lands on the screen itself, as on a touchscreen, unlike on a touchpad.
+fn has_direct_touch(classes: &[xinput::DeviceClass]) -> bool {
+    classes.iter().any(|class| {
+        matches!(&class.data, xinput::DeviceClassData::Touch(touch)
+            if touch.mode == xinput::TouchMode::DIRECT)
+    })
+}
+
 fn fp3232_to_raw(value: xinput::Fp3232) -> i64 {
     i64::from(value.integral) << 32 | i64::from(value.frac)
 }
@@ -4079,15 +4175,18 @@ fn get_scale_factor(
 /// Whether `Xft.antialias` and `Xft.rgba` ask for text without the colored fringes of subpixel
 /// antialiasing. GPUI has no unantialiased mode, so grayscale is the closest. The rasterizer only
 /// draws the subpixels of a horizontal panel, so vertical ones get grayscale too.
-fn xft_asks_for_grayscale(resource_database: &Database) -> bool {
+fn xft_asks_for_grayscale(resource_database: &Database, desktop: &DesktopSettings) -> bool {
     let setting = |name: &str| {
         resource_database
             .get_string(name, "")
             .map(|value| value.trim().to_ascii_lowercase())
     };
-    let antialias_off = setting("Xft.antialias")
-        .is_some_and(|value| matches!(value.as_str(), "0" | "false" | "off" | "no"));
-    let order = setting("Xft.rgba");
+    // The settings manager speaks for the programs that follow it, the X resources for the rest.
+    let antialias_off = desktop.xft_antialias.map(|on| !on).unwrap_or_else(|| {
+        setting("Xft.antialias")
+            .is_some_and(|value| matches!(value.as_str(), "0" | "false" | "off" | "no"))
+    });
+    let order = desktop.xft_rgba.clone().or_else(|| setting("Xft.rgba"));
     antialias_off || order.is_some_and(|value| matches!(value.as_str(), "none" | "vrgb" | "vbgr"))
 }
 
@@ -4278,6 +4377,54 @@ fn get_dpi_factor((width_px, height_px): (u32, u32), (width_mm, height_mm): (u64
 }
 
 fn xsettings_scale_factor(connection: &XCBConnection, screen_index: usize) -> Option<f32> {
+    parse_xsettings_scale_factor(&xsettings_data(connection, screen_index)?)
+}
+
+/// What the desktop's settings manager says about the things that GPUI follows.
+#[derive(Debug, Default, PartialEq)]
+struct DesktopSettings {
+    double_click_interval: Option<Duration>,
+    double_click_distance: Option<Pixels>,
+    /// `Xft/RGBA`, in lower case.
+    xft_rgba: Option<String>,
+    xft_antialias: Option<bool>,
+}
+
+fn desktop_settings(connection: &XCBConnection, screen_index: usize) -> DesktopSettings {
+    xsettings_data(connection, screen_index)
+        .map(|data| parse_desktop_settings(&data))
+        .unwrap_or_default()
+}
+
+fn parse_desktop_settings(data: &[u8]) -> DesktopSettings {
+    let mut settings = DesktopSettings::default();
+    for (name, value) in xsettings_entries(data) {
+        match (name, value) {
+            // In milliseconds. An accessibility setting can be long, but nothing beyond ten
+            // seconds is a double click.
+            (b"Net/DoubleClickTime", XSettingValue::Integer(milliseconds)) => {
+                settings.double_click_interval = (1..=10_000)
+                    .contains(&milliseconds)
+                    .then(|| Duration::from_millis(milliseconds as u64));
+            }
+            (b"Net/DoubleClickDistance", XSettingValue::Integer(distance)) => {
+                settings.double_click_distance =
+                    (1..=1_000).contains(&distance).then(|| px(distance as f32));
+            }
+            (b"Xft/RGBA", XSettingValue::String(order)) => {
+                settings.xft_rgba = Some(String::from_utf8_lossy(order).to_ascii_lowercase());
+            }
+            (b"Xft/Antialias", XSettingValue::Integer(antialias)) => {
+                settings.xft_antialias = Some(antialias != 0);
+            }
+            _ => {}
+        }
+    }
+    settings
+}
+
+/// The data of the settings that the desktop's settings manager owns.
+fn xsettings_data(connection: &XCBConnection, screen_index: usize) -> Option<Vec<u8>> {
     let selection_name = format!("_XSETTINGS_S{screen_index}");
     let selection = connection
         .intern_atom(true, selection_name.as_bytes())
@@ -4312,20 +4459,36 @@ fn xsettings_scale_factor(connection: &XCBConnection, screen_index: usize) -> Op
         .ok()?
         .reply()
         .ok()?;
-    if property.format != 8 {
-        return None;
-    }
-    parse_xsettings_scale_factor(&property.value)
+    (property.format == 8).then_some(property.value)
 }
 
 fn parse_xsettings_scale_factor(data: &[u8]) -> Option<f32> {
+    xsettings_entries(data).into_iter().find_map(|entry| {
+        let (b"Gdk/WindowScalingFactor", XSettingValue::Integer(value)) = entry else {
+            return None;
+        };
+        let scale = value as f32;
+        (scale > 1.0 && valid_scale_factor(scale)).then_some(scale)
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum XSettingValue<'a> {
+    Integer(i32),
+    String(&'a [u8]),
+    Color,
+}
+
+/// The settings of a settings manager's data, up to the first one that is cut off.
+fn xsettings_entries(data: &[u8]) -> Vec<(&[u8], XSettingValue<'_>)> {
+    let mut entries = Vec::new();
     if data.len() < 12 {
-        return None;
+        return entries;
     }
     let little_endian = match data[0] {
         0 => true,
         1 => false,
-        _ => return None,
+        _ => return entries,
     };
     let read_u16 = |offset: usize| -> Option<u16> {
         let bytes = data.get(offset..offset.checked_add(2)?)?;
@@ -4345,43 +4508,47 @@ fn parse_xsettings_scale_factor(data: &[u8]) -> Option<f32> {
     };
     let align = |value: usize| value.checked_add(3).map(|value| value & !3);
 
-    let setting_count = read_u32(8)? as usize;
-    let mut offset = 12;
-    for _ in 0..setting_count {
-        let setting_type = *data.get(offset)?;
+    let read_entry = |offset: &mut usize| -> Option<(&[u8], XSettingValue<'_>)> {
+        let setting_type = *data.get(*offset)?;
         let name_length = read_u16(offset.checked_add(2)?)? as usize;
-        offset = offset.checked_add(4)?;
+        *offset = offset.checked_add(4)?;
         let name_end = offset.checked_add(name_length)?;
-        let name = data.get(offset..name_end)?;
-        offset = align(name_end)?;
-        offset = offset.checked_add(4)?;
+        let name = data.get(*offset..name_end)?;
+        *offset = align(name_end)?.checked_add(4)?;
 
-        match setting_type {
+        let value = match setting_type {
             0 => {
-                let value = read_u32(offset)? as i32;
-                offset = offset.checked_add(4)?;
-                if name == b"Gdk/WindowScalingFactor" {
-                    let scale = value as f32;
-                    if scale > 1.0 && valid_scale_factor(scale) {
-                        return Some(scale);
-                    }
-                }
+                let value = read_u32(*offset)? as i32;
+                *offset = offset.checked_add(4)?;
+                XSettingValue::Integer(value)
             }
             1 => {
-                let value_length = read_u32(offset)? as usize;
-                offset = offset.checked_add(4)?;
+                let value_length = read_u32(*offset)? as usize;
+                *offset = offset.checked_add(4)?;
                 let value_end = offset.checked_add(value_length)?;
-                data.get(offset..value_end)?;
-                offset = align(value_end)?;
+                let value = data.get(*offset..value_end)?;
+                *offset = align(value_end)?;
+                XSettingValue::String(value)
             }
             2 => {
-                offset = offset.checked_add(8)?;
-                data.get(offset.checked_sub(8)?..offset)?;
+                *offset = offset.checked_add(8)?;
+                data.get(offset.checked_sub(8)?..*offset)?;
+                XSettingValue::Color
             }
             _ => return None,
-        }
+        };
+        Some((name, value))
+    };
+
+    let setting_count = read_u32(8).unwrap_or(0) as usize;
+    let mut offset = 12;
+    for _ in 0..setting_count {
+        let Some(entry) = read_entry(&mut offset) else {
+            break;
+        };
+        entries.push(entry);
     }
-    None
+    entries
 }
 
 #[inline]
@@ -5440,7 +5607,7 @@ mod tests {
 
     pub(super) fn xsettings_test_data(
         little_endian: bool,
-        settings: &[(&[u8], u8, i32)],
+        settings: &[(&[u8], XSettingValue)],
     ) -> Vec<u8> {
         let mut data = vec![if little_endian { 0 } else { 1 }, 0, 0, 0, 0, 0, 0, 0];
         let write_u16 = |data: &mut Vec<u8>, value: u16| {
@@ -5457,27 +5624,31 @@ mod tests {
                 value.to_be_bytes()
             });
         };
-        write_u32(&mut data, settings.len() as u32);
-        for (name, setting_type, value) in settings {
-            data.extend([*setting_type, 0]);
-            write_u16(&mut data, name.len() as u16);
-            data.extend(*name);
-            while data.len() % 4 != 0 {
+        let pad = |data: &mut Vec<u8>| {
+            while !data.len().is_multiple_of(4) {
                 data.push(0);
             }
+        };
+        write_u32(&mut data, settings.len() as u32);
+        for (name, value) in settings {
+            let setting_type = match value {
+                XSettingValue::Integer(_) => 0,
+                XSettingValue::String(_) => 1,
+                XSettingValue::Color => 2,
+            };
+            data.extend([setting_type, 0]);
+            write_u16(&mut data, name.len() as u16);
+            data.extend(*name);
+            pad(&mut data);
             write_u32(&mut data, 0);
-            match setting_type {
-                0 => write_u32(&mut data, *value as u32),
-                1 => {
-                    let string = b"ignored";
+            match value {
+                XSettingValue::Integer(value) => write_u32(&mut data, *value as u32),
+                XSettingValue::String(string) => {
                     write_u32(&mut data, string.len() as u32);
-                    data.extend(string);
-                    while data.len() % 4 != 0 {
-                        data.push(0);
-                    }
+                    data.extend(*string);
+                    pad(&mut data);
                 }
-                2 => data.extend([0; 8]),
-                _ => {}
+                XSettingValue::Color => data.extend([0; 8]),
             }
         }
         data
@@ -5488,9 +5659,9 @@ mod tests {
         let data = xsettings_test_data(
             true,
             &[
-                (b"Gtk/FontName", 1, 0),
-                (b"Gtk/ForegroundColor", 2, 0),
-                (b"Gdk/WindowScalingFactor", 0, 2),
+                (b"Gtk/FontName", XSettingValue::String(b"ignored")),
+                (b"Gtk/ForegroundColor", XSettingValue::Color),
+                (b"Gdk/WindowScalingFactor", XSettingValue::Integer(2)),
             ],
         );
         assert_eq!(parse_xsettings_scale_factor(&data), Some(2.0));
@@ -5498,15 +5669,24 @@ mod tests {
 
     #[test]
     fn xsettings_scale_factor_reads_big_endian_integer() {
-        let data = xsettings_test_data(false, &[(b"Gdk/WindowScalingFactor", 0, 2)]);
+        let data = xsettings_test_data(
+            false,
+            &[(b"Gdk/WindowScalingFactor", XSettingValue::Integer(2))],
+        );
         assert_eq!(parse_xsettings_scale_factor(&data), Some(2.0));
     }
 
     #[test]
     fn xsettings_scale_factor_ignores_neutral_and_rejects_truncated_data() {
-        let data = xsettings_test_data(true, &[(b"Gdk/WindowScalingFactor", 0, 1)]);
+        let data = xsettings_test_data(
+            true,
+            &[(b"Gdk/WindowScalingFactor", XSettingValue::Integer(1))],
+        );
         assert_eq!(parse_xsettings_scale_factor(&data), None);
-        let scaled = xsettings_test_data(true, &[(b"Gdk/WindowScalingFactor", 0, 2)]);
+        let scaled = xsettings_test_data(
+            true,
+            &[(b"Gdk/WindowScalingFactor", XSettingValue::Integer(2))],
+        );
         assert_eq!(parse_xsettings_scale_factor(&scaled), Some(2.0));
         assert_eq!(
             parse_xsettings_scale_factor(&scaled[..scaled.len() - 1]),
@@ -5546,7 +5726,10 @@ mod tests {
         };
         assert_eq!(scale("Xft.dpi: 96"), 1.);
 
-        let data = xsettings_test_data(true, &[(b"Gdk/WindowScalingFactor", 0, 2)]);
+        let data = xsettings_test_data(
+            true,
+            &[(b"Gdk/WindowScalingFactor", XSettingValue::Integer(2))],
+        );
         connection
             .change_property8(
                 xproto::PropMode::REPLACE,
@@ -5591,7 +5774,10 @@ mod tests {
     #[test]
     fn xft_settings_without_subpixels_ask_for_grayscale_text() {
         let grayscale = |resources: &str| {
-            xft_asks_for_grayscale(&Database::new_from_data(resources.as_bytes()))
+            xft_asks_for_grayscale(
+                &Database::new_from_data(resources.as_bytes()),
+                &DesktopSettings::default(),
+            )
         };
         for resources in [
             "Xft.rgba: none\n",
@@ -5611,6 +5797,94 @@ mod tests {
         ] {
             assert!(!grayscale(resources), "{resources:?}");
         }
+    }
+
+    #[test]
+    fn only_a_device_whose_fingers_land_on_the_screen_is_a_touchscreen() {
+        let class = |mode| xinput::DeviceClass {
+            len: 0,
+            sourceid: 9,
+            data: xinput::DeviceClassData::Touch(xinput::DeviceClassDataTouch {
+                mode,
+                num_touches: 5,
+            }),
+        };
+        assert!(has_direct_touch(&[class(xinput::TouchMode::DIRECT)]));
+        assert!(!has_direct_touch(&[class(xinput::TouchMode::DEPENDENT)]));
+        assert!(!has_direct_touch(&[]));
+    }
+
+    #[test]
+    fn desktop_settings_are_read_in_the_units_of_the_settings_manager() {
+        use XSettingValue::{Color, Integer, String};
+        let read = |settings: &[(&[u8], XSettingValue)]| {
+            parse_desktop_settings(&xsettings_test_data(true, settings))
+        };
+        assert_eq!(
+            read(&[
+                (b"Gtk/FontName", String(b"Sans 10")),
+                (b"Net/DoubleClickTime", Integer(250)),
+                (b"Gtk/ForegroundColor", Color),
+                (b"Net/DoubleClickDistance", Integer(8)),
+                (b"Xft/RGBA", String(b"None")),
+                (b"Xft/Antialias", Integer(0)),
+            ]),
+            DesktopSettings {
+                double_click_interval: Some(Duration::from_millis(250)),
+                double_click_distance: Some(px(8.)),
+                xft_rgba: Some("none".into()),
+                xft_antialias: Some(false),
+            }
+        );
+        assert_eq!(read(&[]), DesktopSettings::default());
+        for invalid in [0, -400, 10_001] {
+            let settings = read(&[(b"Net/DoubleClickTime", Integer(invalid))]);
+            assert_eq!(settings.double_click_interval, None, "{invalid}");
+        }
+        for invalid in [0, -5, 1_001] {
+            let settings = read(&[(b"Net/DoubleClickDistance", Integer(invalid))]);
+            assert_eq!(settings.double_click_distance, None, "{invalid}");
+        }
+        let limits = |time, distance| {
+            let settings = read(&[
+                (b"Net/DoubleClickTime", Integer(time)),
+                (b"Net/DoubleClickDistance", Integer(distance)),
+            ]);
+            (
+                settings.double_click_interval,
+                settings.double_click_distance,
+            )
+        };
+        assert_eq!(limits(1, 1), (Some(Duration::from_millis(1)), Some(px(1.))));
+        assert_eq!(
+            limits(10_000, 1_000),
+            (Some(Duration::from_millis(10_000)), Some(px(1_000.)))
+        );
+    }
+
+    #[test]
+    fn the_settings_manager_wins_over_the_xft_resources() {
+        use XSettingValue::{Integer, String};
+        let grayscale = |resources: &str, settings: &[(&[u8], XSettingValue)]| {
+            let desktop = parse_desktop_settings(&xsettings_test_data(true, settings));
+            xft_asks_for_grayscale(&Database::new_from_data(resources.as_bytes()), &desktop)
+        };
+        assert!(grayscale("", &[(b"Xft/RGBA", String(b"none"))]));
+        assert!(grayscale("", &[(b"Xft/RGBA", String(b"vrgb"))]));
+        assert!(grayscale("", &[(b"Xft/Antialias", Integer(0))]));
+        assert!(!grayscale(
+            "Xft.rgba: none\n",
+            &[(b"Xft/RGBA", String(b"rgb"))]
+        ));
+        assert!(!grayscale(
+            "Xft.antialias: 0\n",
+            &[(b"Xft/Antialias", Integer(1))]
+        ));
+        // What the manager leaves out comes from the resources.
+        assert!(grayscale(
+            "Xft.rgba: none\n",
+            &[(b"Xft/Antialias", Integer(1))]
+        ));
     }
 
     #[test]

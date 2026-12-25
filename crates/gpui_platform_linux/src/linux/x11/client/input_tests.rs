@@ -1,6 +1,9 @@
 //! Input from a real X server. Only run by linux-window-tests.sh on a private Xvfb display.
 use super::*;
-use gpui::{Empty, GraphicalEnvironment, WindowBounds, WindowHandle, WindowKind};
+use gpui::{
+    Empty, FontId, GraphicalEnvironment, PlatformTextSystem as _, TextRenderingMode, TouchPhase,
+    WindowBounds, WindowHandle, WindowKind,
+};
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use std::{any::Any, cell::Cell, process::Command};
 
@@ -386,13 +389,18 @@ impl OtherProgram {
     }
 
     fn set_window_scaling_factor(&self, factor: i32) {
-        let settings = self.atom("_XSETTINGS_SETTINGS");
-        let data = tests::xsettings_test_data(true, &[(b"Gdk/WindowScalingFactor", 0, factor)]);
+        let factor = XSettingValue::Integer(factor);
+        self.set_xsettings(&[(b"Gdk/WindowScalingFactor", factor)]);
+    }
+
+    fn set_xsettings(&self, settings: &[(&[u8], XSettingValue)]) {
+        let property = self.atom("_XSETTINGS_SETTINGS");
+        let data = tests::xsettings_test_data(true, settings);
         let change = self.connection.change_property8(
             xproto::PropMode::REPLACE,
             self.window,
-            settings,
-            settings,
+            property,
+            property,
             &data,
         );
         change.unwrap().check().unwrap();
@@ -652,4 +660,244 @@ fn isolated_display_draws_while_the_pointer_keeps_moving() {
         (1..MOVES).contains(&moves_before_frame),
         "{moves_before_frame} moves"
     );
+}
+
+/// A press of the left button, `time` milliseconds after the server started, `x` pixels from the
+/// left.
+fn press(window: xproto::Window, time: u32, x: i32) -> Event {
+    Event::XinputButtonPress(xinput::ButtonPressEvent {
+        event: window,
+        detail: 1,
+        time,
+        event_x: x << 16,
+        ..Default::default()
+    })
+}
+
+// The events carry the times, so the test does not wait for any.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_double_click_follows_the_settings_manager() {
+    use XSettingValue::Integer;
+    let manager = OtherProgram::open_window(Bounds::new(point(600, 400), size(50, 50)));
+    manager.own_xsettings();
+    manager.set_xsettings(&[
+        (b"Net/DoubleClickTime", Integer(1000)),
+        (b"Net/DoubleClickDistance", Integer(20)),
+    ]);
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let click_counts = |display: &Display, presses: &[(u32, i32)]| {
+        window.input.borrow_mut().clear();
+        for &(time, x) in presses {
+            display.client.handle_event(press(window.id, time, x));
+        }
+        let input = window.input.borrow();
+        let counts = input.iter().filter_map(|input| match input {
+            PlatformInput::MouseDown(event) => Some(event.click_count),
+            _ => None,
+        });
+        counts.collect::<Vec<_>>()
+    };
+    // Late and far for the defaults, a double click for this desktop.
+    assert_eq!(click_counts(&display, &[(0, 0), (800, 15)]), [1, 2]);
+
+    manager.set_xsettings(&[
+        (b"Net/DoubleClickTime", Integer(100)),
+        (b"Net/DoubleClickDistance", Integer(2)),
+    ]);
+    let state = display.client.0.0.clone();
+    display.wait_until("the client has the new settings", || {
+        let interval = state.borrow().desktop_settings.double_click_interval;
+        interval == Some(Duration::from_millis(100))
+    });
+    assert_eq!(click_counts(&display, &[(2000, 0), (2050, 15)]), [1, 1]);
+    assert_eq!(click_counts(&display, &[(3000, 0), (3050, 1)]), [1, 2]);
+    assert_eq!(click_counts(&display, &[(4000, 0), (4150, 1)]), [1, 1]);
+}
+
+// XFCE and MATE tell the programs about subpixels in their settings, not in the X resources.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_text_follows_the_xft_settings_of_the_settings_manager() {
+    use XSettingValue::{Integer, String};
+    let manager = OtherProgram::open_window(Bounds::new(point(600, 400), size(50, 50)));
+    manager.own_xsettings();
+    manager.set_xsettings(&[(b"Xft/RGBA", String(b"none"))]);
+    let mut display = Display::connect();
+    let text_system = display
+        .client
+        .0
+        .0
+        .borrow()
+        .common
+        .borrow()
+        .text_system
+        .clone();
+    let mode = || text_system.recommended_rendering_mode(FontId(0), px(14.));
+    assert_eq!(mode(), TextRenderingMode::Grayscale);
+
+    manager.set_xsettings(&[
+        (b"Xft/RGBA", String(b"rgb")),
+        (b"Xft/Antialias", Integer(1)),
+    ]);
+    display.wait_until("the text has subpixels", || {
+        mode() == TextRenderingMode::Subpixel
+    });
+    manager.set_xsettings(&[
+        (b"Xft/RGBA", String(b"rgb")),
+        (b"Xft/Antialias", Integer(0)),
+    ]);
+    display.wait_until("the text has none", || {
+        mode() == TextRenderingMode::Grayscale
+    });
+}
+
+fn touch_event(
+    kind: fn(xinput::TouchBeginEvent) -> Event,
+    window: xproto::Window,
+    (device, finger, time): (xinput::DeviceId, u32, u32),
+    (x, y): (i32, i32),
+) -> Event {
+    kind(xinput::TouchBeginEvent {
+        event: window,
+        sourceid: device,
+        detail: finger,
+        time,
+        event_x: x << 16,
+        event_y: y << 16,
+        ..Default::default()
+    })
+}
+
+// The server sends the events of a touchscreen to a window that asked for them.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_asks_for_the_touches_of_its_windows() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let xcb = display.client.0.0.borrow().xcb_connection.clone();
+    let selected = xcb.xinput_xi_get_selected_events(window.id).unwrap();
+    let masks = selected.reply().unwrap().masks;
+    let touch = xinput::XIEventMask::TOUCH_BEGIN
+        | xinput::XIEventMask::TOUCH_UPDATE
+        | xinput::XIEventMask::TOUCH_END;
+    let on_pointers = masks
+        .iter()
+        .find(|mask| mask.deviceid == XINPUT_ALL_DEVICE_GROUPS);
+    assert!(
+        on_pointers.is_some_and(|mask| mask.mask[0] & touch == touch),
+        "{masks:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_fingers_of_a_touchscreen_go_to_their_window() {
+    const TOUCHSCREEN: xinput::DeviceId = 90;
+    const TOUCHPAD: xinput::DeviceId = 91;
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let state = display.client.0.0.clone();
+    state
+        .borrow_mut()
+        .touch_devices
+        .extend([(TOUCHSCREEN, true), (TOUCHPAD, false)]);
+    let send = |kind: fn(xinput::TouchBeginEvent) -> Event, finger, at| {
+        let event = touch_event(kind, window.id, finger, at);
+        display.client.handle_event(event);
+    };
+    let (begin, update, end) = (
+        Event::XinputTouchBegin as fn(_) -> _,
+        Event::XinputTouchUpdate as fn(_) -> _,
+        Event::XinputTouchEnd as fn(_) -> _,
+    );
+
+    // A touchpad sends scrolls and pinches, and the server numbers its touches too.
+    send(begin, (TOUCHPAD, 1, 10), (5, 5));
+    send(begin, (TOUCHSCREEN, 1, 1000), (10, 20));
+    send(update, (TOUCHPAD, 1, 1010), (6, 6));
+    send(update, (TOUCHSCREEN, 1, 1016), (12, 26));
+    send(end, (TOUCHSCREEN, 1, 1032), (14, 30));
+    send(end, (TOUCHPAD, 1, 1040), (7, 7));
+
+    let input = window.input.borrow();
+    let touches: Vec<_> = input
+        .iter()
+        .filter_map(PlatformInput::touch_event)
+        .collect();
+    let scale_factor = window.window.scale_factor();
+    let seen = touches.iter().map(|touch| {
+        let at = touch.position.map(|value| f32::from(value) * scale_factor);
+        (
+            touch.phase,
+            at,
+            touch.timestamp.unwrap() - touches[0].timestamp.unwrap(),
+        )
+    });
+    assert_eq!(
+        seen.collect::<Vec<_>>(),
+        [
+            (
+                TouchPhase::Started,
+                point(10., 20.),
+                Duration::from_millis(0)
+            ),
+            (
+                TouchPhase::Moved,
+                point(12., 26.),
+                Duration::from_millis(16)
+            ),
+            (
+                TouchPhase::Ended,
+                point(14., 30.),
+                Duration::from_millis(32)
+            ),
+        ]
+    );
+    assert!(touches.iter().all(|touch| touch.id == touches[0].id));
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_a_window_behind_a_dialog_gets_no_new_fingers_but_the_last_of_the_old() {
+    const TOUCHSCREEN: xinput::DeviceId = 90;
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let client = display.client.0.0.clone();
+    client.borrow_mut().touch_devices.insert(TOUCHSCREEN, true);
+    xdotool(&["windowfocus", &window.id.to_string()]);
+    display.wait_until("the window has the focus", || {
+        client.borrow().keyboard_focused_window == Some(window.id)
+    });
+    let send = |display: &Display, kind: fn(_) -> Event, finger, at| {
+        let event = touch_event(kind, window.id, (TOUCHSCREEN, finger, 1000), at);
+        display.client.handle_event(event);
+    };
+    send(&display, Event::XinputTouchBegin, 1, (1, 2));
+
+    // A dialog of the app takes the keyboard, and blocks the window.
+    let _dialog = display.open_window_of_kind(2, WindowKind::Dialog);
+    send(&display, Event::XinputTouchUpdate, 1, (3, 4));
+    send(&display, Event::XinputTouchBegin, 2, (5, 6));
+    send(&display, Event::XinputTouchEnd, 2, (5, 6));
+    send(&display, Event::XinputTouchEnd, 1, (3, 4));
+
+    let input = window.input.borrow();
+    let touches = input.iter().filter_map(PlatformInput::touch_event);
+    let phases: Vec<_> = touches.map(|touch| touch.phase).collect();
+    assert_eq!(phases, [TouchPhase::Started, TouchPhase::Ended]);
+}
+
+// A device that is plugged in or out can change what its touches mean.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_asks_again_which_devices_are_touchscreens_when_devices_come_and_go() {
+    let display = Display::connect();
+    let client = display.client.0.0.clone();
+    client.borrow_mut().touch_devices.insert(90, true);
+    display
+        .client
+        .handle_event(Event::XinputHierarchy(Default::default()));
+    assert!(client.borrow().touch_devices.is_empty());
 }

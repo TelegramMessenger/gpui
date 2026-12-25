@@ -44,7 +44,8 @@ use gpui::{
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{
-    BackgroundExecutor, Modifiers, MouseButton, Pixels, PlatformInput, Point, WindowId, px,
+    BackgroundExecutor, Modifiers, MouseButton, Pixels, PlatformInput, Point, TouchPhase, WindowId,
+    px,
 };
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -1431,6 +1432,9 @@ pub(super) struct ClickState {
     /// The count of the last press of each button, for its release. Another button can be
     /// pressed before then.
     press_counts: gpui_util::collections::FxHashMap<MouseButton, usize>,
+    /// How long a second press can follow the first and how far from it, where the desktop says.
+    interval: Option<Duration>,
+    distance: Option<Pixels>,
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -1443,6 +1447,11 @@ struct MousePress {
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 impl ClickState {
+    pub(super) fn set_limits(&mut self, interval: Option<Duration>, distance: Option<Pixels>) {
+        self.interval = interval;
+        self.distance = distance;
+    }
+
     /// `time` is when the display server saw the press, in milliseconds that wrap around. A slow
     /// frame can delay the event itself.
     pub(super) fn press(
@@ -1456,8 +1465,12 @@ impl ClickState {
             let elapsed = Duration::from_millis(time.wrapping_sub(last.time).into());
             last.window == window
                 && last.button == button
-                && elapsed < DOUBLE_CLICK_INTERVAL
-                && is_within_click_distance(last.position, position)
+                && elapsed < self.interval.unwrap_or(DOUBLE_CLICK_INTERVAL)
+                && is_within_distance(
+                    last.position,
+                    position,
+                    self.distance.unwrap_or(DOUBLE_CLICK_DISTANCE),
+                )
         }) {
             self.current_count += 1;
         } else {
@@ -1487,6 +1500,10 @@ impl ClickState {
 pub(super) fn reaches_blocked_window(input: &PlatformInput, is_active: bool) -> bool {
     match input {
         PlatformInput::MouseExited(_) => true,
+        // A finger that landed before the dialog opened still has to lift.
+        PlatformInput::Touch(event) => {
+            matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled)
+        }
         // While the window has the keyboard, the release of a modifier can run a key binding.
         PlatformInput::ModifiersChanged(event) => {
             !is_active && event.modifiers == Modifiers::default()
@@ -1495,10 +1512,15 @@ pub(super) fn reaches_blocked_window(input: &PlatformInput, is_active: bool) -> 
     }
 }
 
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(all(test, any(feature = "wayland", feature = "x11")))]
 pub(super) fn is_within_click_distance(a: Point<Pixels>, b: Point<Pixels>) -> bool {
+    is_within_distance(a, b, DOUBLE_CLICK_DISTANCE)
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn is_within_distance(a: Point<Pixels>, b: Point<Pixels>, distance: Pixels) -> bool {
     let diff = a - b;
-    diff.x.abs() <= DOUBLE_CLICK_DISTANCE && diff.y.abs() <= DOUBLE_CLICK_DISTANCE
+    diff.x.abs() <= distance && diff.y.abs() <= distance
 }
 
 /// Creates an XKB context for keymaps supplied by Wayland or X11.
@@ -2928,6 +2950,36 @@ mod tests {
         assert_eq!(clicks.press(window, MouseButton::Right, there, in_time), 2);
         let late = in_time + 400;
         assert_eq!(clicks.press(window, MouseButton::Right, there, late), 1);
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn the_desktop_decides_how_long_a_double_click_takes() {
+        let window = WindowId::from(1);
+        let here = Point::new(px(20.), px(40.));
+        let counts = |interval| {
+            let mut clicks = ClickState::default();
+            clicks.set_limits(interval, None);
+            [0, 800, 1500, 2300].map(|time| clicks.press(window, MouseButton::Left, here, time))
+        };
+        assert_eq!(counts(None), [1, 1, 1, 1]);
+        assert_eq!(counts(Some(Duration::from_millis(1000))), [1, 2, 3, 4]);
+        assert_eq!(counts(Some(Duration::from_millis(100))), [1, 1, 1, 1]);
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn the_desktop_decides_how_far_a_double_click_may_move() {
+        let window = WindowId::from(1);
+        let counts = |distance| {
+            let mut clicks = ClickState::default();
+            clicks.set_limits(None, distance);
+            [px(0.), px(8.), px(30.), px(60.)]
+                .map(|x| clicks.press(window, MouseButton::Left, Point::new(x, px(40.)), 0))
+        };
+        assert_eq!(counts(None), [1, 1, 1, 1]);
+        assert_eq!(counts(Some(px(10.))), [1, 2, 1, 1]);
+        assert_eq!(counts(Some(px(40.))), [1, 2, 3, 4]);
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]

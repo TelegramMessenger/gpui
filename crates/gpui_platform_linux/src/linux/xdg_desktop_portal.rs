@@ -7,6 +7,7 @@ use calloop::channel::{Channel, Sender};
 use calloop::{EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
 use futures::future::{BoxFuture, ready};
 use futures::{Stream, StreamExt};
+use std::time::Duration;
 
 use gpui::{BackgroundExecutor, Task, WindowAppearance};
 
@@ -22,11 +23,16 @@ pub(super) enum Event {
     #[cfg_attr(feature = "x11", allow(dead_code))]
     TextScaleFactor(f32),
     TextRenderingMode(SystemTextRenderingMode),
+    /// How long a second press can follow the first for a double click.
+    #[cfg_attr(feature = "x11", allow(dead_code))]
+    DoubleClickInterval(Duration),
 }
 
 const GNOME_INTERFACE: &str = "org.gnome.desktop.interface";
 const FONT_ANTIALIASING: &str = "font-antialiasing";
 const FONT_RGBA_ORDER: &str = "font-rgba-order";
+const GNOME_MOUSE: &str = "org.gnome.desktop.peripherals.mouse";
+const DOUBLE_CLICK: &str = "double-click";
 
 /// Listens to the portal, and starts over whenever one appears on the bus.
 ///
@@ -159,6 +165,22 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         }));
     }
 
+    if let Ok(mut double_click_changed) = settings
+        .receive_setting_changed_with_args::<i32>(GNOME_MOUSE, DOUBLE_CLICK)
+        .await
+        .map(|changes| valid_setting_changes(changes, DOUBLE_CLICK))
+    {
+        let sender = sender.clone();
+        listeners.push(Box::pin(async move {
+            while let Some(milliseconds) = double_click_changed.next().await {
+                if let Some(interval) = double_click_interval(milliseconds?) {
+                    sender.send(Event::DoubleClickInterval(interval))?;
+                }
+            }
+            anyhow::Ok(())
+        }));
+    }
+
     if let Ok(mut button_layout_changed) = settings
         .receive_setting_changed_with_args("org.gnome.desktop.wm.preferences", "button-layout")
         .await
@@ -223,6 +245,12 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
     {
         if let Some(size) = cursor_size(initial_size) {
             sender.send(Event::CursorSize(size))?;
+        }
+    }
+
+    if let Ok(milliseconds) = settings.read::<i32>(GNOME_MOUSE, DOUBLE_CLICK).await {
+        if let Some(interval) = double_click_interval(milliseconds) {
+            sender.send(Event::DoubleClickInterval(interval))?;
         }
     }
 
@@ -301,6 +329,13 @@ impl EventSource for XDPEventSource {
 
 fn cursor_size(value: i32) -> Option<u32> {
     u32::try_from(value).ok().filter(|&size| size > 0)
+}
+
+/// An accessibility setting can be long, but nothing beyond ten seconds is a double click.
+fn double_click_interval(milliseconds: i32) -> Option<Duration> {
+    (1..=10_000)
+        .contains(&milliseconds)
+        .then(|| Duration::from_millis(milliseconds as u64))
 }
 
 const MIN_TEXT_SCALE_FACTOR: f32 = 0.5;
@@ -401,7 +436,7 @@ mod start_tests;
 mod tests {
     use super::{
         Event, FontAntialiasing, SubpixelOrder, SystemTextRenderingMode, XDPEventSource,
-        cursor_size, text_rendering_mode, text_scale_factor,
+        cursor_size, double_click_interval, text_rendering_mode, text_scale_factor,
     };
     use ashpd::zbus::{Connection, OwnedVariant, Variant, fdo};
     use std::{collections::BTreeMap, time::Duration};
@@ -437,6 +472,20 @@ mod tests {
     fn cursor_size_ignores_non_positive_updates() {
         let sizes: Vec<_> = [1, 24, -1, 0].into_iter().filter_map(cursor_size).collect();
         assert_eq!(sizes, [1, 24]);
+    }
+
+    #[test]
+    fn double_click_interval_ignores_values_that_are_not_a_double_click() {
+        assert_eq!(double_click_interval(400), Some(Duration::from_millis(400)));
+        for invalid in [0, -400, 10_001] {
+            assert_eq!(double_click_interval(invalid), None, "{invalid}");
+        }
+        for valid in [1, 10_000] {
+            assert_eq!(
+                double_click_interval(valid),
+                Some(Duration::from_millis(valid as u64))
+            );
+        }
     }
 
     #[test]
@@ -568,6 +617,7 @@ mod tests {
                 "cursor-size" => (Variant::from(24i32), Variant::from(48i32)),
                 "button-layout" => (Variant::from(":close"), Variant::from("close:")),
                 "text-scaling-factor" => (Variant::from(1f64), Variant::from(2f64)),
+                "double-click" => (Variant::from(400i32), Variant::from(250i32)),
                 _ => return Err(fdo::Error::Failed("no such setting".into())),
             };
             connection
@@ -611,6 +661,16 @@ mod tests {
                     Event::ButtonLayout(layout) => ("button layout", layout),
                     Event::TextScaleFactor(scale) => ("text scale", scale.to_string()),
                     Event::TextRenderingMode(mode) => ("text rendering", format!("{mode:?}")),
+                    // The value that was read, and the one that came with a change.
+                    Event::DoubleClickInterval(interval) => {
+                        let milliseconds = interval.as_millis();
+                        let name = if milliseconds == 400 {
+                            "double click read"
+                        } else {
+                            "double click changed"
+                        };
+                        (name, milliseconds.to_string())
+                    }
                 };
                 settings.insert(name, value);
             })
@@ -622,6 +682,8 @@ mod tests {
                 ("button layout", "close:"),
                 ("cursor size", "48"),
                 ("cursor theme", "Yaru"),
+                ("double click changed", "250"),
+                ("double click read", "400"),
                 ("text scale", "2"),
             ]
             .map(|(name, value)| (name, value.to_owned())),
