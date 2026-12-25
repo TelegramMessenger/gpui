@@ -1,0 +1,1 @@
+gpui_platform_windows: A window restored from saved bounds that start above every display opens with its title bar on screen, and closing a `WindowKind::Dialog` no longer lets another app flash in front of its owner.

@@ -1378,3 +1378,28 @@ fn show_cancels_buffer_release_for_a_hidden_window() {
     assert!(window.borrow().buffer_release.is_none());
     assert_eq!(window.0.frame_loop.get(), FrameLoop::Scheduled);
 }
+
+#[test]
+fn a_configure_without_a_size_keeps_the_resize_that_waits_for_a_frame() {
+    let client = TestClient::connect();
+    let window = client.open_window();
+    window.0.state.borrow_mut().resize_throttle = true;
+    window
+        .0
+        .handle_toplevel_event(xdg_toplevel::Event::Configure {
+            width: 640,
+            height: 480,
+            states: (xdg_toplevel::State::Resizing as u32)
+                .to_ne_bytes()
+                .to_vec(),
+        });
+    window
+        .0
+        .handle_xdg_surface_event(xdg_surface::Event::Configure { serial: 1 });
+    window
+        .0
+        .handle_xdg_surface_event(xdg_surface::Event::Configure { serial: 2 });
+
+    window.0.frame(None, FrameRequestSource::NativeCallback);
+    assert_eq!(window.borrow().bounds.size, size(px(640.), px(480.)));
+}

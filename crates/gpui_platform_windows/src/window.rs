@@ -1086,8 +1086,11 @@ impl WindowResources {
         let primary = WindowsDisplay::primary_monitor()
             .or(named)
             .context("failed to find any monitor")?;
-        let (target, display, requested_frame) =
+        let (target, display, mut requested_frame) =
             restore_bounds(named, primary, params.window_bounds);
+        if params.kind != WindowKind::PopUp {
+            requested_frame = keep_title_bar_on_screen(requested_frame, display);
+        }
         let border_offset =
             WindowBorderOffset::new(dwstyle, dwexstyle, display.dpi(), hide_title_bar)?;
         // The visible border can only be measured once the HWND exists, so start
@@ -1216,6 +1219,14 @@ impl Drop for WindowsWindow {
         self.inner.state.callbacks.visibility_change.clear();
         self.inner.state.callbacks.request_frame.clear();
         self.inner.dialog_owner.close();
+        if let Some(owner) = self.inner.modal_owner
+            && !self.inner.resources.registry.has_modal_dialog(owner)
+        {
+            // SAFETY: The dialog is destroyed before its native owner.
+            unsafe {
+                let _ = EnableWindow(owner, true);
+            }
+        }
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
         let this = self.inner.clone();
         let destruction = self.inner.resources.executor.spawn(async move {
@@ -2578,6 +2589,24 @@ fn restore_bounds(
         target,
         fallback.to_device_pixels(target.scale_factor()),
     )
+}
+
+fn keep_title_bar_on_screen(
+    mut frame: Bounds<DevicePixels>,
+    display: WindowsDisplay,
+) -> Bounds<DevicePixels> {
+    let top_edge = RECT {
+        left: frame.left().0,
+        top: frame.top().0,
+        right: frame.right().0,
+        bottom: frame.top().0 + 1,
+    };
+    // SAFETY: `top_edge` outlives the call.
+    if unsafe { MonitorFromRect(&top_edge, MONITOR_DEFAULTTONULL) }.is_invalid() {
+        let work = display.visible_bounds();
+        frame.origin.y = work.to_device_pixels(display.scale_factor()).top();
+    }
+    frame
 }
 
 fn system_backdrop(
@@ -6781,6 +6810,59 @@ pub(crate) mod tests {
                 assert_eq!(frame, expected.to_device_pixels(target.scale_factor()));
             }
         }
+    }
+
+    #[test]
+    fn a_saved_frame_above_the_screen_opens_with_its_title_bar_on_it() -> anyhow::Result<()> {
+        let (top, work_top) = inspect_window(
+            |mut frame| {
+                frame.origin.y = px(-40.);
+                gpui::WindowBounds::Windowed(frame)
+            },
+            None,
+            async move |cx, _, _| {
+                cx.update(|window, cx| {
+                    let work = cx.primary_display().unwrap().visible_bounds();
+                    (window.bounds().top(), work.top())
+                })
+                .unwrap()
+            },
+        )?;
+        assert_eq!(top, work_top);
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_dialog_enables_its_owner_before_it_hides() -> anyhow::Result<()> {
+        use super::{IsWindowEnabled, SW_SHOWNA, SetActiveWindow, ShowWindow};
+        use gpui::{AppContext, Empty, WindowBounds, WindowKind, WindowOptions};
+
+        let _desktop = private_desktop()?;
+        inspect_window(WindowBounds::Windowed, None, async move |cx, owner, _| {
+            let open = |cx: &mut gpui::AsyncWindowContext| {
+                let options = WindowOptions {
+                    show: false,
+                    kind: WindowKind::Dialog,
+                    ..Default::default()
+                };
+                cx.open_window(options, |_, cx| cx.new(|_| Empty))
+            };
+            // SAFETY: The owner belongs to this thread on a private desktop.
+            unsafe {
+                let _ = ShowWindow(owner, SW_SHOWNA);
+                let _ = SetActiveWindow(owner);
+            }
+            let first = open(cx).await?;
+            let second = open(cx).await?;
+            // SAFETY: The test owns this live HWND.
+            let enabled = || unsafe { IsWindowEnabled(owner) }.as_bool();
+            anyhow::ensure!(!enabled());
+            second.update(cx, |_, window, _| window.remove_window())?;
+            anyhow::ensure!(!enabled(), "another dialog still blocks the owner");
+            first.update(cx, |_, window, _| window.remove_window())?;
+            anyhow::ensure!(enabled(), "the owner is disabled while the dialog hides");
+            Ok(())
+        })?
     }
 
     #[test]

@@ -1935,7 +1935,8 @@ impl WaylandWindowStatePtr {
             }
             let configure = {
                 let mut state = self.state.borrow_mut();
-                match state.in_progress_configure.take() {
+                let configure = state.in_progress_configure.take();
+                match configure.or_else(|| state.deferred_configure.take().map(|(_, it)| it)) {
                     // Limit interactive resizes to once per vblank
                     Some(configure) if configure.resizing && state.resize_throttle => {
                         state.deferred_configure = Some((serial, configure));
