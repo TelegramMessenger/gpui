@@ -20,6 +20,7 @@ doctest = false
 
 [features]
 default = []
+bench-support = ["gpui/bench-support", "headless-renderer"]
 test-support = ["gpui/test-support", "headless-renderer"]
 # A renderer that draws scenes into memory and returns them as images.
 headless-renderer = ["gpui/headless-renderer"]
@@ -31,7 +32,13 @@ log.workspace = true
 smallvec.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 gpui = { workspace = true, features = ["headless-renderer"] }
+
+[[bench]]
+name = "video_pictures"
+harness = false
+required-features = ["bench-support"]
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gpui_renderer_wgpu = { workspace = true, features = ["headless-renderer"] }

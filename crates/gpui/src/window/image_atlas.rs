@@ -948,10 +948,12 @@ impl Window {
                     window.idle_image_eviction.take();
                     let budget = cache.max_inactive_bytes;
                     cache.max_inactive_bytes = 0;
-                    cache.finish_frame(
-                        window.sprite_atlas.as_ref(),
-                        &window.rendered_frame.painted_images,
-                    );
+                    let sprite_atlas = window.sprite_atlas.as_ref();
+                    // The first trim matches the last frame's new images, and the second one frees
+                    // any spare storage left when no frame follows.
+                    sprite_atlas.trim_tile_index();
+                    cache.finish_frame(sprite_atlas, &window.rendered_frame.painted_images);
+                    sprite_atlas.trim_tile_index();
                     cache.max_inactive_bytes = budget;
                     false
                 });

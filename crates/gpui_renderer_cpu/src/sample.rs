@@ -298,6 +298,28 @@ impl<'a, T: Texel> Tile<'a, T> {
         }
     }
 
+    /// Makes a tile of texels that `buffer` already holds, rewriting every row and its padding.
+    pub(crate) fn refill(
+        buffer: &'a mut Vec<T>,
+        width: usize,
+        height: usize,
+        mut fill: impl FnMut(usize, &mut [T]),
+    ) -> Self {
+        let stride = width.next_multiple_of(BLOCK);
+        debug_assert_eq!(buffer.len(), stride * height);
+        for (y, row) in buffer.chunks_exact_mut(stride).enumerate() {
+            row[width..].fill(T::default());
+            fill(y, &mut row[..width]);
+        }
+        Self {
+            texels: buffer,
+            stride,
+            width,
+            height,
+            is_padded: true,
+        }
+    }
+
     pub(crate) fn row(&self, y: usize) -> &'a [T] {
         &self.texels[y * self.stride..][..self.width]
     }

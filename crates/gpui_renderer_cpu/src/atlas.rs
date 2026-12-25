@@ -1,4 +1,4 @@
-use std::{borrow::Cow, cell::RefCell};
+use std::{borrow::Cow, cell::RefCell, mem};
 
 use anyhow::{Result, ensure};
 use gpui::{
@@ -17,6 +17,18 @@ mod thumbnails;
 /// The largest side of an image. There is no hardware limit, but callers scale down what doesn't
 /// fit, and nothing on a screen needs more.
 const MAX_TEXTURE_SIZE: DevicePixels = DevicePixels(16384);
+
+/// Images with a longer side keep their storage for the next image of the same size.
+const LARGE_IMAGE_SIDE: DevicePixels = DevicePixels(512);
+/// Enough for the pictures of a few videos that play at once.
+const MAX_SPARE_TEXTURES: usize = 4;
+const MAX_SPARE_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
+
+fn is_large_image(kind: AtlasTextureKind, is_image: bool, size: Size<DevicePixels>) -> bool {
+    is_image
+        && kind == AtlasTextureKind::Polychrome
+        && (size.width.0 > LARGE_IMAGE_SIDE.0 || size.height.0 > LARGE_IMAGE_SIDE.0)
+}
 
 /// Glyphs and images in ordinary memory, each in an allocation of its own.
 ///
@@ -38,8 +50,65 @@ struct Textures {
     thumbnails: thumbnails::Thumbnails,
     /// How much a glyph covers of the blue, green and red subpixels, in the same format.
     subpixel: TileList<u32>,
+    /// The storage of large pictures that were removed, for the next picture of the same size.
+    spare_polychrome: Vec<SpareTile>,
+    /// The sizes of large pictures that were added since the last frame.
+    large_images_since_frame: Vec<Size<DevicePixels>>,
     #[cfg(gpui_frame_damage)]
     changes: AtlasChanges,
+}
+
+/// The storage of a removed large picture. A video releases its last picture and adds one of the
+/// same size for every frame, and a new allocation costs more time than overwriting it.
+struct SpareTile {
+    width: usize,
+    height: usize,
+    texels: Vec<u32>,
+}
+
+impl SpareTile {
+    fn byte_size(&self) -> usize {
+        size_of_val(self.texels.as_slice())
+    }
+
+    fn has_size(&self, size: Size<DevicePixels>) -> bool {
+        self.width == size.width.0 as usize && self.height == size.height.0 as usize
+    }
+}
+
+impl Textures {
+    fn spare_polychrome(&mut self, tile: StoredTile<u32>) {
+        let spare_bytes: usize = self.spare_polychrome.iter().map(SpareTile::byte_size).sum();
+        let bytes = size_of_val(tile.texels.as_slice());
+        if self.spare_polychrome.len() < MAX_SPARE_TEXTURES
+            && spare_bytes.saturating_add(bytes) <= MAX_SPARE_TEXTURE_BYTES
+        {
+            self.spare_polychrome.push(SpareTile {
+                width: tile.width,
+                height: tile.height,
+                texels: tile.texels,
+            });
+        }
+    }
+
+    fn take_spare_polychrome(&mut self, width: usize, height: usize) -> Option<Vec<u32>> {
+        let index = self
+            .spare_polychrome
+            .iter()
+            .position(|spare| spare.width == width && spare.height == height)?;
+        Some(self.spare_polychrome.remove(index).texels)
+    }
+
+    /// Expects as many new pictures as were added since the last frame, and frees the other spare
+    /// storage. So nothing is kept once a video stops or changes its size.
+    fn trim_spare_textures(&mut self) {
+        let added = mem::take(&mut self.large_images_since_frame);
+        let mut expected = added;
+        self.spare_polychrome.retain(|spare| {
+            let index = expected.iter().position(|&size| spare.has_size(size));
+            index.map(|index| expected.swap_remove(index)).is_some()
+        });
+    }
 }
 
 struct TileList<T> {
@@ -56,6 +125,8 @@ struct StoredTile<T> {
     height: usize,
     /// Whether every pixel of an image hides what is under it.
     is_opaque: bool,
+    /// Whether this is a large picture whose storage can serve the next one.
+    is_large_image: bool,
 }
 
 impl<T> Default for TileList<T> {
@@ -83,7 +154,50 @@ impl<T: Texel> StoredTile<T> {
             width,
             height,
             is_opaque: false,
+            is_large_image: false,
         }
+    }
+}
+
+impl StoredTile<u32> {
+    fn reuse<P>(
+        mut texels: Vec<u32>,
+        width: usize,
+        height: usize,
+        pixels: &[P],
+        convert: impl Fn(&P) -> u32,
+    ) -> Self {
+        let tile = Tile::refill(&mut texels, width, height, |y, row| {
+            let pixels = &pixels[y * width..][..width];
+            for (texel, pixel) in row.iter_mut().zip(pixels) {
+                *texel = convert(pixel);
+            }
+        });
+        Self {
+            stride: tile.stride,
+            texels,
+            width,
+            height,
+            is_opaque: false,
+            is_large_image: false,
+        }
+    }
+
+    /// Joins a whole row before it looks, which the compiler turns into a few wide instructions.
+    fn has_only_opaque_colors(&self) -> bool {
+        self.texels.chunks_exact(self.stride).all(|row| {
+            let (blocks, rest) = row[..self.width].as_chunks::<16>();
+            let mut joined = u32::MAX;
+            for block in blocks {
+                for &texel in block {
+                    joined &= texel;
+                }
+            }
+            for &texel in rest {
+                joined &= texel;
+            }
+            joined >> 24 == 0xff
+        })
     }
 }
 
@@ -120,14 +234,12 @@ impl<T> TileList<T> {
         origin_of(index)
     }
 
-    fn remove(&mut self, origin: Point<DevicePixels>) -> bool {
+    fn remove(&mut self, origin: Point<DevicePixels>) -> Option<StoredTile<T>> {
         let index = index_of(origin);
-        let Some(tile) = self.tiles.get_mut(index).and_then(Option::take) else {
-            return false;
-        };
+        let tile = self.tiles.get_mut(index)?.take()?;
         self.bytes -= size_of_val(tile.texels.as_slice());
         self.free.push(index);
-        true
+        Some(tile)
     }
 
     /// Releases the places after the last tile, once most of a large list is free.
@@ -260,6 +372,7 @@ impl PlatformAtlas for CpuAtlas {
         let mut state = self.state.borrow_mut();
         state.trim_tile_index();
         let textures = &mut state.backend;
+        textures.trim_spare_textures();
         textures.monochrome.trim();
         textures.polychrome.trim();
         textures.subpixel.trim();
@@ -274,7 +387,7 @@ impl AtlasBackend for Textures {
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
-        _is_image: bool,
+        is_image: bool,
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
@@ -293,21 +406,36 @@ impl AtlasBackend for Textures {
             bytes.len()
         );
         let (width, height) = (width as usize, height as usize);
-        let colors = || {
-            let pixels = bytes.as_chunks().0;
-            StoredTile::new(width, height, pixels, |bytes| u32::from_le_bytes(*bytes))
-        };
         let origin = match kind {
             AtlasTextureKind::Monochrome => {
                 self.monochrome
                     .insert(StoredTile::new(width, height, bytes, |byte| *byte))
             }
             AtlasTextureKind::Polychrome => {
-                let mut tile = colors();
-                tile.is_opaque = bytes.iter().skip(3).step_by(4).all(|alpha| *alpha == 0xff);
+                let pixels = bytes.as_chunks().0;
+                let convert = |bytes: &[u8; 4]| u32::from_le_bytes(*bytes);
+                let large = is_large_image(kind, is_image, size);
+                if large {
+                    self.large_images_since_frame.push(size);
+                }
+                let mut tile = match large
+                    .then(|| self.take_spare_polychrome(width, height))
+                    .flatten()
+                {
+                    Some(texels) => StoredTile::reuse(texels, width, height, pixels, convert),
+                    None => StoredTile::new(width, height, pixels, convert),
+                };
+                tile.is_opaque = tile.has_only_opaque_colors();
+                tile.is_large_image = large;
                 self.polychrome.insert(tile)
             }
-            AtlasTextureKind::Subpixel => self.subpixel.insert(colors()),
+            AtlasTextureKind::Subpixel => {
+                let pixels = bytes.as_chunks().0;
+                self.subpixel
+                    .insert(StoredTile::new(width, height, pixels, |bytes| {
+                        u32::from_le_bytes(*bytes)
+                    }))
+            }
         };
         let texture_id = AtlasTextureId { index: 0, kind };
         let bounds = Bounds { origin, size };
@@ -324,12 +452,20 @@ impl AtlasBackend for Textures {
     fn remove(&mut self, tile: AtlasTile) {
         let origin = tile.bounds.origin;
         let _was_there = match tile.texture_id.kind {
-            AtlasTextureKind::Monochrome => self.monochrome.remove(origin),
+            AtlasTextureKind::Monochrome => self.monochrome.remove(origin).is_some(),
             AtlasTextureKind::Polychrome => {
                 self.thumbnails.remove(origin);
-                self.polychrome.remove(origin)
+                match self.polychrome.remove(origin) {
+                    Some(tile) => {
+                        if tile.is_large_image {
+                            self.spare_polychrome(tile);
+                        }
+                        true
+                    }
+                    None => false,
+                }
             }
-            AtlasTextureKind::Subpixel => self.subpixel.remove(origin),
+            AtlasTextureKind::Subpixel => self.subpixel.remove(origin).is_some(),
         };
         #[cfg(gpui_frame_damage)]
         if _was_there {
@@ -399,6 +535,279 @@ mod tests {
                 anyhow::Ok(())
             })?;
         }
+        Ok(())
+    }
+
+    fn image_key(id: usize) -> AtlasKey {
+        AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(id),
+            frame_index: 0,
+        })
+    }
+
+    fn picture(width: usize, height: usize, seed: u8) -> Vec<u8> {
+        (0..width * height)
+            .flat_map(|index| {
+                let x = (index % width) as u8;
+                let y = (index / width) as u8;
+                [x.wrapping_add(seed), y.wrapping_add(seed), seed, 0xff]
+            })
+            .collect()
+    }
+
+    fn insert_picture(
+        atlas: &CpuAtlas,
+        id: usize,
+        width: usize,
+        height: usize,
+        bytes: &[u8],
+    ) -> Result<AtlasTile> {
+        let extent = size(DevicePixels(width as i32), DevicePixels(height as i32));
+        atlas
+            .get_or_insert_with(image_key(id), &mut || {
+                Ok(Some((extent, Cow::Borrowed(bytes))))
+            })?
+            .context("the atlas has no tile")
+    }
+
+    #[test]
+    fn an_image_is_opaque_only_if_every_pixel_is_opaque() {
+        for width in [1usize, 3, 4, 5, 16, 17, 33] {
+            let height = 3;
+            let stride = width.next_multiple_of(crate::sample::BLOCK);
+            for padding_alpha in [0, 0x7f, 0xff] {
+                let mut texels =
+                    vec![u32::from_le_bytes([0, 0, 0, padding_alpha]); stride * height];
+                for y in 0..height {
+                    for x in 0..width {
+                        texels[y * stride + x] = u32::from_le_bytes([x as u8, y as u8, 0x55, 0xff]);
+                    }
+                }
+                let tile = StoredTile {
+                    texels,
+                    stride,
+                    width,
+                    height,
+                    is_opaque: false,
+                    is_large_image: false,
+                };
+                assert!(tile.has_only_opaque_colors(), "width {width}");
+
+                let positions = [
+                    (0, 0),
+                    (width - 1, 0),
+                    (0, height - 1),
+                    (width - 1, height - 1),
+                    (width / 2, height / 2),
+                ];
+                for (x, y) in positions {
+                    let mut tile = StoredTile {
+                        texels: tile.texels.clone(),
+                        stride,
+                        width,
+                        height,
+                        is_opaque: false,
+                        is_large_image: false,
+                    };
+                    tile.texels[y * stride + x] = u32::from_le_bytes([1, 2, 3, 0xfe]);
+                    assert!(
+                        !tile.has_only_opaque_colors(),
+                        "width {width}, pixel {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pictures_are_opaque_when_inserted_with_opaque_pixels() -> Result<()> {
+        for width in [1, 3, 4, 5, 16, 17] {
+            let atlas = CpuAtlas::default();
+            let bytes = picture(width, 2, 7);
+            let tile = insert_picture(&atlas, 0, width, 2, &bytes)?;
+            atlas.with_tiles(|tiles| {
+                let (_, is_opaque) = tiles.polychrome(&tile).context("the tile has no pixels")?;
+                assert!(is_opaque, "width {width}");
+                anyhow::Ok(())
+            })?;
+            let mut transparent = bytes;
+            transparent[(width * 2 / 2 + width / 2) * 4 + 3] = 0xfe;
+            let tile = insert_picture(&atlas, 1, width, 2, &transparent)?;
+            atlas.with_tiles(|tiles| {
+                let (_, is_opaque) = tiles.polychrome(&tile).context("the tile has no pixels")?;
+                assert!(!is_opaque, "width {width}");
+                anyhow::Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn spare_count(atlas: &CpuAtlas) -> usize {
+        atlas.state.borrow().backend.spare_polychrome.len()
+    }
+
+    fn spare_bytes(atlas: &CpuAtlas) -> usize {
+        atlas
+            .state
+            .borrow()
+            .backend
+            .spare_polychrome
+            .iter()
+            .map(SpareTile::byte_size)
+            .sum()
+    }
+
+    fn stored_tile(atlas: &CpuAtlas, tile: &AtlasTile) -> (Vec<u32>, usize, bool) {
+        let state = atlas.state.borrow();
+        let index = index_of(tile.bounds.origin);
+        let stored = state.backend.polychrome.tiles[index]
+            .as_ref()
+            .expect("the tile is stored");
+        (stored.texels.clone(), stored.stride, stored.is_opaque)
+    }
+
+    fn stored_texels_ptr(atlas: &CpuAtlas, tile: &AtlasTile) -> *const u32 {
+        let state = atlas.state.borrow();
+        let index = index_of(tile.bounds.origin);
+        state.backend.polychrome.tiles[index]
+            .as_ref()
+            .expect("the tile is stored")
+            .texels
+            .as_ptr()
+    }
+
+    #[test]
+    fn a_large_picture_takes_over_the_storage_of_the_previous_one() -> Result<()> {
+        let atlas = CpuAtlas::default();
+        let (width, height) = (513, 3);
+        let first_bytes = picture(width, height, 1);
+        let first = insert_picture(&atlas, 0, width, height, &first_bytes)?;
+        let pointer = stored_texels_ptr(&atlas, &first);
+        let (first_texels, stride, is_opaque) = stored_tile(&atlas, &first);
+        assert!(is_opaque);
+        assert_eq!(stride, 516);
+        for row in first_texels.chunks_exact(stride) {
+            assert!(row[width..].iter().all(|&texel| texel == 0));
+        }
+        atlas.trim_tile_index();
+        atlas.remove(&image_key(0));
+        assert_eq!(spare_count(&atlas), 1);
+
+        let second_bytes = picture(width, height, 2);
+        let second = insert_picture(&atlas, 1, width, height, &second_bytes)?;
+        assert_eq!(stored_texels_ptr(&atlas, &second), pointer);
+        let (second_texels, second_stride, is_opaque) = stored_tile(&atlas, &second);
+        assert!(is_opaque);
+        assert_eq!(second_stride, stride);
+        let fresh = StoredTile::new(width, height, second_bytes.as_chunks().0, |bytes| {
+            u32::from_le_bytes(*bytes)
+        });
+        assert_eq!(second_texels, fresh.texels);
+        for row in second_texels.chunks_exact(stride) {
+            assert!(row[width..].iter().all(|&texel| texel == 0));
+        }
+
+        // A spare is kept only while a picture of its size was added since the last frame.
+        atlas.remove(&image_key(1));
+        atlas.trim_tile_index();
+        assert_eq!(spare_count(&atlas), 1);
+        atlas.trim_tile_index();
+        assert_eq!(spare_count(&atlas), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_the_atlas_frees_spare_storage() -> Result<()> {
+        let atlas = CpuAtlas::default();
+        let (width, height) = (800, 600);
+        let bytes = picture(width, height, 5);
+        insert_picture(&atlas, 0, width, height, &bytes)?;
+        atlas.remove(&image_key(0));
+        assert_eq!(spare_count(&atlas), 1);
+        atlas.state.borrow_mut().clear(|textures| {
+            *textures = Textures::default();
+        });
+        assert_eq!(spare_count(&atlas), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn only_large_pictures_keep_spare_storage() -> Result<()> {
+        for (width, height) in [(300, 300), (512, 512), (513, 1), (1, 513), (512, 513)] {
+            let atlas = CpuAtlas::default();
+            let bytes = picture(width, height, 3);
+            insert_picture(&atlas, 0, width, height, &bytes)?;
+            atlas.remove(&image_key(0));
+            let expected = usize::from(width > 512 || height > 512);
+            assert_eq!(spare_count(&atlas), expected, "{width} by {height}");
+        }
+
+        let atlas = CpuAtlas::default();
+        let bytes = picture(600, 600, 4);
+        let extent = size(DevicePixels(600), DevicePixels(600));
+        let glyph = AtlasKey::Glyph(gpui::RenderGlyphParams {
+            font_id: gpui::FontId(0),
+            glyph_id: gpui::GlyphId(1),
+            font_size: gpui::Pixels::from(64.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        atlas.get_or_insert_with(glyph.clone(), &mut || {
+            Ok(Some((extent, Cow::Borrowed(&bytes))))
+        })?;
+        atlas.remove(&glyph);
+        assert_eq!(spare_count(&atlas), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn few_large_pictures_keep_spare_storage() -> Result<()> {
+        for (extent, expected) in [
+            ((800, 600), 4),
+            ((2048, 2048), 2),
+            ((4096, 2048), 1),
+            ((4032, 3024), 0),
+        ] {
+            let atlas = CpuAtlas::default();
+            let (width, height) = extent;
+            let bytes = vec![0xff; width * height * 4];
+            for id in 0..6 {
+                insert_picture(&atlas, id, width, height, &bytes)?;
+            }
+            for id in 0..6 {
+                atlas.remove(&image_key(id));
+            }
+            assert_eq!(spare_count(&atlas), expected, "{width} by {height}");
+            assert!(spare_bytes(&atlas) <= MAX_SPARE_TEXTURE_BYTES);
+            atlas.trim_tile_index();
+            assert_eq!(spare_count(&atlas), expected, "{width} by {height}");
+            atlas.trim_tile_index();
+            assert_eq!(spare_count(&atlas), 0, "{width} by {height}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spare_storage_matches_the_sizes_added_in_a_frame() -> Result<()> {
+        let atlas = CpuAtlas::default();
+        let (width, height) = (800, 600);
+        let bytes = vec![0xff; width * height * 4];
+        for id in 0..4 {
+            insert_picture(&atlas, id, width, height, &bytes)?;
+        }
+        atlas.trim_tile_index();
+        for id in 0..3 {
+            atlas.remove(&image_key(id));
+        }
+        insert_picture(&atlas, 4, width, height, &bytes)?;
+        assert_eq!(spare_count(&atlas), 2);
+        atlas.trim_tile_index();
+        assert_eq!(spare_count(&atlas), 1);
+        atlas.trim_tile_index();
+        assert_eq!(spare_count(&atlas), 0);
         Ok(())
     }
 }
