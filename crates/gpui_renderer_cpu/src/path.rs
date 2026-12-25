@@ -141,8 +141,9 @@ impl Paths {
 
             let rows =
                 first_center(curve.p0.y).max(area.top)..first_center(curve.p1.y).min(area.bottom);
+            let along_y = roots(curve.a.y, curve.b.y, 1.0);
             for y in rows {
-                let t = root(curve.a.y, curve.b.y, curve.p0.y - (y as f32 + 0.5), 1.0);
+                let t = along_y(curve.p0.y - (y as f32 + 0.5));
                 let crossing = (curve.a.x * t + curve.b.x) * t + curve.p0.x;
                 let row = (y - area.top) as usize * width;
                 let column = crossing.floor() as i32;
@@ -160,13 +161,9 @@ impl Paths {
             let step = -curve.sign * direction;
             let columns = first_center(curve.p0.x.min(curve.p1.x)).max(area.left)
                 ..first_center(curve.p0.x.max(curve.p1.x)).min(area.right);
+            let along_x = roots(curve.a.x, curve.b.x, direction);
             for x in columns {
-                let t = root(
-                    curve.a.x,
-                    curve.b.x,
-                    curve.p0.x - (x as f32 + 0.5),
-                    direction,
-                );
+                let t = along_x(curve.p0.x - (x as f32 + 0.5));
                 let crossing = (curve.a.y * t + curve.b.y) * t + curve.p0.y;
                 let column = (x - area.left) as usize;
                 let row = crossing.floor() as i32;
@@ -185,6 +182,20 @@ impl Paths {
         &mut self,
         backdrop: f32,
         is_even_odd: bool,
+        paint: &mut BackgroundPaint<'_>,
+        canvas: &mut Canvas<'_>,
+        area: DamageRegion,
+    ) {
+        if is_even_odd {
+            self.fill_rows::<true>(backdrop, paint, canvas, area);
+        } else {
+            self.fill_rows::<false>(backdrop, paint, canvas, area);
+        }
+    }
+
+    fn fill_rows<const EVEN_ODD: bool>(
+        &mut self,
+        backdrop: f32,
         paint: &mut BackgroundPaint<'_>,
         canvas: &mut Canvas<'_>,
         area: DamageRegion,
@@ -214,7 +225,7 @@ impl Paths {
                 coverage(
                     [left[x], *winding],
                     [left_closeness[x], up_closeness[x]],
-                    is_even_odd,
+                    EVEN_ODD,
                 )
             });
             let row = canvas.pixels_from(area.left, y);
@@ -279,18 +290,49 @@ fn first_center(position: f32) -> i32 {
 }
 
 /// Solves `a * t² + b * t + c = 0` for the root between 0 and 1 of a monotone curve.
-fn root(a: f32, b: f32, c: f32, direction: f32) -> f32 {
-    let discriminant = (b * b - 4.0 * a * c).max(0.0);
-    let denominator = b + direction * discriminant.sqrt();
-    if denominator == 0.0 {
-        return 0.0;
+fn roots(a: f32, b: f32, direction: f32) -> impl Fn(f32) -> f32 {
+    let square = b * b;
+    let linear = if a == 0.0 {
+        b + direction * square.sqrt()
+    } else {
+        0.0
+    };
+    move |c| {
+        let denominator = if a == 0.0 {
+            linear
+        } else {
+            b + direction * (square - 4.0 * a * c).max(0.0).sqrt()
+        };
+        if denominator == 0.0 {
+            return 0.0;
+        }
+        (-2.0 * c / denominator).clamp(0.0, 1.0)
     }
-    (-2.0 * c / denominator).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn straight_crossings_use_the_same_root_in_both_directions() {
+        for b in [-1200., -13.75, -1., -0.125, 0., 0.125, 1., 13.75, 1200.] {
+            let direction = if b > 0.0 { 1.0 } else { -1.0 };
+            let solve = roots(0., b, direction);
+            for offset in -1..=513 {
+                let fraction = offset as f32 / 512.;
+                let expected = if b == 0.0 {
+                    0.0
+                } else {
+                    fraction.clamp(0.0, 1.0)
+                };
+                assert_eq!(solve(-fraction * b), expected);
+            }
+        }
+        let solve = roots(1.0, 0.0, 1.0);
+        assert_eq!(solve(-0.25), 0.5);
+        assert_eq!(solve(-0.0625), 0.25);
+    }
 
     #[test]
     fn path_rows_carry_vertical_winding_and_restart_horizontal_winding() {
