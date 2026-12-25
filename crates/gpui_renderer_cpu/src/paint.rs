@@ -107,20 +107,26 @@ impl<'a> BackgroundPaint<'a> {
                 size,
             },
         };
-        let is_repeating = match &kind {
-            Kind::Gradient(gradient) => matches!(gradient.direction, Direction::Across),
-            Kind::Slash { .. } | Kind::Checkerboard { .. } => true,
+        let mut place = Place {
+            background,
+            bounds: *bounds,
+            area,
+        };
+        let rows = match &kind {
+            Kind::Gradient(gradient) if matches!(gradient.direction, Direction::Across) => {
+                place.bounds.origin.y = 0.0.into();
+                place.bounds.size.height = 0.0.into();
+                place.area.top = 0;
+                place.area.bottom = 0;
+                Some(strips.get(place))
+            }
+            Kind::Gradient(_) => None,
+            Kind::Slash { .. } | Kind::Checkerboard { .. } => Some(strips.get(place)),
         };
         Self::Varied(VariedPaint {
             kind,
             area,
-            strips: is_repeating.then(|| {
-                strips.get(Place {
-                    background,
-                    bounds: *bounds,
-                    area,
-                })
-            }),
+            strips: rows,
             four: Four::default(),
         })
     }
@@ -349,6 +355,21 @@ mod tests {
             panic!("the row isn't kept");
         };
         pixels[0] = MARK;
+        let mut shifted = bounds(0.0);
+        shifted.origin.y = 5.25.into();
+        let region = DamageRegion {
+            top: 5,
+            bottom: 69,
+            ..area(64)
+        };
+        let mut ramps = Ramps::default();
+        let mut paint =
+            BackgroundPaint::new(&gradient(1.0), &shifted, region, &mut strips, &mut ramps);
+        let mut row = [0; 32];
+        paint.fill(&mut row, 0, 5);
+        assert_ne!(row[0], MARK);
+        paint.fill(&mut row, 0, 8);
+        assert_eq!(row[0], MARK);
         for other in [(0.5, 0.0, 64), (1.0, 8.0, 64), (1.0, 0.0, 32)] {
             assert_ne!(fill(&mut strips, other), MARK, "{other:?}");
             assert_eq!(fill(&mut strips, first), MARK, "after {other:?}");
