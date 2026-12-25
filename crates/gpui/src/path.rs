@@ -18,7 +18,10 @@ use std::{
     cell::RefCell,
     f32::consts::FRAC_PI_4,
     hash::{Hash, Hasher},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// Style of the PathBuilder
@@ -69,9 +72,250 @@ impl Default for FillOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PathVerb {
+    Begin,
+    Line,
+    Quadratic,
+    Cubic,
+    EndClose,
+    EndOpen,
+}
+
+struct InlinePathBuilder {
+    verbs: SmallVec<[PathVerb; 16]>,
+    points: SmallVec<[Point<f32>; 16]>,
+    first_position: Point<f32>,
+    current_position: Point<f32>,
+    curve_hint: usize,
+    is_empty: bool,
+    need_moveto: bool,
+}
+
+impl Default for InlinePathBuilder {
+    fn default() -> Self {
+        Self {
+            verbs: SmallVec::new(),
+            points: SmallVec::new(),
+            first_position: Point::default(),
+            current_position: Point::default(),
+            curve_hint: 0,
+            is_empty: true,
+            need_moveto: true,
+        }
+    }
+}
+
+impl InlinePathBuilder {
+    #[inline(always)]
+    fn end_if_needed(&mut self) {
+        if !self.need_moveto {
+            if self.current_position != self.first_position {
+                self.curve_hint += 1;
+            }
+            self.verbs.push(PathVerb::EndOpen);
+            self.need_moveto = true;
+        }
+    }
+
+    #[inline(always)]
+    fn begin_if_needed(&mut self, default: Point<f32>) -> bool {
+        if self.need_moveto {
+            if self.is_empty {
+                self.move_to(default);
+                return true;
+            }
+            self.move_to(self.first_position);
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn move_to(&mut self, to: Point<f32>) {
+        self.end_if_needed();
+        self.verbs.push(PathVerb::Begin);
+        self.points.push(to);
+        self.is_empty = false;
+        self.need_moveto = false;
+        self.first_position = to;
+        self.current_position = to;
+    }
+
+    #[inline(always)]
+    fn line_to(&mut self, to: Point<f32>) {
+        if self.begin_if_needed(to) {
+            return;
+        }
+        if to != self.current_position {
+            self.curve_hint += 1;
+        }
+        self.current_position = to;
+        self.verbs.push(PathVerb::Line);
+        self.points.push(to);
+    }
+
+    #[inline(always)]
+    fn quadratic_bezier_to(&mut self, ctrl: Point<f32>, to: Point<f32>) {
+        if self.begin_if_needed(to) {
+            return;
+        }
+        self.curve_hint += 2;
+        self.current_position = to;
+        self.verbs.push(PathVerb::Quadratic);
+        self.points.push(ctrl);
+        self.points.push(to);
+    }
+
+    #[inline(always)]
+    fn cubic_bezier_to(&mut self, ctrl1: Point<f32>, ctrl2: Point<f32>, to: Point<f32>) {
+        if self.begin_if_needed(to) {
+            return;
+        }
+        self.curve_hint += 4;
+        self.current_position = to;
+        self.verbs.push(PathVerb::Cubic);
+        self.points.push(ctrl1);
+        self.points.push(ctrl2);
+        self.points.push(to);
+    }
+
+    #[inline(always)]
+    fn close(&mut self) {
+        if self.need_moveto {
+            return;
+        }
+        if self.current_position != self.first_position {
+            self.curve_hint += 1;
+        }
+        self.current_position = self.first_position;
+        self.need_moveto = true;
+        self.verbs.push(PathVerb::EndClose);
+    }
+
+    fn add_polygon(&mut self, points: &[Point<Pixels>], closed: bool) {
+        let Some((&first, rest)) = points.split_first() else {
+            return;
+        };
+        let extra_verbs = 1 + rest.len() + usize::from(closed);
+        self.verbs.reserve(extra_verbs);
+        self.points.reserve(points.len());
+        self.move_to(point(first.x.0, first.y.0));
+        for &p in rest {
+            self.line_to(point(p.x.0, p.y.0));
+        }
+        if closed {
+            self.close();
+        }
+    }
+
+    #[inline(always)]
+    fn current_position(&self) -> lyon_path::math::Point {
+        lyon_path::math::point(self.current_position.x, self.current_position.y)
+    }
+
+    fn fill_outline(mut self, transform: Option<Transform>) -> Result<Vec<PathCurve>, Error> {
+        self.end_if_needed();
+        match transform {
+            Some(t) => self.fill_outline_mapped(|p| {
+                let tp = t.transform_point(lyon_path::math::point(p.x, p.y));
+                point(tp.x, tp.y)
+            }),
+            None => self.fill_outline_mapped(|p| p),
+        }
+    }
+
+    #[inline(always)]
+    fn fill_outline_mapped(
+        self,
+        map_point: impl Fn(Point<f32>) -> Point<f32>,
+    ) -> Result<Vec<PathCurve>, Error> {
+        let mut output = Outline::with_capacity(self.curve_hint);
+        let mut pts = self.points.iter();
+        for verb in self.verbs {
+            match verb {
+                PathVerb::Begin => {
+                    let p = map_point(*pts.next().expect("Begin point"));
+                    output.move_to(p);
+                }
+                PathVerb::Line => {
+                    let to = map_point(*pts.next().expect("Line point"));
+                    output.line_to(to);
+                }
+                PathVerb::Quadratic => {
+                    let ctrl = map_point(*pts.next().expect("Quadratic ctrl"));
+                    let to = map_point(*pts.next().expect("Quadratic to"));
+                    output.curve_to(to, ctrl);
+                }
+                PathVerb::Cubic => {
+                    let ctrl1 = map_point(*pts.next().expect("Cubic ctrl1"));
+                    let ctrl2 = map_point(*pts.next().expect("Cubic ctrl2"));
+                    let to = map_point(*pts.next().expect("Cubic to"));
+                    output.cubic_to(to, ctrl1, ctrl2);
+                }
+                PathVerb::EndClose | PathVerb::EndOpen => output.close(),
+            }
+        }
+        output.into_curves()
+    }
+
+    fn skia_path(
+        mut self,
+        transform: Option<Transform>,
+    ) -> Result<Option<tiny_skia_path::Path>, Error> {
+        self.end_if_needed();
+        let mut builder = tiny_skia_path::PathBuilder::new();
+        let mut pts = self.points.iter();
+        let map_point = |p: Point<f32>| -> Result<(f32, f32), Error> {
+            let p = match transform {
+                Some(t) => {
+                    let tp = t.transform_point(lyon_path::math::point(p.x, p.y));
+                    point(tp.x, tp.y)
+                }
+                None => p,
+            };
+            if p.x.is_finite() && p.y.is_finite() {
+                Ok((p.x, p.y))
+            } else {
+                bail!("path has a non-finite point");
+            }
+        };
+        for verb in self.verbs {
+            match verb {
+                PathVerb::Begin => {
+                    let (x, y) = map_point(*pts.next().expect("Begin point"))?;
+                    builder.move_to(x, y);
+                }
+                PathVerb::Line => {
+                    let (x, y) = map_point(*pts.next().expect("Line point"))?;
+                    builder.line_to(x, y);
+                }
+                PathVerb::Quadratic => {
+                    let (cx, cy) = map_point(*pts.next().expect("Quadratic ctrl"))?;
+                    let (x, y) = map_point(*pts.next().expect("Quadratic to"))?;
+                    builder.quad_to(cx, cy, x, y);
+                }
+                PathVerb::Cubic => {
+                    let (c1x, c1y) = map_point(*pts.next().expect("Cubic ctrl1"))?;
+                    let (c2x, c2y) = map_point(*pts.next().expect("Cubic ctrl2"))?;
+                    let (x, y) = map_point(*pts.next().expect("Cubic to"))?;
+                    builder.cubic_to(c1x, c1y, c2x, c2y, x, y);
+                }
+                PathVerb::EndClose => builder.close(),
+                PathVerb::EndOpen => {}
+            }
+        }
+        Ok(builder.finish())
+    }
+}
+
+enum BuilderStorage {
+    Inline(InlinePathBuilder),
+    Lyon(Box<lyon_path::builder::WithSvg<lyon_path::BuilderImpl>>),
+}
+
 /// A [`Path`] builder.
 pub struct PathBuilder {
-    raw: lyon_path::builder::WithSvg<lyon_path::BuilderImpl>,
+    raw: BuilderStorage,
     transform: Option<lyon_path::math::Transform>,
     /// PathStyle of the PathBuilder
     pub style: PathStyle,
@@ -81,7 +325,7 @@ pub struct PathBuilder {
 impl From<lyon_path::Builder> for PathBuilder {
     fn from(builder: lyon_path::Builder) -> Self {
         Self {
-            raw: builder.with_svg(),
+            raw: BuilderStorage::Lyon(Box::new(builder.with_svg())),
             ..Default::default()
         }
     }
@@ -90,7 +334,7 @@ impl From<lyon_path::Builder> for PathBuilder {
 impl From<lyon_path::builder::WithSvg<lyon_path::BuilderImpl>> for PathBuilder {
     fn from(raw: lyon_path::builder::WithSvg<lyon_path::BuilderImpl>) -> Self {
         Self {
-            raw,
+            raw: BuilderStorage::Lyon(Box::new(raw)),
             ..Default::default()
         }
     }
@@ -123,7 +367,7 @@ impl From<Point<Pixels>> for Point2D<f32, Pixels> {
 impl Default for PathBuilder {
     fn default() -> Self {
         Self {
-            raw: lyon_path::Path::builder().with_svg(),
+            raw: BuilderStorage::Inline(InlinePathBuilder::default()),
             style: PathStyle::Fill(FillOptions::default()),
             transform: None,
             dash_array: None,
@@ -174,19 +418,36 @@ impl PathBuilder {
     /// Move the current point to the given point.
     #[inline]
     pub fn move_to(&mut self, to: Point<Pixels>) {
-        self.raw.move_to(to.into());
+        match &mut self.raw {
+            BuilderStorage::Inline(raw) => raw.move_to(point(to.x.0, to.y.0)),
+            BuilderStorage::Lyon(raw) => {
+                raw.move_to(to.into());
+            }
+        }
     }
 
     /// Draw a straight line from the current point to the given point.
     #[inline]
     pub fn line_to(&mut self, to: Point<Pixels>) {
-        self.raw.line_to(to.into());
+        match &mut self.raw {
+            BuilderStorage::Inline(raw) => raw.line_to(point(to.x.0, to.y.0)),
+            BuilderStorage::Lyon(raw) => {
+                raw.line_to(to.into());
+            }
+        }
     }
 
     /// Draw a curve from the current point to the given point, using the given control point.
     #[inline]
     pub fn curve_to(&mut self, to: Point<Pixels>, ctrl: Point<Pixels>) {
-        self.raw.quadratic_bezier_to(ctrl.into(), to.into());
+        match &mut self.raw {
+            BuilderStorage::Inline(raw) => {
+                raw.quadratic_bezier_to(point(ctrl.x.0, ctrl.y.0), point(to.x.0, to.y.0));
+            }
+            BuilderStorage::Lyon(raw) => {
+                raw.quadratic_bezier_to(ctrl.into(), to.into());
+            }
+        }
     }
 
     /// Adds a cubic Bézier to the [`Path`] given its two control points
@@ -198,8 +459,24 @@ impl PathBuilder {
         control_a: Point<Pixels>,
         control_b: Point<Pixels>,
     ) {
-        self.raw
-            .cubic_bezier_to(control_a.into(), control_b.into(), to.into());
+        match &mut self.raw {
+            BuilderStorage::Inline(raw) => raw.cubic_bezier_to(
+                point(control_a.x.0, control_a.y.0),
+                point(control_b.x.0, control_b.y.0),
+                point(to.x.0, to.y.0),
+            ),
+            BuilderStorage::Lyon(raw) => {
+                raw.cubic_bezier_to(control_a.into(), control_b.into(), to.into());
+            }
+        }
+    }
+
+    #[inline]
+    fn current_position(&self) -> lyon_path::math::Point {
+        match &self.raw {
+            BuilderStorage::Inline(raw) => raw.current_position(),
+            BuilderStorage::Lyon(raw) => raw.current_position(),
+        }
     }
 
     /// Adds an elliptical arc.
@@ -212,18 +489,18 @@ impl PathBuilder {
         to: Point<Pixels>,
     ) {
         let arc = SvgArc {
-            from: self.raw.current_position(),
+            from: self.current_position(),
             to: to.into(),
             radii: radii.into(),
             x_rotation: Angle::degrees(x_rotation.into()),
             flags: ArcFlags { large_arc, sweep },
         };
         if arc.is_straight_line() {
-            self.raw.line_to(arc.to);
+            self.line_to(arc.to.into());
             return;
         }
         // Begins the path here if this is its first segment.
-        self.raw.line_to(arc.from);
+        self.line_to(arc.from.into());
         // `WithSvg::arc_to` starts at the wrong angle when the radii differ, and its
         // pieces of an eighth of a turn bulge out of large arcs.
         let to = arc.to;
@@ -241,7 +518,7 @@ impl PathBuilder {
             } else {
                 arc.sample(piece as f32 / pieces as f32)
             };
-            self.raw.quadratic_bezier_to(ctrl, end);
+            self.curve_to(end.into(), ctrl.into());
         }
     }
 
@@ -254,23 +531,31 @@ impl PathBuilder {
         sweep: bool,
         to: Point<Pixels>,
     ) {
-        let to = self.raw.current_position() + Vector::from(to);
+        let to = self.current_position() + Vector::from(to);
         self.arc_to(radii, x_rotation, large_arc, sweep, to.into());
     }
 
     /// Adds a polygon.
     pub fn add_polygon(&mut self, points: &[Point<Pixels>], closed: bool) {
-        let points = points.iter().copied().map(|p| p.into()).collect::<Vec<_>>();
-        self.raw.add_polygon(Polygon {
-            points: points.as_ref(),
-            closed,
-        });
+        match &mut self.raw {
+            BuilderStorage::Inline(raw) => raw.add_polygon(points, closed),
+            BuilderStorage::Lyon(raw) => {
+                let points = points.iter().copied().map(|p| p.into()).collect::<Vec<_>>();
+                raw.add_polygon(Polygon {
+                    points: points.as_ref(),
+                    closed,
+                });
+            }
+        }
     }
 
     /// Close the current sub-path.
     #[inline]
     pub fn close(&mut self) {
-        self.raw.close();
+        match &mut self.raw {
+            BuilderStorage::Inline(raw) => raw.close(),
+            BuilderStorage::Lyon(raw) => raw.close(),
+        }
     }
 
     /// Applies a transform to the path.
@@ -324,27 +609,46 @@ impl PathBuilder {
 
     /// The closed contours to fill, and the rule to fill them by.
     fn outline(self) -> Result<(Vec<PathCurve>, FillRule), Error> {
-        let path = if let Some(transform) = self.transform {
-            self.raw.build().transformed(&transform)
-        } else {
-            self.raw.build()
-        };
+        match self.raw {
+            BuilderStorage::Inline(raw) => Ok(match self.style {
+                PathStyle::Stroke(options) => (
+                    Self::stroke_skia_path(
+                        raw.skia_path(self.transform)?,
+                        &options,
+                        self.dash_array.as_deref(),
+                    )?,
+                    FillRule::NonZero,
+                ),
+                PathStyle::Fill(options) => (raw.fill_outline(self.transform)?, options.fill_rule),
+            }),
+            BuilderStorage::Lyon(raw) => {
+                let path = if let Some(transform) = self.transform {
+                    raw.build().transformed(&transform)
+                } else {
+                    raw.build()
+                };
 
-        Ok(match self.style {
-            PathStyle::Stroke(options) => (
-                Self::stroke_outline(&path, &options, self.dash_array.as_deref())?,
-                FillRule::NonZero,
-            ),
-            PathStyle::Fill(options) => (Self::fill_outline(&path)?, options.fill_rule),
-        })
+                Ok(match self.style {
+                    PathStyle::Stroke(options) => (
+                        Self::stroke_skia_path(
+                            skia_path(&path)?,
+                            &options,
+                            self.dash_array.as_deref(),
+                        )?,
+                        FillRule::NonZero,
+                    ),
+                    PathStyle::Fill(options) => (Self::fill_outline(&path)?, options.fill_rule),
+                })
+            }
+        }
     }
 
-    fn stroke_outline(
-        path: &lyon_path::Path,
+    fn stroke_skia_path(
+        skia_path: Option<tiny_skia_path::Path>,
         options: &StrokeOptions,
         dash_array: Option<&[Pixels]>,
     ) -> Result<Vec<PathCurve>, Error> {
-        let outline = skia_path(path)?
+        let outline = skia_path
             .and_then(|skia_path| match dash_array {
                 Some(dash_array) => {
                     let array = dash_array.iter().map(|length| length.0).collect();
@@ -503,12 +807,15 @@ pub struct Path {
 }
 
 #[derive(Debug)]
+#[repr(C)]
 struct PathData {
     /// Closed contours of monotone curves, in logical pixels.
     curves: Box<[PathCurve]>,
     /// The top left and the bottom right corner of the box around the curves.
     corners: [Point<f32>; 2],
     even_odd: bool,
+    /// Avoids lazily initializing `last_tiles`'s `Mutex` on unique paths that never cache tiles.
+    has_cached_tiles: AtomicBool,
     // Буферами владеют только отрисованные кадры. Сам контур их не удерживает.
     last_tiles: Mutex<LastTiles>,
 }
@@ -593,15 +900,49 @@ impl LastTiles {
 
 impl Path {
     fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
-        // The extents of a monotone curve are those of its endpoints.
-        let mut ends = curves.iter().flat_map(|curve| [curve.p0, curve.p1]);
-        let first = ends.next().unwrap_or_default();
-        let corners = ends.fold([first; 2], |[min, max], end| [min.min(&end), max.max(&end)]);
+        // The extents of a monotone curve are those of its endpoints, and p0.y <= p1.y.
+        let corners = if let Some(first) = curves.first() {
+            let mut min_x = if first.p0.x < first.p1.x {
+                first.p0.x
+            } else {
+                first.p1.x
+            };
+            let mut max_x = if first.p0.x > first.p1.x {
+                first.p0.x
+            } else {
+                first.p1.x
+            };
+            let mut min_y = first.p0.y;
+            let mut max_y = first.p1.y;
+            for curve in &curves[1..] {
+                let (lo_x, hi_x) = if curve.p0.x < curve.p1.x {
+                    (curve.p0.x, curve.p1.x)
+                } else {
+                    (curve.p1.x, curve.p0.x)
+                };
+                if lo_x < min_x {
+                    min_x = lo_x;
+                }
+                if hi_x > max_x {
+                    max_x = hi_x;
+                }
+                if curve.p0.y < min_y {
+                    min_y = curve.p0.y;
+                }
+                if curve.p1.y > max_y {
+                    max_y = curve.p1.y;
+                }
+            }
+            [point(min_x, min_y), point(max_x, max_y)]
+        } else {
+            [Point::default(); 2]
+        };
         Self {
             data: Arc::new(PathData {
                 corners,
                 curves: curves.into_boxed_slice(),
                 even_odd: matches!(fill_rule, FillRule::EvenOdd),
+                has_cached_tiles: AtomicBool::new(false),
                 last_tiles: Mutex::default(),
             }),
         }
@@ -638,9 +979,15 @@ impl Path {
 
         // Один контур могут рисовать в разных окнах. При занятом кэше проще
         // пересчитать тайлы независимо, чем останавливать отрисовку.
-        let painted = match self.data.last_tiles.try_lock() {
-            Ok(mut last) => last.find(scale, mask),
-            Err(_) => Painted::Nothing,
+        // `Relaxed` is sound: a `true` read still synchronizes through `last_tiles.try_lock()`,
+        // and a `false` read simply takes the existing uncached fallback.
+        let painted = if self.data.has_cached_tiles.load(Ordering::Relaxed) {
+            match self.data.last_tiles.try_lock() {
+                Ok(mut last) => last.find(scale, mask),
+                Err(_) => Painted::Nothing,
+            }
+        } else {
+            Painted::Nothing
         };
         let (tiles, total) = match painted {
             Painted::Same(tiles) => return tiles,
@@ -667,7 +1014,9 @@ impl Path {
             Painted::Nothing => {
                 let mut tiles = self.bin(scale);
                 let total = tiles.tiles().len();
-                tiles.retain_visible(mask);
+                if !tiles.all_visible(mask) {
+                    tiles.retain_visible(mask);
+                }
                 (tiles, total)
             }
         };
@@ -681,6 +1030,7 @@ impl Path {
                 complete: tiles.tiles().len() == total,
                 tiles: Arc::downgrade(&tiles),
             });
+            self.data.has_cached_tiles.store(true, Ordering::Relaxed);
         }
         tiles
     }
@@ -696,6 +1046,13 @@ struct Outline {
 }
 
 impl Outline {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            curves: Vec::with_capacity(capacity),
+            ..Self::default()
+        }
+    }
+
     /// Whether segments through these points can be added.
     fn accepts(&mut self, points: &[Point<f32>]) -> bool {
         self.non_finite |= !points
@@ -1239,5 +1596,191 @@ mod tests {
         ] {
             assert_eq!(stroked_line(Some(invalid)), solid, "dash {invalid:?}");
         }
+    }
+
+    #[test]
+    fn inline_builder_matches_lyon_builder_across_commands_and_transforms() {
+        let compare = |label: &str, build: &dyn Fn(&mut PathBuilder), transform: bool| {
+            for mode in ["fill", "fill-nonzero", "stroke", "stroke-dashed"] {
+                let configure = |mut b: PathBuilder| {
+                    b = match mode {
+                        "fill" => b.with_style(PathStyle::Fill(FillOptions {
+                            fill_rule: FillRule::EvenOdd,
+                        })),
+                        "fill-nonzero" => b.with_style(PathStyle::Fill(FillOptions {
+                            fill_rule: FillRule::NonZero,
+                        })),
+                        "stroke" => b.with_style(PathStyle::Stroke(StrokeOptions {
+                            line_width: 3.0,
+                            line_cap: LineCap::Round,
+                            line_join: LineJoin::Bevel,
+                            miter_limit: 4.0,
+                        })),
+                        "stroke-dashed" => b
+                            .with_style(PathStyle::Stroke(StrokeOptions {
+                                line_width: 2.5,
+                                ..Default::default()
+                            }))
+                            .dash_array(&[px(5.0), px(3.0), px(2.0)]),
+                        _ => unreachable!(),
+                    };
+                    build(&mut b);
+                    if transform {
+                        b.translate(point(px(12.5), px(-4.25)));
+                        b.rotate(27.0);
+                        b.scale(1.5);
+                        b.transform(Transform::scale(0.8, 1.2));
+                    }
+                    b
+                };
+
+                let inline = configure(PathBuilder::default());
+                let lyon = configure(PathBuilder::from(lyon_path::Path::builder()));
+                let inline_out = inline.outline().unwrap();
+                let lyon_out = lyon.outline().unwrap();
+                assert_eq!(inline_out, lyon_out, "{label} ({mode}, tx={transform})");
+
+                let inline_path = Path::from_curves(inline_out.0, inline_out.1);
+                let lyon_path = Path::from_curves(lyon_out.0, lyon_out.1);
+                assert_eq!(
+                    inline_path.data.corners, lyon_path.data.corners,
+                    "{label} corners ({mode}, tx={transform})"
+                );
+            }
+        };
+
+        compare("empty", &|_| {}, false);
+        compare("empty", &|_| {}, true);
+
+        compare(
+            "line_to on empty builder",
+            &|b| {
+                b.line_to(point(px(10.), px(20.)));
+                b.line_to(point(px(30.), px(40.)));
+            },
+            false,
+        );
+        compare(
+            "curve_to on empty builder",
+            &|b| {
+                b.curve_to(point(px(20.), px(10.)), point(px(10.), px(0.)));
+                b.curve_to(point(px(40.), px(30.)), point(px(30.), px(10.)));
+            },
+            false,
+        );
+        compare(
+            "cubic_bezier_to on empty builder",
+            &|b| {
+                b.cubic_bezier_to(
+                    point(px(20.), px(20.)),
+                    point(px(5.), px(0.)),
+                    point(px(15.), px(20.)),
+                );
+                b.line_to(point(px(35.), px(5.)));
+            },
+            false,
+        );
+        compare(
+            "commands after close and consecutive moves",
+            &|b| {
+                b.move_to(point(px(5.), px(5.)));
+                b.line_to(point(px(25.), px(5.)));
+                b.line_to(point(px(25.), px(25.)));
+                b.close();
+                b.close();
+                b.line_to(point(px(0.), px(30.)));
+                b.move_to(point(px(40.), px(40.)));
+                b.move_to(point(px(50.), px(50.)));
+                b.curve_to(point(px(70.), px(60.)), point(px(60.), px(40.)));
+                b.close();
+                b.cubic_bezier_to(
+                    point(px(90.), px(80.)),
+                    point(px(65.), px(70.)),
+                    point(px(80.), px(50.)),
+                );
+            },
+            true,
+        );
+        compare(
+            "arcs and polygons spilling inline storage",
+            &|b| {
+                b.add_polygon(&[], true);
+                b.add_polygon(&[point(px(1.), px(2.))], true);
+                b.add_polygon(&[point(px(3.), px(4.)), point(px(8.), px(9.))], false);
+                let mut ring = Vec::with_capacity(24);
+                for i in 0..24 {
+                    let angle = std::f32::consts::TAU * i as f32 / 24.0;
+                    ring.push(point(
+                        px(50.0 + 30.0 * angle.cos()),
+                        px(50.0 + 20.0 * angle.sin()),
+                    ));
+                }
+                b.add_polygon(&ring, true);
+                b.move_to(point(px(100.), px(10.)));
+                b.arc_to(
+                    point(px(25.), px(15.)),
+                    px(35.),
+                    true,
+                    false,
+                    point(px(130.), px(40.)),
+                );
+                b.relative_arc_to(
+                    point(px(20.), px(20.)),
+                    px(0.),
+                    false,
+                    true,
+                    point(px(-20.), px(30.)),
+                );
+                b.close();
+            },
+            true,
+        );
+    }
+
+    #[test]
+    fn visible_tiles_reuses_cached_tiles_after_clones_drop() {
+        let mut builder = PathBuilder::fill();
+        builder.add_polygon(
+            &[
+                point(px(4.), px(4.)),
+                point(px(44.), px(4.)),
+                point(px(44.), px(44.)),
+                point(px(4.), px(44.)),
+            ],
+            true,
+        );
+        let path = builder.build().unwrap();
+        let mask = Bounds::new(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            crate::size(ScaledPixels(200.), ScaledPixels(200.)),
+        );
+
+        BINNED_PATHS.set(0);
+        // Unique path: does not populate `last_tiles` or set `has_cached_tiles`.
+        let first = path.visible_tiles(1.0, mask);
+        assert_eq!(BINNED_PATHS.get(), 1);
+        assert_eq!(path.remembered_masks(), 0);
+        assert!(!path.data.has_cached_tiles.load(Ordering::Relaxed));
+        drop(first);
+
+        // Clone raises strong_count > 1 so `visible_tiles` caches tiles and flips the flag.
+        let clone = path.clone();
+        let cached = path.visible_tiles(1.0, mask);
+        assert_eq!(BINNED_PATHS.get(), 2);
+        assert_eq!(path.remembered_masks(), 1);
+        assert!(path.data.has_cached_tiles.load(Ordering::Relaxed));
+
+        // Dropping the clone returns strong_count to 1, yet the cached tiles must still hit.
+        drop(clone);
+        let hit = path.visible_tiles(1.0, mask);
+        assert_eq!(BINNED_PATHS.get(), 2);
+        assert!(Arc::ptr_eq(&cached, &hit));
+
+        // Once no frame holds the tiles anymore, the next paint re-bins identically.
+        drop(cached);
+        drop(hit);
+        let rebuilt = path.visible_tiles(1.0, mask);
+        assert_eq!(BINNED_PATHS.get(), 3);
+        assert_eq!(*rebuilt, path.bin(1.0));
     }
 }
