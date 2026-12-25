@@ -5,6 +5,7 @@ mod dispatch;
 #[cfg(test)]
 mod dispatch_node_tests;
 mod focus;
+pub(crate) use focus::WindowFocusEvent;
 mod frame_records;
 mod hover_readers;
 mod image_atlas;

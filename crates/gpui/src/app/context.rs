@@ -1,7 +1,7 @@
 use crate::{
-    AppContext, AsyncApp, DispatchPhase, EntityId, EventEmitter, FocusHandle, FocusOutEvent,
-    Focusable, Global, Priority, Subscription, Task, WeakEntity, Window, WindowId,
-    WindowVisibility, app::Effect,
+    AppContext, AsyncApp, DispatchPhase, EntityId, EventEmitter, FocusHandle, FocusId,
+    FocusOutEvent, Focusable, Global, Priority, Subscription, Task, WeakEntity, Window, WindowId,
+    WindowVisibility, app::Effect, window::WindowFocusEvent,
 };
 use futures::FutureExt;
 use gpui_util::Deferred;
@@ -518,19 +518,18 @@ impl<'a, T: 'static> Context<'a, T> {
             }))
     }
 
-    /// Register a listener to be called when the given focus handle receives focus.
-    /// Returns a subscription and persists until the subscription is dropped.
-    pub fn on_focus(
+    fn on_focus_event(
         &mut self,
         handle: &FocusHandle,
         window: &mut Window,
+        matches: fn(&WindowFocusEvent, FocusId) -> bool,
         mut listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
         let focus_id = handle.id;
         let (subscription, activate) =
             window.new_focus_listener(Box::new(move |event, window, cx| {
-                if !event.gained_focus(focus_id) {
+                if !matches(event, focus_id) {
                     return view.is_upgradable();
                 }
                 view.update(cx, |view, cx| listener(view, window, cx))
@@ -538,6 +537,17 @@ impl<'a, T: 'static> Context<'a, T> {
             }));
         self.defer(|_| activate());
         subscription
+    }
+
+    /// Register a listener to be called when the given focus handle receives focus.
+    /// Returns a subscription and persists until the subscription is dropped.
+    pub fn on_focus(
+        &mut self,
+        handle: &FocusHandle,
+        window: &mut Window,
+        listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+    ) -> Subscription {
+        self.on_focus_event(handle, window, WindowFocusEvent::gained_focus, listener)
     }
 
     /// Register a listener to be called when the given focus handle or one of its descendants receives focus.
@@ -547,20 +557,9 @@ impl<'a, T: 'static> Context<'a, T> {
         &mut self,
         handle: &FocusHandle,
         window: &mut Window,
-        mut listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
-        let view = self.weak_entity();
-        let focus_id = handle.id;
-        let (subscription, activate) =
-            window.new_focus_listener(Box::new(move |event, window, cx| {
-                if !event.is_focus_in(focus_id) {
-                    return view.is_upgradable();
-                }
-                view.update(cx, |view, cx| listener(view, window, cx))
-                    .is_ok()
-            }));
-        self.defer(|_| activate());
-        subscription
+        self.on_focus_event(handle, window, WindowFocusEvent::is_focus_in, listener)
     }
 
     /// Register a listener to be called when the given focus handle loses focus.
@@ -569,20 +568,9 @@ impl<'a, T: 'static> Context<'a, T> {
         &mut self,
         handle: &FocusHandle,
         window: &mut Window,
-        mut listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
-        let view = self.weak_entity();
-        let focus_id = handle.id;
-        let (subscription, activate) =
-            window.new_focus_listener(Box::new(move |event, window, cx| {
-                if !event.lost_focus(focus_id) {
-                    return view.is_upgradable();
-                }
-                view.update(cx, |view, cx| listener(view, window, cx))
-                    .is_ok()
-            }));
-        self.defer(|_| activate());
-        subscription
+        self.on_focus_event(handle, window, WindowFocusEvent::lost_focus, listener)
     }
 
     /// Register a listener to be called when nothing in the window has focus.
