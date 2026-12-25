@@ -3393,6 +3393,13 @@ impl X11ClientState {
                     .cursor_handle
                     .load_cursor(&self.xcb_connection, DEFAULT_CURSOR_ICON_NAME)
                 {
+                    // No theme has cursors.
+                    Ok(x11rb::NONE) => {
+                        log_cursor_icon_warning(err);
+                        create_font_cursor(&self.xcb_connection, style)
+                            .context("X11: error creating a cursor from the server's font")
+                            .log_err()
+                    }
                     Ok(default) => {
                         log_cursor_icon_warning(err.context(format!(
                             "X11: error loading cursor icon, falling back on default icon '{}'",
@@ -4065,6 +4072,54 @@ fn create_invisible_cursor(
     connection.free_pixmap(empty_pixmap)?;
 
     xcb_flush(connection);
+    Ok(cursor)
+}
+
+/// Takes a cursor from the font that every X server has.
+///
+/// `load_cursor` of `x11rb` documents this as its own fallback, but returns no cursor instead.
+fn create_font_cursor(
+    connection: &XCBConnection,
+    style: CursorStyle,
+) -> anyhow::Result<xproto::Cursor> {
+    // The numbers are those of `X11/cursorfont.h`.
+    let shape = match style {
+        CursorStyle::Arrow
+        | CursorStyle::OperationNotAllowed
+        | CursorStyle::DragLink
+        | CursorStyle::DragCopy
+        | CursorStyle::ContextualMenu => 68, // left_ptr
+        CursorStyle::IBeam | CursorStyle::IBeamCursorForVerticalLayout => 152, // xterm
+        CursorStyle::Crosshair => 34,                                          // crosshair
+        CursorStyle::OpenHand => 58,                                           // hand1
+        CursorStyle::ClosedHand | CursorStyle::PointingHand => 60,             // hand2
+        CursorStyle::ResizeLeft => 70,                                         // left_side
+        CursorStyle::ResizeRight => 96,                                        // right_side
+        CursorStyle::ResizeUp => 138,                                          // top_side
+        CursorStyle::ResizeDown => 16,                                         // bottom_side
+        CursorStyle::ResizeLeftRight | CursorStyle::ResizeColumn => 108,       // sb_h_double_arrow
+        CursorStyle::ResizeUpDown | CursorStyle::ResizeRow => 116,             // sb_v_double_arrow
+        CursorStyle::ResizeUpLeftDownRight => 14, // bottom_right_corner
+        CursorStyle::ResizeUpRightDownLeft => 12, // bottom_left_corner
+    };
+    let font = connection.generate_id()?;
+    connection.open_font(font, b"cursor")?;
+    let cursor = connection.generate_id()?;
+    // The mask of a shape has the next number. The shape is black, with a white edge.
+    connection.create_glyph_cursor(
+        cursor,
+        font,
+        font,
+        shape,
+        shape + 1,
+        0,
+        0,
+        0,
+        u16::MAX,
+        u16::MAX,
+        u16::MAX,
+    )?;
+    connection.close_font(font)?;
     Ok(cursor)
 }
 

@@ -335,6 +335,47 @@ fn isolated_display_keeps_the_cursor_hidden_while_scrolling() {
     }
 }
 
+// A container or a minimal desktop can lack a cursor theme. `.github/scripts/linux-window-tests.sh`
+// runs this test on its own, with an `XCURSOR_PATH` that has none.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn x11_has_cursors_without_a_theme() {
+    use x11rb::protocol::xfixes::ConnectionExt as _;
+
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    xdotool(&["mousemove", "50", "50"]);
+    display.wait_until("the pointer enters", || window.is_hovered.get());
+    let connection = display.client.0.0.borrow().xcb_connection.clone();
+    let shown_cursor = || {
+        connection.sync().unwrap();
+        let image = connection.xfixes_get_cursor_image().unwrap().reply();
+        image.unwrap().cursor_image
+    };
+    // The window has no cursor of its own yet, so this is the one of the desktop.
+    let mut cursors = vec![shown_cursor()];
+    for style in [
+        CursorStyle::Arrow,
+        CursorStyle::IBeam,
+        CursorStyle::Crosshair,
+        CursorStyle::OpenHand,
+        CursorStyle::PointingHand,
+        CursorStyle::ResizeLeft,
+        CursorStyle::ResizeRight,
+        CursorStyle::ResizeUp,
+        CursorStyle::ResizeDown,
+        CursorStyle::ResizeLeftRight,
+        CursorStyle::ResizeUpDown,
+        CursorStyle::ResizeUpLeftDownRight,
+        CursorStyle::ResizeUpRightDownLeft,
+    ] {
+        display.client.set_cursor_style(style);
+        let cursor = shown_cursor();
+        assert!(!cursors.contains(&cursor), "{style:?}");
+        cursors.push(cursor);
+    }
+}
+
 /// The ID of the pointer that all mice move.
 const CORE_POINTER: xinput::DeviceId = 2;
 

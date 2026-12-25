@@ -10,7 +10,7 @@ use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, DispatchEventResult, FileDragPaths, FileDropEvent, InputHandler, MouseButton,
     Pixels, PlatformInput, PlatformInputHandler, PlatformWindow as _, Point, ScrollDelta,
-    ScrollSource, UTF16Selection, Window, WindowBounds, point, px,
+    ScrollSource, UTF16Selection, Window, WindowBounds, point, px, size,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -1467,7 +1467,7 @@ fn ime_cancellation_only_removes_marked_text() -> anyhow::Result<()> {
                         }
                         text.map(|text| text.encode_utf16().collect())
                     },
-                    || None,
+                    || (Vec::new(), 0),
                 );
                 if repeat_cancel {
                     inner.handle_msg(hwnd, WM_IME_COMPOSITION, WPARAM(0), LPARAM(0));
@@ -1503,6 +1503,69 @@ fn ime_cancellation_only_removes_marked_text() -> anyhow::Result<()> {
     assert_eq!(committed.1, ["kana新DE", "kana新ЖDE"]);
     assert_eq!(combined.0, Some(0));
     assert_eq!(combined.1, ["新ABCDE", "新ЖABCDE"]);
+    Ok(())
+}
+
+#[test]
+fn the_clause_that_an_input_method_converts_is_selected() -> anyhow::Result<()> {
+    use windows::Win32::UI::Input::Ime::{
+        ATTR_CONVERTED, ATTR_INPUT, ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, GCS_COMPATTR,
+        GCS_COMPSTR, GCS_CURSORPOS,
+    };
+
+    const TYPED: u8 = ATTR_INPUT as u8;
+    const DONE: u8 = ATTR_CONVERTED as u8;
+    const TARGET: u8 = ATTR_TARGET_CONVERTED as u8;
+    const TYPED_TARGET: u8 = ATTR_TARGET_NOTCONVERTED as u8;
+    let cases = [
+        (vec![DONE, DONE, TARGET, TARGET, DONE], 5, 2..4),
+        (vec![DONE, DONE, TYPED, TYPED_TARGET], 3, 3..4),
+        (vec![TARGET, DONE, TARGET], 0, 0..1),
+        // The caret, next to typed text.
+        (vec![TYPED; 3], 1, 1..1),
+        (vec![DONE, TYPED], 1, 1..1),
+        (vec![TYPED, DONE], 1, 1..1),
+        // The end, where the caret is not next to typed text or everything is marked.
+        (vec![DONE; 3], 1, 3..3),
+        (vec![TARGET; 3], 0, 3..3),
+    ];
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let selections = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            cases.map(|(attributes, cursor, expected)| {
+                let field = TextInput {
+                    send: mpsc::unbounded().0,
+                    text: "ab".encode_utf16().collect(),
+                    selected: 2..2,
+                    marked: None,
+                };
+                inner
+                    .state
+                    .input_handler
+                    .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                inner.handle_ime_composition_inner(
+                    LPARAM((GCS_COMPSTR.0 | GCS_COMPATTR.0 | GCS_CURSORPOS.0) as isize),
+                    |_| Some(vec!['か' as u16; attributes.len()]),
+                    || (attributes.clone(), cursor),
+                );
+                let selection = inner.with_input_handler(|field| field.selected_text_range(true));
+                let selection = selection.flatten().unwrap().range;
+                // `TextInput` is 10 pixels wide per letter.
+                let list = inner.retrieve_caret_rect().unwrap().left as f32;
+                let list = (list / inner.state.scale_factor.get() / 10.).round() as usize;
+                (selection.start - 2..selection.end - 2, list - 2, expected)
+            })
+        },
+    )?;
+    for (selection, list, expected) in selections {
+        assert_eq!(list, expected.start);
+        assert_eq!(selection, expected);
+    }
     Ok(())
 }
 
@@ -1558,24 +1621,29 @@ impl InputHandler for TextInput {
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        _: Option<Range<usize>>,
+        selected: Option<Range<usize>>,
         window: &mut Window,
         cx: &mut App,
     ) {
         self.replace_text_in_range(range, text, window, cx);
         let end = self.selected.end;
-        self.marked = (!text.is_empty()).then(|| end - text.encode_utf16().count()..end);
+        let start = end - text.encode_utf16().count();
+        self.marked = (!text.is_empty()).then_some(start..end);
+        if let Some(selected) = selected {
+            self.selected = start + selected.start..start + selected.end;
+        }
     }
     fn unmark_text(&mut self, _: &mut Window, _: &mut App) {
         self.marked = None;
     }
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
+        range: Range<usize>,
         _: &mut Window,
         _: &mut App,
     ) -> Option<Bounds<Pixels>> {
-        None
+        let origin = point(px(10. * range.start as f32), px(0.));
+        Some(Bounds::new(origin, size(px(1.), px(20.))))
     }
     fn character_index_for_point(
         &mut self,

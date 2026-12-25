@@ -58,6 +58,7 @@ if [[ "$1" == x11 ]]; then
     unset GPUI_TEST_WINDOW_MANAGER
     run_tests
     cargo test "${backend[@]}" x11_initial_window_position_hints -- --ignored
+    XCURSOR_PATH=/nonexistent cargo test "${backend[@]}" x11_has_cursors_without_a_theme -- --ignored
     # Openbox runs its startup command after it takes over the display.
     openbox --sm-disable --startup "touch '$XDG_RUNTIME_DIR/openbox-ready'" &
     wm_pid=$!

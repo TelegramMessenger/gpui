@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{ops::Range, rc::Rc};
 
 use gpui_util::{ResultExt, collections::FxHashMap};
 use windows::{
@@ -931,7 +931,7 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn retrieve_caret_rect(&self) -> Option<RECT> {
+    pub(super) fn retrieve_caret_rect(&self) -> Option<RECT> {
         self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
             let bounds = input_handler.ime_candidate_bounds()?;
             Some(ime_caret_rect(bounds, scale_factor))
@@ -1044,8 +1044,8 @@ impl WindowsWindowInner {
             lparam,
             |kind| parse_ime_composition_string(*ctx, kind),
             || {
-                let pos = retrieve_composition_cursor_position(*ctx);
-                should_use_ime_cursor_position(*ctx, pos).then_some(pos)
+                let attributes = read_ime_composition(*ctx, GCS_COMPATTR).unwrap_or_default();
+                (attributes, retrieve_composition_cursor_position(*ctx))
             },
         )
     }
@@ -1054,7 +1054,7 @@ impl WindowsWindowInner {
         &self,
         lparam: LPARAM,
         read_string: impl Fn(IME_COMPOSITION_STRING) -> Option<Vec<u16>>,
-        read_cursor: impl FnOnce() -> Option<usize>,
+        read_attributes_and_cursor: impl FnOnce() -> (Vec<u8>, usize),
     ) -> Option<isize> {
         let lparam = lparam.0 as u32;
         if lparam == 0 {
@@ -1079,17 +1079,17 @@ impl WindowsWindowInner {
             if lparam & GCS_COMPSTR.0 > 0 {
                 let comp_string = read_string(GCS_COMPSTR)?;
                 self.state.ime_composing.set(!comp_string.is_empty());
-                let caret_pos =
+                let selection =
                     (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
-                        let pos = read_cursor().unwrap_or(comp_string.len());
-                        pos..pos
+                        let (attributes, cursor) = read_attributes_and_cursor();
+                        composition_selection(&attributes, cursor, comp_string.len())
                     });
                 self.with_input_handler(|input_handler| {
                     if !comp_string.is_empty() || input_handler.marked_text_range().is_some() {
                         input_handler.replace_and_mark_text_in_range(
                             None,
                             &String::from_utf16_lossy(&comp_string),
-                            caret_pos,
+                            selection,
                         );
                     }
                 })?;
@@ -2364,19 +2364,27 @@ fn retrieve_composition_cursor_position(ctx: HIMC) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
-    let Some(attrs) = read_ime_composition(ctx, GCS_COMPATTR) else {
-        return false;
+/// What to select in a composition of `length` UTF-16 units: the clause that the input method is
+/// converting, or else the caret.
+fn composition_selection(attributes: &[u8], cursor: usize, length: usize) -> Range<usize> {
+    let is_target = |attribute: &u8| {
+        [ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED].contains(&u32::from(*attribute))
     };
+    if let Some(start) = attributes.iter().position(is_target) {
+        let clause = attributes[start..].iter().take_while(|a| is_target(a));
+        let end = (start + clause.count()).min(length);
+        // If the whole text is marked, there is no other clause to tell it from.
+        if start < end && end - start < length {
+            return start..end;
+        }
+    }
 
     // Keep the cursor adjacent to the inserted text by only using the suggested position
     // if it's adjacent to unconverted text.
-    let at_cursor_is_input = cursor_pos < attrs.len() && attrs[cursor_pos] == (ATTR_INPUT as u8);
-    let before_cursor_is_input = cursor_pos > 0
-        && (cursor_pos - 1) < attrs.len()
-        && attrs[cursor_pos - 1] == (ATTR_INPUT as u8);
-
-    at_cursor_is_input || before_cursor_is_input
+    let is_input = |index: usize| attributes.get(index) == Some(&(ATTR_INPUT as u8));
+    let is_next_to_input = is_input(cursor) || cursor > 0 && is_input(cursor - 1);
+    let caret = if is_next_to_input { cursor } else { length };
+    caret..caret
 }
 
 fn hidden_titlebar_getobject_result(hide_title_bar: bool, lparam: LPARAM) -> Option<isize> {
