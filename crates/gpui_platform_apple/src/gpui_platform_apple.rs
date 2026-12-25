@@ -9,6 +9,8 @@ pub mod process_info;
 #[cfg(feature = "font-kit")]
 mod open_type;
 #[cfg(feature = "font-kit")]
+mod shaped_words;
+#[cfg(feature = "font-kit")]
 mod text_system;
 
 use objc2::MainThreadMarker;
