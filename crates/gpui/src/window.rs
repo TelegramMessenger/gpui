@@ -8143,14 +8143,12 @@ impl Window {
         id
     }
 
-    /// Like [`Self::request_keyed_measure`], with default layout style (`Style::default()`),
-    /// a classified reuse check, and a fast hash of `K` for O(1) lookup when unnamed elements
-    /// shift or scroll within a layout scope.
-    pub(crate) fn request_default_hashed_measure<K, F>(
+    /// Like [`Self::request_keyed_measure`], with default layout style (`Style::default()`)
+    /// and a classified reuse check.
+    pub(crate) fn request_default_measure<K, F>(
         &mut self,
         key: K,
         reuse: fn(&mut K, &mut K) -> crate::taffy::MeasureReuse,
-        hash_key: fn(&K) -> u64,
         measure: F,
     ) -> LayoutId
     where
@@ -8175,13 +8173,12 @@ impl Window {
             .mix_depth(self.rendered_frame.records.depth());
         let layout_engine = self.layout_engine.as_mut().unwrap();
         let scopes_before = layout_engine.requested_scope_count();
-        let id = layout_engine.request_default_hashed_measure(
+        let id = layout_engine.request_default_measure(
             scope,
             rem_size,
             scale_factor,
             key,
             reuse,
-            hash_key,
             measure,
         );
         if layout_engine.requested_scope_count() > scopes_before {
