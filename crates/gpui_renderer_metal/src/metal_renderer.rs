@@ -603,6 +603,20 @@ impl MetalRenderer {
         }
     }
 
+    /// Frees the drawables that aren't on screen, and the depth textures. The layer keeps showing
+    /// its last frame, and the next one makes new buffers of the same size.
+    pub fn release_buffers(&mut self) {
+        self.depth_textures.clear();
+        // A new drawable can have the address of an old one, but not its contents.
+        self.drawable_damage.clear();
+        if let Some(layer) = &self.layer {
+            // Core Animation frees the drawables of a size as soon as the layer has another one.
+            let size = layer.drawableSize();
+            layer.setDrawableSize(CGSize::new(1., 1.));
+            layer.setDrawableSize(size);
+        }
+    }
+
     pub fn update_transparency(&mut self, transparent: bool) {
         if self.opaque == !transparent {
             return;
@@ -4979,6 +4993,51 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             renderer.group_target_scratch_bytes(),
             u64::from(frame[0].1) * u64::from(frame[0].2) * 4
         );
+        Ok(())
+    }
+
+    #[test]
+    fn released_drawables_are_freed_and_the_next_frame_is_whole() -> Result<()> {
+        use objc2::rc::{Weak, autoreleasepool};
+        type Texture = ProtocolObject<dyn MTLTexture>;
+
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        let size = group_device_size(64, 48);
+        renderer.update_drawable_size(size);
+        let layer = renderer.layer().context("missing layer")?.retain();
+        let acquire = || layer.nextDrawable().context("missing drawable");
+        // Only weak references stay, so the layer decides how long the textures live.
+        let textures = autoreleasepool(|_| -> Result<Vec<Weak<Texture>>> {
+            let drawables = [acquire()?, acquire()?];
+            Ok(drawables
+                .iter()
+                .map(|drawable| Weak::from_retained(&drawable.texture()))
+                .collect())
+        })?;
+        let alive = || {
+            autoreleasepool(|_| {
+                let textures = textures.iter();
+                textures.filter(|texture| texture.load().is_some()).count()
+            })
+        };
+        assert_eq!(alive(), 2);
+
+        let part = Bounds::new(gpui::point(3.into(), 3.into()), group_device_size(5, 5));
+        assert_eq!(renderer.take_drawable_damage(1, size, Some(part)), None);
+        assert_eq!(
+            renderer.take_drawable_damage(1, size, Some(part)),
+            Some(part)
+        );
+        renderer.release_buffers();
+        assert_eq!(alive(), 0);
+        assert!(renderer.depth_textures.is_empty());
+        assert_eq!(
+            renderer.take_drawable_damage(1, size, Some(part)),
+            None,
+            "a new drawable has to be drawn whole"
+        );
+        let texture = acquire()?.texture();
+        assert_eq!((texture.width(), texture.height()), (64, 48));
         Ok(())
     }
 

@@ -15,7 +15,7 @@ use gpui::{
     KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
+    RequestFrameOptions, SharedString, Size, SystemWindowTab, Task, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams, WindowVisibility, point,
     px, size,
 };
@@ -676,6 +676,30 @@ enum FrameSource {
     DisplayLink(Option<WindowFrameSource>),
 }
 
+/// How long a window that nobody sees keeps the buffers for its next frames. Occlusion changes
+/// briefly in Mission Control and between spaces, and new buffers cost time.
+const HIDDEN_WINDOW_KEEPS_BUFFERS: Duration = Duration::from_secs(30);
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static TEST_BUFFER_DELAY: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Replaces the 30 seconds that a hidden window keeps its buffers.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn set_hidden_window_keeps_buffers(delay: Option<Duration>) {
+    TEST_BUFFER_DELAY.set(delay);
+}
+
+fn hidden_window_keeps_buffers() -> Duration {
+    #[cfg(feature = "test-support")]
+    if let Some(delay) = TEST_BUFFER_DELAY.get() {
+        return delay;
+    }
+    HIDDEN_WINDOW_KEEPS_BUFFERS
+}
+
 struct MacWindowState {
     handle: AnyWindowHandle,
     foreground_executor: ForegroundExecutor,
@@ -688,6 +712,8 @@ struct MacWindowState {
     frame_source: FrameSource,
     renderer: renderer::Renderer,
     drawable: DrawableRequest,
+    /// Set while the window is hidden. Gives back its buffers some time after its last frame.
+    buffer_release: Option<Task<()>>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -1253,6 +1279,7 @@ impl MacWindow {
                     frame_source,
                     renderer,
                     drawable: DrawableRequest::default(),
+                    buffer_release: None,
                     request_frame_callback: None,
                     event_callback: None,
                     activate_callback: None,
@@ -1306,6 +1333,8 @@ impl MacWindow {
                 })
             });
             let mut window = Self(state, marker, view_link);
+            // Nobody sees the window until it is shown, which can be much later.
+            release_buffers_later(&window.0, &mut window.0.lock());
 
             (*native_window)
                 .class()
@@ -1586,6 +1615,7 @@ impl Drop for MacWindow {
         // renderer's command queue are actually released with the window.
         drop(this.accesskit_adapter.take());
         this.drawable.discard();
+        this.buffer_release = None;
         this.renderer.destroy();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
@@ -2467,6 +2497,9 @@ impl PlatformWindow for MacWindow {
 
     fn draw(&self, scene: &gpui::Scene) -> gpui::DrawOutcome {
         let mut this = self.0.lock();
+        if this.buffer_release.is_some() {
+            release_buffers_later(&self.0, &mut this);
+        }
         let acquired = if let Some(view_link) = &self.2 {
             let result = this.drawable.for_draw(
                 &this.renderer,
@@ -3761,15 +3794,33 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
             rebuild_view_display_link(&frames, native_view);
             lock = window_state.lock();
         }
+        lock.buffer_release = None;
         lock.move_traffic_light();
         lock.start_display_link();
     } else {
         lock.stop_display_link();
+        release_buffers_later(&window_state, &mut lock);
     }
     drop(lock);
     // The only visibility source: AppKit posts this for covering, minimizing,
     // hiding, Space switches, and display sleep alike.
     report_visibility(&window_state);
+}
+
+fn release_buffers_later(window_state: &Rc<Mutex<MacWindowState>>, state: &mut MacWindowState) {
+    let window_state = Rc::downgrade(window_state);
+    let executor = &state.foreground_executor;
+    let delay = executor
+        .background_executor()
+        .timer(hidden_window_keeps_buffers());
+    state.buffer_release = Some(executor.spawn(async move {
+        delay.await;
+        if let Some(window_state) = window_state.upgrade() {
+            let mut state = window_state.lock();
+            state.drawable.discard();
+            state.renderer.release_buffers();
+        }
+    }));
 }
 
 /// Replaces the view's `CADisplayLink` when its window becomes visible.

@@ -838,3 +838,94 @@ async fn display_link_rebuild_handles_reentrant_state_changes(cx: &mut AsyncApp)
         "discarded link created during invalidation must not be unpaused"
     );
 }
+
+#[cfg(feature = "test-support")]
+#[test]
+async fn a_hidden_window_gives_back_its_buffers(cx: &mut AsyncApp) {
+    use gpui_platform_macos::set_hidden_window_keeps_buffers;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::NSSize;
+    use std::time::Duration;
+
+    let handle = open_window(false, cx).await;
+    let view = handle
+        .update(cx, |_, window, _| native_view(window))
+        .unwrap();
+    let native = view.window().unwrap();
+    let layer = view.layer().unwrap();
+    // SAFETY: The layer of a GPUI view is a CAMetalLayer, and these only read its properties.
+    let drawable_size = || -> NSSize { unsafe { msg_send![&*layer, drawableSize] } };
+    // SAFETY: As above. The device is alive for as long as the layer.
+    let allocated = || -> usize {
+        unsafe {
+            let device: *mut AnyObject = msg_send![&*layer, device];
+            msg_send![device, currentAllocatedSize]
+        }
+    };
+    // SAFETY: As above.
+    let contents = || unsafe { layer.contents() }.map(|contents| Retained::as_ptr(&contents));
+    let draw = |cx: &mut AsyncApp| {
+        let (send, drawn) = futures::channel::oneshot::channel();
+        handle
+            .update(cx, |_, window, _| {
+                window.refresh();
+                window.on_next_frame(move |window, _| {
+                    window.refresh();
+                    window.on_next_frame(move |_, _| {
+                        let _ = send.send(());
+                    });
+                });
+            })
+            .unwrap();
+        drawn
+    };
+    let pause = |cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(300));
+
+    // A corner that windows of other apps leave free more often.
+    native.setFrameOrigin(objc2_foundation::NSPoint::ZERO);
+    set_hidden_window_keeps_buffers(Some(Duration::from_secs(2)));
+    for _ in 0..2 {
+        native.orderBack(None);
+        wait_for_visibility(handle, WindowVisibility::Visible, cx).await;
+        for _ in 0..3 {
+            draw(cx).await.unwrap();
+        }
+        let size = drawable_size();
+        let one = size.width as usize * size.height as usize * 4;
+        let (shown, picture) = (allocated(), contents());
+        assert!(picture.is_some());
+
+        // The window comes back before the time is over.
+        native.orderOut(None);
+        wait_for_visibility(handle, WindowVisibility::Hidden, cx).await;
+        native.orderBack(None);
+        wait_for_visibility(handle, WindowVisibility::Visible, cx).await;
+        cx.background_executor()
+            .timer(Duration::from_millis(2300))
+            .await;
+        assert!(allocated() + one > shown, "a visible window lost buffers");
+
+        native.orderOut(None);
+        wait_for_visibility(handle, WindowVisibility::Hidden, cx).await;
+        pause(cx).await;
+        assert!(allocated() + one > shown, "the window was only just hidden");
+        cx.background_executor()
+            .timer(Duration::from_millis(2300))
+            .await;
+        assert!(allocated() + one <= shown, "{} of {shown}", allocated());
+        assert_eq!(drawable_size(), size);
+        assert_eq!(contents(), picture);
+    }
+    // Closing the window drops a timer that is still running.
+    native.orderBack(None);
+    wait_for_visibility(handle, WindowVisibility::Visible, cx).await;
+    native.orderOut(None);
+    wait_for_visibility(handle, WindowVisibility::Hidden, cx).await;
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(2300))
+        .await;
+    set_hidden_window_keeps_buffers(None);
+}
