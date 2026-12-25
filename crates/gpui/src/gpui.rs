@@ -326,10 +326,11 @@ pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 pub use scene::ChangingScene;
 pub use scene::{
     BorderStyle, CompositeCounters, CompositeGroup, CompositePath, ContentMask, CornerCurve,
-    CustomPass, Damage, DamageRegion, DrawOrder, FrameDamage, FrameTarget, HitboxId,
-    MAX_DAMAGE_REGIONS, MonochromeSprite, NativeViewId, PaddedBool32, PaintCustom, PaintNativeView,
-    PaintSurface, PaintedFrame, PaintedPath, PathPaint, PolychromeSprite, Primitive,
-    PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
+    CustomPass, Damage, DamageRegion, DrawOrder, FrameDamage, FrameTarget, GroupTarget,
+    GroupTargetFrame, GroupTargetPool, HitboxId, MAX_DAMAGE_REGIONS, MonochromeSprite,
+    NativeViewId, PaddedBool32, PaintCustom, PaintNativeView, PaintSurface, PaintedFrame,
+    PaintedPath, PathPaint, PolychromeSprite, Primitive, PrimitiveBatch, Quad, Scene, Shadow,
+    SpriteAnimationId, SubpixelSprite, Underline, group_target_extent, quad_depth,
     quad_depth_scale,
 };
 #[cfg(any(test, feature = "test-support"))]

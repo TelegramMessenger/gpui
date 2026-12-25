@@ -104,6 +104,7 @@ impl WgpuHeadlessRenderer {
     pub fn group_target_frame(&self) -> Vec<(u64, u32, u32)> {
         self.core
             .group_targets
+            .pool
             .last_frame()
             .iter()
             .map(|target| (target.id, target.width, target.height))
@@ -112,12 +113,12 @@ impl WgpuHeadlessRenderer {
 
     #[cfg(test)]
     pub fn group_target_scratch_bytes(&self) -> u64 {
-        self.core.group_targets.last_frame_bytes()
+        self.core.group_targets.pool.last_frame_bytes()
     }
 
     #[cfg(test)]
     pub fn hold_group_target_retirement(&mut self) {
-        self.core.group_targets.hold_retirement();
+        self.core.group_targets.pool.hold_retirement();
     }
 
     #[cfg(test)]
@@ -156,7 +157,7 @@ impl WgpuHeadlessRenderer {
 
     #[cfg(test)]
     pub fn cached_group_target_count(&self) -> usize {
-        self.core.group_targets.cached_target_count()
+        self.core.group_targets.pool.cached_target_count()
     }
 
     #[cfg(test)]

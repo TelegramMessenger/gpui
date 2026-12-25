@@ -6,6 +6,7 @@ mod bounds_tree;
 mod changing_scene;
 mod composite;
 mod damage;
+mod group_targets;
 mod painted_frame;
 
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -15,6 +16,7 @@ pub use composite::{CompositeCounters, CompositeGroup, CompositePath};
 #[cfg(any(test, feature = "test-support"))]
 pub use composite::{CompositeImage, max_channel_delta};
 pub use damage::{Damage, DamageRegion, FrameDamage, FrameTarget, MAX_DAMAGE_REGIONS};
+pub use group_targets::{GroupTarget, GroupTargetFrame, GroupTargetPool, group_target_extent};
 pub use painted_frame::PaintedFrame;
 
 use bounds_tree::{BoundsTree, TargetReadIndex};

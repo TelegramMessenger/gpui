@@ -2497,7 +2497,7 @@ impl WgpuRendererCore {
             mostly_changed: false,
             target_format,
             max_texture_size,
-            group_targets: GroupTargetPool::new(),
+            group_targets: GroupTargetPool::default(),
             path_scratch: PathScratch::default(),
             instance_scratch: InstanceScratch::default(),
         }
@@ -2697,12 +2697,12 @@ impl WgpuRendererCore {
             });
         match recorded {
             Ok(submission) => {
-                self.group_targets.note_submission(submission);
-                self.group_targets.retire_submitted(&self.resources.queue);
+                self.group_targets
+                    .retire_submitted(&self.resources.queue, submission);
                 Ok(())
             }
             Err(error) => {
-                self.group_targets.release_unsubmitted();
+                self.group_targets.pool.release_unsubmitted();
                 Err(error)
             }
         }

@@ -415,7 +415,7 @@ impl MetalRenderer {
             last_drawable_size: None,
             #[cfg(any(test, feature = "headless-renderer"))]
             headless_render_target: None,
-            group_targets: GroupTargetPool::new(),
+            group_targets: GroupTargetPool::default(),
         })
     }
 }
@@ -895,13 +895,8 @@ impl MetalRenderer {
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         damage: Option<Bounds<DevicePixels>>,
     ) -> Result<()> {
-        if let Err(error) = self
-            .group_targets
-            .prepare(&self.device, scene.composite_groups())
-        {
-            self.group_targets.release_unsubmitted();
-            return Err(error);
-        }
+        self.group_targets
+            .prepare(&self.device, scene.composite_groups())?;
         let encoded = self.encode_prepared_scene_damaged(
             scene,
             texture,
@@ -915,7 +910,7 @@ impl MetalRenderer {
                 Ok(())
             }
             Err(error) => {
-                self.group_targets.release_unsubmitted();
+                self.group_targets.pool.release_unsubmitted();
                 Err(error)
             }
         }
@@ -2825,6 +2820,7 @@ impl MetalHeadlessRenderer {
     pub fn group_target_frame(&self) -> Vec<(u64, u32, u32)> {
         self.renderer
             .group_targets
+            .pool
             .last_frame()
             .iter()
             .map(|target| (target.id, target.width, target.height))
@@ -2832,11 +2828,11 @@ impl MetalHeadlessRenderer {
     }
 
     pub fn group_target_scratch_bytes(&self) -> u64 {
-        self.renderer.group_targets.last_frame_bytes()
+        self.renderer.group_targets.pool.last_frame_bytes()
     }
 
     pub fn hold_group_target_retirement(&mut self) {
-        self.renderer.group_targets.hold_retirement();
+        self.renderer.group_targets.pool.hold_retirement();
     }
 
     pub fn retire_group_targets(&mut self) {
@@ -5115,7 +5111,7 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         let group = recorded_group_scene(0., 0., 32., 24.);
         renderer.render_scene_to_image(&group, target)?;
         renderer.group_targets.reclaim(true);
-        assert!(renderer.group_targets.has_free());
+        assert!(renderer.group_targets.pool.free_len() > 0);
         assert!(renderer.effects.pooled().0 > 0);
         assert!(renderer.path_scratch.paints.capacity() > 0);
         assert!(!renderer.depth_textures.is_empty());
@@ -5126,7 +5122,7 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         assert_eq!(renderer.path_scratch.curves.capacity(), 0);
         assert_eq!(renderer.path_scratch.tiles.capacity(), 0);
         assert!(renderer.custom.blur_targets.is_empty());
-        assert!(!renderer.group_targets.has_free());
+        assert_eq!(renderer.group_targets.pool.free_len(), 0);
         assert_eq!(renderer.effects.pooled(), (0, 0));
 
         let after = renderer.render_scene_to_image(&scene, target)?;
