@@ -21,6 +21,7 @@ use gpui::{
 use gpui_util::collections::{FxHashMap, FxHasher};
 use parking_lot::RwLock;
 use smallvec::SmallVec;
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
 use crate::text_system::{
@@ -29,7 +30,14 @@ use crate::text_system::{
 };
 
 /// Maximum total UTF-8 bytes of word text kept in one generation of [`ShapedWordCache`].
+///
+/// Each glyph takes 16 bytes in [`ShapedWordGlyph`], and with per-word metadata and map overhead
+/// (~24 bytes per glyph/character overall), a full generation holds about 0.8 MB (about 1.6 MB
+/// across both generations).
 pub(crate) const MAX_SHAPED_WORD_TEXT: usize = 32 * 1024;
+
+/// Floating-point tolerance when comparing cached glyph coordinates and word boundary metrics.
+const METRIC_TOLERANCE: f64 = 1e-6;
 
 /// Maximum byte length of a single cached word. Longer tokens are still shaped via Core Text.
 const MAX_CACHED_WORD_BYTES: usize = 128;
@@ -74,6 +82,7 @@ impl Default for ShapedWordCache {
 }
 
 struct ShapedWordCacheState {
+    font_support: FxHashMap<FontId, FontWordCacheSupport>,
     space_metrics: FxHashMap<(FontId, u32), SpaceMetricsEntry>,
     /// Fixed-size direct-mapped fingerprint table tracking words seen once so unique tokens
     /// never allocate cache entries.
@@ -85,6 +94,7 @@ struct ShapedWordCacheState {
 impl Default for ShapedWordCacheState {
     fn default() -> Self {
         Self {
+            font_support: FxHashMap::default(),
             space_metrics: FxHashMap::default(),
             seen: Box::new([0; SEEN_FILTER_SLOTS]),
             current: WordGeneration::default(),
@@ -106,6 +116,29 @@ struct FontWordCache {
     words: FxHashMap<Box<str>, Option<ShapedWord>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FontWordCacheSupport {
+    /// Words shape independently across spaces; glyphs do not depend on adjacent spaces.
+    Full,
+    /// No lookup reaches across a space or alters the space glyph, but a contextual lookup checks
+    /// for an immediately adjacent space. Cached words must match their exact
+    /// `(has_left_space, has_right_space)` boundary context.
+    BoundarySensitive,
+    /// The font has lookups that can reach across a space or alter the space glyph itself.
+    Unsupported,
+}
+
+impl FontWordCacheSupport {
+    #[inline]
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unsupported, _) | (_, Self::Unsupported) => Self::Unsupported,
+            (Self::BoundarySensitive, _) | (_, Self::BoundarySensitive) => Self::BoundarySensitive,
+            (Self::Full, Self::Full) => Self::Full,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SpaceMetricsEntry {
     Supported(SpaceMetrics),
@@ -118,6 +151,7 @@ struct SpaceMetrics {
     space_width: f64,
     multi_space_step: f64,
     space_y: f32,
+    boundary_context_sensitive: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -137,11 +171,33 @@ struct ShapedWord {
     width_before_space: f64,
     /// Advance from word start to end of line (`f64::NAN` if not yet observed).
     width_end: f64,
+    /// Bitmask of observed `(has_left_space, has_right_space)` contexts.
+    observed_contexts: u8,
+}
+
+#[inline]
+fn context_bit(has_left_space: bool, has_right_space: bool) -> u8 {
+    1u8 << ((u8::from(has_left_space) << 1) | u8::from(has_right_space))
+}
+
+#[inline]
+fn metric_compatible(a: f64, b: f64) -> bool {
+    a.is_nan() || b.is_nan() || (a - b).abs() <= METRIC_TOLERANCE
 }
 
 impl ShapedWord {
     #[inline]
-    fn matches_context(&self, has_left_space: bool, has_right_space: bool) -> bool {
+    fn matches_context(
+        &self,
+        has_left_space: bool,
+        has_right_space: bool,
+        boundary_context_sensitive: bool,
+    ) -> bool {
+        if boundary_context_sensitive
+            && (self.observed_contexts & context_bit(has_left_space, has_right_space)) == 0
+        {
+            return false;
+        }
         (!has_left_space || !self.left_space_kern.is_nan())
             && if has_right_space {
                 !self.width_before_space.is_nan()
@@ -151,16 +207,27 @@ impl ShapedWord {
     }
 
     /// Merges newly observed boundary metrics into an existing entry. Returns `false` if the
-    /// internal glyph sequence differs (for example, a font with word-boundary contextual forms),
-    /// signaling that this word should be marked uncacheable.
+    /// internal glyph sequence or any already-observed boundary metric differs (for example, a
+    /// font with context-dependent forms or spacing), signaling that this word should be marked
+    /// uncacheable.
     fn merge_from(&mut self, other: &Self) -> bool {
         if self.glyphs.len() != other.glyphs.len() {
             return false;
         }
         for (a, b) in self.glyphs.iter().zip(other.glyphs.iter()) {
-            if a.id != b.id || a.index != b.index || a.y != b.y || (a.x - b.x).abs() > 1e-6 {
+            if a.id != b.id
+                || a.index != b.index
+                || a.y != b.y
+                || (a.x - b.x).abs() > METRIC_TOLERANCE
+            {
                 return false;
             }
+        }
+        if !metric_compatible(self.left_space_kern, other.left_space_kern)
+            || !metric_compatible(self.width_before_space, other.width_before_space)
+            || !metric_compatible(self.width_end, other.width_end)
+        {
+            return false;
         }
         if self.left_space_kern.is_nan() && !other.left_space_kern.is_nan() {
             self.left_space_kern = other.left_space_kern;
@@ -171,6 +238,7 @@ impl ShapedWord {
         if self.width_end.is_nan() && !other.width_end.is_nan() {
             self.width_end = other.width_end;
         }
+        self.observed_contexts |= other.observed_contexts;
         true
     }
 }
@@ -183,32 +251,77 @@ struct WordSpan {
     has_right_space: bool,
 }
 
-/// Whether `character` is a standalone left-to-right character eligible for word-level caching:
-/// printable ASCII, Latin/Greek/Cyrillic letters without combining marks, and common punctuation
-/// without bidi controls or joiners.
-#[inline]
-pub(crate) fn is_plain_ltr_char(character: char) -> bool {
-    matches!(
-        character,
-        ' '..='~'
-            | '\u{00A0}'..='\u{00AC}'
-            | '\u{00AE}'..='\u{02FF}'
-            | '\u{0370}'..='\u{0482}'
-            | '\u{048A}'..='\u{052F}'
-            | '\u{2010}'..='\u{2027}'
-            | '\u{2030}'..='\u{205E}'
-            | '\u{20AC}'
-            | '\u{2116}'
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlainLtrScript {
+    Common,
+    Latin,
+    Greek,
+    Coptic,
+    Cyrillic,
 }
 
 #[inline]
+fn plain_ltr_char_script(character: char) -> Option<PlainLtrScript> {
+    match character {
+        'A'..='Z'
+        | 'a'..='z'
+        | '\u{00AA}'
+        | '\u{00BA}'
+        | '\u{00C0}'..='\u{00D6}'
+        | '\u{00D8}'..='\u{00F6}'
+        | '\u{00F8}'..='\u{02B8}'
+        | '\u{02E0}'..='\u{02E4}' => Some(PlainLtrScript::Latin),
+        ' '..='~'
+        | '\u{00A0}'..='\u{00AC}'
+        | '\u{00AE}'..='\u{00BF}'
+        | '\u{00D7}'
+        | '\u{00F7}'
+        | '\u{02B9}'..='\u{02DF}'
+        | '\u{02E5}'..='\u{02FF}'
+        | '\u{2010}'..='\u{2027}'
+        | '\u{2030}'..='\u{205E}'
+        | '\u{20AC}'
+        | '\u{2116}' => Some(PlainLtrScript::Common),
+        '\u{0370}'..='\u{03E1}' | '\u{03F0}'..='\u{03FF}' => Some(PlainLtrScript::Greek),
+        '\u{03E2}'..='\u{03EF}' => Some(PlainLtrScript::Coptic),
+        '\u{0400}'..='\u{0482}' | '\u{048A}'..='\u{052F}' => Some(PlainLtrScript::Cyrillic),
+        _ => None,
+    }
+}
+
+/// Whether `character` is a standalone left-to-right character eligible for word-level caching:
+/// printable ASCII, Latin/Greek/Cyrillic letters without combining marks, and common punctuation
+/// without bidi controls or joiners.
+#[cfg(test)]
+#[inline]
+pub(crate) fn is_plain_ltr_char(character: char) -> bool {
+    plain_ltr_char_script(character).is_some()
+}
+
+/// Returns whether `text` is plain single-script LTR text eligible for word-level caching.
+///
+/// Core Text assigns a space the script of the surrounding text and only applies OpenType kerning
+/// within a single script, so mixing letters from multiple scripts (e.g. Latin and Greek) on one
+/// line can change space widths around the same word depending on what precedes it.
+#[inline]
 fn is_plain_ltr_text(text: &str, text_is_ascii: bool) -> bool {
     if text_is_ascii {
-        text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
-    } else {
-        text.chars().all(is_plain_ltr_char)
+        return text.bytes().all(|byte| (b' '..=b'~').contains(&byte));
     }
+    let mut line_script = PlainLtrScript::Common;
+    for character in text.chars() {
+        let Some(script) = plain_ltr_char_script(character) else {
+            return false;
+        };
+        if script != PlainLtrScript::Common {
+            if line_script == PlainLtrScript::Common {
+                line_script = script;
+            } else if line_script != script {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[inline]
@@ -379,7 +492,7 @@ impl ShapedWordCache {
             return WordLayoutOutcome::Skipped;
         }
 
-        let (max_ascent, max_descent, base_font) = {
+        let (max_ascent, max_descent, base_font, has_custom_features) = {
             let state = state.read();
             let mut max_ascent = 0.0f32;
             let mut max_descent = 0.0f32;
@@ -389,8 +502,13 @@ impl ShapedWordCache {
                 max_ascent = max_ascent.max(metrics.ascent * font_scale);
                 max_descent = max_descent.max(-metrics.descent * font_scale);
             }
-            let base_font = state.fonts[font_id.0].font.native_font();
-            (max_ascent, max_descent, base_font)
+            let loaded = &state.fonts[font_id.0];
+            (
+                max_ascent,
+                max_descent,
+                loaded.font.native_font(),
+                loaded.has_custom_features,
+            )
         };
 
         let font_key = (font_id, f32::from(font_size).to_bits());
@@ -399,10 +517,8 @@ impl ShapedWordCache {
         let mut words = SmallVec::<[WordSpan; 32]>::new();
         let bytes = text.as_bytes();
         let mut i = 0;
-        let mut has_spaces = false;
         while i < bytes.len() {
             if bytes[i] == b' ' {
-                has_spaces = true;
                 i += 1;
                 continue;
             }
@@ -419,7 +535,7 @@ impl ShapedWordCache {
         }
 
         // Phase 1: Shared read lookup. Zero Core Text calls and zero write lock on full hits,
-        // and O(1) skip when this `(FontId, font_size)` has no cached words yet.
+        // and O(1) skip when this `(FontId, font_size)` is unsupported or has no cached words yet.
         let cached_space;
         let mut hit_count = 0usize;
         let mut missing_bytes = 0usize;
@@ -429,11 +545,11 @@ impl ShapedWordCache {
         {
             let cache = self.0.read();
             cached_space = cache.space_metrics.get(&font_key).copied();
-            if has_spaces && matches!(cached_space, Some(SpaceMetricsEntry::Unsupported)) {
+            if matches!(cached_space, Some(SpaceMetricsEntry::Unsupported)) {
                 return WordLayoutOutcome::Skipped;
             }
-            if words.is_empty() {
-                if let Some(SpaceMetricsEntry::Supported(space)) = cached_space {
+            if let Some(SpaceMetricsEntry::Supported(space)) = cached_space {
+                if words.is_empty() {
                     return WordLayoutOutcome::LaidOut(assemble_only_spaces(
                         font_id,
                         font_size,
@@ -443,13 +559,10 @@ impl ShapedWordCache {
                         space,
                     ));
                 }
-            } else {
                 let cur_words = cache.current.fonts.get(&font_key).map(|f| &f.words);
                 let prev_words = cache.previous.fonts.get(&font_key).map(|f| &f.words);
-                let space_ready =
-                    !has_spaces || matches!(cached_space, Some(SpaceMetricsEntry::Supported(_)));
 
-                if space_ready && (cur_words.is_some() || prev_words.is_some()) {
+                if cur_words.is_some() || prev_words.is_some() {
                     let mut resolved = SmallVec::<[&ShapedWord; 32]>::new();
                     let mut all_hit = true;
                     let mut total_word_glyphs = 0usize;
@@ -472,8 +585,11 @@ impl ShapedWordCache {
                                 return WordLayoutOutcome::Skipped;
                             }
                             Some((Some(shaped), from_prev))
-                                if shaped
-                                    .matches_context(span.has_left_space, span.has_right_space) =>
+                                if shaped.matches_context(
+                                    span.has_left_space,
+                                    span.has_right_space,
+                                    space.boundary_context_sensitive,
+                                ) =>
                             {
                                 hit_count += 1;
                                 if from_prev {
@@ -493,15 +609,6 @@ impl ShapedWordCache {
                     }
 
                     if all_hit {
-                        let space = match cached_space {
-                            Some(SpaceMetricsEntry::Supported(space)) => space,
-                            _ => SpaceMetrics {
-                                space_glyph: 0,
-                                space_width: 0.0,
-                                multi_space_step: 0.0,
-                                space_y: -0.0,
-                            },
-                        };
                         let space_count = text.len() - total_word_bytes;
                         let layout = assemble_line_from_words(
                             font_id,
@@ -561,6 +668,7 @@ impl ShapedWordCache {
         self.layout_whole_line_and_harvest(
             state,
             font_id,
+            has_custom_features,
             run_index,
             font_key,
             font_size,
@@ -723,7 +831,11 @@ impl ShapedWordCache {
                         .and_then(|m| m.get(word_str))
                         .or_else(|| prev_words.and_then(|m| m.get(word_str)))
                         .and_then(|entry| entry.as_ref())?;
-                    if !cached.matches_context(span.has_left_space, span.has_right_space) {
+                    if !cached.matches_context(
+                        span.has_left_space,
+                        span.has_right_space,
+                        space.boundary_context_sensitive,
+                    ) {
                         return None;
                     }
                     cached
@@ -771,6 +883,7 @@ impl ShapedWordCache {
         &self,
         state: &RwLock<AppleTextSystemState>,
         font_id: FontId,
+        has_custom_features: bool,
         run_index: usize,
         font_key: (FontId, u32),
         font_size: Pixels,
@@ -828,11 +941,17 @@ impl ShapedWordCache {
             len: text.len(),
         };
 
-        // Check 2-hit admission first; only compute `space_metrics` if at least one word with a
-        // neighboring space actually qualifies for caching.
+        // Check 2-hit admission first; only inspect the font's shaping tables and compute
+        // `space_metrics` once at least one word repeats.
         let mut to_harvest = SmallVec::<[usize; 16]>::new();
-        let mut needs_space_metrics = false;
+        let cached_support;
         if let Some(mut cache) = self.0.try_write() {
+            if cached_space.is_none() {
+                cached_space = cache.space_metrics.get(&font_key).copied();
+            }
+            if matches!(cached_space, Some(SpaceMetricsEntry::Unsupported)) {
+                return WordLayoutOutcome::LaidOut(layout);
+            }
             for (word_ix, &span) in words.iter().enumerate() {
                 let word_str = &text[span.start..span.end];
                 if word_str.len() > MAX_CACHED_WORD_BYTES {
@@ -840,22 +959,14 @@ impl ShapedWordCache {
                 }
                 if cache.contains_word(font_key, word_str) || cache.record_seen(font_key, word_str)
                 {
-                    needs_space_metrics |= span.has_left_space || span.has_right_space;
                     to_harvest.push(word_ix);
                 }
             }
             if to_harvest.is_empty() {
                 return WordLayoutOutcome::LaidOut(layout);
             }
-            // If space metrics are already ready (or unneeded), harvest under this same write lock.
-            if !needs_space_metrics || cached_space.is_some() {
-                let space = match cached_space {
-                    Some(SpaceMetricsEntry::Supported(space)) => Some(space),
-                    Some(SpaceMetricsEntry::Unsupported) if needs_space_metrics => {
-                        return WordLayoutOutcome::LaidOut(layout);
-                    }
-                    _ => None,
-                };
+            // If space metrics are already ready, harvest under this same write lock.
+            if let Some(SpaceMetricsEntry::Supported(space)) = cached_space {
                 harvest_selected_words(
                     &mut cache,
                     font_key,
@@ -868,16 +979,41 @@ impl ShapedWordCache {
                 );
                 return WordLayoutOutcome::LaidOut(layout);
             }
+            cached_support = cache.font_support.get(&font_id).copied();
+            if matches!(cached_support, Some(FontWordCacheSupport::Unsupported)) {
+                cache.insert_space_metrics(font_key, SpaceMetricsEntry::Unsupported);
+                return WordLayoutOutcome::LaidOut(layout);
+            }
         } else {
             return WordLayoutOutcome::LaidOut(layout);
         }
 
-        // Compute `space_metrics` outside all locks, then insert metrics + harvested words.
-        let computed = compute_space_metrics(state, font_id, sized_font);
-        cached_space = Some(computed);
+        // Compute per-font shaping support (once per `FontId`) and `space_metrics` (once per
+        // `(FontId, font_size)`) outside all locks, then insert metrics + harvested words.
+        let space_glyph = state.read().fonts[font_id.0]
+            .font
+            .glyph_for_char(' ')
+            .and_then(|gid| CGGlyph::try_from(gid).ok());
+        let support = cached_support.unwrap_or_else(|| {
+            let Some(space_glyph) = space_glyph else {
+                return FontWordCacheSupport::Unsupported;
+            };
+            classify_font_word_cache_support(sized_font, space_glyph, has_custom_features)
+        });
+        let computed = match (support, space_glyph) {
+            (FontWordCacheSupport::Unsupported, _) | (_, None) => SpaceMetricsEntry::Unsupported,
+            (support, Some(space_glyph)) => compute_space_metrics(
+                state,
+                font_id,
+                sized_font,
+                space_glyph,
+                support == FontWordCacheSupport::BoundarySensitive,
+            ),
+        };
         if let Some(mut cache) = self.0.try_write() {
+            cache.font_support.entry(font_id).or_insert(support);
             cache.insert_space_metrics(font_key, computed);
-            if let Some(SpaceMetricsEntry::Supported(space)) = cached_space {
+            if let SpaceMetricsEntry::Supported(space) = computed {
                 harvest_selected_words(
                     &mut cache,
                     font_key,
@@ -886,12 +1022,17 @@ impl ShapedWordCache {
                     &to_harvest,
                     &raw,
                     line_width,
-                    Some(space),
+                    space,
                 );
             }
         }
 
         WordLayoutOutcome::LaidOut(layout)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn font_support(&self, font_id: FontId) -> Option<FontWordCacheSupport> {
+        self.0.read().font_support.get(&font_id).copied()
     }
 
     #[cfg(test)]
@@ -939,7 +1080,7 @@ fn harvest_selected_words(
     to_harvest: &[usize],
     raw: &[RawGlyph],
     line_width: f64,
-    space: Option<SpaceMetrics>,
+    space: SpaceMetrics,
 ) {
     let mut raw_cursor = 0usize;
     for &word_ix in to_harvest {
@@ -951,8 +1092,13 @@ fn harvest_selected_words(
             .get(&font_key)
             .and_then(|f| f.words.get(word_str))
             .is_some_and(|slot| {
-                slot.as_ref()
-                    .is_none_or(|w| w.matches_context(span.has_left_space, span.has_right_space))
+                slot.as_ref().is_none_or(|w| {
+                    w.matches_context(
+                        span.has_left_space,
+                        span.has_right_space,
+                        space.boundary_context_sensitive,
+                    )
+                })
             });
         if already_covered {
             continue;
@@ -960,7 +1106,7 @@ fn harvest_selected_words(
         while raw_cursor < raw.len() && raw[raw_cursor].index < span.start {
             raw_cursor += 1;
         }
-        let word = harvest_word_at(raw, raw_cursor, line_width, space, span);
+        let word = harvest_word_at(raw, raw_cursor, line_width, Some(space), span);
         cache.insert_word(font_key, word_str, word);
     }
 }
@@ -1030,6 +1176,8 @@ fn compute_space_metrics(
     state: &RwLock<AppleTextSystemState>,
     font_id: FontId,
     sized_font: &CTFont,
+    expected_space_glyph: CGGlyph,
+    boundary_context_sensitive: bool,
 ) -> SpaceMetricsEntry {
     let one_line = shape_single_font_line(" ", true, sized_font);
     let Some(one_raw) =
@@ -1037,7 +1185,12 @@ fn compute_space_metrics(
     else {
         return SpaceMetricsEntry::Unsupported;
     };
-    if one_raw.len() != 1 || one_raw[0].index != 0 || one_raw[0].x != 0.0 || one_raw[0].y != 0.0 {
+    if one_raw.len() != 1
+        || one_raw[0].id != expected_space_glyph
+        || one_raw[0].index != 0
+        || one_raw[0].x != 0.0
+        || one_raw[0].y != 0.0
+    {
         return SpaceMetricsEntry::Unsupported;
     }
     let space_glyph = one_raw[0].id;
@@ -1065,7 +1218,8 @@ fn compute_space_metrics(
     }
     let multi_space_step = two_raw[1].x;
     let two_width = two_line.get_typographic_bounds().width;
-    if !multi_space_step.is_finite() || (two_width - (multi_space_step + space_width)).abs() > 1e-6
+    if !multi_space_step.is_finite()
+        || (two_width - (multi_space_step + space_width)).abs() > METRIC_TOLERANCE
     {
         return SpaceMetricsEntry::Unsupported;
     }
@@ -1075,6 +1229,7 @@ fn compute_space_metrics(
         space_width,
         multi_space_step,
         space_y: one_raw[0].y,
+        boundary_context_sensitive,
     })
 }
 
@@ -1157,6 +1312,7 @@ fn harvest_word_at(
         left_space_kern,
         width_before_space,
         width_end,
+        observed_contexts: context_bit(span.has_left_space, span.has_right_space),
     })
 }
 
@@ -1273,16 +1429,1006 @@ fn assemble_line_from_words<'a>(
     }
 }
 
+#[inline]
+fn u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+#[inline]
+fn u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Inspects a font's AAT (`morx`, `mort`, `kerx`, `kern`) and OpenType (`GSUB`, `GPOS`) tables
+/// once per `FontId` to decide whether plain LTR words can be shaped independently across spaces.
+fn classify_font_word_cache_support(
+    font: &CTFont,
+    space_glyph: CGGlyph,
+    has_custom_features: bool,
+) -> FontWordCacheSupport {
+    const MORX: u32 = u32::from_be_bytes(*b"morx");
+    const MORT: u32 = u32::from_be_bytes(*b"mort");
+    const KERX: u32 = u32::from_be_bytes(*b"kerx");
+    const KERN: u32 = u32::from_be_bytes(*b"kern");
+    const GSUB: u32 = u32::from_be_bytes(*b"GSUB");
+    const GPOS: u32 = u32::from_be_bytes(*b"GPOS");
+
+    let mut support = FontWordCacheSupport::Full;
+
+    if let Some(morx) = font.get_font_table(MORX) {
+        support = support.combine(
+            classify_morx_table(morx.bytes(), space_glyph, has_custom_features)
+                .unwrap_or(FontWordCacheSupport::Unsupported),
+        );
+    } else if font.get_font_table(MORT).is_some() {
+        return FontWordCacheSupport::Unsupported;
+    }
+    if support == FontWordCacheSupport::Unsupported {
+        return FontWordCacheSupport::Unsupported;
+    }
+
+    if let Some(kerx) = font.get_font_table(KERX)
+        && kerx_table_is_word_cacheable(kerx.bytes()) != Some(true)
+    {
+        return FontWordCacheSupport::Unsupported;
+    }
+    if let Some(kern) = font.get_font_table(KERN)
+        && kern_table_is_word_cacheable(kern.bytes()) != Some(true)
+    {
+        return FontWordCacheSupport::Unsupported;
+    }
+
+    if let Some(gsub) = font.get_font_table(GSUB) {
+        support = support.combine(
+            classify_opentype_table(gsub.bytes(), false, space_glyph)
+                .unwrap_or(FontWordCacheSupport::Unsupported),
+        );
+        if support == FontWordCacheSupport::Unsupported {
+            return FontWordCacheSupport::Unsupported;
+        }
+    }
+    if let Some(gpos) = font.get_font_table(GPOS) {
+        support = support.combine(
+            classify_opentype_table(gpos.bytes(), true, space_glyph)
+                .unwrap_or(FontWordCacheSupport::Unsupported),
+        );
+    }
+
+    support
+}
+
+/// Looks up `glyph` in an AAT Lookup Table (formats 0, 2, 4, 6, 8, 10).
+/// Returns `Some(None)` when unmapped (AAT class 1, Out of Bounds), or `None` if malformed.
+fn aat_lookup(data: &[u8], glyph: u16) -> Option<Option<u16>> {
+    match u16_be(data, 0)? {
+        0 => Some(u16_be(data, 2 + usize::from(glyph) * 2)),
+        format @ (2 | 4) => {
+            let unit_size = usize::from(u16_be(data, 2)?);
+            let n_units = usize::from(u16_be(data, 4)?);
+            if unit_size < 6 {
+                return None;
+            }
+            for i in 0..n_units {
+                let off = 12usize.checked_add(i.checked_mul(unit_size)?)?;
+                let last = u16_be(data, off)?;
+                let first = u16_be(data, off + 2)?;
+                if first == 0xFFFF && last == 0xFFFF {
+                    break;
+                }
+                if glyph >= first && glyph <= last {
+                    let val = u16_be(data, off + 4)?;
+                    return if format == 2 {
+                        Some(Some(val))
+                    } else {
+                        let entry_off =
+                            usize::from(val).checked_add(usize::from(glyph - first) * 2)?;
+                        Some(Some(u16_be(data, entry_off)?))
+                    };
+                }
+            }
+            Some(None)
+        }
+        6 => {
+            let unit_size = usize::from(u16_be(data, 2)?);
+            let n_units = usize::from(u16_be(data, 4)?);
+            if unit_size < 4 {
+                return None;
+            }
+            for i in 0..n_units {
+                let off = 12usize.checked_add(i.checked_mul(unit_size)?)?;
+                let entry_glyph = u16_be(data, off)?;
+                if entry_glyph == 0xFFFF {
+                    break;
+                }
+                if entry_glyph == glyph {
+                    return Some(Some(u16_be(data, off + 2)?));
+                }
+            }
+            Some(None)
+        }
+        8 => {
+            let first = u16_be(data, 2)?;
+            let count = u16_be(data, 4)?;
+            if glyph >= first && glyph < first.saturating_add(count) {
+                Some(Some(u16_be(data, 6 + usize::from(glyph - first) * 2)?))
+            } else {
+                Some(None)
+            }
+        }
+        10 => {
+            let unit_size = usize::from(u16_be(data, 2)?);
+            let first = u16_be(data, 4)?;
+            let count = u16_be(data, 6)?;
+            if glyph >= first && glyph < first.saturating_add(count) {
+                let off = 8usize.checked_add(usize::from(glyph - first).checked_mul(unit_size)?)?;
+                match unit_size {
+                    1 => Some(Some(u16::from(*data.get(off)?))),
+                    2 => Some(Some(u16_be(data, off)?)),
+                    _ => None,
+                }
+            } else {
+                Some(None)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Checks an AAT `morx` table (version 2 or 3). Every active horizontal state-table subtable must
+/// reset cleanly to ground state (0, or 1 when states 0 and 1 have identical rows) with no
+/// substitution, ligature, rearrangement, or insertion side effects whenever it reads the space
+/// glyph.
+fn classify_morx_table(
+    bytes: &[u8],
+    space_glyph: u16,
+    check_all_subtables: bool,
+) -> Option<FontWordCacheSupport> {
+    const MAX_MORX_STATES: usize = 4096;
+
+    let version = u16_be(bytes, 0)?;
+    if version != 2 && version != 3 {
+        return None;
+    }
+    let n_chains = u32_be(bytes, 4)?;
+
+    let mut off = 8usize;
+    for _ in 0..n_chains {
+        let default_flags = u32_be(bytes, off)?;
+        let chain_len = u32_be(bytes, off + 4)? as usize;
+        let n_features = u32_be(bytes, off + 8)? as usize;
+        let n_subtables = u32_be(bytes, off + 12)? as usize;
+        let chain_end = off.checked_add(chain_len)?;
+        if chain_len < 16 || chain_end > bytes.len() {
+            return None;
+        }
+        let mut soff = off
+            .checked_add(16)?
+            .checked_add(n_features.checked_mul(12)?)?;
+        for _ in 0..n_subtables {
+            let slen = u32_be(bytes, soff)? as usize;
+            let coverage = u32_be(bytes, soff + 4)?;
+            let sub_flags = u32_be(bytes, soff + 8)?;
+            let sub_end = soff.checked_add(slen)?;
+            if slen < 12 || sub_end > chain_end {
+                return None;
+            }
+            let active = check_all_subtables || (sub_flags & default_flags) != 0;
+            let vertical_only = (coverage & 0x8000_0000) != 0 && (coverage & 0x2000_0000) == 0;
+            if active && !vertical_only {
+                match coverage & 0xFF {
+                    // Non-contextual 1-to-1 glyph substitution never crosses a space.
+                    4 => {}
+                    sub_type @ (0 | 1 | 2 | 5) => {
+                        if !morx_state_table_resets_on_space(
+                            &bytes[soff + 12..sub_end],
+                            sub_type,
+                            space_glyph,
+                            MAX_MORX_STATES,
+                        )? {
+                            return Some(FontWordCacheSupport::Unsupported);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            soff = sub_end;
+        }
+        off = chain_end;
+    }
+    Some(FontWordCacheSupport::Full)
+}
+
+fn morx_state_table_resets_on_space(
+    stx: &[u8],
+    sub_type: u32,
+    space_glyph: u16,
+    max_states_limit: usize,
+) -> Option<bool> {
+    let n_classes = u32_be(stx, 0)? as usize;
+    let class_off = u32_be(stx, 4)? as usize;
+    let state_off = u32_be(stx, 8)? as usize;
+    let entry_off = u32_be(stx, 12)? as usize;
+    if n_classes < 4 || class_off >= stx.len() || state_off >= stx.len() || entry_off >= stx.len() {
+        return None;
+    }
+    let space_class = aat_lookup(&stx[class_off..], space_glyph)?.map_or(1usize, usize::from);
+    if space_class >= n_classes {
+        return None;
+    }
+
+    let entry_size = match sub_type {
+        0 => 4usize,
+        2 => 6,
+        1 | 5 => 8,
+        _ => return None,
+    };
+    let state_row_bytes = n_classes.checked_mul(2)?;
+    let max_states = ((stx.len() - state_off) / state_row_bytes).min(max_states_limit);
+    if max_states == 0 {
+        return None;
+    }
+
+    let mut visited = vec![false; max_states];
+    let mut queue = VecDeque::new();
+    for start in [0usize, 1] {
+        if start < max_states {
+            visited[start] = true;
+            queue.push_back(start);
+        }
+    }
+    while let Some(st) = queue.pop_front() {
+        let row_off = state_off + st * state_row_bytes;
+        for cls in 0..n_classes {
+            let eidx = usize::from(u16_be(stx, row_off + cls * 2)?);
+            let eoff = entry_off.checked_add(eidx.checked_mul(entry_size)?)?;
+            let next_st = usize::from(u16_be(stx, eoff)?);
+            if next_st >= max_states {
+                return None;
+            }
+            if !visited[next_st] {
+                visited[next_st] = true;
+                queue.push_back(next_st);
+            }
+        }
+    }
+
+    let rows_0_1_equal = max_states >= 2
+        && stx.get(state_off..state_off + state_row_bytes)
+            == stx.get(state_off + state_row_bytes..state_off + state_row_bytes * 2);
+
+    for (st, &is_reachable) in visited.iter().enumerate() {
+        if !is_reachable {
+            continue;
+        }
+        let eidx = usize::from(u16_be(
+            stx,
+            state_off + st * state_row_bytes + space_class * 2,
+        )?);
+        let eoff = entry_off.checked_add(eidx.checked_mul(entry_size)?)?;
+        let next_st = u16_be(stx, eoff)?;
+        let flags = u16_be(stx, eoff + 2)?;
+
+        let has_action = match sub_type {
+            // Rearrangement: markFirst (0x8000), markLast (0x2000), verb (0x000F)
+            0 => (flags & 0xA00F) != 0,
+            // Contextual / Insertion: setMark (0x8000), or either action index != 0xFFFF
+            1 | 5 => {
+                (flags & 0x8000) != 0
+                    || u16_be(stx, eoff + 4)? != 0xFFFF
+                    || u16_be(stx, eoff + 6)? != 0xFFFF
+            }
+            // Ligature: setComponent (0x8000), performAction (0x2000)
+            2 => (flags & 0xA000) != 0,
+            _ => return None,
+        };
+        let valid_ground_target = next_st == 0 || (next_st == 1 && rows_0_1_equal);
+        // `dontAdvance` (0x4000) is safe only when resetting a non-ground state back to ground
+        // state so the space glyph is re-dispatched in the ground state (which must advance).
+        let bad_dont_advance = (flags & 0x4000) != 0 && st < 2;
+        if has_action || !valid_ground_target || bad_dont_advance {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Checks an AAT `kerx` table: simple pair/class kerning (formats 0, 2, 6) decomposes into
+/// per-word boundary metrics, while horizontal state-table (formats 1, 4) or cross-stream
+/// subtables can depend on wider context or shift vertical positions.
+fn kerx_table_is_word_cacheable(bytes: &[u8]) -> Option<bool> {
+    let n_tables = u32_be(bytes, 4)?;
+    let mut off = 8usize;
+    for _ in 0..n_tables {
+        let len = u32_be(bytes, off)? as usize;
+        let coverage = u32_be(bytes, off + 4)?;
+        let end = off.checked_add(len)?;
+        if len < 12 || end > bytes.len() {
+            return None;
+        }
+        if (coverage & 0x8000_0000) == 0
+            && ((coverage & 0x4000_0000) != 0 || !matches!(coverage & 0xFF, 0 | 2 | 6))
+        {
+            return Some(false);
+        }
+        off = end;
+    }
+    Some(true)
+}
+
+/// Checks a TrueType/AAT `kern` table (Microsoft v0 or Apple v1) for horizontal state-table or
+/// cross-stream subtables.
+fn kern_table_is_word_cacheable(bytes: &[u8]) -> Option<bool> {
+    match u16_be(bytes, 0)? {
+        0 => {
+            let n_tables = u16_be(bytes, 2)?;
+            let mut off = 4usize;
+            for _ in 0..n_tables {
+                let len = usize::from(u16_be(bytes, off + 2)?);
+                let coverage = u16_be(bytes, off + 4)?;
+                let end = off.checked_add(len)?;
+                if len < 6 || end > bytes.len() {
+                    return None;
+                }
+                if (coverage & 0x0001) != 0
+                    && ((coverage & 0x0004) != 0 || !matches!(coverage >> 8, 0 | 2))
+                {
+                    return Some(false);
+                }
+                off = end;
+            }
+            Some(true)
+        }
+        1 => {
+            let n_tables = u32_be(bytes, 4)?;
+            let mut off = 8usize;
+            for _ in 0..n_tables {
+                let len = u32_be(bytes, off)? as usize;
+                let coverage = u16_be(bytes, off + 4)?;
+                let end = off.checked_add(len)?;
+                if len < 8 || end > bytes.len() {
+                    return None;
+                }
+                if (coverage & 0x8000) == 0
+                    && ((coverage & 0x4000) != 0 || !matches!(coverage & 0x00FF, 0 | 2))
+                {
+                    return Some(false);
+                }
+                off = end;
+            }
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+/// Checks an OpenType `GSUB` or `GPOS` table across all lookups reachable from the scripts
+/// accepted by [`is_plain_ltr_text`] (`DFLT`, `latn`, `grek`, `cyrl`, `copt`).
+fn classify_opentype_table(
+    bytes: &[u8],
+    is_gpos: bool,
+    space_glyph: u16,
+) -> Option<FontWordCacheSupport> {
+    if u16_be(bytes, 0)? != 1 {
+        return None;
+    }
+    let minor = u16_be(bytes, 2)?;
+    let sl = bytes.get(usize::from(u16_be(bytes, 4)?)..)?;
+    let fl = bytes.get(usize::from(u16_be(bytes, 6)?)..)?;
+    let ll = bytes.get(usize::from(u16_be(bytes, 8)?)..)?;
+
+    // 1. Collect all feature indices reachable from plain LTR scripts.
+    let mut feature_indices = SmallVec::<[u16; 32]>::new();
+    for si in 0..usize::from(u16_be(sl, 0)?) {
+        let rec_off = 2 + si * 6;
+        let tag = sl.get(rec_off..rec_off + 4)?;
+        if !matches!(tag, b"DFLT" | b"latn" | b"grek" | b"cyrl" | b"copt") {
+            continue;
+        }
+        let st = sl.get(usize::from(u16_be(sl, rec_off + 4)?)..)?;
+        let def_off = usize::from(u16_be(st, 0)?);
+        if def_off != 0 {
+            collect_lang_sys_features(st, def_off, &mut feature_indices)?;
+        }
+        for li in 0..usize::from(u16_be(st, 2)?) {
+            collect_lang_sys_features(
+                st,
+                usize::from(u16_be(st, 8 + li * 6)?),
+                &mut feature_indices,
+            )?;
+        }
+    }
+    if feature_indices.is_empty() {
+        return Some(FontWordCacheSupport::Full);
+    }
+    feature_indices.sort_unstable();
+    feature_indices.dedup();
+
+    // 2. Collect all lookup indices from those features (including FeatureVariations if present).
+    let feature_count = usize::from(u16_be(fl, 0)?);
+    let mut visited = vec![false; usize::from(u16_be(ll, 0)?)];
+    let mut queue = VecDeque::new();
+    for &fi in &feature_indices {
+        let fi = usize::from(fi);
+        if fi >= feature_count {
+            return None;
+        }
+        let ft = fl.get(usize::from(u16_be(fl, 6 + fi * 6)?)..)?;
+        enqueue_feature_lookups(ft, &mut visited, &mut queue)?;
+    }
+    if minor >= 1 {
+        let fv_off = u32_be(bytes, 10)? as usize;
+        if fv_off != 0 {
+            enqueue_feature_variation_lookups(
+                bytes,
+                fv_off,
+                &feature_indices,
+                &mut visited,
+                &mut queue,
+            )?;
+        }
+    }
+
+    // 3. Inspect every reachable lookup (following nested SequenceLookupRecords too).
+    let mut support = FontWordCacheSupport::Full;
+    while let Some(lookup_ix) = queue.pop_front() {
+        let lookup = ll.get(usize::from(u16_be(ll, 2 + lookup_ix * 2)?)..)?;
+        let ltype = u16_be(lookup, 0)?;
+        for s in 0..usize::from(u16_be(lookup, 4)?) {
+            let mut sub = lookup.get(usize::from(u16_be(lookup, 6 + s * 2)?)..)?;
+            let mut eff_type = ltype;
+            if (!is_gpos && ltype == 7) || (is_gpos && ltype == 9) {
+                eff_type = u16_be(sub, 2)?;
+                sub = sub.get(u32_be(sub, 4)? as usize..)?;
+            }
+            let sub_support = if !is_gpos {
+                classify_gsub_subtable(eff_type, sub, space_glyph, &mut visited, &mut queue)?
+            } else {
+                classify_gpos_subtable(eff_type, sub, space_glyph, &mut visited, &mut queue)?
+            };
+            support = support.combine(sub_support);
+            if support == FontWordCacheSupport::Unsupported {
+                return Some(FontWordCacheSupport::Unsupported);
+            }
+        }
+    }
+    Some(support)
+}
+
+fn collect_lang_sys_features(
+    script_table: &[u8],
+    lang_off: usize,
+    out: &mut SmallVec<[u16; 32]>,
+) -> Option<()> {
+    let lt = script_table.get(lang_off..)?;
+    let req = u16_be(lt, 2)?;
+    if req != 0xFFFF {
+        out.push(req);
+    }
+    for k in 0..usize::from(u16_be(lt, 4)?) {
+        out.push(u16_be(lt, 6 + k * 2)?);
+    }
+    Some(())
+}
+
+fn enqueue_feature_lookups(
+    feature_table: &[u8],
+    visited: &mut [bool],
+    queue: &mut VecDeque<usize>,
+) -> Option<()> {
+    for k in 0..usize::from(u16_be(feature_table, 2)?) {
+        let idx = usize::from(u16_be(feature_table, 4 + k * 2)?);
+        let slot = visited.get_mut(idx)?;
+        if !*slot {
+            *slot = true;
+            queue.push_back(idx);
+        }
+    }
+    Some(())
+}
+
+fn enqueue_feature_variation_lookups(
+    table: &[u8],
+    fv_off: usize,
+    feature_indices: &[u16],
+    visited: &mut [bool],
+    queue: &mut VecDeque<usize>,
+) -> Option<()> {
+    let fv = table.get(fv_off..)?;
+    for i in 0..(u32_be(fv, 4)? as usize) {
+        let subst_off = u32_be(fv, 8 + i * 8 + 4)? as usize;
+        if subst_off == 0 {
+            continue;
+        }
+        let subst = fv.get(subst_off..)?;
+        for j in 0..usize::from(u16_be(subst, 4)?) {
+            let srec_off = 6 + j * 6;
+            let fi = u16_be(subst, srec_off)?;
+            if feature_indices.binary_search(&fi).is_ok() {
+                let alt_ft = subst.get(u32_be(subst, srec_off + 2)? as usize..)?;
+                enqueue_feature_lookups(alt_ft, visited, queue)?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn enqueue_sequence_lookups(
+    data: &[u8],
+    records_off: usize,
+    count: usize,
+    visited: &mut [bool],
+    queue: &mut VecDeque<usize>,
+) -> Option<()> {
+    for k in 0..count {
+        let idx = usize::from(u16_be(data, records_off + k * 4 + 2)?);
+        let slot = visited.get_mut(idx)?;
+        if !*slot {
+            *slot = true;
+            queue.push_back(idx);
+        }
+    }
+    Some(())
+}
+
+fn ot_coverage_contains(data: &[u8], glyph: u16) -> Option<bool> {
+    let format = u16_be(data, 0)?;
+    let count = usize::from(u16_be(data, 2)?);
+    let (mut lo, mut hi) = (0usize, count);
+    match format {
+        1 => {
+            if 4 + count * 2 > data.len() {
+                return None;
+            }
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                match u16_be(data, 4 + mid * 2)?.cmp(&glyph) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => return Some(true),
+                }
+            }
+            Some(false)
+        }
+        2 => {
+            if 4 + count * 6 > data.len() {
+                return None;
+            }
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let off = 4 + mid * 6;
+                if glyph < u16_be(data, off)? {
+                    hi = mid;
+                } else if glyph > u16_be(data, off + 2)? {
+                    lo = mid + 1;
+                } else {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+fn ot_class_def(data: &[u8], glyph: u16) -> Option<u16> {
+    match u16_be(data, 0)? {
+        1 => {
+            let start = u16_be(data, 2)?;
+            let count = u16_be(data, 4)?;
+            if glyph >= start && glyph < start.saturating_add(count) {
+                u16_be(data, 6 + usize::from(glyph - start) * 2)
+            } else {
+                Some(0)
+            }
+        }
+        2 => {
+            let count = usize::from(u16_be(data, 2)?);
+            if 4 + count * 6 > data.len() {
+                return None;
+            }
+            let (mut lo, mut hi) = (0usize, count);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let off = 4 + mid * 6;
+                if glyph < u16_be(data, off)? {
+                    hi = mid;
+                } else if glyph > u16_be(data, off + 2)? {
+                    lo = mid + 1;
+                } else {
+                    return u16_be(data, off + 4);
+                }
+            }
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+fn classify_gsub_subtable(
+    lookup_type: u16,
+    sub: &[u8],
+    space_glyph: u16,
+    visited: &mut [bool],
+    queue: &mut VecDeque<usize>,
+) -> Option<FontWordCacheSupport> {
+    match lookup_type {
+        // Single, Multiple, and Alternate substitutions act on one glyph and never cross spaces.
+        1..=3 => Some(FontWordCacheSupport::Full),
+        // Ligature substitution: unsafe if space is the first glyph or any component.
+        4 => {
+            if ot_coverage_contains(sub.get(usize::from(u16_be(sub, 2)?)..)?, space_glyph)? {
+                return Some(FontWordCacheSupport::Unsupported);
+            }
+            for i in 0..usize::from(u16_be(sub, 4)?) {
+                let lset = sub.get(usize::from(u16_be(sub, 6 + i * 2)?)..)?;
+                for j in 0..usize::from(u16_be(lset, 0)?) {
+                    let lig = lset.get(usize::from(u16_be(lset, 2 + j * 2)?)..)?;
+                    for c in 0..usize::from(u16_be(lig, 2)?).saturating_sub(1) {
+                        if u16_be(lig, 4 + c * 2)? == space_glyph {
+                            return Some(FontWordCacheSupport::Unsupported);
+                        }
+                    }
+                }
+            }
+            Some(FontWordCacheSupport::Full)
+        }
+        5 => classify_ot_context_subtable(sub, space_glyph, visited, queue),
+        6 => classify_ot_chain_context_subtable(sub, space_glyph, visited, queue),
+        8 => classify_ot_reverse_chain_subtable(sub, space_glyph),
+        _ => None,
+    }
+}
+
+fn classify_gpos_subtable(
+    lookup_type: u16,
+    sub: &[u8],
+    space_glyph: u16,
+    visited: &mut [bool],
+    queue: &mut VecDeque<usize>,
+) -> Option<FontWordCacheSupport> {
+    match lookup_type {
+        // Single and Mark positioning never cross spaces in plain LTR text (no combining marks).
+        1 | 4..=6 => Some(FontWordCacheSupport::Full),
+        // Pair positioning: horizontal `X_ADVANCE` / `X_ADVANCE_DEVICE` on glyph 1 decomposes
+        // cleanly into `left_space_kern` and `width_before_space`.
+        2 => classify_gpos_pair_subtable(sub, space_glyph),
+        3 => {
+            if ot_coverage_contains(sub.get(usize::from(u16_be(sub, 2)?)..)?, space_glyph)? {
+                Some(FontWordCacheSupport::Unsupported)
+            } else {
+                Some(FontWordCacheSupport::Full)
+            }
+        }
+        7 => classify_ot_context_subtable(sub, space_glyph, visited, queue),
+        8 => classify_ot_chain_context_subtable(sub, space_glyph, visited, queue),
+        _ => None,
+    }
+}
+
+fn classify_gpos_pair_subtable(sub: &[u8], space_glyph: u16) -> Option<FontWordCacheSupport> {
+    const ALLOWED_FIRST_GLYPH_VALUE_MASK: u16 = 0x0004 | 0x0040; // X_ADVANCE | X_ADVANCE_DEVICE
+
+    let format = u16_be(sub, 0)?;
+    let cov = sub.get(usize::from(u16_be(sub, 2)?)..)?;
+    let vf1 = u16_be(sub, 4)?;
+    let vf2 = u16_be(sub, 6)?;
+    if (vf1 & !ALLOWED_FIRST_GLYPH_VALUE_MASK) == 0 && vf2 == 0 {
+        return Some(FontWordCacheSupport::Full);
+    }
+
+    let space_is_first = ot_coverage_contains(cov, space_glyph)?;
+    let v1_size = (vf1.count_ones() as usize) * 2;
+    let v2_size = (vf2.count_ones() as usize) * 2;
+    let has_disallowed = |data: &[u8], off: usize| -> Option<bool> {
+        Some(
+            has_non_zero_disallowed_fields(data, off, vf1, ALLOWED_FIRST_GLYPH_VALUE_MASK)?
+                || has_non_zero_disallowed_fields(data, off + v1_size, vf2, 0)?,
+        )
+    };
+
+    match format {
+        1 => {
+            if space_is_first {
+                return Some(FontWordCacheSupport::Unsupported);
+            }
+            let record_size = 2 + v1_size + v2_size;
+            for i in 0..usize::from(u16_be(sub, 8)?) {
+                let ps = sub.get(usize::from(u16_be(sub, 10 + i * 2)?)..)?;
+                for j in 0..usize::from(u16_be(ps, 0)?) {
+                    let rec_off = 2 + j * record_size;
+                    if u16_be(ps, rec_off)? == space_glyph && has_disallowed(ps, rec_off + 2)? {
+                        return Some(FontWordCacheSupport::Unsupported);
+                    }
+                }
+            }
+            Some(FontWordCacheSupport::Full)
+        }
+        2 => {
+            let cd1 = sub.get(usize::from(u16_be(sub, 8)?)..)?;
+            let cd2 = sub.get(usize::from(u16_be(sub, 10)?)..)?;
+            let c1_count = usize::from(u16_be(sub, 12)?);
+            let c2_count = usize::from(u16_be(sub, 14)?);
+            let space_c1 = usize::from(ot_class_def(cd1, space_glyph)?);
+            let space_c2 = usize::from(ot_class_def(cd2, space_glyph)?);
+            let record_size = v1_size + v2_size;
+            let row_size = c2_count.checked_mul(record_size)?;
+            if space_is_first && space_c1 < c1_count {
+                let row_off = 16 + space_c1 * row_size;
+                for c2 in 0..c2_count {
+                    if has_disallowed(sub, row_off + c2 * record_size)? {
+                        return Some(FontWordCacheSupport::Unsupported);
+                    }
+                }
+            }
+            if space_c2 < c2_count {
+                for c1 in 0..c1_count {
+                    if has_disallowed(sub, 16 + c1 * row_size + space_c2 * record_size)? {
+                        return Some(FontWordCacheSupport::Unsupported);
+                    }
+                }
+            }
+            Some(FontWordCacheSupport::Full)
+        }
+        _ => None,
+    }
+}
+
+fn has_non_zero_disallowed_fields(
+    data: &[u8],
+    mut off: usize,
+    value_format: u16,
+    allowed_mask: u16,
+) -> Option<bool> {
+    for bit in 0..8u16 {
+        let mask = 1u16 << bit;
+        if (value_format & mask) != 0 {
+            let val = u16_be(data, off)?;
+            if (allowed_mask & mask) == 0 && val != 0 {
+                return Some(true);
+            }
+            off += 2;
+        }
+    }
+    Some(false)
+}
+
+fn classify_ot_context_subtable(
+    sub: &[u8],
+    space_glyph: u16,
+    visited: &mut [bool],
+    queue: &mut VecDeque<usize>,
+) -> Option<FontWordCacheSupport> {
+    match u16_be(sub, 0)? {
+        format @ (1 | 2) => {
+            if ot_coverage_contains(sub.get(usize::from(u16_be(sub, 2)?)..)?, space_glyph)? {
+                return Some(FontWordCacheSupport::Unsupported);
+            }
+            let (target, sets_off) = if format == 1 {
+                (space_glyph, 4usize)
+            } else {
+                (
+                    ot_class_def(sub.get(usize::from(u16_be(sub, 4)?)..)?, space_glyph)?,
+                    6usize,
+                )
+            };
+            for i in 0..usize::from(u16_be(sub, sets_off)?) {
+                let set_off = usize::from(u16_be(sub, sets_off + 2 + i * 2)?);
+                if set_off == 0 {
+                    continue;
+                }
+                let set = sub.get(set_off..)?;
+                for r in 0..usize::from(u16_be(set, 0)?) {
+                    let rule = set.get(usize::from(u16_be(set, 2 + r * 2)?)..)?;
+                    let input_len = usize::from(u16_be(rule, 0)?).saturating_sub(1);
+                    let scount = usize::from(u16_be(rule, 2)?);
+                    for g in 0..input_len {
+                        if u16_be(rule, 4 + g * 2)? == target {
+                            return Some(FontWordCacheSupport::Unsupported);
+                        }
+                    }
+                    enqueue_sequence_lookups(rule, 4 + input_len * 2, scount, visited, queue)?;
+                }
+            }
+            Some(FontWordCacheSupport::Full)
+        }
+        3 => {
+            let gcount = usize::from(u16_be(sub, 2)?);
+            let scount = usize::from(u16_be(sub, 4)?);
+            for g in 0..gcount {
+                let cov = sub.get(usize::from(u16_be(sub, 6 + g * 2)?)..)?;
+                if ot_coverage_contains(cov, space_glyph)? {
+                    return Some(FontWordCacheSupport::Unsupported);
+                }
+            }
+            enqueue_sequence_lookups(sub, 6 + gcount * 2, scount, visited, queue)?;
+            Some(FontWordCacheSupport::Full)
+        }
+        _ => None,
+    }
+}
+
+/// Classifies an OpenType Chaining Contextual Substitution (GSUB Type 6) or Positioning
+/// (GPOS Type 8) subtable.
+///
+/// If the space glyph appears in the input sequence or anywhere other than the outermost
+/// backtrack/lookahead position, the rule can alter the space glyph or inspect across it into
+/// another word (`Unsupported`). If space appears only at the outermost backtrack or lookahead
+/// boundary, the rule depends solely on `(has_left_space, has_right_space)` (`BoundarySensitive`).
+fn classify_ot_chain_context_subtable(
+    sub: &[u8],
+    space_glyph: u16,
+    visited: &mut [bool],
+    queue: &mut VecDeque<usize>,
+) -> Option<FontWordCacheSupport> {
+    let mut support = FontWordCacheSupport::Full;
+    match u16_be(sub, 0)? {
+        format @ (1 | 2) => {
+            if ot_coverage_contains(sub.get(usize::from(u16_be(sub, 2)?)..)?, space_glyph)? {
+                return Some(FontWordCacheSupport::Unsupported);
+            }
+            let (b_target, i_target, l_target, sets_off) = if format == 1 {
+                (space_glyph, space_glyph, space_glyph, 4usize)
+            } else {
+                (
+                    ot_class_def(sub.get(usize::from(u16_be(sub, 4)?)..)?, space_glyph)?,
+                    ot_class_def(sub.get(usize::from(u16_be(sub, 6)?)..)?, space_glyph)?,
+                    ot_class_def(sub.get(usize::from(u16_be(sub, 8)?)..)?, space_glyph)?,
+                    10usize,
+                )
+            };
+            for i in 0..usize::from(u16_be(sub, sets_off)?) {
+                let set_off = usize::from(u16_be(sub, sets_off + 2 + i * 2)?);
+                if set_off == 0 {
+                    continue;
+                }
+                let set = sub.get(set_off..)?;
+                for r in 0..usize::from(u16_be(set, 0)?) {
+                    let rule = set.get(usize::from(u16_be(set, 2 + r * 2)?)..)?;
+                    support = support.combine(classify_chain_rule_values(
+                        rule, b_target, i_target, l_target, visited, queue,
+                    )?);
+                    if support == FontWordCacheSupport::Unsupported {
+                        return Some(FontWordCacheSupport::Unsupported);
+                    }
+                }
+            }
+            Some(support)
+        }
+        3 => {
+            let bcount = usize::from(u16_be(sub, 2)?);
+            support = support.combine(classify_boundary_coverages(sub, 4, bcount, space_glyph)?);
+            let ioff = 4 + bcount * 2;
+            let icount = usize::from(u16_be(sub, ioff)?);
+            for k in 0..icount {
+                let cov = sub.get(usize::from(u16_be(sub, ioff + 2 + k * 2)?)..)?;
+                if ot_coverage_contains(cov, space_glyph)? {
+                    return Some(FontWordCacheSupport::Unsupported);
+                }
+            }
+            let loff = ioff + 2 + icount * 2;
+            let lcount = usize::from(u16_be(sub, loff)?);
+            support = support.combine(classify_boundary_coverages(
+                sub,
+                loff + 2,
+                lcount,
+                space_glyph,
+            )?);
+            let soff = loff + 2 + lcount * 2;
+            enqueue_sequence_lookups(
+                sub,
+                soff + 2,
+                usize::from(u16_be(sub, soff)?),
+                visited,
+                queue,
+            )?;
+            Some(support)
+        }
+        _ => None,
+    }
+}
+
+fn classify_boundary_coverages(
+    sub: &[u8],
+    offsets_start: usize,
+    count: usize,
+    space_glyph: u16,
+) -> Option<FontWordCacheSupport> {
+    let mut support = FontWordCacheSupport::Full;
+    for k in 0..count {
+        let cov = sub.get(usize::from(u16_be(sub, offsets_start + k * 2)?)..)?;
+        if ot_coverage_contains(cov, space_glyph)? {
+            if k + 1 < count {
+                return Some(FontWordCacheSupport::Unsupported);
+            }
+            support = FontWordCacheSupport::BoundarySensitive;
+        }
+    }
+    Some(support)
+}
+
+fn classify_chain_rule_values(
+    rule: &[u8],
+    b_target: u16,
+    i_target: u16,
+    l_target: u16,
+    visited: &mut [bool],
+    queue: &mut VecDeque<usize>,
+) -> Option<FontWordCacheSupport> {
+    let mut support = FontWordCacheSupport::Full;
+    let bcount = usize::from(u16_be(rule, 0)?);
+    for k in 0..bcount {
+        if u16_be(rule, 2 + k * 2)? == b_target {
+            if k + 1 < bcount {
+                return Some(FontWordCacheSupport::Unsupported);
+            }
+            support = FontWordCacheSupport::BoundarySensitive;
+        }
+    }
+    let ioff = 2 + bcount * 2;
+    let input_tail = usize::from(u16_be(rule, ioff)?).saturating_sub(1);
+    for k in 0..input_tail {
+        if u16_be(rule, ioff + 2 + k * 2)? == i_target {
+            return Some(FontWordCacheSupport::Unsupported);
+        }
+    }
+    let loff = ioff + 2 + input_tail * 2;
+    let lcount = usize::from(u16_be(rule, loff)?);
+    for k in 0..lcount {
+        if u16_be(rule, loff + 2 + k * 2)? == l_target {
+            if k + 1 < lcount {
+                return Some(FontWordCacheSupport::Unsupported);
+            }
+            support = FontWordCacheSupport::BoundarySensitive;
+        }
+    }
+    let soff = loff + 2 + lcount * 2;
+    enqueue_sequence_lookups(
+        rule,
+        soff + 2,
+        usize::from(u16_be(rule, soff)?),
+        visited,
+        queue,
+    )?;
+    Some(support)
+}
+
+fn classify_ot_reverse_chain_subtable(
+    sub: &[u8],
+    space_glyph: u16,
+) -> Option<FontWordCacheSupport> {
+    if u16_be(sub, 0)? != 1 {
+        return None;
+    }
+    if ot_coverage_contains(sub.get(usize::from(u16_be(sub, 2)?)..)?, space_glyph)? {
+        return Some(FontWordCacheSupport::Unsupported);
+    }
+    let bcount = usize::from(u16_be(sub, 4)?);
+    let mut support = classify_boundary_coverages(sub, 6, bcount, space_glyph)?;
+    let loff = 6 + bcount * 2;
+    let lcount = usize::from(u16_be(sub, loff)?);
+    support = support.combine(classify_boundary_coverages(
+        sub,
+        loff + 2,
+        lcount,
+        space_glyph,
+    )?);
+    Some(support)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_CACHED_FONT_SIZES, MAX_CACHED_WORD_BYTES, MAX_SHAPED_WORD_TEXT, is_plain_ltr_char,
+        FontWordCacheSupport, MAX_CACHED_FONT_SIZES, MAX_CACHED_WORD_BYTES, MAX_SHAPED_WORD_TEXT,
+        ShapedWord, ShapedWordCacheState, ShapedWordGlyph, context_bit, is_plain_ltr_char,
+        is_plain_ltr_text,
     };
     use crate::AppleTextSystem;
     use crate::text_system::{AppleTextSystemState, MAX_SIZED_FONTS, may_join_another};
     use gpui::{
-        FontFallbacks, FontRun, FontStyle, FontWeight, LineLayout, MissingGlyph, MissingGlyphSink,
-        PlatformTextSystem, font, px,
+        FontFallbacks, FontId, FontRun, FontStyle, FontWeight, LineLayout, MissingGlyph,
+        MissingGlyphSink, PlatformTextSystem, font, px,
     };
     use std::borrow::Cow;
     use std::sync::{Arc, Barrier, Mutex};
@@ -1784,5 +2930,409 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn merge_from_rejects_mismatched_boundary_metrics() {
+        let make_word =
+            |left: f64, before_space: f64, end: f64, left_sp: bool, right_sp: bool| ShapedWord {
+                glyphs: Box::new([
+                    ShapedWordGlyph {
+                        id: 42,
+                        index: 0,
+                        x: 0.0,
+                        y: 0.0,
+                    },
+                    ShapedWordGlyph {
+                        id: 43,
+                        index: 1,
+                        x: 7.25,
+                        y: 0.0,
+                    },
+                ]),
+                left_space_kern: left,
+                width_before_space: before_space,
+                width_end: end,
+                observed_contexts: context_bit(left_sp, right_sp),
+            };
+
+        // Compatible merges populate missing metrics and accept tiny floating-point noise.
+        let mut merged = make_word(f64::NAN, 14.5, f64::NAN, false, true);
+        let middle = make_word(-0.26, 14.5 + 1e-7, f64::NAN, true, true);
+        assert!(merged.merge_from(&middle));
+        assert_eq!(merged.left_space_kern, -0.26);
+        assert_eq!(merged.width_before_space, 14.5);
+        assert!(merged.width_end.is_nan());
+
+        let end_word = make_word(-0.26 - 1e-7, f64::NAN, 14.75, true, false);
+        assert!(merged.merge_from(&end_word));
+        assert_eq!(merged.width_end, 14.75);
+        assert_eq!(
+            merged.observed_contexts,
+            context_bit(false, true) | context_bit(true, true) | context_bit(true, false)
+        );
+
+        // Disagreeing `left_space_kern`, `width_before_space`, or `width_end` must be rejected.
+        let mut a = merged.clone();
+        assert!(!a.merge_from(&make_word(0.0, f64::NAN, 14.75, true, false)));
+        let mut b = merged.clone();
+        assert!(!b.merge_from(&make_word(-0.26, 14.76, f64::NAN, true, true)));
+        let mut c = merged.clone();
+        assert!(!c.merge_from(&make_word(f64::NAN, f64::NAN, 15.0, false, false)));
+
+        // `insert_word` must mark a rejected word uncacheable (`None`) in both current and
+        // rotated previous generations.
+        let key = (FontId(0), 13.0f32.to_bits());
+        let mut state = ShapedWordCacheState::default();
+        state.insert_word(key, "Ta", Some(merged.clone()));
+        assert!(state.current.fonts[&key].words["Ta"].is_some());
+        state.insert_word(key, "Ta", Some(make_word(0.0, 14.5, f64::NAN, true, true)));
+        assert!(state.current.fonts[&key].words["Ta"].is_none());
+
+        let mut rotated = ShapedWordCacheState::default();
+        rotated.insert_word(key, "To", Some(merged));
+        rotated.previous = std::mem::take(&mut rotated.current);
+        rotated.insert_word(
+            key,
+            "To",
+            Some(make_word(-0.26, 15.0, f64::NAN, true, true)),
+        );
+        assert!(rotated.current.fonts[&key].words["To"].is_none());
+    }
+
+    #[test]
+    fn mixed_script_lines_skip_word_cache_while_single_script_lines_cache() {
+        assert!(is_plain_ltr_text("Hello, World! 12:30 €5", false));
+        assert!(is_plain_ltr_text("Hello, World! 12:30", true));
+        assert!(is_plain_ltr_text("Café naïve — 100€", false));
+        assert!(is_plain_ltr_text("Τα ΑΥ — 12:30 €5", false));
+        assert!(is_plain_ltr_text("Привет мир — 12:30 №5", false));
+        assert!(is_plain_ltr_text("12:30 — 7. €5", false));
+
+        assert!(!is_plain_ltr_text("the Τα", false));
+        assert!(!is_plain_ltr_text("Τα W", false));
+        assert!(!is_plain_ltr_text("the Привет", false));
+        assert!(!is_plain_ltr_text("д. W", false));
+        assert!(!is_plain_ltr_text("Τα д.", false));
+        assert!(!is_plain_ltr_text("Τα \u{03E2}", false));
+
+        for &(family, weight) in &[
+            ("STIX Two Text", FontWeight::NORMAL),
+            ("STIX Two Text", FontWeight::BOLD),
+            ("STIX Two Math", FontWeight::NORMAL),
+            ("SignPainter", FontWeight::NORMAL),
+            ("SignPainter", FontWeight::BOLD),
+        ] {
+            let fonts = AppleTextSystem::new();
+            let mut f = font(family);
+            f.weight = weight;
+            let Ok(font_id) = fonts.font_id(&f) else {
+                continue;
+            };
+            let size = px(13.0);
+
+            // Mixed-script lines must match Core Text and must never poison the cache.
+            for line in ["the Τα the Τα", "Τα W Τα W", "д. W д. W", "Τα д. Τα д."] {
+                let runs = [FontRun {
+                    font_id,
+                    len: line.len(),
+                }];
+                for pass in 0..3 {
+                    let expected = layout_uncached(&fonts, line, size, &runs);
+                    let actual = fonts.layout_line(line, size, &runs);
+                    assert_layout_matches(
+                        &actual,
+                        &expected,
+                        &format!("{family} {weight:?} mixed {line:?} pass={pass}"),
+                    );
+                }
+            }
+            assert_eq!(fonts.shaped_words.current_text_len(), 0);
+
+            // Single-script Latin, Greek, and Cyrillic lines still cache and stay exact.
+            for (line, repeated_word) in [
+                ("the W 12:30 the W", "W"),
+                ("Τα ΑΥ 12:30 Τα ΑΥ", "Τα"),
+                ("Привет мир Привет мир", "Привет"),
+            ] {
+                let runs = [FontRun {
+                    font_id,
+                    len: line.len(),
+                }];
+                for pass in 0..3 {
+                    let expected = layout_uncached(&fonts, line, size, &runs);
+                    let actual = fonts.layout_line(line, size, &runs);
+                    assert_layout_matches(
+                        &actual,
+                        &expected,
+                        &format!("{family} {weight:?} single-script {line:?} pass={pass}"),
+                    );
+                }
+                // Only assert caching when the font natively covers the script (no fallback).
+                let has_native_glyphs = repeated_word
+                    .chars()
+                    .all(|ch| fonts.glyph_for_char(font_id, ch).is_some());
+                if has_native_glyphs {
+                    assert!(
+                        fonts
+                            .shaped_words
+                            .is_word_cached(font_id, size, repeated_word),
+                        "expected {repeated_word:?} to be cached in {family} {weight:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn font_word_cache_support_skips_cross_word_fonts_and_preserves_common_fonts() {
+        assert_eq!(std::mem::size_of::<ShapedWordGlyph>(), 16);
+
+        let fonts = AppleTextSystem::new();
+        let warm_line = "Hello world Hello world";
+        let size = px(14.0);
+
+        for family in [
+            ".SystemUIFont",
+            "Menlo",
+            "Monaco",
+            "Helvetica",
+            "Helvetica Neue",
+            "Times New Roman",
+            "Georgia",
+            "Baskerville",
+            "Avenir",
+        ] {
+            let Ok(font_id) = fonts.font_id(&font(family)) else {
+                continue;
+            };
+            let runs = [FontRun {
+                font_id,
+                len: warm_line.len(),
+            }];
+            fonts.layout_line(warm_line, size, &runs);
+            assert_eq!(
+                fonts.shaped_words.font_support(font_id),
+                Some(FontWordCacheSupport::Full),
+                "common font {family} should retain Full word cache support"
+            );
+            assert!(
+                fonts.shaped_words.is_word_cached(font_id, size, "Hello"),
+                "common font {family} should cache repeated words"
+            );
+        }
+
+        // Cross-word calligraphic / contextual-space fonts must be skipped and match Core Text.
+        for &(family, samples) in &[
+            (
+                "Zapfino",
+                &[
+                    "the of the of",
+                    "the ",
+                    "the  ",
+                    "the off THE != V. To Wolf Ta ",
+                ][..],
+            ),
+            (
+                "Apple Chancery",
+                &["x 'a' x 'a'", "'a'", "x \"No\" x \"No\"", "\"No\""][..],
+            ),
+            (
+                "Publico Text",
+                &["5 % 5 %", "a % a %", "1 ½ 1 ½", "a ½"][..],
+            ),
+        ] {
+            let Ok(font_id) = fonts.font_id(&font(family)) else {
+                continue;
+            };
+            for &text in samples {
+                let runs = [FontRun {
+                    font_id,
+                    len: text.len(),
+                }];
+                for pass in 0..3 {
+                    let expected = layout_uncached(&fonts, text, size, &runs);
+                    let actual = fonts.layout_line(text, size, &runs);
+                    assert_layout_matches(
+                        &actual,
+                        &expected,
+                        &format!("{family} {text:?} pass={pass}"),
+                    );
+                }
+            }
+            assert_eq!(
+                fonts.shaped_words.font_support(font_id),
+                Some(FontWordCacheSupport::Unsupported),
+                "cross-word font {family} must be marked Unsupported"
+            );
+            assert!(!fonts.shaped_words.is_word_cached(font_id, size, "the"));
+        }
+
+        // Boundary-sensitive code font (JetBrains Mono): still caches normal code tokens while
+        // keeping space-adjacent `\/` and `/\` ligatures exact in all cache orders and partial hits.
+        if let Ok(jb_id) = fonts.font_id(&font("JetBrains Mono")) {
+            let jb_samples = [
+                "fn main() -> Result<(), Error> fn main()",
+                "a \\/ b",
+                "a \\/ b",
+                "\\/ b",
+                "a \\/",
+                "a /\\ b",
+                "a /\\ b",
+                "/\\ b",
+                "a /\\",
+                "fn main() -> \\/ Result<(), Error>",
+                "\\/ fn main() -> Result<(), Error> \\/",
+            ];
+            for text in jb_samples {
+                let runs = [FontRun {
+                    font_id: jb_id,
+                    len: text.len(),
+                }];
+                let expected = layout_uncached(&fonts, text, size, &runs);
+                let actual = fonts.layout_line(text, size, &runs);
+                assert_layout_matches(&actual, &expected, &format!("JetBrains Mono {text:?}"));
+            }
+            assert_eq!(
+                fonts.shaped_words.font_support(jb_id),
+                Some(FontWordCacheSupport::BoundarySensitive)
+            );
+            assert!(fonts.shaped_words.is_word_cached(jb_id, size, "fn"));
+        }
+    }
+
+    /// Lines of random words look the same whether their words are cached or not, in all fonts.
+    #[test]
+    fn random_lines_match_core_text_in_every_installed_font() {
+        const WORDS: [&str; 44] = [
+            "the",
+            "The",
+            "THE",
+            "of",
+            "off",
+            "fi",
+            "AV",
+            "Ta",
+            "To",
+            "Wolf",
+            "W",
+            "V.",
+            "T",
+            "f",
+            "x",
+            "10x20",
+            "12:30",
+            "7.",
+            "(A)",
+            "(a)",
+            "-",
+            "—",
+            "->",
+            "…",
+            "“No”",
+            "‘a’",
+            "&",
+            "@me",
+            "!=",
+            "§",
+            "°",
+            "€5",
+            "Привет",
+            "ГУ",
+            "д.",
+            "ёлка",
+            "Τα",
+            "ΑΥ",
+            "é",
+            "Q",
+            "'a'",
+            "\"No\"",
+            "\\/",
+            "/\\",
+        ];
+        const SPACES: [&str; 6] = [" ", " ", " ", " ", "  ", "   "];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) as usize % limit
+        };
+        let glyphs = |layout: &LineLayout| {
+            let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+            glyphs
+                .map(|glyph| (glyph.id, glyph.index, f32::from(glyph.position.x)))
+                .collect::<Vec<_>>()
+        };
+
+        let mut families = AppleTextSystem::new().all_font_names();
+        families.push(".SystemUIFont".into());
+        families.sort();
+        families.dedup();
+
+        // Always test known edge-case and core families deeply (including bold weights that have
+        // distinct shaping tables), plus sweep every installed family on this system.
+        let mut targets: Vec<(String, FontWeight, usize)> = [
+            ("STIX Two Text", FontWeight::NORMAL, 300),
+            ("STIX Two Text", FontWeight::BOLD, 300),
+            ("STIX Two Math", FontWeight::NORMAL, 300),
+            ("SignPainter", FontWeight::NORMAL, 300),
+            ("SignPainter", FontWeight::BOLD, 300),
+            ("Zapfino", FontWeight::NORMAL, 300),
+            ("Apple Chancery", FontWeight::NORMAL, 300),
+            ("Publico Text", FontWeight::NORMAL, 300),
+            (".SystemUIFont", FontWeight::NORMAL, 300),
+            ("Menlo", FontWeight::NORMAL, 300),
+            ("Helvetica Neue", FontWeight::NORMAL, 300),
+            ("Times New Roman", FontWeight::NORMAL, 300),
+            ("Baskerville", FontWeight::NORMAL, 300),
+            ("JetBrains Mono", FontWeight::NORMAL, 300),
+        ]
+        .into_iter()
+        .map(|(family, weight, rounds)| (family.to_string(), weight, rounds))
+        .collect();
+        for family in families {
+            if !targets
+                .iter()
+                .any(|(f, w, _)| f == &family && *w == FontWeight::NORMAL)
+            {
+                targets.push((family, FontWeight::NORMAL, 90));
+            }
+        }
+
+        let mut wrong = std::collections::BTreeMap::new();
+        for (family, weight, rounds) in targets {
+            let fonts = AppleTextSystem::new();
+            let mut f = font(family.clone());
+            f.weight = weight;
+            let Ok(font_id) = fonts.font_id(&f) else {
+                continue;
+            };
+            for round in 0..rounds {
+                let size = px([13., 15.5, 34.][round % 3]);
+                let mut text = String::new();
+                for _ in 0..1 + below(9) {
+                    text.push_str(WORDS[below(WORDS.len())]);
+                    text.push_str(SPACES[below(SPACES.len())]);
+                }
+                let runs = [FontRun {
+                    len: text.len(),
+                    font_id,
+                }];
+                let cached = glyphs(&fonts.layout_line(&text, size, &runs));
+                let expected = glyphs(&layout_uncached(&fonts, &text, size, &runs));
+                let is_same = cached.len() == expected.len()
+                    && cached.iter().zip(&expected).all(|(cached, expected)| {
+                        (cached.0, cached.1) == (expected.0, expected.1)
+                            && (cached.2 - expected.2).abs() < 1e-3
+                    });
+                if !is_same {
+                    wrong
+                        .entry((family.clone(), weight.0 as u32))
+                        .or_insert(text);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

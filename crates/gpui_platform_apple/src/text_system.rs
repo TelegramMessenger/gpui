@@ -164,6 +164,7 @@ pub(crate) struct LoadedFont {
     pub(crate) font: FontKitFont,
     pub(crate) face_info: FontFaceInfo,
     pub(crate) metrics: font_kit::metrics::Metrics,
+    pub(crate) has_custom_features: bool,
     weight_axis: Option<WeightAxis>,
 }
 
@@ -655,6 +656,7 @@ impl AppleTextSystemState {
                 face_info: font_face_info(&font),
                 metrics: font.metrics(),
                 font,
+                has_custom_features: false,
                 weight_axis,
             });
         }
@@ -677,6 +679,7 @@ impl AppleTextSystemState {
             return Ok(*font_id);
         }
         let mut loaded = self.fonts[face.0].clone();
+        loaded.has_custom_features = font.features != FontFeatures::default();
         apply_features_and_fallbacks(
             &mut loaded.font,
             &font.features,
@@ -710,6 +713,7 @@ impl AppleTextSystemState {
                     metrics: font.metrics(),
                     font,
                     face_info: source.face_info.clone(),
+                    has_custom_features: source.has_custom_features,
                     weight_axis: Some(axis),
                 });
                 id
@@ -748,6 +752,7 @@ impl AppleTextSystemState {
                 face_info: font_face_info(&font),
                 metrics: font.metrics(),
                 font,
+                has_custom_features: false,
                 weight_axis: None,
             });
             font_id
@@ -1387,152 +1392,184 @@ impl AppleTextSystemState {
                     // empty runs before `run_index`).
                     let mut requested_fonts =
                         SmallVec::<[(CFIndex, CTFont); 4]>::with_capacity(font_runs.len());
-                    for (ix, _) in font_runs.iter().enumerate() {
+                    for ix in 0..font_runs.len() {
                         let end = if ix < run_index { 0 } else { utf16_len };
                         requested_fonts.push((end, sized_font.clone()));
                     }
                     (line, requested_fonts, max_ascent, max_descent)
                 }
-                WordLayoutOutcome::Skipped => {
-                    // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
-                    let mut string = CFMutableAttributedString::new();
-                    let mut requested_fonts = SmallVec::<[(CFIndex, CTFont); 4]>::new();
-                    let mut max_ascent = 0.0f32;
-                    let mut max_descent = 0.0f32;
-                    {
-                        string.replace_str(
-                            &utf16_cf_string_with_ascii(text, text_is_ascii),
-                            CFRange::init(0, 0),
-                        );
-                        let mut text = text;
-                        let mut utf16_start = 0;
-                        // CoreText merges adjacent runs that end up in equal fonts, including runs of
-                        // different fonts that fall back to the same one, so every other run that draws
-                        // text is set a hair larger to keep ligatures from forming across them. The first
-                        // run keeps its exact size: SF tracks by its exact point size, and a nudged size
-                        // draws wider or narrower than AppKit sets the same text.
-                        let mut break_ligature = false;
-                        let state = state.read();
-                        for run in font_runs {
-                            let text_run;
-                            (text_run, text) = text.split_at(run.len);
+                WordLayoutOutcome::Skipped => Self::shape_line_with_core_text(
+                    state,
+                    text,
+                    text_is_ascii,
+                    font_size,
+                    font_runs,
+                    sized_fonts,
+                ),
+            };
+        Self::extract_line_layout(
+            state,
+            text,
+            text_is_ascii,
+            font_size,
+            font_runs,
+            &line,
+            &requested_fonts,
+            max_ascent,
+            max_descent,
+        )
+    }
 
-                            let length = if text_is_ascii || text_run.is_ascii() {
-                                text_run.len() as CFIndex
-                            } else {
-                                text_run.encode_utf16().count() as CFIndex
-                            };
-                            let cf_range = CFRange::init(utf16_start, length);
-                            utf16_start += length;
-                            let loaded = &state.fonts[run.font_id.0];
-                            let font = &loaded.font;
+    fn shape_line_with_core_text(
+        state: &RwLock<Self>,
+        text: &str,
+        text_is_ascii: bool,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        sized_fonts: &SizedFonts,
+    ) -> (CTLine, SmallVec<[(CFIndex, CTFont); 4]>, f32, f32) {
+        // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
+        let mut string = CFMutableAttributedString::new();
+        let mut requested_fonts = SmallVec::<[(CFIndex, CTFont); 4]>::new();
+        let mut max_ascent = 0.0f32;
+        let mut max_descent = 0.0f32;
+        {
+            string.replace_str(
+                &utf16_cf_string_with_ascii(text, text_is_ascii),
+                CFRange::init(0, 0),
+            );
+            let mut text = text;
+            let mut utf16_start = 0;
+            // CoreText merges adjacent runs that end up in equal fonts, including runs of
+            // different fonts that fall back to the same one, so every other run that draws
+            // text is set a hair larger to keep ligatures from forming across them. The first
+            // run keeps its exact size: SF tracks by its exact point size, and a nudged size
+            // draws wider or narrower than AppKit sets the same text.
+            let mut break_ligature = false;
+            let state = state.read();
+            for run in font_runs {
+                let text_run;
+                (text_run, text) = text.split_at(run.len);
 
-                            let font_metrics = &loaded.metrics;
-                            let font_scale =
-                                f32::from(font_size) / font_metrics.units_per_em as f32;
-                            max_ascent = max_ascent.max(font_metrics.ascent * font_scale);
-                            max_descent = max_descent.max(-font_metrics.descent * font_scale);
+                let length = if text_is_ascii || text_run.is_ascii() {
+                    text_run.len() as CFIndex
+                } else {
+                    text_run.encode_utf16().count() as CFIndex
+                };
+                let cf_range = CFRange::init(utf16_start, length);
+                utf16_start += length;
+                let loaded = &state.fonts[run.font_id.0];
+                let font = &loaded.font;
 
-                            let font_size = if break_ligature {
-                                px(f32::from(font_size).next_up())
-                            } else {
-                                font_size
-                            };
-                            let sized_font =
-                                sized_fonts.get(run.font_id, font_size, || font.native_font());
-                            // SAFETY: the range covers this run in the attributed string.
-                            unsafe {
-                                string.set_attribute(cf_range, kCTFontAttributeName, &sized_font);
-                            }
-                            requested_fonts.push((utf16_start, sized_font));
-                            // Files often start with a byte order mark, which draws nothing, so a run of just
-                            // that mark at the start of the line doesn't take the exact size from the text
-                            // after it.
-                            let leading_byte_order_mark =
-                                cf_range.location == 0 && text_run == "\u{feff}";
-                            if length > 0 && !leading_byte_order_mark {
-                                break_ligature = !break_ligature;
-                            }
-                        }
+                let font_metrics = &loaded.metrics;
+                let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
+                max_ascent = max_ascent.max(font_metrics.ascent * font_scale);
+                max_descent = max_descent.max(-font_metrics.descent * font_scale);
+
+                let font_size = if break_ligature {
+                    px(f32::from(font_size).next_up())
+                } else {
+                    font_size
+                };
+                let sized_font = sized_fonts.get(run.font_id, font_size, || font.native_font());
+                // SAFETY: the range covers this run in the attributed string.
+                unsafe {
+                    string.set_attribute(cf_range, kCTFontAttributeName, &sized_font);
+                }
+                requested_fonts.push((utf16_start, sized_font));
+                // Files often start with a byte order mark, which draws nothing, so a run of just
+                // that mark at the start of the line doesn't take the exact size from the text
+                // after it.
+                let leading_byte_order_mark = cf_range.location == 0 && text_run == "\u{feff}";
+                if length > 0 && !leading_byte_order_mark {
+                    break_ligature = !break_ligature;
+                }
+            }
+        }
+        if text.as_bytes().contains(&b'\t')
+            && let Some(first_run) = font_runs.first()
+        {
+            let key = (first_run.font_id, font_size);
+            let cached_paragraph_style = state
+                .read()
+                .tab_paragraph_styles
+                .get(&key)
+                .map(|paragraph_style| paragraph_style.0.clone());
+            let paragraph_style = match cached_paragraph_style {
+                Some(paragraph_style) => paragraph_style,
+                None => {
+                    let font = state.read().fonts[first_run.font_id.0]
+                        .font
+                        .native_font()
+                        .clone_with_font_size(font_size.into());
+                    let mut space = CFMutableAttributedString::new();
+                    space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
+                    unsafe {
+                        space.set_attribute(CFRange::init(0, 1), kCTFontAttributeName, &font);
                     }
-                    if text.as_bytes().contains(&b'\t')
-                        && let Some(first_run) = font_runs.first()
+                    let space = CTLine::new_with_attributed_string(space.as_concrete_TypeRef());
+                    let interval = 4.0 * space.get_typographic_bounds().width;
+                    let tab_stops = CFArray::<CFType>::from_CFTypes(&[]);
+                    let tab_stops = tab_stops.as_concrete_TypeRef();
+                    let settings = [
+                        CTParagraphStyleSetting {
+                            spec: CTParagraphStyleSpecifier::TabStops,
+                            valueSize: std::mem::size_of_val(&tab_stops),
+                            value: NonNull::from(&tab_stops).cast(),
+                        },
+                        CTParagraphStyleSetting {
+                            spec: CTParagraphStyleSpecifier::DefaultTabInterval,
+                            valueSize: std::mem::size_of_val(&interval),
+                            value: NonNull::from(&interval).cast(),
+                        },
+                    ];
+                    let paragraph_style =
+                        unsafe { CTParagraphStyle::new(settings.as_ptr(), settings.len()) };
+                    let paragraph_style = TabParagraphStyle(unsafe {
+                        CFType::wrap_under_get_rule(
+                            (&*paragraph_style as *const CTParagraphStyle).cast(),
+                        )
+                    });
+                    let mut state = state.write();
+                    // Font sizes can animate, as for `sized_fonts`.
+                    if state.tab_paragraph_styles.len() >= MAX_SIZED_FONTS
+                        && !state.tab_paragraph_styles.contains_key(&key)
                     {
-                        let key = (first_run.font_id, font_size);
-                        let cached_paragraph_style = state
-                            .read()
-                            .tab_paragraph_styles
-                            .get(&key)
-                            .map(|paragraph_style| paragraph_style.0.clone());
-                        let paragraph_style = match cached_paragraph_style {
-                            Some(paragraph_style) => paragraph_style,
-                            None => {
-                                let font = state.read().fonts[first_run.font_id.0]
-                                    .font
-                                    .native_font()
-                                    .clone_with_font_size(font_size.into());
-                                let mut space = CFMutableAttributedString::new();
-                                space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
-                                unsafe {
-                                    space.set_attribute(
-                                        CFRange::init(0, 1),
-                                        kCTFontAttributeName,
-                                        &font,
-                                    );
-                                }
-                                let space =
-                                    CTLine::new_with_attributed_string(space.as_concrete_TypeRef());
-                                let interval = 4.0 * space.get_typographic_bounds().width;
-                                let tab_stops = CFArray::<CFType>::from_CFTypes(&[]);
-                                let tab_stops = tab_stops.as_concrete_TypeRef();
-                                let settings = [
-                                    CTParagraphStyleSetting {
-                                        spec: CTParagraphStyleSpecifier::TabStops,
-                                        valueSize: std::mem::size_of_val(&tab_stops),
-                                        value: NonNull::from(&tab_stops).cast(),
-                                    },
-                                    CTParagraphStyleSetting {
-                                        spec: CTParagraphStyleSpecifier::DefaultTabInterval,
-                                        valueSize: std::mem::size_of_val(&interval),
-                                        value: NonNull::from(&interval).cast(),
-                                    },
-                                ];
-                                let paragraph_style = unsafe {
-                                    CTParagraphStyle::new(settings.as_ptr(), settings.len())
-                                };
-                                let paragraph_style = TabParagraphStyle(unsafe {
-                                    CFType::wrap_under_get_rule(
-                                        (&*paragraph_style as *const CTParagraphStyle).cast(),
-                                    )
-                                });
-                                let mut state = state.write();
-                                // Font sizes can animate, as for `sized_fonts`.
-                                if state.tab_paragraph_styles.len() >= MAX_SIZED_FONTS
-                                    && !state.tab_paragraph_styles.contains_key(&key)
-                                {
-                                    state.tab_paragraph_styles.clear();
-                                }
-                                state
-                                    .tab_paragraph_styles
-                                    .entry(key)
-                                    .or_insert(paragraph_style)
-                                    .0
-                                    .clone()
-                            }
-                        };
-                        unsafe {
-                            string.set_attribute(
-                                CFRange::init(0, string.char_len()),
-                                kCTParagraphStyleAttributeName,
-                                &paragraph_style,
-                            );
-                        }
+                        state.tab_paragraph_styles.clear();
                     }
-                    // Retrieve the glyphs from the shaped line, converting UTF16 offsets to UTF8 offsets.
-                    let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
-                    (line, requested_fonts, max_ascent, max_descent)
+                    state
+                        .tab_paragraph_styles
+                        .entry(key)
+                        .or_insert(paragraph_style)
+                        .0
+                        .clone()
                 }
             };
+            unsafe {
+                string.set_attribute(
+                    CFRange::init(0, string.char_len()),
+                    kCTParagraphStyleAttributeName,
+                    &paragraph_style,
+                );
+            }
+        }
+        // Retrieve the glyphs from the shaped line, converting UTF16 offsets to UTF8 offsets.
+        let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+        (line, requested_fonts, max_ascent, max_descent)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_line_layout(
+        state: &RwLock<Self>,
+        text: &str,
+        text_is_ascii: bool,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        line: &CTLine,
+        requested_fonts: &[(CFIndex, CTFont)],
+        max_ascent: f32,
+        max_descent: f32,
+    ) -> LineLayout {
         let glyph_runs = line.glyph_runs();
         let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
         let mut ix_converter = StringIndexConverter::new(text);
