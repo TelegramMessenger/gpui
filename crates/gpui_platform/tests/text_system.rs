@@ -4064,3 +4064,127 @@ impl MissingGlyphSink for CollectedMissingGlyphs {
             .extend(missing_glyphs);
     }
 }
+
+#[test]
+fn wrapped_mixed_caret_steps_match_full_visual_walks_on_platform_shaping() -> Result<()> {
+    use gpui::{VisualCaretDirection, WrapAffinity};
+
+    let system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
+    system.add_fonts(vec![
+        Cow::Borrowed(IBM_PLEX),
+        Cow::Borrowed(NOTO_HEBREW),
+        Cow::Borrowed(NOTO_ARABIC),
+    ])?;
+    let font = Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "Noto Sans Hebrew".into(),
+            "Noto Sans Arabic".into(),
+        ])),
+        ..font("IBM Plex Sans")
+    };
+    let window = WindowTextSystem::new(system);
+    let samples = [
+        format!(
+            "Start here {} done now",
+            "office notes שלום עולם and status ".repeat(8)
+        ),
+        format!(
+            "שלום לכולם {} סוף",
+            "מחיר 1234 office notes שלום עולם ".repeat(8)
+        ),
+        format!(
+            "مَرْحَبًا بِالْعَالَمِ {} 2026",
+            "مَرْحَبًا 1234 office notes ".repeat(8)
+        ),
+    ];
+
+    for text in samples {
+        let runs = [TextRun {
+            len: text.len(),
+            font: font.clone(),
+            ..Default::default()
+        }];
+        for width in [px(120.), px(280.)] {
+            let mut lines = window.shape_text(
+                SharedString::from(text.clone()),
+                px(14.),
+                &runs,
+                Some(width),
+                None,
+            )?;
+            assert_eq!(lines.len(), 1);
+            let line = lines.remove(0);
+            assert!(line.row_count() > 1, "expected wrapped rows for {text:?}");
+
+            for affinity in [WrapAffinity::Upstream, WrapAffinity::Downstream] {
+                let mut leftmost = 0;
+                while let Some(prev) =
+                    line.visual_index_from(leftmost, VisualCaretDirection::Left, 1, affinity)
+                {
+                    assert_ne!(prev, leftmost);
+                    leftmost = prev;
+                }
+                let mut right_walk = vec![leftmost];
+                let mut cur = leftmost;
+                while let Some(next) =
+                    line.visual_index_from(cur, VisualCaretDirection::Right, 1, affinity)
+                {
+                    assert_ne!(next, cur);
+                    right_walk.push(next);
+                    cur = next;
+                }
+                assert!(
+                    right_walk.len() > 20,
+                    "expected full multi-row walk for {text:?}, got {} stops",
+                    right_walk.len()
+                );
+                let mut left_walk = vec![cur];
+                while let Some(prev) =
+                    line.visual_index_from(cur, VisualCaretDirection::Left, 1, affinity)
+                {
+                    assert_ne!(prev, cur);
+                    left_walk.push(prev);
+                    cur = prev;
+                }
+                let mut expected_left = right_walk.clone();
+                expected_left.reverse();
+                assert_eq!(
+                    left_walk, expected_left,
+                    "walk asymmetry at width={width:?}"
+                );
+
+                let start = right_walk[0];
+                let end = *right_walk.last().unwrap();
+                for step in [0, 1, 2, 5, right_walk.len() / 2, right_walk.len() - 1] {
+                    assert_eq!(
+                        line.visual_index_from(start, VisualCaretDirection::Right, step, affinity),
+                        Some(right_walk[step]),
+                    );
+                    assert_eq!(
+                        line.visual_index_from(end, VisualCaretDirection::Left, step, affinity),
+                        Some(left_walk[step]),
+                    );
+                }
+                assert_eq!(
+                    line.visual_index_from(
+                        start,
+                        VisualCaretDirection::Right,
+                        right_walk.len(),
+                        affinity
+                    ),
+                    None
+                );
+                assert_eq!(
+                    line.visual_index_from(
+                        end,
+                        VisualCaretDirection::Left,
+                        left_walk.len(),
+                        affinity
+                    ),
+                    None
+                );
+            }
+        }
+    }
+    Ok(())
+}
