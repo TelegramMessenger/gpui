@@ -1087,7 +1087,8 @@ impl WindowResources {
         );
 
         let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
+            // Windows limits windows without `WS_POPUP` to the size of all monitors.
+            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WS_POPUP)
         } else {
             let mut dwstyle = WS_SYSMENU;
 
@@ -6170,6 +6171,55 @@ pub(crate) mod tests {
         )?;
         assert_eq!(saved, WindowBounds::Maximized(frame));
         Ok(())
+    }
+
+    #[test]
+    fn a_popup_can_be_larger_than_the_monitors() -> anyhow::Result<()> {
+        use gpui::{AppContext, Empty, WindowBounds, WindowKind, WindowOptions};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXMAXTRACK, SM_CYMAXTRACK,
+        };
+
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform,
+            WindowBounds::Windowed,
+            None,
+            async |cx, _, _| -> anyhow::Result<()> {
+                // SAFETY: Reading system metrics has no preconditions.
+                let limit = unsafe {
+                    size(
+                        DevicePixels(GetSystemMetrics(SM_CXMAXTRACK)),
+                        DevicePixels(GetSystemMetrics(SM_CYMAXTRACK)),
+                    )
+                };
+                let scale_factor = cx.update(|window, _| window.scale_factor())?;
+                let larger = |extra| limit + size(DevicePixels(extra), DevicePixels(extra));
+                let requested =
+                    Bounds::new(point(DevicePixels(-50), DevicePixels(-50)), larger(100));
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(requested.to_pixels(scale_factor))),
+                    show: false,
+                    titlebar: None,
+                    kind: WindowKind::PopUp,
+                    ..Default::default()
+                };
+                let popup = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+                let opened = popup.update(cx, |_, window, _| window.bounds().size)?;
+                let opened = opened.to_device_pixels(scale_factor);
+                anyhow::ensure!(opened == larger(100), "opened with {opened:?}");
+
+                popup.update(cx, |_, window, _| {
+                    window.resize(larger(200).to_pixels(scale_factor));
+                })?;
+                // Window operations run on the foreground queue after the GPUI update.
+                cx.foreground_executor().spawn(async {}).await;
+                let resized = popup.update(cx, |_, window, _| window.viewport_size())?;
+                let resized = resized.to_device_pixels(scale_factor);
+                anyhow::ensure!(resized == larger(200), "resized to {resized:?}");
+                Ok(())
+            },
+        )?
     }
 
     #[test]
