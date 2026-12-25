@@ -246,6 +246,9 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
+        if self.is_fullscreen() {
+            return;
+        }
         self.change_bounds(Bounds::new(self.bounds().origin, size));
     }
 
@@ -584,6 +587,23 @@ mod tests {
         window.toggle_fullscreen();
         window.set_bounds(other, None);
         assert_eq!(window.window_bounds(), WindowBounds::Windowed(other));
+    }
+
+    #[crate::test]
+    fn fullscreen_windows_ignore_resize(cx: &mut TestAppContext) {
+        let bounds = Bounds::new(point(px(1.), px(2.)), size(px(30.), px(40.)));
+        let other = size(px(70.), px(80.));
+        let mut window = open(&headless_windows(cx), WindowBounds::Fullscreen(bounds));
+        window.resize(other);
+        assert_eq!(window.bounds(), bounds);
+        assert_eq!(window.window_bounds(), WindowBounds::Fullscreen(bounds));
+
+        window.toggle_fullscreen();
+        window.resize(other);
+        assert_eq!(
+            window.window_bounds(),
+            WindowBounds::Windowed(Bounds::new(bounds.origin, other))
+        );
     }
 
     #[crate::test]

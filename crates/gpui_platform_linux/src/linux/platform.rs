@@ -505,19 +505,9 @@ impl LinuxPlatform {
         };
         match backend {
             Some((backend, environment)) => {
-                let connection = match self.connect(backend, environment, startup) {
-                    Ok(connection) => connection,
-                    Err(error) => {
-                        let fallback = fallback_backend(self.allowed_modes, environment, backend)
-                            .filter(|_| may_fall_back);
-                        let Some(fallback) = fallback else {
-                            panic!("{error:#}");
-                        };
-                        log::warn!("{error:#}, trying the other display server");
-                        self.connect(fallback, environment, StartupEnvironment::default())
-                            .unwrap_or_else(|second| panic!("{error:#}\n{second:#}"))
-                    }
-                };
+                let connection = self
+                    .connect_with_fallback(backend, environment, startup, may_fall_back)
+                    .unwrap_or_else(|error| panic!("{error:#}"));
                 self.replace_connection(connection);
             }
             None => assert!(
@@ -577,6 +567,27 @@ impl LinuxPlatform {
         }
     }
 
+    fn connect_with_fallback(
+        &self,
+        backend: Backend,
+        environment: &GraphicalEnvironment,
+        startup: StartupEnvironment,
+        may_fall_back: bool,
+    ) -> anyhow::Result<DisplayConnection> {
+        let error = match self.connect(backend, environment, startup) {
+            Ok(connection) => return Ok(connection),
+            Err(error) => error,
+        };
+        let Some(fallback) =
+            fallback_backend(self.allowed_modes, environment, backend).filter(|_| may_fall_back)
+        else {
+            return Err(error);
+        };
+        log::warn!("{error:#}, trying the other display server");
+        self.connect(fallback, environment, StartupEnvironment::default())
+            .map_err(|second| anyhow!("{error:#}\n{second:#}"))
+    }
+
     /// Installs `connection`, then drops the previous one outside the borrow, since dropping a
     /// connection can call back into the platform.
     fn replace_connection(&self, connection: DisplayConnection) {
@@ -631,7 +642,12 @@ impl LinuxPlatform {
                     select_backend(self.allowed_modes, &environment)
                         .context("the environment names no allowed Wayland or X11 display server")
                         .and_then(|backend| {
-                            self.connect(backend, &environment, StartupEnvironment::default())
+                            self.connect_with_fallback(
+                                backend,
+                                &environment,
+                                StartupEnvironment::default(),
+                                true,
+                            )
                         })
                         .map(|connection| self.replace_connection(connection))
                 }
@@ -1398,8 +1414,12 @@ pub(super) async fn run_open_commands(
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 fn has_program(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
     let search_path = env::var_os("PATH").unwrap_or_default();
-    env::split_paths(&search_path).any(|directory| directory.join(name).is_file())
+    env::split_paths(&search_path).any(|directory| {
+        std::fs::metadata(directory.join(name))
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    })
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -4114,6 +4134,36 @@ mod display_mode_tests {
                 .expect("inspect fullscreen headless window");
             })
         });
+    }
+
+    #[cfg(all(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn switching_from_headless_to_windowed_falls_back_to_x11() {
+        const MISSING_X11_DISPLAY: &str = "gpui-nonexistent-x11-display:999999";
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::all()));
+        let environment = GraphicalEnvironment {
+            wayland_display: Some(MISSING_WAYLAND_DISPLAY.into()),
+            x11_display: Some(MISSING_X11_DISPLAY.into()),
+            ..GraphicalEnvironment::default()
+        };
+        let (sender, mut receiver) = oneshot::channel();
+        *platform.pending_mode.borrow_mut() = Some(WindowingRequest::Windowed(environment));
+        *platform.transition_waiter.borrow_mut() = Some(sender);
+
+        platform.apply_pending_mode();
+
+        let error = receiver
+            .try_recv()
+            .expect("transition waiter was not canceled")
+            .expect("transition waiter received a result")
+            .expect_err("neither display server exists");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("failed to connect to Wayland compositor"),
+            "{error}"
+        );
+        assert!(error.contains("failed to connect to X server"), "{error}");
+        assert_eq!(platform.compositor_name(), "headless");
     }
 
     #[cfg(feature = "wayland")]

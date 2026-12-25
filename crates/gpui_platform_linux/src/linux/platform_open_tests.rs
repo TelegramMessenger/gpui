@@ -82,6 +82,21 @@ fn a_file_opens_with_another_launcher_without_xdg_open() -> Result<()> {
 }
 
 #[test]
+fn a_file_opens_with_another_launcher_when_xdg_open_is_not_executable() -> Result<()> {
+    let test = "a_file_opens_with_another_launcher_when_xdg_open_is_not_executable";
+    let Some(pipe) = env::var_os(OPENED_ENV).map(PathBuf::from) else {
+        let directory = folder_with_launcher(test, "gio")?;
+        let xdg_open = directory.join("xdg-open");
+        fs::write(&xdg_open, "#!/bin/sh\n")?;
+        fs::set_permissions(xdg_open, fs::Permissions::from_mode(0o644))?;
+        return run_with_launcher(test, &directory);
+    };
+    LinuxPlatform::new(WindowingModes::HEADLESS).open_with_system(Path::new("/tmp/report.pdf"));
+    assert_eq!(wait_for_launcher(&pipe)?, "/tmp/report.pdf");
+    Ok(())
+}
+
+#[test]
 fn revealing_a_file_that_the_portal_cannot_show_opens_its_folder() -> Result<()> {
     let Some(pipe) = env::var_os(OPENED_ENV).map(PathBuf::from) else {
         let test = "revealing_a_file_that_the_portal_cannot_show_opens_its_folder";

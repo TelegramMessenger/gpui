@@ -1,0 +1,1 @@
+gpui_platform_linux: When switching from headless to windowed mode with a `WAYLAND_DISPLAY` that names no compositor, connect to the X server when `DISPLAY` is set, as an app that starts windowed with the display servers of its own environment does, instead of failing.

@@ -33,6 +33,8 @@ pub type ExternalDragPayloadSource =
 #[derive(Default)]
 pub(super) struct DragState {
     active: Option<ActiveDrag>,
+    /// Whether a callback runs that the active drag is hidden from. Stopping the drag clears it.
+    hidden: bool,
     platform: Option<PlatformDrag>,
     /// The window that last received the pointer. Other windows only know where it used to be.
     pointer_window: Option<WindowId>,
@@ -111,10 +113,10 @@ impl App {
 
     /// Stops active drag and clears any related effects.
     pub fn stop_active_drag(&mut self, window: &mut Window) -> bool {
-        if !self.has_active_drag() {
+        let was_hidden = mem::take(&mut self.drag.hidden);
+        if self.drag.active.take().is_none() && !was_hidden {
             return false;
         }
-        self.drag.active = None;
         if self.drag.platform.as_ref().is_some_and(|drag| {
             drag.source_window == window.window_handle().window_id()
                 && matches!(&drag.state, PlatformDragState::RestoredInSourceWindow)
@@ -239,7 +241,13 @@ impl App {
         callback: impl FnOnce(&AnyDrag, &mut Self) -> R,
     ) -> Option<R> {
         let drag = self.drag.active.take()?;
+        self.drag.hidden = true;
         let result = callback(&drag.item, self);
+        let was_stopped = !mem::take(&mut self.drag.hidden);
+        // The callback can stop the drag or start another one, which stays.
+        if was_stopped || self.drag.active.is_some() {
+            return None;
+        }
         // The window can close or the platform session can end while the drag is hidden.
         if drag
             .owner
@@ -397,7 +405,8 @@ impl App {
 mod tests {
     use super::*;
     use crate::{
-        FileDragPaths, FileDropEvent, InteractiveElement, Styled, TestAppContext, div, point, px,
+        AnyWindowHandle, FileDragPaths, FileDropEvent, InteractiveElement, Styled, TestAppContext,
+        div, point, px,
     };
     use std::path::PathBuf;
 
@@ -425,6 +434,49 @@ mod tests {
                     .unwrap();
             });
             assert!(!cx.has_active_drag());
+        });
+    }
+
+    #[gpui::test]
+    fn stopping_hidden_drag_during_callback_is_not_restored(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        cx.update(|cx| {
+            let source_window = window.window_id();
+            let window_handle: AnyWindowHandle = window.into();
+            let make_drag = |cx: &mut App, value: u32| AnyDrag {
+                view: cx.new(|_| Empty).into(),
+                value: Arc::new(value),
+                cursor_offset: Point::default(),
+                cursor_style: None,
+                external_payload_source: None,
+            };
+
+            let drag = make_drag(cx, 1);
+            cx.start_local_drag(source_window, drag);
+            let result = cx.style_drag_over(|_, cx| {
+                assert!(!cx.has_active_drag());
+                assert!(
+                    window_handle
+                        .update(cx, |_, window, cx| cx.stop_active_drag(window))
+                        .unwrap()
+                );
+                assert!(!cx.has_active_drag());
+            });
+            assert!(result.is_none());
+            assert!(!cx.has_active_drag());
+
+            let drag = make_drag(cx, 2);
+            cx.start_local_drag(source_window, drag);
+            cx.with_active_drag_hidden(|_, cx| {
+                let drag = make_drag(cx, 3);
+                cx.start_local_drag(source_window, drag);
+            });
+            assert!(cx.has_active_drag());
+            assert_eq!(
+                cx.active_drag_value()
+                    .and_then(|value| value.downcast_ref::<u32>().copied()),
+                Some(3)
+            );
         });
     }
 
