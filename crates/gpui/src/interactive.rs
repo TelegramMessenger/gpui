@@ -22,6 +22,18 @@ pub trait MouseEvent: InputEvent {}
 /// A gesture event from the platform.
 pub trait GestureEvent: InputEvent {}
 
+macro_rules! impl_input_event {
+    ($event:ident, $variant:ident $(, $marker:ident)*) => {
+        impl Sealed for $event {}
+        impl InputEvent for $event {
+            fn to_platform_input(self) -> PlatformInput {
+                PlatformInput::$variant(self)
+            }
+        }
+        $(impl $marker for $event {})*
+    };
+}
+
 /// The key down event equivalent for the platform.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KeyDownEvent {
@@ -36,13 +48,7 @@ pub struct KeyDownEvent {
     pub prefer_character_input: bool,
 }
 
-impl Sealed for KeyDownEvent {}
-impl InputEvent for KeyDownEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::KeyDown(self)
-    }
-}
-impl KeyEvent for KeyDownEvent {}
+impl_input_event!(KeyDownEvent, KeyDown, KeyEvent);
 
 /// The key up event equivalent for the platform.
 #[derive(Clone, Debug)]
@@ -51,13 +57,7 @@ pub struct KeyUpEvent {
     pub keystroke: Keystroke,
 }
 
-impl Sealed for KeyUpEvent {}
-impl InputEvent for KeyUpEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::KeyUp(self)
-    }
-}
-impl KeyEvent for KeyUpEvent {}
+impl_input_event!(KeyUpEvent, KeyUp, KeyEvent);
 
 /// The modifiers changed event equivalent for the platform.
 #[derive(Clone, Debug, Default)]
@@ -68,13 +68,7 @@ pub struct ModifiersChangedEvent {
     pub capslock: Capslock,
 }
 
-impl Sealed for ModifiersChangedEvent {}
-impl InputEvent for ModifiersChangedEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::ModifiersChanged(self)
-    }
-}
-impl KeyEvent for ModifiersChangedEvent {}
+impl_input_event!(ModifiersChangedEvent, ModifiersChanged, KeyEvent);
 
 impl Deref for ModifiersChangedEvent {
     type Target = Modifiers;
@@ -113,14 +107,7 @@ pub struct TouchDragEvent {
     pub position: Point<Pixels>,
 }
 
-impl Sealed for TouchDragEvent {}
-impl InputEvent for TouchDragEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::TouchDrag(self)
-    }
-}
-impl GestureEvent for TouchDragEvent {}
-impl MouseEvent for TouchDragEvent {}
+impl_input_event!(TouchDragEvent, TouchDrag, GestureEvent, MouseEvent);
 
 /// A back-navigation gesture, such as the iOS swipe from the leading screen
 /// edge.
@@ -156,14 +143,7 @@ pub enum BackGesturePhase {
     Cancelled,
 }
 
-impl Sealed for BackGestureEvent {}
-impl InputEvent for BackGestureEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::BackGesture(self)
-    }
-}
-impl GestureEvent for BackGestureEvent {}
-impl MouseEvent for BackGestureEvent {}
+impl_input_event!(BackGestureEvent, BackGesture, GestureEvent, MouseEvent);
 
 /// A phased long-press gesture recognized from a touch.
 #[derive(Clone, Debug)]
@@ -186,14 +166,7 @@ impl Default for LongPressEvent {
     }
 }
 
-impl Sealed for LongPressEvent {}
-impl InputEvent for LongPressEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::LongPress(self)
-    }
-}
-impl GestureEvent for LongPressEvent {}
-impl MouseEvent for LongPressEvent {}
+impl_input_event!(LongPressEvent, LongPress, GestureEvent, MouseEvent);
 
 /// Identifies one touch (finger or stylus contact) for its lifetime, from
 /// [`TouchPhase::Started`] through [`TouchPhase::Ended`] or
@@ -248,12 +221,7 @@ pub struct TouchEvent {
     pub timestamp: Option<Instant>,
 }
 
-impl Sealed for TouchEvent {}
-impl InputEvent for TouchEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::Touch(self)
-    }
-}
+impl_input_event!(TouchEvent, Touch);
 
 /// A mouse down event from the platform
 #[derive(Clone, Debug, Default)]
@@ -274,13 +242,7 @@ pub struct MouseDownEvent {
     pub first_mouse: bool,
 }
 
-impl Sealed for MouseDownEvent {}
-impl InputEvent for MouseDownEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::MouseDown(self)
-    }
-}
-impl MouseEvent for MouseDownEvent {}
+impl_input_event!(MouseDownEvent, MouseDown, MouseEvent);
 
 impl MouseDownEvent {
     /// Returns true if this mouse up event should focus the element.
@@ -308,14 +270,7 @@ pub struct MouseUpEvent {
     pub click_count: usize,
 }
 
-impl Sealed for MouseUpEvent {}
-impl InputEvent for MouseUpEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::MouseUp(self)
-    }
-}
-
-impl MouseEvent for MouseUpEvent {}
+impl_input_event!(MouseUpEvent, MouseUp, MouseEvent);
 
 impl MouseUpEvent {
     /// Returns true if this mouse up event should focus the element.
@@ -363,13 +318,7 @@ pub struct MousePressureEvent {
     pub modifiers: Modifiers,
 }
 
-impl Sealed for MousePressureEvent {}
-impl InputEvent for MousePressureEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::MousePressure(self)
-    }
-}
-impl MouseEvent for MousePressureEvent {}
+impl_input_event!(MousePressureEvent, MousePressure, MouseEvent);
 
 /// A click event that was generated by a keyboard button being pressed and released.
 #[derive(Clone, Debug, Default)]
@@ -614,13 +563,7 @@ pub struct MouseMoveEvent {
     pub modifiers: Modifiers,
 }
 
-impl Sealed for MouseMoveEvent {}
-impl InputEvent for MouseMoveEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::MouseMove(self)
-    }
-}
-impl MouseEvent for MouseMoveEvent {}
+impl_input_event!(MouseMoveEvent, MouseMove, MouseEvent);
 
 impl MouseMoveEvent {
     /// Returns true if the left mouse button is currently held down.
@@ -669,13 +612,7 @@ pub enum ScrollSource {
     Touch,
 }
 
-impl Sealed for ScrollEvent {}
-impl InputEvent for ScrollEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::Scroll(self)
-    }
-}
-impl MouseEvent for ScrollEvent {}
+impl_input_event!(ScrollEvent, Scroll, MouseEvent);
 
 impl Deref for ScrollEvent {
     type Target = Modifiers;
@@ -722,14 +659,7 @@ pub struct PinchEvent {
     pub phase: TouchPhase,
 }
 
-impl Sealed for PinchEvent {}
-impl InputEvent for PinchEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::Pinch(self)
-    }
-}
-impl GestureEvent for PinchEvent {}
-impl MouseEvent for PinchEvent {}
+impl_input_event!(PinchEvent, Pinch, GestureEvent, MouseEvent);
 
 impl Deref for PinchEvent {
     type Target = Modifiers;
@@ -836,14 +766,7 @@ pub struct MouseExitEvent {
     pub modifiers: Modifiers,
 }
 
-impl Sealed for MouseExitEvent {}
-impl InputEvent for MouseExitEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::MouseExited(self)
-    }
-}
-
-impl MouseEvent for MouseExitEvent {}
+impl_input_event!(MouseExitEvent, MouseExited, MouseEvent);
 
 impl Deref for MouseExitEvent {
     type Target = Modifiers;
@@ -935,13 +858,7 @@ pub enum FileDropEvent {
     Ended,
 }
 
-impl Sealed for FileDropEvent {}
-impl InputEvent for FileDropEvent {
-    fn to_platform_input(self) -> PlatformInput {
-        PlatformInput::FileDrop(self)
-    }
-}
-impl MouseEvent for FileDropEvent {}
+impl_input_event!(FileDropEvent, FileDrop, MouseEvent);
 
 /// An enum corresponding to all kinds of platform input events.
 #[derive(Clone, Debug)]
