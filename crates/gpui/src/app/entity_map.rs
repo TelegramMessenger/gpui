@@ -607,35 +607,41 @@ impl<T> From<Entity<T>> for AnyEntity {
     }
 }
 
-impl Hash for AnyEntity {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.entity_id.hash(state);
-    }
+macro_rules! impl_entity_identity {
+    ($handle:ident $(<$t:ident>)?) => {
+        impl$(<$t>)? Hash for $handle$(<$t>)? {
+            #[inline]
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.entity_id.hash(state);
+            }
+        }
+
+        impl$(<$t>)? PartialEq for $handle$(<$t>)? {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                self.entity_id == other.entity_id
+            }
+        }
+
+        impl$(<$t>)? Eq for $handle$(<$t>)? {}
+
+        impl$(<$t: 'static>)? Ord for $handle$(<$t>)? {
+            #[inline]
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.entity_id.cmp(&other.entity_id)
+            }
+        }
+
+        impl$(<$t: 'static>)? PartialOrd for $handle$(<$t>)? {
+            #[inline]
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+    };
 }
 
-impl PartialEq for AnyEntity {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.entity_id == other.entity_id
-    }
-}
-
-impl Eq for AnyEntity {}
-
-impl Ord for AnyEntity {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.entity_id.cmp(&other.entity_id)
-    }
-}
-
-impl PartialOrd for AnyEntity {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
+impl_entity_identity!(AnyEntity);
 
 impl std::fmt::Debug for AnyEntity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -773,40 +779,12 @@ impl<T> std::fmt::Debug for Entity<T> {
     }
 }
 
-impl<T> Hash for Entity<T> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.any_entity.hash(state);
-    }
-}
-
-impl<T> PartialEq for Entity<T> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.any_entity == other.any_entity
-    }
-}
-
-impl<T> Eq for Entity<T> {}
+impl_entity_identity!(Entity<T>);
 
 impl<T> PartialEq<WeakEntity<T>> for Entity<T> {
     #[inline]
     fn eq(&self, other: &WeakEntity<T>) -> bool {
         self.any_entity.entity_id() == other.entity_id()
-    }
-}
-
-impl<T: 'static> Ord for Entity<T> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.entity_id().cmp(&other.entity_id())
-    }
-}
-
-impl<T: 'static> PartialOrd for Entity<T> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
     }
 }
 
@@ -950,35 +928,7 @@ impl<T> From<WeakEntity<T>> for AnyWeakEntity {
     }
 }
 
-impl Hash for AnyWeakEntity {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.entity_id.hash(state);
-    }
-}
-
-impl PartialEq for AnyWeakEntity {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.entity_id == other.entity_id
-    }
-}
-
-impl Eq for AnyWeakEntity {}
-
-impl Ord for AnyWeakEntity {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.entity_id.cmp(&other.entity_id)
-    }
-}
-
-impl PartialOrd for AnyWeakEntity {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
+impl_entity_identity!(AnyWeakEntity);
 
 /// A weak reference to a entity of the given type.
 #[derive(Deref, DerefMut)]
@@ -1073,40 +1023,12 @@ impl<T: 'static> WeakEntity<T> {
     }
 }
 
-impl<T> Hash for WeakEntity<T> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.any_entity.hash(state);
-    }
-}
-
-impl<T> PartialEq for WeakEntity<T> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.any_entity == other.any_entity
-    }
-}
-
-impl<T> Eq for WeakEntity<T> {}
+impl_entity_identity!(WeakEntity<T>);
 
 impl<T> PartialEq<Entity<T>> for WeakEntity<T> {
     #[inline]
     fn eq(&self, other: &Entity<T>) -> bool {
         self.entity_id() == other.any_entity.entity_id()
-    }
-}
-
-impl<T: 'static> Ord for WeakEntity<T> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.entity_id().cmp(&other.entity_id())
-    }
-}
-
-impl<T: 'static> PartialOrd for WeakEntity<T> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
     }
 }
 
@@ -1427,6 +1349,35 @@ mod test {
 
     struct TestEntity {
         pub i: i32,
+    }
+
+    #[test]
+    fn entity_identity_survives_erasure_and_release() {
+        use std::hash::{BuildHasher, RandomState};
+
+        let mut map = EntityMap::new();
+        let first = map.insert(map.reserve(), TestEntity { i: 1 });
+        let second = map.insert(map.reserve(), TestEntity { i: 1 });
+        let weak = first.downgrade();
+        let erased = super::AnyEntity::from(first.clone());
+        let erased_weak = erased.downgrade();
+        let hash = RandomState::new();
+        let expected = hash.hash_one(first.entity_id());
+        let order = first.entity_id().cmp(&second.entity_id());
+        assert_ne!(first, second);
+        assert_eq!(first, weak);
+        assert_eq!(weak, first);
+        assert_eq!(first.cmp(&second), order);
+        assert_eq!(erased.cmp(&second.clone().into()), order);
+        assert_eq!(hash.hash_one(&first), expected);
+        assert_eq!(hash.hash_one(&erased), expected);
+        drop((first, erased));
+        assert_eq!(map.take_dropped().len(), 1);
+        assert_eq!(erased_weak, weak.clone().into());
+        assert_eq!(weak.cmp(&second.downgrade()), order);
+        assert_eq!(erased_weak.cmp(&second.downgrade().into()), order);
+        assert_eq!(hash.hash_one(&weak), expected);
+        assert_eq!(hash.hash_one(&erased_weak), expected);
     }
 
     #[test]
