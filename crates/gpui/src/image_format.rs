@@ -63,6 +63,22 @@ impl ImageFormat {
         })
     }
 
+    /// The format of a file with this extension, in any case and without a dot.
+    #[doc(hidden)]
+    pub fn from_extension(extension: &str) -> Option<Self> {
+        Some(match extension.to_ascii_lowercase().as_str() {
+            "png" => Self::PNG,
+            "jpg" | "jpeg" | "jfif" => Self::JPEG,
+            "webp" => Self::WEBP,
+            "gif" => Self::GIF,
+            "svg" => Self::SVG,
+            "bmp" => Self::BMP,
+            "tif" | "tiff" => Self::TIFF,
+            "ico" => Self::ICO,
+            _ => return None,
+        })
+    }
+
     /// The canonical MIME type without parameters.
     pub fn mime_type(&self) -> &str {
         &self.0

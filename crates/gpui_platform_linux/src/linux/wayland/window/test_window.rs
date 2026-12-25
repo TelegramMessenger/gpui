@@ -104,6 +104,7 @@ impl WaylandWindow {
             input_handler: Rc::new(InputHandlerSlot::default()),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,
+            accepted_content: Rc::default(),
         })
     }
 }

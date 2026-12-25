@@ -2,9 +2,10 @@
 use super::WaylandConnection;
 use crate::linux::{LinuxCommon, wayland::clipboard::TEXT_MIME_TYPES};
 use gpui::{
-    Bounds, ClipboardEntry, ClipboardItem, ClipboardKind, Empty, ExternalDragPayload,
-    ExternalPaths, FileDragPaths, GraphicalEnvironment, Pixels, PlatformWindow, Point, Size,
-    WindowBounds, WindowHandle, WindowKind, WindowParams, point, popup::PopupOptions, px, size,
+    Bounds, ClipboardEntry, ClipboardItem, ClipboardKind, Empty, ExternalContentKinds,
+    ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, GraphicalEnvironment, Pixels,
+    PlatformInput, PlatformWindow, Point, Size, WindowBounds, WindowHandle, WindowKind,
+    WindowParams, point, popup::PopupOptions, px, size,
 };
 use std::{
     any::Any,
@@ -383,6 +384,75 @@ fn a_window_behind_a_dialog_takes_no_files() {
         window(true).1.add_child(window(false).0.clone(), true);
     }
     assert_eq!(drag(&mut session, offer + 1), (0, 1));
+}
+
+#[test]
+fn content_is_only_read_after_a_drop_on_a_window_that_accepts_it() {
+    let mut session = Session::connect(&[("wl_data_device_manager", 3)]);
+    let window = session.open_window(1, WindowKind::Normal);
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    window.on_input(Box::new({
+        let heard = heard.clone();
+        move |input| {
+            heard.borrow_mut().push(input);
+            Default::default()
+        }
+    }));
+    let wm_base = session.bound("xdg_wm_base");
+    let surface = session.last_request(wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[1];
+    let manager = session.bound("wl_data_device_manager");
+    let get_device = wl_data_device_manager::REQ_GET_DATA_DEVICE_OPCODE;
+    let device = session.last_request(manager, get_device)[0];
+    let mut next_offer = 0xff00_0000;
+    // Drags an image with its address over the window and drops it. Returns the type that the
+    // window accepted, and what it asked for before and after the drop.
+    let mut drag = |session: &mut Session| {
+        let offer = next_offer;
+        next_offer += 1;
+        session.emit(device, wl_data_device::EVT_DATA_OFFER_OPCODE, &[offer]);
+        for mime_type in ["text/html", "text/plain", "image/webp", "image/png"] {
+            let mime_type = string_arguments(mime_type);
+            session.emit(offer, wl_data_offer::EVT_OFFER_OPCODE, &mime_type);
+        }
+        let enter = [offer, surface, 0, 0, offer];
+        session.emit(device, wl_data_device::EVT_ENTER_OPCODE, &enter);
+        session.emit(device, wl_data_device::EVT_MOTION_OPCODE, &[0, 256, 256]);
+        let requests = |session: &Session, opcode, skip: usize| {
+            let requests = session.requests(offer, opcode);
+            let types = requests.iter().map(|words| string(&words[skip..]));
+            types.collect::<Vec<_>>()
+        };
+        let accepted = requests(session, wl_data_offer::REQ_ACCEPT_OPCODE, 1);
+        let before = requests(session, wl_data_offer::REQ_RECEIVE_OPCODE, 0);
+        session.emit(device, wl_data_device::EVT_DROP_OPCODE, &[]);
+        let after = requests(session, wl_data_offer::REQ_RECEIVE_OPCODE, 0);
+        (accepted, before, after)
+    };
+    let nothing = Vec::<String>::new;
+    assert_eq!(drag(&mut session), (nothing(), nothing(), nothing()));
+    assert!(heard.borrow().is_empty());
+
+    let mut kinds = ExternalContentKinds {
+        image: true,
+        text: true,
+    };
+    for types in [&["image/png", "text/plain"][..], &["image/png"]] {
+        window.accept_external_content(kinds);
+        let types: Vec<_> = types.iter().map(|name| name.to_string()).collect();
+        let (accepted, before, after) = drag(&mut session);
+        assert_eq!((accepted, before), (vec!["image/png".into()], nothing()));
+        assert_eq!(after, types);
+        let heard = heard.take();
+        let [
+            PlatformInput::FileDrop(FileDropEvent::ContentEntered { kinds: entered, .. }),
+            PlatformInput::FileDrop(FileDropEvent::Pending { .. }),
+        ] = heard[..]
+        else {
+            panic!("unexpected input: {heard:?}");
+        };
+        assert_eq!(entered, kinds);
+        kinds.text = false;
+    }
 }
 
 #[test]

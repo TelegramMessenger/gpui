@@ -1347,6 +1347,96 @@ fn disabled_windows_refuse_file_drops() -> anyhow::Result<()> {
 }
 
 #[test]
+fn text_is_dropped_on_a_window_that_accepts_it() -> anyhow::Result<()> {
+    use super::super::file_drop_target;
+    use gpui::{ClipboardItem, ExternalContentKinds, FileDropEvent};
+    use windows::Win32::{
+        Foundation::{HGLOBAL, POINTL},
+        System::{
+            Com::{
+                DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+            },
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Ole::{CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_NONE},
+            SystemServices::MK_LBUTTON,
+        },
+        UI::Shell::SHCreateDataObject,
+    };
+
+    let results = with_custom_title_bar(|_, hwnd, _, platform| -> anyhow::Result<_> {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let (_, target) = file_drop_target(&inner);
+        let text: Vec<u16> = "a\r\ncat\0".encode_utf16().collect();
+        // SAFETY: The allocation holds the whole text, and the data object owns it after `SetData`.
+        let data: IDataObject = unsafe {
+            let global: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2)?;
+            let memory = GlobalLock(global).cast::<u16>();
+            anyhow::ensure!(!memory.is_null(), "no memory");
+            memory.copy_from_nonoverlapping(text.as_ptr(), text.len());
+            let _ = GlobalUnlock(global);
+            let format = FORMATETC {
+                cfFormat: CF_UNICODETEXT.0,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as _,
+            };
+            let medium = STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as _,
+                u: STGMEDIUM_0 { hGlobal: global },
+                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+            };
+            let data: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
+            data.SetData(&format, &medium, true)?;
+            data
+        };
+        let events = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Box::new({
+            let events = events.clone();
+            move |input| {
+                if let PlatformInput::FileDrop(event) = input {
+                    events.borrow_mut().push(event);
+                }
+                DispatchEventResult::default()
+            }
+        }));
+        let pos = POINTL { x: 64, y: 80 };
+        let mut results = Vec::new();
+        for text in [false, true] {
+            let image = true;
+            let accepted = ExternalContentKinds { image, text };
+            inner.state.accepted_content.set(accepted);
+            let mut effects = [DROPEFFECT_COPY; 3];
+            // SAFETY: The data object and the effects outlive all three synchronous COM calls.
+            unsafe {
+                target.DragEnter(&data, MK_LBUTTON, pos, &mut effects[0])?;
+                target.DragOver(MK_LBUTTON, pos, &mut effects[1])?;
+                target.Drop(&data, MK_LBUTTON, pos, &mut effects[2])?;
+            }
+            results.push((effects, events.take()));
+        }
+        Ok(results)
+    })??;
+    let [(refused, no_events), (accepted, events)] = &results[..] else {
+        panic!("two drags");
+    };
+    assert_eq!(*refused, [DROPEFFECT_NONE; 3]);
+    assert!(no_events.is_empty());
+    assert_eq!(*accepted, [DROPEFFECT_COPY; 3]);
+    let [
+        FileDropEvent::ContentEntered { kinds, .. },
+        FileDropEvent::Pending { .. },
+        FileDropEvent::ContentSubmit { item, .. },
+    ] = &events[..]
+    else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert!(kinds.text && !kinds.image);
+    assert_eq!(*item, ClipboardItem::new_string("a\ncat".into()));
+    Ok(())
+}
+
+#[test]
 fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
     let platform = Rc::new(WindowsPlatform::for_window_tests()?);
     let text = inspect_window_on(

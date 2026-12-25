@@ -4,20 +4,22 @@ use crate::{
     drawable_request::{Acquired, DrawableRequest},
     events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
-    main_thread_marker, ns_string, renderer,
+    main_thread_marker, ns_string,
+    pasteboard::{Pasteboard, dragged_content_types},
+    renderer,
 };
 use anyhow::Result;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId,
-    ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
-    InputRegion, KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, Task, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowKind, WindowParams,
-    WindowVisibility, point, px, size,
+    ExternalContentKinds, ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor,
+    FrameRequestSource, InputRegion, KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab,
+    Task, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowKind,
+    WindowParams, WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -43,7 +45,7 @@ use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSApplication, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBeep, NSButton, NSColor, NSDragOperation, NSDraggingContext,
     NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSDraggingItem,
-    NSEventModifierFlags, NSEventType, NSModalResponseAbort, NSPasteboardWriting,
+    NSEventModifierFlags, NSEventType, NSModalResponseAbort, NSPasteboard, NSPasteboardWriting,
     NSRequestUserAttentionType, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
@@ -739,6 +741,10 @@ struct MacWindowState {
     // Whether an input method has marked text in the focused element and not finished it.
     composing: bool,
     external_files_dragged: bool,
+    // What other applications can drop on the window besides files.
+    accepted_content: ExternalContentKinds,
+    // What to read after the drop, unless files are dragged.
+    dragged_content: ExternalContentKinds,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
     // When true, the whole content view is reported as app-owned titlebar content via
@@ -1201,15 +1207,7 @@ impl MacWindow {
                 screen: target_screen.as_deref()
             ];
             assert!(!native_window.is_null());
-            #[expect(
-                deprecated,
-                reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
-            )]
-            let () = msg_send![
-                native_window,
-                registerForDraggedTypes:
-                    &*NSArray::from_slice(&[NSFilenamesPboardType])
-            ];
+            register_dragged_types(native_window, ExternalContentKinds::default());
             let () = msg_send![
                 native_window,
                 setReleasedWhenClosed: Bool::NO
@@ -1291,6 +1289,8 @@ impl MacWindow {
                     do_command_handled: None,
                     composing: false,
                     external_files_dragged: false,
+                    accepted_content: ExternalContentKinds::default(),
+                    dragged_content: ExternalContentKinds::default(),
                     first_mouse: false,
                     app_owns_titlebar_drag,
                     fullscreen_on_activation: fullscreen && !show,
@@ -2650,6 +2650,15 @@ impl PlatformWindow for MacWindow {
             let event: *mut AnyObject = msg_send![app, currentEvent];
             let _: () = msg_send![window, performWindowDragWithEvent: event];
         }
+    }
+
+    fn accept_external_content(&self, kinds: ExternalContentKinds) {
+        let native_window = {
+            let mut state = self.0.lock();
+            state.accepted_content = kinds;
+            state.native_window
+        };
+        register_dragged_types(native_window, kinds);
     }
 
     fn can_start_external_drag(&self) -> bool {
@@ -4425,6 +4434,20 @@ fn screen_point_to_gpui_point(this: &AnyObject, position: NSPoint) -> Point<Pixe
     point(px(window_x as f32), px(window_y as f32))
 }
 
+/// Lets other applications drag files and the accepted content over the window.
+fn register_dragged_types(native_window: *mut AnyObject, accepted: ExternalContentKinds) {
+    let mut types = dragged_content_types(accepted);
+    #[expect(
+        deprecated,
+        reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
+    )]
+    // SAFETY: AppKit provides a process-lifetime type constant.
+    types.insert(0, unsafe { NSFilenamesPboardType }.retain());
+    let types = NSArray::from_retained_slice(&types);
+    // SAFETY: The caller passes its live window, and the selector takes an array of strings.
+    let () = unsafe { msg_send![native_window, registerForDraggedTypes: &*types] };
+}
+
 fn is_drag_from_this_window(this: &AnyObject, dragging_info: *mut AnyObject) -> bool {
     let source: *mut AnyObject = unsafe { msg_send![dragging_info, draggingSource] };
     std::ptr::eq(source as *const AnyObject, this as *const AnyObject)
@@ -4438,8 +4461,15 @@ extern "C" fn dragging_entered(
     let is_source_window = is_drag_from_this_window(this, dragging_info);
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
-    let paths = external_paths_from_event(dragging_info);
-    if let Some(event) = paths.map(|paths| FileDropEvent::Entered { position, paths })
+    let pasteboard = dragging_pasteboard(dragging_info);
+    let paths = pasteboard.as_deref().and_then(external_paths);
+    let accepted = window_state.lock().accepted_content;
+    let content = pasteboard
+        .filter(|_| paths.is_none() && !accepted.is_empty())
+        .map(|pasteboard| Pasteboard::new(pasteboard).offered_content(accepted))
+        .unwrap_or_default();
+    window_state.lock().dragged_content = content;
+    if let Some(event) = entered_event(position, paths, content)
         && send_file_drop_event(window_state, event)
     {
         if is_source_window {
@@ -4481,14 +4511,39 @@ extern "C" fn perform_drag_operation(
 ) -> Bool {
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
-    send_file_drop_event(window_state, FileDropEvent::Submit { position }).to_objc()
+    let content = mem::take(&mut window_state.lock().dragged_content);
+    let event = if content.is_empty() {
+        FileDropEvent::Submit { position }
+    } else {
+        let pasteboard = dragging_pasteboard(dragging_info).map(Pasteboard::new);
+        match pasteboard.and_then(|pasteboard| pasteboard.read_content(content)) {
+            Some(item) => FileDropEvent::ContentSubmit { position, item },
+            None => FileDropEvent::Exited,
+        }
+    };
+    let is_dropped = !matches!(event, FileDropEvent::Exited);
+    (send_file_drop_event(window_state, event) && is_dropped).to_objc()
 }
 
-fn external_paths_from_event(dragging_info: *mut AnyObject) -> Option<ExternalPaths> {
-    let pasteboard: *mut AnyObject = unsafe { msg_send![dragging_info, draggingPasteboard] };
-    if pasteboard.is_null() {
-        return None;
+/// Files come first. Without them, a drag brings the content that the window accepts.
+fn entered_event(
+    position: Point<Pixels>,
+    paths: Option<ExternalPaths>,
+    kinds: ExternalContentKinds,
+) -> Option<FileDropEvent> {
+    match paths {
+        Some(paths) => Some(FileDropEvent::Entered { position, paths }),
+        None if kinds.is_empty() => None,
+        None => Some(FileDropEvent::ContentEntered { position, kinds }),
     }
+}
+
+fn dragging_pasteboard(dragging_info: *mut AnyObject) -> Option<Retained<NSPasteboard>> {
+    // SAFETY: AppKit lends a live dragging info during its call, and the selector has no arguments.
+    unsafe { msg_send![dragging_info, draggingPasteboard] }
+}
+
+fn external_paths(pasteboard: &NSPasteboard) -> Option<ExternalPaths> {
     #[expect(
         deprecated,
         reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
@@ -4613,7 +4668,9 @@ fn accepts_file_drop_event(event: &FileDropEvent, active: bool) -> bool {
     active
         || !matches!(
             event,
-            FileDropEvent::Pending { .. } | FileDropEvent::Submit { .. }
+            FileDropEvent::Pending { .. }
+                | FileDropEvent::Submit { .. }
+                | FileDropEvent::ContentSubmit { .. }
         )
 }
 
@@ -4624,9 +4681,11 @@ fn send_file_drop_event(
     file_drop_event: FileDropEvent,
 ) -> bool {
     let external_files_dragged = match file_drop_event {
-        FileDropEvent::Entered { .. } => Some(true),
+        FileDropEvent::Entered { .. } | FileDropEvent::ContentEntered { .. } => Some(true),
         FileDropEvent::Exited | FileDropEvent::Ended => Some(false),
-        FileDropEvent::Pending { .. } | FileDropEvent::Submit { .. } => None,
+        FileDropEvent::Pending { .. }
+        | FileDropEvent::Submit { .. }
+        | FileDropEvent::ContentSubmit { .. } => None,
     };
 
     let lock = window_state.lock();
@@ -4879,11 +4938,31 @@ mod dropped_path_tests {
         for event in [
             FileDropEvent::Pending { position },
             FileDropEvent::Submit { position },
+            FileDropEvent::ContentSubmit {
+                position,
+                item: gpui::ClipboardItem::new_string("a cat".into()),
+            },
         ] {
             assert!(!accepts_file_drop_event(&event, false));
             assert!(accepts_file_drop_event(&event, true));
         }
         assert!(accepts_file_drop_event(&FileDropEvent::Ended, false));
+    }
+
+    #[test]
+    fn a_drag_with_files_brings_no_content() {
+        let position = Point::default();
+        let paths = || ExternalPaths(SmallVec::from_iter([PathBuf::from("/tmp/cat.png")]));
+        let content = ExternalContentKinds {
+            image: true,
+            text: false,
+        };
+        let none = ExternalContentKinds::default();
+        assert!(matches!(entered_event(position, Some(paths()), content),
+            Some(FileDropEvent::Entered { paths: files, .. }) if files == paths()));
+        assert!(matches!(entered_event(position, None, content),
+            Some(FileDropEvent::ContentEntered { kinds, .. }) if kinds == content));
+        assert!(entered_event(position, None, none).is_none());
     }
 
     #[test]

@@ -15,7 +15,7 @@ use log::Level;
 use smallvec::SmallVec;
 use std::{
     cell::{RefCell, RefMut},
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ops::{Deref, Range},
     path::PathBuf,
     rc::{Rc, Weak},
@@ -68,11 +68,13 @@ use crate::linux::{
     modifiers_from_xinput_info,
 };
 
+use crate::linux::dropped_content::{ContentFormat, DIRECT_SAVE, choose_content, content_kinds};
 use gpui::{
-    AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
-    Keystroke, Modifiers, ModifiersChangedEvent, Pixels, PlatformDisplay, PlatformFrameSignal,
-    PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, RequestFrameOptions, ScrollDelta,
-    Size, TouchPhase, Touches, WindowButtonLayout, WindowParams, WindowVisibility, point, px, size,
+    AnyWindowHandle, Bounds, ClipboardEntry, ClipboardItem, CursorStyle, ExternalContent,
+    ExternalContentKinds, FileDropEvent, FrameRequestSource, Keystroke, Modifiers,
+    ModifiersChangedEvent, Pixels, PlatformDisplay, PlatformFrameSignal, PlatformInput,
+    PlatformKeyboardLayout, PlatformWindow, Point, RequestFrameOptions, ScrollDelta, Size,
+    TouchPhase, Touches, WindowButtonLayout, WindowParams, WindowVisibility, point, px, size,
 };
 use gpui_renderer_wgpu::CompositorGpuHint;
 
@@ -91,7 +93,9 @@ const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 /// can arrive as fast as it is handled, and then the queue never gets empty.
 const EVENT_TIME_SLICE: Duration = Duration::from_millis(4);
 const XDND_TIMEOUT: Duration = Duration::from_secs(5);
-const XDND_MAX_BYTES: usize = 64 * 1024 * 1024;
+const XDND_MAX_BYTES: usize = ExternalContent::MAX_BYTES;
+/// The names of the types cost a round trip each.
+const XDND_MAX_NAMED_TYPES: usize = 256;
 
 pub(crate) struct WindowRef {
     window: X11WindowStatePtr,
@@ -174,10 +178,34 @@ struct Xdnd {
     position: Point<Pixels>,
     data: XdndData,
     drop_received: bool,
+    drop_time: xproto::Timestamp,
+    /// What to read after the drop if there are no files.
+    content: VecDeque<(xproto::Atom, ContentFormat)>,
+    /// The kinds of the content, once the window knows that it is dragged over it.
+    entered_content: Option<ExternalContentKinds>,
+    /// How to understand the content that is requested.
+    requested_content: Option<ContentFormat>,
+    received_content: Vec<ClipboardEntry>,
+}
+
+impl Xdnd {
+    /// Tells the window about the content at its position.
+    fn content_input(&mut self) -> PlatformInput {
+        let position = self.position;
+        PlatformInput::FileDrop(if self.entered_content.is_some() {
+            FileDropEvent::Pending { position }
+        } else {
+            let kinds = content_kinds(self.content.make_contiguous());
+            self.entered_content = Some(kinds);
+            FileDropEvent::ContentEntered { position, kinds }
+        })
+    }
 }
 
 enum XdndData {
     Unrequested,
+    /// The drag has no files. Its content is read after the drop.
+    Content,
     Requested(XdndRequest),
     Received,
     RetryOnDrop,
@@ -202,7 +230,11 @@ impl XdndData {
     fn request_mut(&mut self) -> Option<&mut XdndRequest> {
         match self {
             Self::Requested(request) => Some(request),
-            Self::Unrequested | Self::Received | Self::RetryOnDrop | Self::Failed => None,
+            Self::Unrequested
+            | Self::Content
+            | Self::Received
+            | Self::RetryOnDrop
+            | Self::Failed => None,
         }
     }
 }
@@ -1556,7 +1588,9 @@ impl X11Client {
             return Some(());
         }
         let connection = state.xcb_connection.clone();
-        let request = state.xdnd_state.as_mut()?.data.request_mut()?;
+        let drag = state.xdnd_state.as_mut()?;
+        let is_content = drag.requested_content.is_some();
+        let request = drag.data.request_mut()?;
         if window != request.window || selection_time.is_some() == request.incremental.is_some() {
             return None;
         }
@@ -1571,7 +1605,8 @@ impl X11Client {
         let remaining = request
             .incremental
             .as_ref()
-            .map(|incr| XDND_MAX_BYTES - incr.bytes.len());
+            .map(|incr| XDND_MAX_BYTES - incr.bytes.len())
+            .or(is_content.then_some(ExternalContent::MAX_BYTES));
         let limit = remaining.map_or(u32::MAX / 4, |bytes| bytes.div_ceil(4) as u32);
         let reply = xdnd_read_property(&connection, window, property, limit)
             .filter(|reply| reply.bytes_after == 0);
@@ -1612,6 +1647,13 @@ impl X11Client {
     }
 
     fn complete_xdnd_request(&self, result: Result<Vec<u8>, XdndRequestFailure>) -> Option<()> {
+        let requested_content = {
+            let mut state = self.0.borrow_mut();
+            state.xdnd_state.as_mut()?.requested_content.take()
+        };
+        if let Some(format) = requested_content {
+            return self.complete_xdnd_content_request(format, result);
+        }
         let abandoned = matches!(
             &result,
             Err(XdndRequestFailure::InvalidProperty | XdndRequestFailure::TimedOut)
@@ -1630,22 +1672,30 @@ impl X11Client {
             XdndData::Received
         } else if timed_out && !drag.drop_received {
             XdndData::RetryOnDrop
+        } else if !timed_out && !drag.content.is_empty() {
+            // A web page's address isn't a file, but there can be an image or text with it.
+            XdndData::Content
         } else {
             XdndData::Failed
         };
+        let has_content = matches!(new_data, XdndData::Content);
         let XdndData::Requested(request) = std::mem::replace(&mut drag.data, new_data) else {
             return None;
         };
-        let Xdnd {
-            target,
-            position,
-            drop_received,
-            source: _,
-            drag_type: _,
-            data: _,
-        } = *drag;
+        let (target, position) = (drag.target, drag.position);
+        let drop_received = drag.drop_received;
+        let content_input = (has_content && !drop_received).then(|| drag.content_input());
         state.close_xdnd_request(target, request, abandoned);
         drop(state);
+
+        if has_content && drop_received {
+            return self.request_xdnd_content();
+        }
+        if let Some(input) = content_input
+            && let Some(window) = self.get_window(target)
+        {
+            window.handle_input(input);
+        }
 
         if let Some(paths) = paths
             && let Some(window) = self.get_window(target)
@@ -1663,6 +1713,49 @@ impl X11Client {
         Some(())
     }
 
+    /// Reads the content of a drop, one type after the other, and ends the drag after the last.
+    fn request_xdnd_content(&self) -> Option<()> {
+        let mut state = self.0.borrow_mut();
+        let mut drag = state.xdnd_state.take()?;
+        while let Some((drag_type, format)) = drag.content.pop_front() {
+            let request = state.request_xdnd_data(drag.target, drag_type, drag.drop_time);
+            if let Some(request) = request.log_err() {
+                drag.data = XdndData::Requested(request);
+                drag.requested_content = Some(format);
+                state.xdnd_state = Some(drag);
+                return Some(());
+            }
+        }
+        let success = !drag.received_content.is_empty();
+        state.xdnd_state = Some(drag);
+        drop(state);
+        self.end_xdnd(success)
+    }
+
+    fn complete_xdnd_content_request(
+        &self,
+        format: ContentFormat,
+        result: Result<Vec<u8>, XdndRequestFailure>,
+    ) -> Option<()> {
+        let mut state = self.0.borrow_mut();
+        let drag = state.xdnd_state.as_mut()?;
+        let XdndData::Requested(request) = std::mem::replace(&mut drag.data, XdndData::Content)
+        else {
+            return None;
+        };
+        let abandoned = !matches!(result, Ok(_) | Err(XdndRequestFailure::Refused));
+        if matches!(result, Err(XdndRequestFailure::TimedOut)) {
+            // The source would not send the rest either.
+            drag.content.clear();
+        }
+        let entry = result.ok().and_then(|bytes| format.entry(bytes));
+        drag.received_content.extend(entry);
+        let target = drag.target;
+        state.close_xdnd_request(target, request, abandoned);
+        drop(state);
+        self.request_xdnd_content()
+    }
+
     fn end_xdnd(&self, success: bool) -> Option<()> {
         let mut state = self.0.borrow_mut();
         let Xdnd {
@@ -1671,10 +1764,14 @@ impl X11Client {
             position,
             data,
             drop_received,
-            drag_type: _,
+            entered_content,
+            received_content,
+            ..
         } = state.xdnd_state.take()?;
         let success = success && !state.is_blocked(target);
-        let entered = matches!(data, XdndData::Received);
+        let has_content = !received_content.is_empty();
+        let entered =
+            matches!(data, XdndData::Received) || entered_content.is_some() || has_content;
         if let XdndData::Requested(request) = data {
             state.close_xdnd_request(target, request, true);
         }
@@ -1686,7 +1783,13 @@ impl X11Client {
             if success {
                 // GPUI activates the app during the drop.
                 self.0.borrow_mut().drop_target = Some(target);
-                window.handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+                window.handle_input(PlatformInput::FileDrop(if has_content {
+                    let entries = received_content;
+                    let item = ClipboardItem { entries };
+                    FileDropEvent::ContentSubmit { position, item }
+                } else {
+                    FileDropEvent::Submit { position }
+                }));
                 self.0.borrow_mut().drop_target = None;
             } else {
                 window.handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
@@ -1804,21 +1907,27 @@ impl X11Client {
                         atoms.TEXT,
                         atoms.STRING,
                     ];
-                    let drag_type =
-                        xdnd_enter_atom(event.data, atoms.TextUriList, &supported_text, |source| {
-                            get_reply(
-                                || "Failed to get XDnD supported atoms",
-                                state.xcb_connection.get_property(
-                                    false,
-                                    source,
-                                    atoms.XdndTypeList,
-                                    AtomEnum::ANY,
-                                    0,
-                                    1024,
-                                ),
-                            )
-                            .log_with_level(Level::Warn)
-                        });
+                    let offered = xdnd_offered_atoms(event.data, |source| {
+                        get_reply(
+                            || "Failed to get XDnD supported atoms",
+                            state.xcb_connection.get_property(
+                                false,
+                                source,
+                                atoms.XdndTypeList,
+                                AtomEnum::ANY,
+                                0,
+                                1024,
+                            ),
+                        )
+                        .log_with_level(Level::Warn)
+                    });
+                    let drag_type = xdnd_preferred_atom(
+                        offered.iter().copied(),
+                        atoms.TextUriList,
+                        &supported_text,
+                    );
+                    let content =
+                        state.offered_xdnd_content(source, &offered, window.accepted_content());
                     drop(state);
                     self.end_xdnd(false);
                     self.0.borrow_mut().xdnd_state = Some(Xdnd {
@@ -1826,12 +1935,19 @@ impl X11Client {
                         target: event.window,
                         drag_type,
                         position: Point::default(),
-                        data: if drag_type == x11rb::NONE {
+                        data: if drag_type != atoms.TextUriList && !content.is_empty() {
+                            XdndData::Content
+                        } else if drag_type == x11rb::NONE {
                             XdndData::Failed
                         } else {
                             XdndData::Unrequested
                         },
                         drop_received: false,
+                        drop_time: x11rb::CURRENT_TIME,
+                        content,
+                        entered_content: None,
+                        requested_content: None,
+                        received_content: Vec::new(),
                     });
                     return Some(());
                 }
@@ -1866,20 +1982,30 @@ impl X11Client {
                     state.start_xdnd_request(arg3);
                     let drag = state.xdnd_state.as_mut()?;
                     drag.position = position;
-                    let entered = matches!(drag.data, XdndData::Received);
+                    let input = match drag.data {
+                        XdndData::Received => {
+                            Some(PlatformInput::FileDrop(FileDropEvent::Pending { position }))
+                        }
+                        XdndData::Content => Some(drag.content_input()),
+                        _ => None,
+                    };
                     state.answer_xdnd_position();
                     drop(state);
-                    if entered {
-                        window.handle_input(PlatformInput::FileDrop(FileDropEvent::Pending {
-                            position,
-                        }));
+                    if let Some(input) = input {
+                        window.handle_input(input);
                     }
                 } else if event.type_ == atoms.XdndDrop {
-                    state.xdnd_state.as_mut()?.drop_received = true;
+                    let drag = state.xdnd_state.as_mut()?;
+                    drag.drop_received = true;
+                    drag.drop_time = arg2;
                     state.start_xdnd_request(arg2);
                     let accepted = match state.xdnd_state.as_ref()?.data {
                         XdndData::Unrequested | XdndData::Requested(_) | XdndData::RetryOnDrop => {
                             return None;
+                        }
+                        XdndData::Content => {
+                            drop(state);
+                            return self.request_xdnd_content();
                         }
                         XdndData::Received => true,
                         XdndData::Failed => false,
@@ -3290,6 +3416,47 @@ impl X11Client {
 }
 
 impl X11ClientState {
+    /// Chooses the content that a drag has besides files, if the window accepts any.
+    fn offered_xdnd_content(
+        &self,
+        source: xproto::Window,
+        offered: &[xproto::Atom],
+        accepted: ExternalContentKinds,
+    ) -> VecDeque<(xproto::Atom, ContentFormat)> {
+        if accepted.is_empty() {
+            return VecDeque::new();
+        }
+        let offered = offered.iter().filter(|atom| **atom != x11rb::NONE);
+        let names: Vec<_> = offered
+            .take(XDND_MAX_NAMED_TYPES)
+            .map(|atom| (*atom, self.xcb_connection.get_atom_name(*atom)))
+            .collect();
+        let (atoms, names): (Vec<_>, Vec<_>) = names
+            .into_iter()
+            .filter_map(|(atom, name)| {
+                let name = get_reply(|| "Failed to name an XDnD type", name).log_err()?;
+                Some((atom, String::from_utf8(name.name).ok()?))
+            })
+            .unzip();
+        let saved = names.iter().position(|name| name == DIRECT_SAVE);
+        let file_name = saved.and_then(|saved| {
+            let property = self.xcb_connection.get_property(
+                false,
+                source,
+                atoms[saved],
+                AtomEnum::ANY,
+                0,
+                1024,
+            );
+            let property = get_reply(|| "Failed to get the XDnD file name", property);
+            String::from_utf8(property.log_err()?.value).ok()
+        });
+        choose_content(&names, file_name.as_deref(), accepted)
+            .into_iter()
+            .map(|(index, format)| (atoms[index], format))
+            .collect()
+    }
+
     fn start_xdnd_request(&mut self, time: xproto::Timestamp) {
         let Some(mut drag) = self.xdnd_state.take() else {
             return;
@@ -3333,7 +3500,7 @@ impl X11ClientState {
             XdndData::Unrequested | XdndData::Requested(_) | XdndData::RetryOnDrop => {
                 drag.drag_type == self.atoms.TextUriList
             }
-            XdndData::Received => true,
+            XdndData::Content | XdndData::Received => true,
             XdndData::Failed => false,
         };
         let accepted = accepted && !self.is_blocked(drag.target);
@@ -4206,19 +4373,18 @@ fn read_net_supported(
         .collect()
 }
 
-fn xdnd_enter_atom(
+/// The types that a drag offers when it enters a window.
+fn xdnd_offered_atoms(
     data: ClientMessageData,
-    uri_list: xproto::Atom,
-    supported_text: &[xproto::Atom],
     read_type_list: impl FnOnce(xproto::Window) -> Option<xproto::GetPropertyReply>,
-) -> xproto::Atom {
+) -> Vec<xproto::Atom> {
     let [source, flags, first, second, third] = data.as_data32();
     if flags & 1 != 0 {
         let reply = read_type_list(source);
         let offered = reply.as_ref().and_then(|reply| reply.value32());
-        xdnd_preferred_atom(offered.into_iter().flatten(), uri_list, supported_text)
+        offered.into_iter().flatten().collect()
     } else {
-        xdnd_preferred_atom([first, second, third], uri_list, supported_text)
+        vec![first, second, third]
     }
 }
 
@@ -5537,14 +5703,17 @@ mod tests {
             ..Default::default()
         };
 
-        let inline_target = xdnd_enter_atom(inline.data, uri_list, &supported_text, |_| {
+        let inline_offer = xdnd_offered_atoms(inline.data, |_| {
             panic!("inline XdndEnter should not read XdndTypeList");
         });
-        let property_target = xdnd_enter_atom(property.data, uri_list, &supported_text, |window| {
+        let property_offer = xdnd_offered_atoms(property.data, |window| {
             assert_eq!(window, source);
             Some(reply)
         });
-        assert_eq!([inline_target, property_target], [uri_list, uri_list]);
+        for offer in [inline_offer, property_offer] {
+            let target = xdnd_preferred_atom(offer, uri_list, &supported_text);
+            assert_eq!(target, uri_list);
+        }
     }
 
     #[test]
@@ -5559,8 +5728,9 @@ mod tests {
             ([unsupported, 0, 0], x11rb::NONE),
         ] {
             let data = ClientMessageData::from([100, 5 << 24, first, second, third]);
+            let offer = xdnd_offered_atoms(data, |_| None);
             assert_eq!(
-                xdnd_enter_atom(data, uri_list, &supported_text, |_| None),
+                xdnd_preferred_atom(offer, uri_list, &supported_text),
                 expected
             );
         }

@@ -43,22 +43,22 @@ use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
     Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
     AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, BackdropEffect, Background,
-    BorderStyle, Bounds, BoxShadow, Capslock, ContentMask, Context, CornerCurve, Corners,
-    CursorHideMode, CursorStyle, Decorations, DevicePixels, DisplayId, Edges, EffectEntryPoints,
-    EffectShader, EffectState, Entity, EntityId, EventEmitter, FileDropEvent, FocusHandle, FocusId,
-    FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
-    InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, NativeViewId, OperatingSystem, PaintCustom, PaintedPath, Path, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
-    RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId,
-    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility,
+    BorderStyle, Bounds, BoxShadow, Capslock, ClipboardEntry, ContentMask, Context, CornerCurve,
+    Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels, DisplayId, Edges,
+    EffectEntryPoints, EffectShader, EffectState, Entity, EntityId, EventEmitter, ExternalContent,
+    ExternalContentKinds, FileDropEvent, FocusHandle, FocusId, FontId, Global, GlobalElementId,
+    GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler, InputPreference, IsZero, KeyBinding,
+    KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId, Modifiers, ModifiersChangedEvent,
+    MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId,
+    OperatingSystem, PaintCustom, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
+    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
+    ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
+    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
+    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
+    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
+    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     app::{AccessRecording, Effect},
     arena::Arena,
     buffer_retention::{BufferRetention, min_capacity_for, shrink_map, shrink_set, shrink_vec},
@@ -4627,6 +4627,15 @@ impl Window {
         self.platform_window.start_window_move()
     }
 
+    /// Lets other applications drop these kinds of content on the window, such as an image from a
+    /// web page. Its elements get it as [`ExternalContent`]. By default, a window takes only files.
+    ///
+    /// Drags that are already over the window are not affected. On macOS, images that the source only
+    /// promises as files are not offered.
+    pub fn accept_external_content(&self, kinds: ExternalContentKinds) {
+        self.platform_window.accept_external_content(kinds);
+    }
+
     /// Sets the width of invisible client-side decorations.
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
@@ -8982,8 +8991,10 @@ impl Window {
             // find nothing hovered.
             PlatformInput::FileDrop(
                 FileDropEvent::Entered { .. }
+                | FileDropEvent::ContentEntered { .. }
                 | FileDropEvent::Pending { .. }
-                | FileDropEvent::Submit { .. },
+                | FileDropEvent::Submit { .. }
+                | FileDropEvent::ContentSubmit { .. },
             ) => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
             PlatformInput::KeyUp(_)
@@ -9018,6 +9029,14 @@ impl Window {
         // macOS also reports an exit after a drop, when the pointer is still in the window.
         let file_drag_left =
             matches!(event, PlatformInput::FileDrop(FileDropEvent::Exited)) && cx.has_active_drag();
+
+        if matches!(
+            event,
+            PlatformInput::MouseDown(_) | PlatformInput::MouseUp(_)
+        ) && cx.abandon_unread_content()
+        {
+            self.refresh();
+        }
 
         let event = match event {
             // Track the mouse position with our own state, since accessing the platform
@@ -9091,6 +9110,16 @@ impl Window {
                         modifiers: Modifiers::default(),
                     })
                 }
+                FileDropEvent::ContentEntered { position, kinds } => {
+                    self.mouse_position = position;
+                    let content = ExternalContent { kinds, item: None };
+                    cx.enter_platform_file_drag(self.handle.window_id(), position, content);
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::default(),
+                    })
+                }
                 FileDropEvent::Pending { position } => {
                     self.mouse_position = position;
                     PlatformInput::MouseMove(MouseMoveEvent {
@@ -9108,6 +9137,30 @@ impl Window {
                         modifiers: Modifiers::default(),
                         click_count: 1,
                     })
+                }
+                FileDropEvent::ContentSubmit { position, item } => {
+                    cx.activate(true);
+                    self.mouse_position = position;
+                    let has =
+                        |is_kind: fn(&ClipboardEntry) -> bool| item.entries().iter().any(is_kind);
+                    let kinds = ExternalContentKinds {
+                        image: has(|entry| matches!(entry, ClipboardEntry::Image(_))),
+                        text: has(|entry| matches!(entry, ClipboardEntry::String(_))),
+                    };
+                    let item = Some(item);
+                    let content = ExternalContent { kinds, item };
+                    cx.enter_platform_file_drag(self.handle.window_id(), position, content);
+                    if cx.is_dragging_external_content() {
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position,
+                            modifiers: Modifiers::default(),
+                            click_count: 1,
+                        })
+                    } else {
+                        // Another drag began before the source delivered the content.
+                        PlatformInput::FileDrop(FileDropEvent::Exited)
+                    }
                 }
                 FileDropEvent::Exited => {
                     cx.exit_platform_file_drag(self.handle.window_id());
@@ -11980,16 +12033,16 @@ mod tests {
 
     use crate::executor::TaskExt as _;
     use crate::{
-        AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
-        Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Empty, Entity,
-        ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
-        InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
-        LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-        Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
-        StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
-        TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
-        WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
-        size,
+        AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds,
+        ClipboardItem, ContentMask, Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent,
+        Empty, Entity, ExternalContent, ExternalContentKinds, ExternalDragPayload, ExternalPaths,
+        FileDragPaths, FileDropEvent, FocusHandle, InputEvent as _, InteractiveElement as _,
+        IntoElement, KeyDownEvent, Keystroke, LongPressEvent, Modifiers, MouseButton,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point,
+        Render, RequestFrameOptions, ScaledPixels, StatefulInteractiveElement as _, Styled,
+        TestAppContext, ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline,
+        UnderlineStyle, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla,
+        point, prelude::FluentBuilder as _, px, size,
     };
 
     #[gpui::test]
@@ -15802,6 +15855,76 @@ mod tests {
             cx.exit_platform_file_drag(second);
             assert!(!cx.has_active_drag());
         });
+    }
+
+    #[gpui::test]
+    fn external_content_is_dropped_with_what_the_source_delivered(cx: &mut TestAppContext) {
+        #[derive(Default)]
+        struct Heard {
+            moves: Vec<ExternalContent>,
+            drops: Vec<ExternalContent>,
+        }
+        struct ContentView(Rc<RefCell<Heard>>);
+
+        impl Render for ContentView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (moved, dropped) = (self.0.clone(), self.0.clone());
+                div()
+                    .size_full()
+                    .on_drop(|_: &ExternalPaths, _, _| panic!("there are no files"))
+                    .on_drag_move(move |event: &DragMoveEvent<ExternalContent>, _, cx| {
+                        moved.borrow_mut().moves.push(event.drag(cx).clone());
+                    })
+                    .on_drop(move |content: &ExternalContent, _, _| {
+                        dropped.borrow_mut().drops.push(content.clone());
+                    })
+            }
+        }
+
+        let heard = Rc::new(RefCell::new(Heard::default()));
+        let (_, mut cx) = cx.add_window_view(|_, _| ContentView(heard.clone()));
+        let cx = &mut cx;
+        let position = point(px(30.), px(30.));
+        let kinds = ExternalContentKinds {
+            image: true,
+            text: true,
+        };
+        let text = ClipboardItem::new_string("a cat".into());
+        let enter = || FileDropEvent::ContentEntered { position, kinds };
+        let submit = || FileDropEvent::ContentSubmit {
+            position,
+            item: text.clone(),
+        };
+
+        cx.simulate_event(enter());
+        cx.simulate_event(FileDropEvent::Pending { position });
+        let offered = ExternalContent { kinds, item: None };
+        assert_eq!(heard.take().moves, [offered.clone(), offered]);
+        cx.simulate_event(FileDropEvent::Exited);
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+
+        // The image could not be read, so there is only text.
+        let delivered = ExternalContent {
+            kinds: ExternalContentKinds {
+                image: false,
+                text: true,
+            },
+            item: Some(text.clone()),
+        };
+        cx.simulate_event(enter());
+        cx.simulate_event(submit());
+        assert_eq!(heard.take().drops, std::slice::from_ref(&delivered));
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+
+        // A click before the source has delivered anything ends the drag, but drops nothing. The
+        // content still arrives.
+        cx.simulate_event(enter());
+        cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::default());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+        assert!(heard.take().drops.is_empty());
+        cx.simulate_event(submit());
+        assert_eq!(heard.take().drops, [delivered]);
     }
 
     #[gpui::test]

@@ -44,7 +44,13 @@ static CLIPBOARD_GIF_FORMAT: LazyLock<u32> =
 static CLIPBOARD_JPEG_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("JFIF")));
 
-fn image_format_id(format: &ImageFormat) -> Result<u32> {
+/// Files that the source of a drag offers without having them on disk.
+pub(crate) static FILE_DESCRIPTORS_FORMAT: LazyLock<u32> =
+    LazyLock::new(|| register_clipboard_format(windows::core::w!("FileGroupDescriptorW")));
+pub(crate) static FILE_CONTENTS_FORMAT: LazyLock<u32> =
+    LazyLock::new(|| register_clipboard_format(windows::core::w!("FileContents")));
+
+pub(crate) fn image_format_id(format: &ImageFormat) -> Result<u32> {
     match format.mime_type() {
         "image/png" => Ok(*CLIPBOARD_PNG_FORMAT),
         "image/gif" => Ok(*CLIPBOARD_GIF_FORMAT),
@@ -59,7 +65,7 @@ fn image_format_id(format: &ImageFormat) -> Result<u32> {
     }
 }
 
-fn image_format(id: u32) -> Option<ImageFormat> {
+pub(crate) fn image_format(id: u32) -> Option<ImageFormat> {
     if id == CF_DIB.0 as u32 || id == CF_DIBV5.0 as u32 {
         return Some(ImageFormat::BMP);
     }
@@ -294,7 +300,7 @@ fn without_empty_text(mut entries: Vec<ClipboardEntry>) -> Vec<ClipboardEntry> {
     entries
 }
 
-fn order_images(
+pub(crate) fn order_images(
     images: &mut [(u32, ImageFormat)],
     preferences: Option<&ClipboardImagePreferences>,
 ) {
@@ -394,15 +400,15 @@ fn global_bytes<T: Copy>(data: &[T]) -> Result<Owned<HGLOBAL>> {
 }
 
 fn get_clipboard_string(format: u32) -> Option<String> {
-    let locked = get_clipboard_data(format)?;
-    let bytes = locked.as_bytes();
-    let words_len = bytes.len() / std::mem::size_of::<u16>();
-    if words_len == 0 {
-        return Some(String::new());
-    }
-    let slice = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, words_len) };
-    let actual_len = slice.iter().position(|&c| c == 0).unwrap_or(words_len);
-    Some(String::from_utf16_lossy(&slice[..actual_len]))
+    Some(utf16_text(get_clipboard_data(format)?.as_bytes()))
+}
+
+/// The UTF-16 text in `bytes` up to its terminator.
+pub(crate) fn utf16_text(bytes: &[u8]) -> String {
+    let words = bytes.chunks_exact(2);
+    let words = words.map(|word| u16::from_le_bytes([word[0], word[1]]));
+    let words = words.take_while(|word| *word != 0).collect_vec();
+    String::from_utf16_lossy(&words)
 }
 
 fn prepare_string(item: &ClipboardString, formats: &mut Vec<(u32, Owned<HGLOBAL>)>) -> Result<()> {
@@ -447,14 +453,17 @@ fn read_clipboard_metadata(text: &str) -> Option<String> {
 }
 
 fn read_image(id: u32, format: ImageFormat) -> Option<ClipboardEntry> {
-    let locked = get_clipboard_data(id)?;
-    if locked.as_bytes().is_empty() {
+    image_entry(id, format, get_clipboard_data(id)?.as_bytes())
+}
+
+pub(crate) fn image_entry(id: u32, format: ImageFormat, bytes: &[u8]) -> Option<ClipboardEntry> {
+    if bytes.is_empty() {
         return None;
     }
     let bytes = if id == CF_DIB.0 as u32 || id == CF_DIBV5.0 as u32 {
-        convert_dib_to_bmp(locked.as_bytes())?
+        convert_dib_to_bmp(bytes)?
     } else {
-        locked.as_bytes().to_vec()
+        bytes.to_vec()
     };
     Some(ClipboardEntry::Image(Image::from_bytes(format, bytes)))
 }
@@ -601,14 +610,14 @@ impl Drop for ClipboardGuard {
     }
 }
 
-struct LockedGlobal {
+pub(crate) struct LockedGlobal {
     global: HGLOBAL,
     ptr: *const u8,
     size: usize,
 }
 
 impl LockedGlobal {
-    fn lock(global: HGLOBAL) -> Option<Self> {
+    pub(crate) fn lock(global: HGLOBAL) -> Option<Self> {
         let size = unsafe { GlobalSize(global) };
         let ptr = unsafe { GlobalLock(global) };
         if ptr.is_null() {
@@ -621,7 +630,7 @@ impl LockedGlobal {
         })
     }
 
-    fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.size) }
     }
 }

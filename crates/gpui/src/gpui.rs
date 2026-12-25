@@ -259,13 +259,13 @@ pub use interactive::ClickCounter;
 #[expect(deprecated)]
 pub use interactive::ScrollWheelEvent;
 pub use interactive::{
-    BackGestureEvent, BackGesturePhase, ClickEvent, ExternalDragPayload, ExternalPaths,
-    FileDragPaths, FileDropEvent, GestureEvent, InputEvent, KeyDownEvent, KeyEvent, KeyUpEvent,
-    KeyboardButton, KeyboardClickEvent, LongPressEvent, ModifiersChangedEvent, MouseButton,
-    MouseClickEvent, MouseDownEvent, MouseEvent, MouseExitEvent, MouseMoveEvent,
-    MousePressureEvent, MouseUpEvent, NavigationDirection, PinchEvent, PlatformInput,
-    PressureStage, ScrollDelta, ScrollEvent, ScrollSource, TouchClickEvent, TouchDragEvent,
-    TouchEvent, TouchId, TouchPhase,
+    BackGestureEvent, BackGesturePhase, ClickEvent, ExternalContent, ExternalContentKinds,
+    ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, GestureEvent, InputEvent,
+    KeyDownEvent, KeyEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LongPressEvent,
+    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseEvent,
+    MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent, NavigationDirection,
+    PinchEvent, PlatformInput, PressureStage, ScrollDelta, ScrollEvent, ScrollSource,
+    TouchClickEvent, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
 };
 pub use keymap::{
     BindingIndex, ContextEntry, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex,

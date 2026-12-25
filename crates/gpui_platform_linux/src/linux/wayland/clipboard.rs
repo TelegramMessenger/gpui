@@ -103,6 +103,15 @@ impl<T: ReceiveData> DataOffer<T> {
             .any(|offer| offer.inner == *drag && offer.has_mime_type(FILE_LIST_MIME_TYPE))
     }
 
+    /// The mime types of a drag, whose offer is tracked until it enters a window.
+    pub(super) fn drag_types<'a>(offers: &'a [Self], drag: &T) -> &'a [String]
+    where
+        T: PartialEq,
+    {
+        let offer = offers.iter().find(|offer| offer.inner == *drag);
+        offer.map_or(&[], |offer| &offer.mime_types)
+    }
+
     fn has_mime_type(&self, mime_type: &str) -> bool {
         self.mime_types.iter().any(|t| t == mime_type)
     }

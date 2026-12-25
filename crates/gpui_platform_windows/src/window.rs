@@ -41,6 +41,7 @@ use crate::clipboard::{DropFiles, with_file_names};
 use crate::display::{
     WindowsDisplay, available_monitors, get_monitor_info, get_scale_factor_for_monitor,
 };
+use crate::dropped_content::DroppedContent;
 use crate::graphics::{GraphicsRenderer, WindowGraphics};
 use crate::keyboard::{current_capslock, current_modifiers};
 use crate::messages::{
@@ -188,6 +189,7 @@ struct WindowsWindowState {
     key_was_offered: Cell<bool>,
     client_button_keys: Cell<Option<u16>>,
     blocked_file_drag: Cell<bool>,
+    accepted_content: Cell<ExternalContentKinds>,
     last_reported_modifiers: Cell<Option<Modifiers>>,
     last_reported_capslock: Cell<Option<Capslock>>,
     mouse_exit_sent: Cell<bool>,
@@ -317,6 +319,7 @@ impl WindowsWindowState {
             key_was_offered: Cell::new(false),
             client_button_keys: Cell::new(None),
             blocked_file_drag: Cell::new(false),
+            accepted_content: Cell::default(),
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             mouse_exit_sent: Cell::new(false),
@@ -1786,6 +1789,10 @@ impl PlatformWindow for WindowsWindow {
         });
     }
 
+    fn accept_external_content(&self, kinds: ExternalContentKinds) {
+        self.inner.state.accepted_content.set(kinds);
+    }
+
     fn can_start_external_drag(&self) -> bool {
         true
     }
@@ -1908,13 +1915,15 @@ struct A11yAdapter {
 #[implement(IDropTarget)]
 struct WindowsDragDropHandler(
     Rc<WindowsWindowInner>,
-    /// The answer to the drag over the window: `DROPEFFECT_NONE` unless the source offers files for copying.
+    /// The answer to the drag over the window: `DROPEFFECT_NONE` unless the source offers something for copying.
     Cell<DROPEFFECT>,
+    /// What to read after a drop, unless the source offers files.
+    Cell<Option<DroppedContent>>,
 );
 
 impl WindowsDragDropHandler {
     fn new(window: Rc<WindowsWindowInner>) -> Self {
-        Self(window, Cell::new(DROPEFFECT_NONE))
+        Self(window, Cell::new(DROPEFFECT_NONE), Cell::default())
     }
 
     fn handle_drag_drop(&self, input: PlatformInput) {
@@ -1965,6 +1974,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             };
             let cursor_position = POINT { x: pt.x, y: pt.y };
             self.1.set(DROPEFFECT_NONE);
+            self.2.set(None);
             if (*pdweffect & DROPEFFECT_COPY) != DROPEFFECT_NONE
                 && idata_obj.QueryGetData(&config as _) == S_OK
                 && let Some(mut idata) = idata_obj.GetData(&config as _).log_err()
@@ -1990,6 +2000,27 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                         paths: ExternalPaths(paths),
                     });
                     self.handle_drag_drop(input);
+                }
+            }
+            if self.1.get() == DROPEFFECT_NONE && (*pdweffect & DROPEFFECT_COPY) != DROPEFFECT_NONE
+            {
+                let content =
+                    DroppedContent::choose(idata_obj, self.0.state.accepted_content.get());
+                let kinds = content.kinds();
+                if !kinds.is_empty() {
+                    self.1.set(DROPEFFECT_COPY);
+                    self.2.set(Some(content));
+                    let mut cursor_position = cursor_position;
+                    ScreenToClient(self.0.hwnd, &mut cursor_position)
+                        .ok()
+                        .log_err();
+                    let position = logical_point(
+                        cursor_position.x as f32,
+                        cursor_position.y as f32,
+                        self.0.state.scale_factor.get(),
+                    );
+                    let event = FileDropEvent::ContentEntered { position, kinds };
+                    self.handle_drag_drop(PlatformInput::FileDrop(event));
                 }
             }
             *pdweffect = self.1.get();
@@ -2086,14 +2117,23 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             return Ok(());
         }
         let scale_factor = self.0.state.scale_factor.get();
-        let input = PlatformInput::FileDrop(FileDropEvent::Submit {
-            position: logical_point(
-                cursor_position.x as f32,
-                cursor_position.y as f32,
-                scale_factor,
-            ),
-        });
-        self.handle_drag_drop(input);
+        let position = logical_point(
+            cursor_position.x as f32,
+            cursor_position.y as f32,
+            scale_factor,
+        );
+        let event = match self.2.take() {
+            None => FileDropEvent::Submit { position },
+            Some(content) => match content.read(idata_obj) {
+                Some(item) => FileDropEvent::ContentSubmit { position, item },
+                None => {
+                    // SAFETY: OLE supplies a writable effect for this call.
+                    unsafe { *pdweffect = DROPEFFECT_NONE };
+                    FileDropEvent::Exited
+                }
+            },
+        };
+        self.handle_drag_drop(PlatformInput::FileDrop(event));
 
         Ok(())
     }

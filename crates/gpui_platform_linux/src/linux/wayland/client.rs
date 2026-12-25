@@ -92,13 +92,14 @@ use super::{
 
 use super::cpu_surface::BufferAvailability;
 use crate::linux::RendererContext;
+use crate::linux::dropped_content::{ContentFormat, choose_content, content_kinds};
 use crate::linux::finger_scroll::{FingerScroll, PIXELS_PER_UNIT};
 use crate::linux::{
     ClickState, ComposeField, ComposeLoader, ImeInput, LinuxCommon, LinuxKeyboardLayout,
     PIPE_READ_TIMEOUT, SCROLL_LINES, TitlebarDoubleClick, apply_composed_text, capslock_from_xkb,
     cursor_style_to_icon_names, file_uri_list, keystroke_from_xkb, keystroke_underlying_dead_key,
     modifiers_from_xkb, new_xkb_context, open_uri_internal, paths_from_uri_list, pinch_delta,
-    read_fd_with_timeout, reveal_path_internal, take_compose_state,
+    read_fd_with_limit, read_fd_with_timeout, reveal_path_internal, take_compose_state,
     wayland::{
         clipboard::{
             Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer, remove_offer,
@@ -111,13 +112,14 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
-    FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent, KeyUpEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, ClipboardEntry, ClipboardItem,
+    CursorStyle, DevicePixels, ExternalContent, ExternalDragPayload, FileDropEvent,
+    ForegroundExecutor, GraphicalEnvironment, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformFrameSignal, PlatformInput,
     PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta, ScrollEvent, ScrollSource,
-    SharedString, Size, TouchPhase, Touches, WindowAppearance, WindowButtonLayout, WindowKind,
-    WindowParams, point, popup::PopupOptions, px, size,
+    SharedString, Size, Task, TouchPhase, Touches, WindowAppearance, WindowButtonLayout,
+    WindowKind, WindowParams, point, popup::PopupOptions, px, size,
 };
 use gpui_renderer_wgpu::CompositorGpuHint;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -769,7 +771,26 @@ enum DragPhase<DataOffer, Window> {
     Entered {
         data_offer: DataOffer,
         window: Window,
+        /// The mime types to read after the drop, unless files are dragged.
+        content: Vec<(String, ContentFormat)>,
     },
+}
+
+/// How long a source can take to send all of the dropped content. Dropped files wait for it.
+const CONTENT_READ_TIME: Duration = Duration::from_secs(60);
+
+/// Content that was dropped on a window and has to be read.
+struct ContentDrop<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
+    data_offer: DataOffer,
+    window: Window,
+    position: Point<Pixels>,
+    content: Vec<(String, ContentFormat)>,
+}
+
+/// What becomes of a drag whose URI list has no files.
+enum ContentDrag<DataOffer, Window> {
+    Entered(Window, FileDropEvent),
+    Dropped(ContentDrop<DataOffer, Window>),
 }
 
 trait FileDragDataOffer {
@@ -838,8 +859,9 @@ where
     }
 
     fn handle_leave(&mut self) -> Option<(Window, PlatformInput)> {
-        let DragPhase::Entered { data_offer, window } =
-            std::mem::replace(&mut self.phase, DragPhase::Idle)
+        let DragPhase::Entered {
+            data_offer, window, ..
+        } = std::mem::replace(&mut self.phase, DragPhase::Idle)
         else {
             return None;
         };
@@ -857,7 +879,9 @@ where
                 self.previous_drop = Some(wait.shared());
                 None
             }
-            DragPhase::Entered { data_offer, window } => {
+            DragPhase::Entered {
+                data_offer, window, ..
+            } => {
                 data_offer.finish();
                 data_offer.destroy();
                 Some((
@@ -868,6 +892,79 @@ where
                 ))
             }
         }
+    }
+
+    fn enter_content(
+        &mut self,
+        data_offer: DataOffer,
+        window: Window,
+        content: Vec<(String, ContentFormat)>,
+    ) -> (Window, FileDropEvent) {
+        let (position, kinds) = (self.position, content_kinds(&content));
+        self.phase = DragPhase::Entered {
+            data_offer,
+            window: window.clone(),
+            content,
+        };
+        (window, FileDropEvent::ContentEntered { position, kinds })
+    }
+
+    /// Continues a drag with its content, because its URI list had no files.
+    fn enter_content_after_read(
+        &mut self,
+        read: &Rc<DragRead>,
+        data_offer: DataOffer,
+        window: Window,
+        content: Vec<(String, ContentFormat)>,
+    ) -> Option<ContentDrag<DataOffer, Window>> {
+        if let Some(position) = read.dropped_at.take() {
+            return Some(ContentDrag::Dropped(ContentDrop {
+                data_offer,
+                window,
+                position,
+                content,
+            }));
+        }
+        if !self.is_current(read) {
+            data_offer.destroy();
+            return None;
+        }
+        let (window, event) = self.enter_content(data_offer, window, content);
+        Some(ContentDrag::Entered(window, event))
+    }
+
+    /// Takes a drop of content. Files wait until the returned sender has announced it.
+    fn take_dropped_content(
+        &mut self,
+    ) -> Option<(ContentDrop<DataOffer, Window>, oneshot::Sender<()>)> {
+        let phase = std::mem::replace(&mut self.phase, DragPhase::Idle);
+        let DragPhase::Entered {
+            data_offer,
+            window,
+            content,
+        } = phase
+        else {
+            self.phase = phase;
+            return None;
+        };
+        if content.is_empty() {
+            self.phase = DragPhase::Entered {
+                data_offer,
+                window,
+                content,
+            };
+            return None;
+        }
+        let (delivered, wait) = oneshot::channel();
+        self.previous_drop = Some(wait.shared());
+        let position = self.position;
+        let dropped = ContentDrop {
+            data_offer,
+            window,
+            position,
+            content,
+        };
+        Some((dropped, delivered))
     }
 
     fn complete_uri_read(
@@ -890,6 +987,7 @@ where
             self.phase = DragPhase::Entered {
                 data_offer,
                 window: window.clone(),
+                content: Vec::new(),
             };
             (self.position, None)
         } else {
@@ -4284,6 +4382,8 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
+        let mut content = Vec::new();
+        let mut has_files = false;
         // A MIME announcement can also belong to the clipboard. Only drag enter
         // identifies the offer to accept and supplies its serial.
         if let wl_data_device::Event::Enter {
@@ -4299,8 +4399,22 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 .windows
                 .get(&surface.id())
                 .is_some_and(|window| window.is_blocked());
-            if !is_blocked && DataOffer::offers_files(&state.data_offers, offer) {
+            let accepted = state
+                .windows
+                .get(&surface.id())
+                .filter(|_| !is_blocked)
+                .map(|window| window.accepted_content())
+                .unwrap_or_default();
+            let types = DataOffer::drag_types(&state.data_offers, offer);
+            content = choose_content(types, None, accepted)
+                .into_iter()
+                .map(|(index, format)| (types[index].clone(), format))
+                .collect();
+            has_files = !is_blocked && DataOffer::offers_files(&state.data_offers, offer);
+            if has_files {
                 offer.accept(*serial, Some(FILE_LIST_MIME_TYPE.to_owned()));
+            } else if let Some((mime_type, _)) = content.first() {
+                offer.accept(*serial, Some(mime_type.clone()));
             } else {
                 state.data_offers.retain(|tracked| tracked.inner != *offer);
                 offer.destroy();
@@ -4345,10 +4459,20 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         return;
                     };
 
-                    let read = state.drag.begin_uri_read(Point::new(x.into(), y.into()));
-                    let previous_drop = state.drag.previous_drop.clone();
+                    let position = Point::new(x.into(), y.into());
                     const ACTIONS: DndAction = DndAction::Copy;
                     data_offer.set_actions(ACTIONS, ACTIONS);
+                    if !has_files {
+                        state.drag.position = position;
+                        let (window, event) =
+                            state.drag.enter_content(data_offer, drag_window, content);
+                        drop(state);
+                        window.handle_input(PlatformInput::FileDrop(event));
+                        return;
+                    }
+
+                    let read = state.drag.begin_uri_read(position);
+                    let previous_drop = state.drag.previous_drop.clone();
 
                     let Some(pipe) = Pipe::new().log_err() else {
                         data_offer.destroy();
@@ -4372,10 +4496,8 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     });
 
                     let this = this.clone();
-                    state
-                        .common
-                        .borrow()
-                        .foreground_executor
+                    let foreground = state.common.borrow().foreground_executor.clone();
+                    foreground
                         .clone()
                         .spawn(async move {
                             // Читаем параллельно, но в GPUI активен лишь один перенос.
@@ -4412,6 +4534,33 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                             let paths = paths.filter(|_| {
                                 is_live(&state, &drag_window) && !drag_window.is_blocked()
                             });
+                            if paths.is_none()
+                                && !content.is_empty()
+                                && is_live(&state, &drag_window)
+                                && !drag_window.is_blocked()
+                            {
+                                let drag = state.drag.enter_content_after_read(
+                                    &read,
+                                    data_offer,
+                                    drag_window,
+                                    content,
+                                );
+                                drop(state);
+                                match drag {
+                                    Some(ContentDrag::Entered(window, event)) => {
+                                        window.handle_input(PlatformInput::FileDrop(event));
+                                    }
+                                    Some(ContentDrag::Dropped(dropped)) => {
+                                        let done = read.delivered.take();
+                                        this.read_content(dropped, done, &foreground);
+                                    }
+                                    None => {}
+                                }
+                                if let Some(done) = read.delivered.take() {
+                                    let _ = done.send(());
+                                }
+                                return;
+                            }
                             let files =
                                 state
                                     .drag
@@ -4454,6 +4603,12 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 }
             }
             wl_data_device::Event::Drop => {
+                if let Some((dropped, delivered)) = state.drag.take_dropped_content() {
+                    let executor = state.common.borrow().foreground_executor.clone();
+                    drop(state);
+                    this.read_content(dropped, Some(delivered), &executor);
+                    return;
+                }
                 let input = state.drag.handle_drop();
                 drop(state);
                 if let Some((drag_window, input)) = input {
@@ -4480,20 +4635,108 @@ impl Drop for DropTargetGuard {
     }
 }
 
+impl ContentDrop {
+    /// Asks for all types at once and reads them in the background.
+    fn request(&self, executor: &BackgroundExecutor) -> Task<Vec<ClipboardEntry>> {
+        let pipes: Vec<_> = self
+            .content
+            .iter()
+            .filter_map(|(mime_type, format)| {
+                let pipe = Pipe::new().log_err()?;
+                // SAFETY: The write end stays open through the receive request.
+                self.data_offer.receive(mime_type.clone(), unsafe {
+                    BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+                });
+                Some((pipe.read, format.clone()))
+            })
+            .collect();
+        let deadline = Some(Instant::now() + CONTENT_READ_TIME);
+        executor.spawn(async move {
+            pipes
+                .into_iter()
+                .filter_map(|(pipe, format)| {
+                    let bytes = read_fd_with_limit(
+                        pipe,
+                        PIPE_READ_TIMEOUT,
+                        ExternalContent::MAX_BYTES,
+                        deadline,
+                    );
+                    format.entry(bytes.log_err()?)
+                })
+                .collect()
+        })
+    }
+}
+
+impl WaylandClientStatePtr {
+    /// Reads the content away from the window's thread, because a source can take its time.
+    fn read_content(
+        &self,
+        dropped: ContentDrop,
+        delivered: Option<oneshot::Sender<()>>,
+        executor: &ForegroundExecutor,
+    ) {
+        let read = dropped.request(&executor.background_executor());
+        let this = self.clone();
+        executor
+            .spawn(async move {
+                this.deliver_content(dropped, read.await);
+                if let Some(delivered) = delivered {
+                    let _ = delivered.send(());
+                }
+            })
+            .detach();
+    }
+
+    /// Announces dropped content to its window, or the end of the drag if the source sent nothing.
+    fn deliver_content(&self, dropped: ContentDrop, entries: Vec<ClipboardEntry>) {
+        let ContentDrop {
+            data_offer,
+            window,
+            position,
+            content: _,
+        } = dropped;
+        let client = self.0.upgrade();
+        if let Some(client) = client
+            && client
+                .borrow()
+                .windows
+                .get(&window.surface().id())
+                .is_some_and(|live| live.ptr_eq(&window))
+        {
+            let has_content = !entries.is_empty() && !window.is_blocked();
+            let event = if has_content {
+                let item = ClipboardItem { entries };
+                FileDropEvent::ContentSubmit { position, item }
+            } else {
+                FileDropEvent::Exited
+            };
+            dispatch_drop_input(&client, &window, PlatformInput::FileDrop(event));
+            if has_content {
+                data_offer.finish();
+            }
+        }
+        data_offer.destroy();
+    }
+}
+
 fn dispatch_drop_input(
     client: &Rc<RefCell<WaylandClientState>>,
     window: &WaylandWindowStatePtr,
     input: PlatformInput,
 ) {
-    let _guard =
-        matches!(input, PlatformInput::FileDrop(FileDropEvent::Submit { .. })).then(|| {
-            let surface_id = window.surface().id();
-            let previous = client.borrow_mut().drop_target.replace(surface_id);
-            DropTargetGuard {
-                client: client.clone(),
-                previous,
-            }
-        });
+    let _guard = matches!(
+        input,
+        PlatformInput::FileDrop(FileDropEvent::Submit { .. } | FileDropEvent::ContentSubmit { .. })
+    )
+    .then(|| {
+        let surface_id = window.surface().id();
+        let previous = client.borrow_mut().drop_target.replace(surface_id);
+        DropTargetGuard {
+            client: client.clone(),
+            previous,
+        }
+    });
     window.handle_input(input);
 }
 
@@ -7854,6 +8097,62 @@ mod tests {
 
     fn file_drag_paths() -> gpui::ExternalPaths {
         gpui::ExternalPaths(SmallVec::from_vec(vec![PathBuf::from("/tmp/file")]))
+    }
+
+    #[test]
+    fn dropped_content_is_taken_once_and_confirmed_later() {
+        let content = || vec![("text/plain".to_owned(), ContentFormat::Text)];
+        let [enter, drop] = [point(px(1.), px(2.)), point(px(3.), px(4.))];
+        let entered = |event| {
+            matches!(event, FileDropEvent::ContentEntered { position, kinds }
+                if position == enter && kinds.text && !kinds.image)
+        };
+
+        let mut drag = drag_state();
+        let offer = FakeDataOffer::default();
+        drag.position = enter;
+        let (window, event) = drag.enter_content(offer.clone(), "A", content());
+        assert!(window == "A" && entered(event));
+        assert!(drag.handle_motion(drop).is_some());
+        let (dropped, delivered) = drag.take_dropped_content().expect("a drop");
+        assert_eq!((dropped.window, dropped.position), ("A", drop));
+        assert_eq!(dropped.content, content());
+        assert!(drag.take_dropped_content().is_none());
+        assert!(drag.handle_leave().is_none());
+        // Files that are dragged meanwhile wait for it.
+        let mut wait = drag.previous_drop.clone().expect("a pending drop");
+        assert!((&mut wait).now_or_never().is_none());
+        delivered.send(()).unwrap();
+        assert!(wait.now_or_never().is_some());
+        assert!(offer.requests.borrow().is_empty());
+
+        // The URI list of a web page has no files. The drag can be over by the time it arrives.
+        let read = drag.begin_uri_read(enter);
+        let after = |drag: &mut DragState<_, _>, read| {
+            drag.enter_content_after_read(read, offer.clone(), "A", content())
+        };
+        let Some(ContentDrag::Entered(_, event)) = after(&mut drag, &read) else {
+            panic!("the content is over the window");
+        };
+        assert!(entered(event));
+        let read = drag.begin_uri_read(enter);
+        drag.handle_motion(drop);
+        assert!(drag.take_dropped_content().is_none());
+        assert!(drag.handle_drop().is_none());
+        assert!(matches!(after(&mut drag, &read),
+            Some(ContentDrag::Dropped(dropped)) if dropped.position == drop));
+        assert!(offer.requests.borrow().is_empty());
+        let read = drag.begin_uri_read(enter);
+        assert!(drag.handle_leave().is_none());
+        drag.begin_uri_read(enter);
+        assert!(after(&mut drag, &read).is_none());
+        assert_eq!(*offer.requests.borrow(), ["destroy"]);
+
+        // Files are not content.
+        let read = drag.begin_uri_read(enter);
+        drag.complete_uri_read(&read, offer.clone(), "A", Some(file_drag_paths()));
+        assert!(drag.take_dropped_content().is_none());
+        assert!(drag.handle_drop().is_some());
     }
 
     #[test]

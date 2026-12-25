@@ -13,12 +13,12 @@ use crate::linux::{
 };
 use gpui::{
     AnyWindowHandle, BackdropEffect, Bounds, Decorations, DevicePixels, DisplayId, EffectBuild,
-    EffectState, ExternalDragPayload, FileDropEvent, ForegroundExecutor, GpuSpecs, InputRegion,
-    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
-    ScaledPixels, Scene, Size, Task, Tiling, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowCallbacks, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
-    popup::PopupNotSupportedError, px,
+    EffectState, ExternalContentKinds, ExternalDragPayload, FileDropEvent, ForegroundExecutor,
+    GpuSpecs, InputRegion, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    ResizeEdge, ScaledPixels, Scene, Size, Task, Tiling, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowDecorations, WindowKind,
+    WindowParams, WindowVisibility, popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig};
 
@@ -618,6 +618,7 @@ pub(crate) struct X11WindowStatePtr {
     xcb: Rc<XCBConnection>,
     renderer_xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
+    accepted_content: Rc<Cell<ExternalContentKinds>>,
 }
 
 impl rwh::HasWindowHandle for RawWindow {
@@ -1461,6 +1462,7 @@ impl X11Window {
             xcb: xcb.clone(),
             renderer_xcb: renderer_xcb.clone(),
             x_window,
+            accepted_content: Rc::default(),
         };
 
         let state = ptr.state.borrow_mut();
@@ -1869,6 +1871,11 @@ impl X11WindowStatePtr {
         !state.children.is_empty()
     }
 
+    /// What other applications can drop on the window besides files.
+    pub(super) fn accepted_content(&self) -> ExternalContentKinds {
+        self.accepted_content.get()
+    }
+
     pub(super) fn needs_gpu_recovery(&self) -> bool {
         self.state
             .borrow()
@@ -2080,9 +2087,9 @@ impl X11WindowStatePtr {
             // A file drag can still leave a blocked window, which has to end the drag.
             PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => input,
             // A dialog opened during the drag. The window takes no files, but the drag is over.
-            PlatformInput::FileDrop(FileDropEvent::Submit { .. }) => {
-                PlatformInput::FileDrop(FileDropEvent::Exited)
-            }
+            PlatformInput::FileDrop(
+                FileDropEvent::Submit { .. } | FileDropEvent::ContentSubmit { .. },
+            ) => PlatformInput::FileDrop(FileDropEvent::Exited),
             _ => return,
         };
         if self.callbacks.dispatch_input(input.clone()) {
@@ -3131,6 +3138,10 @@ impl PlatformWindow for X11Window {
 
     fn can_start_external_drag(&self) -> bool {
         true
+    }
+
+    fn accept_external_content(&self, kinds: ExternalContentKinds) {
+        self.0.accepted_content.set(kinds);
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {

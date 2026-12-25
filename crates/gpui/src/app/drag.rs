@@ -1,6 +1,7 @@
 use crate::{
     AnyElement, AnyView, App, AppContext, AvailableSpace, Context, CursorStyle, Empty,
-    ExternalDragPayload, ExternalPaths, IntoElement, Pixels, Point, Render, Window, WindowId,
+    ExternalContent, ExternalDragPayload, ExternalPaths, IntoElement, Pixels, Point, Render,
+    Window, WindowId,
 };
 use std::{any::Any, mem, sync::Arc};
 
@@ -81,6 +82,12 @@ enum PlatformDragState {
 impl Render for ExternalPaths {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         // the platform will render icons for the dragged files
+        Empty
+    }
+}
+
+impl Render for ExternalContent {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         Empty
     }
 }
@@ -308,12 +315,35 @@ impl App {
         window.refresh();
     }
 
-    pub(crate) fn enter_platform_file_drag(
+    /// Ends a drag of content that was dropped, but whose source has not delivered it yet. The
+    /// next drag can begin before it does, and the mouse is free for something else.
+    pub(crate) fn abandon_unread_content(&mut self) -> bool {
+        let is_unread = self.drag.active.as_ref().is_some_and(|drag| {
+            let content = drag.item.value.downcast_ref::<ExternalContent>();
+            matches!(drag.owner, DragOwner::ExternalTarget(_))
+                && content.is_some_and(|content| content.item.is_none())
+        });
+        if is_unread {
+            self.drag.active = None;
+        }
+        is_unread
+    }
+
+    pub(crate) fn is_dragging_external_content(&self) -> bool {
+        let drag = self.drag.active.as_ref();
+        drag.is_some_and(|drag| drag.item.value.is::<ExternalContent>())
+    }
+
+    /// `value` is what an external drag carries, [`ExternalPaths`] or [`ExternalContent`].
+    ///
+    /// [`ExternalPaths`]: crate::ExternalPaths
+    pub(crate) fn enter_platform_file_drag<T: Render + Clone>(
         &mut self,
         window_id: WindowId,
         position: Point<Pixels>,
-        paths: ExternalPaths,
+        value: T,
     ) {
+        self.abandon_unread_content();
         // The platform can enter another window before it reports the source exit.
         if let Some(platform) = &self.drag.platform
             && platform.source_window != window_id
@@ -338,8 +368,8 @@ impl App {
             (
                 DragOwner::ExternalTarget(window_id),
                 AnyDrag {
-                    value: Arc::new(paths.clone()),
-                    view: self.new(|_| paths).into(),
+                    value: Arc::new(value.clone()),
+                    view: self.new(|_| value).into(),
                     cursor_offset: position,
                     cursor_style: None,
                     external_payload_source: None,

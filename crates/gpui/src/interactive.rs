@@ -1,5 +1,6 @@
 use crate::{
-    Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, Size, point, seal::Sealed,
+    Bounds, Capslock, ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ImageFormat,
+    Instant, Keystroke, Modifiers, Pixels, Point, Size, point, seal::Sealed,
 };
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
@@ -864,6 +865,69 @@ impl ExternalPaths {
     }
 }
 
+/// The kinds of content other than files that a drag from another application offers, or that a
+/// window accepts from one. See [`Window::accept_external_content`](crate::Window::accept_external_content).
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct ExternalContentKinds {
+    /// An image, such as one dragged from a web page.
+    pub image: bool,
+    /// Plain text.
+    pub text: bool,
+}
+
+impl ExternalContentKinds {
+    /// Whether there is no kind.
+    pub fn is_empty(&self) -> bool {
+        !self.image && !self.text
+    }
+}
+
+/// An image or text that another application drags over the window. This is the type to use with
+/// `on_drag_move`, `drag_over` and `on_drop`, as [`ExternalPaths`] is for files.
+///
+/// A window gets it only after [`Window::accept_external_content`](crate::Window::accept_external_content),
+/// and only if the drag has no files.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ExternalContent {
+    pub(crate) kinds: ExternalContentKinds,
+    pub(crate) item: Option<ClipboardItem>,
+}
+
+impl ExternalContent {
+    /// What the source offers. After the drop, what it has delivered.
+    pub fn kinds(&self) -> ExternalContentKinds {
+        self.kinds
+    }
+
+    /// The content, which is read from the source only after the drop. It is never missing in
+    /// `on_drop`. An image comes before the text that describes it.
+    pub fn item(&self) -> Option<&ClipboardItem> {
+        self.item.as_ref()
+    }
+}
+
+/// What the backends of all systems take from another application.
+#[doc(hidden)]
+impl ExternalContent {
+    /// An image or text of more bytes is not dropped.
+    pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    /// Chooses the image to read, with the same preferences as for a paste.
+    pub fn preferred_image<T>(
+        offered: impl IntoIterator<Item = (T, ImageFormat)>,
+    ) -> Option<(T, ImageFormat)> {
+        let preferences = ClipboardImagePreferences::default();
+        let offered = offered.into_iter();
+        offered.min_by_key(|(_, format)| preferences.rank(format))
+    }
+
+    /// Text as an app gets it, unless there is none.
+    pub fn text_entry(text: &str) -> Option<ClipboardEntry> {
+        let text = text.trim_end_matches('\0').replace("\r\n", "\n");
+        (!text.is_empty()).then(|| text.into())
+    }
+}
+
 /// Data offered to the platform when an internal drag leaves the window and is
 /// promoted to a native drag session.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -919,7 +983,14 @@ pub enum FileDropEvent {
         /// The paths of the files that are being dragged.
         paths: ExternalPaths,
     },
-    /// The files are being dragged over the window
+    /// Content other than files has entered the window.
+    ContentEntered {
+        /// The position of the mouse relative to the window.
+        position: Point<Pixels>,
+        /// The kinds that the source offers and the window accepts.
+        kinds: ExternalContentKinds,
+    },
+    /// The files or the content are being dragged over the window
     Pending {
         /// The position of the mouse relative to the window.
         position: Point<Pixels>,
@@ -928,6 +999,13 @@ pub enum FileDropEvent {
     Submit {
         /// The position of the mouse relative to the window.
         position: Point<Pixels>,
+    },
+    /// Content other than files has been dropped onto the window and read from the source.
+    ContentSubmit {
+        /// The position of the mouse relative to the window.
+        position: Point<Pixels>,
+        /// The content. It has at least one entry.
+        item: ClipboardItem,
     },
     /// The user has stopped dragging the files over the window.
     Exited,
@@ -1011,7 +1089,9 @@ impl PlatformInput {
             PlatformInput::FileDrop(
                 FileDropEvent::Entered { position, .. }
                 | FileDropEvent::Pending { position }
-                | FileDropEvent::Submit { position },
+                | FileDropEvent::Submit { position }
+                | FileDropEvent::ContentEntered { position, .. }
+                | FileDropEvent::ContentSubmit { position, .. },
             ) => unscale(position),
             PlatformInput::Touch(event) => {
                 unscale(&mut event.position);

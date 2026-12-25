@@ -13,8 +13,8 @@ use objc2_uniform_type_identifiers::UTType;
 use smallvec::SmallVec;
 
 use gpui::{
-    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalPaths,
-    Image, ImageFormat,
+    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalContent,
+    ExternalContentKinds, ExternalPaths, Image, ImageFormat,
 };
 
 const BUILTIN_IMAGE_TYPES: [(ImageFormat, &str); 9] = [
@@ -30,6 +30,15 @@ const BUILTIN_IMAGE_TYPES: [(ImageFormat, &str); 9] = [
 ];
 
 const PRIVATE_IMAGE_TYPE_PREFIX: &str = "dev.gpui.image.";
+const TEXT_TYPE: &str = "public.utf8-plain-text";
+
+/// The types of the images and texts that other applications can drag over a window.
+pub(crate) fn dragged_content_types(accepted: ExternalContentKinds) -> Vec<Retained<NSString>> {
+    let images = accepted.image.then_some(BUILTIN_IMAGE_TYPES);
+    let images = images.into_iter().flatten().map(|(_, kind)| kind);
+    let text = accepted.text.then_some(TEXT_TYPE);
+    images.chain(text).map(NSString::from_str).collect()
+}
 
 pub(crate) struct Pasteboard {
     inner: Retained<NSPasteboard>,
@@ -50,7 +59,7 @@ impl Pasteboard {
         pasteboard.map(Self::new)
     }
 
-    fn new(inner: Retained<NSPasteboard>) -> Self {
+    pub(crate) fn new(inner: Retained<NSPasteboard>) -> Self {
         // These constructors return autoreleased objects, but a Pasteboard can
         // outlive the autorelease pool in which it was created.
         Self {
@@ -148,6 +157,47 @@ impl Pasteboard {
         })
     }
 
+    /// The kinds of dragged content that a window accepts.
+    pub(crate) fn offered_content(&self, accepted: ExternalContentKinds) -> ExternalContentKinds {
+        let text_type = NSString::from_str(TEXT_TYPE);
+        let has_text = || {
+            let types = self.inner.types();
+            types.is_some_and(|types| types.containsObject(&text_type))
+        };
+        ExternalContentKinds {
+            image: accepted.image && self.dragged_image().is_some(),
+            text: accepted.text && has_text(),
+        }
+    }
+
+    fn dragged_image(&self) -> Option<(Retained<NSString>, ImageFormat)> {
+        let types = self.inner.types()?;
+        ExternalContent::preferred_image(types.iter().filter_map(|kind| {
+            let format = image_format_for_type(&kind)?;
+            Some((kind, format))
+        }))
+    }
+
+    /// Reads dropped content: at most one image and then one text.
+    pub(crate) fn read_content(&self, kinds: ExternalContentKinds) -> Option<ClipboardItem> {
+        let read = |kind: &NSString| {
+            let data = self.inner.dataForType(kind)?;
+            let is_usable = (1..=ExternalContent::MAX_BYTES).contains(&data.length());
+            is_usable.then(|| data.to_vec())
+        };
+        let image = kinds.image.then(|| self.dragged_image()).flatten();
+        let image = image.and_then(|(kind, format)| {
+            let image = Image::from_bytes(format, read(&kind)?);
+            Some(ClipboardEntry::from(image))
+        });
+        let text = kinds.text.then(|| read(&NSString::from_str(TEXT_TYPE)));
+        let text = text
+            .flatten()
+            .and_then(|text| ExternalContent::text_entry(&String::from_utf8_lossy(&text)));
+        let entries: Vec<_> = image.into_iter().chain(text).collect();
+        (!entries.is_empty()).then_some(ClipboardItem { entries })
+    }
+
     fn read_links(&self, pasteboard_types: &NSArray<NSString>) -> Option<ClipboardEntry> {
         let url_type = NSString::from_str("public.url");
         if !pasteboard_types.containsObject(&url_type)
@@ -187,7 +237,7 @@ impl Pasteboard {
 
     fn read_string_from_pasteboard(&self) -> Option<ClipboardEntry> {
         let pasteboard_types = self.inner.types()?;
-        let string_type = NSString::from_str("public.utf8-plain-text");
+        let string_type = NSString::from_str(TEXT_TYPE);
 
         if !pasteboard_types.containsObject(&string_type) {
             return self.read_links(&pasteboard_types);
@@ -421,6 +471,74 @@ mod tests {
             // SAFETY: Only this fixture owns the unique pasteboard and won't use it again.
             let _: () = unsafe { msg_send![&*self.0.inner, releaseGlobally] };
         }
+    }
+
+    #[test]
+    fn dragged_content_is_what_the_window_accepts() {
+        let kinds = |image, text| ExternalContentKinds { image, text };
+        let types = |accepted| {
+            let types = dragged_content_types(accepted);
+            types
+                .iter()
+                .map(|kind| kind.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(types(kinds(false, false)).is_empty());
+        assert_eq!(types(kinds(false, true)), [TEXT_TYPE]);
+        let images = types(kinds(true, false));
+        for kind in ["public.png", "public.tiff", "public.jpeg"] {
+            assert!(images.iter().any(|image| image == kind));
+        }
+
+        let drag = TestPasteboard::unique();
+        let offer = |offered: &[(&str, &[u8])]| {
+            drag.0.inner.clearContents();
+            for (kind, bytes) in offered {
+                let bytes = NSData::with_bytes(bytes);
+                let kind = NSString::from_str(kind);
+                assert!(drag.0.inner.setData_forType(Some(&bytes), &kind));
+            }
+        };
+        let read = |accepted| {
+            let offered = drag.0.offered_content(accepted);
+            (offered, drag.0.read_content(offered))
+        };
+        let item = |entries: &[ClipboardEntry]| {
+            let entries = entries.to_vec();
+            Some(ClipboardItem { entries })
+        };
+        let image = |format, bytes: &[u8]| Image::from_bytes(format, bytes.to_vec()).into();
+        let text = ClipboardEntry::from("a\ncat".to_owned());
+
+        offer(&[
+            ("public.html", b"<img>"),
+            (TEXT_TYPE, b"a\r\ncat"),
+            ("public.tiff", b"tiff"),
+            ("public.png", b"png"),
+        ]);
+        let png: ClipboardEntry = image(ImageFormat::PNG, b"png");
+        assert_eq!(
+            read(kinds(true, true)),
+            (kinds(true, true), item(&[png.clone(), text.clone()]))
+        );
+        assert_eq!(read(kinds(true, false)), (kinds(true, false), item(&[png])));
+        assert_eq!(
+            read(kinds(false, true)),
+            (kinds(false, true), item(std::slice::from_ref(&text)))
+        );
+        assert_eq!(read(kinds(false, false)), (kinds(false, false), None));
+
+        offer(&[("public.jpeg", b"jpeg")]);
+        let jpeg = image(ImageFormat::JPEG, b"jpeg");
+        assert_eq!(read(kinds(true, true)), (kinds(true, false), item(&[jpeg])));
+
+        // An image above the limit leaves the text.
+        let too_much = vec![7; ExternalContent::MAX_BYTES + 1];
+        offer(&[("public.png", &too_much), (TEXT_TYPE, b"a\ncat")]);
+        assert_eq!(read(kinds(true, true)), (kinds(true, true), item(&[text])));
+
+        offer(&[("public.html", b"<img>")]);
+        assert_eq!(read(kinds(true, true)), (kinds(false, false), None));
     }
 
     #[test]

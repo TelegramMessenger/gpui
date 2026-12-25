@@ -549,6 +549,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_arrow_cursor(cx).await;
         #[cfg(feature = "x11")]
         file_drop::check(cx).await;
+        #[cfg(feature = "x11")]
+        file_drop::check_content(cx).await;
     }
     handle
         .update(cx, |_, window, _| window.remove_window())

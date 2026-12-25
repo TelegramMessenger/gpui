@@ -14,6 +14,8 @@ mod dispatcher;
 #[cfg(target_os = "windows")]
 mod display;
 #[cfg(target_os = "windows")]
+mod dropped_content;
+#[cfg(target_os = "windows")]
 mod graphics;
 #[cfg(target_os = "windows")]
 mod keyboard;

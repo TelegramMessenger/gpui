@@ -1772,6 +1772,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn can_start_external_drag(&self) -> bool {
         false
     }
+    /// Sets the content other than files that other applications can drop on the window.
+    fn accept_external_content(&self, _kinds: crate::ExternalContentKinds) {}
     fn start_external_drag(&self, _payload: &ExternalDragPayload) -> bool {
         false
     }

@@ -3,7 +3,8 @@ use super::{open_window, x11_window};
 use async_process::Command;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    AsyncApp, ExternalPaths, MouseMoveEvent, Pixels, Point, Window, div, point, prelude::*, px,
+    AsyncApp, ClipboardItem, ExternalContent, ExternalContentKinds, ExternalPaths, Image,
+    ImageFormat, MouseMoveEvent, Pixels, Point, Window, div, point, prelude::*, px,
 };
 use std::path::PathBuf;
 use x11rb::{
@@ -19,6 +20,19 @@ use x11rb::{
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
 };
+
+struct ContentTarget(mpsc::UnboundedSender<Option<ClipboardItem>>);
+
+impl Render for ContentTarget {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size(px(96.))
+            .on_drop(cx.listener(|_, _: &ExternalPaths, _, _| panic!("there are no files")))
+            .on_drop(cx.listener(|this, content: &ExternalContent, _, _| {
+                let _ = this.0.unbounded_send(content.item().cloned());
+            }))
+    }
+}
 
 struct DropTarget {
     drops: mpsc::UnboundedSender<Vec<PathBuf>>,
@@ -213,9 +227,18 @@ fn send(connection: &RustConnection, target: u32, name: &str, data: [u32; 5]) {
 }
 
 fn write(connection: &RustConnection, request: SelectionRequestEvent, data: &[u8]) {
+    change(connection, PropMode::REPLACE, request, data);
+}
+
+fn change(
+    connection: &RustConnection,
+    mode: PropMode,
+    request: SelectionRequestEvent,
+    data: &[u8],
+) {
     connection
         .change_property8(
-            PropMode::REPLACE,
+            mode,
             request.requestor,
             request.property,
             request.target,
@@ -239,6 +262,143 @@ fn notify(connection: &RustConnection, request: SelectionRequestEvent) {
         .send_event(false, request.requestor, EventMask::NO_EVENT, notify)
         .unwrap();
     connection.flush().unwrap();
+}
+
+/// Drops an image from a web page and text on a window that accepts them.
+pub(super) async fn check_content(cx: &mut AsyncApp) {
+    let (drops, mut dropped) = mpsc::unbounded();
+    let handle = open_window(cx, point(px(40.), px(40.)), move |_| ContentTarget(drops)).await;
+    let accepted = ExternalContentKinds {
+        image: true,
+        text: true,
+    };
+    handle
+        .update(cx, |_, window, _| window.accept_external_content(accepted))
+        .unwrap();
+    let target = x11_window(handle, cx).parse().unwrap();
+
+    let address: &[u8] = b"https://example.invalid/cat";
+    let pixels = vec![7; 300_000];
+    let too_much = vec![7; ExternalContent::MAX_BYTES + 1];
+    let image = Image::from_bytes(ImageFormat::PNG, pixels.clone());
+    let text = ClipboardItem::new_string("https://example.invalid/cat".into());
+    let mut both = ClipboardItem::from(image.clone());
+    both.entries.extend(text.clone().into_entries());
+    let types = |types: &[(&'static str, Option<&[u8]>)]| {
+        let types = types.iter();
+        types
+            .map(|(name, data)| (*name, data.map(<[u8]>::to_vec)))
+            .collect::<Vec<_>>()
+    };
+    for (offered, before_drop, expected) in [
+        (
+            types(&[("image/png", Some(&pixels))]),
+            0,
+            Some(image.into()),
+        ),
+        (
+            types(&[("UTF8_STRING", Some(address))]),
+            0,
+            Some(text.clone()),
+        ),
+        (
+            types(&[
+                ("text/uri-list", Some(address)),
+                ("text/html", Some(b"<img>")),
+                ("text/plain", Some(address)),
+                ("image/png", Some(&pixels)),
+            ]),
+            1,
+            Some(both),
+        ),
+        (
+            types(&[("image/png", None), ("text/plain", Some(address))]),
+            0,
+            Some(text.clone()),
+        ),
+        (
+            types(&[
+                ("image/png", Some(&too_much)),
+                ("text/plain", Some(address)),
+            ]),
+            0,
+            Some(text),
+        ),
+        (types(&[("image/png", None)]), 0, None),
+        (types(&[("text/html", Some(b"<img>"))]), 0, None),
+    ] {
+        let names: Vec<_> = offered.iter().map(|(name, _)| *name).collect();
+        let drag = async move { drag_content(target, &offered) };
+        let (read, accepted) = cx.background_executor().spawn(drag).await;
+        assert_eq!(
+            (read, accepted),
+            (before_drop, expected.is_some()),
+            "{names:?}"
+        );
+        let item = dropped.try_recv().ok();
+        assert_eq!(item, expected.map(Some), "{names:?}");
+        assert!(!cx.update(|cx| cx.has_active_drag()), "{names:?}");
+    }
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+/// Drops content whose source refuses the types without data. Returns how many types the window
+/// asked for before the drop, and whether it took the content.
+fn drag_content(target: u32, offered: &[(&str, Option<Vec<u8>>)]) -> (usize, bool) {
+    let (connection, source) = connect_source();
+    let atom = |name: &str| atom(&connection, name);
+    let send = |name: &str, data: [u32; 5]| send(&connection, target, name, data);
+    let atoms: Vec<_> = offered.iter().map(|(name, _)| atom(name)).collect();
+    connection
+        .change_property32(
+            PropMode::REPLACE,
+            source,
+            atom("XdndTypeList"),
+            atom("ATOM"),
+            &atoms,
+        )
+        .unwrap();
+    let (status, finished) = (atom("XdndStatus"), atom("XdndFinished"));
+    let position = position_inside(&connection, target);
+    let position = [source, 0, position, 0, atom("XdndActionCopy")];
+    send("XdndEnter", [source, 5 << 24 | 1, 0, 0, 0]);
+    send("XdndPosition", position);
+    let (mut answers, mut read) = (0, 0);
+    loop {
+        match connection.wait_for_event().unwrap() {
+            Event::SelectionRequest(mut request) => {
+                let index = atoms.iter().position(|atom| *atom == request.target);
+                if answers < 4 {
+                    read += 1;
+                }
+                if let Some(data) = &offered[index.unwrap()].1 {
+                    // The server refuses requests that are much larger.
+                    let (first, rest) = data.split_at(data.len().min(1 << 20));
+                    write(&connection, request, first);
+                    for data in rest.chunks(1 << 20) {
+                        change(&connection, PropMode::APPEND, request, data);
+                    }
+                } else {
+                    request.property = x11rb::NONE;
+                }
+                notify(&connection, request);
+            }
+            Event::ClientMessage(message) if message.type_ == status => {
+                answers += 1;
+                match answers {
+                    1..=3 => send("XdndPosition", position),
+                    4 => send("XdndDrop", [source, 0, 0, 0, 0]),
+                    _ => {}
+                }
+            }
+            Event::ClientMessage(message) if message.type_ == finished => {
+                return (read, message.data.as_data32()[1] == 1);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Drags `data` into the window, then moves and drops it as soon as the window answers.

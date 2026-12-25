@@ -42,10 +42,10 @@ use crate::linux::{
 };
 use gpui::{
     AnyWindowHandle, BackdropEffect, Bounds, Capslock, Corners, Decorations, DevicePixels,
-    EffectBuild, EffectState, ExternalDragPayload, FileDropEvent, FocusId, FrameRequestSource,
-    GpuSpecs, InputRegion, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, ResizeEdge, Scene, Size, Task, Tiling, WindowAppearance,
+    EffectBuild, EffectState, ExternalContentKinds, ExternalDragPayload, FileDropEvent, FocusId,
+    FrameRequestSource, GpuSpecs, InputRegion, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Task, Tiling, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowControls, WindowDecorations,
     WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
@@ -762,6 +762,7 @@ pub(crate) struct WaylandWindowStatePtr {
     input_handler: Rc<InputHandlerSlot>,
     frame_loop: Rc<Cell<FrameLoop>>,
     frame_ping: Ping,
+    accepted_content: Rc<Cell<ExternalContentKinds>>,
 }
 
 impl WaylandWindowState {
@@ -1337,6 +1338,7 @@ impl WaylandWindow {
             input_handler: Rc::new(InputHandlerSlot::default()),
             frame_loop: Rc::new(Cell::new(frame_loop)),
             frame_ping,
+            accepted_content: Rc::default(),
         });
 
         // The parent ignores input while a dialog is open, so only add one that opened.
@@ -1504,6 +1506,11 @@ impl WaylandWindowStatePtr {
     pub(crate) fn add_child(&self, child: ObjectId, blocking: bool) {
         let mut state = self.state.borrow_mut();
         state.children.insert(child, blocking);
+    }
+
+    /// What other applications can drop on the window besides files.
+    pub(super) fn accepted_content(&self) -> ExternalContentKinds {
+        self.accepted_content.get()
     }
 
     pub(crate) fn is_blocked(&self) -> bool {
@@ -2381,9 +2388,9 @@ impl WaylandWindowStatePtr {
             // A file drag can still leave a blocked window, which has to end the drag.
             PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => input,
             // A dialog opened during the drag. The window takes no files, but the drag is over.
-            PlatformInput::FileDrop(FileDropEvent::Submit { .. }) => {
-                PlatformInput::FileDrop(FileDropEvent::Exited)
-            }
+            PlatformInput::FileDrop(
+                FileDropEvent::Submit { .. } | FileDropEvent::ContentSubmit { .. },
+            ) => PlatformInput::FileDrop(FileDropEvent::Exited),
             _ => return,
         };
         if self.callbacks.dispatch_input(input.clone()) {
@@ -3019,6 +3026,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn can_start_external_drag(&self) -> bool {
         true
+    }
+
+    fn accept_external_content(&self, kinds: ExternalContentKinds) {
+        self.0.accepted_content.set(kinds);
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
