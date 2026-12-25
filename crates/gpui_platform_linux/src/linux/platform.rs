@@ -1820,13 +1820,14 @@ pub(super) fn clipboard_files(item: &ClipboardItem) -> Option<[(&'static str, St
 #[cfg(feature = "wayland")]
 pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// How long a whole transfer through a pipe can take, however steadily the data arrives.
-#[cfg(feature = "wayland")]
+/// How long a whole transfer can take, however steadily the data arrives. It bounds pipes and, in
+/// spite of the name, X11 pastes.
+#[cfg(any(feature = "x11", feature = "wayland"))]
 pub(super) const PIPE_TRANSFER_TIME: Duration = Duration::from_secs(30);
 
 /// The most bytes that a pasted item can have. Pictures can be far larger than lists of paths.
-#[cfg(feature = "wayland")]
-const CLIPBOARD_MAX_BYTES: usize = 256 * 1024 * 1024;
+#[cfg(any(feature = "x11", feature = "wayland"))]
+pub(super) const CLIPBOARD_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Reads a pasted item. See [`read_fd_with_limit`] for what ends it.
 #[cfg(feature = "wayland")]
