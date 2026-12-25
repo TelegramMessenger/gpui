@@ -18,7 +18,7 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     mem,
-    ptr::NonNull,
+    ptr::{self, NonNull},
     sync::Arc,
 };
 
@@ -105,7 +105,7 @@ impl MetalAtlas {
             frame,
         };
         backend.reclaim_tiles(Some(oldest));
-        backend.trim_spare_textures();
+        backend.trim_spare_textures(Some(oldest));
         guard
     }
 
@@ -150,6 +150,8 @@ struct PendingTileDeallocation {
 /// the same size for every frame, and new memory for it costs more time than the copy.
 struct SpareTexture {
     metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    linear_backing: Option<LinearBacking>,
+    size: Size<DevicePixels>,
     byte_size: usize,
     /// The last frame that may read the texture on the GPU.
     required_frame: Option<u64>,
@@ -163,8 +165,7 @@ impl SpareTexture {
     }
 
     fn has_size(&self, size: Size<DevicePixels>) -> bool {
-        self.metal_texture.width() == size.width.0 as usize
-            && self.metal_texture.height() == size.height.0 as usize
+        self.size == size
     }
 }
 
@@ -209,7 +210,7 @@ impl PlatformAtlas for MetalAtlas {
         key: RenderImageParams,
         size: Size<DevicePixels>,
         pixels: &Arc<Vec<u8>>,
-        _is_premultiplied: bool,
+        is_premultiplied: bool,
     ) -> Result<Option<AtlasTile>> {
         /// Smaller images aren't worth a memory mapping of their own.
         const MIN_SHARED_BYTES: usize = 1024 * 1024;
@@ -217,9 +218,9 @@ impl PlatformAtlas for MetalAtlas {
         if pixels.len() < MIN_SHARED_BYTES {
             return Ok(None);
         }
-        self.state
-            .borrow_mut()
-            .insert_image_with(key, |textures| textures.share_opaque_image(size, pixels))
+        self.state.borrow_mut().insert_image_with(key, |textures| {
+            textures.share_image(size, pixels, is_premultiplied)
+        })
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -323,18 +324,25 @@ impl AtlasBackend for MetalAtlasTextures {
 }
 
 impl MetalAtlasTextures {
-    fn share_opaque_image(
+    fn share_image(
         &mut self,
         size: Size<DevicePixels>,
         pixels: &Arc<Vec<u8>>,
+        is_premultiplied: bool,
     ) -> Result<Option<AtlasTile>> {
         let kind = AtlasTextureKind::Polychrome;
         // Other GPUs have memory of their own, or keep a second copy of managed textures.
-        if !self.supports_shared_storage || !is_dedicated_size(size) || !is_opaque(pixels) {
+        if !self.supports_shared_storage
+            || !is_dedicated_size(size)
+            || size.width.0 <= 0
+            || size.height.0 <= 0
+            || size.width > MAX_TEXTURE_SIZE.width
+            || size.height > MAX_TEXTURE_SIZE.height
+        {
             return Ok(None);
         }
         let upload = AtlasUpload::new(kind, size, pixels)?;
-        if size.width > MAX_TEXTURE_SIZE.width || size.height > MAX_TEXTURE_SIZE.height {
+        if !is_premultiplied && !is_opaque(&pixels[..upload.byte_count()]) {
             return Ok(None);
         }
         let texture = self.push_texture(size, kind, true, true, Some(pixels))?;
@@ -361,8 +369,10 @@ impl MetalAtlasTextures {
         {
             self.spare_textures.push(SpareTexture {
                 required_frame: self.in_flight_frames.lock().last().copied(),
+                size: texture.size,
                 byte_size: texture.byte_size,
                 metal_texture: texture.metal_texture,
+                linear_backing: texture.linear_backing,
             });
         }
     }
@@ -371,19 +381,26 @@ impl MetalAtlasTextures {
     fn take_spare_texture(
         &mut self,
         size: Size<DevicePixels>,
-    ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+    ) -> Option<(
+        Retained<ProtocolObject<dyn MTLTexture>>,
+        Option<LinearBacking>,
+    )> {
         let oldest = self.in_flight_frames.lock().first().copied();
         let index = self
             .spare_textures
             .iter()
             .position(|spare| spare.has_size(size) && !spare.is_read(oldest))?;
-        Some(self.spare_textures.remove(index).metal_texture)
+        let spare = self.spare_textures.remove(index);
+        Some((spare.metal_texture, spare.linear_backing))
     }
 
     /// Expects as many new images as were added since the last frame, and frees the other spare
     /// textures. So nothing is kept once a video stops or changes its size.
-    fn trim_spare_textures(&mut self) {
-        let oldest = self.in_flight_frames.lock().first().copied();
+    fn trim_spare_textures(&mut self, oldest: Option<u64>) {
+        if self.spare_textures.is_empty() {
+            self.large_images_since_frame.clear();
+            return;
+        }
         let added = mem::take(&mut self.large_images_since_frame);
         let mut expected = added.clone();
         self.spare_textures.retain(|spare| {
@@ -570,27 +587,37 @@ impl MetalAtlasTextures {
         let shared_texture = shared_pixels
             .and_then(|pixels| shared_texture(&self.device, &texture_descriptor, pixels));
         let shares_pixels = shared_texture.is_some();
-        let metal_texture = if shares_pixels {
-            shared_texture
-        } else if is_image && self.supports_shared_storage {
-            let spare = if dedicated && kind == AtlasTextureKind::Polychrome {
-                self.large_images_since_frame.push(size);
-                self.take_spare_texture(size)
+        let (metal_texture, linear_backing) = if let Some(texture) = shared_texture {
+            (texture, None)
+        } else {
+            let linear = if is_image && self.supports_shared_storage {
+                let spare = if dedicated && kind == AtlasTextureKind::Polychrome {
+                    self.large_images_since_frame.push(size);
+                    self.take_spare_texture(size)
+                } else {
+                    None
+                };
+                spare.or_else(|| {
+                    linear_texture(
+                        &self.device,
+                        &texture_descriptor,
+                        size.width.0 as usize * bytes_per_pixel,
+                    )
+                    .map(|(texture, backing)| (texture, Some(backing)))
+                })
             } else {
                 None
             };
-            spare.or_else(|| {
-                linear_texture(
-                    &self.device,
-                    &texture_descriptor,
-                    size.width.0 as usize * bytes_per_pixel,
-                )
-            })
-        } else {
-            None
-        }
-        .or_else(|| self.device.newTextureWithDescriptor(&texture_descriptor))
-        .context("allocating atlas texture")?;
+            match linear {
+                Some(pair) => pair,
+                None => (
+                    self.device
+                        .newTextureWithDescriptor(&texture_descriptor)
+                        .context("allocating atlas texture")?,
+                    None,
+                ),
+            }
+        };
         let byte_size = metal_texture.allocatedSize().max(pixel_bytes);
 
         let texture_list = match kind {
@@ -615,10 +642,12 @@ impl MetalAtlasTextures {
             generation,
             dedicated,
             is_image,
+            size,
             byte_size,
             allocator: AtlasAllocator::new(size_to_etagere(size)),
             image_grid: None,
             metal_texture,
+            linear_backing,
             is_kept_by_scene: Cell::new(false),
             shares_pixels,
             live_atlas_keys: 0,
@@ -638,22 +667,43 @@ impl MetalAtlasTextures {
     }
 }
 
+/// Shared CPU/GPU buffer backing a linear texture created by [`linear_texture`].
+///
+/// The texture binds offset `0` of `_buffer` with stride `row_bytes`, so CPU uploads can copy
+/// rows directly into `contents` instead of going through `MTLTexture::replaceRegion`.
+struct LinearBacking {
+    _buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    contents: NonNull<u8>,
+    row_bytes: usize,
+    byte_size: usize,
+}
+
 /// A texture whose rows lie one after another in shared memory. An upload into it is a plain copy, while Metal
 /// reorders and compresses the pixels of other textures on the CPU.
 fn linear_texture(
     device: &ProtocolObject<dyn MTLDevice>,
     descriptor: &MTLTextureDescriptor,
     row_bytes: usize,
-) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+) -> Option<(Retained<ProtocolObject<dyn MTLTexture>>, LinearBacking)> {
     let alignment = device.minimumLinearTextureAlignmentForPixelFormat(descriptor.pixelFormat());
-    let row_bytes = row_bytes.next_multiple_of(alignment);
-    let byte_size = row_bytes * descriptor.height();
-    if byte_size > device.maxBufferLength() {
+    let row_bytes = row_bytes.checked_next_multiple_of(alignment)?;
+    let byte_size = row_bytes.checked_mul(descriptor.height())?;
+    if byte_size == 0 || byte_size > device.maxBufferLength() {
         return None;
     }
     let buffer =
         device.newBufferWithLength_options(byte_size, MTLResourceOptions::StorageModeShared)?;
-    buffer.newTextureWithDescriptor_offset_bytesPerRow(descriptor, 0, row_bytes)
+    let texture = buffer.newTextureWithDescriptor_offset_bytesPerRow(descriptor, 0, row_bytes)?;
+    let contents = buffer.contents().cast::<u8>();
+    Some((
+        texture,
+        LinearBacking {
+            _buffer: buffer,
+            contents,
+            row_bytes,
+            byte_size,
+        },
+    ))
 }
 
 struct MetalAtlasTexture {
@@ -661,10 +711,12 @@ struct MetalAtlasTexture {
     generation: u64,
     dedicated: bool,
     is_image: bool,
+    size: Size<DevicePixels>,
     byte_size: usize,
     allocator: AtlasAllocator,
     image_grid: Option<(Size<DevicePixels>, etagere::Size)>,
     metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    linear_backing: Option<LinearBacking>,
     is_kept_by_scene: Cell<bool>,
     /// Whether this draws from the pixels of an image, so that nothing else may be written to it.
     shares_pixels: bool,
@@ -727,16 +779,51 @@ impl MetalAtlasTexture {
             "atlas upload kind does not match texture"
         );
         ensure!(
+            !self.shares_pixels,
+            "cannot upload into a texture that shares image pixels"
+        );
+        let width = upload.size.width.0 as usize;
+        let height = upload.size.height.0 as usize;
+        ensure!(
             origin.x.0 >= 0
                 && origin.y.0 >= 0
                 && (origin.x.0 as usize)
-                    .checked_add(upload.size.width.0 as usize)
-                    .is_some_and(|end| end <= self.metal_texture.width())
+                    .checked_add(width)
+                    .is_some_and(|end| end <= self.size.width.0 as usize)
                 && (origin.y.0 as usize)
-                    .checked_add(upload.size.height.0 as usize)
-                    .is_some_and(|end| end <= self.metal_texture.height()),
+                    .checked_add(height)
+                    .is_some_and(|end| end <= self.size.height.0 as usize),
             "atlas upload is outside texture bounds"
         );
+        if let Some(backing) = &self.linear_backing {
+            let dst_x_bytes = origin.x.0 as usize * upload.bytes_per_pixel;
+            let dst_y = origin.y.0 as usize;
+            let row_bytes = upload.bytes_per_row;
+            let start = dst_y * backing.row_bytes + dst_x_bytes;
+            let last_row_end = start + (height - 1) * backing.row_bytes + row_bytes;
+            ensure!(
+                last_row_end <= backing.byte_size,
+                "atlas upload exceeds linear backing buffer"
+            );
+            // SAFETY: Validated bounds cover every copied row in both `upload.bytes` and the
+            // exclusively owned shared `MTLBuffer` backing this linear texture (`offset == 0`,
+            // `bytesPerRow == backing.row_bytes`). GPU ordering is a separate caller requirement.
+            unsafe {
+                let dst_base = backing.contents.as_ptr().add(start);
+                if dst_x_bytes == 0 && row_bytes == backing.row_bytes {
+                    ptr::copy_nonoverlapping(upload.bytes.as_ptr(), dst_base, row_bytes * height);
+                } else {
+                    let mut src = upload.bytes.as_ptr();
+                    let mut dst = dst_base;
+                    for _ in 0..height {
+                        ptr::copy_nonoverlapping(src, dst, row_bytes);
+                        src = src.add(row_bytes);
+                        dst = dst.add(backing.row_bytes);
+                    }
+                }
+            }
+            return Ok(());
+        }
         let region = MTLRegion {
             origin: MTLOrigin {
                 x: origin.x.0 as usize,
@@ -744,8 +831,8 @@ impl MetalAtlasTexture {
                 z: 0,
             },
             size: MTLSize {
-                width: upload.size.width.0 as usize,
-                height: upload.size.height.0 as usize,
+                width,
+                height,
                 depth: 1,
             },
         };
@@ -776,10 +863,15 @@ struct AtlasUpload<'a> {
     kind: AtlasTextureKind,
     size: Size<DevicePixels>,
     bytes: &'a [u8],
+    bytes_per_pixel: usize,
     bytes_per_row: usize,
 }
 
 impl<'a> AtlasUpload<'a> {
+    fn byte_count(&self) -> usize {
+        self.bytes_per_row * self.size.height.0 as usize
+    }
+
     fn new(kind: AtlasTextureKind, size: Size<DevicePixels>, bytes: &'a [u8]) -> Result<Self> {
         ensure!(
             size.width.0 > 0 && size.height.0 > 0,
@@ -805,6 +897,7 @@ impl<'a> AtlasUpload<'a> {
             kind,
             size,
             bytes,
+            bytes_per_pixel,
             bytes_per_row,
         })
     }
@@ -1653,6 +1746,364 @@ mod tests {
             commands.waitUntilCompleted();
             assert_copied(&copy, 1023, &pixels);
         }
+    }
+
+    fn premultiplied_translucent_pixels(extent: Size<DevicePixels>) -> Arc<Vec<u8>> {
+        let count = (extent.width.0 * extent.height.0) as usize;
+        let pixels = (0..count).flat_map(|index| {
+            let alpha = match index % 5 {
+                0 => 0u8,
+                1 => 64,
+                2 => 128,
+                3 => 200,
+                _ => 254,
+            };
+            let blue = ((index as u32 * 13) % (u32::from(alpha) + 1)) as u8;
+            let green = ((index as u32 * 29) % (u32::from(alpha) + 1)) as u8;
+            let red = ((index as u32 * 47) % (u32::from(alpha) + 1)) as u8;
+            [blue, green, red, alpha]
+        });
+        Arc::new(pixels.collect())
+    }
+
+    #[test]
+    fn premultiplied_translucent_images_are_shared_without_copying() {
+        let aligned = size(DevicePixels(1024), DevicePixels(701));
+        let pixels = premultiplied_translucent_pixels(aligned);
+        let AtlasKey::Image(key) = make_image_key(1, 0) else {
+            unreachable!()
+        };
+
+        // Straight-alpha translucent pixels must not be shared, even on shared storage.
+        let atlas = create_atlas();
+        assert!(
+            atlas
+                .share_image(key, aligned, &pixels, false)
+                .unwrap()
+                .is_none()
+        );
+
+        // Invalid or oversized dimensions return None even when premultiplied.
+        for bad_size in [
+            size(DevicePixels(600), DevicePixels(0)),
+            size(DevicePixels(0), DevicePixels(600)),
+            size(
+                DevicePixels(MAX_TEXTURE_SIZE.width.0 + 1),
+                DevicePixels(600),
+            ),
+            size(DevicePixels(512), DevicePixels(512)),
+        ] {
+            assert!(
+                atlas
+                    .share_image(key, bad_size, &pixels, true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // Discrete GPUs still decline sharing for premultiplied images.
+        let device = MTLCreateSystemDefaultDevice().unwrap();
+        let discrete = MetalAtlas::new(device, false);
+        assert!(
+            discrete
+                .share_image(key, aligned, &pixels, true)
+                .unwrap()
+                .is_none()
+        );
+
+        if !shares_storage(&atlas) {
+            return;
+        }
+
+        // Premultiplied translucent pixels are shared zero-copy on Apple GPUs.
+        let tile = atlas
+            .share_image(key, aligned, &pixels, true)
+            .unwrap()
+            .expect("premultiplied translucent image should be shared");
+        assert_eq!(tile.bounds.size, aligned);
+        assert_eq!(Arc::strong_count(&pixels), 2);
+        let texture = atlas.metal_texture(tile.texture_id).unwrap();
+        let start = texture.buffer().unwrap().contents().addr().get();
+        assert_eq!(start + texture.bufferOffset(), pixels.as_ptr().addr());
+        let (commands, copy) = copy_texture(&texture, |_| {});
+        commands.waitUntilCompleted();
+        assert_copied(&copy, 1024, &pixels);
+        atlas.remove(&AtlasKey::Image(key));
+        drop(texture);
+        assert_eq!(Arc::strong_count(&pixels), 1);
+
+        // Unaligned premultiplied translucent pixels fall back to a linear copy.
+        let odd = size(DevicePixels(1023), DevicePixels(701));
+        let odd_pixels = premultiplied_translucent_pixels(odd);
+        let AtlasKey::Image(odd_key) = make_image_key(2, 0) else {
+            unreachable!()
+        };
+        let odd_tile = atlas
+            .share_image(odd_key, odd, &odd_pixels, true)
+            .unwrap()
+            .expect("unaligned premultiplied image should fall back to copy");
+        assert_eq!(Arc::strong_count(&odd_pixels), 1);
+        let odd_texture = atlas.metal_texture(odd_tile.texture_id).unwrap();
+        let (commands, copy) = copy_texture(&odd_texture, |_| {});
+        commands.waitUntilCompleted();
+        assert_copied(&copy, 1023, &odd_pixels);
+    }
+
+    #[test]
+    fn direct_linear_uploads_match_gpu_readback_and_preserve_spare_backing() -> Result<()> {
+        let atlas = create_atlas();
+        if !shares_storage(&atlas) {
+            return Ok(());
+        }
+
+        // 1. Contiguous full-width and sub-region uploads on a packed linear page.
+        {
+            let mut state = atlas.state.borrow_mut();
+            let page = state.backend.push_texture(
+                size(DevicePixels(64), DevicePixels(64)),
+                AtlasTextureKind::Polychrome,
+                false,
+                true,
+                None,
+            )?;
+            assert!(page.linear_backing.is_some());
+            let page_width = page.size.width.0 as usize;
+            let page_height = page.size.height.0 as usize;
+            let mut expected = vec![0u8; page_width * page_height * 4];
+            page.upload(
+                Point::default(),
+                &AtlasUpload::new(AtlasTextureKind::Polychrome, page.size, &expected)?,
+            )?;
+
+            // Contiguous full-width band at y = 16 (`dst_x == 0 && row_bytes == backing.row_bytes`).
+            let band_height = 8usize;
+            let band: Vec<u8> = (0..page_width * band_height)
+                .flat_map(|i| {
+                    [
+                        (i % 251) as u8,
+                        ((i * 7) % 251) as u8,
+                        ((i * 13) % 251) as u8,
+                        255,
+                    ]
+                })
+                .collect();
+            page.upload(
+                point(DevicePixels(0), DevicePixels(16)),
+                &AtlasUpload::new(
+                    AtlasTextureKind::Polychrome,
+                    size(
+                        DevicePixels(page_width as i32),
+                        DevicePixels(band_height as i32),
+                    ),
+                    &band,
+                )?,
+            )?;
+            let band_offset = 16 * page_width * 4;
+            expected[band_offset..band_offset + band.len()].copy_from_slice(&band);
+
+            // Odd sub-region tile at (17, 13) exercising row-by-row copy.
+            let sub_w = 19usize;
+            let sub_h = 11usize;
+            let sub: Vec<u8> = (0..sub_w * sub_h)
+                .flat_map(|i| {
+                    [
+                        ((i * 3 + 1) % 255) as u8,
+                        ((i * 11 + 2) % 255) as u8,
+                        200,
+                        180,
+                    ]
+                })
+                .collect();
+            page.upload(
+                point(DevicePixels(17), DevicePixels(13)),
+                &AtlasUpload::new(
+                    AtlasTextureKind::Polychrome,
+                    size(DevicePixels(sub_w as i32), DevicePixels(sub_h as i32)),
+                    &sub,
+                )?,
+            )?;
+            for row in 0..sub_h {
+                let dst = ((13 + row) * page_width + 17) * 4;
+                let src = row * sub_w * 4;
+                expected[dst..dst + sub_w * 4].copy_from_slice(&sub[src..src + sub_w * 4]);
+            }
+
+            // Bounds and kind guards reject bad uploads.
+            assert!(
+                page.upload(
+                    point(DevicePixels(-1), DevicePixels(0)),
+                    &AtlasUpload::new(
+                        AtlasTextureKind::Polychrome,
+                        size(DevicePixels(1), DevicePixels(1)),
+                        &[1, 2, 3, 4],
+                    )?,
+                )
+                .is_err()
+            );
+            assert!(
+                page.upload(
+                    point(DevicePixels(page.size.width.0), DevicePixels(0)),
+                    &AtlasUpload::new(
+                        AtlasTextureKind::Polychrome,
+                        size(DevicePixels(1), DevicePixels(1)),
+                        &[1, 2, 3, 4],
+                    )?,
+                )
+                .is_err()
+            );
+            assert!(
+                page.upload(
+                    Point::default(),
+                    &AtlasUpload::new(
+                        AtlasTextureKind::Monochrome,
+                        size(DevicePixels(1), DevicePixels(1)),
+                        &[1],
+                    )?,
+                )
+                .is_err()
+            );
+
+            let metal_texture = page.metal_texture.clone();
+            drop(state);
+            let (commands, copy) = copy_texture(&metal_texture, |_| {});
+            commands.waitUntilCompleted();
+            assert_copied(&copy, page_width, &expected);
+        }
+
+        // 2. Spare texture reuse keeps its linear backing and uploads fresh pixels accurately.
+        let dedicated = size(DevicePixels(1024), DevicePixels(520));
+        let first_bytes = vec![0x33u8; 1024 * 520 * 4];
+        let first_tile = atlas
+            .get_or_insert_with(make_image_key(10, 0), &mut || {
+                Ok(Some((dedicated, Cow::Borrowed(&first_bytes))))
+            })?
+            .unwrap();
+        let first_texture = atlas.metal_texture(first_tile.texture_id).unwrap();
+        drop(atlas.begin_frame());
+        atlas.remove(&make_image_key(10, 0));
+
+        let second_bytes: Vec<u8> = (0..1024 * 520)
+            .flat_map(|i| {
+                [
+                    (i % 255) as u8,
+                    ((i * 5) % 255) as u8,
+                    ((i * 9) % 255) as u8,
+                    255,
+                ]
+            })
+            .collect();
+        let second_tile = atlas
+            .get_or_insert_with(make_image_key(11, 0), &mut || {
+                Ok(Some((dedicated, Cow::Borrowed(&second_bytes))))
+            })?
+            .unwrap();
+        let second_texture = atlas.metal_texture(second_tile.texture_id).unwrap();
+        assert!(std::ptr::eq(&*first_texture, &*second_texture));
+        assert!(
+            atlas
+                .state
+                .borrow()
+                .backend
+                .texture(second_tile.texture_id)
+                .unwrap()
+                .linear_backing
+                .is_some()
+        );
+        let (commands, copy) = copy_texture(&second_texture, |_| {});
+        commands.waitUntilCompleted();
+        assert_copied(&copy, 1024, &second_bytes);
+
+        // 3. Uploading into a shared-pixels texture is rejected.
+        let shared_size = size(DevicePixels(1024), DevicePixels(701));
+        let shared_pixels = opaque_pixels(shared_size);
+        let AtlasKey::Image(shared_key) = make_image_key(12, 0) else {
+            unreachable!()
+        };
+        let shared_tile = atlas
+            .share_image(shared_key, shared_size, &shared_pixels, false)?
+            .unwrap();
+        let state = atlas.state.borrow();
+        let shared_tex = state.backend.texture(shared_tile.texture_id).unwrap();
+        assert!(shared_tex.linear_backing.is_none());
+        assert!(
+            shared_tex
+                .upload(
+                    Point::default(),
+                    &AtlasUpload::new(
+                        AtlasTextureKind::Polychrome,
+                        size(DevicePixels(1), DevicePixels(1)),
+                        &[1, 2, 3, 4],
+                    )?,
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_premultiplied_translucent_image_renders_like_a_copy() -> Result<()> {
+        use gpui::{
+            ContentMask, Corners, PaddedBool32, PolychromeSprite, Quad, ScaledPixels, Scene,
+        };
+
+        let mut renderer = crate::metal_renderer::MetalRenderer::new_headless(Default::default())?;
+        let atlas = renderer.sprite_atlas().clone();
+        let image_size = size(DevicePixels(1024), DevicePixels(701));
+        let pixels = premultiplied_translucent_pixels(image_size);
+        let viewport = size(DevicePixels(256), DevicePixels(192));
+
+        let render_with_tile = |renderer: &mut crate::metal_renderer::MetalRenderer, tile| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(ScaledPixels(256.0), ScaledPixels(192.0)),
+            };
+            let content_mask = ContentMask { bounds };
+            let mut scene = Scene::default();
+            scene.insert_primitive(Quad {
+                bounds,
+                content_mask,
+                background: gpui::rgb(0x336699).into(),
+                ..Default::default()
+            });
+            scene.insert_primitive(
+                PolychromeSprite {
+                    order: 0,
+                    corner_curve: Default::default(),
+                    pad: 0,
+                    tile,
+                    grayscale: PaddedBool32::from(false),
+                    opacity: 1.0,
+                    bounds,
+                    content_mask,
+                    corner_radii: Corners::default(),
+                }
+                .with_premultiplied_alpha(),
+            );
+            scene.finish();
+            renderer.render_scene_to_image(&scene, viewport)
+        };
+
+        let AtlasKey::Image(shared_key) = make_image_key(20, 0) else {
+            unreachable!()
+        };
+        let shared_tile = match atlas.share_image(shared_key, image_size, &pixels, true)? {
+            Some(tile) => tile,
+            None => atlas
+                .get_or_insert_with(make_image_key(20, 0), &mut || {
+                    Ok(Some((image_size, Cow::Borrowed(pixels.as_slice()))))
+                })?
+                .unwrap(),
+        };
+        let copied_tile = atlas
+            .get_or_insert_with(make_image_key(21, 0), &mut || {
+                Ok(Some((image_size, Cow::Borrowed(pixels.as_slice()))))
+            })?
+            .unwrap();
+
+        let shared_frame = render_with_tile(&mut renderer, shared_tile)?;
+        let copied_frame = render_with_tile(&mut renderer, copied_tile)?;
+        assert_eq!(shared_frame, copied_frame);
+        Ok(())
     }
 
     fn create_atlas() -> MetalAtlas {

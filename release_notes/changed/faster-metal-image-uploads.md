@@ -1,0 +1,1 @@
+gpui_renderer_metal: Draw large premultiplied images from their decoded pixels on Apple GPUs without scanning them, speed up the opacity check for straight-alpha images, and write packed and copied image tiles straight into their shared atlas buffer.
