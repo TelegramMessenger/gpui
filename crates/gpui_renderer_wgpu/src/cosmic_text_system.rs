@@ -2040,66 +2040,7 @@ impl CosmicTextSystemState {
         font_runs: &[FontRun],
         first_segment: bool,
     ) -> LineLayout {
-        let mut attrs_list = AttrsList::new(&Attrs::new());
-        let mut offs = 0;
         let (max_ascent, max_descent) = self.ascent_and_descent(text, font_size, font_runs);
-        for run in font_runs {
-            if run.len == 0 && !text.is_empty() {
-                continue;
-            }
-            let run_end = offs + run.len;
-
-            let Some(properties) = self.font_match_properties(run.font_id) else {
-                offs = run_end;
-                continue;
-            };
-
-            let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
-
-            if properties.fallback_chain.is_empty() {
-                attrs_list.add_span(offs..run_end, &primary_attrs);
-            } else {
-                let primary_loaded = self.loaded_font(run.font_id);
-                let primary_font = Arc::clone(&primary_loaded.font);
-                let primary_charmap = primary_loaded.charmap;
-                let mut primary_covers = |ch: char| {
-                    primary_charmap.is_some_and(|charmap| charmap.map(&primary_font, ch).is_some())
-                };
-                let mut fallback_covers = |slot: usize, ch: char| {
-                    self.user_fallback_covers_char(&properties.fallback_chain[slot], ch)
-                };
-                let spans = compute_run_spans_with_slots(
-                    text,
-                    offs,
-                    run.len,
-                    properties.fallback_chain.len(),
-                    &mut primary_covers,
-                    &mut fallback_covers,
-                );
-                for (start, end, slot) in spans {
-                    match slot {
-                        None => attrs_list.add_span(start..end, &primary_attrs),
-                        Some(ix) => {
-                            let candidate = &properties.fallback_chain[ix];
-                            let raw_id = candidate.loaded_font_id.load(Ordering::Relaxed);
-                            debug_assert!(raw_id < UNAVAILABLE_FALLBACK);
-                            if raw_id < UNAVAILABLE_FALLBACK {
-                                let attrs = self.fallback_attributes(
-                                    &properties,
-                                    FontId(raw_id),
-                                    &candidate.family,
-                                );
-                                attrs_list.add_span(start..end, &attrs);
-                            } else {
-                                attrs_list.add_span(start..end, &primary_attrs);
-                            }
-                        }
-                    }
-                }
-            }
-            self.add_emoji_spans(text, offs, run, &properties, &mut attrs_list);
-            offs = run_end;
-        }
         // cosmic-text shapes an ellipsis for an empty text too, which panics when no font has been
         // loaded yet.
         if text.is_empty() {
@@ -2110,52 +2051,8 @@ impl CosmicTextSystemState {
                 ..Default::default()
             };
         }
-        self.choose_fallback_fonts(text, font_runs, &mut attrs_list);
-
-        // Even a single partial span can split a word from the default attributes.
-        let mut has_partial_span = attrs_list
-            .spans_iter()
-            .next()
-            .is_some_and(|(range, _)| *range != (0..text.len()));
-        let shared_words = mark_right_to_left_spans(text, offs, &mut attrs_list)
-            .then(|| std::mem::take(&mut self.font_system.shape_run_cache));
-
-        if offs < text.len() {
-            self.ensure_default_system_font_promoted();
-        }
-        let shaping = cosmic_text::Shaping::Advanced;
-        let mut line = if let Some(mut line) = self.scratch_line.take_if(|_| first_segment) {
-            line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
-            line
-        } else {
-            ShapeLine::new(&mut self.font_system, text, &attrs_list, shaping, 4)
-        };
-        let mut promoted_any = false;
-        while self.promote_missing_system_fallbacks(text, offs, &attrs_list, &line) {
-            promoted_any = true;
-            line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
-        }
-        let promoted_faces = self.promoted_system_faces.len();
-        if self.prefer_fallback_families(text, offs, &mut attrs_list, &line) {
-            promoted_any |= self.promoted_system_faces.len() != promoted_faces;
-            has_partial_span = true;
-            line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
-        }
+        let line = self.shape_line(text, font_runs, first_segment);
         let line_is_rtl = line.rtl;
-        let has_split_word = has_several_scripts(text)
-            && split_words_at_scripts(&mut line, &mut self.font_system, text, &attrs_list);
-        if let Some(shared_words) = shared_words {
-            self.font_system.shape_run_cache = if promoted_any {
-                Default::default()
-            } else {
-                shared_words
-            };
-        } else {
-            self.trim_shaped_words(text.len());
-        }
-        if has_partial_span || has_split_word {
-            order_runs_in_rtl_words(&mut line);
-        }
         let mut layout_lines = Vec::with_capacity(1);
         line.layout_to_buffer(
             &mut self.scratch,
@@ -2211,26 +2108,11 @@ impl CosmicTextSystemState {
                 && a.font_id == b.font_id
                 && a.font_weight == b.font_weight
         }) {
-            let glyph = &group[0];
-            let mut font_id = span_font_id(glyph.metadata);
-            if self.loaded_fonts.get(font_id.0).is_none_or(|loaded_font| {
-                loaded_font.font.id() != glyph.font_id
-                    || (loaded_font.weight_axis.is_some()
-                        && loaded_font.weight != glyph.font_weight)
-            }) {
-                match self.font_id_for_cosmic_id(glyph.font_id, glyph.font_weight) {
-                    std::result::Result::Ok(resolved_id) => {
-                        font_id = resolved_id;
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "failed to resolve cosmic font id {:?}: {error:#}",
-                            glyph.font_id
-                        );
-                        continue;
-                    }
-                }
-            }
+            let Some(font_id) =
+                self.font_of_glyph(group[0].metadata, group[0].font_id, group[0].font_weight)
+            else {
+                continue;
+            };
             let loaded_font = self.loaded_font(font_id);
             // Neighboring spans can fall back to the same face.
             let run = if let Some(last_run) = runs
@@ -2272,6 +2154,136 @@ impl CosmicTextSystemState {
             runs,
             len: text.len(),
         }
+    }
+
+    /// Shapes text that isn't empty and has no paragraph separator.
+    fn shape_line(&mut self, text: &str, font_runs: &[FontRun], first_segment: bool) -> ShapeLine {
+        let mut attrs_list = AttrsList::new(&Attrs::new());
+        let mut offs = 0;
+        for run in font_runs {
+            if run.len == 0 {
+                continue;
+            }
+            let run_end = offs + run.len;
+
+            let Some(properties) = self.font_match_properties(run.font_id) else {
+                offs = run_end;
+                continue;
+            };
+
+            let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
+
+            if properties.fallback_chain.is_empty() {
+                attrs_list.add_span(offs..run_end, &primary_attrs);
+            } else {
+                let primary_loaded = self.loaded_font(run.font_id);
+                let primary_font = Arc::clone(&primary_loaded.font);
+                let primary_charmap = primary_loaded.charmap;
+                let mut primary_covers = |ch: char| {
+                    primary_charmap.is_some_and(|charmap| charmap.map(&primary_font, ch).is_some())
+                };
+                let mut fallback_covers = |slot: usize, ch: char| {
+                    self.user_fallback_covers_char(&properties.fallback_chain[slot], ch)
+                };
+                let spans = compute_run_spans_with_slots(
+                    text,
+                    offs,
+                    run.len,
+                    properties.fallback_chain.len(),
+                    &mut primary_covers,
+                    &mut fallback_covers,
+                );
+                for (start, end, slot) in spans {
+                    match slot {
+                        None => attrs_list.add_span(start..end, &primary_attrs),
+                        Some(ix) => {
+                            let candidate = &properties.fallback_chain[ix];
+                            let raw_id = candidate.loaded_font_id.load(Ordering::Relaxed);
+                            debug_assert!(raw_id < UNAVAILABLE_FALLBACK);
+                            if raw_id < UNAVAILABLE_FALLBACK {
+                                let attrs = self.fallback_attributes(
+                                    &properties,
+                                    FontId(raw_id),
+                                    &candidate.family,
+                                );
+                                attrs_list.add_span(start..end, &attrs);
+                            } else {
+                                attrs_list.add_span(start..end, &primary_attrs);
+                            }
+                        }
+                    }
+                }
+            }
+            self.add_emoji_spans(text, offs, run, &properties, &mut attrs_list);
+            offs = run_end;
+        }
+        self.choose_fallback_fonts(text, font_runs, &mut attrs_list);
+
+        // Even a single partial span can split a word from the default attributes.
+        let mut has_partial_span = attrs_list
+            .spans_iter()
+            .next()
+            .is_some_and(|(range, _)| *range != (0..text.len()));
+        let shared_words = mark_right_to_left_spans(text, offs, &mut attrs_list)
+            .then(|| std::mem::take(&mut self.font_system.shape_run_cache));
+
+        if offs < text.len() {
+            self.ensure_default_system_font_promoted();
+        }
+        let shaping = cosmic_text::Shaping::Advanced;
+        let mut line = if let Some(mut line) = self.scratch_line.take_if(|_| first_segment) {
+            line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
+            line
+        } else {
+            ShapeLine::new(&mut self.font_system, text, &attrs_list, shaping, 4)
+        };
+        let mut promoted_any = false;
+        while self.promote_missing_system_fallbacks(text, offs, &attrs_list, &line) {
+            promoted_any = true;
+            line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
+        }
+        let promoted_faces = self.promoted_system_faces.len();
+        if self.prefer_fallback_families(text, offs, &mut attrs_list, &line) {
+            promoted_any |= self.promoted_system_faces.len() != promoted_faces;
+            has_partial_span = true;
+            line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
+        }
+        let has_split_word = has_several_scripts(text)
+            && split_words_at_scripts(&mut line, &mut self.font_system, text, &attrs_list);
+        if let Some(shared_words) = shared_words {
+            self.font_system.shape_run_cache = if promoted_any {
+                Default::default()
+            } else {
+                shared_words
+            };
+        } else {
+            self.trim_shaped_words(text.len());
+        }
+        if has_partial_span || has_split_word {
+            order_runs_in_rtl_words(&mut line);
+        }
+        line
+    }
+
+    /// The font of a glyph that was shaped with the attributes that `metadata` stands for.
+    fn font_of_glyph(
+        &mut self,
+        metadata: usize,
+        id: cosmic_text::fontdb::ID,
+        weight: Weight,
+    ) -> Option<FontId> {
+        let font_id = span_font_id(metadata);
+        let is_own = |loaded: &LoadedFont| {
+            loaded.font.id() == id && (loaded.weight_axis.is_none() || loaded.weight == weight)
+        };
+        if self.loaded_fonts.get(font_id.0).is_some_and(is_own) {
+            return Some(font_id);
+        }
+        self.font_id_for_cosmic_id(id, weight)
+            .inspect_err(|error| {
+                log::warn!("failed to resolve cosmic font id {id:?}: {error:#}");
+            })
+            .ok()
     }
 
     fn draws_in_color(&self, font_id: FontId, character: char) -> bool {

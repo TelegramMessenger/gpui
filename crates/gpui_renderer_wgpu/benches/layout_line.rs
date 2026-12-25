@@ -147,8 +147,8 @@ fn bench_layout_line(c: &mut Criterion) {
     group.finish();
 }
 
-/// Text with characters that weren't laid out before, in the fonts that are installed.
-fn bench_new_characters(c: &mut Criterion) {
+/// Text with characters that the font of the text lacks, in the fonts that are installed.
+fn bench_system_fallback(c: &mut Criterion) {
     const TEXT: &str = "人人生而自由，在尊严和权利上一律平等。他们赋有理性和良心，并应以兄弟关系的精神相对待。\
         すべての人間は、生まれながらにして自由であり、かつ、尊厳と権利とについて平等である。\
         모든 인간은 태어날 때부터 자유로우며 그 존엄과 권리에 있어 동등하다.";
@@ -176,8 +176,16 @@ fn bench_new_characters(c: &mut Criterion) {
             criterion::BatchSize::PerIteration,
         )
     });
+
+    let system = CosmicTextSystem::new("IBM Plex Sans");
+    system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)]).unwrap();
+    let font_id = system.font_id(&font("IBM Plex Sans")).unwrap();
+    group.bench_function("known_characters_in_system_fallback", |b| {
+        let len = TEXT.len();
+        b.iter(|| system.layout_line(TEXT, px(14.0), &[FontRun { len, font_id }]))
+    });
     group.finish();
 }
 
-criterion_group!(benches, bench_layout_line, bench_new_characters);
+criterion_group!(benches, bench_layout_line, bench_system_fallback);
 criterion_main!(benches);
