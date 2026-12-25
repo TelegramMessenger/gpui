@@ -1462,6 +1462,7 @@ impl PlatformWindow for WindowsWindow {
     fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
         if matches!(change, gpui::TextInputStateChange::FocusLost) {
             self.state.invalidate_input_handler_restore();
+            self.inner.cancel_ime_composition(self.inner.hwnd);
         }
     }
 
