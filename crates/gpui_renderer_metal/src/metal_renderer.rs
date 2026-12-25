@@ -261,7 +261,6 @@ pub struct MetalRenderer {
     has_cached_surfaces: bool,
     drawable_damage: Vec<(usize, Option<Bounds<DevicePixels>>)>,
     partial_instance_scratch: PartialInstanceScratch,
-    path_scratch: PathScratch,
     last_drawable_size: Option<Size<DevicePixels>>,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
@@ -411,7 +410,6 @@ impl MetalRenderer {
             has_cached_surfaces: false,
             drawable_damage: Vec::new(),
             partial_instance_scratch: PartialInstanceScratch::default(),
-            path_scratch: PathScratch::default(),
             last_drawable_size: None,
             #[cfg(any(test, feature = "headless-renderer"))]
             headless_render_target: None,
@@ -1209,8 +1207,7 @@ impl MetalRenderer {
         let damage_rect = scissor_bounds.map(DamageRect::from_device_bounds);
         self.pipelines.prepare(scene, scissor.is_some())?;
         let (instance_bindings, prepared) =
-            write_instances(scene, writer, scratch, &mut self.path_scratch, damage_rect)
-            .with_context(|| {
+            write_instances(scene, writer, scratch, damage_rect).with_context(|| {
                 format!(
                     "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
                     scene.paths.len(),
@@ -2363,13 +2360,6 @@ impl<T> PreparedSlice<'_, T> {
 }
 
 #[derive(Default)]
-struct PathScratch {
-    paints: Vec<gpui::PathPaint>,
-    curves: Vec<gpui::PathCurve>,
-    tiles: Vec<gpui::PathTile>,
-}
-
-#[derive(Default)]
 struct PartialInstanceScratch {
     quad_offsets: Vec<usize>,
     shadow_offsets: Vec<usize>,
@@ -2425,7 +2415,6 @@ fn write_instances<'a>(
     scene: &'a Scene,
     writer: &mut InstanceBufferWriter,
     scratch: &'a mut PartialInstanceScratch,
-    paths: &mut PathScratch,
     damage: Option<DamageRect>,
 ) -> Result<(InstanceBindings, PreparedInstances<'a>)> {
     let prepared = if let Some(rect) = damage {
@@ -2477,17 +2466,13 @@ fn write_instances<'a>(
             polychrome_sprites: PreparedSlice::Original(&scene.polychrome_sprites),
         }
     };
-    paths.paints.clear();
-    paths.curves.clear();
-    paths.tiles.clear();
-    for path in visible_paths(&scene.paths, damage) {
-        path.append_to(&mut paths.paints, &mut paths.curves, &mut paths.tiles);
-    }
+    let quads = prepared.quads.upload(writer)?;
+    let (path_tiles, path_curves, path_paints) = write_paths(scene, damage, writer)?;
     let bindings = InstanceBindings {
-        quads: prepared.quads.upload(writer)?,
-        path_tiles: writer.write(&paths.tiles)?,
-        path_curves: writer.write(&paths.curves)?,
-        path_paints: writer.write(&paths.paints)?,
+        quads,
+        path_tiles,
+        path_curves,
+        path_paints,
         shadows: prepared.shadows.upload(writer)?,
         underlines: prepared.underlines.upload(writer)?,
         monochrome_sprites: prepared.monochrome_sprites.upload(writer)?,
@@ -2504,6 +2489,54 @@ fn write_instances<'a>(
         }))?,
     };
     Ok((bindings, prepared))
+}
+
+/// Writes the visible paths' tiles, curves and paints straight into the
+/// instance buffer, without copying them through intermediate vectors.
+fn write_paths(
+    scene: &Scene,
+    damage: Option<DamageRect>,
+    writer: &mut InstanceBufferWriter,
+) -> Result<(InstanceBinding, InstanceBinding, InstanceBinding)> {
+    let mut paint_count = 0;
+    let mut curve_count = 0;
+    let mut tile_count = 0;
+    for path in visible_paths(&scene.paths, damage) {
+        paint_count += 1;
+        curve_count += path.curves().len();
+        tile_count += path.tile_count();
+    }
+
+    let (tiles_binding, tiles) = writer.allocate::<gpui::PathTile>(tile_count)?;
+    let mut tile_index = 0;
+    let mut curve_start = 0u32;
+    for (paint_index, path) in visible_paths(&scene.paths, damage).enumerate() {
+        let paint_index = paint_index as u32;
+        for tile in path.tiles() {
+            tiles[tile_index].write(gpui::PathTile {
+                paint: paint_index,
+                curve_start: curve_start + tile.curve_start,
+                ..*tile
+            });
+            tile_index += 1;
+        }
+        curve_start += path.curves().len() as u32;
+    }
+
+    let (curves_binding, curves) = writer.allocate::<gpui::PathCurve>(curve_count)?;
+    let mut curve_index = 0;
+    for path in visible_paths(&scene.paths, damage) {
+        let path_curves = path.curves();
+        curves[curve_index..curve_index + path_curves.len()].write_copy_of_slice(path_curves);
+        curve_index += path_curves.len();
+    }
+
+    let (paints_binding, paints) = writer.allocate::<gpui::PathPaint>(paint_count)?;
+    for (paint, path) in paints.iter_mut().zip(visible_paths(&scene.paths, damage)) {
+        paint.write(*path.paint());
+    }
+
+    Ok((tiles_binding, curves_binding, paints_binding))
 }
 
 struct InstanceBatch {
@@ -2943,7 +2976,7 @@ mod tests {
     }
 
     #[test]
-    fn path_uploads_reuse_storage_without_carrying_over_tiles() -> Result<()> {
+    fn path_uploads_do_not_carry_over_tiles_between_frames() -> Result<()> {
         use gpui::{point, px};
 
         let mut renderer = MetalRenderer::new_headless(Default::default())?;
@@ -2964,19 +2997,8 @@ mod tests {
         scene.finish();
 
         let first = renderer.render_scene_to_image(&scene, viewport)?;
-        let capacities = |paths: &PathScratch| {
-            (
-                paths.paints.capacity(),
-                paths.curves.capacity(),
-                paths.tiles.capacity(),
-            )
-        };
-        let allocated = capacities(&renderer.path_scratch);
-        assert!(allocated.0 > 0 && allocated.1 > 0 && allocated.2 > 0);
-        renderer.render_scene_to_image(&Scene::default(), viewport)?;
-        let paths = &renderer.path_scratch;
-        assert!(paths.paints.is_empty() && paths.curves.is_empty() && paths.tiles.is_empty());
-        assert_eq!(capacities(paths), allocated);
+        let empty = renderer.render_scene_to_image(&Scene::default(), viewport)?;
+        assert_ne!(empty, first);
         assert_eq!(renderer.render_scene_to_image(&scene, viewport)?, first);
         Ok(())
     }
@@ -4107,6 +4129,70 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         let damage = Bounds {
             origin: gpui::point(DevicePixels(8), DevicePixels(8)),
             size: size(DevicePixels(36), DevicePixels(30)),
+        };
+        let cb = renderer
+            .render_frame_damaged(&scene_b, &target, viewport, Some(damage))
+            .unwrap();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        let partial = read_test_target(&renderer, &target, true);
+        let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
+        assert_eq!(partial, full);
+    }
+
+    #[test]
+    fn partial_redraw_matches_full_redraw_for_multiple_paths() {
+        use gpui::{point, px};
+
+        let viewport = size(DevicePixels(128), DevicePixels(128));
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        let target = make_shared_test_target(&renderer, viewport);
+        let full_mask = ContentMask {
+            bounds: Bounds::new(point(px(0.), px(0.)), size(px(128.), px(128.))),
+        };
+        let scaled_mask = ContentMask {
+            bounds: Bounds::new(
+                point(gpui::ScaledPixels(0.), gpui::ScaledPixels(0.)),
+                size(gpui::ScaledPixels(128.), gpui::ScaledPixels(128.)),
+            ),
+        };
+        let triangle = |x: f32, y: f32, color| {
+            let mut path = gpui::PathBuilder::fill();
+            path.move_to(point(px(x), px(y)));
+            path.line_to(point(px(x + 24.), px(y)));
+            path.line_to(point(px(x + 12.), px(y + 24.)));
+            path.close();
+            PaintedPath::new(path.build().unwrap(), 1., full_mask, color)
+        };
+        let make_scene = |middle: gpui::Hsla| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(gpui::Quad {
+                bounds: scaled_mask.bounds,
+                content_mask: scaled_mask,
+                background: gpui::rgb(0x203040).into(),
+                ..Default::default()
+            });
+            scene.insert_primitive(triangle(8., 8., gpui::red().into()));
+            scene.insert_primitive(triangle(48., 48., middle.into()));
+            scene.insert_primitive(triangle(90., 90., gpui::blue().into()));
+            scene.finish();
+            scene
+        };
+        let scene_a = make_scene(gpui::green());
+        let scene_b = make_scene(gpui::yellow());
+
+        let cb = renderer
+            .render_frame_damaged(&scene_a, &target, viewport, None)
+            .unwrap();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        let damage = Bounds {
+            origin: point(DevicePixels(40), DevicePixels(40)),
+            size: size(DevicePixels(48), DevicePixels(48)),
         };
         let cb = renderer
             .render_frame_damaged(&scene_b, &target, viewport, Some(damage))
