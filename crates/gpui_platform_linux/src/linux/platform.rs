@@ -2284,7 +2284,7 @@ pub(crate) fn keystroke_underlying_dead_key(keysym: Keysym) -> Option<String> {
         Keysym::dead_belowdiaeresis => Some("̤".to_owned()),
         Keysym::dead_invertedbreve => Some("̑".to_owned()),
         Keysym::dead_belowcomma => Some("̦".to_owned()),
-        Keysym::dead_currency => None,
+        Keysym::dead_currency => Some("¤".to_owned()),
         Keysym::dead_lowline => None,
         Keysym::dead_aboveverticalline => None,
         Keysym::dead_belowverticalline => None,
@@ -2301,10 +2301,11 @@ pub(crate) fn keystroke_underlying_dead_key(keysym: Keysym) -> Option<String> {
         Keysym::dead_U => None,
         Keysym::dead_small_schwa => Some("ə".to_owned()),
         Keysym::dead_capital_schwa => Some("Ə".to_owned()),
-        Keysym::dead_greek => None,
+        Keysym::dead_greek => Some("µ".to_owned()),
         _ => None,
     }
 }
+
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn modifiers_from_xkb(keymap_state: &State) -> gpui::Modifiers {
     let shift = keymap_state.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE);
@@ -4204,6 +4205,36 @@ mod display_mode_tests {
             "scenario failed\nstdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stderr),
         );
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn currency_and_greek_dead_keys_show_their_spacing_symbol() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let table = xkb::compose::Table::new_from_locale(
+            &context,
+            std::ffi::OsStr::new("en_US.UTF-8"),
+            xkb::compose::COMPILE_NO_FLAGS,
+        )
+        .unwrap();
+        let mut compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+        for (dead, key, result) in [
+            (Keysym::dead_currency, Keysym::e, "€"),
+            (Keysym::dead_greek, Keysym::a, "α"),
+        ] {
+            compose.reset();
+            compose.feed(dead);
+            let preedit = compose
+                .utf8()
+                .or_else(|| keystroke_underlying_dead_key(dead));
+            compose.feed(Keysym::space);
+            let symbol = compose.utf8().unwrap();
+            assert_eq!(preedit.as_deref(), Some(symbol.as_str()), "{dead:?}");
+            compose.reset();
+            compose.feed(dead);
+            compose.feed(key);
+            assert_eq!(compose.utf8().as_deref(), Some(result));
+        }
     }
 
     fn assert_error_contains(result: anyhow::Result<()>, expected: &str) {
