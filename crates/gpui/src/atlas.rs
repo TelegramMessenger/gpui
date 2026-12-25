@@ -1,4 +1,74 @@
-use crate::{Bounds, DevicePixels, Point, point};
+use crate::{Bounds, DevicePixels, Point, Size, point};
+
+/// Default packed page dimensions shared by GPU texture atlases.
+pub const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(1024),
+    height: DevicePixels(1024),
+};
+
+/// Smaller first page allocated for glyph and SVG textures before growing to [`DEFAULT_ATLAS_SIZE`].
+pub const INITIAL_NON_IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(512),
+    height: DevicePixels(512),
+};
+
+/// Maximum width and height of a tile that shares a packed atlas page; larger tiles get dedicated textures.
+pub const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
+
+/// Upper bound on tiles packed into a single atlas page.
+pub const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
+
+/// Maximum gap width or height that etagere merges into the last allocation on a shelf.
+pub const ITEM_SPLIT_THRESHOLD: i32 = 8;
+
+/// Maximum number of released large-image textures retained for reuse across frames.
+pub const MAX_SPARE_TEXTURES: usize = 4;
+
+/// Maximum total byte size of released large-image textures retained for reuse across frames.
+pub const MAX_SPARE_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Returns whether a tile of `size` should be placed in a dedicated texture instead of a packed page.
+pub fn is_dedicated_atlas_size(size: Size<DevicePixels>) -> bool {
+    size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
+}
+
+/// Converts device-pixel dimensions into an `etagere::Size`.
+pub fn device_size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
+    etagere::Size::new(size.width.0, size.height.0)
+}
+
+/// Converts an `etagere::Point` into a device-pixel `Point`.
+pub fn etagere_point_to_device(point: etagere::Point) -> Point<DevicePixels> {
+    Point {
+        x: DevicePixels(point.x),
+        y: DevicePixels(point.y),
+    }
+}
+
+/// Validates positive dimensions and ensures `bytes` holds at least one full tile of `kind`,
+/// returning the required byte count.
+pub fn validate_atlas_tile_upload(
+    kind: AtlasTextureKind,
+    size: Size<DevicePixels>,
+    bytes: &[u8],
+) -> anyhow::Result<usize> {
+    anyhow::ensure!(
+        size.width.0 > 0 && size.height.0 > 0,
+        "atlas dimensions must be positive"
+    );
+    let row_bytes = (size.width.0 as usize)
+        .checked_mul(kind.bytes_per_pixel())
+        .ok_or_else(|| anyhow::anyhow!("calculating atlas row byte count"))?;
+    let byte_count = row_bytes
+        .checked_mul(size.height.0 as usize)
+        .ok_or_else(|| anyhow::anyhow!("calculating atlas byte count"))?;
+    anyhow::ensure!(
+        bytes.len() >= byte_count,
+        "atlas upload byte length is {}, expected at least {byte_count}",
+        bytes.len()
+    );
+    Ok(byte_count)
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
@@ -60,6 +130,16 @@ pub enum AtlasTextureKind {
     Monochrome = 0,
     Polychrome = 1,
     Subpixel = 2,
+}
+
+impl AtlasTextureKind {
+    /// Returns the number of bytes per texel for this texture kind.
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Monochrome => 1,
+            Self::Polychrome | Self::Subpixel => 4,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -370,5 +450,73 @@ mod tests {
         assert!(!changes.touches(&next));
         changes.add(next.texture_id, next.bounds);
         assert!(matches!(changes, AtlasChanges::Everything));
+    }
+
+    #[test]
+    fn atlas_rules_upload_validation_and_etagere_adapters() {
+        use AtlasTextureKind::{Monochrome, Polychrome, Subpixel};
+        let px = |w, h| size(DevicePixels(w), DevicePixels(h));
+        let err = |k, w, h, n| {
+            validate_atlas_tile_upload(k, px(w, h), &vec![0; n])
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            [
+                Monochrome.bytes_per_pixel(),
+                Polychrome.bytes_per_pixel(),
+                Subpixel.bytes_per_pixel()
+            ],
+            [1, 4, 4]
+        );
+        for (w, h, dedicated) in [
+            (0, 0, false),
+            (512, 512, false),
+            (513, 1, true),
+            (1, 513, true),
+        ] {
+            assert_eq!(is_dedicated_atlas_size(px(w, h)), dedicated);
+        }
+        assert_eq!(
+            device_size_to_etagere(px(17, 43)),
+            etagere::Size::new(17, 43)
+        );
+        assert_eq!(
+            etagere_point_to_device(etagere::Point::new(19, 83)),
+            point(DevicePixels(19), DevicePixels(83))
+        );
+        for (k, w, h, len, want) in [
+            (Monochrome, 3, 2, 6, 6),
+            (Monochrome, 3, 2, 9, 6),
+            (Polychrome, 3, 2, 24, 24),
+            (Subpixel, 2, 3, 24, 24),
+        ] {
+            assert_eq!(
+                validate_atlas_tile_upload(k, px(w, h), &vec![0; len]).unwrap(),
+                want
+            );
+        }
+        assert_eq!(
+            err(Monochrome, 3, 2, 5),
+            "atlas upload byte length is 5, expected at least 6"
+        );
+        assert_eq!(
+            err(Polychrome, 3, 2, 23),
+            "atlas upload byte length is 23, expected at least 24"
+        );
+        for (w, h) in [
+            (0, 1),
+            (1, 0),
+            (-1, 2),
+            (2, -1),
+            (i32::MIN, 1),
+            (1, i32::MIN),
+        ] {
+            assert_eq!(
+                err(Polychrome, w, h, 0),
+                "atlas dimensions must be positive"
+            );
+        }
+        assert!(validate_atlas_tile_upload(Polychrome, px(i32::MAX, i32::MAX), &[]).is_err());
     }
 }

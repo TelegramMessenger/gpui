@@ -3,8 +3,9 @@ use std::{borrow::Cow, cell::RefCell, mem, ops::Deref, sync::Arc};
 use anyhow::{Result, ensure};
 use gpui::{
     AtlasBackend, AtlasEntry, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId,
-    AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, RenderImageParams,
-    RenderSvgParams, Size, SvgAlphaMask, TileId, point,
+    AtlasTextureKind, AtlasTile, Bounds, DevicePixels, MAX_SPARE_TEXTURE_BYTES, MAX_SPARE_TEXTURES,
+    PlatformAtlas, Point, RenderImageParams, RenderSvgParams, Size, SvgAlphaMask, TileId,
+    is_dedicated_atlas_size, point,
 };
 
 #[cfg(gpui_frame_damage)]
@@ -19,16 +20,8 @@ pub(crate) use thumbnails::Thumbnail;
 /// fit, and nothing on a screen needs more.
 const MAX_TEXTURE_SIZE: DevicePixels = DevicePixels(16384);
 
-/// Images with a longer side keep their storage for the next image of the same size.
-const LARGE_IMAGE_SIDE: DevicePixels = DevicePixels(512);
-/// Enough for the pictures of a few videos that play at once.
-const MAX_SPARE_TEXTURES: usize = 4;
-const MAX_SPARE_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
-
 fn is_large_image(kind: AtlasTextureKind, is_image: bool, size: Size<DevicePixels>) -> bool {
-    is_image
-        && kind == AtlasTextureKind::Polychrome
-        && (size.width.0 > LARGE_IMAGE_SIDE.0 || size.height.0 > LARGE_IMAGE_SIDE.0)
+    is_image && kind == AtlasTextureKind::Polychrome && is_dedicated_atlas_size(size)
 }
 
 /// Glyphs and images in ordinary memory, each in an allocation of its own.
@@ -543,10 +536,7 @@ impl AtlasBackend for Textures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
-        let bytes_per_pixel = match kind {
-            AtlasTextureKind::Monochrome => 1,
-            AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
-        };
+        let bytes_per_pixel = kind.bytes_per_pixel();
         let (width, height) = (size.width.0, size.height.0);
         ensure!(
             width > 0

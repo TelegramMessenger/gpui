@@ -171,7 +171,13 @@ pub use assets::{
     ImageDecoder, ImageFrame, ImageId, ImageSource, ImgResourceLoader, RenderImage,
     RenderImageParams, RetainAllImageCache, RetainAllImageCacheProvider, retain_all,
 };
-pub use atlas::{AtlasChanges, AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
+pub use atlas::{
+    AtlasChanges, AtlasTextureId, AtlasTextureKind, AtlasTile, DEDICATED_TEXTURE_THRESHOLD,
+    DEFAULT_ATLAS_SIZE, INITIAL_NON_IMAGE_ATLAS_SIZE, ITEM_SPLIT_THRESHOLD,
+    MAX_PACKED_TILES_PER_TEXTURE, MAX_SPARE_TEXTURE_BYTES, MAX_SPARE_TEXTURES, TileId,
+    device_size_to_etagere, etagere_point_to_device, is_dedicated_atlas_size,
+    validate_atlas_tile_upload,
+};
 pub use color::{
     Background, BackgroundKind, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard,
     green, hsla, linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,
@@ -275,8 +281,8 @@ pub use platform::layer_shell;
 #[doc(hidden)]
 pub use platform::{
     A11yActionHandler, A11yActivationHandler, A11yDeactivationHandler, AtlasBackend,
-    AtlasInvalidationFlag, AtlasState, AtlasTextureList, HeadlessAtlasBackend, PlatformDispatcher,
-    TasksIncluded,
+    AtlasInvalidationFlag, AtlasState, AtlasTextureList, AtlasTextureStorage, HeadlessAtlasBackend,
+    PlatformDispatcher, TasksIncluded,
 };
 pub use platform::{
     A11yCallbacks, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry, AtlasKey,

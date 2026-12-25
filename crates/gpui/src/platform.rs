@@ -2659,6 +2659,98 @@ impl<T> AtlasTextureList<T> {
     pub fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut T> {
         self.textures.iter_mut().flatten()
     }
+
+    /// Returns a reference to the live texture at `index`, if present.
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.textures.get(index)?.as_ref()
+    }
+
+    /// Returns a mutable reference to the live texture at `index`, if present.
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        self.textures.get_mut(index)?.as_mut()
+    }
+
+    /// Returns the slot index that [`Self::insert_at_next_index`] will occupy next.
+    pub fn next_index(&self) -> usize {
+        self.free_list
+            .last()
+            .copied()
+            .unwrap_or(self.textures.len())
+    }
+
+    /// Stores `texture` in the slot reported by [`Self::next_index`] and returns a mutable
+    /// reference to it.
+    pub fn insert_at_next_index(&mut self, texture: T) -> &mut T {
+        if let Some(index) = self.free_list.pop() {
+            self.textures[index].insert(texture)
+        } else {
+            self.textures.push(Some(texture));
+            self.textures
+                .last_mut()
+                .and_then(Option::as_mut)
+                .expect("just pushed")
+        }
+    }
+
+    /// Removes the live texture at `index` and returns its slot to the free list.
+    pub fn remove_slot(&mut self, index: usize) -> Option<T> {
+        let texture = self.textures.get_mut(index)?.take()?;
+        self.free_list.push(index);
+        Some(texture)
+    }
+}
+
+/// Per-kind atlas texture lists indexed by [`AtlasTextureKind`] or [`AtlasTextureId`].
+#[doc(hidden)]
+pub struct AtlasTextureStorage<T>([AtlasTextureList<T>; 3]);
+
+impl<T> Default for AtlasTextureStorage<T> {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| AtlasTextureList::default()))
+    }
+}
+
+impl<T> ops::Index<AtlasTextureKind> for AtlasTextureStorage<T> {
+    type Output = AtlasTextureList<T>;
+
+    fn index(&self, kind: AtlasTextureKind) -> &Self::Output {
+        &self.0[kind as usize]
+    }
+}
+
+impl<T> ops::IndexMut<AtlasTextureKind> for AtlasTextureStorage<T> {
+    fn index_mut(&mut self, kind: AtlasTextureKind) -> &mut Self::Output {
+        &mut self.0[kind as usize]
+    }
+}
+
+impl<T> AtlasTextureStorage<T> {
+    /// Returns a reference to the live texture identified by `id`, if present.
+    pub fn get(&self, id: AtlasTextureId) -> Option<&T> {
+        self[id.kind].get(id.index as usize)
+    }
+
+    /// Returns a mutable reference to the live texture identified by `id`, if present.
+    pub fn get_mut(&mut self, id: AtlasTextureId) -> Option<&mut T> {
+        self[id.kind].get_mut(id.index as usize)
+    }
+
+    /// Removes the live texture identified by `id` and returns its slot to the free list.
+    pub fn remove_slot(&mut self, id: AtlasTextureId) -> Option<T> {
+        self[id.kind].remove_slot(id.index as usize)
+    }
+
+    /// Returns whether any slot across all texture kinds holds a live texture.
+    pub fn has_live_textures(&self) -> bool {
+        self.0
+            .iter()
+            .any(|list| list.textures.iter().any(Option::is_some))
+    }
+
+    /// Returns the total number of freed slots waiting for reuse across all texture kinds.
+    pub fn free_slot_count(&self) -> usize {
+        self.0.iter().map(|list| list.free_list.len()).sum()
+    }
 }
 
 #[expect(missing_docs)]
@@ -4820,5 +4912,42 @@ mod tests {
         let layout = WindowButtonLayout::parse("appmenu:close").unwrap();
         assert_eq!(layout.left, [None, None, None]);
         assert_eq!(layout.right, [Some(WindowButton::Close), None, None]);
+    }
+
+    #[test]
+    fn atlas_texture_storage_and_list_manage_slots_lifo_per_kind() {
+        use AtlasTextureKind::{Monochrome, Polychrome, Subpixel};
+        let mut storage = AtlasTextureStorage::default();
+        assert!(!storage.has_live_textures() && storage.free_slot_count() == 0);
+        for (tag, kind) in [("m", Monochrome), ("p", Polychrome), ("s", Subpixel)] {
+            let id = AtlasTextureId { index: 0, kind };
+            assert_eq!(storage[kind].next_index(), 0);
+            assert_eq!(storage.get(id), None);
+            assert_eq!(storage.remove_slot(id), None);
+            assert_eq!(*storage[kind].insert_at_next_index(tag), tag);
+            assert!(storage.has_live_textures() && storage.get(id) == Some(&tag));
+            *storage.get_mut(id).unwrap() = "mut";
+            assert_eq!(storage.remove_slot(id), Some("mut"));
+            assert_eq!(storage.remove_slot(id), None);
+            assert!(!storage.has_live_textures());
+        }
+        assert_eq!(storage.free_slot_count(), 3);
+        let list = &mut storage[Polychrome];
+        for (ix, v) in [(0, "a"), (1, "b"), (2, "c")] {
+            assert_eq!(list.next_index(), ix);
+            assert_eq!(*list.insert_at_next_index(v), v);
+        }
+        assert_eq!(list.remove_slot(0), Some("a"));
+        assert_eq!(list.remove_slot(99), None);
+        assert_eq!(list.remove_slot(2), Some("c"));
+        for (ix, v) in [(2, "c2"), (0, "a2"), (3, "d")] {
+            assert_eq!(list.next_index(), ix);
+            assert_eq!(*list.insert_at_next_index(v), v);
+        }
+        assert_eq!(
+            list.textures,
+            [Some("a2"), Some("b"), Some("c2"), Some("d")]
+        );
+        assert!(list.free_list.is_empty());
     }
 }
