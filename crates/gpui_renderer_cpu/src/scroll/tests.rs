@@ -1148,3 +1148,93 @@ fn shared_primitive_key_and_damage_region_cutouts_distinguish_every_field() {
         assert_ne!(variant, base);
     }
 }
+
+#[test]
+fn scroll_search_reuses_and_shrinks_scratch_buffers() -> Result<()> {
+    let side = 512usize;
+    let mut renderer = CpuRenderer::default();
+    let tiles = tiles(&renderer)?;
+    let mut pixels = vec![0; side * side];
+
+    let build_scene = |frame: usize, top: f32| {
+        let mut scene = Scene::default();
+        insert_page(&mut scene, &tiles, [side; 2], 20, top);
+        for at in 0..29 * 21 {
+            let tile = match (frame, at) {
+                (2, 210) | (0..2, 300) => continue,
+                (2, 250) => tiles.images[1],
+                (2, 251) => tiles.images[0],
+                _ => tiles.images[at % 2],
+            };
+            let (row, column) = ((at / 21) as f32, (at % 21) as f32);
+            let mut image = image(tile, 0.0);
+            image.bounds = bounds(column * 19.0, top + row * 16.0, 12.0, 12.0);
+            image.content_mask = mask(bounds(0.0, 0.0, side as f32, side as f32));
+            scene.insert_primitive(image);
+        }
+        scene.finish();
+        scene
+    };
+
+    let s0 = build_scene(0, 0.0);
+    let s1 = build_scene(1, -30.0);
+    let s2 = build_scene(2, -60.0);
+    renderer.draw(
+        &s0,
+        Canvas::new(&mut pixels, side, side).with_last_frame(),
+        1,
+    );
+    renderer.draw(
+        &s1,
+        Canvas::new(&mut pixels, side, side).with_last_frame(),
+        1,
+    );
+    // Swapping items beyond `NEXT` also populates `scratch.places`.
+    renderer.draw(
+        &s2,
+        Canvas::new(&mut pixels, side, side).with_last_frame(),
+        1,
+    );
+
+    let peak_bytes = renderer.search.scratch.allocated_bytes();
+    assert!(peak_bytes > 0);
+    let before_ptr = renderer.search.scratch.before.as_ptr();
+    let after_ptr = renderer.search.scratch.after.as_ptr();
+    let places_ptr = renderer.search.scratch.places.as_ptr();
+
+    renderer.draw(
+        &s1,
+        Canvas::new(&mut pixels, side, side).with_last_frame(),
+        1,
+    );
+    assert_eq!(renderer.search.scratch.before.as_ptr(), before_ptr);
+    assert_eq!(renderer.search.scratch.after.as_ptr(), after_ptr);
+    assert_eq!(renderer.search.scratch.places.as_ptr(), places_ptr);
+
+    // Force buffers above `MAX_IDLE_BUFFER_BYTES` and verify `SHRINK_FRAMES` idle frames shrink them.
+    renderer.search.scratch.places.reserve(4096);
+    renderer.search.scratch.before.reserve(2048);
+    renderer.search.scratch.after.reserve(2048);
+    let grown_bytes = renderer.search.scratch.allocated_bytes();
+    let empty_region = [DamageRegion {
+        left: 0,
+        top: 0,
+        right: 10,
+        bottom: 10,
+    }];
+    let mut last = PaintedFrame::default();
+    assert!(last.record(&s0));
+    for _ in 0..gpui::SHRINK_FRAMES {
+        assert!(
+            renderer
+                .search
+                .find(&last, &s0, &AtlasChanges::default(), &empty_region)
+                .is_none()
+        );
+    }
+    assert!(renderer.search.scratch.allocated_bytes() < grown_bytes);
+    assert_eq!(renderer.search.scratch.before.capacity(), 0);
+    assert_eq!(renderer.search.scratch.after.capacity(), 0);
+    assert_eq!(renderer.search.scratch.places.capacity(), 0);
+    Ok(())
+}

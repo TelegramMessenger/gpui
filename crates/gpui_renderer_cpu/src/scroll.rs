@@ -2,10 +2,12 @@
 //! instead of drawn again.
 
 use gpui::{
-    AtlasChanges, AtlasTile, BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla,
-    MonochromeSprite, PaintedFrame, PaintedPath, PolychromeSprite, PrimitiveBatch, PrimitiveKey,
-    Quad, ScaledPixels, Scene, Shadow, SubpixelSprite, TileId, TransformationMatrix, Underline,
+    AtlasChanges, AtlasTile, BorderStyle, Bounds, BufferRetention, ContentMask, Corners, Edges,
+    Hsla, MAX_IDLE_BUFFER_BYTES, MonochromeSprite, PaintedFrame, PaintedPath, PolychromeSprite,
+    PrimitiveBatch, PrimitiveKey, Quad, ScaledPixels, Scene, Shadow, SubpixelSprite, TileId,
+    TransformationMatrix, Underline,
 };
+use smallvec::SmallVec;
 
 use crate::{DamageRegion, renderer::covered, shadow};
 
@@ -37,8 +39,63 @@ const NEXT: usize = 32;
 /// How many parts are drawn again at most.
 const MOST_PARTS: usize = 12;
 
+/// Maximum parts returned in [`Scroll::rest`] (at most [`MOST_PARTS`] plus 4 border strips).
+pub(crate) const MAX_REST_PARTS: usize = MOST_PARTS + 4;
+
 /// How many frames are drawn without looking for a scroll at most, after it often failed.
 const LONGEST_PAUSE: u32 = 30;
+
+fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
+    let min_capacity = MAX_IDLE_BUFFER_BYTES / size_of::<T>().max(1);
+    if let Some(target) = retention.shrink_target(used, vec.capacity(), min_capacity) {
+        vec.shrink_to(target);
+    }
+}
+
+#[derive(Default)]
+struct ScrollScratch {
+    before: Vec<Item>,
+    after: Vec<Item>,
+    places: Vec<(PrimitiveKey, usize)>,
+    frame_before: usize,
+    frame_after: usize,
+    frame_places: usize,
+    before_retention: BufferRetention,
+    after_retention: BufferRetention,
+    places_retention: BufferRetention,
+}
+
+impl ScrollScratch {
+    fn begin_frame(&mut self) {
+        self.frame_before = 0;
+        self.frame_after = 0;
+        self.frame_places = 0;
+    }
+
+    fn finish_frame(&mut self) {
+        self.before.clear();
+        shrink_vec(
+            &mut self.before,
+            &mut self.before_retention,
+            self.frame_before,
+        );
+        self.after.clear();
+        shrink_vec(&mut self.after, &mut self.after_retention, self.frame_after);
+        self.places.clear();
+        shrink_vec(
+            &mut self.places,
+            &mut self.places_retention,
+            self.frame_places,
+        );
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.before.capacity() * size_of::<Item>()
+            + self.after.capacity() * size_of::<Item>()
+            + self.places.capacity() * size_of::<(PrimitiveKey, usize)>()
+    }
+}
 
 /// Looks for scrolls, and less and less often while that saves little. So whatever makes the search
 /// fail, a long animation loses little time to it.
@@ -48,6 +105,7 @@ pub(crate) struct Search {
     pause: u32,
     /// How long the next pause will be if the next search saves little as well.
     next_pause: u32,
+    scratch: ScrollScratch,
 }
 
 impl Search {
@@ -59,18 +117,25 @@ impl Search {
         changes: &AtlasChanges,
         regions: &[DamageRegion],
     ) -> Option<Scroll> {
-        let region = *regions.iter().max_by_key(|region| region.area())?;
+        self.scratch.begin_frame();
+        let Some(region) = regions.iter().copied().max_by_key(|region| region.area()) else {
+            self.scratch.finish_frame();
+            return None;
+        };
         if region.area() < LARGE.max(SPARSE * scene.len() as i64)
             || matches!(changes, AtlasChanges::Everything)
             || has_wallpaper(scene, region)
         {
+            self.scratch.finish_frame();
             return None;
         }
         if self.pause > 0 {
             self.pause -= 1;
+            self.scratch.finish_frame();
             return None;
         }
-        let scroll = find(last, scene, changes, region);
+        let scroll = find(last, scene, changes, region, &mut self.scratch);
+        self.scratch.finish_frame();
         let saves_most = scroll.as_ref().is_some_and(|scroll| {
             scroll
                 .rest
@@ -100,7 +165,7 @@ pub(crate) struct Scroll {
     pub(crate) to: DamageRegion,
     pub(crate) by: i32,
     /// What moving the pixels doesn't get right. These parts don't overlap.
-    pub(crate) rest: Vec<DamageRegion>,
+    pub(crate) rest: SmallVec<[DamageRegion; MAX_REST_PARTS]>,
 }
 
 fn moved(region: DamageRegion, by: i32) -> DamageRegion {
@@ -169,6 +234,7 @@ fn find(
     scene: &Scene,
     changes: &AtlasChanges,
     region: DamageRegion,
+    scratch: &mut ScrollScratch,
 ) -> Option<Scroll> {
     let (before, after) = (Primitives::of_frame(last), Primitives::of_scene(scene));
     let by = motion(&before, &after, region)?;
@@ -196,9 +262,23 @@ fn find(
         Some(touches) => touches(tile),
         None => changes.touches(tile),
     };
-    let before = items(&before, last.batches(), |_| false, moved(to, -by), by);
-    let after = items(&after, scene.batches(), is_new, to, 0);
-    let mut rest = differences(&before, &after, region.area() / 2)?;
+    scratch.frame_before = items(
+        &before,
+        last.batches(),
+        |_| false,
+        moved(to, -by),
+        by,
+        &mut scratch.before,
+    );
+    scratch.frame_after = items(&after, scene.batches(), is_new, to, 0, &mut scratch.after);
+    let (rest, places_used) = differences(
+        &scratch.before,
+        &scratch.after,
+        &mut scratch.places,
+        region.area() / 2,
+    );
+    scratch.frame_places = places_used;
+    let mut rest = rest?;
     rest.extend(
         region
             .around(to)
@@ -279,7 +359,7 @@ fn common_motion<T>(
     region: DamageRegion,
     mark: impl Fn(&T) -> Mark,
 ) -> Option<i32> {
-    let mut others = Vec::with_capacity(SAMPLES);
+    let mut others = SmallVec::<[(usize, Mark); SAMPLES]>::new();
     let mut seen = 0;
     let step = after.len().div_ceil(SAMPLES).max(1);
     for index in (0..after.len()).step_by(step) {
@@ -300,7 +380,7 @@ fn common_motion<T>(
     if others.len() * 2 < seen {
         return None;
     }
-    let mut votes: Vec<(f32, usize)> = Vec::new();
+    let mut votes = SmallVec::<[(f32, usize); 16]>::new();
     let step = others.len().div_ceil(SEARCHES).max(1);
     for &(index, sample) in others.iter().step_by(step) {
         let next = after.get(index + 1).map(&mark);
@@ -384,15 +464,19 @@ fn is_exact(bounds: &Bounds<ScaledPixels>) -> bool {
 }
 
 /// Lists what the pixels of `clip` show, in the order it is drawn and moved down by `by`.
+/// Returns the capacity size requested for the frame.
 fn items(
     primitives: &Primitives,
     batches: impl Iterator<Item = PrimitiveBatch>,
     is_new: impl Fn(&AtlasTile) -> bool,
     clip: DamageRegion,
     by: i32,
-) -> Vec<Item> {
+    items: &mut Vec<Item>,
+) -> usize {
     let sprites = primitives.monochrome_sprites.len() + primitives.subpixel_sprites.len();
-    let mut items = Vec::with_capacity(sprites + primitives.quads.len());
+    let expected = sprites + primitives.quads.len();
+    items.clear();
+    items.reserve(expected);
     let mut push = |area: DamageRegion, look: Option<PrimitiveKey>| {
         let area = moved(area, by);
         items.push(Item { look, area });
@@ -532,7 +616,7 @@ fn items(
             | PrimitiveBatch::NativeViews(_) => {}
         }
     }
-    items
+    expected.max(items.len())
 }
 
 fn shadow_look(shadow: &Shadow, by: i32) -> Option<PrimitiveKey> {
@@ -607,39 +691,53 @@ fn quad_look(quad: &Quad, is_everywhere: bool, by: i32) -> Option<PrimitiveKey> 
 
 /// Finds where `before` and `after` can look different. Everywhere else, both have the same items
 /// in the same order. `None` if that takes more than `most` pixels.
-fn differences(before: &[Item], after: &[Item], most: i64) -> Option<Vec<DamageRegion>> {
+fn differences(
+    before: &[Item],
+    after: &[Item],
+    places_buf: &mut Vec<(PrimitiveKey, usize)>,
+    most: i64,
+) -> (Option<SmallVec<[DamageRegion; MAX_REST_PARTS]>>, usize) {
     let mut parts = Parts {
-        parts: Vec::new(),
+        parts: SmallVec::new(),
         most,
     };
-    let mut places = None;
+    let mut places_ready = false;
+    places_buf.clear();
     let mut next = 0;
     for item in after {
         let place = item.look.and_then(|look| {
             let near = before[next..].iter().take(NEXT);
             let near = near.enumerate().find(|(_, last)| last.look == Some(look));
             near.map(|(skipped, _)| next + skipped).or_else(|| {
-                let places = places.get_or_insert_with(|| {
-                    let places = before.iter().enumerate();
-                    let mut places = places
-                        .filter_map(|(place, item)| Some((item.look?, place)))
-                        .collect::<Vec<_>>();
-                    places.sort_unstable();
-                    places
-                });
-                let place = places.partition_point(|other| *other < (look, next));
-                places
+                if !places_ready {
+                    places_buf.reserve(before.len());
+                    places_buf.extend(
+                        before
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(place, item)| Some((item.look?, place))),
+                    );
+                    places_buf.sort_unstable();
+                    places_ready = true;
+                }
+                let place = places_buf.partition_point(|other| *other < (look, next));
+                places_buf
                     .get(place)
                     .filter(|other| other.0 == look)
                     .map(|other| other.1)
             })
         });
+        let used_places = || if places_ready { before.len() } else { 0 };
         let Some(place) = place else {
-            parts.add(item.area)?;
+            if parts.add(item.area).is_none() {
+                return (None, used_places());
+            }
             continue;
         };
         for gone in &before[next..place] {
-            parts.add(gone.area)?;
+            if parts.add(gone.area).is_none() {
+                return (None, used_places());
+            }
         }
         next = place + 1;
         let last = before[place].area;
@@ -647,24 +745,33 @@ fn differences(before: &[Item], after: &[Item], most: i64) -> Option<Vec<DamageR
             let both = last.intersect(item.area);
             for area in [last, item.area] {
                 if both.is_empty() {
-                    parts.add(area)?;
+                    if parts.add(area).is_none() {
+                        return (None, used_places());
+                    }
                 } else {
                     for part in area.around(both) {
-                        parts.add(part)?;
+                        if parts.add(part).is_none() {
+                            return (None, used_places());
+                        }
                     }
                 }
             }
         }
     }
     for gone in &before[next..] {
-        parts.add(gone.area)?;
+        if parts.add(gone.area).is_none() {
+            return (None, if places_ready { before.len() } else { 0 });
+        }
     }
-    Some(parts.parts)
+    (
+        Some(parts.parts),
+        if places_ready { before.len() } else { 0 },
+    )
 }
 
 /// Up to [`MOST_PARTS`] parts of a frame that don't overlap.
 struct Parts {
-    parts: Vec<DamageRegion>,
+    parts: SmallVec<[DamageRegion; MAX_REST_PARTS]>,
     /// How many pixels they may have.
     most: i64,
 }

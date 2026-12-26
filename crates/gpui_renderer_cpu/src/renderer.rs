@@ -137,7 +137,10 @@ impl CpuRenderer {
                 }
                 canvas.scroll(scroll.to, scroll.by);
                 let others = regions.iter().filter(|region| **region != scroll.region);
-                let parts = others.copied().chain(scroll.rest).collect::<Vec<_>>();
+                let parts = others
+                    .copied()
+                    .chain(scroll.rest)
+                    .collect::<SmallVec<[DamageRegion; MAX_DAMAGE_REGIONS + scroll::MAX_REST_PARTS]>>();
                 self.draw_parts(scene, canvas, &parts, scroll.region, Plan::new(&parts));
             } else {
                 self.draw_regions(scene, canvas, &regions, plan);
