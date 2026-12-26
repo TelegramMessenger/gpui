@@ -1,0 +1,1 @@
+gpui_platform_linux: Stop drawing on X11 while the screen saver is on or the screen is locked, so that an animated sticker or a spinner no longer keeps the processor and the graphics card working behind it.

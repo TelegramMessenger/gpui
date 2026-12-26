@@ -29,6 +29,8 @@ mod candidate_window;
 mod compose;
 #[cfg(feature = "x11")]
 mod file_drop;
+#[cfg(feature = "x11")]
+mod screen_cover;
 #[cfg(feature = "wayland")]
 mod text_drag_out;
 

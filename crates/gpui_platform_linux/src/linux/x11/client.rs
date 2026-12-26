@@ -33,7 +33,7 @@ use x11rb::{
         AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
         ConnectionExt as _, EventMask, NotifyMode, Visibility,
     },
-    protocol::{Event, dri3, randr, render, xfixes, xinput, xkb, xproto},
+    protocol::{Event, dri3, randr, render, screensaver, xfixes, xinput, xkb, xproto},
     resource_manager::Database,
     wrapper::ConnectionExt as _,
     xcb_ffi::XCBConnection,
@@ -49,7 +49,9 @@ use super::{
     file_drag::FileDrag,
     get_reply, get_valuator_axis_index, handle_connection_error,
     input_order::{InputOrder, Turn},
-    modifiers_from_state, pressed_button_from_mask, rewrite_message, xcb_flush,
+    modifiers_from_state, pressed_button_from_mask, rewrite_message,
+    screen_cover::{self, ScreenCover},
+    xcb_flush,
 };
 
 use crate::linux::SystemTextRenderingMode;
@@ -111,6 +113,8 @@ pub(crate) struct WindowRef {
     is_mapped: bool,
     desktop: Option<u32>,
     xdnd_request_abandoned: bool,
+    /// Mapped while something covered the screen. It draws, in case the cover ended unheard.
+    mapped_over_cover: bool,
 }
 
 const ALL_DESKTOPS: u32 = u32::MAX;
@@ -128,8 +132,9 @@ impl WindowRef {
 
     /// Compositing window managers can minimize a window without unmapping
     /// it or sending a `VisibilityNotify`.
-    fn visibility(&self, current_desktop: Option<u32>) -> WindowVisibility {
-        if self.is_mapped
+    fn visibility(&self, current_desktop: Option<u32>, covered: bool) -> WindowVisibility {
+        if (!covered || self.mapped_over_cover)
+            && self.is_mapped
             && !self.is_hidden_by_wm()
             && !self.on_other_desktop(current_desktop)
             && !matches!(self.last_visibility, Visibility::FULLY_OBSCURED)
@@ -408,6 +413,7 @@ pub(crate) struct X11ClientState {
     pub(crate) invisible_cursor_cache: Option<xproto::Cursor>,
     pub(crate) cursor_hidden_window: Option<xproto::Window>,
     current_desktop: Option<u32>,
+    screen_cover: ScreenCover,
 
     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
     finger_scroll: FingerScroll<xproto::Window>,
@@ -662,6 +668,7 @@ impl X11Connection {
         xcb_connection.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(render::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(xinput::X11_EXTENSION_NAME)?;
+        xcb_connection.prefetch_extension_information(screensaver::X11_EXTENSION_NAME)?;
 
         // Announce to X server that XInput up to 2.4 is supported.
         // Version 2.4 is needed for gesture events (GesturePinchBegin/Update/End).
@@ -838,6 +845,12 @@ impl X11Connection {
         let has_glx = !matches!(xcb_connection.extension_information("GLX"), Ok(None));
         gpui_renderer_wgpu::set_x_server_has_glx(has_glx);
 
+        let screen_cover = ScreenCover {
+            saver_on: screen_cover::watch_screen_saver(&xcb_connection, screen.root)
+                .log_err()
+                .unwrap_or_default(),
+            locked: false,
+        };
         let xcb_connection = Rc::new(xcb_connection);
 
         let xim_selection = watch_input_method(&xcb_connection, x_root_index);
@@ -904,6 +917,7 @@ impl X11Connection {
                 cursor_cache: FxHashMap::default(),
                 cursor_hidden_window: None,
                 current_desktop: None,
+                screen_cover,
                 invisible_cursor_cache: None,
 
                 pointer_device_states,
@@ -1021,6 +1035,9 @@ impl X11Client {
                         }
                         XDPEvent::DoubleClickInterval(_) => {
                             // The settings manager says it, as it does for the X resources.
+                        }
+                        XDPEvent::ScreenLocked(locked) => {
+                            client.cover_screen(|cover| cover.locked = locked);
                         }
                         XDPEvent::TextScaleFactor(_) => {
                             // noop, the desktop already folds this into `Xft.dpi`, which
@@ -1999,8 +2016,10 @@ impl X11Client {
             }
             Event::MapNotify(event) => {
                 let mut state = self.0.borrow_mut();
+                let covered = state.screen_cover.is_covered();
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
                     window_ref.is_mapped = true;
+                    window_ref.mapped_over_cover = covered;
                 }
                 drop(state);
                 self.follow_desktops(Some(event.window));
@@ -2278,6 +2297,10 @@ impl X11Client {
                 }
             }
             Event::FocusIn(event) => {
+                // Under a locker's grab the focus can move, which says nothing about its end.
+                if !matches!(event.mode, NotifyMode::GRAB | NotifyMode::WHILE_GRABBED) {
+                    self.uncover_screen();
+                }
                 let window = self.get_window(event.event)?;
                 // Modifiers can change while no window has focus, and activation reads them.
                 let mut state = self.0.borrow_mut();
@@ -2361,7 +2384,12 @@ impl X11Client {
                     self.handle_keyboard_layout_change();
                 }
             }
+            Event::ScreensaverNotify(event) => {
+                let saver_on = screen_cover::saver_is_on(event.state);
+                self.cover_screen(|cover| cover.saver_on = saver_on);
+            }
             Event::KeyPress(event) => {
+                self.uncover_screen();
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
 
@@ -2477,6 +2505,7 @@ impl X11Client {
                 window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
             }
             Event::XinputButtonPress(event) => {
+                self.uncover_screen();
                 if matches!(
                     button_or_scroll_from_event_detail(event.detail),
                     Some(ButtonOrScroll::Button(_))
@@ -2743,6 +2772,7 @@ impl X11Client {
                 device_changed(&event, &mut state.pointer_device_states);
             }
             Event::XinputTouchBegin(event) => {
+                self.uncover_screen();
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
                 // A touchpad already sends its fingers as scrolls and pinches.
@@ -3301,6 +3331,31 @@ impl X11Client {
         }
     }
 
+    /// Shows the windows again after input, which something that covers the screen takes all of.
+    /// So a locker that ended without saying so leaves no window dead.
+    fn uncover_screen(&self) {
+        self.cover_screen(|cover| *cover = ScreenCover::default());
+    }
+
+    /// Hides all windows while something covers the screen, and shows them again after it.
+    fn cover_screen(&self, change: impl FnOnce(&mut ScreenCover)) {
+        let mut state = self.0.borrow_mut();
+        let was_covered = state.screen_cover.is_covered();
+        change(&mut state.screen_cover);
+        if state.screen_cover.is_covered() == was_covered {
+            return;
+        }
+        for window in state.windows.values_mut() {
+            window.mapped_over_cover = false;
+        }
+        let windows = state.windows.keys().copied().collect::<Vec<_>>();
+        drop(state);
+        for window in windows {
+            handle_visibility_changed(self.0.borrow_mut(), window);
+        }
+        xcb_flush(&self.0.borrow().xcb_connection);
+    }
+
     /// Follows a compositor that starts or ends. Without one, nothing blends the shadow that a window
     /// draws around itself.
     fn follow_compositor(&self) {
@@ -3459,6 +3514,7 @@ impl X11Client {
             is_mapped: false,
             desktop: None,
             xdnd_request_abandoned: false,
+            mapped_over_cover: false,
         };
 
         state.windows.insert(x_window, window_ref);
@@ -3992,7 +4048,9 @@ impl X11ClientState {
                 refresh_rate: Duration::from_micros(1_000_000 / 60),
             });
         }
-        let is_visible = window_ref.visibility(self.current_desktop).is_visible();
+        let is_visible = window_ref
+            .visibility(self.current_desktop, self.screen_cover.is_covered())
+            .is_visible();
         match (is_visible, window_ref.refresh_state.take()) {
             (false, refresh_state @ Some(RefreshState::Stopped { .. }))
             | (false, refresh_state @ None)
@@ -4451,7 +4509,7 @@ fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xp
         return;
     };
     let is_mapped = window_ref.is_mapped;
-    let visibility = window_ref.visibility(state.current_desktop);
+    let visibility = window_ref.visibility(state.current_desktop, state.screen_cover.is_covered());
     let window = window_ref.window.clone();
     drop(state);
     window.set_mapped(is_mapped);

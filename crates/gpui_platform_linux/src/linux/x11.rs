@@ -9,9 +9,11 @@ mod event;
 mod file_drag;
 mod ime_text;
 mod input_order;
+mod screen_cover;
 mod window;
 mod xim_handler;
 mod xim_messages;
+pub(crate) use screen_cover::follow_lockers;
 
 pub(crate) use client::*;
 pub(crate) use clipboard::wait_for_clipboard_handovers;

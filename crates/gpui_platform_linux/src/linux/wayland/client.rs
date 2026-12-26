@@ -2016,6 +2016,8 @@ impl WaylandConnection {
                             }
                         }
                     }
+                    #[cfg(feature = "x11")]
+                    XDPEvent::ScreenLocked(_) => {}
                     XDPEvent::TextScaleFactor(scale) => {
                         if let Some(client) = client.0.upgrade() {
                             let common = client.borrow().common.clone();

@@ -28,6 +28,9 @@ pub(super) enum Event {
     /// How long a second press can follow the first for a double click.
     #[cfg_attr(feature = "x11", allow(dead_code))]
     DoubleClickInterval(Duration),
+    /// A screen locker covered the desktop, or ended.
+    #[cfg(feature = "x11")]
+    ScreenLocked(bool),
 }
 
 const GNOME_INTERFACE: &str = "org.gnome.desktop.interface";
@@ -40,8 +43,10 @@ const DOUBLE_CLICK: &str = "double-click";
 ///
 /// A portal only announces the settings that change while it runs, so they have to be read again
 /// when it starts after the app or restarts.
-async fn follow_portal(sender: Sender<Event>) -> anyhow::Result<()> {
-    let connection = ashpd::zbus::Connection::session().await?;
+async fn follow_portal(
+    connection: ashpd::zbus::Connection,
+    sender: Sender<Event>,
+) -> anyhow::Result<()> {
     let mut owner_changes = ashpd::zbus::fdo::DBusProxy::new(&connection)
         .await?
         .receive_name_owner_changed_with_args(&[(0, "org.freedesktop.portal.Desktop")])
@@ -81,8 +86,8 @@ impl XDPEventSource {
     pub(super) fn new(executor: &BackgroundExecutor) -> Self {
         let (sender, channel) = calloop::channel::channel();
         let listener = executor.spawn(async move {
-            if let Err(error) = follow_portal(sender).await {
-                log::debug!("stopped listening to desktop portal settings: {error:#}");
+            if let Err(error) = follow(sender).await {
+                log::debug!("stopped listening to the session bus: {error:#}");
             }
         });
         Self {
@@ -90,6 +95,24 @@ impl XDPEventSource {
             _listener: listener,
         }
     }
+}
+
+/// Listens to the portal and to the screen lockers over one connection. Only an X11 client needs
+/// the lockers, because a Wayland compositor stops asking for frames while the screen is locked.
+async fn follow(sender: Sender<Event>) -> anyhow::Result<()> {
+    let connection = ashpd::zbus::Connection::session().await?;
+    #[cfg(feature = "x11")]
+    {
+        let lock_sender = sender.clone();
+        let lockers = crate::linux::x11::follow_lockers(&connection, move |locked| {
+            Ok(lock_sender.send(Event::ScreenLocked(locked))?)
+        });
+        let (lockers, portal) =
+            futures::future::join(lockers, follow_portal(connection.clone(), sender)).await;
+        lockers.and(portal)
+    }
+    #[cfg(not(feature = "x11"))]
+    follow_portal(connection, sender).await
 }
 
 fn valid_setting_changes<T>(
@@ -685,6 +708,8 @@ mod tests {
             .handle()
             .insert_source(source, |event, _, settings| {
                 let (name, value) = match event {
+                    #[cfg(feature = "x11")]
+                    Event::ScreenLocked(_) => return,
                     Event::WindowAppearance(appearance) => {
                         ("appearance", format!("{appearance:?}"))
                     }
