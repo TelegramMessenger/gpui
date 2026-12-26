@@ -15,13 +15,13 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, BackdropEffect, CornerCurve, Corners, Damage, DamageRegion, DevicePixels,
-    Edges, EffectBuild, EffectEntryPoints, EffectShader, EffectState, FrameDamage, FrameTarget,
-    GpuSpecs, Hsla, InstanceBufferRetention, MAX_DAMAGE_REGIONS, MAX_INSTANCE_BUFFER_SIZE,
-    MonochromeSprite, PaintSurface, PaintedFrame, PathCurve, PathPaint, PathScratch, PathTile,
-    PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Rgba, Scene, Shadow, Size,
-    SubpixelSprite, Underline, WindowBackgroundAppearance, can_use_depth16,
-    for_each_visible_path_tile_run, quad_depth, quad_depth_scale,
+    AtlasTextureId, BackdropEffect, Bounds, CornerCurve, Corners, Damage, DamageRect, DamageRegion,
+    DevicePixels, Edges, EffectBuild, EffectEntryPoints, EffectShader, EffectState, FrameDamage,
+    FrameTarget, GpuSpecs, Hsla, InstanceBufferRetention, InstanceScratch, MAX_DAMAGE_REGIONS,
+    MAX_INSTANCE_BUFFER_SIZE, MonochromeSprite, PaintSurface, PaintedFrame, PartialQuads,
+    PathCurve, PathPaint, PathScratch, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
+    Quad, Rgba, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance,
+    can_use_depth16, for_each_visible_path_tile_run, quad_depth, quad_depth_scale,
 };
 use gpui_util::{ResultExt, defer};
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -153,6 +153,7 @@ pub struct D3D11Renderer {
     redrawn: Vec<RECT>,
 
     path_scratch: PathScratch,
+    instance_scratch: InstanceScratch,
 
     effects: effect::Effects,
 
@@ -259,9 +260,7 @@ impl DirectXRendererDevices {
         // SAFETY: the adapter is a live COM object.
         let is_software =
             unsafe { adapter.GetDesc1() }.is_ok_and(|desc| is_software_adapter(&desc));
-        let clear_depth_rects = device_context1.is_some()
-            && (is_software || cfg!(test))
-            && supports_depth_clear_view(device);
+        let clear_depth_rects = device_context1.is_some() && supports_depth_clear_view(device);
 
         Ok(Self {
             adapter: adapter.clone(),
@@ -469,6 +468,7 @@ impl D3D11Renderer {
             damage: FrameDamage::default(),
             redrawn: Vec::new(),
             path_scratch: PathScratch::default(),
+            instance_scratch: InstanceScratch::default(),
             presented: None,
         })
     }
@@ -519,7 +519,8 @@ impl D3D11Renderer {
         let scale = quad_depth_scale(count);
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
-        self.upload_scene_buffers(scene)?;
+        self.instance_scratch.deactivate();
+        self.upload_scene_buffers(scene, &[])?;
         self.draw_opaque_quads(&scene.quads, 0..scene.quads.len(), true)?;
         let opaque = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
@@ -537,7 +538,8 @@ impl D3D11Renderer {
         let scale = quad_depth_scale(count);
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
-        self.upload_scene_buffers(scene)?;
+        self.instance_scratch.deactivate();
+        self.upload_scene_buffers(scene, &[])?;
         self.clear_opaque_quads(&scene.quads, 0..count, scale, None)?;
         self.draw_range(&self.pipelines.quad_pipeline, None, 0, count)?;
         let cleared = self.read_render_target(raw)?;
@@ -624,9 +626,11 @@ impl D3D11Renderer {
                 // All pipelines test GREATER with depths in [0, 1]. A depth of 1 rejects
                 // every fragment in the gaps, so one submission covers all regions.
                 let depth = if regions.is_some() { 1.0 } else { 0.0 };
-                // WARP clears the whole depth buffer faster than a large subrectangle.
-                // For small updates the scissor protects the pixels we leave uncleared.
-                if clear_depth_rects
+                // WARP clears a small depth subrectangle faster than the whole buffer. On a GPU,
+                // `ClearDepthStencilView` uses fast depth clear while `ClearView` is reserved for
+                // punching out sparse damage regions.
+                if devices.is_software
+                    && clear_depth_rects
                     && damage.bounds.area() <= i64::from(self.width) * i64::from(self.height) / 2
                 {
                     context.ClearView(depth_view, &[depth; 4], Some(bounds));
@@ -718,17 +722,31 @@ impl D3D11Renderer {
         gpui::note_frame_presented("Direct3D 11", &"flip sequential, sync interval 0");
         let _stage = gpui::enter_frame_stage(gpui::FrameStage::Present);
         // The compositor only has to look at these. The rest of the buffer is what the window already shows.
-        let parameters = DXGI_PRESENT_PARAMETERS {
-            DirtyRectsCount: self.redrawn.len() as u32,
-            pDirtyRects: self.redrawn.as_mut_ptr(),
-            ..Default::default()
+        // DXGI requires the first present after creation or resize to cover the whole buffer, and
+        // `pDirtyRects` must be null when `DirtyRectsCount` is zero.
+        let parameters = if self.redrawn.is_empty() || !resources.shows_frame {
+            DXGI_PRESENT_PARAMETERS::default()
+        } else {
+            DXGI_PRESENT_PARAMETERS {
+                DirtyRectsCount: self.redrawn.len() as u32,
+                pDirtyRects: self.redrawn.as_mut_ptr(),
+                ..Default::default()
+            }
         };
         // SAFETY: the rectangles lie within the buffer and outlive the call.
         let result = unsafe { swap_chain.Present1(0, DXGI_PRESENT(0), &parameters) };
-        result.ok().context("Presenting swap chain failed")?;
+        if let Err(error) = result.ok().context("Presenting swap chain failed") {
+            self.damage.reset();
+            return Err(error);
+        }
         resources.shows_frame = true;
-        // Other success codes, such as `DXGI_STATUS_OCCLUDED`, may mean nobody sees the frame.
-        Ok(result == S_OK)
+        // Other success codes, such as `DXGI_STATUS_OCCLUDED`, may mean nobody sees the frame
+        // and DXGI may not have rotated the swap chain.
+        if result != S_OK {
+            self.damage.reset();
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -900,17 +918,16 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     ///
-    /// Without a GPU, windows only redraw what their next buffer doesn't show yet. With one,
-    /// finding the changes takes more processor time than it saves. Offscreen frames are
+    /// Windows only redraw what their next swap-chain buffer doesn't show yet, and pass those
+    /// regions to `Present1` so the compositor skips unchanged areas. Offscreen frames are
     /// drawn from scratch, so that each of them can be measured.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
         self.redrawn.clear();
-        let software_buffer_count = self
+        let buffer_count = self
             .devices
             .as_ref()
-            .filter(|devices| devices.is_software)
             .map(DirectXRendererDevices::buffer_count);
-        match (self.target, software_buffer_count) {
+        match (self.target, buffer_count) {
             (RenderTargetKind::Window { .. }, Some(buffer_count)) => {
                 self.render_changes(scene, clear_color, buffer_count)
             }
@@ -976,7 +993,10 @@ impl D3D11Renderer {
         let covered = damage
             .filter(|_| !scene.customs.is_empty())
             .map(|damage| damage.over_effects(scene, size, self.supports_sparse_damage()));
-        let damage = covered.as_ref().or(damage);
+        let sparse_supported = self.supports_sparse_damage();
+        let damage = covered.as_ref().or(damage).filter(|damage| {
+            damage.bounds != whole_target || (sparse_supported && damage.sparse_regions().is_some())
+        });
         let regions = match damage {
             Some(damage) => damage
                 .sparse_regions()
@@ -997,6 +1017,24 @@ impl D3D11Renderer {
         if holds_frame {
             return Ok(());
         }
+        let mut damage_rect_storage = [DamageRect::from_scissor((0, 0, 0, 0)); MAX_DAMAGE_REGIONS];
+        let damage_rects: &[DamageRect] = if damage.is_some() {
+            for (dst, &region) in damage_rect_storage.iter_mut().zip(regions) {
+                *dst = DamageRect::from_device_bounds(Bounds::from(region));
+            }
+            &damage_rect_storage[..regions.len()]
+        } else {
+            &[]
+        };
+        if damage_rects.is_empty() {
+            self.instance_scratch.deactivate();
+        } else {
+            self.instance_scratch
+                .prepare(scene, damage_rects, PartialQuads::Compacted);
+        }
+        let compacted = self.instance_scratch.active;
+        let quad_count = self.instance_scratch.slices(scene).quads.len();
+
         let runs_effect = |index: usize| runs_effect.get(index).is_some_and(|runs| *runs);
         // Only the opaque quads below an effect are drawn before it, so that it doesn't see one that belongs above.
         // These are the ends of those ranges.
@@ -1010,12 +1048,15 @@ impl D3D11Renderer {
                     .quads
                     .partition_point(|quad| quad.order <= custom.order)
             });
-        let mut painted = effect_quads.next().unwrap_or(scene.quads.len());
+        let mut painted = effect_quads.next().map_or(quad_count, |original| {
+            self.instance_scratch.compact_quad_range(0..original).end
+        });
 
-        let depth_scale = quad_depth_scale(scene.quads.len());
+        let depth_scale = quad_depth_scale(quad_count);
         self.use_depth_format(scene_depth_format(depth_scale))?;
         self.pre_draw(&clear_color, depth_scale, damage)?;
-        self.upload_scene_buffers(scene)?;
+        let (uploaded_paths, has_uploaded_paths) =
+            self.upload_scene_buffers(scene, damage_rects)?;
 
         let annotation = self
             .devices
@@ -1023,14 +1064,15 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        if quad_count > 0 {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
-                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
+                    HSTRING::from(format!("opaque quads ({quad_count})")),
                 )
             });
-            self.paint_opaque_quads(&scene.quads, 0..painted, depth_scale, damage)?;
+            let quads = self.instance_scratch.slices(scene).quads;
+            self.paint_opaque_quads(quads, 0..painted, depth_scale, damage)?;
         }
 
         let mut quad_cursor: u32 = 0;
@@ -1050,13 +1092,17 @@ impl D3D11Renderer {
             }
 
             match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_range(
-                    &self.pipelines.shadow_pipeline,
-                    None,
-                    range.start,
-                    range.len(),
-                ),
+                PrimitiveBatch::Shadows(range) => {
+                    let range = self.instance_scratch.shadows.range_if(compacted, range);
+                    self.draw_range(
+                        &self.pipelines.shadow_pipeline,
+                        None,
+                        range.start,
+                        range.len(),
+                    )
+                }
                 PrimitiveBatch::Quads(range) => {
+                    let range = self.instance_scratch.compact_quad_range(range);
                     quad_cursor += range.len() as u32;
                     self.draw_range(
                         &self.pipelines.quad_pipeline,
@@ -1067,46 +1113,88 @@ impl D3D11Renderer {
                 }
                 PrimitiveBatch::Paths(range) => {
                     let mut result = Ok(());
-                    path_tile_cursor = for_each_visible_path_tile_run(
-                        &scene.paths[range],
-                        path_tile_cursor,
-                        None,
-                        None,
-                        |tiles| {
+                    if let Some(uploaded) = uploaded_paths.as_deref() {
+                        let count: usize = scene.paths[range.clone()]
+                            .iter()
+                            .enumerate()
+                            .filter(|(offset, _)| uploaded[range.start + offset])
+                            .map(|(_, path)| path.tile_count())
+                            .sum();
+                        if count > 0 {
                             result = self.draw_range(
                                 &self.pipelines.path_tile_pipeline,
                                 None,
-                                tiles.start,
-                                tiles.len(),
-                            )
-                        },
-                    );
+                                path_tile_cursor,
+                                count,
+                            );
+                            path_tile_cursor += count;
+                        }
+                    } else {
+                        let single_damage = (damage_rects.len() == 1).then(|| damage_rects[0]);
+                        path_tile_cursor = for_each_visible_path_tile_run(
+                            &scene.paths[range],
+                            path_tile_cursor,
+                            single_damage,
+                            None,
+                            |tiles| {
+                                if result.is_ok() {
+                                    result = self.draw_range(
+                                        &self.pipelines.path_tile_pipeline,
+                                        None,
+                                        tiles.start,
+                                        tiles.len(),
+                                    );
+                                }
+                            },
+                        );
+                    }
                     result
                 }
-                PrimitiveBatch::Underlines(range) => self.draw_range(
-                    &self.pipelines.underline_pipeline,
-                    None,
-                    range.start,
-                    range.len(),
-                ),
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => self.draw_range(
-                    &self.pipelines.mono_sprites,
-                    Some(texture_id),
-                    range.start,
-                    range.len(),
-                ),
-                PrimitiveBatch::SubpixelSprites { texture_id, range } => self.draw_range(
-                    &self.pipelines.subpixel_sprites,
-                    Some(texture_id),
-                    range.start,
-                    range.len(),
-                ),
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => self.draw_range(
-                    &self.pipelines.poly_sprites,
-                    Some(texture_id),
-                    range.start,
-                    range.len(),
-                ),
+                PrimitiveBatch::Underlines(range) => {
+                    let range = self.instance_scratch.underlines.range_if(compacted, range);
+                    self.draw_range(
+                        &self.pipelines.underline_pipeline,
+                        None,
+                        range.start,
+                        range.len(),
+                    )
+                }
+                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                    let range = self
+                        .instance_scratch
+                        .monochrome_sprites
+                        .range_if(compacted, range);
+                    self.draw_range(
+                        &self.pipelines.mono_sprites,
+                        Some(texture_id),
+                        range.start,
+                        range.len(),
+                    )
+                }
+                PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                    let range = self
+                        .instance_scratch
+                        .subpixel_sprites
+                        .range_if(compacted, range);
+                    self.draw_range(
+                        &self.pipelines.subpixel_sprites,
+                        Some(texture_id),
+                        range.start,
+                        range.len(),
+                    )
+                }
+                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                    let range = self
+                        .instance_scratch
+                        .polychrome_sprites
+                        .range_if(compacted, range);
+                    self.draw_range(
+                        &self.pipelines.poly_sprites,
+                        Some(texture_id),
+                        range.start,
+                        range.len(),
+                    )
+                }
                 // Custom passes other than effects have no D3D11 renderer yet.
                 PrimitiveBatch::Customs(range) => {
                     let mut frame_is_bound = true;
@@ -1116,22 +1204,20 @@ impl D3D11Renderer {
                             frame_is_bound = false;
                         }
                         let start = painted;
-                        painted = effect_quads.next().unwrap_or(scene.quads.len());
+                        painted = effect_quads.next().map_or(quad_count, |original| {
+                            self.instance_scratch.compact_quad_range(0..original).end
+                        });
                         if start < painted {
                             self.bind_frame(&rect(bounds))?;
-                            self.bind_paths(scene)?;
+                            self.bind_paths(has_uploaded_paths)?;
                             frame_is_bound = true;
-                            self.paint_opaque_quads(
-                                &scene.quads,
-                                start..painted,
-                                depth_scale,
-                                damage,
-                            )?;
+                            let quads = self.instance_scratch.slices(scene).quads;
+                            self.paint_opaque_quads(quads, start..painted, depth_scale, damage)?;
                         }
                     }
                     if !frame_is_bound {
                         self.bind_frame(&rect(bounds))?;
-                        self.bind_paths(scene)?;
+                        self.bind_paths(has_uploaded_paths)?;
                     }
                     Ok(())
                 }
@@ -1141,8 +1227,9 @@ impl D3D11Renderer {
             }
             .with_context(|| format!("scene too large: {}", scene.summary()))?;
         }
+        self.instance_scratch.finish_frame();
         self.discard_depth_buffer();
-        if damage.is_some() && bounds != whole_target {
+        if damage.is_some() && (regions.len() > 1 || bounds != whole_target) {
             self.redrawn.extend(regions.iter().copied().map(rect));
         }
         Ok(())
@@ -1281,7 +1368,11 @@ impl D3D11Renderer {
         depth_scale: f32,
         damage: Option<&Damage>,
     ) -> Result<()> {
-        if self.supports_sparse_damage() {
+        if self
+            .devices
+            .as_ref()
+            .is_some_and(|devices| devices.is_software && devices.clear_depth_rects)
+        {
             self.clear_opaque_quads(quads, range, depth_scale, damage)
         } else {
             self.draw_opaque_quads(quads, range, true)
@@ -1414,6 +1505,7 @@ impl D3D11Renderer {
             self.resources.take();
         }
         self.path_scratch.release();
+        self.instance_scratch.release();
         self.damage.reset();
         self.presented = None;
         self.window_buffers_released = true;
@@ -1535,23 +1627,29 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
+    fn upload_scene_buffers(
+        &mut self,
+        scene: &Scene,
+        damage_rects: &[DamageRect],
+    ) -> Result<(Option<Vec<bool>>, bool)> {
         let devices = self.devices.as_ref().context("devices missing")?;
+        let slices = self.instance_scratch.slices(scene);
         let mut shrunk = false;
 
         shrunk |= self.pipelines.shadow_pipeline.update_buffer(
             &devices.device,
             &devices.device_context,
-            &scene.shadows,
+            slices.shadows,
         )?;
 
         shrunk |= self.pipelines.quad_pipeline.update_buffer(
             &devices.device,
             &devices.device_context,
-            &scene.quads,
+            slices.quads,
         )?;
 
-        self.path_scratch.prepare(&scene.paths, &[]);
+        let uploaded_paths = self.path_scratch.prepare(&scene.paths, damage_rects);
+        let has_uploaded_paths = !self.path_scratch.tiles.is_empty();
         shrunk |= self.pipelines.path_tile_pipeline.update_buffer(
             &devices.device,
             &devices.device_context,
@@ -1572,25 +1670,25 @@ impl D3D11Renderer {
         shrunk |= self.pipelines.underline_pipeline.update_buffer(
             &devices.device,
             &devices.device_context,
-            &scene.underlines,
+            slices.underlines,
         )?;
 
         shrunk |= self.pipelines.mono_sprites.update_buffer(
             &devices.device,
             &devices.device_context,
-            &scene.monochrome_sprites,
+            slices.monochrome_sprites,
         )?;
 
         shrunk |= self.pipelines.subpixel_sprites.update_buffer(
             &devices.device,
             &devices.device_context,
-            &scene.subpixel_sprites,
+            slices.subpixel_sprites,
         )?;
 
         shrunk |= self.pipelines.poly_sprites.update_buffer(
             &devices.device,
             &devices.device_context,
-            &scene.polychrome_sprites,
+            slices.polychrome_sprites,
         )?;
 
         if shrunk {
@@ -1609,12 +1707,13 @@ impl D3D11Renderer {
             }
         }
 
-        self.bind_paths(scene)
+        self.bind_paths(has_uploaded_paths)?;
+        Ok((uploaded_paths, has_uploaded_paths))
     }
 
-    fn bind_paths(&self, scene: &Scene) -> Result<()> {
+    fn bind_paths(&self, has_paths: bool) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
-        if !scene.paths.is_empty() {
+        if has_paths {
             let buffers = [
                 self.pipelines.path_curves.view.clone(),
                 self.pipelines.path_paints.view.clone(),
@@ -3106,6 +3205,147 @@ mod tests {
         renderer.try_resize(target)?;
         assert!(!renderer.window_buffers_released);
         assert!(renderer.resources.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn partial_redraw_compacts_instances_and_paths_and_matches_full_redraw() -> Result<()> {
+        let mut renderer = test_renderer(256, 256)?;
+        let path_mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(256.0), gpui::px(256.0)),
+            },
+        };
+        let build_scene = |badge_color: gpui::Hsla| -> Result<Scene> {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 256.0, 256.0, gpui::black()));
+            for i in 0..8 {
+                let x = 32.0 + (i as f32) * 28.0;
+                scene.insert_primitive(solid_quad(x, 120.0, 20.0, 20.0, gpui::green()));
+                scene.insert_primitive(test_shadow(x, 160.0));
+                scene.insert_primitive(triangle_path(x, path_mask)?);
+            }
+            scene.insert_primitive(solid_quad(4.0, 4.0, 16.0, 16.0, badge_color));
+            scene.finish();
+            Ok(scene)
+        };
+
+        let first = build_scene(gpui::red())?;
+        renderer.render_changes(&first, TEST_CLEAR_COLOR, 1)?;
+        assert!(
+            renderer.redrawn.is_empty(),
+            "initial full frame should present without partial dirty rects"
+        );
+
+        let second = build_scene(gpui::blue())?;
+        renderer.render_changes(&second, TEST_CLEAR_COLOR, 1)?;
+        assert_eq!(renderer.redrawn.len(), 1);
+        let dirty = renderer.redrawn[0];
+        assert!(
+            dirty.right - dirty.left < 64 && dirty.bottom - dirty.top < 64,
+            "expected compact dirty rect around the changed badge, got {dirty:?}"
+        );
+        assert!(
+            renderer.instance_scratch.active,
+            "partial redraw should activate instance compaction"
+        );
+        let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+
+        renderer.render_region(&second, TEST_CLEAR_COLOR, None)?;
+        let full = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(
+            partial == full,
+            "partial culled frame must match full frame pixel-for-pixel"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_partial_redraw_compacts_distant_regions_and_matches_full_redraw() -> Result<()> {
+        let mut renderer = test_renderer(256, 256)?;
+        let path_mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(256.0), gpui::px(256.0)),
+            },
+        };
+        let build_scene = |offset: f32| -> Result<Scene> {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 256.0, 256.0, gpui::black()));
+            scene.insert_primitive(solid_quad(8.0 + offset, 8.0, 16.0, 16.0, gpui::red()));
+            scene.insert_primitive(triangle_path(8.0 + offset, path_mask)?);
+            scene.insert_primitive(solid_quad(100.0, 100.0, 56.0, 56.0, gpui::green()));
+            scene.insert_primitive(triangle_path(112.0, path_mask)?);
+            scene.insert_primitive(solid_quad(220.0 - offset, 220.0, 16.0, 16.0, gpui::blue()));
+            scene.finish();
+            Ok(scene)
+        };
+
+        let first = build_scene(0.0)?;
+        renderer.render_changes(&first, TEST_CLEAR_COLOR, 1)?;
+        let second = build_scene(4.0)?;
+        renderer.render_changes(&second, TEST_CLEAR_COLOR, 1)?;
+        if renderer.supports_sparse_damage() {
+            assert_eq!(renderer.redrawn.len(), 2);
+        } else {
+            assert_eq!(renderer.redrawn.len(), 1);
+        }
+        let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+
+        renderer.render_region(&second, TEST_CLEAR_COLOR, None)?;
+        let full = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(
+            partial == full,
+            "sparse partial redraw must match full frame pixel-for-pixel"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn window_renderer_presents_partial_dirty_rects_after_priming_swap_chain() -> Result<()> {
+        let window = crate::directx_devices::minimized_window_tests::TestWindow::new()?;
+        let mut renderer = window.renderer(&DirectXDevices::new()?)?;
+        renderer.try_resize(gpui::size(DevicePixels(128), DevicePixels(128)))?;
+
+        let build_scene = |color: gpui::Hsla| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 128.0, 128.0, gpui::black()));
+            scene.insert_primitive(solid_quad(8.0, 8.0, 16.0, 16.0, color));
+            scene.finish();
+            scene
+        };
+
+        let buffer_count = renderer
+            .devices
+            .as_ref()
+            .expect("devices missing")
+            .buffer_count();
+        let initial = build_scene(gpui::red());
+        for _ in 0..buffer_count {
+            renderer.draw(&initial, WindowBackgroundAppearance::Opaque)?;
+        }
+        assert!(
+            renderer
+                .resources
+                .as_ref()
+                .expect("resources missing")
+                .shows_frame
+        );
+
+        let updated = build_scene(gpui::blue());
+        renderer.draw(&updated, WindowBackgroundAppearance::Opaque)?;
+        assert_eq!(renderer.redrawn.len(), 1);
+        let dirty = renderer.redrawn[0];
+        assert!(
+            dirty.left >= 0
+                && dirty.top >= 0
+                && dirty.right <= 128
+                && dirty.bottom <= 128
+                && (dirty.right - dirty.left) < 64
+                && (dirty.bottom - dirty.top) < 64,
+            "expected bounded partial Present1 dirty rect, got {dirty:?}"
+        );
         Ok(())
     }
 }
