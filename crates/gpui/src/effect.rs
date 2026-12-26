@@ -4,9 +4,12 @@ mod pool_tests;
 
 #[doc(hidden)]
 pub use pool::{
-    CROWDED_EFFECT_POOL_BYTES, EFFECT_POOL_BYTES, EffectPoolKey, EffectPoolScope,
-    EffectTexturePool, PooledEffectTexture, effect_groups,
+    CROWDED_EFFECT_POOL_BYTES, EFFECT_POOL_BYTES, EffectImageCache, EffectPoolKey, EffectPoolScope,
+    EffectTexturePool, PooledEffectTexture, effect_compute_target, effect_groups,
+    effect_target_scissor,
 };
+
+use anyhow::Context as _;
 
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
@@ -152,6 +155,30 @@ impl EffectTexture {
         );
         Ok(())
     }
+
+    /// Checks that `pixels` matches the tightly packed first mip level and returns `bytes_per_row`.
+    #[doc(hidden)]
+    pub fn validate_pixels(self, pixels: &[u8]) -> anyhow::Result<u32> {
+        let [width, height] = self.size;
+        let bytes_per_row = width
+            .checked_mul(self.format.bytes_per_texel())
+            .context("effect image row size overflows")?;
+        let expected = (bytes_per_row as usize).checked_mul(height as usize);
+        anyhow::ensure!(
+            width > 0 && height > 0 && expected == Some(pixels.len()),
+            "an effect image has {} bytes, but its size is {width}x{height}",
+            pixels.len()
+        );
+        Ok(bytes_per_row)
+    }
+
+    /// Looks up the format of `textures[index]` and verifies that `mip` exists on it.
+    #[doc(hidden)]
+    pub fn level_format(textures: &[Self], index: usize, mip: u32) -> anyhow::Result<EffectFormat> {
+        let texture = textures.get(index).context("no such effect texture")?;
+        anyhow::ensure!(mip < texture.mip_levels, "no such mip level");
+        Ok(texture.format)
+    }
 }
 
 /// A texture that stays on the GPU for as long as the caller keeps it, for contents that don't change every frame.
@@ -160,6 +187,19 @@ pub struct EffectImage {
     pub texture: EffectTexture,
     /// Where the contents come from, once per renderer.
     pub contents: EffectContents,
+}
+
+impl EffectImage {
+    /// Checks that image-building steps neither read nor target the frame or a kept image.
+    #[doc(hidden)]
+    pub fn validate_steps(steps: &[EffectStep]) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            steps.iter().all(|step| !step.reads_frame()
+                && !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept)),
+            "an effect image can't use the frame"
+        );
+        Ok(())
+    }
 }
 
 /// The contents of an [`EffectImage`].
@@ -332,6 +372,59 @@ impl EffectStep {
             EffectTarget::Kept => &bindings[..bindings.len().saturating_sub(1)],
             _ => bindings,
         }
+    }
+
+    /// Validates the step's target against `textures` and `image`, returning the offscreen target
+    /// format or `None` when targeting the frame.
+    #[doc(hidden)]
+    pub fn validate_target(
+        &self,
+        textures: &[EffectTexture],
+        image: Option<EffectTexture>,
+    ) -> anyhow::Result<Option<EffectFormat>> {
+        let format = match self.target() {
+            EffectTarget::Frame => None,
+            EffectTarget::Texture { index, mip } => {
+                Some(EffectTexture::level_format(textures, index, mip)?)
+            }
+            EffectTarget::Image => {
+                let image = image.context("only an effect image's steps can write an image")?;
+                anyhow::ensure!(
+                    image.mip_levels == 1,
+                    "steps can only write an effect image with one mip level"
+                );
+                Some(image.format)
+            }
+            EffectTarget::Kept => {
+                let image = self
+                    .kept_image()
+                    .context("a kept draw's last binding is a kept image")?;
+                anyhow::ensure!(
+                    image.texture.mip_levels == 1,
+                    "a kept image has one mip level"
+                );
+                Some(image.texture.format)
+            }
+        };
+        anyhow::ensure!(
+            format != Some(EffectFormat::R8Unorm),
+            "an R8Unorm texture can't be written by a step"
+        );
+        match self {
+            Self::Compute { .. } => {
+                anyhow::ensure!(
+                    !matches!(self.target(), EffectTarget::Frame | EffectTarget::Kept),
+                    "a compute step can't write the frame or keep an image"
+                );
+            }
+            Self::Draw { area, .. } | Self::Program { area, .. } => {
+                anyhow::ensure!(
+                    area.is_some() || format.is_some(),
+                    "a draw to the frame needs an area"
+                );
+            }
+        }
+        Ok(format)
     }
 
     /// Whether the step samples the frame.

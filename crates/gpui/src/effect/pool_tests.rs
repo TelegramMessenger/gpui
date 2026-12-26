@@ -208,3 +208,113 @@ fn effect_groups_splits_only_interfering_items() {
     let split: Vec<_> = effect_groups(&ordered, |later, earlier| later > earlier).collect();
     assert_eq!(split, vec![&[3, 2, 1][..], &[2][..]]);
 }
+
+#[test]
+fn effect_image_cache_prunes_dropped_owners_and_resolves_targets() {
+    let mut cache = EffectImageCache::default();
+    let kept = test_effects::kept_image([16, 16]);
+    let other = test_effects::green_image();
+    cache.insert(&kept, 10u32);
+    cache.insert(&other, 20u32);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.get(&kept), Some(&10));
+    assert!(cache.contains(&other));
+
+    let keep_effect = test_effects::keep(kept.clone());
+    assert_eq!(
+        cache
+            .offscreen_target(&keep_effect.steps[0], &[1, 2], Some(&3), |v| v)
+            .unwrap(),
+        (&10, 0)
+    );
+    assert_eq!(
+        effect_compute_target(
+            EffectTarget::Texture { index: 1, mip: 2 },
+            &[1, 2],
+            Some(&3)
+        )
+        .unwrap(),
+        (&2, 2)
+    );
+    assert_eq!(
+        effect_compute_target(EffectTarget::Image, &[1, 2], Some(&3)).unwrap(),
+        (&3, 0)
+    );
+    assert!(effect_compute_target(EffectTarget::Frame, &[1, 2], Some(&3)).is_err());
+
+    drop(other);
+    assert!(cache.prune());
+    assert_eq!(cache.len(), 1);
+    assert!(!cache.prune());
+    assert!(cache.retain(|value| {
+        *value += 1;
+        false
+    }));
+    assert!(cache.is_empty());
+}
+
+#[test]
+fn effect_validation_and_target_scissor_cover_all_targets() {
+    assert_eq!(square(4).validate_pixels(&[0u8; 64]).unwrap(), 16);
+    assert!(square(4).validate_pixels(&[0u8; 63]).is_err());
+    assert!(square(0).validate_pixels(&[]).is_err());
+
+    let textures = [tex([8, 8], Rgba8Unorm, 2), tex([8, 8], R8Unorm, 1)];
+    assert_eq!(
+        EffectTexture::level_format(&textures, 0, 1).unwrap(),
+        Rgba8Unorm
+    );
+    assert!(EffectTexture::level_format(&textures, 0, 2).is_err());
+    assert!(EffectTexture::level_format(&textures, 2, 0).is_err());
+
+    let frame_effect = test_effects::inversion([0., 0., 8., 8.], [8, 8]);
+    assert!(EffectImage::validate_steps(&frame_effect.steps).is_err());
+    assert_eq!(
+        frame_effect.steps[0].validate_target(&[], None).unwrap(),
+        None
+    );
+
+    let mut no_area = frame_effect.steps[0].clone();
+    if let EffectStep::Draw { area, .. } = &mut no_area {
+        *area = None;
+    }
+    assert!(no_area.validate_target(&[], None).is_err());
+
+    let mut r8_draw = frame_effect.steps[0].clone();
+    if let EffectStep::Draw { target, .. } = &mut r8_draw {
+        *target = EffectTarget::Texture { index: 1, mip: 0 };
+    }
+    assert!(r8_draw.validate_target(&textures, None).is_err());
+
+    let mut img_draw = frame_effect.steps[0].clone();
+    if let EffectStep::Draw { target, .. } = &mut img_draw {
+        *target = EffectTarget::Image;
+    }
+    assert!(img_draw.validate_target(&[], None).is_err());
+    assert!(
+        img_draw
+            .validate_target(&[], Some(tex([8, 8], Rgba8Unorm, 2)))
+            .is_err()
+    );
+    assert_eq!(
+        img_draw.validate_target(&[], Some(square(8))).unwrap(),
+        Some(Rgba8Unorm)
+    );
+
+    let mut compute = test_effects::channel_rotation([0., 0., 8., 8.], [8, 8])
+        .steps
+        .remove(0);
+    if let EffectStep::Compute { target, .. } = &mut compute {
+        *target = EffectTarget::Frame;
+    }
+    assert!(compute.validate_target(&textures, None).is_err());
+
+    assert_eq!(
+        effect_target_scissor(None, [16, 8], 1),
+        ([8, 4], Some([0, 0, 8, 4]))
+    );
+    assert_eq!(
+        effect_target_scissor(Some(frame_effect.bounds), [16, 8], 2),
+        ([4, 2], Some([0, 0, 4, 2]))
+    );
+}

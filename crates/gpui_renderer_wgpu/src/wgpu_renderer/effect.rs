@@ -3,10 +3,11 @@
 use super::*;
 use gpui::{
     BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
-    EffectProgram, EffectShader, EffectStep, EffectTarget, EffectTexture, EffectTexturePool,
-    PlacedEffect, effect_groups, effect_scissor, effect_steps_read_frame_before_write,
+    EffectImageCache, EffectProgram, EffectShader, EffectStep, EffectTarget, EffectTexture,
+    EffectTexturePool, PlacedEffect, effect_compute_target, effect_groups, effect_scissor,
+    effect_steps_read_frame_before_write, effect_target_scissor,
 };
-use std::{rc::Weak, sync};
+use std::sync;
 
 /// How many frames that draw only a part of the window a temporary texture survives without being used.
 const IDLE_FRAMES: u64 = 2;
@@ -87,12 +88,7 @@ pub(super) struct Effects {
     /// A copy of the frame. Only the parts below effects are kept up to date.
     snapshot: Option<wgpu::Texture>,
     pool: EffectTexturePool<EffectTexture, wgpu::Texture>,
-    images: FxHashMap<*const EffectImage, CachedImage>,
-}
-
-struct CachedImage {
-    owner: Weak<EffectImage>,
-    texture: wgpu::Texture,
+    images: EffectImageCache<wgpu::Texture>,
 }
 
 /// The frame that effects read and draw to.
@@ -314,10 +310,8 @@ impl Effects {
             has_effects && used
         });
         self.page = 0;
-        let images_count = self.images.len();
         let mut evicted = self.pool.begin_frame(IDLE_FRAMES);
-        self.images
-            .retain(|_, image| image.owner.strong_count() > 0);
+        let pruned_images = self.images.prune();
         self.pipelines.lock().release_programs();
         if !has_effects {
             evicted |= self.pool.trim_unprotected();
@@ -327,7 +321,7 @@ impl Effects {
         } else if self.snapshot.take().is_some() {
             self.clear_views();
         }
-        if evicted || images_count != self.images.len() {
+        if evicted || pruned_images {
             self.clear_views();
         }
     }
@@ -544,28 +538,10 @@ impl Effects {
         image: Option<EffectTexture>,
         step: &EffectStep,
     ) -> Result<WantedPipeline> {
-        let entries = self.layout(step, textures, image)?;
-        let offscreen_format = match step.target() {
-            EffectTarget::Frame => None,
-            EffectTarget::Texture { index, mip } => {
-                let description = textures.get(index).context("no such effect texture")?;
-                anyhow::ensure!(mip < description.mip_levels, "no such mip level");
-                Some(description.format)
-            }
-            EffectTarget::Image => Some(image.context("no image to draw to")?.format),
-            EffectTarget::Kept => Some(
-                step.kept_image()
-                    .context("a kept draw's last binding is a kept image")?
-                    .texture
-                    .format,
-            ),
-        };
-        let (source, vertex, fragment, blend, area) = match step {
+        let offscreen_format = step.validate_target(textures, image)?;
+        let entries = self.layout(step, textures, offscreen_format)?;
+        let (source, vertex, fragment, blend) = match step {
             EffectStep::Compute { shader, entry, .. } => {
-                anyhow::ensure!(
-                    !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept),
-                    "a compute step can't write the frame or keep an image"
-                );
                 let source = ShaderSource::Static(*shader);
                 let key = PipelineKey::Compute((source.key(), entry, entries));
                 return Ok(WantedPipeline { source, key });
@@ -575,22 +551,19 @@ impl Effects {
                 vertex,
                 fragment,
                 blend,
-                area,
                 ..
-            } => (ShaderSource::Static(*shader), vertex, fragment, blend, area),
+            } => (ShaderSource::Static(*shader), vertex, fragment, blend),
             EffectStep::Program {
                 program,
                 vertex,
                 fragment,
                 blend,
-                area,
                 ..
             } => (
                 ShaderSource::Program(program.clone()),
                 vertex,
                 fragment,
                 blend,
-                area,
             ),
         };
         let target_format = if let Some(format) = offscreen_format {
@@ -600,7 +573,6 @@ impl Effects {
             );
             texture_format(format)
         } else {
-            anyhow::ensure!(area.is_some(), "a draw to the frame needs an area");
             frame_format
         };
         let key = PipelineKey::Draw((
@@ -636,6 +608,7 @@ impl Effects {
                 };
                 image.texture.validate(limit)?;
                 if let EffectContents::Steps { textures, steps } = &image.contents {
+                    EffectImage::validate_steps(steps)?;
                     let image = Some(image.texture);
                     self.collect_wanted(device, frame_format, textures, image, steps, wanted)?;
                 }
@@ -705,21 +678,15 @@ impl Effects {
         frame_format: wgpu::TextureFormat,
         image: &Rc<EffectImage>,
     ) -> Result<()> {
-        let key = Rc::as_ptr(image);
-        if self.images.contains_key(&key) {
+        if self.images.contains(image) {
             return Ok(());
         }
         let description = image.texture;
         description.validate(device.limits().max_texture_dimension_2d)?;
         let texture = match &image.contents {
             EffectContents::Pixels(pixels) => {
-                let [width, height] = description.size;
-                let bytes_per_row = width * description.format.bytes_per_texel();
-                anyhow::ensure!(
-                    pixels.len() == bytes_per_row as usize * height as usize,
-                    "an effect image has {} bytes, but its size is {width}x{height}",
-                    pixels.len()
-                );
+                let bytes_per_row = description.validate_pixels(pixels)?;
+                let [_, height] = description.size;
                 let description = EffectTexture {
                     mip_levels: 1,
                     ..description
@@ -750,11 +717,7 @@ impl Effects {
                 new_texture(device, &description, usage)
             }
             EffectContents::Steps { textures, steps } => {
-                anyhow::ensure!(
-                    steps.iter().all(|step| !step.reads_frame()
-                        && !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept)),
-                    "an effect image can't use the frame"
-                );
+                EffectImage::validate_steps(steps)?;
                 let pipelines = self.prepare(
                     device,
                     queue,
@@ -795,13 +758,7 @@ impl Effects {
                 texture
             }
         };
-        self.images.insert(
-            key,
-            CachedImage {
-                owner: Rc::downgrade(image),
-                texture,
-            },
-        );
+        self.images.insert(image, texture);
         Ok(())
     }
 
@@ -811,15 +768,9 @@ impl Effects {
         &self,
         step: &EffectStep,
         textures: &[EffectTexture],
-        image: Option<EffectTexture>,
+        target_format: Option<EffectFormat>,
     ) -> Result<Vec<wgpu::BindGroupLayoutEntry>> {
         let compute = matches!(step, EffectStep::Compute { .. });
-        let format_of = |index: usize| -> Result<EffectFormat> {
-            Ok(textures
-                .get(index)
-                .context("no such effect texture")?
-                .format)
-        };
         let sampled = |format: EffectFormat| wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float {
                 filterable: format != EffectFormat::R32Float,
@@ -841,11 +792,11 @@ impl Effects {
                     EffectBinding::Frame | EffectBinding::FramePixel => {
                         sampled(EffectFormat::Rgba8Unorm)
                     }
-                    EffectBinding::Texture(index) => sampled(format_of(*index)?),
+                    EffectBinding::Texture(index) => {
+                        sampled(EffectTexture::level_format(textures, *index, 0)?)
+                    }
                     EffectBinding::TextureMip(index, mip) => {
-                        let description = textures.get(*index).context("no such effect texture")?;
-                        anyhow::ensure!(*mip < description.mip_levels, "no such mip level");
-                        sampled(description.format)
+                        sampled(EffectTexture::level_format(textures, *index, *mip)?)
                     }
                     EffectBinding::Image(image) => sampled(image.texture.format),
                     EffectBinding::LinearSampler => {
@@ -857,17 +808,8 @@ impl Effects {
                     }
                     EffectBinding::Target => {
                         anyhow::ensure!(compute, "only compute steps can write a storage texture");
-                        let format = match step.target() {
-                            EffectTarget::Texture { index, .. } => format_of(index)?,
-                            EffectTarget::Image => image.context("no image to write")?.format,
-                            EffectTarget::Frame | EffectTarget::Kept => {
-                                anyhow::bail!("only a compute step's target is a storage texture")
-                            }
-                        };
-                        anyhow::ensure!(
-                            format != EffectFormat::R8Unorm,
-                            "an R8Unorm texture can't be written by a step"
-                        );
+                        let format = target_format
+                            .context("only a compute step's target is a storage texture")?;
                         wgpu::BindingType::StorageTexture {
                             access: wgpu::StorageTextureAccess::WriteOnly,
                             format: texture_format(format),
@@ -971,39 +913,20 @@ impl Effects {
         step: &EffectStep,
         sources: &Sources<'_>,
     ) -> Result<()> {
-        let (EffectStep::Draw { target, area, .. } | EffectStep::Program { target, area, .. }) =
-            step
-        else {
+        let (EffectStep::Draw { area, .. } | EffectStep::Program { area, .. }) = step else {
             anyhow::bail!("not a draw");
         };
-        let kept = step
-            .kept_image()
-            .and_then(|image| self.images.get(&Rc::as_ptr(image)))
-            .map(|image| image.texture.clone());
-        let (texture, mip) = match target {
-            EffectTarget::Kept => (kept.as_ref().context("no kept image to draw to")?, 0),
-            EffectTarget::Texture { index, mip } => (
-                sources
-                    .textures
-                    .get(*index)
-                    .context("no such effect texture")?,
-                *mip,
-            ),
-            EffectTarget::Image => (sources.image.context("no image to draw to")?, 0),
-            EffectTarget::Frame => anyhow::bail!("not an offscreen draw"),
-        };
-        let view = self.view(texture, Some(mip));
+        let (texture, mip) =
+            self.images
+                .offscreen_target(step, sources.textures, sources.image, |t| t)?;
+        let texture = texture.clone();
+        let view = self.view(&texture, Some(mip));
         let load = match area {
             Some(_) => wgpu::LoadOp::Load,
             None => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
         };
         let mut pass = effect_render_pass(encoder, &view, load);
-        let width = (texture.width() >> mip).max(1);
-        let height = (texture.height() >> mip).max(1);
-        let scissor = match area {
-            Some(area) => effect_scissor(*area, None, width, height),
-            None => Some([0, 0, width, height]),
-        };
+        let (_, scissor) = effect_target_scissor(*area, [texture.width(), texture.height()], mip);
         match scissor {
             Some(scissor) => self.encode_draw(device, &mut pass, step, scissor, sources),
             None => Ok(()),
@@ -1215,23 +1138,16 @@ impl Effects {
             EffectBinding::Image(image) => {
                 let texture = self
                     .images
-                    .get(&Rc::as_ptr(image))
+                    .get(image)
                     .context("effect image wasn't prepared")?
-                    .texture
                     .clone();
                 Resource::Texture(self.view(&texture, None))
             }
-            EffectBinding::Target => match target {
-                EffectTarget::Texture { index, mip } => {
-                    Resource::Texture(self.view(texture(index)?, Some(mip)))
-                }
-                EffectTarget::Image => Resource::Texture(
-                    self.view(sources.image.context("no image to write")?, Some(0)),
-                ),
-                EffectTarget::Frame | EffectTarget::Kept => {
-                    anyhow::bail!("only a compute step's target is a storage texture")
-                }
-            },
+            EffectBinding::Target => {
+                let (texture, mip) =
+                    effect_compute_target(target, sources.textures, sources.image)?;
+                Resource::Texture(self.view(texture, Some(mip)))
+            }
             EffectBinding::LinearSampler => Resource::Sampler(
                 self.sampler
                     .get_or_insert_with(|| {
@@ -2003,8 +1919,8 @@ mod tests {
         );
         assert!(renderer.check_gpu_errors().is_err());
         renderer.render_scene_to_image(&scene, size())?;
-        for image in renderer.core.effects.images.values_mut() {
-            image.texture = failed.clone();
+        for texture in renderer.core.effects.images.values_mut() {
+            *texture = failed.clone();
         }
 
         assert!(renderer.render_scene_to_image(&scene, size()).is_err());

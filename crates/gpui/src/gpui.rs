@@ -218,8 +218,9 @@ pub use effect::{
 };
 #[doc(hidden)]
 pub use effect::{
-    CROWDED_EFFECT_POOL_BYTES, EFFECT_POOL_BYTES, EffectPoolKey, EffectPoolScope,
-    EffectTexturePool, PooledEffectTexture, effect_groups,
+    CROWDED_EFFECT_POOL_BYTES, EFFECT_POOL_BYTES, EffectImageCache, EffectPoolKey, EffectPoolScope,
+    EffectTexturePool, PooledEffectTexture, effect_compute_target, effect_groups,
+    effect_target_scissor,
 };
 pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,

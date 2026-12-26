@@ -1,6 +1,16 @@
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    rc::{Rc, Weak},
+};
 
-use super::{EffectStep, EffectTexture, effect_texture_aliases};
+use anyhow::Context as _;
+use gpui_util::collections::FxHashMap;
+
+use crate::{Bounds, ScaledPixels};
+
+use super::{
+    EffectImage, EffectStep, EffectTarget, EffectTexture, effect_scissor, effect_texture_aliases,
+};
 
 /// Unused textures are dropped while the pool takes more than this.
 #[doc(hidden)]
@@ -295,4 +305,131 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
         }
         Ok(textures)
     }
+}
+
+struct CachedEffectImage<T> {
+    owner: Weak<EffectImage>,
+    value: T,
+}
+
+/// Caches per-renderer resources for caller-owned [`EffectImage`]s by identity, dropping entries
+/// once no strong reference remains.
+#[doc(hidden)]
+pub struct EffectImageCache<T> {
+    entries: FxHashMap<*const EffectImage, CachedEffectImage<T>>,
+}
+
+impl<T> Default for EffectImageCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: FxHashMap::default(),
+        }
+    }
+}
+
+impl<T> EffectImageCache<T> {
+    pub fn get(&self, image: &Rc<EffectImage>) -> Option<&T> {
+        self.entries
+            .get(&Rc::as_ptr(image))
+            .map(|entry| &entry.value)
+    }
+
+    pub fn contains(&self, image: &Rc<EffectImage>) -> bool {
+        self.entries.contains_key(&Rc::as_ptr(image))
+    }
+
+    pub fn insert(&mut self, image: &Rc<EffectImage>, value: T) {
+        self.entries.insert(
+            Rc::as_ptr(image),
+            CachedEffectImage {
+                owner: Rc::downgrade(image),
+                value,
+            },
+        );
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.entries.values_mut().map(|entry| &mut entry.value)
+    }
+
+    /// Drops entries whose [`EffectImage`] has no remaining strong references.
+    pub fn prune(&mut self) -> bool {
+        self.retain(|_| true)
+    }
+
+    /// Drops dead entries and any entry for which `keep` returns `false`, returning whether any
+    /// entry was removed.
+    pub fn retain(&mut self, mut keep: impl FnMut(&mut T) -> bool) -> bool {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, entry| keep(&mut entry.value) && entry.owner.strong_count() > 0);
+        self.entries.len() != before
+    }
+
+    /// Resolves an offscreen draw target to its texture and mip level.
+    pub fn offscreen_target<'a, U>(
+        &'a self,
+        step: &EffectStep,
+        textures: &'a [U],
+        image: Option<&'a U>,
+        texture: impl FnOnce(&'a T) -> &'a U,
+    ) -> anyhow::Result<(&'a U, u32)> {
+        match step.target() {
+            EffectTarget::Kept => {
+                let image = step.kept_image().context("no kept image to draw to")?;
+                let cached = self.get(image).context("no kept image to draw to")?;
+                Ok((texture(cached), 0))
+            }
+            EffectTarget::Texture { index, mip } => {
+                Ok((textures.get(index).context("no such effect texture")?, mip))
+            }
+            EffectTarget::Image => Ok((image.context("no image to draw to")?, 0)),
+            EffectTarget::Frame => anyhow::bail!("not an offscreen draw"),
+        }
+    }
+}
+
+/// Resolves a compute step's storage target to its texture and mip level.
+#[doc(hidden)]
+pub fn effect_compute_target<'a, T>(
+    target: EffectTarget,
+    textures: &'a [T],
+    image: Option<&'a T>,
+) -> anyhow::Result<(&'a T, u32)> {
+    match target {
+        EffectTarget::Texture { index, mip } => {
+            Ok((textures.get(index).context("no such effect texture")?, mip))
+        }
+        EffectTarget::Image => Ok((image.context("no image to write")?, 0)),
+        EffectTarget::Frame | EffectTarget::Kept => {
+            anyhow::bail!("only a compute step's target is a storage texture")
+        }
+    }
+}
+
+/// Returns the mip dimensions and scissor rectangle for an offscreen effect draw target.
+#[doc(hidden)]
+pub fn effect_target_scissor(
+    area: Option<Bounds<ScaledPixels>>,
+    size: [u32; 2],
+    mip: u32,
+) -> ([u32; 2], Option<[u32; 4]>) {
+    let mip_size = size.map(|side| (side >> mip).max(1));
+    let scissor = match area {
+        Some(area) => effect_scissor(area, None, mip_size[0], mip_size[1]),
+        None => Some([0, 0, mip_size[0], mip_size[1]]),
+    };
+    (mip_size, scissor)
 }

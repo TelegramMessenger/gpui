@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    rc::{Rc, Weak},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -13,9 +13,9 @@ use std::{
 use anyhow::{Context, Result};
 use gpui::{
     BackdropEffect, Bounds, DamageRegion, EffectBinding, EffectBlend, EffectContents,
-    EffectEntryPoints, EffectFormat, EffectImage, EffectShader, EffectStep, EffectTarget,
-    EffectTexture, EffectTexturePool, PaintCustom, PlacedEffect, ScaledPixels, Scene,
-    effect_scissor,
+    EffectEntryPoints, EffectFormat, EffectImage, EffectImageCache, EffectShader, EffectStep,
+    EffectTarget, EffectTexture, EffectTexturePool, PaintCustom, PlacedEffect, ScaledPixels, Scene,
+    effect_compute_target, effect_scissor, effect_target_scissor,
 };
 use windows::Win32::Graphics::{
     Direct3D::{
@@ -66,7 +66,7 @@ pub(super) struct Effects {
     fixed: Option<FixedState>,
     snapshot: Option<Rc<Texture>>,
     pool: EffectTexturePool<EffectTexture, Rc<Texture>>,
-    images: HashMap<*const EffectImage, CachedImage>,
+    images: EffectImageCache<Rc<Texture>>,
     buffers: Vec<PooledBuffer>,
 }
 
@@ -96,11 +96,6 @@ struct MipViews {
     source: Option<ID3D11ShaderResourceView>,
     storage: Option<ID3D11UnorderedAccessView>,
     target: Option<ID3D11RenderTargetView>,
-}
-
-struct CachedImage {
-    owner: Weak<EffectImage>,
-    texture: Rc<Texture>,
 }
 
 /// A buffer that gets new contents for every step that uses it.
@@ -189,7 +184,7 @@ impl Effects {
             fixed: None,
             snapshot: None,
             pool: EffectTexturePool::default(),
-            images: HashMap::new(),
+            images: EffectImageCache::default(),
             buffers: Vec::new(),
         }
     }
@@ -372,8 +367,7 @@ impl Effects {
         for pooled in &mut self.buffers {
             pooled.in_use = false;
         }
-        self.images
-            .retain(|_, image| image.owner.strong_count() > 0);
+        self.images.prune();
         if !has_effects {
             self.snapshot = None;
             self.pool.trim_unprotected();
@@ -400,18 +394,14 @@ impl Effects {
                 let EffectBinding::Image(image) = binding else {
                     continue;
                 };
-                if self.images.contains_key(&Rc::as_ptr(image)) {
+                if self.images.contains(image) {
                     continue;
                 }
                 image
                     .texture
                     .validate(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)?;
                 if let EffectContents::Steps { textures, steps } = &image.contents {
-                    anyhow::ensure!(
-                        steps.iter().all(|step| !step.reads_frame()
-                            && !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept)),
-                        "an effect image can't use the frame"
-                    );
+                    EffectImage::validate_steps(steps)?;
                     ready &= self.prepare(device, textures, steps, Some(image.texture))?;
                 }
             }
@@ -593,20 +583,13 @@ impl Effects {
         context: &ID3D11DeviceContext,
         image: &Rc<EffectImage>,
     ) -> Result<()> {
-        let key = Rc::as_ptr(image);
-        if self.images.contains_key(&key) {
+        if self.images.contains(image) {
             return Ok(());
         }
         let description = image.texture;
         let texture = match &image.contents {
             EffectContents::Pixels(pixels) => {
-                let [width, height] = description.size;
-                let bytes_per_row = width * description.format.bytes_per_texel();
-                anyhow::ensure!(
-                    pixels.len() == bytes_per_row as usize * height as usize,
-                    "an effect image has {} bytes, but its size is {width}x{height}",
-                    pixels.len()
-                );
+                let bytes_per_row = description.validate_pixels(pixels)?;
                 Rc::new(Texture::new(
                     device,
                     EffectTexture {
@@ -657,13 +640,7 @@ impl Effects {
                 texture
             }
         };
-        self.images.insert(
-            key,
-            CachedImage {
-                owner: Rc::downgrade(image),
-                texture,
-            },
-        );
+        self.images.insert(image, texture);
         Ok(())
     }
 
@@ -729,37 +706,21 @@ impl Effects {
         step: &EffectStep,
         sources: &Sources<'_>,
     ) -> Result<()> {
-        let EffectStep::Draw { target, area, .. } = step else {
+        let EffectStep::Draw { area, .. } = step else {
             anyhow::bail!("not a draw");
         };
-        let (texture, mip) = match *target {
-            EffectTarget::Kept => {
-                let image = step.kept_image().context("no kept image to draw to")?;
-                let image = self.images.get(&Rc::as_ptr(image));
-                (
-                    image.context("no kept image to draw to")?.texture.clone(),
-                    0,
-                )
-            }
-            EffectTarget::Texture { index, mip } => {
-                let texture = sources.textures.get(index);
-                (texture.context("no such effect texture")?.clone(), mip)
-            }
-            EffectTarget::Image => (sources.image.context("no image to draw to")?.clone(), 0),
-            EffectTarget::Frame => anyhow::bail!("not an offscreen draw"),
-        };
-        let size = texture.description.size.map(|side| (side >> mip).max(1));
+        let (texture, mip) =
+            self.images
+                .offscreen_target(step, sources.textures, sources.image, |t| t)?;
+        let texture = texture.clone();
+        let (size, scissor) = effect_target_scissor(*area, texture.description.size, mip);
         let view = &texture.mip(mip)?.target;
-        let whole = match area {
-            Some(area) => effect_scissor(*area, None, size[0], size[1]),
-            None => {
-                let view = view.as_ref().context("can't draw to this format")?;
-                // SAFETY: the view belongs to this device.
-                unsafe { context.ClearRenderTargetView(view, &[0.0; 4]) };
-                Some([0, 0, size[0], size[1]])
-            }
-        };
-        match whole {
+        if area.is_none() {
+            let view = view.as_ref().context("can't draw to this format")?;
+            // SAFETY: the view belongs to this device.
+            unsafe { context.ClearRenderTargetView(view, &[0.0; 4]) };
+        }
+        match scissor {
             Some(scissor) => self.draw(
                 device,
                 context,
@@ -893,18 +854,16 @@ impl Effects {
                 Resource::Texture(texture(*index)?.mip(*mip)?.source.clone())
             }
             EffectBinding::Image(image) => {
-                let image = self.images.get(&Rc::as_ptr(image));
-                let image = image.context("effect image wasn't prepared")?;
-                Resource::Texture(image.texture.whole.clone())
+                let texture = self
+                    .images
+                    .get(image)
+                    .context("effect image wasn't prepared")?;
+                Resource::Texture(texture.whole.clone())
             }
             EffectBinding::Target => {
-                let mip = match target {
-                    EffectTarget::Texture { index, mip } => texture(index)?.mip(mip)?,
-                    EffectTarget::Image => sources.image.context("no image to write")?.mip(0)?,
-                    EffectTarget::Frame | EffectTarget::Kept => {
-                        anyhow::bail!("only a compute step's target is a storage texture")
-                    }
-                };
+                let (texture, mip) =
+                    effect_compute_target(target, sources.textures, sources.image)?;
+                let mip = texture.mip(mip)?;
                 anyhow::ensure!(mip.storage.is_some(), "a step can't write this format");
                 Resource::Target(mip.storage.clone())
             }
@@ -1231,16 +1190,13 @@ fn check_step(
     textures: &[EffectTexture],
     image: Option<EffectTexture>,
 ) -> Result<()> {
-    let level = |index: usize, mip: u32| {
-        let texture = textures.get(index).context("no such effect texture")?;
-        anyhow::ensure!(mip < texture.mip_levels, "no such mip level");
-        anyhow::Ok(texture.format)
-    };
     for (slot, binding) in step.resources().iter().enumerate() {
         let slot = slot as u32;
         match binding {
-            EffectBinding::Texture(index) => _ = level(*index, 0)?,
-            EffectBinding::TextureMip(index, mip) => _ = level(*index, *mip)?,
+            EffectBinding::Texture(index) => _ = EffectTexture::level_format(textures, *index, 0)?,
+            EffectBinding::TextureMip(index, mip) => {
+                _ = EffectTexture::level_format(textures, *index, *mip)?
+            }
             EffectBinding::LinearSampler => {
                 anyhow::ensure!(slot < MAX_SAMPLERS, "a sampler can't be bound at {slot}");
             }
@@ -1265,33 +1221,9 @@ fn check_step(
             EffectBinding::Frame | EffectBinding::FramePixel | EffectBinding::Image(_) => {}
         }
     }
-    let format = match step.target() {
-        EffectTarget::Frame => None,
-        EffectTarget::Texture { index, mip } => Some(level(index, mip)?),
-        EffectTarget::Image => {
-            let image = image.context("no image to write")?;
-            anyhow::ensure!(
-                image.mip_levels == 1,
-                "steps can only write an effect image with one mip level"
-            );
-            Some(image.format)
-        }
-        EffectTarget::Kept => {
-            let image = step.kept_image();
-            let image = image.context("a kept draw's last binding is a kept image")?;
-            anyhow::ensure!(
-                image.texture.mip_levels == 1,
-                "a kept image has one mip level"
-            );
-            Some(image.texture.format)
-        }
-    };
+    let format = step.validate_target(textures, image)?;
     let usage = match step {
         EffectStep::Compute { workgroups, .. } => {
-            anyhow::ensure!(
-                !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept),
-                "a compute step can't write the frame or keep an image"
-            );
             anyhow::ensure!(
                 workgroups
                     .iter()
@@ -1300,13 +1232,7 @@ fn check_step(
             );
             D3D11_BIND_UNORDERED_ACCESS
         }
-        EffectStep::Draw { area, .. } | EffectStep::Program { area, .. } => {
-            anyhow::ensure!(
-                area.is_some() || format.is_some(),
-                "a draw to the frame needs an area"
-            );
-            D3D11_BIND_RENDER_TARGET
-        }
+        EffectStep::Draw { .. } | EffectStep::Program { .. } => D3D11_BIND_RENDER_TARGET,
     };
     if let Some(format) = format {
         anyhow::ensure!(

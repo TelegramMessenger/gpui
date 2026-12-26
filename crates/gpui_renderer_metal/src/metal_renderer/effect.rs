@@ -4,8 +4,9 @@
 use super::*;
 use gpui::{
     BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
-    EffectPoolKey, EffectShader, EffectStep, EffectTarget, EffectTexture, EffectTexturePool,
-    PlacedEffect, effect_groups, effect_scissor, effect_steps_read_frame_before_write,
+    EffectImageCache, EffectPoolKey, EffectShader, EffectStep, EffectTarget, EffectTexture,
+    EffectTexturePool, PlacedEffect, effect_compute_target, effect_groups, effect_scissor,
+    effect_steps_read_frame_before_write, effect_target_scissor,
 };
 use naga::back::msl;
 use objc2_metal::{
@@ -15,11 +16,7 @@ use objc2_metal::{
     MTLSamplerMipFilter, MTLSamplerState, MTLScissorRect, MTLSize, MTLTextureSwizzle,
     MTLTextureType,
 };
-use std::{
-    any::Any,
-    collections::HashMap,
-    rc::{Rc, Weak},
-};
+use std::{any::Any, collections::HashMap, rc::Rc};
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -51,7 +48,7 @@ pub(super) struct Effects {
     sampler: Option<Retained<ProtocolObject<dyn MTLSamplerState>>>,
     /// Intermediate textures and copies of frames, shared by all effects.
     pool: EffectTexturePool<PoolKey, Texture>,
-    images: HashMap<*const EffectImage, CachedImage>,
+    images: EffectImageCache<CachedImage>,
     /// Everything the current run binds, for command buffers that don't retain their resources. `None` when the
     /// command buffers are known to retain them.
     used: Option<Vec<Box<dyn Any>>>,
@@ -102,7 +99,6 @@ impl EffectPoolKey for PoolKey {
 }
 
 struct CachedImage {
-    owner: Weak<EffectImage>,
     texture: Texture,
     /// The command buffer that writes the image, until it is known to have completed.
     written_by: Option<Retained<CommandBuffer>>,
@@ -328,7 +324,7 @@ impl Effects {
     }
 
     fn release_dead_images(&mut self) {
-        self.images.retain(|_, image| {
+        self.images.retain(|image| {
             if image
                 .written_by
                 .as_ref()
@@ -336,7 +332,7 @@ impl Effects {
             {
                 image.written_by = None;
             }
-            image.owner.strong_count() > 0
+            true
         });
     }
 
@@ -503,9 +499,9 @@ impl Effects {
         frame: &ProtocolObject<dyn MTLTexture>,
         textures: &[EffectTexture],
         steps: &[EffectStep],
-        image_format: Option<EffectFormat>,
+        image: Option<EffectTexture>,
     ) -> Result<()> {
-        validate(textures, steps, image_format)?;
+        validate(textures, steps, image)?;
         if self.sampler.is_none() {
             let descriptor = MTLSamplerDescriptor::new();
             descriptor.setMinFilter(MTLSamplerMinMagFilter::Linear);
@@ -563,10 +559,9 @@ impl Effects {
         frame: &ProtocolObject<dyn MTLTexture>,
         image: &Rc<EffectImage>,
     ) -> Result<()> {
-        let key = Rc::as_ptr(image);
         if self
             .images
-            .get(&key)
+            .get(image)
             .is_some_and(|cached| cached.readable_in(command_buffer))
         {
             return Ok(());
@@ -577,13 +572,8 @@ impl Effects {
             matches!(image.contents, EffectContents::Steps { .. }).then(|| command_buffer.retain());
         let texture = match &image.contents {
             EffectContents::Pixels(pixels) => {
+                let bytes_per_row = description.validate_pixels(pixels)? as usize;
                 let [width, height] = description.size;
-                let bytes_per_row = width as usize * description.format.bytes_per_texel() as usize;
-                anyhow::ensure!(
-                    width > 0 && pixels.len() == bytes_per_row * height as usize,
-                    "an effect image has {} bytes, but its size is {width}x{height}",
-                    pixels.len()
-                );
                 let storage = if device.supportsFamily(MTLGPUFamily::Apple1) {
                     MTLStorageMode::Shared
                 } else {
@@ -624,25 +614,14 @@ impl Effects {
                 new_effect_texture(device, description)?
             }
             EffectContents::Steps { textures, steps } => {
-                anyhow::ensure!(
-                    steps.iter().all(|step| !step.reads_frame()
-                        && !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept)),
-                    "an effect image can't use the frame"
-                );
-                anyhow::ensure!(
-                    steps.iter().all(|step| !matches!(
-                        step.target(),
-                        EffectTarget::Image if description.mip_levels != 1
-                    )),
-                    "steps can only write an effect image with one mip level"
-                );
+                EffectImage::validate_steps(steps)?;
                 self.prepare_steps(
                     device,
                     command_buffer,
                     frame,
                     textures,
                     steps,
-                    Some(description.format),
+                    Some(*description),
                 )?;
                 let texture = new_effect_texture(device, description)?;
                 let scope = self.pool.push_scope();
@@ -657,9 +636,8 @@ impl Effects {
             }
         };
         self.images.insert(
-            key,
+            image,
             CachedImage {
-                owner: Rc::downgrade(image),
                 texture,
                 written_by,
             },
@@ -813,31 +791,19 @@ impl Effects {
         textures: &[Texture],
         image: Option<&Texture>,
     ) -> Result<()> {
-        let EffectStep::Draw { target, area, .. } = step else {
+        let EffectStep::Draw { area, .. } = step else {
             anyhow::bail!("not a draw");
         };
-        let kept = step
-            .kept_image()
-            .and_then(|image| self.images.get(&Rc::as_ptr(image)))
-            .map(|image| image.texture.clone());
-        let (texture, mip) = match target {
-            EffectTarget::Texture { index, mip } => (
-                textures.get(*index).context("no such effect texture")?,
-                *mip,
-            ),
-            EffectTarget::Kept => (kept.as_ref().context("no kept image to draw to")?, 0),
-            EffectTarget::Image => (image.context("no image to draw to")?, 0),
-            EffectTarget::Frame => anyhow::bail!("not an offscreen draw"),
-        };
-        let encoder = effect_render_encoder(command_buffer, texture, mip, area.is_none())?;
-        let size = [
-            (texture.width() >> mip).max(1) as u32,
-            (texture.height() >> mip).max(1) as u32,
-        ];
-        let scissor = match area {
-            Some(area) => effect_scissor(*area, None, size[0], size[1]),
-            None => Some([0, 0, size[0], size[1]]),
-        };
+        let (texture, mip) = self
+            .images
+            .offscreen_target(step, textures, image, |cached| &cached.texture)?;
+        let texture = texture.clone();
+        let encoder = effect_render_encoder(command_buffer, &texture, mip, area.is_none())?;
+        let (_, scissor) = effect_target_scissor(
+            *area,
+            [texture.width() as u32, texture.height() as u32],
+            mip,
+        );
         let result = match scissor {
             Some(scissor) => self.encode_draw(
                 device,
@@ -847,7 +813,7 @@ impl Effects {
                 scissor,
                 snapshot,
                 textures,
-                Some(texture),
+                Some(&texture),
             ),
             None => Ok(()),
         };
@@ -1002,22 +968,15 @@ impl Effects {
             }
             EffectBinding::Image(image) => Resource::Texture(
                 self.images
-                    .get(&Rc::as_ptr(image))
+                    .get(image)
                     .context("effect image wasn't prepared")?
                     .texture
                     .clone(),
             ),
-            EffectBinding::Target => match target {
-                EffectTarget::Texture { index, mip } => {
-                    Resource::Texture(mip_view(texture(index)?, mip)?)
-                }
-                EffectTarget::Image => {
-                    Resource::Texture(image.context("no image to draw to")?.clone())
-                }
-                EffectTarget::Frame | EffectTarget::Kept => {
-                    anyhow::bail!("only a compute step's target is a storage texture")
-                }
-            },
+            EffectBinding::Target => {
+                let (texture, mip) = effect_compute_target(target, textures, image)?;
+                Resource::Texture(mip_view(texture, mip)?)
+            }
             EffectBinding::LinearSampler => {
                 Resource::Sampler(self.sampler.clone().context("creating effect sampler")?)
             }
@@ -1298,16 +1257,11 @@ fn copy_stale_areas(
 fn validate(
     textures: &[EffectTexture],
     steps: &[EffectStep],
-    image_format: Option<EffectFormat>,
+    image: Option<EffectTexture>,
 ) -> Result<()> {
     for texture in textures {
         texture.validate(MAX_SIZE)?;
     }
-    let level = |index: usize, mip: u32| {
-        let texture = textures.get(index).context("no such effect texture")?;
-        anyhow::ensure!(mip < texture.mip_levels, "no such mip level");
-        anyhow::Ok(texture.format)
-    };
     for step in steps {
         let bindings = step.bindings();
         anyhow::ensure!(bindings.len() <= MAX_BINDINGS, "too many bindings");
@@ -1318,10 +1272,10 @@ fn validate(
             );
             match binding {
                 EffectBinding::Texture(index) => {
-                    level(*index, 0)?;
+                    EffectTexture::level_format(textures, *index, 0)?;
                 }
                 EffectBinding::TextureMip(index, mip) => {
-                    level(*index, *mip)?;
+                    EffectTexture::level_format(textures, *index, *mip)?;
                 }
                 EffectBinding::Uniform(values) | EffectBinding::Storage(values) => {
                     anyhow::ensure!(!values.is_empty(), "an empty buffer can't be bound")
@@ -1333,43 +1287,12 @@ fn validate(
                 | EffectBinding::Target => {}
             }
         }
-        let format = match step.target() {
-            EffectTarget::Texture { index, mip } => Some(level(index, mip)?),
-            EffectTarget::Image => {
-                Some(image_format.context("only an effect image's steps can write an image")?)
-            }
-            EffectTarget::Kept => {
-                let image = step
-                    .kept_image()
-                    .context("a kept draw's last binding is a kept image")?;
-                Some(image.texture.format)
-            }
-            EffectTarget::Frame => None,
-        };
-        anyhow::ensure!(
-            format != Some(EffectFormat::R8Unorm),
-            "an R8Unorm texture can't be written by a step"
-        );
+        step.validate_target(textures, image)?;
         match step {
-            EffectStep::Compute {
-                target, workgroups, ..
-            } => {
-                anyhow::ensure!(
-                    !matches!(target, EffectTarget::Frame | EffectTarget::Kept),
-                    "a compute step can't write the frame or keep an image"
-                );
+            EffectStep::Compute { workgroups, .. } => {
                 anyhow::ensure!(!workgroups.contains(&0), "a compute step needs workgroups");
             }
-            EffectStep::Draw {
-                target,
-                area,
-                vertices,
-                ..
-            } => {
-                anyhow::ensure!(
-                    *target != EffectTarget::Frame || area.is_some(),
-                    "a draw to the frame needs an area"
-                );
+            EffectStep::Draw { vertices, .. } => {
                 anyhow::ensure!(!vertices.is_empty(), "a draw needs vertices");
             }
             EffectStep::Program { .. } => {
