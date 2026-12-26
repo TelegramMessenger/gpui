@@ -212,12 +212,24 @@ mod tests {
         renderer.drop_spare_texture_space();
         assert_eq!(textures(&renderer), size(1000, 300));
 
+        let set_device_type = |renderer: &mut SurfaceRenderer, device_type| {
+            if let RendererState::Ready { core, .. } = &mut renderer.state {
+                core.adapter_info.device_type = device_type;
+            }
+        };
         // Software adapters copy a kept frame, which is as large as the surface.
+        set_device_type(&mut renderer, wgpu::DeviceType::Cpu);
         renderer.surface_config.usage |= wgpu::TextureUsages::COPY_DST;
         renderer.set_resizing(true);
         renderer.update_drawable_size(size(640, 480));
         assert_eq!(textures(&renderer), size(640, 480));
         assert_eq!(renderer.frame_crop(), None);
+
+        // A GPU that keeps its frame still draws the part that a drag shows the usual way.
+        set_device_type(&mut renderer, wgpu::DeviceType::IntegratedGpu);
+        renderer.update_drawable_size(size(600, 400));
+        assert_eq!(textures(&renderer), size(640, 480));
+        assert_eq!(renderer.frame_crop(), Some(size(600, 400)));
         Ok(())
     }
 

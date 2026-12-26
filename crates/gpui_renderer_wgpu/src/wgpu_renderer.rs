@@ -381,7 +381,7 @@ mod effect;
 mod group_targets;
 mod kept_frame;
 use group_targets::GroupTargetPool;
-use kept_frame::{KeptFrame, uncovered};
+use kept_frame::{KeptFrame, PresentRegions, uncovered};
 struct WgpuRendererCore {
     custom: custom::Cache,
     effects: effect::Effects,
@@ -1565,7 +1565,7 @@ impl SurfaceRenderer {
             .surface_config
             .usage
             .contains(wgpu::TextureUsages::COPY_DST);
-        if self.is_resizing && !keeps_frames {
+        if self.is_resizing && !(keeps_frames && self.draws_on_processor()) {
             let max = self.max_texture_size;
             let config = &self.surface_config;
             let width = window_surface::side_while_resizing(new_width, config.width, max);
@@ -1575,6 +1575,15 @@ impl SurfaceRenderer {
             }
         } else {
             self.configure_surface_size(new_width, new_height);
+        }
+    }
+
+    fn draws_on_processor(&self) -> bool {
+        match &self.state {
+            RendererState::Ready { core, .. } => {
+                core.adapter_info.device_type == wgpu::DeviceType::Cpu
+            }
+            _ => false,
         }
     }
 
@@ -1865,22 +1874,29 @@ impl SurfaceRenderer {
             .surface_config
             .usage
             .contains(wgpu::TextureUsages::COPY_DST);
-        let rendered = if keeps_frames {
+        let rendered = if keeps_frames && crop.is_none() {
             core.render_changes(scene, &frame.texture, &frame_view, clear_color)
         } else {
+            if crop.is_some() {
+                core.kept_frame = None;
+            }
             core.render_frame(scene, &frame.texture, &frame_view, size, clear_color, None)
+                .map(|()| PresentRegions::new())
         };
-        if let Err(error) = rendered {
-            log::error!("{error:#}");
-            return false;
-        }
+        let changed = match rendered {
+            Ok(changed) => changed,
+            Err(error) => {
+                log::error!("{error:#}");
+                return false;
+            }
+        };
 
         gpui::note_frame_presented(
             core.adapter_info.backend.to_str(),
             &self.surface_config.present_mode,
         );
         let presenting = gpui::enter_frame_stage(gpui::FrameStage::Present);
-        core.resources.queue.present(frame);
+        core.resources.queue.present_with_damage(frame, &changed);
         drop(presenting);
         #[cfg(not(target_family = "wasm"))]
         core.resources.pipelines.compile_rest(
@@ -4455,9 +4471,6 @@ trait FrameQueries {
     fn pass_ending(&mut self, pass: &mut wgpu::RenderPass<'_>);
 }
 
-/// Backdrop effects copy the frame, which not every surface allows. Without a GPU, a kept
-/// frame is updated and then copied to the surface. With one, finding the changes takes more
-/// processor time than it saves.
 fn surface_usage(
     capabilities: &wgpu::SurfaceCapabilities,
     device_type: wgpu::DeviceType,
@@ -4466,7 +4479,7 @@ fn surface_usage(
     if capabilities.usages.contains(wgpu::TextureUsages::COPY_SRC) {
         requested |= wgpu::TextureUsages::TEXTURE_BINDING;
     }
-    if device_type == wgpu::DeviceType::Cpu {
+    if device_type == wgpu::DeviceType::Cpu || cfg!(target_os = "linux") {
         requested |= wgpu::TextureUsages::COPY_DST;
     }
     wgpu::TextureUsages::RENDER_ATTACHMENT | (capabilities.usages & requested)
@@ -6016,6 +6029,29 @@ mod tests {
                 Usage::RENDER_ATTACHMENT | expected
             );
         }
+    }
+
+    #[test]
+    fn a_window_keeps_its_frame_when_the_surface_can_be_copied_to() {
+        use wgpu::TextureUsages as Usage;
+        let capabilities = |offered| wgpu::SurfaceCapabilities {
+            usages: Usage::RENDER_ATTACHMENT | offered,
+            ..Default::default()
+        };
+        let keeps = |offered, device_type| {
+            super::surface_usage(&capabilities(offered), device_type).contains(Usage::COPY_DST)
+        };
+        assert!(keeps(Usage::COPY_DST, wgpu::DeviceType::Cpu));
+        assert!(!keeps(Usage::empty(), wgpu::DeviceType::Cpu));
+        assert!(!keeps(Usage::empty(), wgpu::DeviceType::IntegratedGpu));
+        assert_eq!(
+            keeps(Usage::COPY_DST, wgpu::DeviceType::IntegratedGpu),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(
+            keeps(Usage::COPY_DST, wgpu::DeviceType::DiscreteGpu),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[cfg(not(target_family = "wasm"))]

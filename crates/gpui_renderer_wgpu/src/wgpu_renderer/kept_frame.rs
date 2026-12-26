@@ -51,7 +51,7 @@ impl WgpuRendererCore {
         target: &wgpu::Texture,
         target_view: &wgpu::TextureView,
         clear_color: wgpu::Color,
-    ) -> Result<()> {
+    ) -> Result<PresentRegions> {
         let extent = target.size();
         let size = Size {
             width: DevicePixels(extent.width as i32),
@@ -93,7 +93,8 @@ impl WgpuRendererCore {
             kept.is_some()
         };
         if !keep {
-            return self.render_frame(scene, target, target_view, size, clear_color, None);
+            self.render_frame(scene, target, target_view, size, clear_color, None)?;
+            return Ok(PresentRegions::new());
         }
         let (kept, regions) = match kept {
             Some(kept) => (kept, Some(regions)),
@@ -113,8 +114,37 @@ impl WgpuRendererCore {
             None,
         )?;
         self.kept_frame = Some(kept);
-        Ok(())
+        Ok(regions.map_or_else(PresentRegions::new, |regions| {
+            present_regions(&regions, extent)
+        }))
     }
+}
+
+pub(super) type PresentRegions = SmallVec<[wgpu::Rect<u32>; MAX_DAMAGE_REGIONS]>;
+
+fn present_regions(regions: &[Bounds<DevicePixels>], extent: wgpu::Extent3d) -> PresentRegions {
+    regions
+        .iter()
+        .filter_map(|region| {
+            let left = region.origin.x.0.max(0) as u32;
+            let top = region.origin.y.0.max(0) as u32;
+            let right = (region.origin.x.0.saturating_add(region.size.width.0).max(0) as u32)
+                .min(extent.width);
+            let bottom = (region
+                .origin
+                .y
+                .0
+                .saturating_add(region.size.height.0)
+                .max(0) as u32)
+                .min(extent.height);
+            (right > left && bottom > top).then(|| wgpu::Rect {
+                x: left,
+                y: top,
+                w: right - left,
+                h: bottom - top,
+            })
+        })
+        .collect()
 }
 
 /// Limits how finely [`uncovered`] cuts a region.
@@ -613,6 +643,100 @@ mod tests {
             assert_eq!(renderer.core.kept_frame.is_some(), kept);
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_regions_to_present_are_what_was_redrawn() -> Result<()> {
+        let mut renderer = renderer(64, 64)?;
+        let make_scene = |offset| {
+            scene([
+                quad(bounds(0.0, 0.0, 64.0, 64.0), gpui::white()),
+                quad(bounds(offset, 24.0, 8.0, 8.0), gpui::red()),
+            ])
+        };
+        let present =
+            |renderer: &mut WgpuHeadlessRenderer, scene: &Scene| -> Result<PresentRegions> {
+                let surface = renderer.render_target.as_ref().context("no surface")?;
+                let surface = surface.texture.clone();
+                let view = surface.create_view(&wgpu::TextureViewDescriptor::default());
+                renderer
+                    .core
+                    .render_changes(scene, &surface, &view, wgpu::Color::BLACK)
+            };
+        for _ in 0..3 {
+            assert!(present(&mut renderer, &make_scene(8.0))?.is_empty());
+        }
+        let regions = present(&mut renderer, &make_scene(40.0))?;
+        assert!(!regions.is_empty());
+        let covered = |x, y| {
+            regions
+                .iter()
+                .any(|r| (r.x..r.x + r.w).contains(&x) && (r.y..r.y + r.h).contains(&y))
+        };
+        assert!(covered(8, 24) && covered(40, 24) && covered(47, 31));
+        assert!(!covered(0, 0) && !covered(63, 63));
+        assert!(
+            regions
+                .iter()
+                .all(|r| r.w > 0 && r.h > 0 && r.x + r.w <= 64 && r.y + r.h <= 64)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn regions_to_present_stay_inside_the_surface() {
+        let extent = wgpu::Extent3d {
+            width: 100,
+            height: 50,
+            depth_or_array_layers: 1,
+        };
+        let region = |x, y, width, height| Bounds {
+            origin: point(DevicePixels(x), DevicePixels(y)),
+            size: size(DevicePixels(width), DevicePixels(height)),
+        };
+        let regions = present_regions(
+            &[
+                region(-5, -5, 10, 10),
+                region(90, 40, 30, 30),
+                region(10, 10, 0, 5),
+                region(200, 0, 5, 5),
+                region(20, 20, 4, 6),
+                region(i32::MAX, 0, i32::MAX, 5),
+                region(i32::MIN, 0, i32::MAX, 5),
+                region(10, 10, -5, -5),
+                region(0, 0, i32::MAX, i32::MAX),
+            ],
+            extent,
+        );
+        assert_eq!(
+            regions.into_vec(),
+            [
+                wgpu::Rect {
+                    x: 0,
+                    y: 0,
+                    w: 5,
+                    h: 5
+                },
+                wgpu::Rect {
+                    x: 90,
+                    y: 40,
+                    w: 10,
+                    h: 10
+                },
+                wgpu::Rect {
+                    x: 20,
+                    y: 20,
+                    w: 4,
+                    h: 6
+                },
+                wgpu::Rect {
+                    x: 0,
+                    y: 0,
+                    w: 100,
+                    h: 50
+                }
+            ]
+        );
     }
 
     #[test]
