@@ -32,7 +32,8 @@ use windows::{
         Graphics::Dwm::*,
         Graphics::Gdi::*,
         System::{
-            Com::*, Diagnostics::Debug::MessageBeep, LibraryLoader::*, Ole::*, SystemServices::*,
+            Com::*, Diagnostics::Debug::MessageBeep, LibraryLoader::*, Ole::*,
+            SystemInformation::GetTickCount, SystemServices::*,
         },
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -192,6 +193,9 @@ struct WindowsWindowState {
     key_was_offered: Cell<bool>,
     client_button_keys: Cell<Option<u16>>,
     blocked_file_drag: Cell<bool>,
+    /// The answer to the drag over the window: `DROPEFFECT_NONE` unless the source offers something for copying.
+    drop_effect: Rc<Cell<DROPEFFECT>>,
+    drag_entered_at: Cell<u32>,
     accepted_content: Cell<ExternalContentKinds>,
     last_reported_modifiers: Cell<Option<Modifiers>>,
     last_reported_capslock: Cell<Option<Capslock>>,
@@ -311,6 +315,8 @@ impl WindowsWindowState {
             key_was_offered: Cell::new(false),
             client_button_keys: Cell::new(None),
             blocked_file_drag: Cell::new(false),
+            drop_effect: Rc::new(Cell::new(DROPEFFECT_NONE)),
+            drag_entered_at: Cell::new(0),
             accepted_content: Cell::default(),
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
@@ -1969,7 +1975,6 @@ const LATE_FILES_INTERVAL: Duration = Duration::from_millis(100);
 #[implement(IDropTarget)]
 struct WindowsDragDropHandler(
     Rc<WindowsWindowInner>,
-    /// The answer to the drag over the window: `DROPEFFECT_NONE` unless the source offers something for copying.
     Rc<Cell<DROPEFFECT>>,
     /// What to read after a drop, unless the source offers files on disk.
     Cell<Option<Dropped>>,
@@ -1977,7 +1982,22 @@ struct WindowsDragDropHandler(
 
 impl WindowsDragDropHandler {
     fn new(window: Rc<WindowsWindowInner>) -> Self {
-        Self(window, Rc::new(Cell::new(DROPEFFECT_NONE)), Cell::default())
+        let effect = window.state.drop_effect.clone();
+        Self(window, effect, Cell::default())
+    }
+
+    fn leave(&self) {
+        if self.0.state.blocked_file_drag.get() {
+            return;
+        }
+        unsafe {
+            self.0.resources.drop_target_helper.DragLeave().log_err();
+        }
+        if self.1.replace(DROPEFFECT_NONE) == DROPEFFECT_NONE {
+            return;
+        }
+        let input = PlatformInput::FileDrop(FileDropEvent::Exited);
+        self.handle_drag_drop(input);
     }
 
     fn handle_drag_drop(&self, input: PlatformInput) {
@@ -1986,6 +2006,16 @@ impl WindowsDragDropHandler {
 
     fn enabled(&self) -> bool {
         is_enabled(&self.0)
+    }
+}
+
+impl WindowsWindowInner {
+    pub(super) fn end_abandoned_drag(self: &Rc<Self>) {
+        let message_time = unsafe { GetMessageTime() } as u32;
+        let since_drag_entered = message_time.wrapping_sub(self.state.drag_entered_at.get()) as i32;
+        if since_drag_entered >= 0 && self.state.drop_effect.get() != DROPEFFECT_NONE {
+            WindowsDragDropHandler::new(self.clone()).leave();
+        }
     }
 }
 
@@ -2016,6 +2046,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         self.0.state.blocked_file_drag.set(!self.enabled());
+        self.0.state.drag_entered_at.set(unsafe { GetTickCount() });
         if self.0.state.blocked_file_drag.get() {
             // SAFETY: OLE supplies a writable effect for this call.
             unsafe { *pdweffect = DROPEFFECT_NONE };
@@ -2134,18 +2165,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
-        if self.0.state.blocked_file_drag.get() {
-            return Ok(());
-        }
-        unsafe {
-            self.0.resources.drop_target_helper.DragLeave().log_err();
-        }
-        if self.1.replace(DROPEFFECT_NONE) == DROPEFFECT_NONE {
-            return Ok(());
-        }
-        let input = PlatformInput::FileDrop(FileDropEvent::Exited);
-        self.handle_drag_drop(input);
-
+        self.leave();
         Ok(())
     }
 
@@ -8928,6 +8948,109 @@ pub(crate) mod tests {
             Ok(effects)
         })??;
         assert_eq!(effects, [DROPEFFECT_NONE; 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mouse_move_ends_a_drag_whose_source_is_gone() -> anyhow::Result<()> {
+        use super::{
+            CF_HDROP, DROPEFFECT_COPY, DVASPECT_CONTENT, FORMATETC, IDataObject, IDropTarget,
+            MK_LBUTTON, POINTL, SHCreateDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+            WindowsDragDropHandler,
+        };
+        use gpui::{DispatchEventResult, FileDropEvent, PlatformInput};
+        use std::{cell::RefCell, rc::Rc};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            System::SystemInformation::GetTickCount,
+            UI::WindowsAndMessaging::{
+                DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_MOUSEMOVE,
+                WM_NCMOUSEMOVE,
+            },
+        };
+
+        let seen = with_custom_title_bar(|_, hwnd, _, platform| -> anyhow::Result<_> {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            inner.state.callbacks.input.set(Box::new({
+                let seen = seen.clone();
+                move |event| {
+                    seen.borrow_mut().push(match event {
+                        PlatformInput::FileDrop(FileDropEvent::Entered { .. }) => "entered",
+                        PlatformInput::FileDrop(FileDropEvent::Exited) => "exited",
+                        PlatformInput::MouseMove(_) => "moved",
+                        _ => return DispatchEventResult::default(),
+                    });
+                    DispatchEventResult::default()
+                }
+            }));
+            let target: IDropTarget = WindowsDragDropHandler::new(inner.clone()).into();
+            let paths = FileDragPaths::new([(PathBuf::from(r"C:\Temp\file.txt"), false)]);
+            let global = drop_files_global(&paths)?;
+            let format = FORMATETC {
+                cfFormat: CF_HDROP.0,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as _,
+            };
+            let medium = STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as _,
+                u: STGMEDIUM_0 { hGlobal: *global },
+                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+            };
+            // SAFETY: SetData takes ownership of the file list on success. The effect is writable and
+            // the messages go to a window of this thread.
+            unsafe {
+                let data: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
+                data.SetData(&format, &medium, true)?;
+                std::mem::forget(global);
+                for message in [WM_MOUSEMOVE, WM_NCMOUSEMOVE] {
+                    let mut effect = DROPEFFECT_COPY;
+                    let position = POINTL { x: 64, y: 80 };
+                    target.DragEnter(&data, MK_LBUTTON, position, &mut effect)?;
+                    seen.borrow_mut().retain(|&event| event != "moved");
+                    let read_move = || -> anyhow::Result<()> {
+                        let position = LPARAM(0x0050_0040);
+                        PostMessageW(Some(hwnd), message, WPARAM(0), position)?;
+                        let mut queued = MSG::default();
+                        while PeekMessageW(&mut queued, Some(hwnd), message, message, PM_REMOVE)
+                            .as_bool()
+                        {
+                            DispatchMessageW(&queued);
+                        }
+                        Ok(())
+                    };
+                    let entered_at = inner.state.drag_entered_at.get();
+                    inner
+                        .state
+                        .drag_entered_at
+                        .set(GetTickCount().wrapping_add(1000));
+                    read_move()?;
+                    seen.borrow_mut().push("older move read");
+                    inner.state.drag_entered_at.set(entered_at);
+                    read_move()?;
+                    read_move()?;
+                }
+            }
+            Ok(seen
+                .borrow()
+                .iter()
+                .copied()
+                .filter(|&event| event != "moved")
+                .collect::<Vec<_>>())
+        })??;
+        assert_eq!(
+            seen,
+            [
+                "entered",
+                "older move read",
+                "exited",
+                "entered",
+                "older move read",
+                "exited",
+            ]
+        );
         Ok(())
     }
 

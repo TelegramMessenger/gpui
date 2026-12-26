@@ -136,6 +136,9 @@ impl WindowsWindowInner {
         };
         let previous = self.state.client_button_keys.replace(keys);
         let _restore = gpui_util::defer(|| self.state.client_button_keys.set(previous));
+        if matches!(msg, WM_MOUSEMOVE | WM_NCMOUSEMOVE) {
+            self.end_abandoned_drag();
+        }
         match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
