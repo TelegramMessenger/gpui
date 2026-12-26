@@ -333,7 +333,7 @@ impl Scene {
         self.direct_layer = None;
         self.culled_primitives = 0;
         self.culled_layers = 0;
-        self.composite.reset_frame();
+        self.composite.reset_frame(has_activity);
 
         if !has_activity {
             return;
@@ -461,6 +461,7 @@ impl Scene {
             + self.native_views.capacity() * size_of::<PaintNativeView>()
             + self.animations.capacity() * size_of::<SpriteAnimation>()
             + self.sort_scratch.allocated_bytes()
+            + self.composite.allocated_bytes()
     }
 
     pub fn culled_primitives(&self) -> usize {
@@ -714,7 +715,7 @@ impl Scene {
             }
             layers.clear();
             self.layers = layers;
-            self.composite.staged_quad_groups.clear();
+            self.composite.clear_staged_quad_groups();
             self.layer_primitives = layer_primitives;
             self.layer_primitives.clear();
         } else if let Some(&parent) = self.layer_stack.last() {

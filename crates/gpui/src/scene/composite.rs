@@ -1,4 +1,5 @@
 use super::{Primitive, Scene};
+use crate::buffer_retention::{BufferRetention, shrink_vec};
 #[cfg(any(test, feature = "test-support"))]
 use crate::{Background, Hsla, Rgba, point, size};
 use crate::{Bounds, ContentMask, ScaledPixels};
@@ -46,6 +47,15 @@ pub(super) struct OpenCompositeGroup {
     pub(super) opacity: f32,
 }
 
+#[derive(Clone, Debug, Default)]
+struct CompositeRetention {
+    open_groups: BufferRetention,
+    groups: BufferRetention,
+    own_content_bounds: BufferRetention,
+    staged_quad_groups: BufferRetention,
+    quad_groups: BufferRetention,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct CompositeState {
     pub(super) recording: bool,
@@ -58,6 +68,9 @@ pub(super) struct CompositeState {
     own_content_bounds: Vec<Bounds<ScaledPixels>>,
     pub(super) staged_quad_groups: Vec<Option<usize>>,
     pub(super) quad_groups: Vec<Option<usize>>,
+    peak_open_groups: usize,
+    peak_staged_quad_groups: usize,
+    retention: CompositeRetention,
     pub(super) counters: CompositeCounters,
 }
 
@@ -90,16 +103,84 @@ impl CompositeState {
             own_content_bounds: Vec::new(),
             staged_quad_groups: Vec::new(),
             quad_groups: Vec::new(),
+            peak_open_groups: 0,
+            peak_staged_quad_groups: 0,
+            retention: CompositeRetention::default(),
             counters: CompositeCounters::default(),
         }
     }
 
-    pub(super) fn reset_frame(&mut self) {
-        let path = self.path;
-        let recording = self.recording;
-        *self = Self::new();
-        self.path = path;
-        self.recording = recording;
+    pub(super) fn clear_staged_quad_groups(&mut self) {
+        self.peak_staged_quad_groups = self
+            .peak_staged_quad_groups
+            .max(self.staged_quad_groups.len());
+        self.staged_quad_groups.clear();
+    }
+
+    pub(super) fn reset_frame(&mut self, scene_had_activity: bool) {
+        let has_composite = scene_had_activity
+            || !self.open_groups.is_empty()
+            || !self.groups.is_empty()
+            || !self.own_content_bounds.is_empty()
+            || !self.staged_quad_groups.is_empty()
+            || !self.quad_groups.is_empty()
+            || self.peak_open_groups > 0
+            || self.peak_staged_quad_groups > 0;
+
+        self.viewport = None;
+        self.root_opacity = 1.0;
+        self.visible_clip = None;
+        self.counters = CompositeCounters::default();
+
+        if !has_composite {
+            return;
+        }
+
+        let open_groups_used = self.peak_open_groups.max(self.open_groups.len());
+        let groups_used = self.groups.len();
+        let own_content_used = self.own_content_bounds.len();
+        let staged_used = self
+            .peak_staged_quad_groups
+            .max(self.staged_quad_groups.len());
+        let quad_groups_used = self.quad_groups.len();
+        self.peak_open_groups = 0;
+        self.peak_staged_quad_groups = 0;
+
+        self.open_groups.clear();
+        shrink_vec(
+            &mut self.open_groups,
+            &mut self.retention.open_groups,
+            open_groups_used,
+        );
+        self.groups.clear();
+        shrink_vec(&mut self.groups, &mut self.retention.groups, groups_used);
+        self.own_content_bounds.clear();
+        shrink_vec(
+            &mut self.own_content_bounds,
+            &mut self.retention.own_content_bounds,
+            own_content_used,
+        );
+        self.staged_quad_groups.clear();
+        shrink_vec(
+            &mut self.staged_quad_groups,
+            &mut self.retention.staged_quad_groups,
+            staged_used,
+        );
+        self.quad_groups.clear();
+        shrink_vec(
+            &mut self.quad_groups,
+            &mut self.retention.quad_groups,
+            quad_groups_used,
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.open_groups.capacity() * size_of::<OpenCompositeGroup>()
+            + self.groups.capacity() * size_of::<CompositeGroup>()
+            + self.own_content_bounds.capacity() * size_of::<Bounds<ScaledPixels>>()
+            + self.staged_quad_groups.capacity() * size_of::<Option<usize>>()
+            + self.quad_groups.capacity() * size_of::<Option<usize>>()
     }
 
     pub(super) fn current_clip(&self) -> Option<Bounds<ScaledPixels>> {
@@ -155,6 +236,7 @@ impl CompositeState {
             clip,
             opacity,
         });
+        self.peak_open_groups = self.peak_open_groups.max(self.open_groups.len());
     }
 
     pub(super) fn pop_group(&mut self) {
@@ -1398,5 +1480,55 @@ mod tests {
                 assert!(scene.composite_groups().iter().any(|group| group.hidden));
             }
         }
+    }
+
+    #[test]
+    fn composite_state_reuses_and_shrinks_buffers_across_frames() {
+        let content_mask = mask(0., 0., 100., 100.);
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+
+        // A large frame grows the composite buffers past MAX_IDLE_BUFFER_BYTES.
+        for _ in 0..2048 {
+            scene.push_composite_group();
+            scene.insert_primitive(quad(0., 0., 10., 10., Hsla::default(), content_mask));
+            scene.pop_composite_group();
+        }
+        scene.finish();
+        let peak_groups_cap = scene.composite.groups.capacity();
+        let peak_quad_groups_cap = scene.composite.quad_groups.capacity();
+        assert!(peak_groups_cap * size_of::<CompositeGroup>() > crate::MAX_IDLE_BUFFER_BYTES);
+
+        // Clearing keeps capacity for steady-state reuse and preserves recording/path.
+        scene.clear();
+        assert!(scene.composite_recording());
+        assert_eq!(scene.composite.groups.capacity(), peak_groups_cap);
+        assert_eq!(scene.composite.quad_groups.capacity(), peak_quad_groups_cap);
+        assert!(scene.composite.groups.is_empty());
+        assert!(scene.composite.quad_groups.is_empty());
+
+        // A group-only frame with no primitives is still cleared on reset.
+        scene.push_composite_group();
+        scene.pop_composite_group();
+        assert_eq!(scene.composite.groups.len(), 1);
+        scene.clear();
+        assert!(scene.composite.groups.is_empty());
+
+        // Redundant clears do not advance the shrink window.
+        for _ in 0..crate::SHRINK_FRAMES * 2 {
+            scene.clear();
+        }
+        assert_eq!(scene.composite.groups.capacity(), peak_groups_cap);
+
+        // Sustained low-usage frames shrink oversized composite buffers back down.
+        for _ in 0..crate::SHRINK_FRAMES {
+            scene.push_composite_group();
+            scene.insert_primitive(quad(0., 0., 10., 10., Hsla::default(), content_mask));
+            scene.pop_composite_group();
+            scene.finish();
+            scene.clear();
+        }
+        assert!(scene.composite.groups.capacity() < peak_groups_cap);
+        assert!(scene.composite.quad_groups.capacity() < peak_quad_groups_cap);
     }
 }

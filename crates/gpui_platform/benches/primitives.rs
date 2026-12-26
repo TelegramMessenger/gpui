@@ -528,6 +528,21 @@ fn scene_finish(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
                 criterion::BatchSize::LargeInput,
             );
         });
+        group.bench_function(format!("grouped-cards-reuse-{count}"), |bencher| {
+            let mut scene = Scene::default();
+            scene.set_composite_recording(true);
+            bencher.iter(|| {
+                scene.clear();
+                for card in &cards {
+                    scene.push_composite_group();
+                    scene.insert_primitive(card.base);
+                    scene.insert_primitive(card.cover);
+                    scene.pop_composite_group();
+                }
+                scene.finish();
+                black_box(scene.composite_groups().len())
+            });
+        });
     }
     group.finish();
 }
