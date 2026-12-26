@@ -431,7 +431,9 @@ impl WindowsWindowState {
         }
         let size = size(DevicePixels(client.right), DevicePixels(client.bottom));
         self.client_size.set(size);
-        self.renderer.borrow_mut().restore_window_buffers(size);
+        if !self.buffer_release.borrow().is_hidden() {
+            self.renderer.borrow_mut().restore_window_buffers(size);
+        }
         Some(size)
     }
 
@@ -3254,7 +3256,10 @@ pub(crate) mod tests {
         use std::{mem::ManuallyDrop, rc::Rc, time::Duration};
         use windows::Win32::{
             Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
-            UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNA, SendMessageW, ShowWindow},
+            UI::WindowsAndMessaging::{
+                SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+                SetWindowPos, ShowWindow,
+            },
         };
 
         BufferRelease::set_delay(Duration::ZERO);
@@ -3310,6 +3315,23 @@ pub(crate) mod tests {
                 ensure!(
                     !inner.state.renderer.borrow().holds_window_buffers(),
                     "buffers were not released while hidden to tray"
+                );
+                let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                // SAFETY: The test owns this hidden HWND on its UI thread.
+                unsafe {
+                    SetWindowPos(hwnd, None, 17, 23, 0, 0, flags | SWP_NOSIZE)?;
+                }
+                ensure!(
+                    !inner.state.renderer.borrow().holds_window_buffers(),
+                    "moving a hidden window brought its buffers back"
+                );
+                // SAFETY: Resize the same window without showing it.
+                unsafe {
+                    SetWindowPos(hwnd, None, 17, 23, 500, 350, flags)?;
+                }
+                ensure!(
+                    !inner.state.renderer.borrow().holds_window_buffers(),
+                    "resizing a hidden window brought its buffers back"
                 );
                 let hidden_shot = window
                     .render_to_image(&scene)

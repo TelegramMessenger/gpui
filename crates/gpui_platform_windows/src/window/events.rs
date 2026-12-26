@@ -340,13 +340,19 @@ impl WindowsWindowInner {
         // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
-        self.keep_buffers_while(wparam.0 != SIZE_MINIMIZED as usize);
-
         if wparam.0 == SIZE_MINIMIZED as usize {
+            self.keep_buffers_while(false);
             if let Some(request_frame) = self.state.callbacks.request_frame.take() {
                 self.state.restore_from_minimized.set(Some(request_frame));
             }
             return Some(0);
+        }
+
+        // A hidden window also gets SIZE_RESTORED when its size changes.
+        if self.resources.registry.display_shows_windows()
+            && super::is_shown_and_not_minimized(self.hwnd)
+        {
+            self.keep_buffers_while(true);
         }
 
         if let Some(request_frame) = self.state.restore_from_minimized.take() {
@@ -367,7 +373,11 @@ impl WindowsWindowInner {
         let Some(device_size) = self.state.sync_geometry() else {
             return;
         };
-        self.state.renderer.borrow_mut().resize(device_size);
+        if !self.state.buffer_release.borrow().is_hidden()
+            || self.state.renderer.borrow().holds_window_buffers()
+        {
+            self.state.renderer.borrow_mut().resize(device_size);
+        }
         self.state.callbacks.resize.with(|callback| {
             callback(self.state.content_size(), self.state.scale_factor.get());
         });
@@ -3146,7 +3156,9 @@ mod tests {
         };
         use windows::Win32::{
             Foundation::{HWND, LPARAM, WPARAM},
-            UI::WindowsAndMessaging::{SIZE_MINIMIZED, SIZE_RESTORED, WM_SIZE},
+            UI::WindowsAndMessaging::{
+                SIZE_MINIMIZED, SIZE_RESTORED, SW_SHOWNA, ShowWindow, WM_SIZE,
+            },
         };
 
         let _desktop = crate::WindowsPlatform::lock_desktop_for_test();
@@ -3182,6 +3194,10 @@ mod tests {
                             .unwrap()
                     });
                     let inner = platform.window_for_test(hwnd).unwrap();
+                    // SAFETY: The test owns this window. Restoring it should keep its buffers.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOWNA);
+                    }
                     let count = calls.clone();
                     inner.state.callbacks.request_frame.set(Box::new(move |_| {
                         count.set(count.get() + 1);

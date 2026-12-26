@@ -141,7 +141,6 @@ impl GraphicsRenderer {
         }
     }
 
-    #[cfg(feature = "test-support")]
     pub(crate) fn holds_window_buffers(&self) -> bool {
         match *self {
             #[cfg(feature = "d3d11")]
