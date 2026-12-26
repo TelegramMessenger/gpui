@@ -1613,6 +1613,12 @@ impl PlatformWindow for WindowsWindow {
         self.state.pending_minimize.set(Some(minimize));
     }
 
+    fn titlebar_double_click(&self, is_resizable: bool, _is_minimizable: bool) {
+        if is_resizable {
+            self.zoom();
+        }
+    }
+
     fn zoom(&self) {
         if !self.is_resizable {
             return;
@@ -1749,6 +1755,14 @@ impl PlatformWindow for WindowsWindow {
         if unsafe { ClientToScreen(self.hwnd, &mut screen) }.as_bool() {
             let packed = (screen.y as u32) << 16 | screen.x as u16 as u32;
             self.request_window_menu(LPARAM(packed as isize));
+        }
+    }
+
+    fn window_controls(&self) -> WindowControls {
+        WindowControls {
+            maximize: self.is_resizable,
+            minimize: self.is_minimizable,
+            ..Default::default()
         }
     }
 
@@ -6471,6 +6485,71 @@ pub(crate) mod tests {
             })??;
         }
         Ok(())
+    }
+
+    #[test]
+    fn titlebar_double_click_toggles_maximize_only_when_resizable() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
+
+        let _desktop = private_desktop()?;
+        inspect_window(WindowBounds::Windowed, None, async |cx, _, initial| {
+            for is_resizable in [true, false] {
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(initial)),
+                    is_resizable,
+                    show: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+                let mut cx = window.update(cx, |_, window, cx| window.to_async(cx))?;
+                update_and_wait(&mut cx, |window| window.activate_window()).await;
+                ensure!(cx.update(|window, _| !window.is_maximized())?);
+
+                update_and_wait(&mut cx, |window| window.titlebar_double_click()).await;
+                let after_first = cx.update(|window, _| window.is_maximized())?;
+                ensure!(
+                    after_first == is_resizable,
+                    "first double-click: resizable={is_resizable}, maximized={after_first}"
+                );
+
+                update_and_wait(&mut cx, |window| window.titlebar_double_click()).await;
+                let after_second = cx.update(|window, _| window.is_maximized())?;
+                ensure!(
+                    !after_second,
+                    "second double-click: resizable={is_resizable}, maximized={after_second}"
+                );
+            }
+            Ok(())
+        })?
+    }
+
+    #[test]
+    fn window_controls_reflect_resizable_and_minimizable() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
+
+        let _desktop = private_desktop()?;
+        inspect_window(WindowBounds::Windowed, None, async |cx, _, initial| {
+            for (is_resizable, is_minimizable) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(initial)),
+                    is_resizable,
+                    is_minimizable,
+                    show: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+                let controls = window.update(cx, |_, window, _| window.window_controls())?;
+                ensure!(
+                    controls.maximize == is_resizable && controls.minimize == is_minimizable,
+                    "expected maximize={is_resizable} minimize={is_minimizable}, got {controls:?}"
+                );
+            }
+            Ok(())
+        })?
     }
 
     #[test]
