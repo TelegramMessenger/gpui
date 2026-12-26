@@ -2180,9 +2180,6 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         let showing = wparam.0 == 1;
         // SAFETY: `handle` is this live window on its UI thread.
-        // Don't check `is_cloaked` here: DWM can still report a newly-shown window as cloaked
-        // until after `WM_SHOWWINDOW` finishes. If it truly stays cloaked (for example on another
-        // virtual desktop), `WM_GPUI_PRESENTABILITY_CHANGED` handles releasing its buffers.
         let shown = showing
             && self.resources.registry.display_shows_windows()
             && !unsafe { IsIconic(handle) }.as_bool();
@@ -2205,9 +2202,12 @@ impl WindowsWindowInner {
         if wparam.0 != self.resources.validation_number {
             return None;
         }
-        let visible = self.visibility().is_visible();
-        self.keep_buffers_while(visible);
-        if visible {
+        // DWM still uses the last frame for thumbnails on other virtual desktops.
+        self.keep_buffers_while(
+            self.resources.registry.display_shows_windows()
+                && super::is_shown_and_not_minimized(self.hwnd),
+        );
+        if self.visibility().is_visible() {
             self.state.sync_geometry();
         }
         self.state.renderer.borrow_mut().forget_presented_frame();

@@ -3242,7 +3242,8 @@ pub(crate) mod tests {
 
     #[cfg(all(feature = "d3d11", feature = "test-support"))]
     #[test]
-    fn hidden_cloaked_and_locked_windows_release_and_restore_buffers() -> anyhow::Result<()> {
+    fn hidden_and_locked_windows_release_buffers_but_cloaked_ones_keep_them() -> anyhow::Result<()>
+    {
         use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
         use anyhow::ensure;
         use gpui::{BufferRelease, PlatformWindow, Scene, WindowBounds};
@@ -3403,7 +3404,7 @@ pub(crate) mod tests {
                     .context("buffers did not restore on display on")?;
                 ensure!(lit.pixels()[0][2] > 200);
 
-                // 4. Cloaking (virtual desktop switch) releases buffers, and uncloaking restores them.
+                // 4. Cloaked windows still supply thumbnails on other virtual desktops.
                 let set_cloak = |cloak: bool| {
                     let value = windows::core::BOOL::from(cloak);
                     // SAFETY: The test owns this live HWND and `value` lives through the call.
@@ -3424,10 +3425,10 @@ pub(crate) mod tests {
                     cx.background_executor()
                         .timer(Duration::from_millis(30))
                         .await;
-                    ensure!(inner.state.buffer_release.borrow().is_hidden());
+                    ensure!(!inner.state.buffer_release.borrow().is_hidden());
                     ensure!(
-                        !inner.state.renderer.borrow().holds_window_buffers(),
-                        "buffers were not released while cloaked"
+                        inner.state.renderer.borrow().holds_window_buffers(),
+                        "cloaking discarded the thumbnail"
                     );
 
                     drop(_uncloak);
