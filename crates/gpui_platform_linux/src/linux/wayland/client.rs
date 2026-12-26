@@ -6258,6 +6258,44 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_window_compares_the_current_scales_of_its_outputs() {
+        const EXTERNAL: u32 = 100;
+        let client =
+            TestClient::connect_with(&[RegistryEvent::Global(EXTERNAL, "wl_output", 4)], &[]);
+        let (internal, external) = {
+            let mut state = client.wayland.0.borrow_mut();
+            for output in state.in_progress_outputs.values_mut() {
+                output.position = Some(Point::default());
+                output.size = Some(size(DevicePixels(3840), DevicePixels(2160)));
+            }
+            let id = &state.output_globals[&EXTERNAL];
+            let internal = state.wl_outputs.iter().find(|(key, _)| *key != id).unwrap();
+            (internal.1.clone(), state.wl_outputs[id].clone())
+        };
+        let set_scale = |output: &wl_output::WlOutput, factor| {
+            client.send(output, wl_output::Event::Scale { factor });
+            client.send(output, wl_output::Event::Done);
+        };
+        set_scale(&internal, 3);
+        set_scale(&external, 2);
+        let window = client.open_window();
+        let surface = window.0.surface();
+        let enter = |output| client.send(&surface, wl_surface::Event::Enter { output });
+        enter(internal.clone());
+        let previous = window.display().unwrap().id();
+        client.send(
+            &surface,
+            wl_surface::Event::Leave {
+                output: internal.clone(),
+            },
+        );
+        set_scale(&internal, 1);
+        enter(internal);
+        enter(external);
+        assert_ne!(window.display().unwrap().id(), previous);
+    }
+
+    #[test]
     fn windows_forget_a_disconnected_output_even_after_leaving_it() {
         const EXTERNAL: u32 = 100;
         let client =

@@ -915,6 +915,33 @@ fn first_output_answer(session: &mut Session, mode: (u32, u32), scale: i32) {
 }
 
 #[test]
+fn a_window_returns_to_an_output_that_changed_resolution() {
+    use wayland_client::protocol::{wl_compositor, wl_output};
+
+    let mut session = Session::connect_to_version(5, &[]);
+    first_output_answer(&mut session, (1920, 1080), 1);
+    let window = session.open_window(1, WindowKind::Normal);
+    let compositor = session.bound("wl_compositor");
+    let surface = session.last_request(compositor, wl_compositor::REQ_CREATE_SURFACE_OPCODE)[0];
+    let output = session.bound("wl_output");
+    session.emit(surface, wl_surface::EVT_ENTER_OPCODE, &[output]);
+    assert_eq!(
+        window.display().unwrap().bounds().size,
+        size(px(1920.), px(1080.))
+    );
+
+    session.emit(surface, wl_surface::EVT_LEAVE_OPCODE, &[output]);
+    let mode = [wl_output::Mode::Current.bits(), 1280, 720, 60_000];
+    session.emit(output, wl_output::EVT_MODE_OPCODE, &mode);
+    session.emit(output, wl_output::EVT_DONE_OPCODE, &[]);
+    session.emit(surface, wl_surface::EVT_ENTER_OPCODE, &[output]);
+    assert_eq!(
+        window.display().unwrap().bounds().size,
+        size(px(1280.), px(720.))
+    );
+}
+
+#[test]
 fn an_output_scale_that_no_window_can_use_leaves_the_scale_of_one() {
     use wayland_client::protocol::wl_compositor;
 

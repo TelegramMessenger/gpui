@@ -2448,19 +2448,18 @@ impl WaylandWindowStatePtr {
         self.rescale(scale as f32);
     }
 
-    /// Updates the window's copy of an output it is on after the compositor
-    /// changes the output's properties, such as its mode or scale.
+    /// A minimized window remembers its last display even after leaving all outputs.
     pub(crate) fn handle_output_changed(&self, id: &ObjectId, output: &Output) {
         let mut state = self.state.borrow_mut();
-        let Some(entered) = state.outputs.get_mut(id) else {
-            return;
-        };
-        *entered = Some(output.clone());
         if let Some((display_id, display)) = &mut state.display
             && display_id == id
         {
             *display = output.clone();
         }
+        let Some(entered) = state.outputs.get_mut(id) else {
+            return;
+        };
+        *entered = Some(output.clone());
         drop(state);
         self.outputs_changed(None);
     }
