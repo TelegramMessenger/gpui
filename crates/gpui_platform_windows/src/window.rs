@@ -42,8 +42,7 @@ use windows::{
 use crate::clipboard::{DropFiles, text_formats, with_file_names};
 use crate::display::{
     MAX_WINDOW_DIMENSION, WindowsDisplay, available_monitors, get_monitor_info,
-    get_scale_factor_for_monitor, rect_size, scale_factor_from_single_dpi, usable_device_size,
-    usable_scale_factor,
+    get_scale_factor_for_monitor, rect_size, scale_factor_from_single_dpi, usable_scale_factor,
 };
 use crate::dropped_content::{Dropped, Received, has_delivered};
 use crate::graphics::{GraphicsRenderer, WindowGraphics};
@@ -425,7 +424,12 @@ impl WindowsWindowState {
         let mut client = RECT::default();
         // SAFETY: The HWND is live and client is a writable RECT.
         unsafe { GetClientRect(self.hwnd, &mut client) }.log_err()?;
-        let size = usable_device_size(client.right, client.bottom)?;
+        // The native frame can take up the entire height. D3D11 clamps its own buffers to 1 px.
+        let valid = 0..=MAX_WINDOW_DIMENSION;
+        if !valid.contains(&client.right) || !valid.contains(&client.bottom) {
+            return None;
+        }
+        let size = size(DevicePixels(client.right), DevicePixels(client.bottom));
         self.client_size.set(size);
         self.renderer.borrow_mut().restore_window_buffers(size);
         Some(size)
