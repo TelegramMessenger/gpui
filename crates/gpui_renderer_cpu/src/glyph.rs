@@ -28,6 +28,7 @@ pub(crate) struct Glyphs {
     subpixel_coverage: Vec<u32>,
     /// Reusable horizontally-mixed rows for 2D shifted glyphs.
     row_scratch: [Vec<u8>; 2],
+    subpixel_row_scratch: [Vec<u32>; 2],
 }
 
 /// A text color with the weight that every coverage gives it, for each channel of a pixel.
@@ -48,6 +49,7 @@ impl Default for Glyphs {
             coverage: Vec::new(),
             subpixel_coverage: Vec::new(),
             row_scratch: [Vec::new(), Vec::new()],
+            subpixel_row_scratch: [Vec::new(), Vec::new()],
         }
     }
 }
@@ -127,6 +129,7 @@ impl Glyphs {
         let mut last_slot = 0;
         let stride = canvas.stride();
         let mut buffer = std::mem::take(&mut self.subpixel_coverage);
+        let mut scratch = std::mem::take(&mut self.subpixel_row_scratch);
         for sprite in sprites {
             if sprite.color.a <= 0.0 {
                 continue;
@@ -144,14 +147,26 @@ impl Glyphs {
             let Some(tile) = tiles.subpixel(&sprite.tile) else {
                 continue;
             };
-            if let Some(tile) = place_area(
+            let placed = if let Some(tile) = place_aligned(
                 tile,
-                &sprite.bounds,
                 &transformed,
                 &sprite.transformation,
                 area,
                 &mut buffer,
             ) {
+                Some(tile)
+            } else {
+                place_area_with_scratch(
+                    tile,
+                    &sprite.bounds,
+                    &transformed,
+                    &sprite.transformation,
+                    area,
+                    &mut buffer,
+                    Some(&mut scratch),
+                )
+            };
+            if let Some(tile) = placed {
                 let color_bits = color_key(sprite.color);
                 let slot = if last_color == Some(color_bits) {
                     last_slot
@@ -169,6 +184,7 @@ impl Glyphs {
             }
         }
         self.subpixel_coverage = buffer;
+        self.subpixel_row_scratch = scratch;
     }
 }
 
@@ -361,22 +377,9 @@ fn bounds_reaches(bounds: &Bounds<ScaledPixels>, region: DamageRegion) -> bool {
         && top + size.height.as_f32() >= region.top as f32
 }
 
-trait GlyphTexel: Texel {
-    const FAST_UNIFORM_COLUMNS: bool;
-}
-
-impl GlyphTexel for u8 {
-    const FAST_UNIFORM_COLUMNS: bool = true;
-}
-
-impl GlyphTexel for u32 {
-    // Packed subpixel masks already mix consecutive columns efficiently.
-    const FAST_UNIFORM_COLUMNS: bool = false;
-}
-
 /// Finds out which pixels a sprite covers, and makes a tile with their coverage.
 #[cfg(test)]
-fn place<'a, T: GlyphTexel>(
+fn place<'a, T: Texel>(
     tile: Tile<'a, T>,
     bounds: &Bounds<ScaledPixels>,
     mask: &ContentMask<ScaledPixels>,
@@ -394,7 +397,8 @@ fn place<'a, T: GlyphTexel>(
 }
 
 /// Makes a tile covering the non-empty `area` for a sprite with already-transformed bounds.
-fn place_area<'a, T: GlyphTexel>(
+#[cfg(test)]
+fn place_area<'a, T: Texel>(
     tile: Tile<'a, T>,
     bounds: &Bounds<ScaledPixels>,
     transformed: &Bounds<ScaledPixels>,
@@ -413,7 +417,34 @@ fn place_area<'a, T: GlyphTexel>(
     )
 }
 
-fn place_area_with_scratch<'a, T: GlyphTexel>(
+#[inline(always)]
+fn place_aligned<'a, T: Texel>(
+    tile: Tile<'a, T>,
+    transformed: &Bounds<ScaledPixels>,
+    transformation: &TransformationMatrix,
+    area: DamageRegion,
+    buffer: &'a mut Vec<T>,
+) -> Option<Tile<'a, T>> {
+    let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
+    if xy != 0.0 || yx != 0.0 || xx <= 0.0 || yy <= 0.0 {
+        return None;
+    }
+    let origin = transformed.origin.map(|position| position.as_f32());
+    let size = transformed.size.map(|length| length.as_f32());
+    let is_whole = |position: f32| position as i32 as f32 == position;
+    if !is_whole(origin.x)
+        || !is_whole(origin.y)
+        || size.width != tile.width as f32
+        || size.height != tile.height as f32
+    {
+        return None;
+    }
+    let columns = (area.left - origin.x as i32) as usize..(area.right - origin.x as i32) as usize;
+    let rows = (area.top - origin.y as i32) as usize..(area.bottom - origin.y as i32) as usize;
+    Some(tile.part(columns, rows, buffer))
+}
+
+fn place_area_with_scratch<'a, T: Texel>(
     tile: Tile<'a, T>,
     bounds: &Bounds<ScaledPixels>,
     transformed: &Bounds<ScaledPixels>,
@@ -476,9 +507,7 @@ fn place_area_with_scratch<'a, T: GlyphTexel>(
         });
         return Some(scaled);
     }
-    if T::FAST_UNIFORM_COLUMNS
-        && let Some(uniform) = UniformColumns::new(columns.clone(), left, width, tile.width)
-    {
+    if let Some(uniform) = UniformColumns::new(columns.clone(), left, width, tile.width) {
         let mut local = [Vec::new(), Vec::new()];
         let [above, below] = scratch.unwrap_or(&mut local);
         let mut cached = [None::<u32>; 2];
@@ -1224,6 +1253,85 @@ mod tests {
                         }
                     }
                     assert_eq!(got, want, "mono blend {w}x{h} ({ox},{oy}) {color:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_subpixel_uniform_columns_match_scaler_reference() {
+        let mut scratch = [Vec::new(), Vec::new()];
+        for (w, h) in [(5usize, 7usize), (16, 20), (23, 19)] {
+            let mut src_buf = Vec::new();
+            let tile = Tile::build(&mut src_buf, w, h, |y, row: &mut [u32]| {
+                for (x, texel) in row.iter_mut().enumerate() {
+                    let b = ((x * 29 + y * 13 + 7) & 0xff) as u8;
+                    let g = ((x * 17 + y * 41 + 3) & 0xff) as u8;
+                    let r = ((x * 53 + y * 11 + 19) & 0xff) as u8;
+                    let a = if x == 0 || y == 0 { 0 } else { 255 };
+                    *texel = u32::from_le_bytes([b, g, r, a]);
+                }
+            });
+            for (ox, oy) in [
+                (0.0f32, 0.0f32),
+                (3.25, 4.0),
+                (3.65, 4.37),
+                (-1.25, 2.75),
+                (5.5, -0.5),
+            ] {
+                let bounds = Bounds::new(
+                    point(ScaledPixels(ox), ScaledPixels(oy)),
+                    size(ScaledPixels(w as f32), ScaledPixels(h as f32)),
+                );
+                let region = DamageRegion {
+                    left: 0,
+                    top: 0,
+                    right: 48,
+                    bottom: 40,
+                };
+                let area = covered(&bounds, &ContentMask { bounds }, region);
+                let mut aligned_buf = Vec::new();
+                let aligned = place_aligned(
+                    tile,
+                    &bounds,
+                    &TransformationMatrix::unit(),
+                    area,
+                    &mut aligned_buf,
+                );
+                let mut fast_buf = Vec::new();
+                let fast = place_area_with_scratch(
+                    tile,
+                    &bounds,
+                    &bounds,
+                    &TransformationMatrix::unit(),
+                    area,
+                    &mut fast_buf,
+                    Some(&mut scratch),
+                )
+                .unwrap();
+                if ox == 0.0 && oy == 0.0 {
+                    let aligned = aligned.expect("aligned tile should hit place_aligned");
+                    for y in 0..fast.height {
+                        assert_eq!(aligned.row(y), tile.row(y));
+                        assert_eq!(fast.row(y), tile.row(y));
+                    }
+                    continue;
+                }
+                assert!(aligned.is_none());
+
+                let cols = Position::along(area.left..area.right, ox, w as f32, w);
+                let mut scaler = Scaler::new(cols, w);
+                let mut rows = Position::along(area.top..area.bottom, oy, h as f32, h);
+                let mut ref_buf = Vec::new();
+                let expected = Tile::build(&mut ref_buf, fast.width, fast.height, |_, row| {
+                    scaler.sample_row(&tile, rows.next().unwrap_or_default(), row);
+                });
+                for y in 0..fast.height {
+                    assert_eq!(
+                        fast.row(y),
+                        expected.row(y),
+                        "subpixel {w}x{h} at ({ox}, {oy}) row {y}"
+                    );
                 }
             }
         }

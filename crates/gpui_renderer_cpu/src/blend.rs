@@ -142,7 +142,7 @@ impl Pattern {
 pub(crate) enum Wash {
     Nothing,
     Opaque(u32),
-    Translucent(Pattern),
+    Translucent(Layer),
 }
 
 impl Wash {
@@ -153,7 +153,7 @@ impl Wash {
         } else if alpha >= 1.0 {
             Self::Opaque(opaque_pixel(color))
         } else {
-            Self::Translucent(Pattern::new([Layer::new(color)], 0))
+            Self::Translucent(Layer::new(color))
         }
     }
 
@@ -161,9 +161,46 @@ impl Wash {
         match self {
             Self::Nothing => {}
             Self::Opaque(pixel) => fill(row, *pixel),
-            Self::Translucent(pattern) => pattern.blend(row),
+            Self::Translucent(layer) => blend_uniform_layer(row, *layer),
         }
     }
+}
+
+#[inline(never)]
+pub(crate) fn blend_uniform_layer(row: &mut [u32], layer: Layer) {
+    let source = [layer.source; 4];
+    let keep = [[layer.keep; 4]; 4];
+    let (quads, rest) = row.as_chunks_mut::<16>();
+    for chunk in quads {
+        for pixels in chunk.as_chunks_mut::<4>().0 {
+            blend_layers(pixels, &source, &keep);
+        }
+    }
+    let (blocks, tail) = rest.as_chunks_mut::<4>();
+    for pixels in blocks {
+        blend_layers(pixels, &source, &keep);
+    }
+    for pixel in tail {
+        blend_layers(
+            std::array::from_mut(pixel),
+            &[layer.source],
+            &[[layer.keep; 4]],
+        );
+    }
+}
+
+#[inline(always)]
+pub(crate) fn blend_four_uniform_layer(pixels: &mut [u32; 4], layer: Layer) {
+    blend_layers(pixels, &[layer.source; 4], &[[layer.keep; 4]; 4]);
+}
+
+#[inline(always)]
+pub(crate) fn blend_four_layers(
+    pixels: &mut [u32; 4],
+    source: &[Channels; 4],
+    keep: &[Channels; 4],
+) {
+    blend_layers(pixels, source, keep);
 }
 
 /// Repeats four pixels along a row, starting with the one at `first`.
@@ -411,15 +448,15 @@ fn blend_strength_blocks(
         if *strengths == [0; 4] {
             continue;
         }
-        let weights = each_channel(strengths.map(&weight));
+        let strengths = each_channel(*strengths);
         let mut bytes = pixels.map(u32::to_le_bytes);
-        for ((byte, color), weight) in bytes
+        for ((byte, color), strength) in bytes
             .as_flattened_mut()
             .iter_mut()
             .zip(colors.as_flattened())
-            .zip(weights.as_flattened())
+            .zip(strengths.as_flattened())
         {
-            *byte = mix(*color, *weight, *byte);
+            *byte = mix(*color, weight(*strength), *byte);
         }
         *pixels = bytes.map(u32::from_le_bytes);
     }
@@ -623,6 +660,75 @@ mod tests {
                     *pixel = u32::from_le_bytes(bytes);
                 }
                 assert_eq!(got, want, "color={color} weight={weight}");
+            }
+        }
+    }
+
+    #[test]
+    fn blend_uniform_layer_matches_pattern_across_lengths() {
+        let before = pixels();
+        for color in [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.12, 0.45, 0.88, 0.17],
+            [0.91, 0.33, 0.07, 0.65],
+            [0.5, 0.5, 0.5, 0.996],
+            [0.2, 0.8, 0.4, 1.0],
+        ] {
+            let layer = Layer::new(color);
+            let pattern = Pattern::new([layer], 0);
+            let wash = Wash::new(color);
+            for len in 0..=40 {
+                let mut got_wash = before[..len].to_vec();
+                wash.blend(&mut got_wash);
+                if color[3] > 0.0 && color[3] < 1.0 {
+                    let mut want_pattern = before[..len].to_vec();
+                    pattern.blend(&mut want_pattern);
+                    assert_eq!(got_wash, want_pattern, "wash len={len} color={color:?}");
+                }
+                let mut got_uniform = before[..len].to_vec();
+                blend_uniform_layer(&mut got_uniform, layer);
+                let mut want_pattern = before[..len].to_vec();
+                pattern.blend(&mut want_pattern);
+                assert_eq!(
+                    got_uniform, want_pattern,
+                    "uniform len={len} color={color:?}"
+                );
+            }
+            let mut got_four: [u32; 4] = before[10..14].try_into().unwrap();
+            let mut want_four = got_four;
+            blend_four_uniform_layer(&mut got_four, layer);
+            pattern.blend(&mut want_four);
+            assert_eq!(got_four, want_four, "four color={color:?}");
+        }
+    }
+
+    #[test]
+    fn blend_mask_scaled_weights_match_reference() {
+        let before = pixels();
+        let strengths_pat = [0u16, 1, 255, 1024, 32768, 65000, u16::MAX, 0, 17, 4096];
+        for color in [[0.0, 0.0, 0.0, 1.0], [0.21, 0.53, 0.87, 0.62]] {
+            let ch = channels(color);
+            for scale in [0u16, 1, 128, 16384, 32768, FULL - 1, FULL] {
+                for len in 0..=25 {
+                    let strengths: Vec<u16> = (0..len)
+                        .map(|i| strengths_pat[(i + len) % strengths_pat.len()])
+                        .collect();
+                    let mut got = before;
+                    blend_mask(&mut got, ch, &strengths, |s| upper_half(s, scale));
+                    let mut expected = before;
+                    for (dest, &s) in expected[..len].iter_mut().zip(&strengths) {
+                        if s == 0 {
+                            continue;
+                        }
+                        let w = upper_half(s, scale);
+                        let mut bytes = dest.to_le_bytes();
+                        for (byte, &c) in bytes.iter_mut().zip(&ch) {
+                            *byte = mix(c, w, *byte);
+                        }
+                        *dest = u32::from_le_bytes(bytes);
+                    }
+                    assert_eq!(got, expected, "color={color:?} scale={scale} len={len}");
+                }
             }
         }
     }

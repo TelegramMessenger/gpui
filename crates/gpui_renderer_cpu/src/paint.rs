@@ -123,11 +123,21 @@ impl<'a> BackgroundPaint<'a> {
             Kind::Gradient(_) => None,
             Kind::Slash { .. } | Kind::Checkerboard { .. } => Some(strips.get(place)),
         };
+        let has_finite_alpha = match &kind {
+            Kind::Gradient(gradient) => gradient.has_finite_alpha(),
+            Kind::Slash { color, period, .. } => {
+                color[3].is_finite() && period.is_finite() && *period != 0.0
+            }
+            Kind::Checkerboard { color, size, .. } => {
+                color[3].is_finite() && size.is_finite() && *size != 0.0
+            }
+        };
         Self::Varied(VariedPaint {
             kind,
             area,
             strips: rows,
             four: Four::default(),
+            has_finite_alpha,
         })
     }
 
@@ -164,7 +174,10 @@ impl Paint for BackgroundPaint<'_> {
 
     #[inline(always)]
     fn cover(&mut self, pixels: &mut [u32; 4], x: i32, y: i32, coverage: &[f32; 4]) {
-        let Four { channels, alpha } = self.four(x, y);
+        let Four { channels, alpha } = match self {
+            Self::Solid { four, .. } => four,
+            Self::Varied(paint) => paint.four_covered(x, y, coverage),
+        };
         blend::blend_covered(pixels, channels, alpha, coverage);
     }
 
@@ -187,6 +200,7 @@ pub(crate) struct VariedPaint<'a> {
     /// The rows that repeat, if the background has any.
     strips: Option<&'a mut [Option<Strip>; 4]>,
     four: Four,
+    has_finite_alpha: bool,
 }
 
 enum Kind<'a> {
@@ -269,6 +283,20 @@ impl Strips {
 impl VariedPaint<'_> {
     fn four(&mut self, x: i32, y: i32) -> &Four {
         self.four = Four::new(std::array::from_fn(|index| self.color(x + index as i32, y)));
+        &self.four
+    }
+
+    fn four_covered(&mut self, x: i32, y: i32, coverage: &[f32; 4]) -> &Four {
+        if !self.has_finite_alpha {
+            return self.four(x, y);
+        }
+        self.four = Four::new(std::array::from_fn(|index| {
+            if coverage[index] == 0.0 {
+                [0.0; 4]
+            } else {
+                self.color(x + index as i32, y)
+            }
+        }));
         &self.four
     }
 
@@ -448,5 +476,66 @@ mod tests {
             assert_ne!(fill(&mut strips, index), MARK, "index {index}");
         }
         assert_eq!(fill(&mut strips, 0), MARK);
+    }
+
+    #[test]
+    fn varied_cover_with_zero_lanes_matches_full_four() {
+        let bounds = Bounds {
+            origin: point(0.0.into(), 0.0.into()),
+            size: size(64.0.into(), 64.0.into()),
+        };
+        let area = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 64,
+        };
+        let backgrounds = [
+            linear_gradient(
+                45.0,
+                linear_color_stop(gpui::hsla(0.1, 0.8, 0.5, 0.7), 0.0),
+                linear_color_stop(gpui::hsla(0.6, 0.7, 0.4, 0.9), 1.0),
+            ),
+            linear_gradient(
+                135.0,
+                linear_color_stop(gpui::hsla(0.2, 0.9, 0.5, 1.0), 0.0),
+                linear_color_stop(gpui::hsla(0.8, 0.6, 0.4, 0.6), 1.0),
+            )
+            .color_space(gpui::ColorSpace::Oklab),
+            gpui::pattern_slash(gpui::hsla(0.3, 0.6, 0.5, 0.8), 4.0, 4.0),
+            gpui::checkerboard(gpui::hsla(0.7, 0.5, 0.6, 0.75), 6.0),
+            linear_gradient(
+                45.0,
+                linear_color_stop(gpui::hsla(0.1, 0.8, 0.5, f32::NAN), 0.0),
+                linear_color_stop(gpui::hsla(0.6, 0.7, 0.4, 0.5), 1.0),
+            ),
+        ];
+        let coverages = [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.35],
+            [0.65, 0.0, 0.0, 0.0],
+            [0.0, 0.25, 0.0, 1.0],
+            [0.4, 0.8, 1.0, 0.2],
+        ];
+        for (bg_idx, bg) in backgrounds.iter().enumerate() {
+            let mut strips_a = Strips::default();
+            let mut ramps_a = Ramps::default();
+            let mut paint_a = BackgroundPaint::new(bg, &bounds, area, &mut strips_a, &mut ramps_a);
+            let mut strips_b = Strips::default();
+            let mut ramps_b = Ramps::default();
+            let mut paint_b = BackgroundPaint::new(bg, &bounds, area, &mut strips_b, &mut ramps_b);
+            for y in [0, 7, 31] {
+                for x in [0, 3, 17] {
+                    for cov in coverages {
+                        let mut got = [0xff12_3456, 0xff65_4321, 0xffaa_bbcc, 0xff01_0203];
+                        let mut want = got;
+                        paint_a.cover(&mut got, x, y, &cov);
+                        let Four { channels, alpha } = paint_b.four(x, y);
+                        blend::blend_covered(&mut want, channels, alpha, &cov);
+                        assert_eq!(got, want, "bg={bg_idx} ({x},{y}) cov={cov:?}");
+                    }
+                }
+            }
+        }
     }
 }

@@ -735,6 +735,7 @@ impl<'a, T: Texel> Tile<'a, T> {
 
     /// The part in `columns` and `rows`, in whole blocks. If the tile has other texels where a
     /// block ends, `buffer` gets a copy.
+    #[inline(always)]
     pub(crate) fn part<'b>(
         &self,
         columns: Range<usize>,

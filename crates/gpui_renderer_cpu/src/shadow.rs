@@ -6,7 +6,7 @@ use gpui::Shadow;
 
 use crate::{
     Canvas,
-    blend::{self, Channels, Color, Layer, Layers, Pattern, Wash, upper_half},
+    blend::{self, Channels, Color, Layer, Layers, Wash, upper_half},
     cache::{Cache, Key},
     corner::{Cover, StraightEdges},
     paint::BackgroundPaint,
@@ -388,6 +388,7 @@ impl BlurredBox {
         let middle = self.middle[0].clamp(area.left, area.right);
         let is_middle_visible = area.left < middle && middle < area.right;
         let mut last = None;
+        let mut shown = [0..0, 0..0];
         for y in area.top..area.bottom {
             // The hidden columns, between those on the left and on the right.
             let gap = if (hidden.top..hidden.bottom).contains(&y) {
@@ -409,16 +410,30 @@ impl BlurredBox {
             let row = Some((y >= self.middle[1], gap));
             if row != last {
                 self.write_row(y, &area, strengths);
-                for (side, columns) in sides.iter_mut().zip(&columns) {
+                for ((side, columns), trimmed) in sides.iter_mut().zip(&columns).zip(&mut shown) {
                     let [start, end] =
                         [columns.start, columns.end].map(|x| (x - area.left) as usize);
-                    side.replace(color, &strengths[start..end]);
+                    let slice = &strengths[start..end];
+                    if let Some(first) = slice.iter().position(|&strength| strength != 0) {
+                        let last_nonzero = slice
+                            .iter()
+                            .rposition(|&strength| strength != 0)
+                            .unwrap_or(first)
+                            + 1;
+                        *trimmed =
+                            columns.start + first as i32..columns.start + last_nonzero as i32;
+                        side.replace(color, &slice[first..last_nonzero]);
+                    } else {
+                        *trimmed = columns.start..columns.start;
+                    }
                 }
                 last = row;
             }
-            for (side, columns) in sides.iter().zip(columns) {
-                let pixels = canvas.pixels_from(columns.start, y);
-                side.blend(&mut pixels[..columns.len()], 0);
+            for (side, columns) in sides.iter().zip(&shown) {
+                if !columns.is_empty() {
+                    let pixels = canvas.pixels_from(columns.start, y);
+                    side.blend(&mut pixels[..columns.len()], 0);
+                }
             }
         }
     }
@@ -518,6 +533,7 @@ impl BlurredRow<'_> {
 
     /// Fills the row, except for the pixels in `gap` if the middle is there. `memory` has space for
     /// the strengths of all pixels.
+    #[inline(always)]
     fn fill(
         &self,
         y: i32,
@@ -576,7 +592,7 @@ impl BlurredRow<'_> {
             (Some(last), Some(first)) if last != first => {
                 for (columns, strength) in [(on_left, last), (on_right, first)] {
                     let layer = Layer::weighted(ink.channels, upper_half(strength, ink.weight));
-                    fill(columns, &Wash::Translucent(Pattern::new([layer], 0)));
+                    fill(columns, &Wash::Translucent(layer));
                 }
             }
             _ => {
@@ -1449,5 +1465,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn straight_rows_with_zero_margins_match_untrimmed_row_fill() {
+        let mut corners = BlurredCorners::default();
+        let shape_bounds = gpui::Bounds {
+            origin: gpui::point(gpui::ScaledPixels(80.0), gpui::ScaledPixels(40.0)),
+            size: gpui::size(gpui::ScaledPixels(120.0), gpui::ScaledPixels(160.0)),
+        };
+        let shadow = Shadow {
+            order: 0,
+            bounds: gpui::Bounds {
+                origin: gpui::point(gpui::ScaledPixels(10.0), gpui::ScaledPixels(10.0)),
+                size: gpui::size(gpui::ScaledPixels(260.0), gpui::ScaledPixels(220.0)),
+            },
+            shape_bounds,
+            corner_radii: gpui::Corners::all(gpui::ScaledPixels(12.0)),
+            shape_corner_radii: gpui::Corners::all(gpui::ScaledPixels(12.0)),
+            blur_radius: gpui::ScaledPixels(10.0),
+            color: gpui::hsla(0.6, 0.25, 0.12, 0.42),
+            content_mask: gpui::ContentMask {
+                bounds: gpui::Bounds {
+                    origin: gpui::point(gpui::ScaledPixels(0.0), gpui::ScaledPixels(0.0)),
+                    size: gpui::size(gpui::ScaledPixels(300.0), gpui::ScaledPixels(260.0)),
+                },
+            },
+            inset: false.into(),
+            #[cfg(gpui_corner_curve)]
+            corner_curve: Default::default(),
+            pad: 0,
+        };
+        let area = DamageRegion {
+            left: 10,
+            top: 10,
+            right: 270,
+            bottom: 230,
+        };
+        let hidden = DamageRegion {
+            left: 96,
+            top: 56,
+            right: 184,
+            bottom: 184,
+        };
+        let mut got = vec![0xffcc_ddee_u32; 300 * 260];
+        let mut want = got.clone();
+        let mut shadows = Shadows::default();
+        let mut shapes = Shapes::default();
+        shadows.draw(
+            &shadow,
+            hidden,
+            &mut shapes,
+            &mut Canvas::new(&mut got, 300, 260),
+            area,
+        );
+        let blurred = BlurredBox::new(&shadow, &mut corners);
+        let color = blend::color(shadow.color);
+        let mut strengths = vec![0u16; (area.right - area.left) as usize];
+        let ink = Ink::new(color);
+        let middle = blurred.middle[0].clamp(area.left, area.right);
+        let mut ref_canvas = Canvas::new(&mut want, 300, 260);
+        for y in area.top..area.bottom {
+            let gap = if (hidden.top..hidden.bottom).contains(&y) {
+                hidden.left..hidden.right
+            } else {
+                middle..middle
+            };
+            blurred
+                .row(y, &area)
+                .fill(y, &ink, &mut strengths, &mut ref_canvas, gap);
+        }
+        assert_eq!(got, want);
     }
 }

@@ -32,6 +32,10 @@ pub(crate) struct Paths {
     /// Whether any curve wrote to `left` or `up` on a given tile row during `cross`.
     /// Cleared at the end of `fill_rows` so direct test calls to `fill` safely read all buffers.
     row_has_crossings: Vec<bool>,
+    /// Whether `self.winding_up` is guaranteed uniform across all columns on rows before the
+    /// first crossing. Reset to `false` at the end of `fill_rows` so direct test calls safely
+    /// read `self.up.first_steps`.
+    up_first_steps_zero: bool,
 }
 
 /// The crossings of the rays in one direction, row by row for each pixel.
@@ -127,6 +131,7 @@ impl Paths {
         self.up.reset(width * height, width);
         self.row_has_crossings.clear();
         self.row_has_crossings.resize(height, false);
+        self.up_first_steps_zero = true;
 
         for curve in curves {
             // The backdrop is the winding of the curves that the tile doesn't list, for a ray from
@@ -137,6 +142,7 @@ impl Paths {
                     let column = first_center(endpoint.x).max(area.left);
                     if column < area.right {
                         self.up.first_steps[(column - area.left) as usize] += step;
+                        self.up_first_steps_zero = false;
                     }
                 } else if endpoint.x <= tile.reference.x {
                     let row = first_center(endpoint.y).max(area.top);
@@ -375,23 +381,32 @@ impl Paths {
         area: DamageRegion,
     ) {
         let width = (area.right - area.left) as usize;
+        let mut up_uniform = self.up_first_steps_zero;
         self.winding_up.clear();
-        self.winding_up
-            .extend(self.up.first_steps.iter().scan(backdrop, |winding, step| {
-                *winding += step;
-                Some(*winding)
-            }));
+        if up_uniform {
+            self.winding_up.resize(width, backdrop);
+        } else {
+            self.winding_up
+                .extend(self.up.first_steps.iter().scan(backdrop, |winding, step| {
+                    *winding += step;
+                    Some(*winding)
+                }));
+        }
 
         match paint {
             BackgroundPaint::Solid { color, four, .. } => {
                 let alpha = color[3];
                 if alpha <= 0.0 {
                     self.row_has_crossings.clear();
+                    self.up_first_steps_zero = false;
                     return;
                 }
                 let opaque_px = blend::opaque_pixel(*color);
                 let colors = &four.channels;
                 let channels = colors[0];
+                let full_weight = blend::weight(alpha);
+                let full_is_opaque = full_weight == blend::FULL;
+                let full_layer = blend::Layer::weighted(channels, full_weight);
                 let mut first_winding = backdrop;
 
                 for (index, y) in (area.top..area.bottom).enumerate() {
@@ -403,16 +418,32 @@ impl Paths {
 
                     let row = &mut canvas.pixels_from(area.left, y)[..width];
                     if row_clean {
-                        blend_solid_clean_row::<EVEN_ODD>(
-                            row,
-                            first_winding,
-                            &self.winding_up,
-                            alpha,
-                            opaque_px,
-                            colors,
-                            channels,
-                        );
+                        if up_uniform {
+                            let cov = coverage_no_closeness::<EVEN_ODD>(first_winding, backdrop);
+                            let weight = blend::weight(cov * alpha);
+                            if weight == blend::FULL {
+                                blend::fill(row, opaque_px);
+                            } else if weight != 0 {
+                                blend::blend_uniform_layer(
+                                    row,
+                                    blend::Layer::weighted(channels, weight),
+                                );
+                            }
+                        } else {
+                            blend_solid_clean_row::<EVEN_ODD>(
+                                row,
+                                first_winding,
+                                &self.winding_up,
+                                alpha,
+                                opaque_px,
+                                full_is_opaque,
+                                full_layer,
+                                colors,
+                                channels,
+                            );
+                        }
                     } else {
+                        up_uniform = false;
                         let pixels = index * width..(index + 1) * width;
                         blend_solid_row::<EVEN_ODD>(
                             row,
@@ -424,6 +455,8 @@ impl Paths {
                             &mut self.winding_up,
                             alpha,
                             opaque_px,
+                            full_is_opaque,
+                            full_layer,
                             colors,
                             channels,
                         );
@@ -439,6 +472,20 @@ impl Paths {
                         continue;
                     }
 
+                    if row_clean && up_uniform {
+                        let cov = coverage_no_closeness::<EVEN_ODD>(first_winding, backdrop);
+                        if cov == 0.0 {
+                            continue;
+                        }
+                        let row = &mut canvas.pixels_from(area.left, y)[..width];
+                        if cov >= 1.0 {
+                            paint.fill(row, area.left, y);
+                        } else {
+                            paint.fill_uniform(row, area.left, y, cov);
+                        }
+                        continue;
+                    }
+
                     self.coverage.resize(width, 0.0);
                     if row_clean {
                         fill_coverage_clean_row::<EVEN_ODD>(
@@ -447,6 +494,7 @@ impl Paths {
                             &self.winding_up,
                         );
                     } else {
+                        up_uniform = false;
                         let pixels = index * width..(index + 1) * width;
                         fill_coverage_row::<EVEN_ODD>(
                             &mut self.coverage,
@@ -465,6 +513,7 @@ impl Paths {
         }
 
         self.row_has_crossings.clear();
+        self.up_first_steps_zero = false;
     }
 }
 
@@ -474,9 +523,19 @@ fn blend_solid_chunk(
     cov: [f32; 4],
     alpha: f32,
     opaque_px: u32,
+    full_is_opaque: bool,
+    full_layer: blend::Layer,
     colors: &[Channels; 4],
 ) {
     if cov == [0.0; 4] {
+        return;
+    }
+    if cov == [1.0; 4] {
+        if full_is_opaque {
+            *dst = [opaque_px; 4];
+        } else {
+            blend::blend_four_uniform_layer(dst, full_layer);
+        }
         return;
     }
     let weights = [
@@ -519,6 +578,8 @@ fn blend_solid_clean_row<const EVEN_ODD: bool>(
     winding_up: &[f32],
     alpha: f32,
     opaque_px: u32,
+    full_is_opaque: bool,
+    full_layer: blend::Layer,
     colors: &[Channels; 4],
     channels: Channels,
 ) {
@@ -527,7 +588,15 @@ fn blend_solid_clean_row<const EVEN_ODD: bool>(
     let (wu_blocks, wu_tail) = winding_up.as_chunks::<4>();
     for (dst, &wu) in dst_blocks.iter_mut().zip(wu_blocks) {
         let cov = coverage_no_closeness_4::<EVEN_ODD>(wl, wu);
-        blend_solid_chunk(dst, cov, alpha, opaque_px, colors);
+        blend_solid_chunk(
+            dst,
+            cov,
+            alpha,
+            opaque_px,
+            full_is_opaque,
+            full_layer,
+            colors,
+        );
     }
     for (below, &wu) in dst_tail.iter_mut().zip(wu_tail) {
         let cov = coverage_no_closeness::<EVEN_ODD>(first_winding, wu);
@@ -546,6 +615,8 @@ fn blend_solid_row<const EVEN_ODD: bool>(
     winding_up: &mut [f32],
     alpha: f32,
     opaque_px: u32,
+    full_is_opaque: bool,
+    full_layer: blend::Layer,
     colors: &[Channels; 4],
     channels: Channels,
 ) {
@@ -579,7 +650,15 @@ fn blend_solid_row<const EVEN_ODD: bool>(
         } else {
             coverage_4::<EVEN_ODD>(wl, next_wu, *lc, *uc)
         };
-        blend_solid_chunk(dst, cov, alpha, opaque_px, colors);
+        blend_solid_chunk(
+            dst,
+            cov,
+            alpha,
+            opaque_px,
+            full_is_opaque,
+            full_layer,
+            colors,
+        );
     }
 
     for (((((below, &ls), &us), &lc), &uc), wu) in dst_tail
@@ -1337,5 +1416,82 @@ mod tests {
         assert!(paths.up.closeness.iter().all(|&v| v == 0.0));
         assert_eq!(paths.left.steps.len(), 16);
         assert_eq!(paths.row_has_crossings, vec![false; 4]);
+    }
+
+    #[test]
+    fn uniform_clean_rows_and_full_coverage_solid_match_reference() {
+        let width = 17usize;
+        let height = 8usize;
+        let area = DamageRegion {
+            left: 3,
+            top: 2,
+            right: 3 + width as i32,
+            bottom: 2 + height as i32,
+        };
+        let bounds = Bounds {
+            origin: gpui::point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: gpui::size(ScaledPixels(32.0), ScaledPixels(32.0)),
+        };
+        let backgrounds = [
+            gpui::Background::from(gpui::hsla(0.4, 0.7, 0.5, 1.0)),
+            gpui::Background::from(gpui::hsla(0.15, 0.65, 0.45, 0.63)),
+            gpui::linear_gradient(
+                45.0,
+                gpui::linear_color_stop(gpui::hsla(0.55, 0.7, 0.5, 1.0), 0.0),
+                gpui::linear_color_stop(gpui::hsla(0.85, 0.7, 0.5, 0.7), 1.0),
+            ),
+        ];
+        // Exercise clean uniform rows (up_first_steps_zero = true), non-zero up.first_steps guard
+        // (up_first_steps_zero = false), and mixed clean/crossed rows for non-zero and even-odd.
+        for up_first_nonzero in [false, true] {
+            for backdrop in [0.0f32, 0.5, 1.0, 2.0] {
+                for even_odd in [false, true] {
+                    for (bg_idx, bg) in backgrounds.iter().enumerate() {
+                        let setup = |paths: &mut Paths, allow_fast: bool| {
+                            paths.left.reset(width * height, height);
+                            paths.up.reset(width * height, width);
+                            paths.row_has_crossings.clear();
+                            paths.row_has_crossings.resize(height, !allow_fast);
+                            paths.up_first_steps_zero = allow_fast && !up_first_nonzero;
+                            if up_first_nonzero {
+                                paths.up.first_steps[5] = 1.0;
+                                paths.up.first_steps[11] = -0.5;
+                            }
+                            paths.left.first_steps[0] = 0.0;
+                            paths.left.first_steps[1] = 1.0;
+                            paths.left.first_steps[2] = -0.4;
+                            paths.left.first_steps[4] = 0.4;
+                            // Row 5 has crossings to verify up_uniform resets cleanly afterward.
+                            paths.row_has_crossings[5] = true;
+                            paths.left.steps[5 * width + 2] = 0.5;
+                            paths.left.closeness[5 * width + 2] = 0.8;
+                            paths.up.steps[5 * width + 6] = 1.0;
+                        };
+                        let mut opt = Paths::default();
+                        setup(&mut opt, true);
+                        let mut opt_px = vec![0xff22_4466u32; 32 * 16];
+                        let mut opt_canvas = Canvas::new(&mut opt_px, 32, 16);
+                        let mut s1 = Strips::default();
+                        let mut r1 = Ramps::default();
+                        let mut p1 = BackgroundPaint::new(bg, &bounds, area, &mut s1, &mut r1);
+                        opt.fill(backdrop, even_odd, &mut p1, &mut opt_canvas, area);
+
+                        let mut ref_p = Paths::default();
+                        setup(&mut ref_p, false);
+                        let mut ref_px = vec![0xff22_4466u32; 32 * 16];
+                        let mut ref_canvas = Canvas::new(&mut ref_px, 32, 16);
+                        let mut s2 = Strips::default();
+                        let mut r2 = Ramps::default();
+                        let mut p2 = BackgroundPaint::new(bg, &bounds, area, &mut s2, &mut r2);
+                        ref_p.fill(backdrop, even_odd, &mut p2, &mut ref_canvas, area);
+
+                        assert_eq!(
+                            opt_px, ref_px,
+                            "up_first_nonzero={up_first_nonzero} backdrop={backdrop} even_odd={even_odd} bg={bg_idx}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
