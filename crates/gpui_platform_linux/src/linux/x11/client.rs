@@ -65,7 +65,7 @@ use crate::linux::{
 };
 use crate::linux::{
     ComposeField, ImeInput, LinuxCommon, LinuxKeyboardLayout, RendererContext, X11Window,
-    modifiers_from_xinput_info,
+    modifiers_from_xinput_info, usable_scale,
 };
 
 use crate::linux::dropped_content::{
@@ -5131,12 +5131,11 @@ fn xft_dpi_scale_factor(resource_database: &Database) -> Option<f32> {
         .ok()
         .flatten()?;
     let scale = dpi / 96.0; // base dpi
-    if valid_scale_factor(scale) {
-        Some(scale)
-    } else {
+    let usable = usable_scale(scale);
+    if usable.is_none() {
         log::warn!("Ignoring invalid Xft.dpi value {dpi} (scale factor {scale})");
-        None
     }
+    usable
 }
 
 fn get_randr_scale_factor(connection: &XCBConnection, screen_index: usize) -> Option<f32> {
@@ -5403,7 +5402,7 @@ fn parse_xsettings_scale_factor(data: &[u8]) -> Option<f32> {
             return None;
         };
         let scale = value as f32;
-        (scale > 1.0 && valid_scale_factor(scale)).then_some(scale)
+        usable_scale(scale).filter(|scale| *scale > 1.0)
     })
 }
 
@@ -7060,6 +7059,44 @@ mod tests {
         ] {
             let db = Database::new_from_data(data.as_bytes());
             assert_eq!(xft_dpi_scale_factor(&db), None, "for {data:?}");
+        }
+    }
+
+    #[test]
+    fn scales_that_no_window_can_use_are_not_taken_from_the_desktop() {
+        for data in [
+            "Xft.dpi: 1e9\n",
+            "Xft.dpi: 100000\n",
+            "Xft.dpi: 1e-30\n",
+            "Xft.dpi: 23\n",
+            "Xft.dpi: 1537\n",
+            "Xft.dpi: 3.4e38\n",
+        ] {
+            let db = Database::new_from_data(data.as_bytes());
+            assert_eq!(xft_dpi_scale_factor(&db), None, "for {data:?}");
+        }
+        for (data, expected) in [
+            ("Xft.dpi: 24\n", 0.25),
+            ("Xft.dpi: 120\n", 1.25),
+            ("Xft.dpi: 168\n", 1.75),
+            ("Xft.dpi: 288\n", 3.0),
+            ("Xft.dpi: 1536\n", 16.0),
+        ] {
+            let db = Database::new_from_data(data.as_bytes());
+            assert_eq!(xft_dpi_scale_factor(&db), Some(expected), "for {data:?}");
+        }
+        let window_scale = |value| {
+            let data = xsettings_test_data(
+                true,
+                &[(b"Gdk/WindowScalingFactor", XSettingValue::Integer(value))],
+            );
+            parse_xsettings_scale_factor(&data)
+        };
+        for value in [0, -2, 17, 1000, i32::MAX, i32::MIN] {
+            assert_eq!(window_scale(value), None, "{value}");
+        }
+        for value in [2, 3, 4, 16] {
+            assert_eq!(window_scale(value), Some(value as f32), "{value}");
         }
     }
 }

@@ -36,7 +36,7 @@ use super::cpu_surface::WaylandCpuSurface;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, Renderer, RendererContext, TitlebarDoubleClick,
-    WaylandClientStatePtr, get_window,
+    WaylandClientStatePtr, get_window, usable_extent, usable_scale, usable_whole_scale,
     window::{WindowEvents, WindowState},
 };
 use gpui::{
@@ -1956,11 +1956,15 @@ impl WaylandWindowStatePtr {
     pub(crate) fn handle_fractional_scale_event(&self, event: wp_fractional_scale_v1::Event) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             let is_toplevel = self.state.borrow().has_toplevel_viewport();
-            self.rescale(if is_toplevel {
+            let scale = if is_toplevel {
                 toplevel_scale(scale)
             } else {
                 scale as f32 / FRACTIONAL_SCALE_DENOMINATOR
-            });
+            };
+            let Some(scale) = usable_scale(scale) else {
+                return;
+            };
+            self.rescale(scale);
             self.request_redraw();
         }
     }
@@ -2070,11 +2074,9 @@ impl WaylandWindowStatePtr {
             // Only the size is needed, the position is the compositor's. The following
             // xdg_surface.configure applies the change.
             xdg_popup::Event::Configure { width, height, .. } => {
-                let size = if width <= 0 || height <= 0 {
-                    None
-                } else {
-                    Some(size(px(width as f32), px(height as f32)))
-                };
+                let size = usable_extent(width)
+                    .zip(usable_extent(height))
+                    .map(|(width, height)| size(px(width as f32), px(height as f32)));
 
                 self.state.borrow_mut().in_progress_configure = Some(InProgressConfigure {
                     size,
@@ -2118,7 +2120,9 @@ impl WaylandWindowStatePtr {
                 state.outputs.remove(&output.id());
             }
             wl_surface::Event::PreferredBufferScale { factor } => {
-                if scale_source == SurfaceScaleSource::PreferredBuffer {
+                if scale_source == SurfaceScaleSource::PreferredBuffer
+                    && usable_whole_scale(factor).is_some()
+                {
                     state.buffer_scale = Some(factor);
                     drop(state);
                     self.rescale(factor as f32);
@@ -3225,6 +3229,8 @@ impl ResizeEdgeWaylandExt for ResizeEdge {
 
 impl InProgressConfigure {
     fn toplevel(width: i32, height: i32, states: &[u8]) -> Self {
+        let width = usable_extent(width).unwrap_or(0);
+        let height = usable_extent(height).unwrap_or(0);
         let mut configure = Self {
             size: (width != 0 || height != 0).then(|| size(px(width as f32), px(height as f32))),
             fullscreen: false,

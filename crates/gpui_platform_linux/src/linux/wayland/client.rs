@@ -98,7 +98,7 @@ use crate::linux::{
     capslock_from_xkb, copy_fd, cursor_style_to_icon_names, external_drag_offer,
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, paths_from_uri_list, pinch_delta, read_fd_with_limit, reveal_path_internal,
-    take_compose_state,
+    take_compose_state, usable_extent, usable_whole_scale,
     wayland::{
         clipboard::{
             Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer, remove_offer,
@@ -395,7 +395,7 @@ impl InProgressOutput {
                 self.name = Some(name);
             }
             wl_output::Event::Scale { factor } => {
-                self.scale = Some(factor);
+                self.scale = usable_whole_scale(factor);
             }
             wl_output::Event::Geometry {
                 x,
@@ -428,6 +428,7 @@ impl InProgressOutput {
                 // output isn't using.
                 if let WEnum::Value(flags) = flags
                     && flags.contains(wl_output::Mode::Current)
+                    && let Some((width, height)) = usable_extent(width).zip(usable_extent(height))
                 {
                     self.size = Some(size(DevicePixels(width), DevicePixels(height)));
                     self.refresh_interval = refresh_interval_from_millihertz(refresh);

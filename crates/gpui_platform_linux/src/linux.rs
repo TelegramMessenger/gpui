@@ -61,6 +61,33 @@ use std::rc::Rc;
 
 use gpui::WindowingModes;
 
+/// The scales that a window takes from the desktop or the compositor.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+const SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.25..=16.0;
+
+/// The largest width or height of a window. The X server takes 16 bits of it.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+const MAX_EXTENT: i32 = u16::MAX as i32;
+
+/// The scale that a desktop or compositor says, if a window can use it.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn usable_scale(scale: f32) -> Option<f32> {
+    SCALE_RANGE.contains(&scale).then_some(scale)
+}
+
+/// The whole scale of a wl_output, which is at least 1.
+#[cfg(feature = "wayland")]
+pub(crate) fn usable_whole_scale(scale: i32) -> Option<i32> {
+    usable_scale(scale as f32).filter(|scale| *scale >= 1.0)?;
+    Some(scale)
+}
+
+/// A width or height that a window can have.
+#[cfg(feature = "wayland")]
+pub(crate) fn usable_extent(length: i32) -> Option<i32> {
+    (1..=MAX_EXTENT).contains(&length).then_some(length)
+}
+
 /// Returns the default platform implementation for the current OS.
 ///
 /// A windowed platform connects to the display server the process environment names, or starts

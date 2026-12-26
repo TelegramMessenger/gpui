@@ -900,3 +900,139 @@ fn drag_picture_follows_the_surface_scale_and_ends_with_the_drag() {
         );
     }
 }
+
+fn first_output_answer(session: &mut Session, mode: (u32, u32), scale: i32) {
+    use wayland_client::protocol::wl_output;
+
+    let output = session.bound("wl_output");
+    let name = string_arguments("");
+    let geometry = [&[0, 0, 600, 340, 0][..], &name, &name, &[0]].concat();
+    session.emit(output, wl_output::EVT_GEOMETRY_OPCODE, &geometry);
+    let mode = [wl_output::Mode::Current.bits(), mode.0, mode.1, 60_000];
+    session.emit(output, wl_output::EVT_MODE_OPCODE, &mode);
+    session.emit(output, wl_output::EVT_SCALE_OPCODE, &[scale as u32]);
+    session.emit(output, wl_output::EVT_DONE_OPCODE, &[]);
+}
+
+#[test]
+fn an_output_scale_that_no_window_can_use_leaves_the_scale_of_one() {
+    use wayland_client::protocol::wl_compositor;
+
+    for scale in [0, -2, 17, 1_000_000, i32::MIN] {
+        let mut session = Session::connect_to_version(5, &[]);
+        first_output_answer(&mut session, (3840, 2160), scale);
+        let window = session.open_window(1, WindowKind::Normal);
+        assert_eq!(window.scale_factor(), 1., "scale {scale}");
+        let compositor = session.bound("wl_compositor");
+        let surface = session.last_request(compositor, wl_compositor::REQ_CREATE_SURFACE_OPCODE)[0];
+        let set_buffer_scale = session.requests(surface, wl_surface::REQ_SET_BUFFER_SCALE_OPCODE);
+        assert!(
+            set_buffer_scale.iter().all(|arguments| arguments == &[1]),
+            "scale {scale}: {set_buffer_scale:?}"
+        );
+        assert_eq!(
+            window.display().map(|display| display.bounds().size),
+            Some(size(px(3840.), px(2160.))),
+            "scale {scale}"
+        );
+    }
+}
+
+#[test]
+fn an_output_mode_without_a_size_is_not_a_display() {
+    for mode in [
+        (0, 0),
+        (0, 1080),
+        (u32::MAX, 1080),
+        (1920, u32::MAX),
+        (70_000, 1080),
+    ] {
+        let mut session = Session::connect_to_version(5, &[]);
+        first_output_answer(&mut session, mode, 1);
+        let window = session.open_window(1, WindowKind::Normal);
+        assert!(window.display().is_none(), "mode {mode:?}");
+    }
+}
+
+#[test]
+fn a_fractional_scale_from_the_compositor_that_is_wrong_keeps_the_last_good_one() {
+    let mut session =
+        Session::connect(&[("wp_viewporter", 1), ("wp_fractional_scale_manager_v1", 1)]);
+    let window = session.open_window(1, WindowKind::Normal);
+    let manager = session.bound("wp_fractional_scale_manager_v1");
+    let get_scale = wp_fractional_scale_manager_v1::REQ_GET_FRACTIONAL_SCALE_OPCODE;
+    let scale = session.last_request(manager, get_scale)[0];
+    let preferred = wp_fractional_scale_v1::EVT_PREFERRED_SCALE_OPCODE;
+    for numerator in [0, 1, 29, 1921, u32::MAX] {
+        session.emit(scale, preferred, &[numerator]);
+        assert_eq!(window.scale_factor(), 1., "first answer {numerator}");
+    }
+    for (numerator, expected) in [
+        (120, 1.),
+        (150, 1.25),
+        (180, 1.5),
+        (210, 1.75),
+        (240, 2.),
+        (300, 2.5),
+        (360, 3.),
+        (30, 0.25),
+        (1920, 16.),
+    ] {
+        session.emit(scale, preferred, &[numerator]);
+        assert_eq!(window.scale_factor(), expected, "answer {numerator}");
+    }
+    session.emit(scale, preferred, &[300]);
+    for numerator in [0, 1, 29, 1921, u32::MAX] {
+        session.emit(scale, preferred, &[numerator]);
+        assert_eq!(window.scale_factor(), 2.5, "after a good one {numerator}");
+    }
+}
+
+#[test]
+fn a_buffer_scale_from_the_compositor_that_is_wrong_keeps_the_last_good_one() {
+    use wayland_client::protocol::wl_compositor;
+
+    let mut session = Session::connect(&[]);
+    let window = session.open_window(1, WindowKind::Normal);
+    let compositor = session.bound("wl_compositor");
+    let surface = session.last_request(compositor, wl_compositor::REQ_CREATE_SURFACE_OPCODE)[0];
+    let preferred = wl_surface::EVT_PREFERRED_BUFFER_SCALE_OPCODE;
+    for factor in [0, -1, 17, i32::MAX, i32::MIN] {
+        session.emit(surface, preferred, &[factor as u32]);
+        assert_eq!(window.scale_factor(), 1., "first answer {factor}");
+    }
+    for factor in [1, 2, 3, 16] {
+        session.emit(surface, preferred, &[factor as u32]);
+        assert_eq!(window.scale_factor(), factor as f32);
+    }
+    for factor in [0, -1, 17, i32::MAX, i32::MIN] {
+        session.emit(surface, preferred, &[factor as u32]);
+        assert_eq!(window.scale_factor(), 16., "after a good one {factor}");
+    }
+}
+
+#[test]
+fn a_configure_without_a_usable_size_leaves_the_size_to_the_window() {
+    for (width, height) in [
+        (-5, -5),
+        (i32::MAX, i32::MAX),
+        (i32::MIN, 100),
+        (65_536, 65_536),
+        (0, 0),
+    ] {
+        let mut session = Session::connect(&[]);
+        let window = session.open_window(1, WindowKind::Normal);
+        let wm_base = session.bound("xdg_wm_base");
+        let surface = session.last_request(wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[0];
+        let toplevel = session.last_request(surface, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+        let configure = [width as u32, height as u32, 0];
+        session.emit(toplevel, xdg_toplevel::EVT_CONFIGURE_OPCODE, &configure);
+        session.emit(surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[1]);
+        let content = window.content_size();
+        assert!(
+            content.width > px(0.) && content.height > px(0.),
+            "{width}x{height}: {content:?}"
+        );
+        assert!(content.width <= px(65_535.) && content.height <= px(65_535.));
+    }
+}

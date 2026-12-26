@@ -1,0 +1,1 @@
+gpui_platform_linux: Ignore a window scale below 0.25 or above 16, an output without a usable mode and a window size beyond 65535 pixels when the desktop or the compositor reports one, instead of drawing windows at scale 0, scale -2 or the size of the screen on X11 and Wayland.
