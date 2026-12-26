@@ -72,6 +72,10 @@ impl AppCell {
         }
     }
 
+    pub(crate) fn is_borrowed(&self) -> bool {
+        self.check_available().is_ok() && self.app.try_borrow_mut().is_err()
+    }
+
     #[track_caller]
     pub(crate) fn read<R>(&self, read: impl FnOnce(&App) -> R) -> R {
         self.try_read(read).unwrap()

@@ -42,6 +42,10 @@ impl AsyncApp {
         Ok(ApplicationHandle { cell })
     }
 
+    pub(crate) fn is_borrowed(&self) -> bool {
+        self.app.upgrade().is_some_and(|cell| cell.is_borrowed())
+    }
+
     /// Reads without flushing effects. The closure runs only if the app is available.
     #[track_caller]
     pub fn try_read<R>(&self, read: impl FnOnce(&App) -> R) -> Result<R, AppAccessError> {
