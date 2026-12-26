@@ -7,6 +7,7 @@
 use gpui_util::collections::FxHashMap;
 use std::cell::Cell;
 use std::io;
+use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -92,7 +93,8 @@ impl PostedNotifications {
         let Some(posts) = self.by_tag.get_mut(tag) else {
             return false;
         };
-        if post < posts.first {
+        // A server can answer a post after a later one of the same tag.
+        if post < posts.first || posts.shown.is_some_and(|(shown, _)| shown > post) {
             return false;
         }
         posts.shown = Some((post, id));
@@ -308,6 +310,9 @@ struct ServerConnection {
     server: Option<String>,
     /// The posts on screen by the server's id.
     shown: FxHashMap<u32, Post>,
+    /// The posts that the server didn't answer in time, by the serial of the call. It still shows
+    /// them, and the answer can arrive later.
+    unanswered: FxHashMap<NonZeroU32, Post>,
 }
 
 impl ServerConnection {
@@ -344,6 +349,7 @@ impl ServerConnection {
             messages,
             server: server.map(|owner| owner.to_string()),
             shown: FxHashMap::default(),
+            unanswered: FxHashMap::default(),
         })
     }
 
@@ -364,38 +370,37 @@ impl ServerConnection {
                     }
                     closed.send(()).ok();
                 }
-                Either::Right((Some(Ok(message)), _)) => self.receive(&message),
+                Either::Right((Some(Ok(message)), _)) => self.receive(&message).await,
                 Either::Left((None, _)) | Either::Right(_) => return,
             }
         }
     }
 
     async fn show(&mut self, post: Post, arguments: NotifyArguments) {
-        let id = match self.notify(&post, &arguments).await {
-            Ok(Some(id)) => id,
+        let call = match self.notify_call(&post, &arguments).await {
+            Ok(Some(call)) => call,
             Ok(None) => return,
-            Err(error) => {
-                self.posted.lock().finish(&post.tag, post.number);
-                log::warn!("failed to show system notification: {error}");
-                return;
-            }
+            Err(error) => return self.fail(&post, error),
         };
-        if self.posted.lock().record(&post.tag, post.number, id) {
-            self.shown.insert(id, post);
-        } else {
-            self.close(id).await.ok();
+        match self.call(&call).await {
+            Err(zbus::Error::InputOutput(error)) if error.kind() == io::ErrorKind::TimedOut => {
+                log::warn!("the notification server didn't answer in time");
+                let serial = call.primary_header().serial_num();
+                self.unanswered.insert(serial, post);
+            }
+            reply => self.answer(post, reply).await,
         }
     }
 
-    /// Returns the server's id, or `None` if the app doesn't want the post anymore.
-    async fn notify(
+    /// Returns the `Notify` call for the post, or `None` if the app doesn't want the post anymore.
+    async fn notify_call(
         &mut self,
         post: &Post,
         arguments: &NotifyArguments,
-    ) -> zbus::Result<Option<u32>> {
+    ) -> zbus::Result<Option<Message>> {
         // Without an answer, `Notify` fails for the same reason.
         let capabilities: Vec<String> = self
-            .call(method("GetCapabilities").build(&())?)
+            .call(&method("GetCapabilities").build(&())?)
             .await
             .and_then(|reply| reply.body().deserialize())
             .unwrap_or_default();
@@ -406,24 +411,64 @@ impl ServerConnection {
             }
             posted.shown_id(&post.tag).unwrap_or(0)
         };
-        let reply = self
-            .call(arguments.message(replaced, &capabilities)?)
-            .await?;
-        if !self.is_from_server(&reply) {
-            let error = io::Error::other("the notification server was replaced");
-            return Err(error.into());
+        arguments.message(replaced, &capabilities).map(Some)
+    }
+
+    /// Takes the server's answer to the `Notify` call of the post.
+    async fn answer(&mut self, post: Post, reply: zbus::Result<Message>) {
+        let id = reply.and_then(|reply| {
+            if !self.is_from_server(&reply) {
+                let error = io::Error::other("the notification server was replaced");
+                return Err(error.into());
+            }
+            reply.body().deserialize::<u32>()
+        });
+        let id = match id {
+            Ok(id) => id,
+            Err(error) => return self.fail(&post, error),
+        };
+        let (replaced, wanted, on_screen) = {
+            let mut posted = self.posted.lock();
+            let replaced = posted.shown_id(&post.tag);
+            let wanted = posted.record(&post.tag, post.number, id);
+            (replaced, wanted, posted.shown_id(&post.tag))
+        };
+        if wanted {
+            self.shown.insert(id, post);
         }
-        Ok(Some(reply.body().deserialize()?))
+        // A post that was sent before the id of the earlier one was known didn't replace it.
+        let stale = if wanted { replaced } else { Some(id) };
+        if let Some(stale) = stale.filter(|stale| on_screen != Some(*stale)) {
+            self.shown.remove(&stale);
+            self.withdraw(stale).await;
+        }
+    }
+
+    fn fail(&mut self, post: &Post, error: zbus::Error) {
+        self.posted.lock().finish(&post.tag, post.number);
+        log::warn!("failed to show system notification: {error}");
+    }
+
+    /// Closes a notification without waiting for the answer, which a late `Notify` answer can
+    /// ask for while another call waits for its own.
+    async fn withdraw(&mut self, id: u32) {
+        let sent = async {
+            let call = method("CloseNotification").build(&id)?;
+            self.connection.send(&call).await
+        };
+        if let Err(error) = sent.await {
+            log::warn!("failed to close system notification: {error}");
+        }
     }
 
     async fn close(&mut self, id: u32) -> zbus::Result<()> {
-        self.call(method("CloseNotification").build(&id)?).await?;
+        self.call(&method("CloseNotification").build(&id)?).await?;
         Ok(())
     }
 
     /// Returns the reply to `call`, after handling the signals that the server sent before it.
-    async fn call(&mut self, call: Message) -> zbus::Result<Message> {
-        self.connection.send(&call).await?;
+    async fn call(&mut self, call: &Message) -> zbus::Result<Message> {
+        self.connection.send(call).await?;
         let serial = Some(call.primary_header().serial_num());
         // A server that hangs must not hold up what comes after this call.
         let mut timeout = self.executor.timer(self.call_timeout);
@@ -436,7 +481,7 @@ impl ServerConnection {
             };
             let message = message?;
             if message.header().reply_serial() != serial {
-                self.receive(&message);
+                self.receive(&message).await;
             } else if message.message_type() == message::Type::Error {
                 return Err(message.into());
             } else {
@@ -452,7 +497,16 @@ impl ServerConnection {
         sender.is_some() && sender == self.server.as_deref()
     }
 
-    fn receive(&mut self, message: &Message) {
+    async fn receive(&mut self, message: &Message) {
+        let serial = message.header().reply_serial();
+        if let Some(post) = serial.and_then(|serial| self.unanswered.remove(&serial)) {
+            let reply = if message.message_type() == message::Type::Error {
+                Err(message.clone().into())
+            } else {
+                Ok(message.clone())
+            };
+            return self.answer(post, reply).await;
+        }
         if let Some(server) = parse_new_server(message) {
             // The notifications of the last one went with it, and the next one gives their ids to
             // others.
@@ -648,6 +702,8 @@ mod tests {
         posted.record(&tag, second, 7);
         assert!(!posted.is_latest(&tag, first));
         assert!(posted.is_latest(&other, unrelated));
+        assert!(!posted.record(&tag, first, 6));
+        assert_eq!(posted.shown_id(&tag), Some(7));
 
         assert!(posted.finish(&tag, second));
         assert!(!posted.is_latest(&tag, first));
@@ -1287,6 +1343,130 @@ mod tests {
         };
         run_on_private_bus(
             "a_server_that_does_not_answer_does_not_hold_up_later_posts",
+            scenario,
+        );
+    }
+
+    /// Connects like the app, but lets the test send each post, so that it knows when the server
+    /// was given up on.
+    async fn connect_to_slow_server(
+        executor: &BackgroundExecutor,
+        notifications: &mut SystemNotificationState,
+    ) -> (ServerConnection, mpsc::UnboundedReceiver<Request>) {
+        let connection = ServerConnection::open(
+            notifications.posted.clone(),
+            notifications.responses.sender(),
+            executor.clone(),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("connect to the bus");
+        let (requests, pending_requests) = mpsc::unbounded();
+        notifications.requests = requests;
+        (connection, pending_requests)
+    }
+
+    async fn send_next_post(
+        connection: &mut ServerConnection,
+        requests: &mut mpsc::UnboundedReceiver<Request>,
+    ) {
+        match requests.next().await {
+            Some(Request::Show(post, arguments)) => connection.show(post, arguments).await,
+            _ => panic!("expected a post"),
+        }
+    }
+
+    #[test]
+    fn a_notification_answered_too_late_can_still_be_clicked() {
+        let scenario = async {
+            let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+            let executor = platform.foreground_executor().background_executor();
+            let mut notifications = SystemNotificationState::new();
+            let mut responses = notifications.responses.take_receiver().expect("a receiver");
+            let (answer, slow_answer) = oneshot::channel();
+            let (server, mut received) = Server::start_with(Some(slow_answer)).await;
+            let (mut connection, mut requests) =
+                connect_to_slow_server(&executor, &mut notifications).await;
+
+            notifications.show(&executor, None, notification("chat", "Slow"));
+            send_next_post(&mut connection, &mut requests).await;
+            assert_eq!(received.next().await, notify("Slow", 0));
+            answer.send(()).expect("the server waits");
+            let _connection = executor.spawn(connection.run(requests));
+
+            notifications.show(&executor, None, notification("call", "Bob"));
+            assert_eq!(received.next().await, notify("Bob", 0));
+            emit(&server, "ActivationToken", (1, "for Slow")).await;
+            emit(&server, "ActionInvoked", (1, "gpui-action-0")).await;
+            emit(&server, "ActionInvoked", (2, "gpui-action-0")).await;
+
+            let (response, token) = responses.next().await.expect("a response");
+            assert_eq!(response.tag, "chat");
+            assert_eq!(response.action_id, Some("Slow".into()));
+            assert_eq!(token.as_deref(), Some("for Slow"));
+        };
+        run_on_private_bus(
+            "a_notification_answered_too_late_can_still_be_clicked",
+            scenario,
+        );
+    }
+
+    #[test]
+    fn a_notification_dismissed_before_the_late_answer_is_closed() {
+        let scenario = async {
+            let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+            let executor = platform.foreground_executor().background_executor();
+            let mut notifications = SystemNotificationState::new();
+            let (answer, slow_answer) = oneshot::channel();
+            let (_server, mut received) = Server::start_with(Some(slow_answer)).await;
+            let (mut connection, mut requests) =
+                connect_to_slow_server(&executor, &mut notifications).await;
+
+            notifications.show(&executor, None, notification("chat", "Slow"));
+            send_next_post(&mut connection, &mut requests).await;
+            assert_eq!(received.next().await, notify("Slow", 0));
+            notifications.dismiss(&executor, "chat").await;
+            answer.send(()).expect("the server waits");
+            let _connection = executor.spawn(connection.run(requests));
+
+            notifications.show(&executor, None, notification("call", "Bob"));
+            assert_eq!(received.next().await, Some(ServerCall::Close(1)));
+            assert_eq!(received.next().await, notify("Bob", 0));
+        };
+        run_on_private_bus(
+            "a_notification_dismissed_before_the_late_answer_is_closed",
+            scenario,
+        );
+    }
+
+    #[test]
+    fn a_notification_posted_again_before_the_late_answer_is_shown_once() {
+        let scenario = async {
+            let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+            let executor = platform.foreground_executor().background_executor();
+            let mut notifications = SystemNotificationState::new();
+            let mut responses = notifications.responses.take_receiver().expect("a receiver");
+            let (answer, slow_answer) = oneshot::channel();
+            let (server, mut received) = Server::start_with(Some(slow_answer)).await;
+            let (mut connection, mut requests) =
+                connect_to_slow_server(&executor, &mut notifications).await;
+
+            notifications.show(&executor, None, notification("chat", "Slow"));
+            send_next_post(&mut connection, &mut requests).await;
+            assert_eq!(received.next().await, notify("Slow", 0));
+            notifications.show(&executor, None, notification("chat", "Bob"));
+            send_next_post(&mut connection, &mut requests).await;
+            answer.send(()).expect("the server waits");
+            let _connection = executor.spawn(connection.run(requests));
+
+            assert_eq!(received.next().await, notify("Bob", 0));
+            assert_eq!(received.next().await, Some(ServerCall::Close(1)));
+            emit(&server, "ActionInvoked", (2, "gpui-action-0")).await;
+            let (response, _) = responses.next().await.expect("a response");
+            assert_eq!(response.action_id, Some("Bob".into()));
+        };
+        run_on_private_bus(
+            "a_notification_posted_again_before_the_late_answer_is_shown_once",
             scenario,
         );
     }
