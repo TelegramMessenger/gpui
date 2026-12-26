@@ -1424,6 +1424,13 @@ impl D3D11Renderer {
         !self.window_buffers_released && self.resources.is_some()
     }
 
+    /// Whether no frame was presented to the current buffers yet, so that the window shows nothing.
+    pub fn is_blank(&self) -> bool {
+        self.resources
+            .as_ref()
+            .is_some_and(|resources| !resources.shows_frame)
+    }
+
     /// Resizes the render target, requesting device recovery if the resize fails.
     pub fn resize(&mut self, new_size: Size<DevicePixels>) {
         if let Err(error) = self.try_resize(new_size) {

@@ -3451,6 +3451,132 @@ pub(crate) mod tests {
         )?
     }
 
+    #[cfg(all(feature = "d3d11", feature = "test-support"))]
+    #[test]
+    fn a_window_that_gave_back_its_buffers_shows_its_picture_again() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::{BufferRelease, IntoElement, Styled, WindowBounds, div};
+        use std::{rc::Rc, time::Duration};
+        use windows::Win32::{
+            Foundation::{COLORREF, RECT},
+            Graphics::{
+                Dwm::DwmFlush,
+                Gdi::{
+                    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+                    GetPixel, ReleaseDC, SelectObject,
+                },
+            },
+            Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
+            System::SystemServices::{PowerMonitorOff, PowerMonitorOn},
+            UI::WindowsAndMessaging::{
+                DispatchMessageW, GetWindowRect, MSG, PM_REMOVE, PW_RENDERFULLCONTENT,
+                PeekMessageW, SW_HIDE, SW_SHOWNA, ShowWindow,
+            },
+        };
+
+        struct Red;
+        impl gpui::Render for Red {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div().size_full().bg(gpui::red())
+            }
+        }
+
+        // What the compositor shows in the middle of the window.
+        fn color(hwnd: super::HWND) -> anyhow::Result<COLORREF> {
+            // SAFETY: The test owns this live HWND, and every object is released after its last use.
+            unsafe {
+                DwmFlush()?;
+                let mut rect = RECT::default();
+                GetWindowRect(hwnd, &mut rect)?;
+                let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+                let screen = GetDC(None);
+                let dc = CreateCompatibleDC(Some(screen));
+                let bitmap = CreateCompatibleBitmap(screen, width, height);
+                let previous = SelectObject(dc, bitmap.into());
+                PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).ok()?;
+                let color = GetPixel(dc, width / 2, height / 2);
+                SelectObject(dc, previous);
+                DeleteObject(bitmap.into()).ok()?;
+                DeleteDC(dc).ok()?;
+                ReleaseDC(None, screen);
+                Ok(color)
+            }
+        }
+
+        const RED: COLORREF = COLORREF(0x0000ff);
+        BufferRelease::set_delay(Duration::ZERO);
+        let _restore_delay = gpui_util::defer(|| BufferRelease::set_delay(Duration::from_secs(30)));
+
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (view, hwnd, vsync) =
+                    open_idle_vsync_window_with(cx, &platform, &worker, || Red).await?;
+                let window = platform.window_for_test(hwnd).context("missing window")?;
+                let deliver = async |cx: &mut gpui::AsyncWindowContext| {
+                    request_frames(&vsync, &worker);
+                    let reported = crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
+                    let mut message = MSG::default();
+                    // SAFETY: Dispatch only the vsync scan's messages to the live test window.
+                    unsafe {
+                        while PeekMessageW(&mut message, Some(hwnd), reported, reported, PM_REMOVE)
+                            .as_bool()
+                        {
+                            DispatchMessageW(&message);
+                        }
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(30))
+                        .await;
+                    request_frames(&vsync, &worker);
+                    paint(hwnd)
+                };
+                let lock = |locked| platform.notify_session_lock_for_test(locked);
+                let display = |status| platform.broadcast_display_status_for_test(status);
+                let show = |command| {
+                    // SAFETY: The test owns this live HWND.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, command);
+                    }
+                };
+                let changes: [(&str, &dyn Fn(), &dyn Fn()); 3] = [
+                    ("lock", &|| lock(true), &|| lock(false)),
+                    ("display", &|| display(PowerMonitorOff), &|| {
+                        display(PowerMonitorOn)
+                    }),
+                    ("hide", &|| show(SW_HIDE), &|| show(SW_SHOWNA)),
+                ];
+                let mut empty = vec![];
+                for (change, hide, show) in changes {
+                    view.update(cx, |_, _, cx| cx.notify())?;
+                    deliver(cx).await?;
+                    ensure!(color(hwnd)? == RED, "{change}: the window did not draw");
+                    hide();
+                    deliver(cx).await?;
+                    ensure!(
+                        !window.state.renderer.borrow().holds_window_buffers(),
+                        "{change}: the window kept its buffers"
+                    );
+                    show();
+                    deliver(cx).await?;
+                    if color(hwnd)? != RED {
+                        empty.push(change);
+                    }
+                }
+                ensure!(empty.is_empty(), "the window came back empty: {empty:?}");
+                Ok(())
+            },
+        )?
+    }
+
     /// A shader that inverts a texture and that nothing has compiled yet, as those are found by the address of their
     /// source.
     #[cfg(feature = "d3d11")]

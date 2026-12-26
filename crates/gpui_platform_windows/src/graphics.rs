@@ -182,6 +182,15 @@ impl GraphicsRenderer {
         }
     }
 
+    pub(crate) fn is_blank(&self) -> bool {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref renderer) => renderer.is_blank(),
+            #[cfg(test)]
+            Self::Unrendered => false,
+        }
+    }
+
     pub(crate) fn forget_presented_frame(&mut self) {
         match *self {
             #[cfg(feature = "d3d11")]

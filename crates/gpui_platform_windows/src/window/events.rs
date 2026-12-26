@@ -2421,9 +2421,12 @@ impl WindowsWindowInner {
                 (None, FrameRequestSource::NativeCallback),
                 |(at, source)| (Some(at), source),
             );
+            // A window that got its buffers back shows nothing until a frame is presented,
+            // even if nothing in it changed.
+            let is_blank = self.state.renderer.borrow().is_blank();
             request_frame(RequestFrameOptions {
                 bypass_inactive_throttling: false,
-                require_presentation: false,
+                require_presentation: is_blank,
                 force_render,
                 signal_at,
                 signal_source,

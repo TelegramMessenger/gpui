@@ -93,7 +93,11 @@ gpui_platform_windows = { path = ".", default-features = false, features = ["win
 image = { workspace = true, features = ["bmp", "png"] }
 # For a UI Automation client in tests, which sees what a screen reader sees, and for replacing the
 # registry a test process sees.
-windows = { workspace = true, features = ["Win32_System_Registry", "Win32_UI_Accessibility"] }
+windows = { workspace = true, features = [
+    "Win32_Storage_Xps",
+    "Win32_System_Registry",
+    "Win32_UI_Accessibility",
+] }
 
 [package.metadata.docs.rs]
 targets = ["x86_64-pc-windows-msvc"]
