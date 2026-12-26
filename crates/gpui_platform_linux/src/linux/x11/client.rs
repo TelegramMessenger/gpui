@@ -190,6 +190,8 @@ impl From<xim::ClientError> for EventHandlerError {
 
 struct Xdnd {
     source: xproto::Window,
+    /// The events that this connection selected on the source before it began to watch it.
+    source_events: Option<EventMask>,
     target: xproto::Window,
     drag_type: xproto::Atom,
     position: Point<Pixels>,
@@ -1836,6 +1838,7 @@ impl X11Client {
         let mut state = self.0.borrow_mut();
         let Xdnd {
             source,
+            source_events,
             target,
             position,
             data,
@@ -1857,6 +1860,15 @@ impl X11Client {
         let atoms = state.atoms;
         let is_blocked = state.is_blocked(target);
         drop(state);
+        if let Some(events) = source_events {
+            let events = ChangeWindowAttributesAux::new().event_mask(events);
+            let restore = connection.change_window_attributes(source, &events);
+            // The source may be gone.
+            if let Some(restore) = restore.log_err() {
+                restore.ignore_error();
+            }
+            xcb_flush(&connection);
+        }
 
         let window = self.get_window(target).filter(|_| entered);
         let success = success && !is_blocked && window.is_some();
@@ -2077,8 +2089,12 @@ impl X11Client {
                     });
                     drop(state);
                     self.end_xdnd(false);
+                    let connection = self.0.borrow().xcb_connection.clone();
+                    let source_events =
+                        watch_xdnd_source(&connection, source).log_with_level(Level::Warn)?;
                     self.0.borrow_mut().xdnd_state = Some(Xdnd {
                         source,
+                        source_events,
                         target: event.window,
                         drag_type,
                         position: Point::default(),
@@ -2172,6 +2188,19 @@ impl X11Client {
                     };
                     drop(state);
                     self.end_xdnd(accepted);
+                }
+            }
+            // A source that ends in the middle of a drag sends no `XdndLeave`. After a drop, what
+            // it has sent is still read, and the request's deadline ends the wait for the rest.
+            Event::DestroyNotify(event) => {
+                let state = self.0.borrow();
+                let ends_drag = state
+                    .xdnd_state
+                    .as_ref()
+                    .is_some_and(|drag| drag.source == event.window && !drag.drop_received);
+                drop(state);
+                if ends_drag {
+                    self.end_xdnd(false);
                 }
             }
             Event::SelectionNotify(event) => {
@@ -4744,6 +4773,29 @@ fn xdnd_read_property(
         connection.get_property(true, window, property, AtomEnum::ANY, 0, max_words),
     )
     .log_err()
+}
+
+/// Asks to hear when the window of a drag's source is destroyed, also by the X server when its
+/// program ends. Returns the events to select again after the drag, if they changed.
+fn watch_xdnd_source(
+    connection: &XCBConnection,
+    source: xproto::Window,
+) -> anyhow::Result<Option<EventMask>> {
+    let attributes = get_reply(
+        || "Failed to look at the XDnD source",
+        connection.get_window_attributes(source),
+    )?;
+    let selected = attributes.your_event_mask;
+    if selected.contains(EventMask::STRUCTURE_NOTIFY) {
+        return Ok(None);
+    }
+    let events = selected | EventMask::STRUCTURE_NOTIFY;
+    let events = ChangeWindowAttributesAux::new().event_mask(events);
+    check_reply(
+        || "Failed to watch the XDnD source",
+        connection.change_window_attributes(source, &events),
+    )?;
+    Ok(Some(selected))
 }
 
 fn xdnd_send_finished(

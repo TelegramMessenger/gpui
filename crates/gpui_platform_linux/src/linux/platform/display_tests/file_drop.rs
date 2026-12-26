@@ -6,7 +6,7 @@ use gpui::{
     AsyncApp, ClipboardItem, ExternalContent, ExternalContentKinds, ExternalPaths, Image,
     ImageFormat, MouseMoveEvent, Pixels, Point, Window, div, point, prelude::*, px,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 use x11rb::{
     connection::Connection as _,
     protocol::{
@@ -165,6 +165,9 @@ enum Transfer {
     Late,
     Empty,
     Invalid,
+    /// In chunks, from a source whose window is destroyed after the drop. `XdndFinished` goes to
+    /// that window, so the transfer ends with its last chunk.
+    Closed,
 }
 
 fn connect_source() -> (RustConnection, u32) {
@@ -584,6 +587,97 @@ pub(super) fn drag_offer(target: u32, offer: &str, data: &[u8]) -> Vec<u32> {
     }
 }
 
+/// A program that ends in the middle of a drag leaves no file for the next click to drop.
+pub(super) async fn check_source_gone(cx: &mut AsyncApp) {
+    let (drops, mut dropped) = mpsc::unbounded();
+    let (drag_moves, _dragged) = mpsc::unbounded();
+    let handle = open_window(cx, point(px(40.), px(40.)), move |_| DropTarget {
+        drops,
+        drag_moves,
+    })
+    .await;
+    let id = x11_window(handle, cx);
+    let target = id.parse().unwrap();
+
+    let drag = async move { drag_over(target) };
+    let (connection, source) = cx.background_executor().spawn(drag).await;
+    assert!(cx.update(|cx| cx.has_active_drag()));
+    assert!(is_watched(&connection, source));
+    // A drag that leaves takes the watch with it.
+    send(&connection, target, "XdndLeave", [source, 0, 0, 0, 0]);
+    wait_until(cx, |cx| !cx.update(|cx| cx.has_active_drag())).await;
+    wait_until(cx, |_| !is_watched(&connection, source)).await;
+
+    // The X server destroys the windows of a program that ends.
+    let drag = async move { drag_over(target) };
+    let (connection, _) = cx.background_executor().spawn(drag).await;
+    assert!(cx.update(|cx| cx.has_active_drag()));
+    drop(connection);
+    wait_until(cx, |cx| !cx.update(|cx| cx.has_active_drag())).await;
+    let status = Command::new("xdotool")
+        .args(["mousemove", "--window", &id, "32", "32", "click", "1"])
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    pause(cx).await;
+    assert!(dropped.try_recv().is_err());
+
+    // The source is gone before its drag is read.
+    let (connection, source) = connect_source();
+    let gone = connection.generate_id().unwrap();
+    let uri_list = atom(&connection, "text/uri-list");
+    let position = position_inside(&connection, target);
+    let copy = atom(&connection, "XdndActionCopy");
+    let enter = [gone, 5 << 24, uri_list, 0, 0];
+    send(&connection, target, "XdndEnter", enter);
+    send(
+        &connection,
+        target,
+        "XdndPosition",
+        [gone, 0, position, 0, copy],
+    );
+    pause(cx).await;
+    assert!(!cx.update(|cx| cx.has_active_drag()));
+    // The connection still works.
+    connection.destroy_window(source).unwrap();
+    let drag = async move { drag_and_drop(target, b"file:///tmp/file", Transfer::Direct) };
+    assert!(cx.background_executor().spawn(drag).await);
+    let file = vec![PathBuf::from("/tmp/file")];
+    assert_eq!(dropped.next().await, Some(file.clone()));
+
+    // A source may destroy its window after the drop, while the file is still being read.
+    let drag = async move { drag_and_drop(target, b"file:///tmp/file", Transfer::Closed) };
+    assert!(cx.background_executor().spawn(drag).await);
+    assert_eq!(dropped.next().await, Some(file));
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+/// Whether a program asks to hear when the window is destroyed.
+fn is_watched(connection: &RustConnection, window: u32) -> bool {
+    let attributes = connection.get_window_attributes(window).unwrap();
+    let selected = attributes.reply().unwrap().all_event_masks;
+    selected.contains(EventMask::STRUCTURE_NOTIFY)
+}
+
+async fn pause(cx: &mut AsyncApp) {
+    cx.background_executor()
+        .timer(Duration::from_millis(200))
+        .await;
+}
+
+async fn wait_until(cx: &mut AsyncApp, mut done: impl FnMut(&mut AsyncApp) -> bool) {
+    for _ in 0..20 {
+        if done(cx) {
+            return;
+        }
+        pause(cx).await;
+    }
+    panic!("the drag didn't end");
+}
+
 /// Drags a file over the window, and returns when the window accepts it.
 fn drag_over(target: u32) -> (RustConnection, u32) {
     let (connection, source) = connect_source();
@@ -640,7 +734,8 @@ fn drag_and_drop(target: u32, uri_list: &[u8], transfer: Transfer) -> bool {
         | Transfer::Incremental
         | Transfer::Restart
         | Transfer::Stalled
-        | Transfer::Late => uri_list,
+        | Transfer::Late
+        | Transfer::Closed => uri_list,
     };
     // Граница первого чанка проходит внутри символа UTF-8.
     let split = (b"file:///tmp/dropped/".len() + 1).min(uri_list.len());
@@ -695,6 +790,10 @@ fn drag_and_drop(target: u32, uri_list: &[u8], transfer: Transfer) -> bool {
                 {
                     send("XdndDrop", [source, 0, 0, 0, 0]);
                 }
+                if matches!(transfer, Transfer::Closed) {
+                    connection.destroy_window(source).unwrap();
+                    connection.flush().unwrap();
+                }
             }
             Event::PropertyNotify(event) if event.state == Property::DELETE => {
                 let Some(active) = request else { continue };
@@ -718,6 +817,9 @@ fn drag_and_drop(target: u32, uri_list: &[u8], transfer: Transfer) -> bool {
                     write(active, chunk);
                 } else {
                     deleted_terminator = true;
+                    if matches!(transfer, Transfer::Closed) {
+                        return true;
+                    }
                 }
             }
             Event::DestroyNotify(event)
