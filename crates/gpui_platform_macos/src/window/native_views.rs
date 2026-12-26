@@ -100,16 +100,43 @@ struct Placement {
     view: [f64; 4],
 }
 
+fn is_finite_bounds(bounds: Bounds<ScaledPixels>) -> bool {
+    bounds.origin.x.0.is_finite()
+        && bounds.origin.y.0.is_finite()
+        && bounds.size.width.0.is_finite()
+        && bounds.size.height.0.is_finite()
+        && bounds.right().0.is_finite()
+        && bounds.bottom().0.is_finite()
+}
+
+fn is_valid_clip(bounds: Bounds<ScaledPixels>) -> bool {
+    bounds.origin.x.0.is_finite()
+        && bounds.origin.y.0.is_finite()
+        && !bounds.size.width.0.is_nan()
+        && !bounds.size.height.0.is_nan()
+        && !bounds.right().0.is_nan()
+        && !bounds.bottom().0.is_nan()
+}
+
 impl Placement {
     /// Places a view with the given bounds and clip, both in device pixels
     /// from the top left of the GPUI view, whose frame is `gpui_frame`.
-    /// Returns `None` if the clip leaves none of the view visible.
+    /// Returns `None` if the clip leaves none of the view visible or if any
+    /// input or resulting frame is non-finite.
     fn new(
         bounds: Bounds<ScaledPixels>,
         content_mask: Bounds<ScaledPixels>,
         scale_factor: f64,
         gpui_frame: [f64; 4],
     ) -> Option<Self> {
+        if !scale_factor.is_finite()
+            || scale_factor <= 0.0
+            || !gpui_frame.into_iter().all(f64::is_finite)
+            || !is_finite_bounds(bounds)
+            || !is_valid_clip(content_mask)
+        {
+            return None;
+        }
         let visible = bounds.intersect(&content_mask);
         if visible.is_empty() {
             return None;
@@ -128,10 +155,16 @@ impl Placement {
         };
         let container = to_frame(visible);
         let [x, y, width, height] = to_frame(bounds);
-        Some(Self {
-            container,
-            view: [x - container[0], y - container[1], width, height],
-        })
+        let view = [x - container[0], y - container[1], width, height];
+        if !container.into_iter().chain(view).all(f64::is_finite)
+            || container[2] <= 0.0
+            || container[3] <= 0.0
+            || view[2] <= 0.0
+            || view[3] <= 0.0
+        {
+            return None;
+        }
+        Some(Self { container, view })
     }
 }
 
@@ -352,7 +385,13 @@ pub(super) fn update_background(state: &mut MacWindowState, scene: &Scene) {
         .iter()
         .rev()
         .map(|native_view| Rgba::from(native_view.background))
-        .find(|background| background.a > 0.);
+        .find(|background| {
+            background.a.is_finite()
+                && background.a > 0.
+                && background.r.is_finite()
+                && background.g.is_finite()
+                && background.b.is_finite()
+        });
     if state.native_views.background == background {
         return;
     }
@@ -1596,6 +1635,57 @@ mod tests {
             Some(id(1)),
             false
         ));
+    }
+
+    #[test]
+    fn placement_rejects_non_finite_geometry_and_invalid_scale() {
+        let scaled = |x: f32, y: f32, width: f32, height: f32| Bounds {
+            origin: point(ScaledPixels::from(x), ScaledPixels::from(y)),
+            size: size(ScaledPixels::from(width), ScaledPixels::from(height)),
+        };
+        let gpui_frame = [0., 10., 400., 300.];
+        let bounds = scaled(100., 40., 200., 200.);
+        let mask = scaled(0., 0., 800., 600.);
+
+        // A `NaN` content mask must hide the view rather than dropping the clip.
+        for bad_mask in [
+            scaled(f32::NAN, 0., 800., 600.),
+            scaled(0., f32::NAN, 800., 600.),
+            scaled(0., 0., f32::NAN, 600.),
+            scaled(0., 0., 800., f32::NAN),
+            scaled(f32::NEG_INFINITY, 0., 800., 600.),
+        ] {
+            assert_eq!(Placement::new(bounds, bad_mask, 2., gpui_frame), None);
+        }
+
+        // Non-finite view bounds or overflowed edges must not produce `NaN`/`Inf` frames.
+        for bad_bounds in [
+            scaled(f32::NAN, 40., 200., 200.),
+            scaled(100., f32::NAN, 200., 200.),
+            scaled(100., 40., f32::NAN, 200.),
+            scaled(100., 40., 200., f32::INFINITY),
+            scaled(f32::MAX, 40., f32::MAX, 200.),
+        ] {
+            assert_eq!(Placement::new(bad_bounds, mask, 2., gpui_frame), None);
+        }
+
+        // Non-positive or non-finite scale factors and non-finite GPUI frames must be rejected.
+        for bad_scale in [0., -2., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(Placement::new(bounds, mask, bad_scale, gpui_frame), None);
+        }
+        assert_eq!(
+            Placement::new(bounds, mask, 2., [f64::NAN, 10., 400., 300.]),
+            None
+        );
+        assert_eq!(
+            Placement::new(bounds, mask, 2., [0., 10., 400., f64::INFINITY]),
+            None
+        );
+        // Tiny subnormal scale that overflows point conversion to infinity must be rejected.
+        assert_eq!(
+            Placement::new(bounds, mask, f64::MIN_POSITIVE, gpui_frame),
+            None
+        );
     }
 
     #[test]

@@ -15,8 +15,26 @@ pub(crate) fn drag_image(
     pointer: NSPoint,
     scale: f32,
 ) -> Option<(Retained<NSImage>, NSRect)> {
-    let mut pixels = picture.to_premultiplied_bgra()?;
+    if !scale.is_finite() || scale <= 0.0 || !pointer.x.is_finite() || !pointer.y.is_finite() {
+        return None;
+    }
     let DragPicture { image: _, bounds } = picture;
+    let points = |pixels: i32| f64::from(pixels) / f64::from(scale);
+    let size = NSSize::new(points(bounds.size.width.0), points(bounds.size.height.0));
+    let origin = NSPoint::new(
+        pointer.x + points(bounds.origin.x.0),
+        pointer.y - points(bounds.origin.y.0) - size.height,
+    );
+    if !size.width.is_finite()
+        || !size.height.is_finite()
+        || size.width <= 0.0
+        || size.height <= 0.0
+        || !origin.x.is_finite()
+        || !origin.y.is_finite()
+    {
+        return None;
+    }
+    let mut pixels = picture.to_premultiplied_bgra()?;
     let (columns, rows) = (bounds.size.width.0 as usize, bounds.size.height.0 as usize);
     // SAFETY: `pixels` holds `rows` rows of `columns` 4-byte pixels and outlives the context. The
     // image keeps a copy of them.
@@ -33,12 +51,6 @@ pub(crate) fn drag_image(
         )?;
         CGBitmapContextCreateImage(Some(&context))?
     };
-    let points = |pixels: i32| f64::from(pixels) / f64::from(scale);
-    let size = NSSize::new(points(bounds.size.width.0), points(bounds.size.height.0));
-    let origin = NSPoint::new(
-        pointer.x + points(bounds.origin.x.0),
-        pointer.y - points(bounds.origin.y.0) - size.height,
-    );
     let image = NSImage::initWithCGImage_size(NSImage::alloc(), &image, size);
     Some((image, NSRect::new(origin, size)))
 }
@@ -87,5 +99,31 @@ mod tests {
         }
         assert_eq!(shown[..4], [100, 50, 25, 128]);
         assert_eq!(shown[188..], [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn drag_image_rejects_invalid_scale_and_pointer() {
+        let pixels = vec![200, 100, 50, 128, 10, 20, 30, 255];
+        let frame = ImageFrame::from_bgra(1, 2, pixels, Default::default()).unwrap();
+        let picture = DragPicture {
+            image: RenderImage::from_frames([frame]).into(),
+            bounds: Bounds::new(point(-4, -6), size(6, 8)).map(DevicePixels),
+        };
+        for scale in [0.0_f32, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                drag_image(&picture, NSPoint::new(100., 50.), scale).is_none(),
+                "expected None for scale {scale:?}"
+            );
+        }
+        for pointer in [
+            NSPoint::new(f64::NAN, 50.),
+            NSPoint::new(100., f64::INFINITY),
+            NSPoint::new(f64::NEG_INFINITY, 50.),
+        ] {
+            assert!(
+                drag_image(&picture, pointer, 2.).is_none(),
+                "expected None for pointer {pointer:?}"
+            );
+        }
     }
 }

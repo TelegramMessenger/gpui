@@ -1,0 +1,1 @@
+gpui_platform_macos: Hardened native view placement and drag image geometry against non-finite values and invalid scales, prevented dangling platform pointers and unretained dock menu returns in AppKit delegate callbacks, and checked keyboard layout data and `UCKeyTranslate` status.

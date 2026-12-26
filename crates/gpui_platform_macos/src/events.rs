@@ -9,7 +9,7 @@ use crate::{
     LMGetKbdType, NSStringExt, TISCopyCurrentKeyboardLayoutInputSource, TISGetInputSourceProperty,
     UCKeyTranslate, kTISPropertyUnicodeKeyLayoutData,
 };
-use core_foundation::data::{CFDataGetBytePtr, CFDataRef};
+use core_foundation::data::{CFDataGetBytePtr, CFDataGetLength, CFDataRef};
 use core_graphics::event::CGKeyCode;
 use objc2::{msg_send, runtime::AnyObject};
 use objc2_app_kit::{
@@ -203,7 +203,7 @@ pub(crate) unsafe fn platform_input_from_native(
                             window_height - px(native_event.locationInWindow().y as f32),
                         ),
                         modifiers: read_modifiers(native_event),
-                        click_count: native_event.clickCount() as usize,
+                        click_count: click_count_from_native(native_event.clickCount()),
                         first_mouse: false,
                     })
                 })
@@ -227,7 +227,7 @@ pub(crate) unsafe fn platform_input_from_native(
                             window_height - px(native_event.locationInWindow().y as f32),
                         ),
                         modifiers: read_modifiers(native_event),
-                        click_count: native_event.clickCount() as usize,
+                        click_count: click_count_from_native(native_event.clickCount()),
                     })
                 })
             }
@@ -592,13 +592,18 @@ impl CurrentKeyboardLayout {
                 source,
                 kTISPropertyUnicodeKeyLayoutData as *const c_void,
             ) as CFDataRef;
-            if layout_data.is_null() {
+            if layout_data.is_null() || CFDataGetLength(layout_data) <= 0 {
+                let _: () = msg_send![source, release];
+                return None;
+            }
+            let data: *const c_void = CFDataGetBytePtr(layout_data).cast();
+            if data.is_null() {
                 let _: () = msg_send![source, release];
                 return None;
             }
             Some(Self {
                 source,
-                data: CFDataGetBytePtr(layout_data).cast(),
+                data,
                 keyboard_type,
             })
         }
@@ -633,7 +638,7 @@ impl CurrentKeyboardLayout {
         let mut dead_key_state = 0;
         let mut buffer_size = 0;
         for key in [code, CG_SPACE_KEY] {
-            unsafe {
+            let status = unsafe {
                 UCKeyTranslate(
                     self.data,
                     key,
@@ -645,13 +650,28 @@ impl CurrentKeyboardLayout {
                     buffer.len(),
                     &mut buffer_size,
                     buffer.as_mut_ptr(),
-                );
+                )
+            };
+            if status != 0 {
+                return 0;
             }
             if dead_key_state == 0 {
                 break;
             }
         }
-        buffer_size
+        translated_utf16_len(0, buffer_size, buffer.len())
+    }
+}
+
+fn click_count_from_native(count: isize) -> usize {
+    usize::try_from(count).unwrap_or(0)
+}
+
+fn translated_utf16_len(status: u32, actual_len: usize, max_len: usize) -> usize {
+    if status != 0 {
+        0
+    } else {
+        actual_len.min(max_len)
     }
 }
 
@@ -977,5 +997,18 @@ mod tests {
                 assert!(!stroke.modifiers.function);
             }
         }
+    }
+
+    #[test]
+    fn negative_click_counts_and_uc_key_translate_errors_are_clamped() {
+        assert_eq!(click_count_from_native(-1), 0);
+        assert_eq!(click_count_from_native(isize::MIN), 0);
+        assert_eq!(click_count_from_native(0), 0);
+        assert_eq!(click_count_from_native(3), 3);
+
+        assert_eq!(translated_utf16_len(1, 2, 4), 0);
+        assert_eq!(translated_utf16_len(0, 0, 4), 0);
+        assert_eq!(translated_utf16_len(0, 3, 4), 3);
+        assert_eq!(translated_utf16_len(0, 99, 4), 4);
     }
 }
