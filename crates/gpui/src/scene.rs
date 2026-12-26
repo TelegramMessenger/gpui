@@ -1310,7 +1310,7 @@ impl Scene {
             // Equal draw orders can belong to distinct groups. Move both in the same cycle.
             sort_with_payload(&mut self.quads, groups, scratch, |quad| (quad.order, 0));
         }
-        self.paths.sort_by_key(|path| path.order);
+        sort_by_order(&mut self.paths, scratch, |path| path.order);
         sort_in_place(&mut self.underlines, scratch, |underline| {
             (underline.order, 0)
         });
@@ -1323,10 +1323,11 @@ impl Scene {
         sort_in_place(&mut self.polychrome_sprites, scratch, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
         });
-        self.customs.sort_by_key(|custom| custom.order);
-        self.surfaces.sort_by_key(|surface| surface.order);
-        self.native_views
-            .sort_by_key(|native_view| native_view.order);
+        sort_by_order(&mut self.customs, scratch, |custom| custom.order);
+        sort_by_order(&mut self.surfaces, scratch, |surface| surface.order);
+        sort_by_order(&mut self.native_views, scratch, |native_view| {
+            native_view.order
+        });
         self.frame_peaks.shadows = self.frame_peaks.shadows.max(self.shadows.len());
         self.frame_peaks.quads = self.frame_peaks.quads.max(self.quads.len());
         self.frame_peaks.paths = self.frame_peaks.paths.max(self.paths.len());
@@ -1671,30 +1672,59 @@ fn sort_in_place<T: Copy>(
     sort_with_payload(primitives, &mut Vec::<()>::new(), scratch, key);
 }
 
+fn sort_by_order<T>(primitives: &mut [T], scratch: &mut SortScratch, key: impl Fn(&T) -> u32) {
+    let Some(used_perm) = fill_sort_perm(primitives, scratch, |item| (key(item), 0)) else {
+        return;
+    };
+    if used_perm {
+        apply_swap_permutation(primitives, &mut scratch.perm[..primitives.len()], |i| i);
+    } else {
+        apply_swap_permutation(primitives, &mut scratch.keys, |entry| &mut entry.1);
+    }
+}
+
 fn sort_with_payload<T: Copy, P: Copy + Default>(
     primitives: &mut [T],
     payload: &mut Vec<P>,
     scratch: &mut SortScratch,
     key: impl Fn(&T) -> (u32, u32),
 ) {
+    let Some(used_perm) = fill_sort_perm(primitives, scratch, &key) else {
+        return;
+    };
+    // Trailing ungrouped quads have no entry until a permutation needs one.
+    payload.resize(primitives.len(), P::default());
+    if used_perm {
+        apply_permutation(
+            primitives,
+            payload,
+            &mut scratch.perm[..primitives.len()],
+            |index| index,
+        );
+    } else {
+        apply_permutation(primitives, payload, &mut scratch.keys, |entry| &mut entry.1);
+    }
+}
+
+/// Computes the stable source-index permutation in `scratch.perm` (returning `true`) or
+/// `scratch.keys` (returning `false`). Returns `None` when `primitives` is already sorted.
+fn fill_sort_perm<T>(
+    primitives: &[T],
+    scratch: &mut SortScratch,
+    key: impl Fn(&T) -> (u32, u32),
+) -> Option<bool> {
     // Often all keys are the same, which is cheaper to find out than their order.
-    let Some(first) = primitives.first().map(&key) else {
-        return;
-    };
-    let Some(other) = primitives.iter().position(|item| key(item) != first) else {
-        return;
-    };
+    let first = primitives.first().map(&key)?;
+    let other = primitives.iter().position(|item| key(item) != first)?;
     let joined_key = |item: &T| {
         let (major, minor) = key(item);
         u64::from(major) << 32 | u64::from(minor)
     };
     if primitives[other - 1..].is_sorted_by_key(joined_key) {
-        return;
+        return None;
     }
 
     let len = primitives.len();
-    // Trailing ungrouped quads have no entry until a permutation needs one.
-    payload.resize(len, P::default());
     let (mut min_major, mut min_minor) = key(&primitives[0]);
     let (mut max_major, mut max_minor) = (min_major, min_minor);
     for primitive in &primitives[1..] {
@@ -1765,8 +1795,7 @@ fn sort_with_payload<T: Copy, P: Copy + Default>(
             }
         }
 
-        apply_permutation(primitives, payload, perm, |index| index);
-        return;
+        return Some(true);
     }
 
     let keys = &mut scratch.keys;
@@ -1777,8 +1806,29 @@ fn sort_with_payload<T: Copy, P: Copy + Default>(
     }));
     scratch.frame_peak_keys = scratch.frame_peak_keys.max(keys.len());
     keys.sort_unstable();
+    Some(false)
+}
 
-    apply_permutation(primitives, payload, keys, |entry| &mut entry.1);
+fn apply_swap_permutation<T, K>(
+    primitives: &mut [T],
+    perm: &mut [K],
+    index: impl Fn(&mut K) -> &mut u32,
+) {
+    // Each entry points to its source. Mark visited slots by pointing them at themselves.
+    for start in 0..primitives.len() {
+        if *index(&mut perm[start]) as usize == start {
+            continue;
+        }
+        let mut target = start;
+        loop {
+            let source = std::mem::replace(index(&mut perm[target]), target as u32) as usize;
+            if source == start {
+                break;
+            }
+            primitives.swap(target, source);
+            target = source;
+        }
+    }
 }
 
 fn apply_permutation<T: Copy, P: Copy, K>(
@@ -4773,6 +4823,16 @@ mod tests {
 
             sort_in_place(&mut actual, &mut scratch, |item| (item.major, item.minor));
             assert_eq!(actual, expected);
+
+            let mut by_order: Vec<(u32, usize, Box<u32>)> = case
+                .iter()
+                .enumerate()
+                .map(|(seq, &(major, _))| (major, seq, Box::new(seq as u32)))
+                .collect();
+            let mut expected_order: Vec<(u32, usize, Box<u32>)> = by_order.clone();
+            expected_order.sort_by_key(|item| item.0);
+            sort_by_order(&mut by_order, &mut scratch, |item| item.0);
+            assert_eq!(by_order, expected_order);
         }
     }
 
