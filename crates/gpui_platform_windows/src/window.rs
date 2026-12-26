@@ -41,7 +41,9 @@ use windows::{
 
 use crate::clipboard::{DropFiles, text_formats, with_file_names};
 use crate::display::{
-    WindowsDisplay, available_monitors, get_monitor_info, get_scale_factor_for_monitor,
+    MAX_WINDOW_DIMENSION, WindowsDisplay, available_monitors, get_monitor_info,
+    get_scale_factor_for_monitor, rect_size, scale_factor_from_single_dpi, usable_device_size,
+    usable_scale_factor,
 };
 use crate::dropped_content::{Dropped, Received, has_delivered};
 use crate::graphics::{GraphicsRenderer, WindowGraphics};
@@ -267,10 +269,9 @@ impl WindowsWindowState {
         appearance: WindowAppearance,
         border_offset: WindowBorderOffset,
     ) -> Result<Self> {
-        let scale_factor = {
-            let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
-            monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32
-        };
+        let scale_factor = scale_factor_from_single_dpi(unsafe { GetDpiForWindow(hwnd) })
+            .or_else(|| usable_scale_factor(display.scale_factor()))
+            .unwrap_or(1.0);
         let restore_from_minimized = None;
         let renderer = graphics.create_renderer(hwnd)?;
         let callbacks = Rc::default();
@@ -360,6 +361,9 @@ impl WindowsWindowState {
     }
 
     fn place_rect(&self, rect: RECT, flags: SET_WINDOW_POS_FLAGS) -> Result<()> {
+        let (width, height) = rect_size(rect)
+            .filter(|&(w, h)| w <= MAX_WINDOW_DIMENSION && h <= MAX_WINDOW_DIMENSION)
+            .context("unusable window rect dimensions")?;
         // SAFETY: This task runs on the owner thread of the live HWND.
         unsafe {
             SetWindowPos(
@@ -367,8 +371,8 @@ impl WindowsWindowState {
                 None,
                 rect.left,
                 rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
+                width,
+                height,
                 SWP_NOZORDER | SWP_NOACTIVATE | flags,
             )
         }
@@ -421,7 +425,7 @@ impl WindowsWindowState {
         let mut client = RECT::default();
         // SAFETY: The HWND is live and client is a writable RECT.
         unsafe { GetClientRect(self.hwnd, &mut client) }.log_err()?;
-        let size = size(DevicePixels(client.right), DevicePixels(client.bottom));
+        let size = usable_device_size(client.right, client.bottom)?;
         self.client_size.set(size);
         self.renderer.borrow_mut().restore_window_buffers(size);
         Some(size)
@@ -792,7 +796,12 @@ impl WindowsWindowInner {
                     unsafe { set_window_long(this.hwnd, GWL_STYLE, style.0 as isize) };
                     // DPI or settings changes in fullscreen can have measured a frameless style.
                     // SAFETY: The HWND now has its restored style on the owner thread.
-                    let dpi = unsafe { GetDpiForWindow(this.hwnd) };
+                    let raw_dpi = unsafe { GetDpiForWindow(this.hwnd) };
+                    let dpi = if scale_factor_from_single_dpi(raw_dpi).is_some() {
+                        raw_dpi
+                    } else {
+                        display.dpi()
+                    };
                     this.state
                         .border_offset
                         .update(this.hwnd, dpi, this.hide_title_bar)
@@ -7532,6 +7541,117 @@ pub(crate) mod tests {
             )?;
             assert_eq!(after, before.map(|side| DevicePixels(side.0 * 2)));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unusable_dpi_change_and_scaled_size_messages_keep_the_window_scale_and_size()
+    -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, SendMessageW, WM_DPICHANGED, WM_GETDPISCALEDSIZE,
+        };
+
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let initial_scale = inner.state.scale_factor.get();
+                let initial_content = inner.state.content_size();
+                let mut initial_rect = super::RECT::default();
+                // SAFETY: The window is live, and `initial_rect` outlives the call.
+                unsafe { GetWindowRect(hwnd, &mut initial_rect).unwrap() };
+
+                // Out-of-range DPIs (0, 0.125x, 25x) must be ignored by both messages.
+                for bad_dpi in [0usize, 12, 2400] {
+                    let mut scaled = super::SIZE {
+                        cx: initial_rect.right - initial_rect.left,
+                        cy: initial_rect.bottom - initial_rect.top,
+                    };
+                    let before_scaled = scaled;
+                    // SAFETY: The window is live and arguments outlive SendMessageW.
+                    let handled = unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_GETDPISCALEDSIZE,
+                            Some(super::WPARAM(bad_dpi)),
+                            Some(super::LPARAM(&raw mut scaled as isize)),
+                        )
+                    };
+                    assert_eq!(handled.0, 0, "WM_GETDPISCALEDSIZE accepted dpi {bad_dpi}");
+                    assert_eq!((scaled.cx, scaled.cy), (before_scaled.cx, before_scaled.cy));
+
+                    // SAFETY: The window is live and `initial_rect` outlives the call.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_DPICHANGED,
+                            Some(super::WPARAM(bad_dpi | (bad_dpi << 16))),
+                            Some(super::LPARAM(&raw const initial_rect as isize)),
+                        );
+                    }
+                    assert_eq!(inner.state.scale_factor.get(), initial_scale);
+                    assert_eq!(inner.state.content_size(), initial_content);
+                }
+
+                // Null lparam or tiny/inverted sizes must not crash or corrupt the window.
+                let valid_dpi =
+                    (initial_scale * super::USER_DEFAULT_SCREEN_DPI as f32).round() as usize;
+                // SAFETY: The window is live and handles null lparam defensively.
+                let null_handled = unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_GETDPISCALEDSIZE,
+                        Some(super::WPARAM(valid_dpi)),
+                        Some(super::LPARAM(0)),
+                    )
+                };
+                assert_eq!(null_handled.0, 0);
+
+                let mut tiny = super::SIZE { cx: -5, cy: 0 };
+                // SAFETY: The window is live and `tiny` outlives the call.
+                let tiny_handled = unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_GETDPISCALEDSIZE,
+                        Some(super::WPARAM(valid_dpi)),
+                        Some(super::LPARAM(&raw mut tiny as isize)),
+                    )
+                };
+                assert_eq!(tiny_handled.0, 0);
+                assert_eq!((tiny.cx, tiny.cy), (-5, 0));
+
+                let inverted = super::RECT {
+                    left: 300,
+                    top: 300,
+                    right: 100,
+                    bottom: 100,
+                };
+                // SAFETY: The window is live and `inverted` outlives the call.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_DPICHANGED,
+                        Some(super::WPARAM(valid_dpi | (valid_dpi << 16))),
+                        Some(super::LPARAM(&raw const inverted as isize)),
+                    );
+                    SendMessageW(
+                        hwnd,
+                        WM_DPICHANGED,
+                        Some(super::WPARAM(valid_dpi | (valid_dpi << 16))),
+                        Some(super::LPARAM(0)),
+                    );
+                }
+                let mut final_rect = super::RECT::default();
+                // SAFETY: The window is live and `final_rect` outlives the call.
+                unsafe { GetWindowRect(hwnd, &mut final_rect).unwrap() };
+                assert_eq!(final_rect, initial_rect);
+                assert_eq!(inner.state.scale_factor.get(), initial_scale);
+                assert_eq!(inner.state.content_size(), initial_content);
+            },
+        )?;
         Ok(())
     }
 

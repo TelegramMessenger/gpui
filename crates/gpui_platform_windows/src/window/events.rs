@@ -20,7 +20,10 @@ use windows::{
     core::{Owned, PCWSTR, w},
 };
 
-use crate::display::{WindowsDisplay, get_monitor_info};
+use crate::display::{
+    MAX_WINDOW_DIMENSION, WindowsDisplay, get_monitor_info, rect_size,
+    scale_factor_from_single_dpi, usable_device_size, usable_scale_factor,
+};
 #[cfg(feature = "d3d11")]
 use crate::graphics::GraphicsSession;
 use crate::keyboard::{
@@ -308,19 +311,27 @@ impl WindowsWindowInner {
     }
 
     fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
-        if !self.is_resizable {
+        if !self.is_resizable || lparam.0 == 0 {
             return None;
         }
         let min_size = self.state.min_size.get()?;
-        let scale_factor = self.state.scale_factor.get();
+        let scale_factor = usable_scale_factor(self.state.scale_factor.get()).unwrap_or(1.0);
         let boarder_offset = &self.state.border_offset;
 
         unsafe {
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
             // Rounded like the size a window is created and resized with.
             let min_size = min_size.to_device_pixels(scale_factor);
-            minmax_info.ptMinTrackSize.x = min_size.width.0 + boarder_offset.width_offset.get();
-            minmax_info.ptMinTrackSize.y = min_size.height.0 + boarder_offset.height_offset.get();
+            minmax_info.ptMinTrackSize.x = min_size
+                .width
+                .0
+                .saturating_add(boarder_offset.width_offset.get())
+                .clamp(1, MAX_WINDOW_DIMENSION);
+            minmax_info.ptMinTrackSize.y = min_size
+                .height
+                .0
+                .saturating_add(boarder_offset.height_offset.get())
+                .clamp(1, MAX_WINDOW_DIMENSION);
         }
         Some(0)
     }
@@ -1540,12 +1551,17 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if lparam.0 == 0 {
+            return None;
+        }
         // SAFETY: This is the live HWND receiving the message.
         let minimized = unsafe { IsIconic(handle) }.as_bool();
         if minimized || self.state.is_fullscreen() || self.state.is_maximized() {
             return None;
         }
-        let new_dpi = wparam.0 as u32;
+        let new_dpi = u32::try_from(wparam.0).ok()?;
+        let new_scale = scale_factor_from_single_dpi(new_dpi)?;
+        let current_scale = usable_scale_factor(self.state.scale_factor.get())?;
         let borders = &self.state.border_offset;
         let new_borders = borders.clone();
         new_borders
@@ -1556,16 +1572,24 @@ impl WindowsWindowInner {
             // its new scale. `WM_DPICHANGED` makes up for the difference.
             new_borders.set_top(borders.top_offset.get());
         }
-        // SAFETY: Windows supplies a SIZE that is writable for the duration of this message.
+        // SAFETY: Windows supplies a non-null SIZE that is writable for the duration of this message.
         let window = unsafe { &mut *(lparam.0 as *mut SIZE) };
-        let content = size(
-            DevicePixels(window.cx - borders.width_offset.get()),
-            DevicePixels(window.cy - borders.height_offset.get()),
-        )
-        .to_pixels(self.state.scale_factor.get())
-        .to_device_pixels(new_dpi as f32 / USER_DEFAULT_SCREEN_DPI as f32);
-        window.cx = content.width.0 + new_borders.width_offset.get();
-        window.cy = content.height.0 + new_borders.height_offset.get();
+        let content_width = window.cx.checked_sub(borders.width_offset.get())?;
+        let content_height = window.cy.checked_sub(borders.height_offset.get())?;
+        let content = usable_device_size(content_width, content_height)?
+            .to_pixels(current_scale)
+            .to_device_pixels(new_scale);
+        let new_cx = content
+            .width
+            .0
+            .checked_add(new_borders.width_offset.get())?;
+        let new_cy = content
+            .height
+            .0
+            .checked_add(new_borders.height_offset.get())?;
+        let new_window = usable_device_size(new_cx, new_cy)?;
+        window.cx = new_window.width.0;
+        window.cy = new_window.height.0;
         Some(1)
     }
 
@@ -1575,16 +1599,19 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let new_dpi = u32::from(wparam.loword());
+        let Some(new_scale_factor) = scale_factor_from_single_dpi(new_dpi) else {
+            log::warn!("ignoring WM_DPICHANGED with unusable DPI {new_dpi}");
+            return Some(0);
+        };
         self.state.window_theme.take();
-        let new_dpi = wparam.loword() as f32;
 
         let is_maximized = self.state.is_maximized();
-        let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
         self.state.scale_factor.set(new_scale_factor);
         let previous_top = self.state.border_offset.top_offset.get();
         self.state
             .border_offset
-            .update(handle, new_dpi as u32, self.hide_title_bar)
+            .update(handle, new_dpi, self.hide_title_bar)
             .log_err();
 
         self.state
@@ -1609,15 +1636,19 @@ impl WindowsWindowInner {
             self.state
                 .place_rect(self.state.window_rect_for_frame(frame), SWP_FRAMECHANGED)
                 .log_err();
-        } else {
-            // SAFETY: WM_DPICHANGED supplies a RECT valid for the duration of this message.
+        } else if lparam.0 != 0 {
+            // SAFETY: WM_DPICHANGED supplies a non-null RECT valid for the duration of this message.
             let mut rect = unsafe { *(lparam.0 as *const RECT) };
             if self.hide_title_bar {
-                rect.bottom += self.state.border_offset.top_offset.get() - previous_top;
+                rect.bottom = rect
+                    .bottom
+                    .saturating_add(self.state.border_offset.top_offset.get() - previous_top);
             }
-            self.state
-                .place_rect(rect, SET_WINDOW_POS_FLAGS::default())
-                .log_err();
+            if rect_size(rect).is_some() {
+                self.state
+                    .place_rect(rect, SET_WINDOW_POS_FLAGS::default())
+                    .log_err();
+            }
         }
 
         // `WM_SIZE` and `WM_MOVE` only arrive if the client area's device-pixel

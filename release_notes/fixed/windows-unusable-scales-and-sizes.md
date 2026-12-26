@@ -1,0 +1,1 @@
+gpui_platform_windows: Ignore unusable display scales (outside 0.25x..=16x) and empty, inverted, or oversized window/display dimensions across monitor queries, `GetDpiForWindow`, `WM_DPICHANGED`, `WM_GETDPISCALEDSIZE`, `WM_GETMINMAXINFO`, and `sync_geometry`.
