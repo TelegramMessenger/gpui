@@ -1,9 +1,9 @@
 //! What a window manager and a panel see of a window, over a second X11 client.
 use super::{Probe, file_drop::drag_offer, open_window, x11_window};
-use futures::{StreamExt as _, channel::mpsc};
+use futures::{StreamExt as _, channel::mpsc, channel::oneshot};
 use gpui::{
-    AsyncApp, Pixels, Window, WindowBackgroundAppearance, WindowHandle, WindowOptions, point,
-    prelude::*, px, size,
+    AsyncApp, Pixels, Window, WindowBackgroundAppearance, WindowHandle, WindowOptions,
+    WindowVisibility, point, prelude::*, px, size,
 };
 use std::time::Duration;
 use x11rb::{
@@ -118,6 +118,10 @@ pub(super) async fn check(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     check_focus_under_the_pointer(handle, cx).await;
 
     check_activating_the_app(handle, cx).await;
+
+    check_other_desktop(cx).await;
+
+    check_windows_follow_the_shown_desktop(cx).await;
 }
 
 async fn check_ping(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
@@ -329,4 +333,203 @@ async fn check_activating_the_app(handle: WindowHandle<Probe>, cx: &mut AsyncApp
     below
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
+}
+
+async fn check_other_desktop(cx: &mut AsyncApp) {
+    use WindowVisibility::{Hidden, Visible};
+
+    let handle = open_window(cx, point(px(440.), px(40.)), |_| gpui::EmptyView).await;
+    let id = window_id(handle, cx);
+    let manager = WindowManager::connect();
+    let root = manager.root();
+    let (send, mut changes) = mpsc::unbounded();
+    let _subscription = handle
+        .update(cx, |_, window, _| {
+            window.observe_window_visibility(move |state, _, _| {
+                let _ = send.unbounded_send(state);
+            })
+        })
+        .unwrap();
+    let put = |window, property, desktop: Option<u32>| match desktop {
+        Some(desktop) => manager.set(window, property, AtomEnum::CARDINAL, &[desktop]),
+        None => manager.delete(window, property),
+    };
+    let shown = |desktop| put(root, "_NET_CURRENT_DESKTOP", desktop);
+    let placed = |desktop| put(id, "_NET_WM_DESKTOP", desktop);
+
+    shown(Some(0));
+    placed(Some(0));
+    shown(Some(1));
+    assert_eq!(
+        changes.next().await,
+        Some(Hidden),
+        "another desktop is shown"
+    );
+    shown(Some(0));
+    assert_eq!(changes.next().await, Some(Visible), "the desktop is back");
+    placed(Some(2));
+    assert_eq!(changes.next().await, Some(Hidden), "the window moved away");
+    placed(Some(u32::MAX));
+    assert_eq!(
+        changes.next().await,
+        Some(Visible),
+        "the window is on every desktop"
+    );
+    shown(Some(3));
+    placed(Some(3));
+    shown(Some(4));
+    assert_eq!(changes.next().await, Some(Hidden));
+
+    let (send, next_frame) = oneshot::channel();
+    handle
+        .update(cx, |_, window, _| {
+            window.on_next_frame(move |window, _| {
+                let _ = send.send(window.visibility());
+            });
+        })
+        .unwrap();
+    shown(Some(3));
+    assert_eq!(changes.next().await, Some(Visible));
+    assert_eq!(
+        next_frame.await.unwrap(),
+        Visible,
+        "received a frame on another desktop"
+    );
+    shown(Some(5));
+    assert_eq!(changes.next().await, Some(Hidden));
+    placed(None);
+    assert_eq!(
+        changes.next().await,
+        Some(Visible),
+        "the window manager forgot the window"
+    );
+    placed(Some(6));
+    assert_eq!(changes.next().await, Some(Hidden));
+    shown(None);
+    assert_eq!(
+        changes.next().await,
+        Some(Visible),
+        "the window manager forgot the desktop"
+    );
+    shown(Some(4));
+    assert_eq!(changes.next().await, Some(Hidden));
+    manager
+        .connection
+        .change_property8(
+            PropMode::REPLACE,
+            id,
+            manager.atom("_NET_WM_DESKTOP"),
+            AtomEnum::CARDINAL,
+            &[6],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    assert_eq!(
+        changes.next().await,
+        Some(Visible),
+        "a desktop in the wrong format"
+    );
+    placed(Some(6));
+    assert_eq!(changes.next().await, Some(Hidden));
+    manager.set(id, "_NET_WM_DESKTOP", AtomEnum::ATOM, &[6]);
+    assert_eq!(
+        changes.next().await,
+        Some(Visible),
+        "a desktop of the wrong type"
+    );
+
+    placed(Some(0));
+    shown(Some(0));
+    let (send, next_frame) = oneshot::channel();
+    handle
+        .update(cx, |_, window, _| {
+            window.on_next_frame(move |window, _| {
+                let _ = send.send(window.visibility());
+            });
+        })
+        .unwrap();
+    shown(Some(1));
+    shown(Some(0));
+    assert_eq!(
+        next_frame.await.unwrap(),
+        Visible,
+        "no frame after a quick switch back"
+    );
+    while changes.try_recv().is_ok() {}
+    assert!(changes.try_recv().is_err());
+
+    manager.delete(id, "_NET_WM_DESKTOP");
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+fn watch_visibility(
+    handle: WindowHandle<gpui::EmptyView>,
+    cx: &mut AsyncApp,
+) -> (
+    gpui::Subscription,
+    mpsc::UnboundedReceiver<WindowVisibility>,
+) {
+    let (send, changes) = mpsc::unbounded();
+    let subscription = handle
+        .update(cx, |_, window, _| {
+            window.observe_window_visibility(move |state, _, _| {
+                let _ = send.unbounded_send(state);
+            })
+        })
+        .unwrap();
+    (subscription, changes)
+}
+
+async fn check_windows_follow_the_shown_desktop(cx: &mut AsyncApp) {
+    use WindowVisibility::{Hidden, Visible};
+
+    let first = open_window(cx, point(px(440.), px(40.)), |_| gpui::EmptyView).await;
+    let second = open_window(cx, point(px(440.), px(320.)), |_| gpui::EmptyView).await;
+    let (first_id, second_id) = (window_id(first, cx), window_id(second, cx));
+    let (_first_subscription, mut first_changes) = watch_visibility(first, cx);
+    let (_second_subscription, _second_changes) = watch_visibility(second, cx);
+    let manager = WindowManager::connect();
+    let root = manager.root();
+    let put = |window, property, desktop: u32| {
+        manager.set(window, property, AtomEnum::CARDINAL, &[desktop]);
+    };
+    let shown = |desktop| put(root, "_NET_CURRENT_DESKTOP", desktop);
+    let placed = |window, desktop| put(window, "_NET_WM_DESKTOP", desktop);
+
+    shown(1);
+    placed(first_id, 0);
+    placed(second_id, 1);
+    assert_eq!(first_changes.next().await, Some(Hidden));
+
+    for (window_first, desktop, expected) in [
+        (true, 0, Visible),
+        (false, 1, Hidden),
+        (false, 0, Visible),
+        (true, 1, Hidden),
+    ] {
+        manager.connection.grab_server().unwrap().check().unwrap();
+        if window_first {
+            placed(second_id, desktop);
+            shown(desktop);
+        } else {
+            shown(desktop);
+            placed(second_id, desktop);
+        }
+        manager.connection.ungrab_server().unwrap().check().unwrap();
+        assert_eq!(
+            first_changes.next().await,
+            Some(expected),
+            "the window that stayed on desktop 0 after the other one and the desktop moved"
+        );
+    }
+    manager.delete(root, "_NET_CURRENT_DESKTOP");
+    for (window, id) in [(first, first_id), (second, second_id)] {
+        manager.delete(id, "_NET_WM_DESKTOP");
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
 }

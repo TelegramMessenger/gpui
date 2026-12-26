@@ -107,19 +107,28 @@ pub(crate) struct WindowRef {
     refresh_state: Option<RefreshState>,
     last_visibility: Visibility,
     is_mapped: bool,
+    desktop: Option<u32>,
     xdnd_request_abandoned: bool,
 }
+
+const ALL_DESKTOPS: u32 = u32::MAX;
 
 impl WindowRef {
     pub(crate) fn handle(&self) -> AnyWindowHandle {
         self.window.state.borrow().handle
     }
 
+    fn on_other_desktop(&self, current_desktop: Option<u32>) -> bool {
+        matches!((self.desktop, current_desktop), (Some(window), Some(current))
+            if window != ALL_DESKTOPS && window != current)
+    }
+
     /// Compositing window managers can minimize a window without unmapping
     /// it or sending a `VisibilityNotify`.
-    fn visibility(&self) -> WindowVisibility {
+    fn visibility(&self, current_desktop: Option<u32>) -> WindowVisibility {
         if self.is_mapped
             && !self.is_hidden_by_wm()
+            && !self.on_other_desktop(current_desktop)
             && !matches!(self.last_visibility, Visibility::FULLY_OBSCURED)
         {
             WindowVisibility::Visible
@@ -395,6 +404,7 @@ pub(crate) struct X11ClientState {
     pub(crate) cursor_cache: FxHashMap<CursorStyle, Option<xproto::Cursor>>,
     pub(crate) invisible_cursor_cache: Option<xproto::Cursor>,
     pub(crate) cursor_hidden_window: Option<xproto::Window>,
+    current_desktop: Option<u32>,
 
     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
     finger_scroll: FingerScroll<xproto::Window>,
@@ -717,7 +727,8 @@ impl X11Connection {
             // The root window is told when only the list of monitors changes, for example by
             // `xrandr --setmonitor`.
             let mut events = EventMask::STRUCTURE_NOTIFY;
-            if screen.root == root {
+            if screen.root == root || screen.root == xcb_connection.setup().roots[x_root_index].root
+            {
                 // The desktop's settings, such as the scale, are in a property of the first one.
                 events |= EventMask::PROPERTY_CHANGE;
             }
@@ -889,6 +900,7 @@ impl X11Connection {
                 cursor_styles: FxHashMap::default(),
                 cursor_cache: FxHashMap::default(),
                 cursor_hidden_window: None,
+                current_desktop: None,
                 invisible_cursor_cache: None,
 
                 pointer_device_states,
@@ -1928,6 +1940,12 @@ impl X11Client {
                 self.follow_desktop_settings();
                 return Some(());
             }
+            if event.atom == self.0.borrow().atoms._NET_CURRENT_DESKTOP
+                && self.is_root_window(event.window)
+            {
+                self.follow_desktops(None);
+                return Some(());
+            }
         }
         if let Event::XfixesSelectionNotify(event) = &event {
             let mut state = self.0.borrow_mut();
@@ -1979,7 +1997,8 @@ impl X11Client {
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
                     window_ref.is_mapped = true;
                 }
-                handle_visibility_changed(state, event.window);
+                drop(state);
+                self.follow_desktops(Some(event.window));
             }
             Event::VisibilityNotify(event) => {
                 let mut state = self.0.borrow_mut();
@@ -2209,8 +2228,14 @@ impl X11Client {
                     .property_notify(event)
                     .context("X11: Failed to handle property notify")
                     .log_err();
-                if event.atom == self.0.borrow().atoms._NET_WM_STATE {
+                let (wm_state, wm_desktop) = {
+                    let atoms = &self.0.borrow().atoms;
+                    (atoms._NET_WM_STATE, atoms._NET_WM_DESKTOP)
+                };
+                if event.atom == wm_state {
                     handle_visibility_changed(self.0.borrow_mut(), event.window);
+                } else if event.atom == wm_desktop {
+                    self.follow_desktops(None);
                 }
             }
             // Another client grabbed the keyboard, for example for a global shortcut. The focus
@@ -3230,6 +3255,38 @@ impl X11Client {
             .log_err();
     }
 
+    fn follow_desktops(&self, mapped: Option<xproto::Window>) {
+        let mut state = self.0.borrow_mut();
+        let root = state.xcb_connection.setup().roots[state.x_root_index].root;
+        let atoms = &state.atoms;
+        let (window_atom, current_atom) = (atoms._NET_WM_DESKTOP, atoms._NET_CURRENT_DESKTOP);
+        let before: Vec<_> = state
+            .windows
+            .iter()
+            .map(|(id, window)| (*id, window.on_other_desktop(state.current_desktop)))
+            .collect();
+        state.current_desktop = read_desktop(&state.xcb_connection, root, current_atom);
+        let desktops: Vec<_> = before
+            .iter()
+            .map(|(id, _)| read_desktop(&state.xcb_connection, *id, window_atom))
+            .collect();
+        let current = state.current_desktop;
+        let mut changed = Vec::new();
+        for ((id, was_elsewhere), desktop) in before.into_iter().zip(desktops) {
+            let Some(window) = state.windows.get_mut(&id) else {
+                continue;
+            };
+            window.desktop = desktop;
+            if Some(id) == mapped || window.on_other_desktop(current) != was_elsewhere {
+                changed.push(id);
+            }
+        }
+        drop(state);
+        for window in changed {
+            handle_visibility_changed(self.0.borrow_mut(), window);
+        }
+    }
+
     /// Follows a compositor that starts or ends. Without one, nothing blends the shadow that a window
     /// draws around itself.
     fn follow_compositor(&self) {
@@ -3386,6 +3443,7 @@ impl X11Client {
             refresh_state: None,
             last_visibility: Visibility::UNOBSCURED,
             is_mapped: false,
+            desktop: None,
             xdnd_request_abandoned: false,
         };
 
@@ -3920,7 +3978,7 @@ impl X11ClientState {
                 refresh_rate: Duration::from_micros(1_000_000 / 60),
             });
         }
-        let is_visible = window_ref.visibility().is_visible();
+        let is_visible = window_ref.visibility(self.current_desktop).is_visible();
         match (is_visible, window_ref.refresh_state.take()) {
             (false, refresh_state @ Some(RefreshState::Stopped { .. }))
             | (false, refresh_state @ None)
@@ -4379,7 +4437,7 @@ fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xp
         return;
     };
     let is_mapped = window_ref.is_mapped;
-    let visibility = window_ref.visibility();
+    let visibility = window_ref.visibility(state.current_desktop);
     let window = window_ref.window.clone();
     drop(state);
     window.set_mapped(is_mapped);
@@ -4565,6 +4623,17 @@ fn check_compositor_present(
     )
     .log_with_level(Level::Debug)
     .is_some_and(|reply| reply.owner != x11rb::NONE)
+}
+
+fn read_desktop(
+    xcb_connection: &XCBConnection,
+    window: xproto::Window,
+    property: xproto::Atom,
+) -> Option<u32> {
+    let request =
+        xcb_connection.get_property(false, window, property, xproto::AtomEnum::CARDINAL, 0, 1);
+    let reply = get_reply(|| "Failed to get a desktop", request).log_with_level(Level::Debug)?;
+    reply.value32()?.next()
 }
 
 fn read_net_supported(
