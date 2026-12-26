@@ -13,6 +13,7 @@ use crate::{
     EffectStep, EffectTarget, Hsla, MonochromeSprite, PaintCustom, PolychromeSprite,
     PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite, TileId,
     TransformationMatrix, Underline,
+    buffer_retention::{BufferRetention, shrink_vec},
     effect::{EffectImages, effect_scissor},
     point, size,
 };
@@ -360,6 +361,77 @@ struct Painted {
     region: DamageRegion,
 }
 
+/// Reusable buffers used across [`FrameDamage::advance`] calls.
+#[derive(Default)]
+struct DamageScratch {
+    next_painted: Vec<Painted>,
+    table_slots: Vec<u32>,
+    next_chain: Vec<u32>,
+    pairs: Vec<(usize, usize)>,
+    tails: Vec<usize>,
+    previous: Vec<usize>,
+    frame_peak_table_slots: usize,
+    frame_peak_next_chain: usize,
+    frame_peak_pairs: usize,
+    frame_peak_tails: usize,
+    frame_peak_previous: usize,
+    next_painted_retention: BufferRetention,
+    table_slots_retention: BufferRetention,
+    next_chain_retention: BufferRetention,
+    pairs_retention: BufferRetention,
+    tails_retention: BufferRetention,
+    previous_retention: BufferRetention,
+}
+
+impl DamageScratch {
+    fn finish_frame(&mut self, painted_used: usize) {
+        let table_slots_used = std::mem::take(&mut self.frame_peak_table_slots);
+        let next_chain_used = std::mem::take(&mut self.frame_peak_next_chain);
+        let pairs_used = std::mem::take(&mut self.frame_peak_pairs);
+        let tails_used = std::mem::take(&mut self.frame_peak_tails);
+        let previous_used = std::mem::take(&mut self.frame_peak_previous);
+
+        self.next_painted.clear();
+        shrink_vec(
+            &mut self.next_painted,
+            &mut self.next_painted_retention,
+            painted_used,
+        );
+        self.table_slots.clear();
+        shrink_vec(
+            &mut self.table_slots,
+            &mut self.table_slots_retention,
+            table_slots_used,
+        );
+        self.next_chain.clear();
+        shrink_vec(
+            &mut self.next_chain,
+            &mut self.next_chain_retention,
+            next_chain_used,
+        );
+        self.pairs.clear();
+        shrink_vec(&mut self.pairs, &mut self.pairs_retention, pairs_used);
+        self.tails.clear();
+        shrink_vec(&mut self.tails, &mut self.tails_retention, tails_used);
+        self.previous.clear();
+        shrink_vec(
+            &mut self.previous,
+            &mut self.previous_retention,
+            previous_used,
+        );
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.next_painted.capacity() * size_of::<Painted>()
+            + self.table_slots.capacity() * size_of::<u32>()
+            + self.next_chain.capacity() * size_of::<u32>()
+            + self.pairs.capacity() * size_of::<(usize, usize)>()
+            + self.tails.capacity() * size_of::<usize>()
+            + self.previous.capacity() * size_of::<usize>()
+    }
+}
+
 /// Finds the part of the render target that differs from what it already holds.
 ///
 /// Meant for renderers that draw on the processor. With a GPU, finding the changes takes more
@@ -367,7 +439,11 @@ struct Painted {
 #[derive(Default)]
 pub struct FrameDamage {
     target: Option<FrameTarget>,
+    batches: Vec<PrimitiveBatch>,
+    batches_retention: BufferRetention,
     painted: Vec<Painted>,
+    painted_retention: BufferRetention,
+    scratch: DamageScratch,
     effect_images: EffectImages,
     /// What changed in each of the latest frames, one per buffer of the swap chain.
     /// The buffer about to be drawn into was last drawn that many frames ago.
@@ -378,7 +454,11 @@ impl FrameDamage {
     /// Makes the next frames redraw everything, because the buffers' contents are unknown.
     pub fn reset(&mut self) {
         self.target = None;
+        self.batches = Vec::new();
+        self.batches_retention.reset();
         self.painted = Vec::new();
+        self.painted_retention.reset();
+        self.scratch = DamageScratch::default();
         self.effect_images = EffectImages::default();
     }
 
@@ -404,16 +484,20 @@ impl FrameDamage {
             bottom: target.height as i32,
         };
         let has_outside_content = has_outside_content(scene);
-        let (batches, mut painted) = if has_outside_content {
-            (Vec::new(), Vec::new())
+        if has_outside_content {
+            self.batches = Vec::new();
+            self.batches_retention.reset();
+            self.painted = Vec::new();
+            self.painted_retention.reset();
+            self.scratch = DamageScratch::default();
         } else {
-            let batches = scene.batches().collect::<Vec<_>>();
-            let painted = painted_in_order(scene, &batches);
-            (batches, painted)
-        };
-        let measure = regions_in_order(scene, &batches);
+            self.batches.clear();
+            self.batches.extend(scene.batches());
+            painted_in_order(scene, &self.batches, &mut self.scratch.next_painted);
+        }
+        let measure = regions_in_order(scene, &self.batches);
         if has_outside_content || self.target != Some(target) || buffer_count > self.recent.len() {
-            measure_primitives(&self.painted, &mut painted, measure);
+            measure_primitives(&self.painted, &mut self.scratch.next_painted, measure);
             self.target = (!has_outside_content).then_some(target);
             self.recent.clear();
             self.recent.resize(
@@ -428,11 +512,16 @@ impl FrameDamage {
             match atlas {
                 AtlasChanges::Tiles(_) => {
                     let mut add = |region: DamageRegion| changed.add(region.intersect(whole));
-                    changed_primitives(&self.painted, &mut painted, measure, &mut add);
+                    changed_primitives_with_scratch(
+                        &self.painted,
+                        &mut self.scratch,
+                        measure,
+                        &mut add,
+                    );
                     repainted_tiles(scene, atlas, add);
                 }
                 AtlasChanges::Everything => {
-                    measure_primitives(&self.painted, &mut painted, measure);
+                    measure_primitives(&self.painted, &mut self.scratch.next_painted, measure);
                     changed.add(whole);
                 }
             }
@@ -442,7 +531,15 @@ impl FrameDamage {
                 self.recent.pop_front();
             }
         }
-        self.painted = painted;
+        std::mem::swap(&mut self.painted, &mut self.scratch.next_painted);
+        if !has_outside_content {
+            let batches_used = self.batches.len();
+            self.batches.clear();
+            shrink_vec(&mut self.batches, &mut self.batches_retention, batches_used);
+            let painted_len = self.painted.len();
+            shrink_vec(&mut self.painted, &mut self.painted_retention, painted_len);
+            self.scratch.finish_frame(painted_len);
+        }
         // Until here the last ones were kept, so that a new image could not have the address of one of them.
         self.effect_images.keep(scene);
         let mut redraw = Damage::default();
@@ -456,8 +553,9 @@ impl FrameDamage {
 }
 
 /// Identifies the primitives of `batches`, whose regions are still empty.
-fn painted_in_order(scene: &Scene, batches: &[PrimitiveBatch]) -> Vec<Painted> {
-    let mut painted = Vec::with_capacity(scene.len());
+fn painted_in_order(scene: &Scene, batches: &[PrimitiveBatch], painted: &mut Vec<Painted>) {
+    painted.clear();
+    painted.reserve(scene.len());
     let unmeasured = |key| Painted {
         key,
         region: DamageRegion::default(),
@@ -529,7 +627,7 @@ fn painted_in_order(scene: &Scene, batches: &[PrimitiveBatch]) -> Vec<Painted> {
             PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => {}
         }
     }
-    painted
+    painted.reserve(0);
 }
 
 /// Measures primitives by their index in the drawing order, which has to grow with every call.
@@ -818,12 +916,28 @@ fn measure_primitives(
 /// regions of `after`. Only what is new there gets measured.
 ///
 /// Outside these regions, both frames paint the same primitives in the same order.
+#[cfg(test)]
 fn changed_primitives(
     before: &[Painted],
     after: &mut [Painted],
+    measure: impl FnMut(usize) -> DamageRegion,
+    add: impl FnMut(DamageRegion),
+) {
+    let mut scratch = DamageScratch {
+        next_painted: after.to_vec(),
+        ..DamageScratch::default()
+    };
+    changed_primitives_with_scratch(before, &mut scratch, measure, add);
+    after.copy_from_slice(&scratch.next_painted);
+}
+
+fn changed_primitives_with_scratch(
+    before: &[Painted],
+    scratch: &mut DamageScratch,
     mut measure: impl FnMut(usize) -> DamageRegion,
     mut add: impl FnMut(DamageRegion),
 ) {
+    let after = scratch.next_painted.as_mut_slice();
     let mut prefix = 0;
     for (old, new) in before.iter().zip(after.iter_mut()) {
         if old.key != new.key {
@@ -870,16 +984,32 @@ fn changed_primitives(
     }
 
     // После отсечения одинаковых краёв два одиночных элемента заведомо различаются.
-    let mut pairs =
-        if before.is_empty() || after.is_empty() || (before.len() == 1 && after.len() == 1) {
-            Vec::new()
-        } else {
-            matches(before, after)
-        };
-    let kept = if pairs.is_sorted_by_key(|&(old, _)| old) {
-        pairs.as_slice()
+    if before.is_empty() || after.is_empty() || (before.len() == 1 && after.len() == 1) {
+        scratch.pairs.clear();
     } else {
-        longest_increasing(&mut pairs)
+        matches_into(
+            before,
+            after,
+            &mut scratch.table_slots,
+            &mut scratch.next_chain,
+            &mut scratch.pairs,
+        );
+        scratch.frame_peak_table_slots = scratch.table_slots.len();
+        scratch.frame_peak_next_chain = scratch.next_chain.len();
+        scratch.frame_peak_pairs = before.len().min(after.len());
+    }
+    let kept = if scratch.pairs.is_sorted_by_key(|&(old, _)| old) {
+        scratch.pairs.as_slice()
+    } else {
+        let pairs_len = scratch.pairs.len();
+        let kept = longest_increasing(
+            &mut scratch.pairs,
+            &mut scratch.tails,
+            &mut scratch.previous,
+        );
+        scratch.frame_peak_tails = pairs_len;
+        scratch.frame_peak_previous = pairs_len;
+        kept
     };
     for &(old, new) in kept {
         after[new].region = before[old].region;
@@ -974,12 +1104,27 @@ fn gaps(count: usize, kept: impl Iterator<Item = usize>) -> impl Iterator<Item =
     })
 }
 
-/// Pairs equal primitives by their indices, ordered by the index in `after`.
+#[cfg(test)]
 fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
+    let mut table_slots = Vec::new();
+    let mut next_chain = Vec::new();
+    let mut pairs = Vec::new();
+    matches_into(before, after, &mut table_slots, &mut next_chain, &mut pairs);
+    pairs
+}
+
+/// Pairs equal primitives by their indices, ordered by the index in `after`.
+fn matches_into(
+    before: &[Painted],
+    after: &[Painted],
+    table_slots: &mut Vec<u32>,
+    next: &mut Vec<u32>,
+    pairs: &mut Vec<(usize, usize)>,
+) {
     // Одинаковые ключи сопоставляем в порядке рисования. Обход с конца
     // оставляет в таблице первое вхождение, остальные образуют цепочку.
-    let mut first = KeyTable::new(before);
-    let mut next = Vec::new();
+    let first = KeyTable::new(before, table_slots);
+    next.clear();
     for (index, item) in before.iter().enumerate().rev() {
         let slot = first.slot(item.key);
         let later = std::mem::replace(&mut first.slots[slot], index as u32);
@@ -992,7 +1137,8 @@ fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
         }
     }
 
-    let mut pairs = Vec::with_capacity(before.len().min(after.len()));
+    pairs.clear();
+    pairs.reserve(before.len().min(after.len()));
     for (new_index, item) in after.iter().enumerate() {
         let slot = first.slot(item.key);
         let old_index = first.slots[slot];
@@ -1004,7 +1150,6 @@ fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
             };
         }
     }
-    pairs
 }
 
 /// Finds the first of the equal primitives that has no pair yet.
@@ -1014,7 +1159,7 @@ fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
 struct KeyTable<'a> {
     items: &'a [Painted],
     /// Indices of `items`.
-    slots: Vec<u32>,
+    slots: &'a mut Vec<u32>,
 }
 
 impl<'a> KeyTable<'a> {
@@ -1022,11 +1167,11 @@ impl<'a> KeyTable<'a> {
     const PAIRED: u32 = 1 << 31;
     const FREE: u32 = u32::MAX;
 
-    fn new(items: &'a [Painted]) -> Self {
-        Self {
-            items,
-            slots: vec![Self::FREE; (items.len() * 2).next_power_of_two()],
-        }
+    fn new(items: &'a [Painted], slots: &'a mut Vec<u32>) -> Self {
+        let needed = (items.len() * 2).next_power_of_two();
+        slots.clear();
+        slots.resize(needed, Self::FREE);
+        Self { items, slots }
     }
 
     /// The slot with `key`, or the free one where it belongs.
@@ -1043,10 +1188,16 @@ impl<'a> KeyTable<'a> {
 }
 
 /// The longest subsequence of `pairs` whose first indices increase.
-fn longest_increasing(pairs: &mut [(usize, usize)]) -> &[(usize, usize)] {
+fn longest_increasing<'a>(
+    pairs: &'a mut [(usize, usize)],
+    tails: &mut Vec<usize>,
+    previous: &mut Vec<usize>,
+) -> &'a [(usize, usize)] {
     // `tails[n]` is the pair that ends the best subsequence of `n + 1` pairs so far.
-    let mut tails: Vec<usize> = Vec::with_capacity(pairs.len());
-    let mut previous = Vec::with_capacity(pairs.len());
+    tails.clear();
+    tails.reserve(pairs.len());
+    previous.clear();
+    previous.reserve(pairs.len());
     for (index, pair) in pairs.iter().enumerate() {
         // Most pairs come after all the ones before them.
         let length = match tails.last() {
@@ -2281,7 +2432,103 @@ mod tests {
         assert_eq!(damage.painted.len(), 1);
         damage.reset();
         assert_eq!(damage.painted.capacity(), 0);
+        assert_eq!(damage.scratch.allocated_bytes(), 0);
         assert_eq!(advance(&mut damage, &quads, target, 1), whole);
+    }
+
+    #[test]
+    fn frame_damage_reuses_and_shrinks_buffers_across_frames() {
+        use crate::buffer_retention::SHRINK_FRAMES;
+
+        let count = 5120usize;
+        let large_target = FrameTarget {
+            width: 4096,
+            height: 4096,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+        };
+        let scene_with = |order: &[usize]| {
+            let mut scene = Scene::default();
+            for &idx in order {
+                let x = (idx % 64) as f32 * 10.0;
+                let y = (idx / 64) as f32 * 10.0;
+                let mut q = quad(x, y);
+                q.background = crate::hsla((idx % 128) as f32 / 128.0, 0.5, 0.5, 1.0).into();
+                scene.insert_primitive(q);
+            }
+            scene.finish();
+            scene
+        };
+        let mut forward: Vec<usize> = (0..count).collect();
+        // Repeat a few primitives so `next_chain` grows above MAX_IDLE_BUFFER_BYTES too.
+        for i in (0..count).step_by(64) {
+            forward[i] = 0;
+        }
+        let mut rotated = forward.clone();
+        rotated.rotate_left(count / 4);
+        let scene_a = scene_with(&forward);
+        let scene_b = scene_with(&rotated);
+        let atlas = AtlasChanges::default();
+        let mut damage = FrameDamage::default();
+
+        damage.advance(&scene_a, &atlas, large_target, 1);
+        damage.advance(&scene_b, &atlas, large_target, 1);
+        let peak_scratch_bytes = damage.scratch.allocated_bytes();
+        let peak_painted_cap = damage.painted.capacity();
+        assert!(damage.scratch.table_slots.capacity() >= count * 2);
+        assert!(damage.scratch.next_chain.capacity() > 4096);
+        assert!(damage.scratch.pairs.capacity() > 1024);
+        assert!(damage.scratch.tails.capacity() > 2048);
+        assert!(damage.scratch.previous.capacity() > 2048);
+
+        let slots_ptr = damage.scratch.table_slots.as_ptr();
+        let pairs_ptr = damage.scratch.pairs.as_ptr();
+        let tails_ptr = damage.scratch.tails.as_ptr();
+        let previous_ptr = damage.scratch.previous.as_ptr();
+        let painted_ptrs = (
+            damage.painted.as_ptr(),
+            damage.scratch.next_painted.as_ptr(),
+        );
+
+        damage.advance(&scene_a, &atlas, large_target, 1);
+        assert_eq!(damage.scratch.table_slots.as_ptr(), slots_ptr);
+        assert_eq!(damage.scratch.pairs.as_ptr(), pairs_ptr);
+        assert_eq!(damage.scratch.tails.as_ptr(), tails_ptr);
+        assert_eq!(damage.scratch.previous.as_ptr(), previous_ptr);
+        assert_eq!(damage.painted.as_ptr(), painted_ptrs.1);
+        assert_eq!(damage.scratch.next_painted.as_ptr(), painted_ptrs.0);
+
+        // First small frame switches `painted` down; the next idle frame keeps buffers warm;
+        // SHRINK_FRAMES consecutive low-usage frames return the excess memory.
+        let small = scene_with(&(0..8).collect::<Vec<_>>());
+        damage.advance(&small, &atlas, large_target, 1);
+        damage.advance(&small, &atlas, large_target, 1);
+        assert_eq!(damage.painted.capacity(), peak_painted_cap);
+        assert_eq!(damage.scratch.allocated_bytes(), peak_scratch_bytes);
+
+        for _ in 1..SHRINK_FRAMES {
+            damage.advance(&small, &atlas, large_target, 1);
+        }
+        assert!(damage.painted.capacity() < peak_painted_cap);
+        assert!(damage.scratch.allocated_bytes() < peak_scratch_bytes);
+        assert_eq!(damage.scratch.table_slots.capacity(), 0);
+        assert_eq!(damage.scratch.next_chain.capacity(), 0);
+        assert_eq!(damage.scratch.pairs.capacity(), 0);
+        assert_eq!(damage.scratch.tails.capacity(), 0);
+        assert_eq!(damage.scratch.previous.capacity(), 0);
+
+        // Outside content also clears scratch buffers cleanly.
+        let mut with_custom = Scene::default();
+        with_custom.insert_primitive(PaintCustom {
+            order: 0,
+            bounds: quad(10.0, 10.0).bounds,
+            content_mask: quad(10.0, 10.0).content_mask,
+            reads_target: false,
+            data: Rc::new(()),
+        });
+        with_custom.finish();
+        damage.advance(&with_custom, &atlas, large_target, 1);
+        assert_eq!(damage.painted.capacity(), 0);
+        assert_eq!(damage.scratch.allocated_bytes(), 0);
     }
 
     #[test]
