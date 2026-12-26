@@ -954,6 +954,7 @@ impl TouchGestureRecognizer {
                         && cfg!(any(
                             target_os = "linux",
                             target_os = "freebsd",
+                            target_os = "android",
                             target_os = "windows"
                         )) {
                         MouseButton::Right
@@ -3733,6 +3734,7 @@ mod tests {
         let expected = if cfg!(any(
             target_os = "linux",
             target_os = "freebsd",
+            target_os = "android",
             target_os = "windows"
         )) {
             MouseButton::Right
@@ -3744,7 +3746,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "android",
+        target_os = "windows"
+    ))]
     fn unclaimed_long_press_separates_taps() {
         let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
         let now = Instant::now();
