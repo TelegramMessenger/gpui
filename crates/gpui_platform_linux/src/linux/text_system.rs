@@ -11,7 +11,10 @@ use gpui_util::ResultExt as _;
 use parking_lot::Mutex;
 use std::{
     borrow::Cow,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
 };
 
@@ -26,6 +29,7 @@ pub(crate) struct BackgroundTextSystem {
 
 struct Loading {
     thread: JoinHandle<CosmicTextSystem>,
+    requested: Arc<AtomicBool>,
     fonts: Vec<Cow<'static, [u8]>>,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
     rendering_mode: SystemTextRenderingMode,
@@ -40,13 +44,20 @@ impl BackgroundTextSystem {
     ///
     /// Panics if the thread can't be started.
     fn load_with(load: impl FnOnce() -> CosmicTextSystem + Send + 'static) -> Self {
+        let requested = Arc::new(AtomicBool::new(false));
+        let stop = requested.clone();
         let thread = std::thread::Builder::new()
             .name("System fonts".to_owned())
-            .spawn(load)
+            .spawn(move || {
+                let mut system = load();
+                system.preload_system_font_coverage(|| stop.load(Ordering::Relaxed));
+                system
+            })
             .expect("failed to start the thread that lists the system fonts");
         Self {
             loading: Mutex::new(Some(Loading {
                 thread,
+                requested,
                 fonts: Vec::new(),
                 missing_glyph_sink: None,
                 rendering_mode: SystemTextRenderingMode::default(),
@@ -58,6 +69,7 @@ impl BackgroundTextSystem {
     fn loaded(&self) -> &CosmicTextSystem {
         self.loaded.get_or_init(|| {
             let loading = self.loading.lock().take().expect("fonts are listed once");
+            loading.requested.store(true, Ordering::Relaxed);
             let text_system = loading
                 .thread
                 .join()

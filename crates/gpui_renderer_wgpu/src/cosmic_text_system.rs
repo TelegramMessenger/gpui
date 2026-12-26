@@ -989,6 +989,22 @@ impl CosmicTextSystem {
         Self::from_locale_and_system_db(locale, system_db, system_font_fallback)
     }
 
+    /// Cache character ranges while the font loader is idle, without activating any faces.
+    pub fn preload_system_font_coverage(&mut self, stop: impl Fn() -> bool) {
+        let state = self.0.get_mut();
+        for face in state.system_db.faces() {
+            if stop() {
+                break;
+            }
+            if let Some(coverage) = state
+                .system_db
+                .with_face_data(face.id, SystemFaceCoverage::from_face_data)
+            {
+                state.system_face_coverage.insert(face.id, coverage);
+            }
+        }
+    }
+
     pub fn new_without_system_fonts(system_font_fallback: &str) -> Self {
         Self::from_locale_and_system_db(
             "en-US".to_string(),
@@ -6308,6 +6324,35 @@ mod tests {
 
     /// This font has all the letters and symbols that the tests use.
     const TOFU: &[u8] = include_bytes!("../../gpui_visual_tests/fonts/GpuiVisualTofu.ttf");
+
+    #[test]
+    fn missing_letter_does_not_read_preloaded_system_fonts() -> Result<()> {
+        struct HebrewFont(AtomicUsize);
+
+        impl AsRef<[u8]> for HebrewFont {
+            fn as_ref(&self) -> &[u8] {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                NOTO_HEBREW
+            }
+        }
+
+        let font = Arc::new(HebrewFont(AtomicUsize::new(0)));
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_font_source(cosmic_text::fontdb::Source::Binary(font.clone()));
+        let mut system =
+            CosmicTextSystem::from_locale_and_system_db("en-US".to_string(), db, "IBM Plex Sans");
+        system.preload_system_font_coverage(|| false);
+        system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+        let id = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let reads = font.0.load(Ordering::Relaxed);
+        assert!(system.fallback_font(id, '𒀀', &[]).is_none());
+        assert_eq!(font.0.load(Ordering::Relaxed), reads);
+        assert_eq!(
+            drawn_family(&system, "א", "IBM Plex Sans")?,
+            "Noto Sans Hebrew"
+        );
+        Ok(())
+    }
 
     #[test]
     fn system_fallback_faces_are_ranked_once() -> Result<()> {
