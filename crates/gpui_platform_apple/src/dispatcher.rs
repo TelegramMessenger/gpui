@@ -1,4 +1,7 @@
-use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
+use dispatch2::{
+    _dispatch_source_type_timer, DispatchObject, DispatchQueue, DispatchQueueGlobalPriority,
+    DispatchRetained, DispatchSource, DispatchTime, GlobalQueueIdentifier,
+};
 use gpui::{ActivityGuard, PlatformDispatcher, Priority, RunnableVariant, ThreadPriority};
 use gpui_util::ResultExt;
 use mach2::{
@@ -14,7 +17,71 @@ use mach2::{
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSActivityOptions, NSObjectProtocol, NSProcessInfo, NSString, NSThread};
-use std::{ffi::c_void, ptr::NonNull, time::Duration};
+use parking_lot::Mutex;
+use std::{ffi::c_void, ptr::NonNull, sync::Arc, time::Duration};
+
+type TimerSlot = Mutex<Option<RunnableVariant>>;
+
+struct AppleTimerGuard {
+    source: DispatchRetained<DispatchSource>,
+    slot: Arc<TimerSlot>,
+}
+
+impl Drop for AppleTimerGuard {
+    fn drop(&mut self) {
+        self.source.cancel();
+        let runnable = self.slot.lock().take();
+        drop(runnable);
+    }
+}
+
+fn schedule_apple_timer(
+    duration: Duration,
+    runnable: RunnableVariant,
+) -> (Box<dyn FnOnce() + Send>, Option<std::sync::Weak<TimerSlot>>) {
+    // A saturated delay can never elapse; keep the runnable alive only while
+    // the timer exists instead of arming a kernel timer source forever.
+    let Ok(nanos) = i64::try_from(duration.as_nanos()) else {
+        return (Box::new(move || drop(runnable)), None);
+    };
+    if nanos == i64::MAX {
+        return (Box::new(move || drop(runnable)), None);
+    }
+    let when = DispatchTime::NOW.time(nanos);
+    if when == DispatchTime::FOREVER {
+        return (Box::new(move || drop(runnable)), None);
+    }
+
+    let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+        DispatchQueueGlobalPriority::High,
+    ));
+    // SAFETY: `_dispatch_source_type_timer` is a static libdispatch timer source type;
+    // handle and mask are 0 for a standard timer source on the global queue.
+    let source = unsafe {
+        DispatchSource::new(
+            (&raw const _dispatch_source_type_timer).cast_mut(),
+            0,
+            0,
+            Some(&queue),
+        )
+    };
+
+    let slot = Arc::new(Mutex::new(Some(runnable)));
+    let weak = cfg!(test).then(|| Arc::downgrade(&slot));
+    let context = Arc::into_raw(Arc::clone(&slot)).cast_mut().cast::<c_void>();
+    // SAFETY: `context` owns one strong `Arc<TimerSlot>` reference until `finalize_timer`
+    // reclaims it when libdispatch deallocates `source` after all event handlers finish.
+    unsafe {
+        source.set_context(context);
+        source.set_finalizer_f(finalize_timer);
+    }
+    source.set_event_handler_f(fire_timer);
+    source.set_timer(when, DispatchTime::FOREVER.0, 0);
+    source.activate();
+
+    let guard = AppleTimerGuard { source, slot };
+    (Box::new(move || drop(guard)), weak)
+}
 
 pub struct AppleDispatcher;
 
@@ -64,6 +131,14 @@ impl PlatformDispatcher for AppleDispatcher {
         unsafe {
             DispatchQueue::exec_after_f(when, &queue, context, trampoline);
         }
+    }
+
+    fn dispatch_after_cancellable(
+        &self,
+        duration: Duration,
+        runnable: RunnableVariant,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        Some(schedule_apple_timer(duration, runnable).0)
     }
 
     fn spawn_dedicated_thread(
@@ -215,6 +290,24 @@ extern "C" fn trampoline(context: *mut c_void) {
     gpui::run_runnable(runnable);
 }
 
+extern "C" fn fire_timer(context: *mut c_void) {
+    // SAFETY: `context` was installed by `schedule_apple_timer` via `Arc::into_raw`
+    // and remains valid until `finalize_timer` runs after the source is deallocated.
+    let slot = unsafe { &*(context as *const TimerSlot) };
+    let runnable = slot.lock().take();
+    if let Some(runnable) = runnable {
+        gpui::run_runnable(runnable);
+    }
+}
+
+extern "C" fn finalize_timer(context: *mut c_void) {
+    // SAFETY: libdispatch invokes the finalizer once when deallocating the source after
+    // all event handlers have finished, transferring ownership of the `Arc<TimerSlot>`.
+    unsafe {
+        drop(Arc::from_raw(context as *const TimerSlot));
+    }
+}
+
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
@@ -245,5 +338,167 @@ mod tests {
             });
         let qos = futures::executor::block_on(task);
         assert!(matches!(qos, libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE));
+    }
+
+    #[test]
+    fn cancellable_apple_timer_fires_once_cancels_without_firing_and_survives_races() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct OnDrop(Option<Box<dyn FnOnce() + Send>>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                if let Some(callback) = self.0.take() {
+                    callback();
+                }
+            }
+        }
+
+        let make_runnable = |on_run: Box<dyn FnOnce() + Send>,
+                             on_drop: Box<dyn FnOnce() + Send>| {
+            let guard = OnDrop(Some(on_drop));
+            let (runnable, task) = gpui::scheduler::RunnableBuilder::new()
+                .metadata(gpui::RunnableMeta::new_with_callers_location())
+                .spawn(
+                    move |_| async move {
+                        on_run();
+                        drop(guard);
+                    },
+                    |_| {},
+                );
+            task.detach();
+            runnable
+        };
+
+        let dispatcher = AppleDispatcher::new();
+
+        // 1. Live timer fires cleanly and completes.
+        let (fired_tx, fired_rx) = std::sync::mpsc::channel();
+        let cancel_live = dispatcher
+            .dispatch_after_cancellable(
+                Duration::from_millis(15),
+                make_runnable(
+                    Box::new(move || {
+                        let _ = fired_tx.send(());
+                    }),
+                    Box::new(|| {}),
+                ),
+            )
+            .expect("AppleDispatcher supports cancellable timers");
+        fired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("live GCD timer must fire");
+        cancel_live();
+
+        // 2. Canceled finite timers drop their runnables immediately and never fire.
+        let canceled_runs = Arc::new(AtomicUsize::new(0));
+        let canceled_drops = Arc::new(AtomicUsize::new(0));
+        let mut cancels = Vec::new();
+        for _ in 0..50 {
+            let runs = Arc::clone(&canceled_runs);
+            let drops = Arc::clone(&canceled_drops);
+            cancels.push(
+                dispatcher
+                    .dispatch_after_cancellable(
+                        Duration::from_millis(35),
+                        make_runnable(
+                            Box::new(move || {
+                                runs.fetch_add(1, Ordering::SeqCst);
+                            }),
+                            Box::new(move || {
+                                drops.fetch_add(1, Ordering::SeqCst);
+                            }),
+                        ),
+                    )
+                    .expect("cancel handle"),
+            );
+        }
+        for cancel in cancels {
+            cancel();
+        }
+        assert_eq!(
+            canceled_drops.load(Ordering::SeqCst),
+            50,
+            "canceled timers must drop their runnables immediately"
+        );
+        std::thread::sleep(Duration::from_millis(90));
+        assert_eq!(
+            canceled_runs.load(Ordering::SeqCst),
+            0,
+            "canceled GCD timers must never fire after cancellation"
+        );
+
+        // 3. Saturated delays (Duration::MAX and i64::MAX ns) avoid arming a
+        // kernel DispatchSource and drop their runnables immediately when canceled.
+        let max_dropped = Arc::new(AtomicUsize::new(0));
+        for saturated in [Duration::MAX, Duration::from_nanos(i64::MAX as u64)] {
+            let (cancel_max, weak) = schedule_apple_timer(
+                saturated,
+                make_runnable(
+                    Box::new(|| panic!("saturated timer must never fire")),
+                    Box::new({
+                        let max_dropped = Arc::clone(&max_dropped);
+                        move || {
+                            max_dropped.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }),
+                ),
+            );
+            assert!(
+                weak.is_none(),
+                "saturated timers must not allocate a DispatchSource"
+            );
+            cancel_max();
+        }
+        assert_eq!(max_dropped.load(Ordering::SeqCst), 2);
+
+        // 4. Finalizer frees the TimerSlot Arc after cancellation (no leaked context).
+        let (cancel_leak_check, weak_slot) = schedule_apple_timer(
+            Duration::from_secs(60),
+            make_runnable(Box::new(|| {}), Box::new(|| {})),
+        );
+        let weak_slot = weak_slot.expect("finite timer allocates a DispatchSource");
+        assert!(weak_slot.upgrade().is_some());
+        cancel_leak_check();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while weak_slot.upgrade().is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            weak_slot.upgrade().is_none(),
+            "libdispatch finalizer must release the TimerSlot Arc after cancel"
+        );
+
+        // 5. Stress race between timer expiration and cancellation: every runnable runs at most
+        // once and always drops cleanly.
+        let race_drops = Arc::new(AtomicUsize::new(0));
+        let mut race_runs = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let runs = Arc::new(AtomicUsize::new(0));
+            race_runs.push(Arc::clone(&runs));
+            let drops = Arc::clone(&race_drops);
+            let cancel = dispatcher
+                .dispatch_after_cancellable(
+                    Duration::from_millis(1),
+                    make_runnable(
+                        Box::new(move || {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                        }),
+                        Box::new(move || {
+                            drops.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    ),
+                )
+                .expect("cancel handle");
+            std::thread::sleep(Duration::from_micros(900));
+            cancel();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(race_drops.load(Ordering::SeqCst), 64);
+        assert!(
+            race_runs
+                .iter()
+                .all(|count| count.load(Ordering::SeqCst) <= 1),
+            "no timer runnable may run more than once"
+        );
     }
 }

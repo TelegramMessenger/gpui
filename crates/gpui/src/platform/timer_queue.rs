@@ -1,6 +1,7 @@
 use std::{
-    cmp::{Ordering, Reverse},
-    collections::BinaryHeap,
+    cmp::Ordering,
+    collections::BTreeMap,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -8,7 +9,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::RunnableVariant;
 
-/// Thread-safe min-heap timer queue ordered by earliest deadline, with FIFO tie-breaking.
+/// Thread-safe timer queue ordered by earliest deadline, with FIFO tie-breaking and per-timer cancellation.
 ///
 /// Overflowed deadlines (`None`) stay pending behind every finite deadline until canceled or closed.
 #[doc(hidden)]
@@ -20,47 +21,46 @@ pub struct TimerQueue {
 
 #[derive(Default)]
 struct TimerQueueState {
-    pending: BinaryHeap<TimerEntry>,
+    pending: BTreeMap<TimerKey, RunnableVariant>,
     sequence: u64,
     closed: bool,
 }
 
-struct TimerEntry {
-    // Overflowed deadlines stay pending behind every finite deadline.
-    deadline: Option<Reverse<Instant>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimerKey {
+    // Overflowed deadlines (`None`) stay pending behind every finite deadline.
+    deadline: Option<Instant>,
     sequence: u64,
-    runnable: RunnableVariant,
 }
 
-impl PartialEq for TimerEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for TimerEntry {}
-
-impl PartialOrd for TimerEntry {
+impl PartialOrd for TimerKey {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for TimerEntry {
+impl Ord for TimerKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        let Self {
-            deadline,
-            sequence,
-            runnable: _,
-        } = self;
-        let Self {
-            deadline: other_deadline,
-            sequence: other_sequence,
-            runnable: _,
-        } = other;
-        deadline
-            .cmp(other_deadline)
-            .then_with(|| other_sequence.cmp(sequence))
+        match (self.deadline, other.deadline) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+        .then_with(|| self.sequence.cmp(&other.sequence))
+    }
+}
+
+struct CancelTimer {
+    queue: Weak<TimerQueue>,
+    key: TimerKey,
+}
+
+impl Drop for CancelTimer {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue.upgrade() {
+            queue.cancel(self.key);
+        }
     }
 }
 
@@ -75,29 +75,83 @@ impl TimerQueue {
         self.schedule_at(Instant::now().checked_add(duration), runnable);
     }
 
+    /// Schedules `runnable` to fire after `duration`, returning a handle that removes it if dropped
+    /// before it fires.
+    pub fn schedule_after_cancellable(
+        self: &Arc<Self>,
+        duration: Duration,
+        runnable: RunnableVariant,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        self.schedule_at_cancellable(Instant::now().checked_add(duration), runnable)
+    }
+
     /// Schedules `runnable` for `deadline`, or indefinitely when `deadline` is `None`.
     pub fn schedule_at(&self, deadline: Option<Instant>, runnable: RunnableVariant) {
-        let wake = {
+        let _ = self.insert(deadline, runnable);
+    }
+
+    /// Schedules `runnable` for `deadline`, returning a handle that removes it if dropped before
+    /// it fires.
+    pub fn schedule_at_cancellable(
+        self: &Arc<Self>,
+        deadline: Option<Instant>,
+        runnable: RunnableVariant,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        let key = self.insert(deadline, runnable)?;
+        let guard = CancelTimer {
+            queue: Arc::downgrade(self),
+            key,
+        };
+        Some(Box::new(move || drop(guard)))
+    }
+
+    fn insert(&self, deadline: Option<Instant>, runnable: RunnableVariant) -> Option<TimerKey> {
+        let (key, wake) = {
             let mut state = self.state.lock();
             if state.closed {
                 // Canceling the runnable would panic an awaiter during shutdown.
                 std::mem::forget(runnable);
-                return;
+                return None;
             }
-            let deadline = deadline.map(Reverse);
-            let wake = deadline > state.pending.peek().and_then(|first| first.deadline);
             let sequence = state.sequence;
-            state.sequence += 1;
-            state.pending.push(TimerEntry {
-                deadline,
-                sequence,
-                runnable,
-            });
-            wake
+            state.sequence = state.sequence.wrapping_add(1);
+            let key = TimerKey { deadline, sequence };
+            state.pending.insert(key, runnable);
+            let wake = deadline.is_some()
+                && state
+                    .pending
+                    .first_key_value()
+                    .is_some_and(|(first, _)| *first == key);
+            (key, wake)
         };
         if wake {
             self.condvar.notify_one();
         }
+        Some(key)
+    }
+
+    fn cancel(&self, key: TimerKey) -> bool {
+        let (removed, wake) = {
+            let mut state = self.state.lock();
+            let was_earliest = key.deadline.is_some()
+                && state
+                    .pending
+                    .first_key_value()
+                    .is_some_and(|(first, _)| *first == key);
+            let removed = state.pending.remove(&key);
+            let next_deadline = state
+                .pending
+                .first_key_value()
+                .and_then(|(first, _)| first.deadline);
+            let wake = was_earliest && removed.is_some() && next_deadline != key.deadline;
+            (removed, wake)
+        };
+        if wake {
+            self.condvar.notify_one();
+        }
+        let canceled = removed.is_some();
+        drop(removed);
+        canceled
     }
 
     /// Waits for the next due timer, runs `on_pop_locked` under the queue lock, and returns it.
@@ -107,8 +161,11 @@ impl TimerQueue {
             if state.closed {
                 return None;
             }
-            let Some(Reverse(deadline)) = state.pending.peek().and_then(|entry| entry.deadline)
-            else {
+            let Some((&key, _)) = state.pending.first_key_value() else {
+                self.condvar.wait(&mut state);
+                continue;
+            };
+            let Some(deadline) = key.deadline else {
                 self.condvar.wait(&mut state);
                 continue;
             };
@@ -116,9 +173,9 @@ impl TimerQueue {
                 self.condvar.wait_until(&mut state, deadline);
                 continue;
             }
-            let entry = state.pending.pop().expect("peeked timer entry");
+            let (_, runnable) = state.pending.pop_first().expect("peeked timer entry");
             on_pop_locked();
-            return Some(entry.runnable);
+            return Some(runnable);
         }
     }
 
@@ -152,9 +209,9 @@ impl TimerQueue {
         let state = self.state.lock();
         state
             .pending
-            .peek()
-            .and_then(|entry| entry.deadline)
-            .is_some_and(|Reverse(deadline)| deadline <= Instant::now())
+            .first_key_value()
+            .and_then(|(key, _)| key.deadline)
+            .is_some_and(|deadline| deadline <= Instant::now())
     }
 
     /// Returns the number of pending timers currently queued.
@@ -384,5 +441,92 @@ mod tests {
         let mut called = false;
         assert!(queue.wait_next(|| called = true).is_none());
         assert!(!called);
+    }
+
+    #[test]
+    fn canceling_timer_removes_entry_immediately_drops_outside_lock_and_prevents_wakeup() {
+        let queue = Arc::new(TimerQueue::new());
+        let dropped_outside_lock = Arc::new(AtomicBool::new(false));
+        let fired = Arc::new(AtomicBool::new(false));
+
+        let cancel_short = queue
+            .schedule_after_cancellable(
+                Duration::from_millis(30),
+                runnable_on_drop({
+                    let queue = queue.clone();
+                    let dropped_outside_lock = dropped_outside_lock.clone();
+                    move || {
+                        assert!(
+                            queue.state.try_lock().is_some(),
+                            "canceled timer must drop outside the queue lock"
+                        );
+                        dropped_outside_lock.store(true, AtomicOrdering::SeqCst);
+                    }
+                }),
+            )
+            .expect("open queue returns cancel handle");
+        let cancel_long = queue
+            .schedule_after_cancellable(
+                Duration::from_secs(60),
+                runnable({
+                    let fired = fired.clone();
+                    move || fired.store(true, AtomicOrdering::SeqCst)
+                }),
+            )
+            .expect("open queue returns cancel handle");
+        let cancel_endless = queue
+            .schedule_at_cancellable(None, runnable(|| {}))
+            .expect("open queue returns cancel handle");
+
+        assert_eq!(queue.len(), 3);
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (popped_tx, popped_rx) = mpsc::channel();
+        let worker = thread::spawn({
+            let queue = queue.clone();
+            move || {
+                ready_tx.send(()).unwrap();
+                while let Some(runnable) = queue.wait_next(|| {}) {
+                    runnable.run();
+                    let _ = popped_tx.send(());
+                }
+            }
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Cancel the earliest timer and the overflowed timer immediately.
+        cancel_short();
+        assert!(dropped_outside_lock.load(AtomicOrdering::SeqCst));
+        assert_eq!(queue.len(), 2);
+
+        // Dropping the cancel handle without calling it also cancels the entry.
+        drop(cancel_endless);
+        assert_eq!(queue.len(), 1);
+
+        // Wait well past the canceled 30ms deadline: worker must not pop anything.
+        assert!(popped_rx.recv_timeout(Duration::from_millis(90)).is_err());
+        assert!(!fired.load(AtomicOrdering::SeqCst));
+
+        // Canceling the remaining timer leaves the queue completely empty.
+        cancel_long();
+        assert_eq!(queue.len(), 0);
+
+        // A live timer still fires normally, and calling its cancel handle afterward is a no-op.
+        let (live_tx, live_rx) = mpsc::channel();
+        let cancel_live = queue
+            .schedule_after_cancellable(
+                Duration::from_millis(5),
+                runnable(move || {
+                    let _ = live_tx.send(());
+                }),
+            )
+            .expect("open queue returns cancel handle");
+        live_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        popped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancel_live();
+        assert_eq!(queue.len(), 0);
+
+        queue.close();
+        worker.join().unwrap();
     }
 }

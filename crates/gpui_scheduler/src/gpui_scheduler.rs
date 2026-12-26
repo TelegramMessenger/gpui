@@ -225,20 +225,48 @@ impl SessionId {
 }
 
 /// A delay registered when the timer is created, not when it is first polled.
-pub struct Timer(Option<oneshot::Receiver<()>>);
+///
+/// Dropping a timer before it elapses cancels the underlying scheduled timer when supported by the
+/// scheduler.
+pub struct Timer {
+    receiver: Option<oneshot::Receiver<()>>,
+    cancel: Option<Box<dyn FnOnce() + Send>>,
+}
 
 impl Timer {
     #[track_caller]
     fn after(scheduler: &dyn Scheduler, duration: Duration) -> Self {
         if duration.is_zero() {
-            return Self(None);
+            return Self {
+                receiver: None,
+                cancel: None,
+            };
         }
         scheduler.timer(duration)
     }
 
     /// Creates a timer that completes when the sender signals or is dropped.
     pub fn new(rx: oneshot::Receiver<()>) -> Self {
-        Self(Some(rx))
+        Self {
+            receiver: Some(rx),
+            cancel: None,
+        }
+    }
+
+    /// Creates a timer that invokes `cancel` when completed or dropped before elapsing.
+    pub fn with_cancel(rx: oneshot::Receiver<()>, cancel: Box<dyn FnOnce() + Send>) -> Self {
+        Self {
+            receiver: Some(rx),
+            cancel: Some(cancel),
+        }
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
     }
 }
 
@@ -246,10 +274,17 @@ impl Future for Timer {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
-        let Some(receiver) = &mut self.0 else {
+        let Some(receiver) = &mut self.receiver else {
             return Poll::Ready(());
         };
-        Pin::new(receiver).poll(cx).map(|_| ())
+        let poll = Pin::new(receiver).poll(cx).map(|_| ());
+        if poll.is_ready() {
+            self.receiver = None;
+            if let Some(cancel) = self.cancel.take() {
+                cancel();
+            }
+        }
+        poll
     }
 }
 
@@ -322,4 +357,72 @@ fn cancel_or_wake_after_dedicated_thread_panics() {
         }
         drop(task);
     }
+}
+
+#[test]
+fn dropped_timer_invokes_cancel_once_and_completed_timer_cancels_on_poll() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dropped_cancels = Arc::new(AtomicUsize::new(0));
+    let (_tx, rx) = oneshot::channel();
+    let timer = Timer::with_cancel(
+        rx,
+        Box::new({
+            let dropped_cancels = Arc::clone(&dropped_cancels);
+            move || {
+                dropped_cancels.fetch_add(1, Ordering::SeqCst);
+            }
+        }),
+    );
+    assert_eq!(dropped_cancels.load(Ordering::SeqCst), 0);
+    drop(timer);
+    assert_eq!(dropped_cancels.load(Ordering::SeqCst), 1);
+
+    let completed_cancels = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = oneshot::channel();
+    let mut timer = Timer::with_cancel(
+        rx,
+        Box::new({
+            let completed_cancels = Arc::clone(&completed_cancels);
+            move || {
+                completed_cancels.fetch_add(1, Ordering::SeqCst);
+            }
+        }),
+    );
+    tx.send(()).unwrap();
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert_eq!(Pin::new(&mut timer).poll(&mut cx), Poll::Ready(()));
+    assert_eq!(completed_cancels.load(Ordering::SeqCst), 1);
+    drop(timer);
+    assert_eq!(completed_cancels.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[test]
+fn test_scheduler_prunes_canceled_timers() {
+    let runtime = TestRuntime::new(TestSchedulerConfig::default());
+    let scheduler = runtime.scheduler();
+
+    let canceled = scheduler.timer(Duration::from_secs(30));
+    let endless = scheduler.timer(Duration::MAX);
+    assert!(scheduler.has_pending_tasks());
+    drop(canceled);
+    drop(endless);
+    assert!(!scheduler.has_pending_tasks());
+    assert!(!scheduler.advance_clock_to_next_timer());
+    assert!(!scheduler.tick());
+
+    let canceled_soon = scheduler.timer(Duration::from_secs(5));
+    let live_later = scheduler.timer(Duration::from_secs(20));
+    drop(canceled_soon);
+    let before = scheduler.clock().now();
+    assert!(scheduler.advance_clock_to_next_timer());
+    assert_eq!(
+        scheduler.clock().now().saturating_duration_since(before),
+        Duration::from_secs(20)
+    );
+    assert!(scheduler.tick());
+    drop(live_later);
+    assert!(!scheduler.has_pending_tasks());
 }

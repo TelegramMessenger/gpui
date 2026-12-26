@@ -142,11 +142,10 @@ impl Scheduler for PlatformScheduler {
     #[track_caller]
     fn timer(&self, duration: Duration) -> Timer {
         let (tx, rx) = oneshot::channel();
-        let dispatcher = self.dispatcher.clone();
 
         // Create a runnable that will send the completion signal
         let location = std::panic::Location::caller();
-        let (runnable, _task) = RunnableBuilder::new()
+        let (runnable, task) = RunnableBuilder::new()
             .metadata(RunnableMeta {
                 location,
                 spawned: gpui_scheduler::SpawnTime(Instant::now()),
@@ -155,13 +154,17 @@ impl Scheduler for PlatformScheduler {
                 move |_| async move {
                     let _ = tx.send(());
                 },
-                move |runnable| {
-                    dispatcher.dispatch_after(duration, runnable);
-                },
+                |_| {},
             );
-        runnable.schedule();
+        task.detach();
 
-        Timer::new(rx)
+        match self
+            .dispatcher
+            .dispatch_after_cancellable(duration, runnable)
+        {
+            Some(cancel) => Timer::with_cancel(rx, cancel),
+            None => Timer::new(rx),
+        }
     }
 
     fn clock(&self) -> Arc<dyn Clock> {
@@ -759,5 +762,75 @@ mod tests {
             std::thread::current().id(),
             "detached child ran on the test thread instead of the dedicated thread"
         );
+    }
+
+    #[test]
+    fn platform_scheduler_timer_uses_cancellable_dispatch_and_cancels_on_drop() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CancellableTimerDispatcher {
+            stored: parking_lot::Mutex<Option<RunnableVariant>>,
+            cancel_calls: Arc<AtomicUsize>,
+        }
+
+        impl PlatformDispatcher for CancellableTimerDispatcher {
+            fn is_main_thread(&self) -> bool {
+                true
+            }
+            fn dispatch(&self, _: RunnableVariant, _: Priority) {
+                unreachable!()
+            }
+            fn dispatch_on_main_thread(&self, _: RunnableVariant, _: Priority) {
+                unreachable!()
+            }
+            fn dispatch_after(&self, _: Duration, _: RunnableVariant) {
+                panic!("PlatformScheduler::timer should use dispatch_after_cancellable");
+            }
+            fn dispatch_after_cancellable(
+                &self,
+                _: Duration,
+                runnable: RunnableVariant,
+            ) -> Option<Box<dyn FnOnce() + Send>> {
+                *self.stored.lock() = Some(runnable);
+                let cancel_calls = Arc::clone(&self.cancel_calls);
+                Some(Box::new(move || {
+                    cancel_calls.fetch_add(1, Ordering::SeqCst);
+                }))
+            }
+            fn spawn_dedicated_thread(
+                &self,
+                _: String,
+                _: ThreadPriority,
+                _: Box<dyn FnOnce() + Send>,
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
+        }
+
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+        let dispatcher = Arc::new(CancellableTimerDispatcher {
+            stored: parking_lot::Mutex::new(None),
+            cancel_calls: Arc::clone(&cancel_calls),
+        });
+        let background =
+            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(dispatcher.clone())));
+
+        // Dropping before expiration cancels immediately.
+        let timer = background.timer(Duration::from_secs(30));
+        assert!(dispatcher.stored.lock().is_some());
+        drop(timer);
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
+        dispatcher.stored.lock().take();
+
+        // Completing a timer resolves it and runs cleanup exactly once.
+        let completed = Arc::new(AtomicBool::new(false));
+        let timer = background.timer(Duration::from_secs(1));
+        dispatcher.stored.lock().take().unwrap().run();
+        futures::executor::block_on(async {
+            timer.await;
+            completed.store(true, Ordering::SeqCst);
+        });
+        assert!(completed.load(Ordering::SeqCst));
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 2);
     }
 }

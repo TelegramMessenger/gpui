@@ -357,7 +357,8 @@ impl TestScheduler {
 
     /// Check if there are any pending tasks or timers that could run.
     pub fn has_pending_tasks(&self) -> bool {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
+        state.prune_canceled_timers();
         !state.runnables.is_empty() || !state.timers.is_empty() || state.blocking.pending > 0
     }
 
@@ -386,6 +387,7 @@ impl TestScheduler {
         self.assert_can_run();
         let (elapsed_count, runnables_before) = {
             let mut state = self.state.lock();
+            state.prune_canceled_timers();
             let end_ix = state
                 .timers
                 .partition_point(|timer| timer.expiration <= self.clock.now());
@@ -651,7 +653,8 @@ impl TestScheduler {
     /// Advances the clock to the next timer, or only to `deadline` if that comes first.
     /// Returns whether a timer elapsed.
     fn advance_clock_to_next_timer_before(&self, deadline: Option<Instant>) -> bool {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
+        state.prune_canceled_timers();
         let Some(timer) = state.timers.first() else {
             return false;
         };
@@ -673,10 +676,14 @@ impl TestScheduler {
         }
         loop {
             self.run();
-            if let Some(timer) = self.state.lock().timers.first()
-                && timer.expiration <= next_now
+            let next_timer = {
+                let mut state = self.state.lock();
+                state.prune_canceled_timers();
+                state.timers.first().map(|timer| timer.expiration)
+            };
+            if let Some(advance_to) = next_timer
+                && advance_to <= next_now
             {
-                let advance_to = timer.expiration;
                 if debug {
                     eprintln!(
                         "[scheduler] Advancing clock {:?} -> {:?} for timer",
@@ -744,14 +751,16 @@ impl TestScheduler {
 
                 // Check if any timers have expired after advancing the clock.
                 // If so, return so the caller can process them.
-                if self
-                    .state
-                    .lock()
-                    .timers
-                    .first()
-                    .map_or(false, |t| t.expiration <= self.clock.now())
                 {
-                    return true;
+                    let mut state = self.state.lock();
+                    state.prune_canceled_timers();
+                    if state
+                        .timers
+                        .first()
+                        .is_some_and(|t| t.expiration <= self.clock.now())
+                    {
+                        return true;
+                    }
                 }
 
                 // Check if we were woken up by a different thread.
@@ -893,6 +902,7 @@ impl Scheduler for TestScheduler {
     fn timer(&self, duration: Duration) -> Timer {
         let (tx, rx) = oneshot::channel();
         let state = &mut *self.state.lock();
+        state.prune_canceled_timers();
         if let Some(expiration) = self.clock.now().checked_add(duration) {
             state.timers.push(ScheduledTimer {
                 expiration,
@@ -1028,6 +1038,13 @@ struct SchedulerState {
     parking_allowed_once: bool,
     phase: Phase,
     unparked: bool,
+}
+
+impl SchedulerState {
+    fn prune_canceled_timers(&mut self) {
+        self.timers.retain(|timer| !timer._notify.is_canceled());
+        self.endless_timers.retain(|tx| !tx.is_canceled());
+    }
 }
 
 const WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(

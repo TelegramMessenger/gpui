@@ -68,6 +68,14 @@ impl PlatformDispatcher for LinuxDispatcher {
         self.timers.schedule_after(duration, runnable);
     }
 
+    fn dispatch_after_cancellable(
+        &self,
+        duration: Duration,
+        runnable: RunnableVariant,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        self.timers.schedule_after_cancellable(duration, runnable)
+    }
+
     fn spawn_dedicated_thread(
         &self,
         name: String,

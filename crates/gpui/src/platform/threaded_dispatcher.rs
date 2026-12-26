@@ -348,6 +348,14 @@ impl PlatformDispatcher for ThreadedDispatcher {
         self.timers.schedule_after(duration, runnable);
     }
 
+    fn dispatch_after_cancellable(
+        &self,
+        duration: Duration,
+        runnable: RunnableVariant,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        self.timers.schedule_after_cancellable(duration, runnable)
+    }
+
     fn spawn_dedicated_thread(
         &self,
         name: String,
@@ -422,10 +430,11 @@ mod tests {
     fn the_longest_timer_stays_pending_until_it_is_canceled() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
         let foreground = ForegroundExecutor::new(dispatcher.clone());
-        let timer = foreground.background_executor().timer(Duration::MAX);
+        let mut timer = foreground.background_executor().timer(Duration::MAX);
         assert!(dispatcher.is_idle());
-        assert_eq!(timer.now_or_never(), None);
+        assert_eq!((&mut timer).now_or_never(), None);
         assert_eq!(dispatcher.cancel_pending_timers(), 1);
+        assert_eq!(timer.now_or_never(), Some(()));
     }
 
     #[test]
@@ -655,5 +664,29 @@ mod tests {
 
         assert!(fired.load(Ordering::SeqCst));
         assert_eq!(dispatcher.cancel_pending_timers(), 0);
+    }
+
+    #[test]
+    fn dropping_timer_before_expiration_cancels_pending_timer_immediately() {
+        let dispatcher = Arc::new(ThreadedDispatcher::new());
+        let background = ForegroundExecutor::new(dispatcher.clone()).background_executor();
+
+        let mut timers = Vec::new();
+        for _ in 0..50 {
+            timers.push(background.timer(Duration::from_secs(60)));
+            timers.push(background.timer(Duration::MAX));
+        }
+        assert_eq!(dispatcher.timers.len(), 100);
+
+        drop(timers);
+        assert_eq!(dispatcher.timers.len(), 0);
+
+        // A short timer that is dropped before firing must not leave inflight work behind.
+        let short = background.timer(Duration::from_millis(20));
+        assert_eq!(dispatcher.timers.len(), 1);
+        drop(short);
+        assert_eq!(dispatcher.timers.len(), 0);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(*dispatcher.idle.inflight.lock(), 0);
     }
 }

@@ -2160,6 +2160,17 @@ pub trait PlatformDispatcher: Send + Sync {
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority);
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant);
 
+    /// Schedules `runnable` after `duration`, optionally returning a handle that cancels the
+    /// timer and releases `runnable` when invoked or dropped before it fires.
+    fn dispatch_after_cancellable(
+        &self,
+        duration: Duration,
+        runnable: RunnableVariant,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        self.dispatch_after(duration, runnable);
+        None
+    }
+
     fn dispatch_on_main_thread_when_idle(
         &self,
         runnable: RunnableVariant,
