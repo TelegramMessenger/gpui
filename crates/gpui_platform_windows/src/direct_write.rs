@@ -184,6 +184,8 @@ struct LineScratch {
 }
 
 const MAX_KEPT_SCRATCH: usize = 16 * 1024;
+/// The largest font size a line is laid out at. Widths and `next_up()` overflow past it.
+const MAX_LINE_FONT_SIZE: f32 = 1_000_000.0;
 
 thread_local! {
     static LINE_SCRATCH: Cell<LineScratch> = Cell::default();
@@ -345,14 +347,20 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        if !font_size.as_f32().is_finite() || font_size <= Pixels::ZERO {
+        if !font_size.as_f32().is_finite()
+            || font_size <= Pixels::ZERO
+            || font_size.as_f32() > MAX_LINE_FONT_SIZE
+        {
             return glyphless_layout(text, Pixels::ZERO);
         }
         let mut scratch = LINE_SCRATCH.take();
         scratch.plain_text.has_new_text = false;
         let mut state = self.state.read();
+        let Some(runs) = state.runs_to_lay_out(text, font_size, runs) else {
+            return glyphless_layout(text, font_size);
+        };
         let mut layout = state
-            .layout_line(&self.components, &mut scratch, text, font_size, runs)
+            .layout_line(&self.components, &mut scratch, text, font_size, &runs)
             .log_err()
             .unwrap_or_else(|| glyphless_layout(text, font_size));
         if !scratch.served_fonts.is_empty() {
@@ -366,7 +374,7 @@ impl PlatformTextSystem for DirectWriteTextSystem {
         if scratch.text.capacity() <= MAX_KEPT_SCRATCH {
             LINE_SCRATCH.set(scratch);
         }
-        state.report_missing_glyphs(text, runs, &layout);
+        state.report_missing_glyphs(text, &runs, &layout);
         if has_new_text
             // Threads that lay out lines at the same time don't wait for each other.
             && let Some(mut batches) = state.glyph_batches.try_lock()
@@ -412,7 +420,9 @@ impl DirectWriteState {
     }
 
     fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
-        self.fonts[font_id.0].face_info.fallback_class()
+        self.fonts
+            .get(font_id.0)
+            .map_or_else(Default::default, |font| font.face_info.fallback_class())
     }
 
     fn fallback_font(
@@ -881,6 +891,51 @@ impl DirectWriteState {
         None
     }
 
+    /// The runs of a line, cut to the text and to the boundaries of its characters. `None` if the
+    /// line can't be laid out because of its font size, an unknown font, or a font with zero
+    /// units per em.
+    fn runs_to_lay_out<'a>(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        runs: &'a [FontRun],
+    ) -> Option<Cow<'a, [FontRun]>> {
+        let size = font_size.as_f32();
+        if !size.is_finite() || size <= 0.0 || size > MAX_LINE_FONT_SIZE {
+            return None;
+        }
+        let are_usable = runs.iter().all(|run| {
+            self.fonts.get(run.font_id.0).is_some()
+                && self.font_metrics(run.font_id).units_per_em > 0
+        });
+        if !are_usable {
+            return None;
+        }
+        let mut end = 0usize;
+        let fit = runs.iter().all(|run| {
+            let Some(next) = end.checked_add(run.len) else {
+                return false;
+            };
+            end = next;
+            text.is_char_boundary(end)
+        });
+        if fit {
+            return Some(Cow::Borrowed(runs));
+        }
+        let (mut asked_end, mut start) = (0usize, 0);
+        let cut = runs.iter().map(|run| {
+            asked_end = asked_end.saturating_add(run.len);
+            let end = text.floor_char_boundary(asked_end);
+            let len = end - start;
+            start = end;
+            FontRun {
+                len,
+                font_id: run.font_id,
+            }
+        });
+        Some(Cow::Owned(cut.collect()))
+    }
+
     fn layout_line(
         &self,
         components: &DirectWriteComponents,
@@ -889,7 +944,10 @@ impl DirectWriteState {
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> Result<LineLayout> {
-        if !font_size.as_f32().is_finite() || font_size <= Pixels::ZERO {
+        if !font_size.as_f32().is_finite()
+            || font_size <= Pixels::ZERO
+            || font_size.as_f32() > MAX_LINE_FONT_SIZE
+        {
             return Ok(glyphless_layout(text, Pixels::ZERO));
         }
         if font_runs
@@ -1050,7 +1108,10 @@ impl DirectWriteState {
                 && font_runs
                     .iter()
                     .all(|run| run.font_id == first_run.font_id && run.len != 0)
-                && font_runs.iter().map(|run| run.len).sum::<usize>() == text.len();
+                && font_runs
+                    .iter()
+                    .try_fold(0usize, |acc, run| acc.checked_add(run.len))
+                    == Some(text.len());
             let base_font = &self.fonts[first_run.font_id.0];
             let base_weight = base_font.font_face.GetWeight();
             let base_style = base_font.font_face.GetStyle();
@@ -1090,8 +1151,13 @@ impl DirectWriteState {
                     max_width,
                     f32::INFINITY,
                 )?;
-                let current_text = &text[utf8_offset..(utf8_offset + first_run.len)];
-                utf8_offset += first_run.len;
+                let first_end = utf8_offset
+                    .checked_add(first_run.len)
+                    .context("font run length overflowed")?;
+                let current_text = text
+                    .get(utf8_offset..first_end)
+                    .context("font run bounds are outside the line text")?;
+                utf8_offset = first_end;
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
                 let text_range = DWRITE_TEXT_RANGE {
                     startPosition: utf16_offset,
@@ -1122,8 +1188,13 @@ impl DirectWriteState {
                     continue;
                 }
                 let font_info = &self.fonts[run.font_id.0];
-                let current_text = &text[utf8_offset..(utf8_offset + run.len)];
-                utf8_offset += run.len;
+                let run_end = utf8_offset
+                    .checked_add(run.len)
+                    .context("font run length overflowed")?;
+                let current_text = text
+                    .get(utf8_offset..run_end)
+                    .context("font run bounds are outside the line text")?;
+                utf8_offset = run_end;
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
 
                 let text_range = DWRITE_TEXT_RANGE {
@@ -1234,6 +1305,9 @@ impl DirectWriteState {
             .iter()
             .fold((Pixels::ZERO, Pixels::ZERO), |(ascent, descent), run| {
                 let metrics = self.font_metrics(run.font_id);
+                if metrics.units_per_em == 0 {
+                    return (ascent, descent);
+                }
                 let scale = font_size / metrics.units_per_em as f32;
                 (
                     ascent.max(scale * (metrics.ascent + metrics.line_gap)),
@@ -1257,11 +1331,16 @@ impl DirectWriteState {
             locale: components.locale.clone(),
         }
         .into();
-        let mut utf8_offset = 0;
+        let mut utf8_offset = 0usize;
         let mut position = 0;
         for run in font_runs {
-            let run_text = &text[utf8_offset..utf8_offset + run.len];
-            utf8_offset += run.len;
+            let run_end_utf8 = utf8_offset
+                .checked_add(run.len)
+                .context("font run length overflowed")?;
+            let run_text = text
+                .get(utf8_offset..run_end_utf8)
+                .context("font run bounds are outside the line text")?;
+            utf8_offset = run_end_utf8;
             let run_end = position + run_text.encode_utf16().count() as u32;
             let base = &self.fonts[run.font_id.0];
             let Some(fallbacks) = &base.fallbacks else {
@@ -5628,6 +5707,99 @@ mod tests {
             .is_none()
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn runs_that_do_not_fit_the_text_are_clamped_to_char_boundaries() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let segoe = fonts.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        let layout_signature = |text: &str, lens: &[usize]| {
+            let runs: Vec<_> = lens
+                .iter()
+                .map(|&len| FontRun {
+                    len,
+                    font_id: segoe,
+                })
+                .collect();
+            let layout = fonts.layout_line(text, px(14.0), &runs);
+            let glyphs: Vec<_> = layout
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter())
+                .map(|glyph| (glyph.id, glyph.index, glyph.position))
+                .collect();
+            (layout.len, layout.width, glyphs)
+        };
+        for (text, lens, clamped) in [
+            ("abc def", &[30][..], &[7][..]),
+            ("abc def", &[3, usize::MAX][..], &[3, 4][..]),
+            ("abc def", &[usize::MAX, usize::MAX][..], &[7, 0][..]),
+            ("éé", &[1, 3][..], &[0, 4][..]),
+            ("éé", &[3][..], &[2][..]),
+            ("אבגד", &[3, 5][..], &[2, 6][..]),
+            ("a 😀", &[3, 3][..], &[2, 4][..]),
+            ("今天天气", &[1, 100][..], &[0, 12][..]),
+            ("a\n😀", &[3, 99][..], &[2, 4][..]),
+        ] {
+            assert_eq!(
+                layout_signature(text, lens),
+                layout_signature(text, clamped),
+                "{text:?} {lens:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_line_font_sizes_and_unknown_fallback_class_are_handled_safely() -> Result<()> {
+        use gpui::{FontId, Pixels};
+
+        let fonts = DirectWriteTextSystem::new()?;
+        let segoe = fonts.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        for size in [f32::MAX, 1e30, super::MAX_LINE_FONT_SIZE + 1.0] {
+            for text in ["abc def", "a\nb", ""] {
+                let runs = [FontRun {
+                    len: text.len(),
+                    font_id: segoe,
+                }];
+                let layout = fonts.layout_line(text, px(size), &runs);
+                assert_eq!(layout.len, text.len());
+                assert_eq!(layout.width, Pixels::ZERO);
+                assert_eq!(
+                    (layout.ascent, layout.descent),
+                    (Pixels::ZERO, Pixels::ZERO)
+                );
+                assert!(layout.runs.is_empty());
+            }
+        }
+        let state = fonts.state.read();
+        let unknown = FontId(999_999);
+        assert_eq!(state.fallback_font_class(unknown), Default::default());
+        // Direct calls to `name_fallback_fonts` with empty or out-of-bounds runs must not panic.
+        let _ = state.name_fallback_fonts(&fonts.components, "今天", &[]);
+        let _ = state.name_fallback_fonts(
+            &fonts.components,
+            "今天",
+            &[FontRun {
+                font_id: segoe,
+                len: 100,
+            }],
+        );
+        let _ = state.name_fallback_fonts(
+            &fonts.components,
+            "今天",
+            &[FontRun {
+                font_id: unknown,
+                len: 6,
+            }],
+        );
         Ok(())
     }
 }

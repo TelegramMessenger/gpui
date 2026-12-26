@@ -26,15 +26,20 @@ impl DirectWriteState {
         text: &str,
         font_runs: &[FontRun],
     ) -> Result<()> {
-        let drops_features =
-            |run: &FontRun| self.fonts[run.font_id.0].language_drops_features(components);
+        let drops_features = |run: &FontRun| {
+            self.fonts
+                .get(run.font_id.0)
+                .is_some_and(|font| font.language_drops_features(components))
+        };
         if !font_runs.iter().any(drops_features) {
             return Ok(());
         }
         let mut rest = text;
         let mut position = 0;
         for run in font_runs {
-            let (run_text, after) = rest.split_at(run.len);
+            let Some((run_text, after)) = rest.split_at_checked(run.len) else {
+                break;
+            };
             rest = after;
             if drops_features(run) {
                 for range in without_east_asian_characters(run_text, position) {

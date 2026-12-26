@@ -194,8 +194,11 @@ impl DirectWriteState {
         let han_forms = self.han_forms(components, text);
         let mut served_fonts = self.fallback_fonts.served.lock();
         let mut ranges = SmallVec::<[(DWRITE_TEXT_RANGE, u16, FontId); 4]>::new();
+        let Some(first_run) = font_runs.first() else {
+            return NamedLine::unnamed();
+        };
         let mut runs = font_runs.iter();
-        let (mut run_font, mut run_end) = (font_runs[0].font_id, 0);
+        let (mut run_font, mut run_end) = (first_run.font_id, 0usize);
         let (mut counted, mut position) = (0, 0);
         for (start, cluster) in clusters(text) {
             position += utf16_len(&text[counted..start]);
@@ -204,7 +207,7 @@ impl DirectWriteState {
                 && let Some(run) = runs.next()
             {
                 run_font = run.font_id;
-                run_end += run.len;
+                run_end = run_end.saturating_add(run.len);
             }
             // The fonts of a keycap, of a mark without a letter and of a cluster in two requested
             // fonts depend on the text around them. Leave such a line to DirectWrite.
@@ -214,6 +217,9 @@ impl DirectWriteState {
             {
                 return NamedLine::unnamed();
             }
+            let Some(run_slice) = text.get(start..run_end) else {
+                return NamedLine::unnamed();
+            };
             let is_east_asian = cluster.starts_with(is_east_asian_character);
             let han_forms = if is_east_asian {
                 han_forms
@@ -221,7 +227,7 @@ impl DirectWriteState {
                 HanForms::None
             };
             // The text that DirectWrite can be asked about together with this cluster.
-            let stretch = text[start..run_end].split(|character| {
+            let stretch = run_slice.split(|character| {
                 !stands_alone(character) || is_east_asian_character(character) != is_east_asian
             });
             let served = self.serve(
@@ -261,9 +267,11 @@ impl DirectWriteState {
         }
         // The app can turn on more features for its fonts.
         let has_default_features = LazyCell::new(|| {
-            font_runs
-                .iter()
-                .all(|run| has_default_features(&self.fonts[run.font_id.0]))
+            font_runs.iter().all(|run| {
+                self.fonts
+                    .get(run.font_id.0)
+                    .is_some_and(has_default_features)
+            })
         });
         line.ranges
             .extend(ranges.into_iter().map(|(range, font, _)| {
@@ -343,7 +351,7 @@ impl DirectWriteState {
         han_forms: HanForms,
         text: &'a str,
     ) -> Option<(Served, &'a str)> {
-        let requested = &self.fonts[font_id.0];
+        let requested = self.fonts.get(font_id.0)?;
         // A layout has no fallback for fonts like Wingdings.
         // SAFETY: The face is a live COM object.
         if unsafe { requested.font_face.IsSymbolFont() }.as_bool() {
@@ -420,7 +428,7 @@ impl DirectWriteState {
         font_id: FontId,
         font: IDWriteFont,
     ) -> Option<MappedFont> {
-        let requested = &self.fonts[font_id.0];
+        let requested = self.fonts.get(font_id.0)?;
         // SAFETY: All fonts, faces and collections are live COM objects, and the out pointers are
         // valid for the calls.
         unsafe {

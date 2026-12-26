@@ -1,0 +1,1 @@
+Clamped malformed or overflowing `FontRun` bounds to UTF-8 character boundaries and rejected oversized line font sizes (`> 1_000_000 px`) and zero-`units_per_em` fonts in DirectWrite text layout on Windows instead of panicking or producing infinite metrics.

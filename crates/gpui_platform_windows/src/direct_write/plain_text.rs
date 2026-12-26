@@ -439,7 +439,10 @@ impl DirectWriteState {
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> Option<LineLayout> {
-        if font_runs.iter().map(|run| run.len).sum::<usize>() != text.len()
+        if font_runs
+            .iter()
+            .try_fold(0usize, |acc, run| acc.checked_add(run.len))
+            != Some(text.len())
             || !font_runs.iter().all(|run| {
                 self.fonts
                     .get(run.font_id.0)
