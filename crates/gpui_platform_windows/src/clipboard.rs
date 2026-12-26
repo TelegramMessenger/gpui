@@ -7,6 +7,8 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
+use futures::future::{Either, Ready, ready};
+use gpui_util::ResultExt as _;
 use itertools::Itertools;
 use windows::Win32::{
     Foundation::{E_ACCESSDENIED, HANDLE, HGLOBAL, HWND, POINT},
@@ -31,6 +33,8 @@ use gpui::{
 };
 
 use crate::platform::shell_path;
+
+pub(crate) mod promised_files;
 
 static CLIPBOARD_HASH_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal text hash")));
@@ -250,67 +254,138 @@ fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
 }
 
 /// Reads the clipboard. `own_owner` is the window that our copies leave as the clipboard owner.
+/// Files without a path are there only if [`read_from_clipboard_async`] has copied them before.
 pub(crate) fn read_from_clipboard(
     preferences: Option<&ClipboardImagePreferences>,
     own_owner: HWND,
 ) -> Option<ClipboardItem> {
-    let _clip = ClipboardGuard::open(None)?;
+    let read = ClipboardRead::new(preferences, own_owner, false)?;
+    read.with_files(promised_files::copied())
+}
 
-    let mut entries = Vec::new();
-    let mut have_text = false;
-    let mut images = Vec::new();
-    let mut image_index = 0;
-    let mut have_files = false;
-
-    let count = unsafe { CountClipboardFormats() };
-    let mut format = 0;
-    for _ in 0..count {
-        format = unsafe { EnumClipboardFormats(format) };
-
-        if !have_text && format == CF_UNICODETEXT.0 as u32 {
-            if let Some(entry) = read_string() {
-                entries.push(entry);
-                have_text = true;
-            }
-        } else if !have_files && format == CF_HDROP.0 as u32 {
-            if let Some(entry) = read_files() {
-                entries.push(entry);
-                have_files = true;
-            }
-        } else if let Some(image) = image_format(format) {
-            if images.is_empty() {
-                image_index = entries.len();
-            }
-            images.push((format, image));
-        }
+/// Reads the clipboard as it is now, and copies files that aren't on disk until `timeout` is over.
+/// There is nothing to paste if another program has copied something else by then.
+pub(crate) fn read_from_clipboard_async<T: Future<Output = ()> + 'static>(
+    preferences: Option<&ClipboardImagePreferences>,
+    own_owner: HWND,
+    timeout: T,
+) -> Either<Ready<Option<ClipboardItem>>, impl Future<Output = Option<ClipboardItem>> + use<T>> {
+    let Some(read) = ClipboardRead::new(preferences, own_owner, true) else {
+        return Either::Left(ready(None));
+    };
+    if read.files_at.is_none() {
+        return Either::Left(ready(read.with_files(None)));
     }
-
-    // Another program may render its image only when asked, and its text is what a paste takes.
-    // As on the other platforms, ask for the image only if there is no text.
-    let has_text = entries
-        .iter()
-        .any(|entry| matches!(entry, ClipboardEntry::String(string) if !string.text.is_empty()));
-    // SAFETY: This only queries the owner of the open clipboard.
-    let is_own = unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == own_owner);
-    if has_text && !is_own {
-        images.clear();
-    }
-
-    order_images(&mut images, preferences);
-    if let Some(entry) = images
-        .into_iter()
-        .find_map(|(id, format)| read_image(id, format))
-    {
-        entries.insert(image_index, entry);
-    }
-
-    if entries.is_empty() {
-        log_unsupported_clipboard_formats();
-        return None;
-    }
-    Some(ClipboardItem {
-        entries: without_empty_text(entries),
+    let files = promised_files::copy(read.content, timeout);
+    Either::Right(async move {
+        let files = files.await;
+        let is_same = promised_files::current_content() == read.content;
+        is_same.then(|| read.with_files(files)).flatten()
     })
+}
+
+/// What was on the clipboard, except for files that aren't on disk.
+struct ClipboardRead {
+    entries: Vec<ClipboardEntry>,
+    /// Where these files belong among the entries.
+    files_at: Option<usize>,
+    content: u64,
+}
+
+impl ClipboardRead {
+    fn new(
+        preferences: Option<&ClipboardImagePreferences>,
+        own_owner: HWND,
+        copies_files: bool,
+    ) -> Option<Self> {
+        let _clip = ClipboardGuard::open(None)?;
+        let content = promised_files::current_content();
+
+        let mut entries = Vec::new();
+        let mut have_text = false;
+        let mut images = Vec::new();
+        let mut image_index = 0;
+        let mut have_files = false;
+        let mut files_at = None;
+        let mut have_contents = false;
+
+        let count = unsafe { CountClipboardFormats() };
+        let mut format = 0;
+        for _ in 0..count {
+            format = unsafe { EnumClipboardFormats(format) };
+
+            if !have_text && format == CF_UNICODETEXT.0 as u32 {
+                if let Some(entry) = read_string() {
+                    entries.push(entry);
+                    have_text = true;
+                }
+            } else if !have_files && format == CF_HDROP.0 as u32 {
+                if let Some(entry) = read_files() {
+                    entries.push(entry);
+                    have_files = true;
+                }
+            } else if format == *FILE_DESCRIPTORS_FORMAT {
+                files_at = Some(entries.len());
+            } else if format == *FILE_CONTENTS_FORMAT {
+                have_contents = true;
+            } else if let Some(image) = image_format(format) {
+                if images.is_empty() {
+                    image_index = entries.len();
+                }
+                images.push((format, image));
+            }
+        }
+
+        // Another program may render its image only when asked, and its text is what a paste takes.
+        // As on the other platforms, ask for the image only if there is no text. The same goes for
+        // files that aren't on disk, such as a whole mail in Outlook next to its text.
+        let has_text = entries.iter().any(
+            |entry| matches!(entry, ClipboardEntry::String(string) if !string.text.is_empty()),
+        );
+        // SAFETY: This only queries the owner of the open clipboard.
+        let is_own = unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == own_owner);
+        if has_text && !is_own {
+            images.clear();
+            files_at = None;
+        }
+
+        order_images(&mut images, preferences);
+        if let Some(entry) = images
+            .into_iter()
+            .find_map(|(id, format)| read_image(id, format))
+        {
+            entries.insert(image_index, entry);
+            files_at = files_at.map(|at| at + usize::from(at > image_index));
+        }
+
+        let files_at = files_at.filter(|_| have_contents && !have_files);
+        if copies_files && files_at.is_some() {
+            // The copy asks for the names again, when the clipboard isn't open any more.
+            // SAFETY: The clipboard is open, and it keeps the memory.
+            unsafe { GetClipboardData(*FILE_DESCRIPTORS_FORMAT) }.log_err();
+        }
+        promised_files::has_rendered(content);
+
+        if entries.is_empty() && files_at.is_none() {
+            log_unsupported_clipboard_formats();
+            return None;
+        }
+        Some(Self {
+            entries,
+            files_at,
+            content,
+        })
+    }
+
+    fn with_files(mut self, files: Option<ExternalPaths>) -> Option<ClipboardItem> {
+        if let (Some(at), Some(paths)) = (self.files_at, files) {
+            self.entries
+                .insert(at, ClipboardEntry::ExternalPaths(paths));
+        }
+        (!self.entries.is_empty()).then(|| ClipboardItem {
+            entries: without_empty_text(self.entries),
+        })
+    }
 }
 
 fn without_empty_text(mut entries: Vec<ClipboardEntry>) -> Vec<ClipboardEntry> {

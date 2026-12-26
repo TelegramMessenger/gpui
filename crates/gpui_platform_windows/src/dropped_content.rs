@@ -50,12 +50,10 @@ impl Dropped {
         let formats = offered_formats(data);
         let files = offered_files(data, &formats);
         let content = DroppedContent::choose(&formats, &files, accepted);
-        if content.image.is_none() || files.len() > 1 {
-            let sizes = files.iter().map(|file| file.size).collect();
-            let files = files.into_iter().map(|file| file.file);
-            if let Some(files) = PromisedFiles::new(files) {
-                return Some(Self::Files(OfferedFiles { files, sizes }));
-            }
+        if (content.image.is_none() || files.len() > 1)
+            && let Some(files) = OfferedFiles::new(files)
+        {
+            return Some(Self::Files(files));
         }
         (!content.kinds().is_empty()).then_some(Self::Content(content))
     }
@@ -116,6 +114,20 @@ impl AsyncOperation {
 }
 
 impl OfferedFiles {
+    fn new(files: Vec<OfferedFile>) -> Option<Self> {
+        let sizes = files.iter().map(|file| file.size).collect();
+        let files = PromisedFiles::new(files.into_iter().map(|file| file.file))?;
+        Some(Self { files, sizes })
+    }
+
+    /// Copies the files that another program has put on the clipboard.
+    pub(crate) fn paste(data: &IDataObject) -> Result<PromisedFiles> {
+        let files = Self::new(offered_files(data, &offered_formats(data)));
+        let files = files.context("no files are offered")?;
+        files.write(data)?;
+        Ok(files.files)
+    }
+
     /// Copies the files. Most sources lend `data` only during the drop, so the window waits. Those
     /// that can wait themselves, such as Explorer and browsers, are read on another thread.
     pub(crate) fn receive(

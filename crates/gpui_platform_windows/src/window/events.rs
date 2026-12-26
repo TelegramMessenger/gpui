@@ -762,7 +762,7 @@ impl WindowsWindowInner {
         let focus_id = self.with_input_handler(|handler| handler.focus_id())??;
         let own_owner = self.resources.platform_window_handle;
         let platform = self.resources.platform.upgrade()?;
-        let item = platform.read_from_clipboard(own_owner)?;
+        let item = platform.read_from_clipboard_async(own_owner);
 
         // WM_PASTE can be sent while App is mutably borrowed, so defer both the query and the edit
         // and check that the original field still has focus before pasting.
@@ -770,6 +770,7 @@ impl WindowsWindowInner {
         self.resources
             .executor
             .spawn(async move {
+                let Some(item) = item.await else { return };
                 let Some(this) = this.upgrade() else { return };
                 this.with_input_handler(|handler| {
                     if handler.focus_id() == Some(focus_id)

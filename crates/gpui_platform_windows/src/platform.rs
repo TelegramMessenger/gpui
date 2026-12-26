@@ -15,8 +15,8 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot::Receiver};
+use futures::{StreamExt as _, future::Either};
 use gpui_util::{ResultExt, get_powershell, new_std_command};
 use itertools::Itertools;
 use parking_lot::Mutex;
@@ -51,7 +51,7 @@ use windows::{
     core::*,
 };
 
-use crate::clipboard::{read_from_clipboard, write_to_clipboard};
+use crate::clipboard::{read_from_clipboard, read_from_clipboard_async, write_to_clipboard};
 use crate::destination_list::JumpList;
 use crate::dialog::{self, DialogOwner};
 use crate::direct_write::DirectWriteTextSystem;
@@ -74,6 +74,9 @@ use gpui::*;
 
 /// How long other messages can hold back a waiting paint.
 const MAX_PAINT_DELAY: Duration = Duration::from_millis(10);
+
+/// How long another program can take to hand over copied files that aren't on disk.
+const FILES_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// How long foreground tasks run before the UI thread returns to native messages.
 const FOREGROUND_BUDGET: Duration = Duration::from_millis(10);
@@ -1142,6 +1145,17 @@ impl Platform for WindowsPlatform {
         }
     }
 
+    fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        let item = match kind {
+            ClipboardKind::Standard => self.inner.read_from_clipboard_async(self.handle),
+        };
+        self.foreground_executor()
+            .spawn(async move { Ok(item.await) })
+    }
+
     fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
         self.inner
             .clipboard_image_preferences
@@ -1304,6 +1318,20 @@ impl WindowsPlatformInner {
     pub(crate) fn read_from_clipboard(&self, own_owner: HWND) -> Option<ClipboardItem> {
         let preferences = self.clipboard_image_preferences.borrow().clone();
         read_from_clipboard(preferences.as_ref(), own_owner)
+    }
+
+    /// Reads the clipboard. The window goes on while a source writes files that aren't on disk.
+    pub(crate) fn read_from_clipboard_async(
+        self: &Rc<Self>,
+        own_owner: HWND,
+    ) -> Task<Option<ClipboardItem>> {
+        let preferences = self.clipboard_image_preferences.borrow().clone();
+        let executor = self.foreground.executor();
+        let timeout = executor.background_executor().timer(FILES_TIMEOUT);
+        match read_from_clipboard_async(preferences.as_ref(), own_owner, timeout) {
+            Either::Left(item) => Task::ready(item.into_inner()),
+            Either::Right(item) => executor.spawn(item),
+        }
     }
 
     fn new(context: &PlatformWindowCreateContext, hwnd: HWND) -> Result<Rc<Self>> {

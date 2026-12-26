@@ -2,14 +2,20 @@
 use super::{super::file_drop_target, inspect_window_on};
 use crate::{
     WindowsPlatform,
-    clipboard::{FILE_CONTENTS_FORMAT, FILE_DESCRIPTORS_FORMAT, global_bytes},
+    clipboard::{
+        FILE_CONTENTS_FORMAT, FILE_DESCRIPTORS_FORMAT, global_bytes,
+        promised_files::tests::RENDERED,
+    },
 };
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{DispatchEventResult, FileDropEvent, PlatformInput, WindowBounds};
 use std::{
     mem::ManuallyDrop,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
     time::Duration,
 };
 use windows::{
@@ -23,13 +29,14 @@ use windows::{
                 IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0,
                 TYMED_HGLOBAL, TYMED_ISTREAM,
             },
-            Ole::{DROPEFFECT_COPY, DROPEFFECT_NONE},
+            Ole::{CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_NONE},
             SystemServices::MK_LBUTTON,
         },
         UI::Shell::{
             IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl, SHCreateMemStream,
             SHCreateStdEnumFmtEtc,
         },
+        UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW},
     },
     core::{BOOL, HRESULT, Ref, Result, implement},
 };
@@ -43,13 +50,22 @@ const FILES: [(&str, u8, u8); 4] = [
 ];
 
 #[implement(IDataObject, IDataObjectAsyncCapability)]
-struct Source {
+#[derive(Default)]
+pub(crate) struct Source {
     /// Whether it lets the window copy the files after the drop.
-    waits: bool,
+    pub(crate) waits: bool,
     /// Whether it can't read its last file any more.
-    is_lost: bool,
+    pub(crate) is_lost: bool,
+    /// Whether it doesn't hand over a file yet.
+    pub(crate) is_slow: Arc<AtomicBool>,
+    /// How often it was asked for its first file.
+    pub(crate) copies: Arc<AtomicU32>,
+    /// What it offers besides the files, and makes only when it is asked.
+    pub(crate) text: Option<&'static str>,
+    /// Whether it has handed over the names of the files.
+    pub(crate) has_named: AtomicBool,
     /// The result and the effect of a copy after the drop, once it has begun and once it is over.
-    operation: Arc<Mutex<Option<Option<(HRESULT, u32)>>>>,
+    pub(crate) operation: Arc<Mutex<Option<Option<(HRESULT, u32)>>>>,
 }
 
 fn format(id: u32, lindex: i32, tymed: i32) -> FORMATETC {
@@ -105,8 +121,26 @@ impl IDataObject_Impl for Source_Impl {
     fn GetData(&self, wanted: *const FORMATETC) -> Result<STGMEDIUM> {
         // SAFETY: The caller lends a format.
         let wanted = unsafe { &*wanted };
-        match (u32::from(wanted.cfFormat), wanted.lindex) {
-            (id, -1) if id == *FILE_DESCRIPTORS_FORMAT => memory(&descriptors()),
+        let id = u32::from(wanted.cfFormat);
+        if id == *FILE_CONTENTS_FORMAT {
+            let is_first = wanted.lindex == 0;
+            self.copies.fetch_add(is_first.into(), Ordering::SeqCst);
+            while self.is_slow.load(Ordering::SeqCst) {
+                dispatch_messages();
+            }
+        }
+        match (id, wanted.lindex) {
+            (id, -1) if id == u32::from(CF_UNICODETEXT.0) => {
+                let text = self.text.ok_or(DV_E_FORMATETC)?;
+                RENDERED.fetch_add(1, Ordering::SeqCst);
+                let units = text.encode_utf16().chain([0]);
+                memory(&units.flat_map(u16::to_le_bytes).collect::<Vec<_>>())
+            }
+            (id, -1) if id == *FILE_DESCRIPTORS_FORMAT => {
+                let is_first = !self.has_named.swap(true, Ordering::SeqCst);
+                RENDERED.fetch_add(is_first.into(), Ordering::SeqCst);
+                memory(&descriptors())
+            }
             // Windows rounds the size of an allocation up.
             (id, 0) if id == *FILE_CONTENTS_FORMAT => memory(b"reportpadding"),
             (id, 2) if id == *FILE_CONTENTS_FORMAT => Ok(stream(b"cat")),
@@ -123,7 +157,9 @@ impl IDataObject_Impl for Source_Impl {
     fn QueryGetData(&self, wanted: *const FORMATETC) -> HRESULT {
         // SAFETY: The caller lends a format.
         let id = u32::from(unsafe { (*wanted).cfFormat });
-        if [*FILE_DESCRIPTORS_FORMAT, *FILE_CONTENTS_FORMAT].contains(&id) {
+        if [*FILE_DESCRIPTORS_FORMAT, *FILE_CONTENTS_FORMAT].contains(&id)
+            || self.text.is_some() && id == u32::from(CF_UNICODETEXT.0)
+        {
             S_OK
         } else {
             DV_E_FORMATETC
@@ -142,13 +178,14 @@ impl IDataObject_Impl for Source_Impl {
         if direction != DATADIR_GET.0 as u32 {
             return Err(E_NOTIMPL.into());
         }
+        let mut formats = vec![
+            format(*FILE_DESCRIPTORS_FORMAT, -1, TYMED_HGLOBAL.0),
+            format(*FILE_CONTENTS_FORMAT, -1, TYMED_ISTREAM.0),
+        ];
+        let text = self.text.map(|_| CF_UNICODETEXT.0.into());
+        formats.extend(text.map(|id| format(id, -1, TYMED_HGLOBAL.0)));
         // SAFETY: The formats are copied.
-        unsafe {
-            SHCreateStdEnumFmtEtc(&[
-                format(*FILE_DESCRIPTORS_FORMAT, -1, TYMED_HGLOBAL.0),
-                format(*FILE_CONTENTS_FORMAT, -1, TYMED_ISTREAM.0),
-            ])
-        }
+        unsafe { SHCreateStdEnumFmtEtc(&formats) }
     }
 
     fn DAdvise(&self, _: *const FORMATETC, _: u32, _: Ref<IAdviseSink>) -> Result<u32> {
@@ -188,6 +225,18 @@ impl IDataObjectAsyncCapability_Impl for Source_Impl {
     }
 }
 
+/// Lets the program of this thread answer others for a moment.
+pub(crate) fn dispatch_messages() {
+    let mut message = MSG::default();
+    // SAFETY: The messages belong to this thread.
+    unsafe {
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&message);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(1));
+}
+
 #[test]
 fn files_without_a_path_are_copied_after_the_drop() -> anyhow::Result<()> {
     let platform = Rc::new(WindowsPlatform::for_window_tests()?);
@@ -212,6 +261,7 @@ fn files_without_a_path_are_copied_after_the_drop() -> anyhow::Result<()> {
                     waits,
                     is_lost,
                     operation: operation.clone(),
+                    ..Source::default()
                 }
                 .into();
                 let mut effects = [DROPEFFECT_COPY; 2];

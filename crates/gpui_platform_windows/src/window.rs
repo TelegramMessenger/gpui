@@ -2999,7 +2999,7 @@ fn window_cloaked(hwnd: HWND) -> Option<bool> {
 #[cfg(test)]
 pub(crate) mod tests {
     mod input;
-    mod promised_files;
+    pub(crate) mod promised_files;
 
     use super::{
         CaptionButton, ClickState, WindowBorderOffset, drop_files_global, system_backdrop,

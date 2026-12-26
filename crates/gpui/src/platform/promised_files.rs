@@ -1,6 +1,6 @@
-//! Files that another application offers in a drag before they are on disk, such as an attachment of
-//! a mail or a file in an archive. They are written into a folder of their own after the drop, and
-//! the window gets their paths like those of any other files.
+//! Files that another application offers in a drag or a copy before they are on disk, such as an
+//! attachment of a mail or a file in an archive. They are written into a folder of their own after
+//! the drop or at the paste, and the window gets their paths like those of any other files.
 use crate::{ExternalPaths, FileDropEvent, Pixels, Point};
 use std::{
     cell::Cell,
@@ -176,26 +176,34 @@ impl PromisedFiles {
         files.all(|(path, _)| self.folder.join(path).exists())
     }
 
-    /// The events after the source has written what it wants to. An archive manager writes files
+    /// Keeps the files and returns their paths, if there are any. An archive manager writes files
     /// other than the one it offered, so the folder decides which files there are.
-    pub fn deliver(mut self, position: Point<Pixels>) -> Vec<FileDropEvent> {
+    pub fn keep(mut self) -> Option<ExternalPaths> {
         let promised = self.paths();
         let mut paths = match written_paths(&self.folder) {
             Ok(paths) => paths,
             Err(error) => {
-                log::error!("could not read the folder of dropped files: {error}");
+                log::error!("could not read the folder of received files: {error}");
                 Vec::new()
             }
         };
         if paths.is_empty() {
-            return vec![FileDropEvent::Exited];
+            return None;
         }
         let promised_paths = promised.paths().iter().enumerate();
         let places: HashMap<_, _> = promised_paths.map(|(at, path)| (path, at)).collect();
         let place = |path: &PathBuf| places.get(path).copied().unwrap_or(usize::MAX);
         paths.sort_by_cached_key(|path| (place(path), path.clone()));
         self.is_delivered = true;
-        let paths = ExternalPaths(paths.into());
+        Some(ExternalPaths(paths.into()))
+    }
+
+    /// The events after the source has written what it wants to.
+    pub fn deliver(self, position: Point<Pixels>) -> Vec<FileDropEvent> {
+        let promised = self.paths();
+        let Some(paths) = self.keep() else {
+            return vec![FileDropEvent::Exited];
+        };
         let submit = FileDropEvent::PromiseSubmit {
             position,
             paths: paths.clone(),
