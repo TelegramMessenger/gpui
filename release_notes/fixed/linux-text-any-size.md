@@ -1,0 +1,1 @@
+gpui_renderer_wgpu: Fix panics and huge allocations when text is measured, laid out or rasterized on Linux with an unknown font, a bad font size or runs that do not fit the text. Glyphs more than 4096 pixels wide or high are no longer drawn.

@@ -57,11 +57,15 @@ use crate::{
     color_bitmap::{ColorBitmapOutcome, ColorBitmaps},
     hinted_outlines::{HintedOutlines, OutlineKey},
     paint_graph, svg_glyph,
+    svg_glyph::MAX_BITMAP_GLYPH_DIM,
 };
 use simple_line::SimpleWords;
 
 /// How much text is shaped before words unused since the last trim leave the shaped word cache.
 const SHAPED_TEXT_BEFORE_TRIM: usize = 32 * 1024;
+
+/// The largest font size a line is laid out at. Widths overflow long after it.
+const MAX_LINE_FONT_SIZE: f32 = 1_000_000.;
 
 pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>, Mutex<Rasterizer>);
 
@@ -232,6 +236,7 @@ impl Rasterizer {
         if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
             anyhow::bail!("glyph bounds are empty");
         }
+        check_glyph_bounds(glyph_bounds)?;
 
         // The bounds can come from a cache, and another glyph can be the last one measured.
         if !matches!(
@@ -260,7 +265,7 @@ impl Rasterizer {
                     .format(format)
                     .origin(Origin::BottomLeft)
                     .size(bitmap_size.width.0 as u32, bitmap_size.height.0 as u32)
-                    .offset(Vector::new(-left as f32, bottom as f32))
+                    .offset(Vector::new(-(left as f32), bottom as f32))
                     .render_offset(subpixel_offset)
                     .inspect(|fmt, w, h| {
                         data.resize(fmt.buffer_size(w, h), 0);
@@ -372,6 +377,11 @@ impl Rasterizer {
             ],
             ColorBitmapOutcome::Refused => &[Source::ColorOutline(0), Source::Outline],
         };
+        // Swash allocates a bitmap for the whole outline before its size is known.
+        anyhow::ensure!(
+            pixel_size <= MAX_BITMAP_GLYPH_DIM as f32,
+            "font size {pixel_size} is too large to draw"
+        );
 
         let mut scaler = self
             .scale_context
@@ -404,6 +414,19 @@ const SLANT: Transform = Transform {
     x: 0.,
     y: 0.,
 };
+
+/// Refuses bounds with a negative or too large side, or with an edge past the end of `i32`.
+fn check_glyph_bounds(bounds: Bounds<DevicePixels>) -> Result<()> {
+    let fits = |origin: DevicePixels, side: DevicePixels| {
+        u32::try_from(side.0).is_ok_and(|side| side <= MAX_BITMAP_GLYPH_DIM)
+            && origin.0.checked_add(side.0).is_some()
+    };
+    anyhow::ensure!(
+        fits(bounds.origin.x, bounds.size.width) && fits(bounds.origin.y, bounds.size.height),
+        "glyph bounds {bounds:?} can't be drawn"
+    );
+    Ok(())
+}
 
 fn outline_key(params: &RenderGlyphParams) -> OutlineKey {
     let pixel_size = f32::from(params.font_size) * params.scale_factor;
@@ -1226,7 +1249,20 @@ impl PlatformTextSystem for CosmicTextSystem {
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
         let lock = self.0.read();
-        let loaded = lock.loaded_font(font_id);
+        let Some(loaded) = lock.loaded_fonts.get(font_id.0) else {
+            log::warn!("no metrics for unknown {font_id:?}");
+            return FontMetrics {
+                units_per_em: 1000,
+                ascent: 0.,
+                descent: 0.,
+                line_gap: 0.,
+                underline_position: 0.,
+                underline_thickness: 0.,
+                cap_height: 0.,
+                x_height: 0.,
+                bounding_box: Bounds::default(),
+            };
+        };
         let metrics = loaded.font.as_swash().metrics(&loaded.coords);
         let bounds = loaded.font.metrics().bounds;
         drop(lock);
@@ -1305,8 +1341,11 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        self.lock_rasterizer_for(params.font_id)?
-            .raster_bounds(params)
+        let bounds = self
+            .lock_rasterizer_for(params.font_id)?
+            .raster_bounds(params)?;
+        check_glyph_bounds(bounds)?;
+        Ok(bounds)
     }
 
     fn rasterize_glyph(
@@ -1320,7 +1359,13 @@ impl PlatformTextSystem for CosmicTextSystem {
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
         let mut state = self.0.write();
-        let layout = state.layout_line(text, font_size, runs);
+        let Some(runs) = state.runs_to_lay_out(text, font_size, runs) else {
+            return LineLayout {
+                len: text.len(),
+                ..Default::default()
+            };
+        };
+        let layout = state.layout_line(text, font_size, &runs);
         if let Some(sink) = state.missing_glyph_sink.clone() {
             let indices = layout
                 .runs
@@ -1328,7 +1373,7 @@ impl PlatformTextSystem for CosmicTextSystem {
                 .flat_map(|run| &run.glyphs)
                 .filter(|glyph| glyph.id == GlyphId(0))
                 .map(|glyph| glyph.index);
-            let missing = state.missing_glyphs(text, runs, indices);
+            let missing = state.missing_glyphs(text, &runs, indices);
             drop(state);
             sink.report(missing);
         }
@@ -1376,6 +1421,47 @@ impl CosmicTextSystemState {
                 .with_face_data(id, SystemFaceCoverage::from_face_data)
                 .unwrap_or_default()
         })
+    }
+
+    /// The runs of a line, cut to the text and to the boundaries of its characters. `None` if the
+    /// line can't be laid out, because of its font size, or of a font that was never loaded or has
+    /// no units per em.
+    fn runs_to_lay_out<'a>(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        runs: &'a [FontRun],
+    ) -> Option<Cow<'a, [FontRun]>> {
+        let size_is_usable = (0.0..=MAX_LINE_FONT_SIZE).contains(&f32::from(font_size));
+        let are_usable = runs.iter().all(|run| {
+            self.loaded_fonts
+                .get(run.font_id.0)
+                .is_some_and(|font| font.font.metrics().units_per_em > 0)
+        });
+        if !size_is_usable || !are_usable {
+            log::warn!("can't lay out a line at {font_size:?} with runs {runs:?}");
+            return None;
+        }
+        let mut end = 0usize;
+        let fit = runs.iter().all(|run| {
+            end = end.saturating_add(run.len);
+            text.is_char_boundary(end)
+        });
+        if fit {
+            return Some(Cow::Borrowed(runs));
+        }
+        let (mut asked_end, mut start) = (0usize, 0);
+        let cut = runs.iter().map(|run| {
+            asked_end = asked_end.saturating_add(run.len);
+            let end = text.floor_char_boundary(asked_end);
+            let len = end - start;
+            start = end;
+            FontRun {
+                len,
+                font_id: run.font_id,
+            }
+        });
+        Some(Cow::Owned(cut.collect()))
     }
 
     fn loaded_font(&self, font_id: FontId) -> &LoadedFont {
@@ -1875,16 +1961,20 @@ impl CosmicTextSystemState {
     }
 
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
-        let loaded = self.loaded_font(font_id);
+        let loaded = self
+            .loaded_fonts
+            .get(font_id.0)
+            .context("invalid font ID")?;
+        let glyph = u16::try_from(glyph_id.0)?;
         let glyph_metrics = loaded.font.as_swash().glyph_metrics(&loaded.coords);
         Ok(Size {
-            width: glyph_metrics.advance_width(glyph_id.0 as u16),
-            height: glyph_metrics.advance_height(glyph_id.0 as u16),
+            width: glyph_metrics.advance_width(glyph),
+            height: glyph_metrics.advance_height(glyph),
         })
     }
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
-        let LoadedFont { font, charmap, .. } = self.loaded_font(font_id);
+        let LoadedFont { font, charmap, .. } = self.loaded_fonts.get(font_id.0)?;
         charmap.and_then(|charmap| charmap.map(font, ch))
     }
 
@@ -3156,7 +3246,9 @@ impl CosmicTextSystemState {
     }
 
     fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
-        self.loaded_font(font_id).face_info.fallback_class()
+        self.loaded_fonts
+            .get(font_id.0)
+            .map_or_else(Default::default, |font| font.face_info.fallback_class())
     }
 }
 
@@ -4128,6 +4220,8 @@ fn order_runs_in_rtl_words(line: &mut ShapeLine) {
     }
 }
 
+#[cfg(test)]
+mod invalid_input_tests;
 #[cfg(test)]
 mod missing_glyph_tests;
 
