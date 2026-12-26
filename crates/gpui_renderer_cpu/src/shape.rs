@@ -10,8 +10,9 @@ use crate::{
     Canvas,
     blend::{four_or_fewer, with_four},
     cache::Cache,
-    corner::{Corner, CornerShape, Cover, StraightEdges},
+    corner::{Corner, CornerShape, Cover, Seen, StraightEdges},
     paint::Paint,
+    renderer::countable,
 };
 
 /// Finds out how boxes cover their pixels, and remembers their corners.
@@ -95,7 +96,9 @@ impl Shapes {
         curve: CornerCurve,
         edges: StraightEdges,
         border: Option<&Edges<ScaledPixels>>,
+        area: DamageRegion,
     ) -> Shape {
+        let bounds = &countable(bounds);
         let [left, top] = [bounds.origin.x.as_f32(), bounds.origin.y.as_f32()];
         let size = [bounds.size.width.as_f32(), bounds.size.height.as_f32()];
         let half_size = size.map(|length| length / 2.0);
@@ -129,22 +132,39 @@ impl Shapes {
             ceil(left + half_size[0] - 0.5),
             ceil(top + half_size[1] - 0.5),
         ];
-        if radii.top_left == radii.top_right
+        // What `area` shows of a corner, counted from its edges.
+        let seen = |is_right: bool, is_bottom: bool| {
+            let count = |is_far: bool, near: i32, far: i32, start: i32, end: i32| {
+                if is_far {
+                    far.saturating_sub(end)..far.saturating_sub(start)
+                } else {
+                    start.saturating_sub(near)..end.saturating_sub(near)
+                }
+            };
+            Seen {
+                rows: count(is_bottom, lines[1], lines[3], area.top, area.bottom),
+                columns: count(is_right, lines[0], lines[2], area.left, area.right),
+            }
+        };
+        let is_one_shape = radii.top_left == radii.top_right
             && radii.top_left == radii.bottom_left
             && radii.top_left == radii.bottom_right
             && border_left == border_right
             && border_top == border_bottom
             && offset_left == offset_right
-            && offset_top == offset_bottom
-        {
-            let corner_shape = shape(
-                radii.top_left,
-                [[border_left, border_top], [border_right, border_bottom]],
-                [offset_left, offset_top],
-            );
+            && offset_top == offset_bottom;
+        let first_shape = shape(
+            radii.top_left,
+            [[border_left, border_top], [border_right, border_bottom]],
+            [offset_left, offset_top],
+        );
+        // What is seen of a corner that is too large to keep differs between the four.
+        if is_one_shape && !Corner::is_too_large(&first_shape) {
             let corner = self
                 .corners
-                .get(corner_shape.key(), || Rc::new(Corner::new(&corner_shape)))
+                .get(first_shape.key(), || {
+                    Rc::new(Corner::new(&first_shape, seen(false, false)))
+                })
                 .clone();
             return Shape {
                 corners: [[corner.clone(), corner.clone()], [corner.clone(), corner]],
@@ -156,11 +176,7 @@ impl Shapes {
             };
         }
         let corner_shapes = [
-            shape(
-                radii.top_left,
-                [[border_left, border_top], [border_right, border_bottom]],
-                [offset_left, offset_top],
-            ),
+            first_shape,
             shape(
                 radii.top_right,
                 [[border_right, border_top], [border_left, border_bottom]],
@@ -177,19 +193,22 @@ impl Shapes {
                 [offset_right, offset_bottom],
             ),
         ];
-        let mut get = |shape: &CornerShape| {
-            let corner = self
-                .corners
-                .get(shape.key(), || Rc::new(Corner::new(shape)));
-            corner.clone()
+        let mut get = |index: usize| {
+            let shape = &corner_shapes[index];
+            let new = || Rc::new(Corner::new(shape, seen(index % 2 == 1, index >= 2)));
+            if Corner::is_too_large(shape) {
+                new()
+            } else {
+                self.corners.get(shape.key(), new).clone()
+            }
         };
-        let first = get(&corner_shapes[0]);
+        let first = get(0);
         // Usually all corners are the same.
         let mut other = |index: usize| {
-            if corner_shapes[index] == corner_shapes[0] {
+            if corner_shapes[index] == corner_shapes[0] && !Corner::is_too_large(&first_shape) {
                 first.clone()
             } else {
-                get(&corner_shapes[index])
+                get(index)
             }
         };
         Shape {
@@ -387,7 +406,7 @@ mod tests {
                     bottom_right: below,
                 };
                 let edges = StraightEdges::Soft;
-                let shape = shapes.get(&bounds, &radii, curve, edges, None);
+                let shape = shapes.get(&bounds, &radii, curve, edges, None, everything);
                 let mask = gpui::ContentMask { bounds };
                 let area = crate::renderer::covered(&bounds, &mask, everything);
                 for y in shape.plain_rows(&area) {

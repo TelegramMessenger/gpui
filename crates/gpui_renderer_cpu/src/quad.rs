@@ -51,6 +51,7 @@ pub(crate) fn draw(
         crate::corner::curve!(quad),
         StraightEdges::Hard,
         has_border.then_some(&quad.border_widths),
+        area,
     );
     let mut paint = BackgroundPaint::new(&quad.background, &quad.bounds, whole, strips, ramps);
     if has_border {
@@ -1104,6 +1105,7 @@ mod tests {
                     crate::corner::curve!(quad),
                     StraightEdges::Hard,
                     Some(&quad.border_widths),
+                    area,
                 );
                 let mut paint = BackgroundPaint::new(
                     &quad.background,

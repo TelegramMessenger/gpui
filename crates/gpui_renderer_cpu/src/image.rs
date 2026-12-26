@@ -7,7 +7,7 @@ use crate::{
     blend::{self, FULL, four_or_fewer, upper_half, widen},
     corner::StraightEdges,
     paint::Paint,
-    renderer::covered,
+    renderer::{countable, covered},
     sample::{Position, Scaler, Texel, Tile},
     shape::{Shape, Shapes},
 };
@@ -34,7 +34,7 @@ pub(crate) fn draw(
             paint.fill(row, area.left, y);
         }
     } else {
-        shape(sprite, shapes).fill(&mut paint, canvas, area);
+        shape(sprite, shapes, area).fill(&mut paint, canvas, area);
     }
 }
 
@@ -44,13 +44,14 @@ fn has_sharp_edges(sprite: &PolychromeSprite) -> bool {
     sprite.corner_radii == Corners::default() && !sprite.grayscale.as_bool()
 }
 
-fn shape(sprite: &PolychromeSprite, shapes: &mut Shapes) -> Shape {
+fn shape(sprite: &PolychromeSprite, shapes: &mut Shapes, area: DamageRegion) -> Shape {
     shapes.get(
         &sprite.bounds,
         &sprite.corner_radii,
         crate::corner::curve!(sprite),
         StraightEdges::Soft,
         None,
+        area,
     )
 }
 
@@ -79,7 +80,7 @@ pub(crate) fn opaque_part(
     if area.is_empty() || has_sharp_edges(sprite) {
         return Some(area);
     }
-    let rows = shape(sprite, shapes).plain_rows(&area);
+    let rows = shape(sprite, shapes, area).plain_rows(&area);
     Some(DamageRegion {
         top: rows.start,
         bottom: rows.end,
@@ -119,8 +120,15 @@ enum Placement {
 pub(crate) fn whole_tile(sprite: &PolychromeSprite, tile: &Tile<'_, u32>) -> Bounds<f32> {
     let [left, top, right, bottom] =
         (sprite.tile.padding.to_le_bytes()).map(|inset| f32::from(inset) / 128.0);
-    let mut origin = sprite.bounds.origin.map(|position| position.as_f32());
-    let mut size = sprite.bounds.size.map(|length| length.as_f32());
+    // Only an endless size has no place for the texels. A huge one keeps the ones it shows.
+    let size = sprite.bounds.size;
+    let bounds = if size.width.as_f32().is_finite() && size.height.as_f32().is_finite() {
+        sprite.bounds
+    } else {
+        countable(&sprite.bounds)
+    };
+    let mut origin = bounds.origin.map(|position| position.as_f32());
+    let mut size = bounds.size.map(|length| length.as_f32());
     size.width *= tile.width as f32 / (tile.width as f32 - left - right);
     size.height *= tile.height as f32 / (tile.height as f32 - top - bottom);
     origin.x -= left * size.width / tile.width as f32;

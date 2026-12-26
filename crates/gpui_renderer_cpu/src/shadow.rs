@@ -10,7 +10,7 @@ use crate::{
     cache::{Cache, Key},
     corner::{Cover, StraightEdges},
     paint::BackgroundPaint,
-    renderer::covered,
+    renderer::{countable, covered},
     shape::{Middle, Row, Shape, Shapes, Side, ceil, floor},
 };
 
@@ -51,7 +51,8 @@ impl Shadows {
         let is_blurred = shadow.blur_radius.as_f32() != 0.0;
         let is_inset = shadow.inset.as_bool();
         let curve = crate::corner::curve!(shadow);
-        let mut shape = |bounds, radii| shapes.get(bounds, radii, curve, StraightEdges::Soft, None);
+        let mut shape =
+            |bounds, radii| shapes.get(bounds, radii, curve, StraightEdges::Soft, None, area);
         if !is_blurred && !is_inset {
             let shape = shape(&shadow.shape_bounds, &shadow.shape_corner_radii);
             shape.fill(&mut BackgroundPaint::solid(shadow.color), canvas, area);
@@ -246,6 +247,10 @@ struct BlurredCorner {
 /// corner, or gigabytes if an app zooms in, and most of such a bend is outside the window.
 const MAX_KEPT_COLUMNS: i32 = 1024;
 
+/// A wider blur fades out so far that no window shows a difference, and its strengths would take
+/// all memory.
+const MAX_BLUR: f32 = 100_000.0;
+
 /// Everything that the strengths around a corner depend on.
 #[derive(Clone, Copy, PartialEq)]
 struct BlurredCornerShape {
@@ -277,11 +282,13 @@ pub(crate) fn bends(shadow: &Shadow) -> [f32; 4] {
 
 impl BlurredBoxShape {
     fn new(shadow: &Shadow) -> Self {
-        let scale = (shadow.blur_radius.as_f32() * std::f32::consts::SQRT_2).max(1e-6);
+        let blur = shadow.blur_radius.as_f32().clamp(0.0, MAX_BLUR);
+        let scale = (blur * std::f32::consts::SQRT_2).max(1e-6);
         let inverse_scale = 1.0 / scale;
-        let bounds = shadow.shape_bounds;
+        let bounds = countable(&shadow.shape_bounds);
         let origin = [bounds.origin.x.as_f32(), bounds.origin.y.as_f32()];
-        let size = [bounds.size.width.as_f32(), bounds.size.height.as_f32()];
+        // A negative spread can leave less than nothing of the box.
+        let size = [bounds.size.width, bounds.size.height].map(|length| length.as_f32().max(0.0));
         let min_edge = size[0].min(size[1]);
         let falloff = size.map(|length| (-(0.5 * inverse_scale * length).powi(2)).exp());
         let delta = 1.25 * scale * (falloff[0] - falloff[1]);
@@ -1001,7 +1008,14 @@ mod tests {
                     bottom_right: ScaledPixels(10.),
                     ..Default::default()
                 };
-                shapes.get(&bounds, &radii, curve, StraightEdges::Soft, None)
+                shapes.get(
+                    &bounds,
+                    &radii,
+                    curve,
+                    StraightEdges::Soft,
+                    None,
+                    DamageRegion::default(),
+                )
             };
             let element = shape(3.75, 4.5, 85., 92.);
             // The last hole goes past the element, whose own corners end the straight rows then.
@@ -1283,7 +1297,14 @@ mod tests {
                 origin: point(3.75.into(), 4.5.into()),
                 size: size(85.0.into(), 92.0.into()),
             };
-            let element = shapes.get(&bounds, &radii, curve, StraightEdges::Soft, None);
+            let element = shapes.get(
+                &bounds,
+                &radii,
+                curve,
+                StraightEdges::Soft,
+                None,
+                DamageRegion::default(),
+            );
             for blur in [0.5, 4.0, 12.0, 32.0, 400.0] {
                 for [x, y, width, height] in [
                     [-40.0, 12.25, 78.0, 69.0],

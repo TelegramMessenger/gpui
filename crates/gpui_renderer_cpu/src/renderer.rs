@@ -198,6 +198,39 @@ impl CpuRenderer {
     }
 }
 
+/// Edges farther out than this are too large to count pixels with.
+const FARTHEST: f32 = 1e9;
+
+/// Where such an edge is brought to: far outside any window, and near enough to still tell
+/// fractions of a pixel apart.
+const FAR: f32 = 1_048_576.0;
+
+/// `bounds` with endless or huge edges brought nearer, which looks the same in a window.
+pub(crate) fn countable(bounds: &Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+    let Bounds { origin, size } = bounds;
+    let [left, top] = [origin.x.as_f32(), origin.y.as_f32()];
+    let edges = [
+        left,
+        top,
+        left + size.width.as_f32(),
+        top + size.height.as_f32(),
+    ];
+    if !edges.iter().any(|edge| edge.abs() > FARTHEST) {
+        return *bounds;
+    }
+    let [left, top, right, bottom] = edges.map(|edge| {
+        if edge.abs() > FARTHEST {
+            FAR.copysign(edge)
+        } else {
+            edge
+        }
+    });
+    Bounds {
+        origin: gpui::point(left.into(), top.into()),
+        size: gpui::size((right - left).into(), (bottom - top).into()),
+    }
+}
+
 /// The pixels of `region` whose centers are inside `bounds` and `mask`.
 ///
 /// Like graphics hardware, this rounds edges to 1/256 of a pixel. So two edges that are at the
@@ -1290,5 +1323,201 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn drawn_with(
+        mut renderer: CpuRenderer,
+        primitives: impl IntoIterator<Item = Primitive>,
+    ) -> Vec<u32> {
+        let mut pixels = vec![0; SIDE * SIDE];
+        renderer.draw(&scene(primitives), Canvas::new(&mut pixels, SIDE, SIDE), 1);
+        pixels
+    }
+
+    fn drawn(primitives: impl IntoIterator<Item = Primitive>) -> Vec<u32> {
+        drawn_with(CpuRenderer::default(), primitives)
+    }
+
+    fn masked(bounds: Bounds<ScaledPixels>) -> Primitive {
+        Primitive::from(Quad {
+            bounds,
+            content_mask: ContentMask {
+                bounds: square(0.0, 0.0, SIDE as f32),
+            },
+            background: gpui::red().into(),
+            corner_radii: gpui::Corners::all(ScaledPixels(8.0)),
+            ..Quad::default()
+        })
+    }
+
+    fn shadow(shape: Bounds<ScaledPixels>, blur: f32, inset: bool) -> Primitive {
+        Primitive::from(Shadow {
+            order: 0,
+            blur_radius: blur.into(),
+            bounds: square(20.0, 20.0, 80.0),
+            corner_radii: gpui::Corners::all(ScaledPixels(8.0)),
+            content_mask: ContentMask {
+                bounds: square(0.0, 0.0, SIDE as f32),
+            },
+            color: gpui::red(),
+            shape_bounds: shape,
+            shape_corner_radii: gpui::Corners::all(ScaledPixels(8.0)),
+            inset: inset.into(),
+            corner_curve: Default::default(),
+            pad: 0,
+        })
+    }
+
+    fn assert_looks_like_a_very_large_one(of: impl Fn(Bounds<ScaledPixels>) -> Vec<u32>, far: f32) {
+        for is_wide in [true, false] {
+            let stretched = |length: f32| {
+                let mut bounds = square(10.0, 10.0, 50.0);
+                if is_wide {
+                    bounds.size.width = length.into();
+                } else {
+                    bounds.size.height = length.into();
+                }
+                bounds
+            };
+            assert!(
+                of(stretched(far)) == of(stretched(20_000.0)),
+                "{far} {is_wide}"
+            );
+        }
+    }
+
+    #[test]
+    fn endless_boxes_look_like_very_large_ones() -> Result<()> {
+        let mask = ContentMask {
+            bounds: square(0.0, 0.0, SIDE as f32),
+        };
+        for far in [f32::INFINITY, f32::MAX, 1e10] {
+            assert_looks_like_a_very_large_one(|bounds| drawn([masked(bounds)]), far);
+            assert_looks_like_a_very_large_one(
+                |bounds| {
+                    drawn([Primitive::from(Quad {
+                        bounds,
+                        content_mask: mask,
+                        background: gpui::red().into(),
+                        ..Quad::default()
+                    })])
+                },
+                far,
+            );
+            assert_looks_like_a_very_large_one(
+                |bounds| {
+                    drawn([Primitive::from(gpui::Underline {
+                        order: 0,
+                        wave_thickness: ScaledPixels(2.0),
+                        bounds,
+                        content_mask: mask,
+                        color: gpui::red(),
+                        thickness: ScaledPixels(2.0),
+                        wavy: false.into(),
+                    })])
+                },
+                far,
+            );
+            for radius in [0.0, 8.0] {
+                assert_looks_like_a_very_large_one(
+                    |bounds| {
+                        let renderer = CpuRenderer::default();
+                        let tile = insert(&renderer, image_key(0), &[255; 4]).unwrap();
+                        let mut sprite = image(tile, bounds);
+                        if let Primitive::PolychromeSprite(sprite) = &mut sprite {
+                            sprite.content_mask = mask;
+                            sprite.corner_radii = gpui::Corners::all(ScaledPixels(radius));
+                        }
+                        drawn_with(renderer, [sprite])
+                    },
+                    far,
+                );
+            }
+            for inset in [false, true] {
+                // An endless shadow of either kind only has to be drawn without a panic.
+                let endless = Bounds::new(
+                    point(10.0.into(), 10.0.into()),
+                    size(far.into(), far.into()),
+                );
+                drawn([shadow(endless, 8.0, inset)]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_box_that_starts_far_outside_covers_what_is_in_between() {
+        let tall = |x: f32, width: f32| {
+            let mut bounds = square(x, 20.0, 50.0);
+            bounds.size.width = width.into();
+            bounds
+        };
+        let mask = ContentMask {
+            bounds: square(0.0, 0.0, SIDE as f32),
+        };
+        let gradient = |bounds| {
+            drawn([Primitive::from(Quad {
+                bounds,
+                content_mask: mask,
+                background: linear_gradient(
+                    180.0,
+                    linear_color_stop(gpui::red(), 0.0),
+                    linear_color_stop(gpui::blue(), 1.0),
+                ),
+                ..Quad::default()
+            })])
+        };
+        let sharp_shadow = |bounds| {
+            let mut shadow = shadow(bounds, 0.0, false);
+            if let Primitive::Shadow(shadow) = &mut shadow {
+                shadow.shape_corner_radii = Default::default();
+            }
+            drawn([shadow])
+        };
+        assert!(gradient(tall(-4e9, 1e10)) == gradient(tall(-100.0, 1000.0)));
+        assert!(sharp_shadow(tall(-4e9, 1e10)) == sharp_shadow(tall(-100.0, 1000.0)));
+    }
+
+    #[test]
+    fn endless_blurs_and_shapes_smaller_than_nothing_take_no_endless_memory() {
+        let shape = square(20.0, 20.0, 80.0);
+        for inset in [false, true] {
+            let widest = drawn([shadow(shape, 100_000.0, inset)]);
+            for blur in [1e9, f32::INFINITY] {
+                assert!(drawn([shadow(shape, blur, inset)]) == widest);
+            }
+            let nothing = drawn([shadow(square(60.0, 60.0, 0.0), 8.0, inset)]);
+            for less in [-1e4, -1e9] {
+                let mut negative = square(60.0, 60.0, 0.0);
+                negative.size.width = less.into();
+                assert!(drawn([shadow(negative, 8.0, inset)]) == nothing);
+                negative.size.width = f32::NEG_INFINITY.into();
+                assert!(drawn([shadow(negative, 8.0, inset)]) == nothing);
+            }
+        }
+    }
+
+    /// The corner of a box of a hundred thousand pixels, which would take gigabytes if all of it were kept.
+    #[test]
+    fn a_huge_round_border_takes_memory_only_for_what_is_drawn() {
+        let side = 100_000.0;
+        let radius = side / 3.0;
+        // The middle of the arc of the top left corner is at (64, 64).
+        let inset = radius * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+        let pixels = drawn([Primitive::from(Quad {
+            bounds: square(64.0 - inset, 64.0 - inset, side),
+            content_mask: ContentMask {
+                bounds: square(0.0, 0.0, SIDE as f32),
+            },
+            background: gpui::red().into(),
+            border_color: gpui::blue(),
+            border_widths: gpui::Edges::all(ScaledPixels(side / 5.0)),
+            corner_radii: gpui::Corners::all(radius.into()),
+            ..Quad::default()
+        })]);
+        let at = |x: usize| pixels[x * SIDE + x];
+        assert_eq!(at(50), 0);
+        assert_eq!(at(74), 0xff00_00ff);
+        assert_eq!(at(100), 0xff00_00ff);
     }
 }

@@ -67,8 +67,10 @@ pub(crate) struct Cover {
 
 /// The pixels at a corner, computed once for all boxes that have such a corner.
 pub(crate) struct Corner {
-    /// The last one stands for all rows after it.
+    /// From the row `first` on. The one at `height` stands for all rows after it.
     rows: Vec<CornerRow>,
+    first: i32,
+    height: i32,
     /// The pixels of all rows from left to right, with the corner on the left and on the right.
     left: Covers,
     right: Covers,
@@ -301,32 +303,63 @@ impl<'a> RowShape<'a> {
     }
 }
 
+/// A corner with more rows or columns than this, seen from its edges, only has the ones that are
+/// drawn. All of them would take gigabytes, and most are outside the window.
+const MOST_KEPT: i32 = 4096;
+
+/// The rows and columns of a corner that are drawn, counted from its edges.
+pub(crate) struct Seen {
+    pub(crate) rows: Range<i32>,
+    pub(crate) columns: Range<i32>,
+}
+
 impl Corner {
-    pub(crate) fn new(shape: &CornerShape) -> Self {
+    /// How many columns and rows from the edges the corner differs from what is past it.
+    fn extent(shape: &CornerShape) -> [i32; 2] {
         let reach = shape.reach();
         // Past these, all pixels of a row and all rows are alike, or belong to another corner.
-        let [columns, rows]: [i32; 2] = std::array::from_fn(|axis| {
+        std::array::from_fn(|axis| {
             let past = if shape.opposite[axis] > 0.0 {
                 f32::INFINITY
             } else {
                 reach.max(shape.border[axis] + 0.5)
             };
             let past = past.min(shape.half_size[axis] + 1.0);
-            (past + shape.offset[axis]) as i32 + 1
-        });
+            ((past + shape.offset[axis]) as i32).saturating_add(1)
+        })
+    }
+
+    /// Whether [`new`](Self::new) keeps only what is seen of this corner.
+    pub(crate) fn is_too_large(shape: &CornerShape) -> bool {
+        Self::extent(shape).iter().any(|length| *length > MOST_KEPT)
+    }
+
+    /// `seen` only matters if the corner [`is_too_large`](Self::is_too_large) to keep all of it.
+    pub(crate) fn new(shape: &CornerShape, seen: Seen) -> Self {
+        let [columns, rows] = Self::extent(shape);
+        let is_cut = Self::is_too_large(shape);
+        let (first_row, last_row) = if is_cut {
+            let first = seen.rows.start.clamp(0, rows);
+            (first, (seen.rows.end - 1).clamp(first, rows))
+        } else {
+            (0, rows)
+        };
         let symmetric = shape.border[0] == shape.border[1]
             && shape.opposite == [0.0, 0.0]
             && shape.offset[0] == shape.offset[1]
             && shape.half_size[0] == shape.half_size[1]
             && columns == rows;
-        let capacity = rows.max(0) as usize * 8;
+        let count = (last_row - first_row) as usize + 1;
+        let capacity = count * 8;
         let mut corner = Self {
-            rows: Vec::with_capacity(rows as usize + 1),
+            first: first_row,
+            height: rows,
+            rows: Vec::with_capacity(count),
             left: Covers::with_capacity(capacity),
             right: Covers::with_capacity(capacity),
         };
         let mut scratch = Vec::new();
-        for row in 0..=rows {
+        for row in first_row..=last_row {
             let row_shape = RowShape::new(shape, row as f32 + 0.5 - shape.offset[1]);
             let cover = |column: i32| row_shape.cover(column as f32 + 0.5 - shape.offset[0]);
             let middle = cover(columns);
@@ -335,6 +368,24 @@ impl Corner {
                     whole: 1.0,
                     border: 0.0,
                 };
+            if is_cut {
+                let mut from = seen.columns.start.clamp(0, columns);
+                let mut to = seen.columns.end.clamp(from, columns);
+                // Without an edge from the other side, a search finds both ends of the pixels
+                // that differ.
+                if shape.opposite[0] == 0.0 {
+                    let end = first_past(0..columns, |column| cover(column) == middle);
+                    let start = first_past(0..end, |column| cover(column).whole > 0.0);
+                    from = from.max(start);
+                    to = to.min(end).max(from);
+                }
+                scratch.clear();
+                for column in from..to {
+                    scratch.push(cover(column));
+                }
+                corner.push_row(from, to, middle, &scratch);
+                continue;
+            }
             let circular_band = !row_shape.is_continuous
                 && shape.opposite == [0.0, 0.0]
                 && (!shape.has_border || shape.border[0] == shape.border[1])
@@ -450,12 +501,13 @@ impl Corner {
 
     /// After how many rows from the edge all others are alike.
     pub(crate) fn height(&self) -> i32 {
-        self.rows.len() as i32 - 1
+        self.height
     }
 
     /// The row with this number from the edge.
     pub(crate) fn row(&self, row: u32) -> &CornerRow {
-        &self.rows[(row as usize).min(self.rows.len() - 1)]
+        let row = row.min(self.height as u32) as i32;
+        &self.rows[((row - self.first).max(0) as usize).min(self.rows.len() - 1)]
     }
 
     /// The covers of the pixels between the start and the end of a row, from left to right. The
@@ -536,6 +588,13 @@ fn continuous_axis(from_corner: f32, half_size: f32, radius: f32) -> (f32, f32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn everything() -> Seen {
+        Seen {
+            rows: 0..i32::MAX,
+            columns: 0..i32::MAX,
+        }
+    }
 
     fn reference_continuous(from_corner: [f32; 2], half_size: [f32; 2], radii: [f32; 2]) -> f32 {
         let extension = CONTINUOUS_CORNER_REACH - 1.0;
@@ -647,7 +706,7 @@ mod tests {
             let past = past.min(shape.half_size[axis] + 1.0);
             (past + shape.offset[axis]) as i32 + 1
         });
-        let got = Corner::new(shape);
+        let got = Corner::new(shape, everything());
         assert_eq!(got.rows.len(), rows as usize + 1);
         for row in 0..=rows {
             let inside_y = row as f32 + 0.5 - shape.offset[1];
@@ -754,7 +813,7 @@ mod tests {
         };
         assert_matches_reference(&shape);
         let free = |row: &CornerRow| row.start == row.end && row.end > 0;
-        assert!(Corner::new(&shape).rows.iter().any(free));
+        assert!(Corner::new(&shape, everything()).rows.iter().any(free));
     }
 
     #[test]
