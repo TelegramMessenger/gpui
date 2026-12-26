@@ -23,10 +23,10 @@ use gpui::{
     WindowBackgroundAppearance, can_use_depth16, for_each_visible_path_tile_run, quad_depth,
     quad_depth_scale,
 };
-use gpui_util::ResultExt;
+use gpui_util::{ResultExt, defer};
 #[cfg(any(test, feature = "headless-renderer"))]
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
 };
 #[cfg(debug_assertions)]
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
@@ -48,14 +48,14 @@ use windows::{
                 D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FEATURE_D3D11_OPTIONS1,
                 D3D11_FEATURE_DATA_D3D11_OPTIONS1, D3D11_FILL_SOLID,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
-                D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
-                D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
-                ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
-                ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
-                ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
-                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
-                ID3DUserDefinedAnnotation,
+                D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC,
+                D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC, D3D11_STENCIL_OP_KEEP,
+                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
+                ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
+                ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RasterizerState,
+                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+                ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -566,15 +566,16 @@ impl D3D11Renderer {
         depth_scale: f32,
         damage: Option<&Damage>,
     ) -> Result<()> {
-        let resources = self.resources.as_ref().expect("resources missing");
-        let devices = self.devices.as_ref().expect("devices missing");
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let devices = self.devices.as_ref().context("devices missing")?;
         let device_context = &devices.device_context;
         // Clearing part of a target takes Direct3D 11.1.
         let partial = devices.device_context1.as_ref().zip(damage);
         let clear_depth_rects = self.supports_sparse_damage();
         let regions = damage
             .filter(|_| clear_depth_rects)
-            .and_then(Damage::sparse_regions);
+            .and_then(Damage::sparse_regions)
+            .filter(|regions| regions.len() <= MAX_DAMAGE_REGIONS);
         let scissor = match partial {
             Some((_, damage)) => rect(damage.bounds),
             None => RECT {
@@ -592,7 +593,10 @@ impl D3D11Renderer {
         } = self.font_rendering_params;
         update_buffer(
             device_context,
-            self.globals.global_params_buffer.as_ref().unwrap(),
+            self.globals
+                .global_params_buffer
+                .as_ref()
+                .context("global params buffer missing")?,
             &[GlobalParams {
                 gamma_ratios,
                 viewport_size: [resources.viewport.Width, resources.viewport.Height],
@@ -867,6 +871,8 @@ impl D3D11Renderer {
     /// Whether the window already shows `scene`, so that presenting it would change nothing.
     pub fn shows(&self, scene: &Scene, background_appearance: WindowBackgroundAppearance) -> bool {
         !self.skip_draws
+            && !self.window_buffers_released
+            && self.resources.is_some()
             && !self.atlas.has_changes()
             && self
                 .presented
@@ -1201,24 +1207,43 @@ impl D3D11Renderer {
         let staging = staging.context("creating staging texture")?;
         unsafe { context.CopyResource(&staging, render_target) };
 
+        let row_bytes = usize::try_from(width)
+            .ok()
+            .and_then(|width| width.checked_mul(4))
+            .context("render target row size overflows usize")?;
+        let height_usize =
+            usize::try_from(height).context("render target height overflows usize")?;
+        let total_bytes = row_bytes
+            .checked_mul(height_usize)
+            .context("render target buffer size overflows usize")?;
+
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-        let row_bytes = (width as usize) * 4;
-        let mut pixels = vec![0u8; row_bytes * height as usize];
-        // SAFETY: `Map` succeeded, so `pData` points at `RowPitch * height`
-        // readable bytes for as long as the mapping is held, and `RowPitch >=
-        // row_bytes` (it only ever adds trailing padding). `pixels` is sized
-        // `row_bytes * height`, so every copy stays in bounds on both sides,
-        // and the regions cannot overlap (`pixels` is a fresh allocation).
+        let _unmap = defer(|| {
+            // SAFETY: `Map` succeeded above and `staging` lives until `_unmap` drops.
+            unsafe { context.Unmap(&staging, 0) };
+        });
+        anyhow::ensure!(
+            !mapped.pData.is_null(),
+            "staging texture map returned null data pointer"
+        );
+        let row_pitch = mapped.RowPitch as usize;
+        anyhow::ensure!(
+            row_pitch >= row_bytes,
+            "staging texture row pitch {row_pitch} is smaller than row width {row_bytes}"
+        );
+        let mut pixels = vec![0u8; total_bytes];
+        // SAFETY: `Map` succeeded, `mapped.pData` is non-null, `row_pitch >= row_bytes`,
+        // `pixels` holds `row_bytes * height_usize` bytes, and `pixels` cannot overlap `pData`.
         unsafe {
             let src = mapped.pData as *const u8;
-            for row in 0..height as usize {
-                let s = src.add(row * mapped.RowPitch as usize);
+            for row in 0..height_usize {
+                let s = src.add(row * row_pitch);
                 let d = pixels.as_mut_ptr().add(row * row_bytes);
                 std::ptr::copy_nonoverlapping(s, d, row_bytes);
             }
-            context.Unmap(&staging, 0);
         }
+        drop(_unmap);
         let opaque = background == WindowBackgroundAppearance::Opaque;
         gpui::bgra_image_from_readback(width, height, pixels, opaque)
     }
@@ -1303,12 +1328,21 @@ impl D3D11Renderer {
             };
             let mut rects = [RECT::default(); MAX_DAMAGE_REGIONS];
             let mut count = 0;
+            let mut overflowed = false;
             for damaged in regions {
                 let cleared = region.intersect(*damaged);
                 if !cleared.is_empty() {
+                    if count == rects.len() {
+                        overflowed = true;
+                        break;
+                    }
                     rects[count] = rect(cleared);
                     count += 1;
                 }
+            }
+            if overflowed {
+                draw_solid = true;
+                continue;
             }
             if count == 0 {
                 continue;
@@ -1351,7 +1385,8 @@ impl D3D11Renderer {
         )
     }
 
-    /// Returns the swap chain and depth buffer of a minimized window to the GPU.
+    /// Returns the swap chain, depth buffer, and transient effect textures of a minimized window
+    /// to the GPU while keeping compiled effect shaders cached.
     pub fn release_window_buffers(&mut self) -> Result<()> {
         if self.window_buffers_released || !matches!(self.target, RenderTargetKind::Window { .. }) {
             return Ok(());
@@ -1359,6 +1394,7 @@ impl D3D11Renderer {
         if let Some(composition) = &self.direct_composition {
             composition.clear_swap_chain()?;
         }
+        self.effects.release_transient();
         if let Some(devices) = &self.devices {
             // SAFETY: The immediate context is alive. Unbind the views and flush
             // their deferred destruction even when no window presents.
@@ -1366,8 +1402,12 @@ impl D3D11Renderer {
             self.resources.take();
             // SAFETY: The context remains alive after releasing the window buffers.
             unsafe { devices.device_context.Flush() };
+        } else {
+            self.resources.take();
         }
         self.path_scratch.release();
+        self.damage.reset();
+        self.presented = None;
         self.window_buffers_released = true;
         Ok(())
     }
@@ -1390,10 +1430,14 @@ impl D3D11Renderer {
 
     pub(crate) fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         // A window can span more pixels than fit in a texture. Recovery wouldn't help then.
-        let max_dimension = self.atlas.max_texture_dimension().0;
+        let max_dimension = self.atlas.max_texture_dimension().0.max(1);
         let width = new_size.width.0.clamp(1, max_dimension) as u32;
         let height = new_size.height.0.clamp(1, max_dimension) as u32;
-        if self.width == width && self.height == height && !self.window_buffers_released {
+        if self.width == width
+            && self.height == height
+            && !self.window_buffers_released
+            && self.resources.is_some()
+        {
             return Ok(());
         }
         self.width = width;
@@ -1401,11 +1445,11 @@ impl D3D11Renderer {
         self.damage.reset();
         self.presented = None;
 
-        // Clear the render target before resizing
-        // If recreation fails, device recovery should allocate the restored size.
-        let recreate_window_buffers = std::mem::take(&mut self.window_buffers_released);
+        // Clear the render target before resizing.
+        // Only clear `window_buffers_released` after recreation succeeds so a failed restore
+        // leaves the renderer in a consistent bufferless state for subsequent recovery.
         let devices = self.devices.as_ref().context("devices missing")?;
-        if recreate_window_buffers {
+        if self.window_buffers_released {
             let resources = DirectXResources::new(devices, width, height, self.target)?;
             if let Some(composition) = &self.direct_composition {
                 let swap_chain = resources
@@ -1425,10 +1469,11 @@ impl D3D11Renderer {
                 );
             }
             self.resources = Some(resources);
+            self.window_buffers_released = false;
             return Ok(());
         }
         unsafe { devices.device_context.OMSetRenderTargets(None, None) };
-        let resources = self.resources.as_mut().context("resources missing")?;
+        let mut resources = self.resources.take().context("resources missing")?;
         resources.render_target.take();
         resources.render_target_view.take();
         resources.shows_frame = false;
@@ -1436,22 +1481,27 @@ impl D3D11Renderer {
         // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
         // The app might have moved to a monitor that's attached to a different graphics device.
         // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
-        // But here we just return the error, because we are handling device lost scenarios elsewhere.
-        if let Some(swap_chain) = &resources.swap_chain {
-            unsafe {
-                swap_chain
-                    .ResizeBuffers(
-                        devices.buffer_count() as u32,
-                        width,
-                        height,
-                        RENDER_TARGET_FORMAT,
-                        DXGI_SWAP_CHAIN_FLAG(0),
-                    )
-                    .context("Failed to resize swap chain")?;
+        // Leave `self.resources` empty on error so no caller can observe half-destroyed views.
+        let resize_result = (|| -> Result<()> {
+            if let Some(swap_chain) = &resources.swap_chain {
+                unsafe {
+                    swap_chain
+                        .ResizeBuffers(
+                            devices.buffer_count() as u32,
+                            width,
+                            height,
+                            RENDER_TARGET_FORMAT,
+                            DXGI_SWAP_CHAIN_FLAG(0),
+                        )
+                        .context("Failed to resize swap chain")?;
+                }
             }
+            resources.recreate_resources(devices, width, height)
+        })();
+        if let Err(error) = resize_result {
+            self.skip_draws = true;
+            return Err(error);
         }
-
-        resources.recreate_resources(devices, width, height)?;
 
         unsafe {
             devices.device_context.OMSetRenderTargets(
@@ -1459,6 +1509,7 @@ impl D3D11Renderer {
                 resources.depth_stencil_view.as_ref(),
             );
         }
+        self.resources = Some(resources);
 
         Ok(())
     }
@@ -2353,7 +2404,7 @@ fn create_depth_stencil_texture_and_view(
             MiscFlags: 0,
         };
         device.CreateTexture2D(&desc, None, Some(&mut output))?;
-        output.unwrap()
+        output.context("CreateTexture2D returned no depth-stencil texture")?
     };
     let mut view = None;
     unsafe { device.CreateDepthStencilView(&texture, None, Some(&mut view))? };
@@ -2453,7 +2504,7 @@ fn create_depth_stencil_state(
     unsafe {
         let mut state = None;
         device.CreateDepthStencilState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
+        state.context("CreateDepthStencilState returned no state")
     }
 }
 
@@ -2462,7 +2513,7 @@ fn create_vertex_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11Ver
     unsafe {
         let mut shader = None;
         device.CreateVertexShader(bytes, None, Some(&mut shader))?;
-        Ok(shader.unwrap())
+        shader.context("CreateVertexShader returned no shader")
     }
 }
 
@@ -2471,7 +2522,7 @@ fn create_fragment_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11P
     unsafe {
         let mut shader = None;
         device.CreatePixelShader(bytes, None, Some(&mut shader))?;
-        Ok(shader.unwrap())
+        shader.context("CreatePixelShader returned no shader")
     }
 }
 
@@ -2512,7 +2563,7 @@ fn create_buffer(
     };
     let mut buffer = None;
     unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer)) }?;
-    Ok(buffer.unwrap())
+    buffer.context("CreateBuffer returned no structured buffer")
 }
 
 #[inline]
@@ -2531,11 +2582,25 @@ fn update_buffer<T>(
     buffer: &ID3D11Buffer,
     data: &[T],
 ) -> Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let mut dest = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: `buffer` is a live dynamic buffer on `device_context`.
     unsafe {
-        let mut dest = std::mem::zeroed();
         device_context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut dest))?;
+    }
+    let _unmap = defer(|| {
+        // SAFETY: `Map` succeeded above and `buffer` stays alive while `_unmap` is live.
+        unsafe { device_context.Unmap(buffer, 0) };
+    });
+    anyhow::ensure!(
+        !dest.pData.is_null(),
+        "dynamic buffer map returned null data pointer"
+    );
+    // SAFETY: `dest.pData` is non-null and mapped for write with capacity >= `size_of_val(data)`.
+    unsafe {
         std::ptr::copy_nonoverlapping(data.as_ptr(), dest.pData as _, data.len());
-        device_context.Unmap(buffer, 0);
     }
     Ok(())
 }
@@ -2997,6 +3062,30 @@ mod tests {
         assert!(px(12, 4)[0] > 200 && px(12, 4)[2] < 20);
         assert!(px(32, 18)[2] > 200 && px(32, 18)[0] < 20);
         assert!(px(48, 4)[0] > 200 && px(48, 4)[2] < 20);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_restore_preserves_window_buffers_released_state() -> Result<()> {
+        let window = crate::directx_devices::minimized_window_tests::TestWindow::new()?;
+        let mut renderer = window.renderer(&DirectXDevices::new()?)?;
+        let target = gpui::size(DevicePixels(64), DevicePixels(64));
+        renderer.try_resize(target)?;
+        renderer.release_window_buffers()?;
+        assert!(renderer.window_buffers_released);
+        assert!(renderer.resources.is_none());
+
+        // Simulate missing devices during restore: try_resize must fail without clearing
+        // `window_buffers_released` so subsequent device recovery keeps the window bufferless.
+        let saved_devices = renderer.devices.take();
+        assert!(renderer.try_resize(target).is_err());
+        assert!(renderer.window_buffers_released);
+        assert!(renderer.resources.is_none());
+
+        renderer.devices = saved_devices;
+        renderer.try_resize(target)?;
+        assert!(!renderer.window_buffers_released);
+        assert!(renderer.resources.is_some());
         Ok(())
     }
 }

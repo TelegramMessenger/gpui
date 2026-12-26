@@ -1,0 +1,1 @@
+gpui_renderer_d3d11: Release transient backdrop-effect GPU buffers and reset frame state when window buffers are released, keep resize/restore state consistent on failure, return pooled effect buffers on error, harden D3D11 buffer/readback mapping and step validation.

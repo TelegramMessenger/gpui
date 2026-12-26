@@ -35,7 +35,7 @@ pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T
             f()
         })
         .find_or_last(Result::is_ok)
-        .unwrap()
+        .context("No device recovery attempts were run")?
         .context("Failed to recover from lost DirectX device after multiple attempts")
 }
 
@@ -147,7 +147,8 @@ fn get_adapter(
         )
         .log_err()
         {
-            return Ok((adapter, device, context.unwrap(), feature_level));
+            let context = context.context("D3D11CreateDevice returned no immediate context")?;
+            return Ok((adapter, device, context, feature_level));
         }
     }
 
@@ -185,7 +186,7 @@ fn get_device(
             context,
         )?;
     }
-    let device = device.unwrap();
+    let device = device.context("D3D11CreateDevice returned no device")?;
     let mut data = D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS::default();
     unsafe {
         device

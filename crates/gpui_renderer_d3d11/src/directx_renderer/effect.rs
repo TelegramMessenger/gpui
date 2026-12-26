@@ -42,6 +42,7 @@ const MAX_UNIFORM_SLOT: u32 = CONSTANTS_SLOT;
 const MAX_SAMPLERS: u32 = D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
 const MAX_UNIFORM_BYTES: usize = 64 << 10;
 const MAX_STORAGE_BYTES: usize = 128 << 20;
+const MAX_EFFECT_IMAGE_DEPTH: usize = 16;
 
 /// GPU objects for backdrop effects, reused across frames.
 pub(super) struct Effects {
@@ -198,6 +199,12 @@ impl Effects {
     pub(super) fn release(&mut self) {
         self.programs.clear();
         self.fixed = None;
+        self.release_transient();
+    }
+
+    /// Releases transient frame/effect GPU resources (snapshot, pooled textures, cached images,
+    /// and dynamic uniform/storage buffers) while preserving compiled shaders and fixed states.
+    pub(super) fn release_transient(&mut self) {
         self.snapshot = None;
         self.pool.clear();
         self.images.clear();
@@ -388,6 +395,21 @@ impl Effects {
         steps: &[EffectStep],
         image: Option<EffectTexture>,
     ) -> Result<bool> {
+        self.prepare_with_depth(device, textures, steps, image, 0)
+    }
+
+    fn prepare_with_depth(
+        &mut self,
+        device: &ID3D11Device,
+        textures: &[EffectTexture],
+        steps: &[EffectStep],
+        image: Option<EffectTexture>,
+        depth: usize,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            depth <= MAX_EFFECT_IMAGE_DEPTH,
+            "nested effect images exceed maximum depth of {MAX_EFFECT_IMAGE_DEPTH}"
+        );
         for texture in textures {
             texture.validate(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)?;
         }
@@ -412,7 +434,13 @@ impl Effects {
                             && !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept)),
                         "an effect image can't use the frame"
                     );
-                    ready &= self.prepare(device, textures, steps, Some(image.texture))?;
+                    ready &= self.prepare_with_depth(
+                        device,
+                        textures,
+                        steps,
+                        Some(image.texture),
+                        depth + 1,
+                    )?;
                 }
             }
         }
@@ -593,6 +621,20 @@ impl Effects {
         context: &ID3D11DeviceContext,
         image: &Rc<EffectImage>,
     ) -> Result<()> {
+        self.prepare_image_with_depth(device, context, image, 0)
+    }
+
+    fn prepare_image_with_depth(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        image: &Rc<EffectImage>,
+        depth: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            depth <= MAX_EFFECT_IMAGE_DEPTH,
+            "nested effect images exceed maximum depth of {MAX_EFFECT_IMAGE_DEPTH}"
+        );
         let key = Rc::as_ptr(image);
         if self.images.contains_key(&key) {
             return Ok(());
@@ -601,9 +643,14 @@ impl Effects {
         let texture = match &image.contents {
             EffectContents::Pixels(pixels) => {
                 let [width, height] = description.size;
-                let bytes_per_row = width * description.format.bytes_per_texel();
+                let bytes_per_row = width
+                    .checked_mul(description.format.bytes_per_texel())
+                    .context("effect image row size overflows u32")?;
+                let expected_bytes = (bytes_per_row as usize)
+                    .checked_mul(height as usize)
+                    .context("effect image buffer size overflows usize")?;
                 anyhow::ensure!(
-                    pixels.len() == bytes_per_row as usize * height as usize,
+                    pixels.len() == expected_bytes,
                     "an effect image has {} bytes, but its size is {width}x{height}",
                     pixels.len()
                 );
@@ -629,7 +676,7 @@ impl Effects {
             EffectContents::Steps { textures, steps } => {
                 for binding in steps.iter().flat_map(EffectStep::bindings) {
                     if let EffectBinding::Image(image) = binding {
-                        self.prepare_image(device, context, image)?;
+                        self.prepare_image_with_depth(device, context, image, depth + 1)?;
                     }
                 }
                 let texture = Rc::new(Texture::for_effect(device, description)?);
@@ -668,6 +715,18 @@ impl Effects {
     }
 
     fn compute(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        step: &EffectStep,
+        sources: &Sources<'_>,
+    ) -> Result<()> {
+        let result = self.compute_inner(device, context, step, sources);
+        self.return_buffers();
+        result
+    }
+
+    fn compute_inner(
         &mut self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
@@ -718,7 +777,6 @@ impl Effects {
             let unbound = vec![None; resources.len()];
             context.CSSetShaderResources(0, Some(&unbound));
         }
-        self.return_buffers();
         Ok(())
     }
 
@@ -781,6 +839,22 @@ impl Effects {
         step: &EffectStep,
         sources: &Sources<'_>,
         target: &Option<ID3D11RenderTargetView>,
+        size: [u32; 2],
+        scissors: &[DamageRegion],
+    ) -> Result<()> {
+        let result = self.draw_inner(device, context, step, sources, target, size, scissors);
+        self.return_buffers();
+        result
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn draw_inner(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        step: &EffectStep,
+        sources: &Sources<'_>,
+        target: &Option<ID3D11RenderTargetView>,
         [width, height]: [u32; 2],
         scissors: &[DamageRegion],
     ) -> Result<()> {
@@ -790,6 +864,11 @@ impl Effects {
         else {
             anyhow::bail!("not a draw");
         };
+        let vertex_count = u32::try_from(vertices.len()).context("too many vertices in effect")?;
+        vertices
+            .start
+            .checked_add(vertex_count)
+            .context("effect vertex range overflows u32")?;
         let (shader, entry_points) = entry_points(step)?;
         let Some(Shaders::Draw(vertex, fragment)) = self.shaders(device, shader, entry_points)?
         else {
@@ -846,13 +925,12 @@ impl Effects {
             }
             for scissor in scissors {
                 context.RSSetScissorRects(Some(&[rect(*scissor)]));
-                context.Draw(vertices.len() as u32, vertices.start);
+                context.Draw(vertex_count, vertices.start);
             }
             let unbound = vec![None; resources.len()];
             context.VSSetShaderResources(0, Some(&unbound));
             context.PSSetShaderResources(0, Some(&unbound));
         }
-        self.return_buffers();
         Ok(())
     }
 
@@ -1236,6 +1314,11 @@ fn check_step(
         anyhow::ensure!(mip < texture.mip_levels, "no such mip level");
         anyhow::Ok(texture.format)
     };
+    anyhow::ensure!(
+        step.resources().len() <= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT as usize,
+        "an effect step binds more resources than Direct3D 11 supports"
+    );
+    let mut target_bindings = 0usize;
     for (slot, binding) in step.resources().iter().enumerate() {
         let slot = slot as u32;
         match binding {
@@ -1258,10 +1341,17 @@ fn check_step(
                 size_of_val(&**values) <= MAX_STORAGE_BYTES,
                 "an effect storage buffer is too large"
             ),
-            EffectBinding::Target => anyhow::ensure!(
-                matches!(step, EffectStep::Compute { .. }),
-                "only a compute step's target is a storage texture"
-            ),
+            EffectBinding::Target => {
+                anyhow::ensure!(
+                    matches!(step, EffectStep::Compute { .. }),
+                    "only a compute step's target is a storage texture"
+                );
+                target_bindings += 1;
+                anyhow::ensure!(
+                    target_bindings <= 1,
+                    "a compute step can only bind one target texture"
+                );
+            }
             EffectBinding::Frame | EffectBinding::FramePixel | EffectBinding::Image(_) => {}
         }
     }
@@ -1300,7 +1390,20 @@ fn check_step(
             );
             D3D11_BIND_UNORDERED_ACCESS
         }
-        EffectStep::Draw { area, .. } | EffectStep::Program { area, .. } => {
+        EffectStep::Draw { area, vertices, .. } => {
+            anyhow::ensure!(
+                area.is_some() || format.is_some(),
+                "a draw to the frame needs an area"
+            );
+            let vertex_count =
+                u32::try_from(vertices.len()).context("too many vertices in effect")?;
+            vertices
+                .start
+                .checked_add(vertex_count)
+                .context("effect vertex range overflows u32")?;
+            D3D11_BIND_RENDER_TARGET
+        }
+        EffectStep::Program { area, .. } => {
             anyhow::ensure!(
                 area.is_some() || format.is_some(),
                 "a draw to the frame needs an area"
@@ -2366,6 +2469,202 @@ mod tests {
             .collect();
         ptrs_after.sort_unstable();
         assert_eq!(ptrs_before, ptrs_after);
+        Ok(())
+    }
+
+    #[test]
+    fn release_window_buffers_frees_transient_effect_resources_and_invalidates_shows() -> Result<()>
+    {
+        let window = TestWindow::new()?;
+        let mut renderer = window.renderer(&DirectXDevices::new()?)?;
+        renderer.effects.waits_for_shaders = true;
+        let target = size(DevicePixels(64), DevicePixels(64));
+        renderer.try_resize(target)?;
+
+        let kept = test_effects::kept_image(SIZE);
+        let effect_scene = scene([
+            test_effects::keep(kept.clone()),
+            test_effects::channel_rotation([0., 0., 16., 64.], SIZE),
+            test_effects::image_over(test_effects::green_image(), [16., 0., 16., 64.], SIZE),
+            test_effects::image_over(kept, [32., 0., 16., 64.], SIZE),
+        ]);
+        renderer.draw(&effect_scene, WindowBackgroundAppearance::Opaque)?;
+        assert!(renderer.effects.snapshot.is_some());
+        assert!(!renderer.effects.pool.is_empty());
+        assert!(!renderer.effects.images.is_empty());
+        assert!(!renderer.effects.buffers.is_empty());
+        assert!(!renderer.effects.programs.is_empty());
+
+        renderer.release_window_buffers()?;
+        assert!(renderer.effects.snapshot.is_none());
+        assert!(renderer.effects.pool.is_empty());
+        assert!(renderer.effects.images.is_empty());
+        assert!(renderer.effects.buffers.is_empty());
+        // Compiled shaders stay cached across minimize/restore.
+        assert!(!renderer.effects.programs.is_empty());
+        assert!(!renderer.shows(&effect_scene, WindowBackgroundAppearance::Opaque));
+
+        // Restoring the window redraws cleanly without waiting on shader recompilation.
+        renderer.try_resize(target)?;
+        renderer.effects.waits_for_shaders = false;
+        let image = render(&mut renderer, &effect_scene)?;
+        assert!(!renderer.effects.incomplete());
+        for (x, expected) in [(8, BLUE), (24, GREEN), (40, CYAN), (56, RED)] {
+            assert_eq!(pixel(&image, x, 32), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_effect_step_returns_pooled_buffers_and_rejects_invalid_steps() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let (device, device_context) = {
+            let devices = renderer.devices.as_ref().context("devices missing")?;
+            (devices.device.clone(), devices.device_context.clone())
+        };
+        let effect = test_effects::channel_rotation([0., 0., 64., 64.], SIZE);
+        render(
+            &mut renderer,
+            &scene([test_effects::channel_rotation([0., 0., 64., 64.], SIZE)]),
+        )?;
+        assert!(!renderer.effects.buffers.is_empty());
+
+        // Trigger a mid-step error in `draw` after allocating a Uniform pooled buffer:
+        // the first binding allocates a buffer, and the second references a missing texture.
+        let mut failing_draw = effect
+            .steps
+            .iter()
+            .find(|step| matches!(step, EffectStep::Draw { .. }))
+            .context("expected draw step")?
+            .clone();
+        if let EffectStep::Draw { bindings, .. } = &mut failing_draw {
+            *bindings = vec![
+                EffectBinding::Uniform(vec![1.0, 2.0, 3.0, 4.0].into()),
+                EffectBinding::Texture(99),
+            ];
+        }
+        let sources = Sources {
+            textures: &[],
+            snapshot: None,
+            image: None,
+        };
+        let target_view = renderer
+            .resources
+            .as_ref()
+            .context("resources missing")?
+            .render_target_view
+            .clone();
+        assert!(
+            renderer
+                .effects
+                .draw(
+                    &device,
+                    &device_context,
+                    &failing_draw,
+                    &sources,
+                    &target_view,
+                    SIZE,
+                    &[DamageRegion {
+                        left: 0,
+                        top: 0,
+                        right: 64,
+                        bottom: 64,
+                    }],
+                )
+                .is_err()
+        );
+        assert!(
+            renderer.effects.buffers.iter().all(|pooled| !pooled.in_use),
+            "pooled buffers leaked as in_use after a failing draw step"
+        );
+
+        // Reject more bindings than D3D11 supports.
+        let too_many_bindings = EffectStep::Draw {
+            shader: EffectShader {
+                label: "too_many",
+                half_source: None,
+                source: "",
+            },
+            vertex: "vs",
+            fragment: "fs",
+            bindings: vec![
+                EffectBinding::Frame;
+                D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT as usize + 1
+            ],
+            target: EffectTarget::Frame,
+            blend: EffectBlend::Replace,
+            area: Some(bounds(0., 0., 64., 64.)),
+            vertices: 0..4,
+        };
+        assert!(check_step(&too_many_bindings, &[], None).is_err());
+
+        // Reject duplicate Target bindings in a compute step.
+        let tex = EffectTexture {
+            size: SIZE,
+            format: EffectFormat::Rgba8Unorm,
+            mip_levels: 1,
+        };
+        let dup_targets = EffectStep::Compute {
+            shader: EffectShader {
+                label: "dup_targets",
+                half_source: None,
+                source: "",
+            },
+            entry: "cs",
+            bindings: vec![EffectBinding::Target, EffectBinding::Target],
+            target: EffectTarget::Texture { index: 0, mip: 0 },
+            workgroups: [1, 1],
+        };
+        assert!(check_step(&dup_targets, &[tex], None).is_err());
+
+        // Reject overflowing EffectContents::Pixels dimensions without panicking.
+        let overflow_image = Rc::new(EffectImage {
+            texture: EffectTexture {
+                size: [u32::MAX, 2],
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            },
+            contents: EffectContents::Pixels(vec![0; 16]),
+        });
+        assert!(
+            renderer
+                .effects
+                .prepare_image(&device, &device_context, &overflow_image)
+                .is_err()
+        );
+
+        // Reject deeply nested EffectContents::Steps exceeding MAX_EFFECT_IMAGE_DEPTH.
+        let mut nested = test_effects::green_image();
+        let leaf_shader = EffectShader {
+            label: "nested_copy",
+            half_source: None,
+            source: "",
+        };
+        for _ in 0..=MAX_EFFECT_IMAGE_DEPTH + 1 {
+            nested = Rc::new(EffectImage {
+                texture: tex,
+                contents: EffectContents::Steps {
+                    textures: Vec::new(),
+                    steps: vec![EffectStep::Draw {
+                        shader: leaf_shader,
+                        vertex: "vs",
+                        fragment: "fs",
+                        bindings: vec![EffectBinding::Image(nested)],
+                        target: EffectTarget::Image,
+                        blend: EffectBlend::Replace,
+                        area: None,
+                        vertices: 0..4,
+                    }],
+                },
+            });
+        }
+        assert!(
+            renderer
+                .effects
+                .prepare_image(&device, &device_context, &nested)
+                .is_err()
+        );
+
         Ok(())
     }
 }

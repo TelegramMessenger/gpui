@@ -259,11 +259,9 @@ impl DirectXAtlasTextures {
     }
 
     fn flush_image_strip(&mut self) {
-        if let Some((id, bounds)) = self.image_strip.take() {
-            let texture = self
-                .storage
-                .get(id)
-                .expect("pending image page was released");
+        if let Some((id, bounds)) = self.image_strip.take()
+            && let Some(texture) = self.storage.get(id)
+        {
             texture.upload(
                 &self.device_context,
                 bounds,
@@ -434,6 +432,9 @@ impl DirectXAtlasTexture {
         bytes: &[u8],
         row_pitch: u32,
     ) {
+        if bounds.size.width.0 <= 0 || bounds.size.height.0 <= 0 {
+            return;
+        }
         let width = bounds
             .size
             .width
