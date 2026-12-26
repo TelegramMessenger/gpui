@@ -108,6 +108,7 @@ x11rb::atom_manager! {
         _NET_CLIENT_LIST_STACKING,
         _XIM_PROTOCOL,
         _NET_CURRENT_DESKTOP,
+        _NET_SUPPORTING_WM_CHECK,
         _NET_WM_DESKTOP,
         _NET_WORKAREA,
         _XSETTINGS_SETTINGS,

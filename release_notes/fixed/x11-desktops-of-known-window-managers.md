@@ -1,0 +1,1 @@
+gpui_platform_linux: Keep drawing a window under X11 window managers with a workspace for each monitor, such as i3. Only Mutter, GNOME Shell, Muffin and KWin, which share one desktop number for the whole display, hide a window that is on another virtual desktop.

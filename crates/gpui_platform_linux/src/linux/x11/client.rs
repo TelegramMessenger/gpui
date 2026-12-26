@@ -112,6 +112,7 @@ pub(crate) struct WindowRef {
 }
 
 const ALL_DESKTOPS: u32 = u32::MAX;
+const DESKTOPS_OF_ONE_SCREEN: [&str; 4] = ["Mutter", "Mutter (Muffin)", "GNOME Shell", "KWin"];
 
 impl WindowRef {
     pub(crate) fn handle(&self) -> AnyWindowHandle {
@@ -1940,9 +1941,11 @@ impl X11Client {
                 self.follow_desktop_settings();
                 return Some(());
             }
-            if event.atom == self.0.borrow().atoms._NET_CURRENT_DESKTOP
-                && self.is_root_window(event.window)
-            {
+            let desktop_atoms = {
+                let atoms = &self.0.borrow().atoms;
+                [atoms._NET_CURRENT_DESKTOP, atoms._NET_SUPPORTING_WM_CHECK]
+            };
+            if desktop_atoms.contains(&event.atom) && self.is_root_window(event.window) {
                 self.follow_desktops(None);
                 return Some(());
             }
@@ -3265,10 +3268,19 @@ impl X11Client {
             .iter()
             .map(|(id, window)| (*id, window.on_other_desktop(state.current_desktop)))
             .collect();
-        state.current_desktop = read_desktop(&state.xcb_connection, root, current_atom);
+        state.current_desktop = shared_desktops(&state.xcb_connection, &state.atoms, root)
+            .then(|| {
+                read_number(
+                    &state.xcb_connection,
+                    root,
+                    current_atom,
+                    AtomEnum::CARDINAL,
+                )
+            })
+            .flatten();
         let desktops: Vec<_> = before
             .iter()
-            .map(|(id, _)| read_desktop(&state.xcb_connection, *id, window_atom))
+            .map(|(id, _)| read_number(&state.xcb_connection, *id, window_atom, AtomEnum::CARDINAL))
             .collect();
         let current = state.current_desktop;
         let mut changed = Vec::new();
@@ -4625,15 +4637,38 @@ fn check_compositor_present(
     .is_some_and(|reply| reply.owner != x11rb::NONE)
 }
 
-fn read_desktop(
+fn read_number(
     xcb_connection: &XCBConnection,
     window: xproto::Window,
     property: xproto::Atom,
+    kind: AtomEnum,
 ) -> Option<u32> {
-    let request =
-        xcb_connection.get_property(false, window, property, xproto::AtomEnum::CARDINAL, 0, 1);
-    let reply = get_reply(|| "Failed to get a desktop", request).log_with_level(Level::Debug)?;
+    let request = xcb_connection.get_property(false, window, property, kind, 0, 1);
+    let reply = get_reply(|| "Failed to get a number", request).log_with_level(Level::Debug)?;
     reply.value32()?.next()
+}
+
+fn shared_desktops(xcb_connection: &XCBConnection, atoms: &XcbAtoms, root: xproto::Window) -> bool {
+    let check = |window| {
+        read_number(
+            xcb_connection,
+            window,
+            atoms._NET_SUPPORTING_WM_CHECK,
+            AtomEnum::WINDOW,
+        )
+    };
+    let Some(manager) = check(root).filter(|manager| check(*manager) == Some(*manager)) else {
+        return false;
+    };
+    let name =
+        xcb_connection.get_property(false, manager, atoms._NET_WM_NAME, atoms.UTF8_STRING, 0, 64);
+    get_reply(|| "Failed to get the name of the window manager", name)
+        .log_with_level(Level::Debug)
+        .is_some_and(|reply| {
+            DESKTOPS_OF_ONE_SCREEN
+                .iter()
+                .any(|known| reply.value == known.as_bytes())
+        })
 }
 
 fn read_net_supported(

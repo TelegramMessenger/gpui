@@ -12,7 +12,7 @@ use x11rb::{
         Event,
         xproto::{
             Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _,
-            EventMask, InputFocus, PropMode, Window as XWindow,
+            CreateWindowAux, EventMask, InputFocus, PropMode, Window as XWindow, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -22,12 +22,17 @@ use x11rb::{
 struct WindowManager {
     connection: RustConnection,
     screen: usize,
+    previous: std::cell::OnceCell<Option<Vec<u32>>>,
 }
 
 impl WindowManager {
     fn connect() -> Self {
         let (connection, screen) = x11rb::connect(None).unwrap();
-        Self { connection, screen }
+        Self {
+            connection,
+            screen,
+            previous: Default::default(),
+        }
     }
 
     fn root(&self) -> XWindow {
@@ -52,6 +57,72 @@ impl WindowManager {
         let property = self.atom(property);
         self.connection
             .change_property32(PropMode::REPLACE, window, property, kind, values)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    fn announce(&self, name: &str) -> XWindow {
+        self.previous
+            .get_or_init(|| self.values(self.root(), "_NET_SUPPORTING_WM_CHECK"));
+        let window = self.connection.generate_id().unwrap();
+        self.connection
+            .create_window(
+                0,
+                window,
+                self.root(),
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        self.set(
+            window,
+            "_NET_SUPPORTING_WM_CHECK",
+            AtomEnum::WINDOW,
+            &[window],
+        );
+        self.connection
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                self.atom("_NET_WM_NAME"),
+                self.atom("UTF8_STRING"),
+                name.as_bytes(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        self.set(
+            self.root(),
+            "_NET_SUPPORTING_WM_CHECK",
+            AtomEnum::WINDOW,
+            &[window],
+        );
+        window
+    }
+
+    fn retire(&self, window: XWindow) {
+        if self.values(self.root(), "_NET_SUPPORTING_WM_CHECK") == Some(vec![window]) {
+            match self.previous.get().cloned().flatten() {
+                Some(previous) => self.set(
+                    self.root(),
+                    "_NET_SUPPORTING_WM_CHECK",
+                    AtomEnum::WINDOW,
+                    &previous,
+                ),
+                None => self.delete(self.root(), "_NET_SUPPORTING_WM_CHECK"),
+            }
+        }
+        self.connection
+            .destroy_window(window)
             .unwrap()
             .check()
             .unwrap();
@@ -122,6 +193,8 @@ pub(super) async fn check(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     check_other_desktop(cx).await;
 
     check_windows_follow_the_shown_desktop(cx).await;
+
+    check_only_known_window_managers_share_desktops(cx).await;
 }
 
 async fn check_ping(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
@@ -350,6 +423,7 @@ async fn check_other_desktop(cx: &mut AsyncApp) {
             })
         })
         .unwrap();
+    let window_manager = manager.announce("Mutter");
     let put = |window, property, desktop: Option<u32>| match desktop {
         Some(desktop) => manager.set(window, property, AtomEnum::CARDINAL, &[desktop]),
         None => manager.delete(window, property),
@@ -460,6 +534,7 @@ async fn check_other_desktop(cx: &mut AsyncApp) {
     assert!(changes.try_recv().is_err());
 
     manager.delete(id, "_NET_WM_DESKTOP");
+    manager.retire(window_manager);
     handle
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
@@ -493,6 +568,7 @@ async fn check_windows_follow_the_shown_desktop(cx: &mut AsyncApp) {
     let (_second_subscription, _second_changes) = watch_visibility(second, cx);
     let manager = WindowManager::connect();
     let root = manager.root();
+    let window_manager = manager.announce("GNOME Shell");
     let put = |window, property, desktop: u32| {
         manager.set(window, property, AtomEnum::CARDINAL, &[desktop]);
     };
@@ -526,10 +602,71 @@ async fn check_windows_follow_the_shown_desktop(cx: &mut AsyncApp) {
         );
     }
     manager.delete(root, "_NET_CURRENT_DESKTOP");
+    manager.retire(window_manager);
     for (window, id) in [(first, first_id), (second, second_id)] {
         manager.delete(id, "_NET_WM_DESKTOP");
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
     }
+}
+
+async fn check_only_known_window_managers_share_desktops(cx: &mut AsyncApp) {
+    use WindowVisibility::{Hidden, Visible};
+
+    let handle = open_window(cx, point(px(440.), px(40.)), |_| gpui::EmptyView).await;
+    let id = window_id(handle, cx);
+    let manager = WindowManager::connect();
+    let root = manager.root();
+    let (_subscription, mut changes) = watch_visibility(handle, cx);
+    let put = |window, property, desktop: u32| {
+        manager.set(window, property, AtomEnum::CARDINAL, &[desktop]);
+    };
+
+    let unknown = manager.announce("i3");
+    put(root, "_NET_CURRENT_DESKTOP", 1);
+    put(id, "_NET_WM_DESKTOP", 0);
+    let known = manager.announce("Mutter (Muffin)");
+    assert_eq!(changes.next().await, Some(Hidden), "a known manager");
+    manager.retire(unknown);
+    let other = manager.announce("i3");
+    assert_eq!(
+        changes.next().await,
+        Some(Visible),
+        "another manager starts"
+    );
+    manager.retire(known);
+    manager.retire(other);
+
+    let known = manager.announce("KWin");
+    assert_eq!(changes.next().await, Some(Hidden));
+    manager
+        .connection
+        .destroy_window(known)
+        .unwrap()
+        .check()
+        .unwrap();
+    put(root, "_NET_CURRENT_DESKTOP", 2);
+    assert_eq!(
+        changes.next().await,
+        Some(Visible),
+        "a check window that is gone"
+    );
+
+    let known = manager.announce("KWin");
+    assert_eq!(changes.next().await, Some(Hidden));
+    manager.set(known, "_NET_SUPPORTING_WM_CHECK", AtomEnum::WINDOW, &[0]);
+    put(root, "_NET_CURRENT_DESKTOP", 3);
+    assert_eq!(
+        changes.next().await,
+        Some(Visible),
+        "a check window that does not name itself"
+    );
+
+    manager.delete(root, "_NET_CURRENT_DESKTOP");
+    manager.delete(id, "_NET_WM_DESKTOP");
+    manager.retire(known);
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
