@@ -912,7 +912,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn open_url(&self, url: &str) {
-        if url.is_empty() {
+        if url.is_empty() || url.contains('\0') {
             return;
         }
         let url_string = url.to_string();
@@ -947,7 +947,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn reveal_path(&self, path: &Path) {
-        if path.as_os_str().is_empty() {
+        if path.as_os_str().is_empty() || path.as_os_str().encode_wide().any(|unit| unit == 0) {
             return;
         }
         let path = path.to_path_buf();
@@ -962,7 +962,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn open_with_system(&self, path: &Path) {
-        if path.as_os_str().is_empty() {
+        if path.as_os_str().is_empty() || path.as_os_str().encode_wide().any(|unit| unit == 0) {
             return;
         }
         let path = path.to_path_buf();
@@ -1076,12 +1076,16 @@ impl Platform for WindowsPlatform {
         self.foreground_executor
             .background_executor()
             .spawn_blocking(move || {
+                // Keep `_com` first so all shell COM state outlives `SHAddToRecentDocs`.
+                let Ok(_com) = ensure_shell_com_apartment().log_err().ok_or(()) else {
+                    return;
+                };
                 let Some(path) = shell_path(&path).log_err() else {
                     return;
                 };
                 let path = HSTRING::from(path.as_os_str());
-                // SAFETY: SHARD_PATHW takes a null-terminated UTF-16 path, which
-                // the HSTRING owns for the call. A null pointer would clear history.
+                // SAFETY: COM is initialized on this thread and SHARD_PATHW takes a
+                // null-terminated UTF-16 path, which the HSTRING owns for the call.
                 unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(path.as_ptr().cast())) }
             })
             .detach();
@@ -1832,32 +1836,77 @@ fn has_package_identity() -> bool {
     }
 }
 
-fn open_target(verb: PCWSTR, target: impl AsRef<OsStr>) -> Result<()> {
-    let target = target.as_ref();
-    let ret = unsafe {
-        ShellExecuteW(
-            None,
-            verb,
-            &HSTRING::from(target),
-            None,
-            None,
-            SW_SHOWDEFAULT,
-        )
-    };
-    if ret.0 as isize <= 32 {
-        Err(anyhow::anyhow!(
-            "Unable to open target: {}",
-            std::io::Error::last_os_error()
-        ))
-    } else {
-        Ok(())
+/// Initializes a single-threaded COM apartment (without legacy OLE1 DDE) for Windows Shell
+/// APIs (`ShellExecuteExW`, `SHOpenFolderAndSelectItems`, `SHAddToRecentDocs`) invoked on
+/// background thread-pool threads.
+fn ensure_shell_com_apartment() -> Result<Option<crate::util::ComApartment>> {
+    match crate::util::ComApartment::new(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) {
+        Ok(apartment) => Ok(Some(apartment)),
+        Err(error) if error.code() == RPC_E_CHANGED_MODE => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
+fn shell_execute_error_description(code: usize) -> &'static str {
+    match code {
+        0 => "out of memory or resources",
+        2 => "file not found",
+        3 => "path not found",
+        5 => "access denied",
+        8 => "insufficient memory",
+        11 => "invalid executable",
+        26 => "sharing violation",
+        27 => "incomplete or invalid file association",
+        28 => "DDE transaction timed out",
+        29 => "DDE transaction failed",
+        30 => "DDE busy",
+        31 => "no application associated with file type",
+        32 => "required DLL not found",
+        _ => "shell execution failed",
+    }
+}
+
+fn open_target(verb: PCWSTR, target: impl AsRef<OsStr>) -> Result<()> {
+    let target = target.as_ref();
+    anyhow::ensure!(!target.is_empty(), "shell target is empty");
+    anyhow::ensure!(
+        !target.encode_wide().any(|unit| unit == 0),
+        "shell target contains a NUL character"
+    );
+    // Keep `_com` first so COM stays initialized through `ShellExecuteExW`.
+    let _com = ensure_shell_com_apartment()?;
+    let target_hstring = HSTRING::from(target);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // `open_target` runs on background worker threads that do not pump a message loop
+        // and leave their COM apartment right after returning.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb,
+        lpFile: PCWSTR(target_hstring.as_ptr()),
+        nShow: SW_SHOWDEFAULT.0,
+        ..Default::default()
+    };
+    // SAFETY: `info.cbSize` is initialized, `verb` and `target_hstring` outlive the call, and
+    // COM remains initialized until `ShellExecuteExW` completes synchronously (`SEE_MASK_NOASYNC`).
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|error| {
+        let code = info.hInstApp.0 as usize;
+        if code <= 32 {
+            anyhow::anyhow!(
+                "Unable to open target: ShellExecuteExW error {code} ({}) ({error})",
+                shell_execute_error_description(code)
+            )
+        } else {
+            anyhow::anyhow!("Unable to open target: {error}")
+        }
+    })
+}
+
 fn open_target_in_explorer(target: &Path) -> Result<()> {
+    // Keep `_com` first so `ShellItemIdList` and any COM objects drop before `CoUninitialize`.
+    let _com = ensure_shell_com_apartment()?;
     let (dir, item) = parse_reveal_target(target)?;
-    // SAFETY: With no child array, the shell selects this absolute item in its parent.
-    // The item stays alive until the call returns.
+    // SAFETY: COM is initialized on this thread. With no child array, the shell selects this
+    // absolute item in its parent. The item stays alive until the call returns.
     unsafe { SHOpenFolderAndSelectItems(item.0, None, 0) }.or_else(|err| {
         if err.code() == ERROR_FILE_NOT_FOUND.to_hresult() {
             // On some systems, the above call mysteriously fails with "file not
@@ -1872,6 +1921,10 @@ fn open_target_in_explorer(target: &Path) -> Result<()> {
 
 /// The shell only parses absolute paths with backslashes and without the `\\?\` prefix.
 pub(crate) fn shell_path(path: &Path) -> Result<PathBuf> {
+    anyhow::ensure!(
+        !path.as_os_str().encode_wide().any(|unit| unit == 0),
+        "path contains a NUL character"
+    );
     // `dunce` leaves verbatim shares alone.
     let share = path
         .to_str()
@@ -1893,10 +1946,12 @@ impl Drop for ShellItemIdList {
 }
 
 fn parse_reveal_target(target: &Path) -> Result<(PathBuf, ShellItemIdList)> {
+    // Keep `_com` first so `IShellFolder` drops before `CoUninitialize`.
+    let _com = ensure_shell_com_apartment()?;
     let target = shell_path(target)?;
     // A drive or a share has no parent path, but the shell can still select it.
     let dir = target.parent().unwrap_or(&target);
-    // SAFETY: The returned interface is owned by the caller.
+    // SAFETY: COM is initialized on this thread and the returned interface is owned by the caller.
     let desktop = unsafe { SHGetDesktopFolder()? };
     let mut file_item = std::ptr::null_mut();
     // SAFETY: The path lives through the call and file_item receives the allocated list.
@@ -3065,5 +3120,74 @@ mod tests {
             Path::new(r"\\server\share\folder\file.txt")
         );
         Ok(())
+    }
+
+    #[test]
+    fn shell_helpers_initialize_com_sta_on_uninitialized_worker_thread() -> anyhow::Result<()> {
+        use std::path::Path;
+        use windows::Win32::System::Com::{
+            APTTYPE, APTTYPE_MAINSTA, APTTYPE_STA, APTTYPEQUALIFIER, COINIT_MULTITHREADED,
+            CoGetApartmentType,
+        };
+
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        std::thread::spawn(move || -> anyhow::Result<()> {
+            // Fresh thread has no COM apartment; `ensure_shell_com_apartment` must establish STA.
+            let com = super::ensure_shell_com_apartment()?;
+            anyhow::ensure!(
+                com.is_some(),
+                "expected a new STA apartment on worker thread"
+            );
+            let mut apt_type = APTTYPE::default();
+            let mut qualifier = APTTYPEQUALIFIER::default();
+            // SAFETY: Both out pointers are valid writable locals.
+            unsafe { CoGetApartmentType(&mut apt_type, &mut qualifier)? };
+            anyhow::ensure!(
+                matches!(apt_type, APTTYPE_STA | APTTYPE_MAINSTA),
+                "expected STA, got {apt_type:?}"
+            );
+            drop(com);
+
+            // `parse_reveal_target` must succeed without the caller pre-initializing COM.
+            let (dir, _item) = super::parse_reveal_target(&file)?;
+            anyhow::ensure!(dir.is_dir());
+            Ok(())
+        })
+        .join()
+        .expect("worker thread panicked")?;
+
+        // An existing MTA apartment on the thread must be tolerated via `RPC_E_CHANGED_MODE`.
+        std::thread::spawn(|| -> anyhow::Result<()> {
+            let _mta = crate::util::ComApartment::new(COINIT_MULTITHREADED)?;
+            let nested = super::ensure_shell_com_apartment()?;
+            anyhow::ensure!(nested.is_none());
+            Ok(())
+        })
+        .join()
+        .expect("MTA worker thread panicked")?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn shell_targets_reject_nul_and_report_shell_execute_error_codes() {
+        use std::path::Path;
+        use windows::core::w;
+
+        assert!(super::shell_path(Path::new("C:\\Temp\\bad\0file.txt")).is_err());
+        assert!(super::open_target(w!("open"), "").is_err());
+        assert!(super::open_target(w!("open"), "https://example.com/\0evil").is_err());
+
+        let missing = std::env::temp_dir().join(format!(
+            "gpui-missing-shell-target-{}.nonexistent",
+            std::process::id()
+        ));
+        let error = super::open_target(w!("open"), &missing)
+            .expect_err("nonexistent target must fail ShellExecuteExW")
+            .to_string();
+        assert!(
+            error.contains("ShellExecuteExW error 2 (file not found)"),
+            "unexpected ShellExecuteExW error message: {error}"
+        );
     }
 }

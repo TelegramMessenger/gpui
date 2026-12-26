@@ -1,0 +1,1 @@
+Initialized a COM STA apartment and switched background shell launches to synchronous `ShellExecuteExW` (`SEE_MASK_NOASYNC`), rejected embedded NUL characters in shell targets, and reported real shell error codes in `gpui_platform_windows`.
