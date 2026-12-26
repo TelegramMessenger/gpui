@@ -14,8 +14,8 @@ struct Finger<T> {
     landed_at: Point<Pixels>,
     /// Whether it has gone farther from where it landed than a tap does.
     strayed: bool,
-    /// The server's time of the first sample, in milliseconds that wrap around, and the moment
-    /// that the first sample was handled.
+    /// The server's time of the first sample, in milliseconds that wrap around, and the same
+    /// moment on the clock of the samples.
     started: (u32, Instant),
     /// The server's time of the last sample.
     latest: u32,
@@ -26,12 +26,19 @@ struct TargetTouches {
     tap_candidate: Option<TouchId>,
 }
 
+/// How far the clock of the samples runs behind, so that a sample that is handled late doesn't
+/// land ahead of the moment it is handled. More than any stall, and less than the time since start
+/// that `Instant` needs on Windows and the web to go back that far.
+const CLOCK_HEADROOM: Duration = Duration::from_secs(60);
+
 /// The fingers that are down. The system numbers them, and gives a number out again once
 /// its finger has lifted, so each one gets an identifier of its own here.
 pub struct Touches<T> {
     next_id: u64,
     fingers: FxHashMap<u64, Finger<T>>,
     targets: FxHashMap<T, TargetTouches>,
+    /// A server time and the moment that stands for it, from which every finger is timed.
+    clock: Option<(u32, Instant)>,
 }
 
 impl<T> Default for Touches<T> {
@@ -40,6 +47,7 @@ impl<T> Default for Touches<T> {
             next_id: 0,
             fingers: FxHashMap::default(),
             targets: FxHashMap::default(),
+            clock: None,
         }
     }
 }
@@ -74,12 +82,34 @@ impl<T: Clone + Eq + Hash> Touches<T> {
             position,
             landed_at: position,
             strayed: false,
-            started: (time, now),
+            started: (time, self.landed_on_clock(time, now)),
             latest: time,
         };
         let event = finger.event(TouchPhase::Started);
         self.fingers.insert(key, finger);
         event
+    }
+
+    /// Times a landing by the server's clock. The moment it is handled would put two taps that
+    /// waited behind a slow frame close together, and a slow frame between two taps would pull
+    /// them apart.
+    fn landed_on_clock(&mut self, time: u32, now: Instant) -> Instant {
+        let on_clock = self.clock.and_then(|(anchor_time, anchor)| {
+            let elapsed = time.wrapping_sub(anchor_time) as i32;
+            let length = Duration::from_millis(elapsed.unsigned_abs().into());
+            let moment = if elapsed < 0 {
+                anchor.checked_sub(length)
+            } else {
+                anchor.checked_add(length)
+            }?;
+            // A server whose clock jumped starts a new one.
+            (moment <= now && now.duration_since(moment) <= 2 * CLOCK_HEADROOM).then_some(moment)
+        });
+        on_clock.unwrap_or_else(|| {
+            let moment = now.checked_sub(CLOCK_HEADROOM).unwrap_or(now);
+            self.clock = Some((time, moment));
+            moment
+        })
     }
 
     /// Whether a finger that lifts now has tapped: it stayed within the slop of a tap all along,
@@ -186,7 +216,11 @@ mod tests {
         let (target, moved) = touches.moved(3, at(9.), 5).unwrap();
         assert_eq!((target, moved.phase), ("list", TouchPhase::Moved));
         assert_eq!((moved.id, moved.position), (down.id, at(9.)));
-        assert_eq!(moved.timestamp, Some(now + Duration::from_millis(10)));
+        let since_landed = moved
+            .timestamp
+            .zip(down.timestamp)
+            .map(|(to, from)| to - from);
+        assert_eq!(since_landed, Some(Duration::from_millis(10)));
 
         let (target, cancelled) = touches.cancel(3).unwrap();
         assert_eq!((target, cancelled.phase), ("list", TouchPhase::Cancelled));

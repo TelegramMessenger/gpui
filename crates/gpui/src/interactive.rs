@@ -223,9 +223,11 @@ pub struct TouchEvent {
     /// faster than the finger moved.
     ///
     /// A platform whose clock is not [`Instant::now`] converts by age: the
-    /// sample's age on the platform clock, taken off [`Instant::now`]. A
-    /// timestamp later than dispatch time is treated as dispatch time, and
-    /// one earlier than the touch's previous sample as that sample's time.
+    /// sample's age on the platform clock, taken off [`Instant::now`]. One
+    /// that can't tell the age, as with [`Touches`](crate::Touches), keeps
+    /// the time between samples right and runs behind. A timestamp later
+    /// than dispatch time is treated as dispatch time, and one earlier than
+    /// the touch's previous sample as that sample's time.
     /// Set it on every event of a touch or on none: dispatch times and
     /// sample times do not mix.
     pub timestamp: Option<Instant>,

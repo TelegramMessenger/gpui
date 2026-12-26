@@ -15,9 +15,9 @@ use gpui_scheduler::Instant;
 use smallvec::SmallVec;
 
 use crate::{
-    Axis, IsZero, LongPressEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PinchEvent,
-    Pixels, Point, Radians, ScrollDelta, ScrollEvent, ScrollSource, TouchDragEvent, TouchEvent,
-    TouchId, TouchPhase, point, px, radians,
+    Axis, ClickCounter, IsZero, LongPressEvent, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, PinchEvent, Pixels, Point, Radians, ScrollDelta, ScrollEvent, ScrollSource,
+    TouchDragEvent, TouchEvent, TouchId, TouchPhase, point, px, radians,
 };
 
 pub(crate) const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
@@ -514,7 +514,8 @@ pub(crate) struct TouchGestureRecognizer {
     tuning: GestureTuning,
     state: TouchGestureState,
     momentum: Option<Momentum>,
-    last_tap: Option<CompletedTap>,
+    /// The taps so far, each with when and where it was made.
+    taps: ClickCounter<(Option<Instant>, Point<Pixels>)>,
 }
 
 /// A semantic event recognized from raw touches, ready to dispatch through
@@ -677,12 +678,6 @@ struct ActiveTouch {
     velocity_tracker: VelocityTracker,
 }
 
-struct CompletedTap {
-    position: Point<Pixels>,
-    time: Instant,
-    count: usize,
-}
-
 /// One fling in progress. The trajectory is a closed-form curve of elapsed
 /// time — each tick evaluates it and emits the increment — so the fling is
 /// exactly frame-rate independent: a stalled frame simply resumes further
@@ -715,7 +710,7 @@ impl TouchGestureRecognizer {
             tuning,
             state: TouchGestureState::Idle,
             momentum: None,
-            last_tap: None,
+            taps: ClickCounter::default(),
         }
     }
 
@@ -736,8 +731,10 @@ impl TouchGestureRecognizer {
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
         // When the contact was sampled, for velocity estimation: the
         // platform's timestamp, clamped so a skewed clock cannot put a sample
-        // in the future. The rest of the state machine (long-press deadlines,
-        // tap timing, when momentum starts) runs on dispatch time.
+        // in the future. Taps are counted by it too, so that a slow frame
+        // neither joins two taps nor splits a double tap. The rest of the state
+        // machine (long-press deadlines, when momentum starts) runs on dispatch
+        // time.
         let sampled_at = event.timestamp.map_or(now, |timestamp| timestamp.min(now));
         let mut recognized = SmallVec::new();
         if let TouchGestureState::Pinching(pinch) = &mut self.state {
@@ -826,7 +823,7 @@ impl TouchGestureRecognizer {
                             lock_delta_to_axis(&mut delta, axis);
                         }
                         touch.emitted_position = target;
-                        self.last_tap = None;
+                        self.taps.last = None;
                         // The first step carries only the movement beyond the
                         // slop, as Android's ScrollView and RecyclerView do, so
                         // the content does not jump by the slop when a drag
@@ -934,7 +931,7 @@ impl TouchGestureRecognizer {
                     let mut delta = event.position - touch.start_position;
                     if let Some(axis) = self.pan_axis(delta) {
                         lock_delta_to_axis(&mut delta, axis);
-                        self.last_tap = None;
+                        self.taps.last = None;
                         // As in the first step of a pan that a movement starts.
                         delta.x = beyond_slop(delta.x, self.tuning.touch_slop);
                         delta.y = beyond_slop(delta.y, self.tuning.touch_slop);
@@ -961,23 +958,19 @@ impl TouchGestureRecognizer {
                     } else {
                         MouseButton::Left
                     };
-                    let tap_count = match &self.last_tap {
-                        Some(tap)
-                            if button == MouseButton::Left
-                                && now.duration_since(tap.time)
-                                    <= self.tuning.multi_tap_interval
-                                && (event.position - tap.position).magnitude()
-                                    <= f64::from(self.tuning.multi_tap_slop) =>
-                        {
-                            tap.count + 1
-                        }
-                        _ => 1,
-                    };
-                    self.last_tap = (button == MouseButton::Left).then_some(CompletedTap {
-                        position: event.position,
-                        time: now,
-                        count: tap_count,
-                    });
+                    self.taps.press(
+                        button,
+                        (Some(sampled_at), event.position),
+                        |&(time, position)| {
+                            button == MouseButton::Left
+                                && time
+                                    .and_then(|time| sampled_at.checked_duration_since(time))
+                                    .is_some_and(|gap| gap <= self.tuning.multi_tap_interval)
+                                && (event.position - position).magnitude()
+                                    <= f64::from(self.tuning.multi_tap_slop)
+                        },
+                    );
+                    let tap_count = self.taps.release(button);
                     recognized.push(RecognizedTouchGesture::Tap {
                         down: MouseDownEvent {
                             button,
@@ -1121,7 +1114,7 @@ impl TouchGestureRecognizer {
     ) -> Option<RecognizedTouchGesture> {
         match mem::replace(&mut self.state, TouchGestureState::Idle) {
             TouchGestureState::Pending { .. } => {
-                self.last_tap = None;
+                self.taps.last = None;
                 None
             }
             TouchGestureState::Panning { touch, .. } | TouchGestureState::Caught(touch) => {
@@ -1212,7 +1205,7 @@ impl TouchGestureRecognizer {
                 long_press_offered: true,
                 ..
             } => {
-                self.last_tap = None;
+                self.taps.last = None;
                 TouchGestureState::LongPressing(touch)
             }
             other @ (TouchGestureState::Idle
@@ -1257,7 +1250,7 @@ impl TouchGestureRecognizer {
                 touch_drag_offered: true,
                 ..
             } => {
-                self.last_tap = None;
+                self.taps.last = None;
                 TouchGestureState::TouchDragging(touch)
             }
             other @ (TouchGestureState::Idle
@@ -3928,5 +3921,67 @@ mod tests {
             force: None,
             timestamp: None,
         }
+    }
+
+    #[test]
+    fn taps_are_counted_by_when_they_were_made() {
+        // Each tap is (handled after, on the server's clock after), in milliseconds.
+        let second_count = |first: (u64, u32), second: (u64, u32)| {
+            let start = Instant::now();
+            let mut touches = crate::Touches::<()>::default();
+            let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+            let position = point(px(10.), px(10.));
+            let mut count = 0;
+            for (handled, server) in [first, second] {
+                let now = start + Duration::from_millis(handled);
+                let down = touches.down(1, (), position, server.wrapping_add(1000), now);
+                recognizer.handle_event_at(&down, now);
+                let Some((_, up)) = touches.up(1, None, server.wrapping_add(1040)) else {
+                    return 0;
+                };
+                for gesture in recognizer.handle_event_at(&up, now) {
+                    if let RecognizedTouchGesture::Tap { down, .. } = gesture {
+                        count = down.click_count;
+                    }
+                }
+            }
+            count
+        };
+        // Both waited behind one slow frame.
+        assert_eq!(second_count((2000, 0), (2000, 1500)), 1);
+        assert_eq!(second_count((2000, 0), (2000, 150)), 2);
+        // A slow frame came between them.
+        assert_eq!(second_count((0, 0), (700, 150)), 2);
+        assert_eq!(second_count((0, 0), (700, 700)), 1);
+        // The server's clock wraps around or jumps back.
+        assert_eq!(second_count((0, u32::MAX - 1050), (150, u32::MAX - 900)), 2);
+        assert_eq!(second_count((0, 5000), (1000, 0)), 1);
+        // The server's clock starts at zero.
+        let zero = 0u32.wrapping_sub(1000);
+        assert_eq!(second_count((2000, zero), (2000, 500)), 1);
+        assert_eq!(
+            second_count((2000, zero), (2000, zero.wrapping_add(150))),
+            2
+        );
+    }
+
+    #[test]
+    fn a_swipe_handled_all_at_once_still_flings() {
+        let start = Instant::now();
+        let handled = start + Duration::from_millis(900);
+        let at = |y: f32| point(px(10.), px(y));
+
+        let mut touches = crate::Touches::<()>::default();
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        recognizer.handle_event_at(&touches.down(1, (), at(500.), 1000, handled), handled);
+        for step in 1..5u16 {
+            let y = 500. - 40. * f32::from(step);
+            let time = 1000 + 16 * u32::from(step);
+            let (_, moved) = touches.moved(1, at(y), time).expect("the finger is down");
+            recognizer.handle_event_at(&moved, handled);
+        }
+        let (_, up) = touches.up(1, None, 1070).expect("the finger is down");
+        recognizer.handle_event_at(&up, handled);
+        assert!(recognizer.momentum.is_some());
     }
 }
