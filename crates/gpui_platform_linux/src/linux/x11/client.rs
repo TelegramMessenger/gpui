@@ -101,6 +101,8 @@ const XDND_SAVE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const XDND_MAX_BYTES: usize = ExternalContent::MAX_BYTES;
 /// The names of the types cost a round trip each.
 const XDND_MAX_NAMED_TYPES: usize = 256;
+/// The size of the settings of a settings manager, which are some tens of kilobytes, in words.
+const XSETTINGS_MAX_WORDS: u32 = 64 * 1024;
 
 pub(crate) struct WindowRef {
     window: X11WindowStatePtr,
@@ -4891,7 +4893,7 @@ fn scroll_data_to_axis_state(
 ) -> ScrollAxisState {
     ScrollAxisState {
         scrolls_by_button: false,
-        valuator_number: Some(data.number),
+        valuator_number: (fp3232_to_raw(data.increment) != 0).then_some(data.number),
         multiplier: SCROLL_LINES / fp3232_to_raw(data.increment) as f32,
         scroll_value: old_axis_state_with_valid_scroll_value.and_then(|state| state.scroll_value),
     }
@@ -5493,11 +5495,18 @@ fn xsettings_data(connection: &XCBConnection, screen_index: usize) -> Option<Vec
         return None;
     }
     let property = connection
-        .get_property(false, owner, settings, AtomEnum::ANY, 0, u32::MAX / 4)
+        .get_property(
+            false,
+            owner,
+            settings,
+            AtomEnum::ANY,
+            0,
+            XSETTINGS_MAX_WORDS,
+        )
         .ok()?
         .reply()
         .ok()?;
-    (property.format == 8).then_some(property.value)
+    (property.format == 8 && property.bytes_after == 0).then_some(property.value)
 }
 
 fn parse_xsettings_scale_factor(data: &[u8]) -> Option<f32> {
@@ -7201,6 +7210,95 @@ mod tests {
         }
         for value in [2, 3, 4, 16] {
             assert_eq!(window_scale(value), Some(value as f32), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_scroll_axis_without_an_increment_is_left_to_the_buttons() {
+        for increment in [0, 1] {
+            let mut devices = BTreeMap::from([(2, scrolling_pointer())]);
+            let classes = [
+                (2, xinput::ScrollType::HORIZONTAL, increment),
+                (3, xinput::ScrollType::VERTICAL, increment),
+            ];
+            device_changed(
+                &device_changed_event(xinput::ChangeReason::DEVICE_CHANGE, &classes),
+                &mut devices,
+            );
+            let pointer = devices.get_mut(&2).unwrap();
+            let mut fingers = FingerScroll::new();
+            let mut send = |value| {
+                motion_scroll(
+                    pointer,
+                    &mut fingers,
+                    &valuator_motion(3, value),
+                    Point::default(),
+                    Modifiers::default(),
+                )
+            };
+            assert!(send(0).is_none());
+            let scrolled = send(60);
+            assert_eq!(scrolled.is_some(), increment != 0, "increment {increment}");
+            if let Some(ScrollDelta::Lines(lines)) = scrolled.map(|event| event.delta) {
+                assert!(lines.y.is_finite());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display"]
+    fn isolated_display_ignores_settings_that_are_too_large() {
+        let (connection, screen) = XCBConnection::connect(None).unwrap();
+        let root = connection.setup().roots[screen].root;
+        let owner = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                0,
+                owner,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                xproto::WindowClass::INPUT_ONLY,
+                0,
+                &Default::default(),
+            )
+            .unwrap();
+        let atom = |name: &str| {
+            let cookie = connection.intern_atom(false, name.as_bytes()).unwrap();
+            cookie.reply().unwrap().atom
+        };
+        let mut data = xsettings_test_data(
+            true,
+            &[(b"Gdk/WindowScalingFactor", XSettingValue::Integer(2))],
+        );
+        connection
+            .set_selection_owner(
+                owner,
+                atom(&format!("_XSETTINGS_S{screen}")),
+                x11rb::CURRENT_TIME,
+            )
+            .unwrap();
+        for (size, expected) in [(data.len(), Some(2.)), (512 * 1024, None)] {
+            data.resize(size, 0);
+            connection
+                .change_property8(
+                    xproto::PropMode::REPLACE,
+                    owner,
+                    atom("_XSETTINGS_SETTINGS"),
+                    atom("_XSETTINGS_SETTINGS"),
+                    &data,
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            assert_eq!(
+                xsettings_scale_factor(&connection, screen),
+                expected,
+                "{size}"
+            );
         }
     }
 }

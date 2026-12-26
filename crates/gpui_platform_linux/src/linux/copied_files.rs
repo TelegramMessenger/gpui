@@ -21,12 +21,20 @@ fn local_file_path(url: &Url) -> Option<PathBuf> {
     url.to_file_path().ok()
 }
 
+/// The most files that a `text/uri-list` names. A person can drag thousands of photos at once.
+const MAX_URI_FILES: usize = 65_536;
+
+/// How many lines of a `text/uri-list` are read. Most of the others are comments.
+const MAX_URI_LINES: usize = 2 * MAX_URI_FILES;
+
 /// Reads the local file paths that a `text/uri-list` names.
 pub(super) fn parse_uri_list(uri_list: &str) -> SmallVec<[PathBuf; 2]> {
     uri_list
         .lines()
+        .take(MAX_URI_LINES)
         .filter_map(|uri| Url::parse(uri).ok())
         .filter_map(|url| local_file_path(&url))
+        .take(MAX_URI_FILES)
         .collect()
 }
 
@@ -66,5 +74,29 @@ mod tests {
         assert_eq!(paths("https://example.invalid/"), None);
         assert_eq!(paths(""), None);
         assert_eq!(paths_from_uri_list(b"file:///\xff"), None);
+    }
+
+    #[test]
+    fn a_uri_list_names_a_limited_number_of_files() {
+        let names = |count: usize| {
+            (0..count)
+                .map(|index| format!("file:///tmp/{index}\r\n"))
+                .collect::<String>()
+        };
+        let paths = parse_uri_list(&names(5_000));
+        assert_eq!(paths.len(), 5_000);
+        let paths = parse_uri_list(&names(200_000));
+        assert_eq!(paths.len(), MAX_URI_FILES);
+        assert_eq!(paths[0], PathBuf::from("/tmp/0"));
+        let last = MAX_URI_FILES - 1;
+        assert_eq!(paths[last], PathBuf::from(format!("/tmp/{last}")));
+
+        let list = format!(
+            "{}file:///tmp/late\r\n",
+            "# comment\r\n".repeat(MAX_URI_LINES)
+        );
+        assert!(parse_uri_list(&list).is_empty());
+        let list = format!("{}file:///tmp/early\r\n", "# comment\r\n".repeat(100));
+        assert_eq!(parse_uri_list(&list).len(), 1);
     }
 }

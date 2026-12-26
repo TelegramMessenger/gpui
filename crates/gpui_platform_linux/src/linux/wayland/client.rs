@@ -1024,6 +1024,9 @@ pub(crate) struct ExternalDrag {
     pointer_left: bool,
 }
 
+/// The most repeats of a held key in a second.
+const MAX_REPEAT_RATE: i32 = 1000;
+
 pub(crate) struct KeyRepeat {
     interval: Option<Duration>,
     delay: Duration,
@@ -2802,7 +2805,10 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ObjectId> for WaylandClientStatePtr 
                 output.logical_position = Some(point(px(x as f32), px(y as f32)));
             }
             zxdg_output_v1::Event::LogicalSize { width, height } => {
-                output.logical_size = Some(size(px(width as f32), px(height as f32)));
+                output.logical_size = usable_extent(width)
+                    .zip(usable_extent(height))
+                    .map(|(width, height)| size(px(width as f32), px(height as f32)))
+                    .or(output.logical_size);
             }
             // The same name as `wl_output` has since version 4.
             zxdg_output_v1::Event::Name { name } => {
@@ -3201,7 +3207,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
         match event {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 state.repeat.interval = Duration::from_secs(1)
-                    .checked_div(rate.max(0) as u32)
+                    .checked_div(rate.clamp(0, MAX_REPEAT_RATE) as u32)
                     .filter(|interval| !interval.is_zero());
                 state.repeat.delay = Duration::from_millis(delay.max(0) as u64);
                 if state.repeat.interval.is_none() {
@@ -10242,5 +10248,53 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_key_repeats_at_most_a_thousand_times_a_second() {
+        let client = TestClient::connect();
+        let keyboard = client.enable_keyboard();
+        for (rate, expected) in [
+            (25, Some(Duration::from_millis(40))),
+            (1_000, Some(Duration::from_millis(1))),
+            (1_000_000, Some(Duration::from_millis(1))),
+            (i32::MAX, Some(Duration::from_millis(1))),
+            (0, None),
+            (-5, None),
+            (i32::MIN, None),
+        ] {
+            client.send(&keyboard, wl_keyboard::Event::RepeatInfo { rate, delay: 0 });
+            assert_eq!(client.state().repeat.interval, expected, "rate {rate}");
+        }
+    }
+
+    #[test]
+    fn a_logical_size_without_a_usable_size_leaves_the_size_of_the_mode() {
+        for (width, height) in [
+            (0, 0),
+            (-5, -5),
+            (0, 1080),
+            (1920, -1),
+            (i32::MAX, i32::MAX),
+            (70_000, 1080),
+        ] {
+            let display = display_with(vec![zxdg_output_v1::Event::LogicalSize { width, height }]);
+            assert_eq!(
+                display.bounds().size,
+                size(px(1920.), px(1080.)),
+                "{width}x{height}"
+            );
+        }
+        let display = display_with(vec![
+            zxdg_output_v1::Event::LogicalSize {
+                width: 1280,
+                height: 720,
+            },
+            zxdg_output_v1::Event::LogicalSize {
+                width: 0,
+                height: -5,
+            },
+        ]);
+        assert_eq!(display.bounds().size, size(px(1280.), px(720.)));
     }
 }

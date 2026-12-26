@@ -1,0 +1,1 @@
+gpui_platform_linux: Stop another program on the desktop from filling the memory or the event loop with an offer of more than 256 types, a key repeat of a million a second, a list of millions of dropped files, settings of a megabyte or more, a scroll axis without an increment or an output of size zero, on X11 and Wayland.

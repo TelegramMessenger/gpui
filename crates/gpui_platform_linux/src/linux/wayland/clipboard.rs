@@ -28,6 +28,9 @@ const PREFERRED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_
 
 const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
 
+/// How many types of an offer count, as many as on X11.
+const MAX_OFFERED_TYPES: usize = 256;
+
 type SourceId = wayland_client::backend::ObjectId;
 
 pub(super) struct RetiredSource(pub(super) SourceId);
@@ -93,7 +96,9 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     pub(super) fn add_mime_type(&mut self, mime_type: String) {
-        self.mime_types.push(mime_type)
+        if self.mime_types.len() < MAX_OFFERED_TYPES {
+            self.mime_types.push(mime_type);
+        }
     }
 
     pub(super) fn offers_files(offers: &[Self], drag: &T) -> bool
@@ -1010,5 +1015,28 @@ mod tests {
         assert_eq!(clipboard.offered_source(&accepted), None);
         clipboard.set_offer(Some(accepted));
         assert_eq!(clipboard.confirmed_source, None);
+    }
+
+    #[test]
+    fn an_offer_keeps_the_first_types_it_names_only() {
+        #[derive(Debug, PartialEq)]
+        struct Offer;
+
+        impl ReceiveData for Offer {
+            fn receive_data(&self, _mime_type: String, _fd: BorrowedFd<'_>) {}
+        }
+
+        let mut offer = DataOffer::new(Offer);
+        for index in 0..100_000 {
+            offer.add_mime_type(format!("x/{index}"));
+        }
+        let offers = [offer];
+        let types = DataOffer::drag_types(&offers, &Offer);
+        assert_eq!(types.len(), MAX_OFFERED_TYPES);
+        assert_eq!(types[0], "x/0");
+        assert_eq!(
+            types[MAX_OFFERED_TYPES - 1],
+            format!("x/{}", MAX_OFFERED_TYPES - 1)
+        );
     }
 }
