@@ -366,7 +366,7 @@ mod tests {
         let mut renderer = renderer(128, 128)?;
         let tile = insert_image(&renderer, 1, [40, 90, 200, 255])?;
         let (mut partly_drawn, mut skipped) = (0, 0);
-        for seed in 1..=4 {
+        for seed in 1..=5 {
             let mut scenes = ChangingScene::new(seed, tile).with_effects();
             for frame in 0..100 {
                 let scene = scenes.next_frame();

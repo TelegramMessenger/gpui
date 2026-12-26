@@ -412,7 +412,7 @@ impl Effects {
         let mut result = Ok(());
         while runs.iter().any(|run| run.step().is_some()) {
             if let Some(snapshot) = &snapshot {
-                copy_stale_areas(encoder, frame.texture, snapshot, &mut runs);
+                copy_stale_areas(encoder, frame.texture, snapshot, &mut runs, frame.scissor);
             }
             if let Err(error) = self
                 .run_computes(device, encoder, frame.view, &mut runs)
@@ -1478,11 +1478,21 @@ fn pipeline_layout(
     (layout, bindings)
 }
 
+fn stale_copy_area(
+    area: Bounds<ScaledPixels>,
+    scissor: Option<Scissor>,
+    width: u32,
+    height: u32,
+) -> Option<[u32; 4]> {
+    clip_scissor(effect_scissor(area, None, width, height)?, scissor)
+}
+
 fn copy_stale_areas(
     encoder: &mut wgpu::CommandEncoder,
     frame: &wgpu::Texture,
     snapshot: &wgpu::Texture,
     runs: &mut [Run<'_>],
+    scissor: Option<Scissor>,
 ) {
     let needs_copy = |run: &Run<'_>| {
         run.stale.is_some()
@@ -1496,7 +1506,7 @@ fn copy_stale_areas(
             continue;
         };
         let Some([x, y, width, height]) =
-            effect_scissor(area, None, snapshot.width(), snapshot.height())
+            stale_copy_area(area, scissor, snapshot.width(), snapshot.height())
         else {
             continue;
         };
@@ -1611,6 +1621,22 @@ mod tests {
             background: color.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_snapshot_is_copied_only_where_the_frame_is_redrawn() {
+        let area = quad(10., 10., 40., 30., gpui::red()).bounds;
+        assert_eq!(stale_copy_area(area, None, 64, 64), Some([10, 10, 40, 30]));
+        assert_eq!(
+            stale_copy_area(area, Some((20, 5, 10, 20)), 64, 64),
+            Some([20, 10, 10, 15])
+        );
+        assert_eq!(
+            stale_copy_area(area, Some((0, 0, 64, 64)), 64, 64),
+            Some([10, 10, 40, 30])
+        );
+        assert_eq!(stale_copy_area(area, Some((0, 50, 64, 10)), 64, 64), None);
+        assert_eq!(stale_copy_area(area, Some((55, 0, 9, 64)), 64, 64), None);
     }
 
     fn paint(scene: &mut Scene, effect: BackdropEffect, clip_width: f32) {
