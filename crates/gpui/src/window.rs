@@ -3085,22 +3085,27 @@ impl Window {
                     (foreground_turn, window_id)
                 };
                 // This must be checked before accessing App: if this request
-                // arrived re-entrantly while a draw is on this thread's stack
-                // (e.g. via a nested message pump in the Windows window
-                // procedure), drawing would nest draws, and even touching the
-                // App would panic on its already-mutable borrow. Request another
-                // frame without borrowing App: the platform may already have
-                // validated the paint region. Preserve force_render so the
-                // deferred frame still bypasses the view cache.
+                // arrived re-entrantly while a draw or any other App borrow is
+                // active on this thread's stack (e.g. via a nested Win32/COM
+                // message pump dispatched from an input handler), drawing would
+                // nest borrows and every App update below would fail with
+                // `RefCell already borrowed`. Defer without borrowing App or
+                // draining `next_frame_callbacks`, and wake the platform frame
+                // source so the frame retries once the outer borrow unwinds.
+                // Preserve `force_render` and `require_presentation` so the
+                // deferred frame still bypasses caches / throttling.
                 //
                 // Returning here skips `complete_frame`, which on Wayland would
                 // stall the window's frame callbacks (no `surface.commit()`) —
-                // but calling it would hit the App borrow panic above, and this
-                // branch is unreachable there in practice: only Windows pumps
-                // platform events (and thus requests frames) mid-draw.
-                if draw_in_progress() {
-                    log::debug!("deferring re-entrant window draw request");
+                // but calling it would hit the App borrow conflict above, and
+                // this branch is unreachable there in practice: only Windows
+                // pumps platform events (and thus requests frames) mid-update.
+                if draw_in_progress() || cx.is_borrowed() {
+                    log::debug!("deferring re-entrant window frame request");
                     deferred_force_render |= request_frame_options.force_render;
+                    if request_frame_options.require_presentation {
+                        needs_present.set(true);
+                    }
                     invalidator.wake_platform();
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_reentrant_frame_skipped(window_id, clock.now());
@@ -3212,10 +3217,10 @@ impl Window {
                     return;
                 }
 
-                let pending_next_frame_callbacks = next_frame_callbacks.take();
-                if !pending_next_frame_callbacks.is_empty() {
+                if !next_frame_callbacks.borrow().is_empty() {
                     handle
                         .update(&mut cx, |_, window, cx| {
+                            let pending_next_frame_callbacks = window.next_frame_callbacks.take();
                             for callback in pending_next_frame_callbacks {
                                 callback(window, cx);
                             }
@@ -14440,6 +14445,123 @@ mod tests {
         assert!(test_window.frame_wake_count() > baseline);
         cx.advance_clock(interval);
         test_window.simulate_frame_request(Default::default());
+        assert!(callback_ran.get());
+    }
+
+    /// A platform message pump nested inside an active `App` borrow (such as a Win32 COM/STA call
+    /// during input handling) can deliver a frame request before the outer borrow ends. Deferring
+    /// without touching `App` must keep queued `on_next_frame` callbacks intact and re-arm the
+    /// platform frame source so the next frame runs them.
+    #[gpui::test]
+    fn reentrant_frame_request_during_app_borrow_keeps_next_frame_callbacks_and_wakes_platform(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let test_window = cx.platform().expect_window(window.into());
+        test_window.simulate_active_status_change(true);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+
+        let callback_ran = Rc::new(Cell::new(false));
+        let draws_before = test_window.draw_count();
+        window
+            .update(cx, {
+                let callback_ran = callback_ran.clone();
+                let test_window = test_window.clone();
+                move |_, window, _| {
+                    window.on_next_frame({
+                        let callback_ran = callback_ran.clone();
+                        move |window, _| {
+                            callback_ran.set(true);
+                            window.refresh();
+                        }
+                    });
+                    let baseline = test_window.frame_wake_count();
+                    test_window.simulate_frame_request(RequestFrameOptions::default());
+                    assert!(
+                        !callback_ran.get(),
+                        "re-entrant frame request must defer while App is borrowed"
+                    );
+                    assert!(
+                        test_window.frame_wake_count() > baseline,
+                        "re-entrant frame request must re-arm the platform frame source"
+                    );
+                }
+            })
+            .unwrap();
+
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert!(
+            callback_ran.get(),
+            "queued next-frame callback must survive a re-entrant frame request"
+        );
+        assert_eq!(test_window.draw_count(), draws_before + 1);
+    }
+
+    #[gpui::test]
+    fn reentrant_frame_request_during_app_borrow_preserves_force_render_and_require_presentation(
+        cx: &mut TestAppContext,
+    ) {
+        let interval = Duration::from_secs(60);
+        let window = cx
+            .application_handle()
+            .open_window(
+                WindowOptions {
+                    inactive_frame_interval: Some(interval),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| EmptyView),
+            )
+            .unwrap();
+        let test_window = cx.platform().expect_window(window.into());
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+
+        let draws_before = test_window.draw_count();
+        window
+            .update(cx, {
+                let test_window = test_window.clone();
+                move |_, _, _| {
+                    let baseline = test_window.frame_wake_count();
+                    test_window.simulate_frame_request(RequestFrameOptions {
+                        force_render: true,
+                        require_presentation: true,
+                        ..Default::default()
+                    });
+                    assert!(test_window.frame_wake_count() > baseline);
+                }
+            })
+            .unwrap();
+
+        // Without advancing the clock past the 60s inactive frame interval, the deferred
+        // `require_presentation` + `force_render` must still bypass throttling and draw.
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(test_window.draw_count(), draws_before + 1);
+    }
+
+    #[gpui::test]
+    fn reentrant_frame_request_during_shared_app_borrow_defers_cleanly(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let test_window = cx.platform().expect_window(window.into());
+        test_window.simulate_active_status_change(true);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+
+        let callback_ran = Rc::new(Cell::new(false));
+        window
+            .update(cx, {
+                let callback_ran = callback_ran.clone();
+                move |_, window, _| {
+                    window.on_next_frame(move |_, _| callback_ran.set(true));
+                }
+            })
+            .unwrap();
+
+        cx.read(|_| {
+            let baseline = test_window.frame_wake_count();
+            test_window.simulate_frame_request(RequestFrameOptions::default());
+            assert!(!callback_ran.get());
+            assert!(test_window.frame_wake_count() > baseline);
+        });
+
+        test_window.simulate_frame_request(RequestFrameOptions::default());
         assert!(callback_ran.get());
     }
 
