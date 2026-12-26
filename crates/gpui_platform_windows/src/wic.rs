@@ -32,6 +32,28 @@ pub(crate) struct Frame {
     bgra: Vec<u8>,
 }
 
+impl Frame {
+    fn validated_layout(&self) -> Result<(u32, usize)> {
+        ensure!(
+            self.width > 0 && self.height > 0,
+            "clipboard image has empty dimensions"
+        );
+        let stride = self
+            .width
+            .checked_mul(4)
+            .context("clipboard image stride overflow")?;
+        let required = u64::from(stride)
+            .checked_mul(u64::from(self.height))
+            .context("clipboard image byte size overflow")?;
+        let required = usize::try_from(required).context("clipboard image byte size overflow")?;
+        ensure!(
+            self.bgra.len() >= required,
+            "clipboard image buffer is shorter than its dimensions"
+        );
+        Ok((stride, required))
+    }
+}
+
 /// An image decoded or scaled in premultiplied BGRA.
 pub(crate) struct PremultipliedFrame {
     pub(crate) width: u32,
@@ -245,9 +267,11 @@ pub(crate) fn decode_first_frame(bytes: &[u8], limits: ImageDecodeLimits) -> Res
         "invalid clipboard image length"
     );
 
-    // SAFETY: WindowsPlatform initializes OLE on the calling thread. All COM objects
-    // stay in this apartment. SHCreateMemStream copies the bounded input, and the
-    // stream outlives its codec. A null vendor pointer allows WIC codec selection.
+    // Keep `_com` first so all COM objects drop before `CoUninitialize`.
+    let _com = ensure_com_apartment()?;
+    // SAFETY: COM is initialized on this thread for the duration of this call, and all COM
+    // objects remain local to this apartment. `SHCreateMemStream` copies the bounded input, and
+    // the stream outlives its codec. A null vendor pointer allows WIC codec selection.
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -291,17 +315,34 @@ pub(crate) fn decode_first_frame(bytes: &[u8], limits: ImageDecodeLimits) -> Res
             (width, height, 0, 0)
         };
         ensure!(
-            left <= canvas_width
+            canvas_width > 0
+                && canvas_height > 0
+                && left <= canvas_width
                 && width <= canvas_width - left
                 && top <= canvas_height
                 && height <= canvas_height - top,
             "invalid GIF frame bounds"
         );
-        let area = u64::from(canvas_width) * u64::from(canvas_height);
-        ensure!(
-            area <= limit / 4,
-            "clipboard canvas exceeds the decode limit"
-        );
+        let stride = canvas_width
+            .checked_mul(4)
+            .context("clipboard canvas stride overflow")?;
+        let total = u64::from(stride)
+            .checked_mul(u64::from(canvas_height))
+            .context("clipboard canvas size overflow")?;
+        ensure!(total <= limit, "clipboard canvas exceeds the decode limit");
+        let total = usize::try_from(total).context("clipboard canvas size overflow")?;
+        let row_offset = usize::try_from(top)
+            .ok()
+            .and_then(|top| top.checked_mul(stride as usize))
+            .context("clipboard canvas offset overflow")?;
+        let col_offset = usize::try_from(left)
+            .ok()
+            .and_then(|left| left.checked_mul(4))
+            .context("clipboard canvas offset overflow")?;
+        let offset = row_offset
+            .checked_add(col_offset)
+            .context("clipboard canvas offset overflow")?;
+        ensure!(offset <= total, "invalid GIF frame offset");
 
         let mut source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame)?;
         if transform != WICBitmapTransformRotate0 {
@@ -309,10 +350,8 @@ pub(crate) fn decode_first_frame(bytes: &[u8], limits: ImageDecodeLimits) -> Res
         }
         // The validated frame fits in the transparent canvas from (left, top) through its
         // final row.
-        let mut bgra = vec![0; u32::try_from(area * 4)? as usize];
-        let stride = canvas_width * 4;
-        let offset = top * stride + left * 4;
-        source.CopyPixels(ptr::null(), stride, &mut bgra[offset as usize..])?;
+        let mut bgra = vec![0; total];
+        source.CopyPixels(ptr::null(), stride, &mut bgra[offset..])?;
         Ok(Frame {
             width: canvas_width,
             height: canvas_height,
@@ -366,7 +405,16 @@ fn transformed(
 
 /// Encodes a frame with the PNG codec that is part of WIC.
 pub(crate) fn encode_png(frame: &Frame, limits: ImageDecodeLimits) -> Result<Vec<u8>> {
-    // SAFETY: As in `decode_first_frame`. The pixels outlive the encoder.
+    let (stride, required) = frame.validated_layout()?;
+    ensure!(
+        required as u64 <= limits.max_image_bytes,
+        "clipboard image exceeds the encode limit"
+    );
+
+    // Keep `_com` first so all COM objects drop before `CoUninitialize`.
+    let _com = ensure_com_apartment()?;
+    // SAFETY: COM is initialized on this thread for the duration of this call. The pixels
+    // outlive the encoder and cover `frame.height` rows of `stride` bytes.
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -385,7 +433,7 @@ pub(crate) fn encode_png(frame: &Frame, limits: ImageDecodeLimits) -> Result<Vec
             "PNG encoder rejected BGRA"
         );
 
-        destination.WritePixels(frame.height, frame.width * 4, &frame.bgra)?;
+        destination.WritePixels(frame.height, stride, &frame.bgra[..required])?;
         destination.Commit()?;
         encoder.Commit()?;
 
@@ -407,15 +455,28 @@ pub(crate) fn encode_png(frame: &Frame, limits: ImageDecodeLimits) -> Result<Vec
 /// Encodes a frame as `CF_DIB`: a header and the rows from bottom to top.
 ///
 /// Programs that read only bitmaps ignore transparency, so the frame is put on white.
-pub(crate) fn encode_dib(frame: &Frame) -> Vec<u8> {
+pub(crate) fn encode_dib(frame: &Frame, limits: ImageDecodeLimits) -> Result<Vec<u8>> {
     const HEADER_SIZE: u32 = 40;
     const PLANES_AND_BIT_COUNT: u32 = 1 | 32 << 16;
 
+    let (stride, required) = frame.validated_layout()?;
+    ensure!(
+        i32::try_from(frame.width).is_ok() && i32::try_from(frame.height).is_ok(),
+        "clipboard DIB dimensions exceed signed 32-bit range"
+    );
+    let total_len = (HEADER_SIZE as usize)
+        .checked_add(required)
+        .context("clipboard DIB size overflow")?;
+    ensure!(
+        total_len as u64 <= limits.max_image_bytes && u32::try_from(total_len).is_ok(),
+        "clipboard DIB exceeds the encode limit"
+    );
+
     let mut header = [0; HEADER_SIZE as usize / 4];
     header[..4].copy_from_slice(&[HEADER_SIZE, frame.width, frame.height, PLANES_AND_BIT_COUNT]);
-    let mut dib = Vec::with_capacity(HEADER_SIZE as usize + frame.bgra.len());
+    let mut dib = Vec::with_capacity(total_len);
     dib.extend(header.into_iter().flat_map(u32::to_le_bytes));
-    for row in frame.bgra.chunks_exact(frame.width as usize * 4).rev() {
+    for row in frame.bgra[..required].chunks_exact(stride as usize).rev() {
         dib.extend_from_slice(row);
     }
     let (pixels, _) = dib[HEADER_SIZE as usize..].as_chunks_mut();
@@ -428,7 +489,7 @@ pub(crate) fn encode_dib(frame: &Frame) -> Vec<u8> {
             *a = 255;
         }
     }
-    dib
+    Ok(dib)
 }
 
 /// # Safety
@@ -439,4 +500,82 @@ unsafe fn gif_field(reader: &IWICMetadataQueryReader, name: PCWSTR) -> Result<u3
     // initialized output is cleared by PROPVARIANT's destructor.
     unsafe { reader.GetMetadataByName(name, &mut value)? };
     Ok(u32::try_from(&value)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_dib_and_png_reject_empty_truncated_and_overflowing_frames() {
+        let limits = ImageDecodeLimits::default();
+        for frame in [
+            Frame {
+                width: 0,
+                height: 1,
+                bgra: Vec::new(),
+            },
+            Frame {
+                width: 1,
+                height: 0,
+                bgra: Vec::new(),
+            },
+            Frame {
+                width: u32::MAX,
+                height: 1,
+                bgra: Vec::new(),
+            },
+            Frame {
+                width: (i32::MAX as u32) + 1,
+                height: 1,
+                bgra: Vec::new(),
+            },
+            Frame {
+                width: 2,
+                height: 2,
+                bgra: vec![0; 15],
+            },
+        ] {
+            assert!(encode_dib(&frame, limits).is_err());
+            assert!(encode_png(&frame, limits).is_err());
+        }
+
+        let valid = Frame {
+            width: 1,
+            height: 1,
+            bgra: vec![10, 20, 30, 255, 99, 99],
+        };
+        let tight_limits = ImageDecodeLimits {
+            max_image_bytes: 43,
+            max_frame_bytes: 43,
+        };
+        assert!(encode_dib(&valid, tight_limits).is_err());
+
+        let exact_limits = ImageDecodeLimits {
+            max_image_bytes: 44,
+            max_frame_bytes: 44,
+        };
+        let dib = encode_dib(&valid, exact_limits).unwrap();
+        assert_eq!(dib.len(), 44);
+        assert_eq!(&dib[40..44], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn decode_and_encode_work_without_preinitialized_com_on_worker_thread() {
+        const GIF_1X1: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\x10\x20\x30\0\0\0\
+            \x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
+        let result = std::thread::spawn(|| -> Result<(Vec<u8>, Vec<u8>)> {
+            let limits = ImageDecodeLimits::default();
+            let frame = decode_first_frame(GIF_1X1, limits)?;
+            let png = encode_png(&frame, limits)?;
+            let dib = encode_dib(&frame, limits)?;
+            Ok((png, dib))
+        })
+        .join()
+        .expect("worker thread panicked")
+        .expect("WIC decode/encode should initialize COM when needed");
+
+        assert!(!result.0.is_empty());
+        assert_eq!(result.1.len(), 44);
+    }
 }

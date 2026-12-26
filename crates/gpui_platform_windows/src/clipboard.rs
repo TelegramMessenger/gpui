@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use itertools::Itertools;
 use windows::Win32::{
     Foundation::{E_ACCESSDENIED, HANDLE, HGLOBAL, HWND, POINT},
@@ -72,6 +72,9 @@ pub(crate) fn text_formats(text: &TextDrag) -> Result<Vec<(u32, Owned<HGLOBAL>)>
     anyhow::ensure!(!text.text().is_empty(), "no text to drag");
     let mut formats = Vec::new();
     for (name, data) in text.formats() {
+        if data.is_empty() {
+            continue;
+        }
         formats.push((named_format_id(name)?, global_bytes(data)?));
     }
     prepare_string(&ClipboardString::new(text.text().to_owned()), &mut formats)?;
@@ -97,7 +100,10 @@ pub(crate) fn image_format(id: u32) -> Option<ImageFormat> {
     let mut buffer = [0u16; 256];
     // SAFETY: the binding passes the length of the writable buffer.
     let len = unsafe { GetClipboardFormatNameW(id, &mut buffer) };
-    let name = String::from_utf16(&buffer[..len as usize]).ok()?;
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|&len| len > 0 && len <= buffer.len())?;
+    let name = String::from_utf16(&buffer[..len]).ok()?;
     ImageFormat::from_mime_type(&name)
 }
 
@@ -156,7 +162,10 @@ fn image_fallbacks(item: &ClipboardItem) -> Vec<(u32, Vec<u8>)> {
     }
     // A `CF_DIBV5` would keep the transparency, but Windows would then make `CF_BITMAP` from it
     // instead of from the bitmap on white.
-    fallbacks.push((CF_DIB.0 as u32, crate::wic::encode_dib(&frame)));
+    match crate::wic::encode_dib(&frame, limits) {
+        Ok(dib) => fallbacks.push((CF_DIB.0 as u32, dib)),
+        Err(error) => log::debug!("No clipboard DIB fallback: {error:#}"),
+    }
     fallbacks
 }
 
@@ -214,6 +223,9 @@ fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
                 }
             }
             ClipboardEntry::Image(image) => {
+                if image.bytes().is_empty() {
+                    continue;
+                }
                 formats.push((
                     image_format_id(&image.format)?,
                     global_bytes(image.bytes())?,
@@ -413,13 +425,13 @@ impl DropFiles {
         wide.push(0);
 
         let header_size = std::mem::size_of::<DROPFILES>();
+        let total_bytes = header_size
+            .checked_add(std::mem::size_of_val(wide.as_slice()))
+            .context("clipboard file list size overflow")?;
         // SAFETY: The allocation holds the DROPFILES header followed by `wide`. GlobalLock
         // returns aligned memory and the header size keeps the path list u16-aligned.
         unsafe {
-            let global = Owned::new(GlobalAlloc(
-                GMEM_MOVEABLE,
-                header_size + std::mem::size_of_val(wide.as_slice()),
-            )?);
+            let global = Owned::new(GlobalAlloc(GMEM_MOVEABLE, total_bytes)?);
             let ptr = GlobalLock(*global);
             anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
             ptr.cast::<DROPFILES>().write(DROPFILES {
@@ -440,12 +452,15 @@ impl DropFiles {
 }
 
 pub(crate) fn global_bytes<T: Copy>(data: &[T]) -> Result<Owned<HGLOBAL>> {
-    // SAFETY: The locked allocation has room for the entire slice and does not overlap it.
+    let byte_len = std::mem::size_of_val(data);
+    anyhow::ensure!(byte_len > 0, "cannot allocate an empty clipboard buffer");
+    // SAFETY: `byte_len > 0`, so the locked allocation has room for the entire slice and does
+    // not overlap it.
     unsafe {
-        let global = Owned::new(GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(data))?);
+        let global = Owned::new(GlobalAlloc(GMEM_MOVEABLE, byte_len)?);
         let ptr = GlobalLock(*global);
         anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
-        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as _, data.len());
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<T>(), data.len());
         GlobalUnlock(*global).ok();
         Ok(global)
     }
@@ -508,11 +523,25 @@ fn read_image(id: u32, format: ImageFormat) -> Option<ClipboardEntry> {
 }
 
 pub(crate) fn image_entry(id: u32, format: ImageFormat, bytes: &[u8]) -> Option<ClipboardEntry> {
-    if bytes.is_empty() {
+    image_entry_with_limit(
+        id,
+        format,
+        bytes,
+        ImageDecodeLimits::default().max_image_bytes,
+    )
+}
+
+fn image_entry_with_limit(
+    id: u32,
+    format: ImageFormat,
+    bytes: &[u8],
+    max_bytes: u64,
+) -> Option<ClipboardEntry> {
+    if bytes.is_empty() || bytes.len() as u64 > max_bytes {
         return None;
     }
     let bytes = if id == CF_DIB.0 as u32 || id == CF_DIBV5.0 as u32 {
-        convert_dib_to_bmp(bytes)?
+        convert_dib_to_bmp_with_limit(bytes, max_bytes)?
     } else {
         bytes.to_vec()
     };
@@ -538,32 +567,61 @@ fn file_entry(hdrop: HDROP) -> Option<ClipboardEntry> {
 
 /// DIB is BMP without the 14-byte BITMAPFILEHEADER. Prepend one after validating
 /// the header, palette, masks, and uncompressed row byte count once.
+#[cfg(test)]
 fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
-    let header_size = u32::from_le_bytes(dib.get(0..4)?.try_into().ok()?);
+    convert_dib_to_bmp_with_limit(dib, ImageDecodeLimits::default().max_image_bytes)
+}
+
+fn convert_dib_to_bmp_with_limit(dib: &[u8], max_bytes: u64) -> Option<Vec<u8>> {
+    let header_size = u32::from_le_bytes(*dib.get(0..4)?.first_chunk()?);
     let file_size = u32::try_from(dib.len()).ok()?.checked_add(14)?;
+    if u64::from(file_size) > max_bytes {
+        return None;
+    }
     let pixel_offset = if header_size == 12 {
-        let width = u64::from(u16::from_le_bytes(dib.get(4..6)?.try_into().ok()?));
-        let height = u64::from(u16::from_le_bytes(dib.get(6..8)?.try_into().ok()?));
-        let bits = u64::from(u16::from_le_bytes(dib.get(10..12)?.try_into().ok()?));
-        if !matches!(bits, 1 | 4 | 8 | 24) {
+        let width = u64::from(u16::from_le_bytes(*dib.get(4..6)?.first_chunk()?));
+        let height = u64::from(u16::from_le_bytes(*dib.get(6..8)?.first_chunk()?));
+        let bits = u64::from(u16::from_le_bytes(*dib.get(10..12)?.first_chunk()?));
+        if width == 0 || height == 0 || !matches!(bits, 1 | 4 | 8 | 24) {
             return None;
         }
         // BITMAPCOREHEADER stores 3-byte RGBTRIPLE palette entries.
         let palette_bytes = if bits <= 8 { (1u64 << bits) * 3 } else { 0 };
-        let stride = (width * bits).div_ceil(32) * 4;
+        let stride = width.checked_mul(bits)?.div_ceil(32).checked_mul(4)?;
         let rows = stride.checked_mul(height)?;
-        let start = u64::from(header_size) + palette_bytes;
+        let start = u64::from(header_size).checked_add(palette_bytes)?;
         if start.checked_add(rows)? > dib.len() as u64 {
             return None;
         }
         u32::try_from(start).ok()?.checked_add(14)?
     } else {
-        if header_size < 40 || dib.len() < 40 {
+        if header_size < 40 || u64::from(header_size) > dib.len() as u64 {
             return None;
         }
-        let dword = |at: usize| u32::from_le_bytes(dib[at..at + 4].try_into().unwrap());
-        let bits = u64::from(dword(12) >> 16);
-        let (compression, colors_used) = (dword(16), dword(32));
+        let dword = |at: usize| Some(u32::from_le_bytes(*dib.get(at..at + 4)?.first_chunk()?));
+        let width = dword(4)?.cast_signed();
+        let height = dword(8)?.cast_signed();
+        if width <= 0 || height == 0 {
+            return None;
+        }
+        let bits = u64::from(dword(12)? >> 16);
+        let (compression, colors_used) = (dword(16)?, dword(32)?);
+        let valid_bits = match compression {
+            // BI_RGB
+            0 => matches!(bits, 1 | 4 | 8 | 16 | 24 | 32),
+            // BI_RLE8
+            1 => bits == 8,
+            // BI_RLE4
+            2 => bits == 4,
+            // BI_BITFIELDS
+            3 => matches!(bits, 16 | 32),
+            // BI_JPEG / BI_PNG
+            4 | 5 => bits == 0,
+            _ => matches!(bits, 0 | 1 | 4 | 8 | 16 | 24 | 32),
+        };
+        if !valid_bits {
+            return None;
+        }
         let colors = match bits {
             1..=8 if colors_used == 0 => 1u64 << bits,
             _ => u64::from(colors_used),
@@ -579,14 +637,15 @@ fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
         let mut offset = u32::try_from(start).ok()?.checked_add(14)?;
         // BI_RGB and BI_BITFIELDS store DWORD-aligned rows, top-down with a negative height.
         if matches!(compression, 0 | 3) {
-            let stride = (u64::from(dword(4)) * bits).div_ceil(32) * 4;
-            let rows = stride.checked_mul(u64::from(dword(8).cast_signed().unsigned_abs()))?;
+            let width = u64::try_from(width).ok()?;
+            let stride = width.checked_mul(bits)?.div_ceil(32).checked_mul(4)?;
+            let rows = stride.checked_mul(u64::from(height.unsigned_abs()))?;
             if start.checked_add(rows)? > dib.len() as u64 {
                 return None;
             }
             // Some producers repeat the embedded BI_BITFIELDS masks after larger headers. The
             // first pixels can match the masks too, so only skip them if every row still fits.
-            if compression == 3 && header_size > 40 {
+            if compression == 3 && header_size >= 52 {
                 let masks = dib.get(40..52)?;
                 if dib.get(header_size as usize..)?.starts_with(masks) {
                     let after_masks = offset.checked_add(12)?;
@@ -617,8 +676,12 @@ fn log_unsupported_clipboard_formats() {
     for _ in 0..count {
         format = unsafe { EnumClipboardFormats(format) };
         let mut buffer = [0u16; 64];
-        unsafe { GetClipboardFormatNameW(format, &mut buffer) };
-        let format_name = String::from_utf16_lossy(&buffer);
+        let len = unsafe { GetClipboardFormatNameW(format, &mut buffer) };
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|&len| len <= buffer.len())
+            .unwrap_or(0);
+        let format_name = String::from_utf16_lossy(&buffer[..len]);
         log::warn!(
             "Try to paste with unsupported clipboard format: {}, {}.",
             format,
@@ -1642,5 +1705,63 @@ mod tests {
             assert_eq!(pixel_offset, 14 + 40);
             assert_eq!(&bmp[pixel_offset as usize..], payload);
         }
+    }
+
+    #[test]
+    fn convert_dib_to_bmp_rejects_invalid_dimensions_bit_counts_and_oversized_payloads() {
+        let make_info = |width: i32, height: i32, bit_count: u16, compression: u32| {
+            let mut dib = vec![0u8; 44];
+            dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+            dib[4..8].copy_from_slice(&width.to_le_bytes());
+            dib[8..12].copy_from_slice(&height.to_le_bytes());
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+            dib[14..16].copy_from_slice(&bit_count.to_le_bytes());
+            dib[16..20].copy_from_slice(&compression.to_le_bytes());
+            dib
+        };
+
+        // Negative or zero width, zero height, and invalid bit counts must be rejected.
+        assert!(convert_dib_to_bmp(&make_info(-1, 1, 32, 0)).is_none());
+        assert!(convert_dib_to_bmp(&make_info(0, 1, 32, 0)).is_none());
+        assert!(convert_dib_to_bmp(&make_info(1, 0, 32, 0)).is_none());
+        assert!(convert_dib_to_bmp(&make_info(1, 1, 0, 0)).is_none());
+        assert!(convert_dib_to_bmp(&make_info(1, 1, 24, 3)).is_none());
+        assert!(convert_dib_to_bmp(&make_info(1, 1, 64, 0)).is_none());
+
+        // Zero-dimension BITMAPCOREHEADER must be rejected.
+        for (width, height) in [(0u16, 1u16), (1, 0)] {
+            let mut core = vec![0u8; 16];
+            core[0..4].copy_from_slice(&12u32.to_le_bytes());
+            core[4..6].copy_from_slice(&width.to_le_bytes());
+            core[6..8].copy_from_slice(&height.to_le_bytes());
+            core[8..10].copy_from_slice(&1u16.to_le_bytes());
+            core[10..12].copy_from_slice(&24u16.to_le_bytes());
+            assert!(convert_dib_to_bmp(&core).is_none());
+        }
+
+        // Payloads exceeding the byte limit are rejected before allocating BMP or raw copies.
+        let valid_dib = make_info(1, 1, 32, 0);
+        assert!(convert_dib_to_bmp_with_limit(&valid_dib, 57).is_none());
+        assert!(convert_dib_to_bmp_with_limit(&valid_dib, 58).is_some());
+        assert!(
+            image_entry_with_limit(*CLIPBOARD_PNG_FORMAT, ImageFormat::PNG, &[1, 2, 3, 4], 3)
+                .is_none()
+        );
+        assert!(
+            image_entry_with_limit(*CLIPBOARD_PNG_FORMAT, ImageFormat::PNG, &[1, 2, 3, 4], 4)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn empty_clipboard_buffers_are_rejected_and_empty_images_do_not_drop_text() {
+        assert!(global_bytes::<u8>(&[]).is_err());
+
+        let mut item = ClipboardItem::new_string("kept".into());
+        item.entries
+            .push(Image::from_bytes(ImageFormat::PNG, Vec::new()).into());
+        let formats = prepare_formats(&item).unwrap();
+        assert_eq!(formats.len(), 1);
+        assert_eq!(formats[0].0, CF_UNICODETEXT.0 as u32);
     }
 }

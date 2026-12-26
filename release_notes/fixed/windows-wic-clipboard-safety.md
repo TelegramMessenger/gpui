@@ -1,0 +1,1 @@
+gpui_platform_windows: Validate WIC frame dimensions, COM apartment initialization, DIB headers, and clipboard image sizes before allocating or copying buffers so malformed or oversized clipboard images cannot panic or OOM.
