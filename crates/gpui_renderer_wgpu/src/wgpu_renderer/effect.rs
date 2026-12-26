@@ -566,6 +566,12 @@ impl Effects {
                     !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept),
                     "a compute step can't write the frame or keep an image"
                 );
+                if let Some(format) = offscreen_format {
+                    anyhow::ensure!(
+                        effect_texture_usage(format).contains(wgpu::TextureUsages::STORAGE_BINDING),
+                        "an {format:?} texture can't be written by a step"
+                    );
+                }
                 let source = ShaderSource::Static(*shader);
                 let key = PipelineKey::Compute((source.key(), entry, entries));
                 return Ok(WantedPipeline { source, key });
@@ -754,6 +760,13 @@ impl Effects {
                     steps.iter().all(|step| !step.reads_frame()
                         && !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept)),
                     "an effect image can't use the frame"
+                );
+                anyhow::ensure!(
+                    steps.iter().all(|step| !matches!(
+                        step.target(),
+                        EffectTarget::Image if description.mip_levels != 1
+                    )),
+                    "steps can only write an effect image with one mip level"
                 );
                 let pipelines = self.prepare(
                     device,
@@ -1674,6 +1687,85 @@ mod tests {
             let frame = renderer.render_scene_to_image(&scene, size())?;
             assert_eq!(pixel(&frame, 32, 32), if drawable { GREEN } else { RED });
         }
+        Ok(())
+    }
+
+    #[test]
+    fn compute_steps_require_storage_and_image_steps_require_single_mip() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let device = &renderer.context.device;
+        let shader = EffectShader {
+            label: "noop_compute",
+            source: "@compute @workgroup_size(1) fn main() {}",
+            half_source: None,
+        };
+        let compute = |target| EffectStep::Compute {
+            shader,
+            entry: "main",
+            bindings: Vec::new(),
+            target,
+            workgroups: [1, 1],
+        };
+        let r8 = EffectTexture {
+            size: SIZE,
+            format: EffectFormat::R8Unorm,
+            mip_levels: 1,
+        };
+        let error = renderer
+            .core
+            .effects
+            .prepare(
+                device,
+                &renderer.context.queue,
+                &mut device.create_command_encoder(&Default::default()),
+                renderer.core.target_format,
+                &[r8],
+                None,
+                &[compute(EffectTarget::Texture { index: 0, mip: 0 })],
+            )
+            .err()
+            .expect("R8Unorm compute target without Target binding");
+        assert!(error.to_string().contains("R8Unorm"), "{error:#}");
+
+        let error = renderer
+            .core
+            .effects
+            .prepare(
+                device,
+                &renderer.context.queue,
+                &mut device.create_command_encoder(&Default::default()),
+                renderer.core.target_format,
+                &[],
+                Some(r8),
+                &[compute(EffectTarget::Image)],
+            )
+            .err()
+            .expect("R8Unorm image compute target without Target binding");
+        assert!(error.to_string().contains("R8Unorm"), "{error:#}");
+
+        let mip_image = Rc::new(EffectImage {
+            texture: EffectTexture {
+                size: SIZE,
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 2,
+            },
+            contents: EffectContents::Steps {
+                textures: Vec::new(),
+                steps: vec![compute(EffectTarget::Image)],
+            },
+        });
+        let error = renderer
+            .core
+            .effects
+            .prepare_image(
+                device,
+                &renderer.context.queue,
+                &mut device.create_command_encoder(&Default::default()),
+                renderer.core.target_format,
+                &mip_image,
+            )
+            .expect_err("multi-mip EffectTarget::Image write");
+        assert!(error.to_string().contains("one mip level"), "{error:#}");
         Ok(())
     }
 
