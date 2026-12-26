@@ -43,9 +43,9 @@ const IDLE_ENCODES: u64 = 64;
 /// GPU objects for backdrop effects, reused across frames.
 #[derive(Default)]
 pub(super) struct Effects {
-    modules: HashMap<*const u8, Result<Module, String>>,
+    modules: HashMap<ShaderKey, Result<Module, String>>,
     draws: HashMap<DrawKey, Result<RenderPipeline, String>>,
-    computes: HashMap<(*const u8, &'static str), Result<(ComputePipeline, [u32; 3]), String>>,
+    computes: HashMap<(ShaderKey, &'static str), Result<ComputeStage, String>>,
     sampler: Option<Retained<ProtocolObject<dyn MTLSamplerState>>>,
     /// Intermediate textures and copies of frames, shared by all effects.
     pool: EffectTexturePool<PoolKey, Texture>,
@@ -55,17 +55,40 @@ pub(super) struct Effects {
     used: Option<Vec<Box<dyn Any>>>,
 }
 
+/// Identifies the active static WGSL source (`half_source` when present, otherwise `source`)
+/// by both address and length so distinct `half_source` variants and prefix slices never collide.
+type ShaderKey = (*const u8, usize);
+
 type DrawKey = (
-    *const u8,
+    ShaderKey,
     &'static str,
     &'static str,
     EffectBlend,
     MTLPixelFormat,
 );
 
+#[derive(Clone)]
+struct ComputeStage {
+    pipeline: ComputePipeline,
+    workgroup_size: [u32; 3],
+    workgroup_memory: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct EntryPointInfo {
+    name: String,
+    workgroup_size: [u32; 3],
+    workgroup_memory: Vec<usize>,
+}
+
 struct Module {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
-    entry_points: HashMap<String, (String, [u32; 3])>,
+    entry_points: HashMap<String, EntryPointInfo>,
+}
+
+fn shader_key(shader: &EffectShader) -> ShaderKey {
+    let source = shader.half_source.unwrap_or(shader.source);
+    (source.as_ptr(), source.len())
 }
 
 /// What a pooled texture has to match to be used again.
@@ -233,6 +256,10 @@ impl EffectRenderer {
             "the frame must be a 2D texture without multisampling"
         );
         anyhow::ensure!(!frame.isFramebufferOnly(), "the frame is framebuffer-only");
+        anyhow::ensure!(
+            frame.storageMode() != MTLStorageMode::Memoryless,
+            "the frame uses memoryless storage"
+        );
         let usage = frame.usage();
         anyhow::ensure!(
             usage == MTLTextureUsage::Unknown || usage.contains(MTLTextureUsage::RenderTarget),
@@ -352,7 +379,7 @@ impl Effects {
         frame: &ProtocolObject<dyn MTLTexture>,
         jobs: &[Job<'_>],
     ) -> Result<()> {
-        if frame.isFramebufferOnly() {
+        if frame.isFramebufferOnly() || frame.storageMode() == MTLStorageMode::Memoryless {
             log::error!("the frame can't be read, so backdrop effects are not drawn");
             return Ok(());
         }
@@ -381,6 +408,14 @@ impl Effects {
         frame: &ProtocolObject<dyn MTLTexture>,
         jobs: &[Job<'_>],
     ) -> Result<()> {
+        let valid_jobs: Vec<Job<'_>> = jobs
+            .iter()
+            .copied()
+            .filter(|job| !has_invalid_bounds(job.effect.bounds))
+            .collect();
+        if valid_jobs.is_empty() {
+            return Ok(());
+        }
         self.pool.begin_run();
         self.release_dead_images();
         let mut result = Ok(());
@@ -392,7 +427,7 @@ impl Effects {
                 gpui::point(bounds.right().ceil(), bounds.bottom().ceil()),
             )
         };
-        for group in effect_groups(jobs, |job, other| {
+        for group in effect_groups(&valid_jobs, |job, other| {
             pixels(job).intersects(&pixels(other)) || job.effect.shares_kept_image(other.effect)
         }) {
             result = self.run_group(device, command_buffer, frame, group);
@@ -743,8 +778,16 @@ impl Effects {
                 let encoder = command_buffer
                     .computeCommandEncoder()
                     .context("creating compute encoder")?;
-                let result =
-                    self.encode_compute(device, &encoder, step, None, textures, Some(image));
+                let mut bound_threadgroup_slots = 0;
+                let result = self.encode_compute(
+                    device,
+                    &encoder,
+                    step,
+                    None,
+                    textures,
+                    Some(image),
+                    &mut bound_threadgroup_slots,
+                );
                 encoder.endEncoding();
                 result
             }
@@ -773,11 +816,20 @@ impl Effects {
         let encoder = command_buffer
             .computeCommandEncoder()
             .context("creating compute encoder")?;
+        let mut bound_threadgroup_slots = 0;
         let mut result = Ok(());
         'runs: for run in runs {
             while is_ready(run) {
                 let Some(step) = run.step() else { break };
-                result = self.encode_compute(device, &encoder, step, snapshot, &run.textures, None);
+                result = self.encode_compute(
+                    device,
+                    &encoder,
+                    step,
+                    snapshot,
+                    &run.textures,
+                    None,
+                    &mut bound_threadgroup_slots,
+                );
                 if result.is_err() {
                     break 'runs;
                 }
@@ -788,6 +840,7 @@ impl Effects {
         result
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn encode_compute(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
@@ -796,6 +849,7 @@ impl Effects {
         snapshot: Option<&Texture>,
         textures: &[Texture],
         image: Option<&Texture>,
+        bound_threadgroup_slots: &mut usize,
     ) -> Result<()> {
         let EffectStep::Compute {
             shader,
@@ -807,9 +861,25 @@ impl Effects {
         else {
             anyhow::bail!("not a compute step");
         };
-        let (pipeline, workgroup_size) = self.compute_pipeline(device, shader, entry)?;
-        self.keep(&pipeline);
-        encoder.setComputePipelineState(&pipeline);
+        let stage = self.compute_pipeline(device, shader, entry)?;
+        self.keep(&stage.pipeline);
+        encoder.setComputePipelineState(&stage.pipeline);
+        for slot in stage.workgroup_memory.len()..*bound_threadgroup_slots {
+            // SAFETY: Clearing trailing threadgroup slots from an earlier compute step on this
+            // shared encoder frees their budget before dispatching a pipeline with fewer slots.
+            unsafe {
+                encoder.setThreadgroupMemoryLength_atIndex(0, slot);
+            }
+        }
+        for (slot, &length) in stage.workgroup_memory.iter().enumerate() {
+            // SAFETY: `validate_compute_stage` checked that `slot < MAX_BINDINGS`, `length` is a
+            // 16-byte-aligned multiple matching Naga's emitted `threadgroup` argument, and the
+            // combined dynamic and static threadgroup memory fits `device.maxThreadgroupMemoryLength()`.
+            unsafe {
+                encoder.setThreadgroupMemoryLength_atIndex(length, slot);
+            }
+        }
+        *bound_threadgroup_slots = stage.workgroup_memory.len();
         for (slot, binding) in bindings.iter().enumerate() {
             match self.resolve(device, binding, *target, snapshot, textures, image)? {
                 // SAFETY: Naga assigned each resource the slot of its binding number, and the shader's author
@@ -839,9 +909,9 @@ impl Effects {
                 depth: 1,
             },
             MTLSize {
-                width: workgroup_size[0] as usize,
-                height: workgroup_size[1] as usize,
-                depth: workgroup_size[2] as usize,
+                width: stage.workgroup_size[0] as usize,
+                height: stage.workgroup_size[1] as usize,
+                depth: stage.workgroup_size[2] as usize,
             },
         );
         Ok(())
@@ -904,7 +974,7 @@ impl Effects {
             (texture.height() >> mip).max(1) as u32,
         ];
         let scissor = match area {
-            Some(area) => effect_scissor(*area, None, size[0], size[1]),
+            Some(area) => checked_effect_scissor(*area, None, size[0], size[1]),
             None => Some([0, 0, size[0], size[1]]),
         };
         let Some(scissor) = scissor else {
@@ -962,7 +1032,7 @@ impl Effects {
                     break 'runs;
                 };
                 let area = *area;
-                let scissor = effect_scissor(
+                let scissor = checked_effect_scissor(
                     area,
                     Some(&run.job.clip),
                     frame.width() as u32,
@@ -1140,16 +1210,26 @@ impl Effects {
         device: &ProtocolObject<dyn MTLDevice>,
         shader: &EffectShader,
         entry: &'static str,
-    ) -> Result<(ComputePipeline, [u32; 3])> {
-        let key = (shader.source.as_ptr(), entry);
+    ) -> Result<ComputeStage> {
+        let key = (shader_key(shader), entry);
         if !self.computes.contains_key(&key) {
             let pipeline = self
                 .function(device, shader, entry, MTLFunctionType::Kernel)
-                .and_then(|(function, workgroup_size)| {
+                .and_then(|(function, info)| {
                     let state = device
                         .newComputePipelineStateWithFunction_error(&function)
                         .map_err(|error| anyhow::anyhow!("{error}"))?;
-                    Ok((state, workgroup_size))
+                    validate_compute_stage(
+                        device,
+                        &state,
+                        info.workgroup_size,
+                        &info.workgroup_memory,
+                    )?;
+                    Ok(ComputeStage {
+                        pipeline: state,
+                        workgroup_size: info.workgroup_size,
+                        workgroup_memory: info.workgroup_memory,
+                    })
                 })
                 .map_err(|error| format!("{}: {entry}: {error:#}", shader.label));
             self.computes.insert(key, pipeline);
@@ -1166,7 +1246,7 @@ impl Effects {
         blend: EffectBlend,
         format: MTLPixelFormat,
     ) -> Result<RenderPipeline> {
-        let key = (shader.source.as_ptr(), vertex, fragment, blend, format);
+        let key = (shader_key(shader), vertex, fragment, blend, format);
         if !self.draws.contains_key(&key) {
             let pipeline = self
                 .new_draw_pipeline(device, shader, vertex, fragment, blend, format)
@@ -1215,29 +1295,29 @@ impl Effects {
         kind: MTLFunctionType,
     ) -> Result<(
         Retained<ProtocolObject<dyn objc2_metal::MTLFunction>>,
-        [u32; 3],
+        EntryPointInfo,
     )> {
         let module = self
             .modules
-            .entry(shader.source.as_ptr())
+            .entry(shader_key(shader))
             .or_insert_with(|| {
                 compile(device, shader).map_err(|error| format!("{}: {error:#}", shader.label))
             })
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let (name, workgroup_size) = module
+        let info = module
             .entry_points
             .get(entry)
             .with_context(|| format!("no entry point {entry}"))?;
         let function = module
             .library
-            .newFunctionWithName(&NSString::from_str(name))
-            .with_context(|| format!("no function {name}"))?;
+            .newFunctionWithName(&NSString::from_str(&info.name))
+            .with_context(|| format!("no function {}", info.name))?;
         anyhow::ensure!(
             function.functionType() == kind,
             "{entry} is an entry point of another stage"
         );
-        Ok((function, *workgroup_size))
+        Ok((function, info.clone()))
     }
 }
 
@@ -1246,6 +1326,47 @@ enum Resource<'a> {
     Sampler(Retained<ProtocolObject<dyn MTLSamplerState>>),
     Bytes(&'a [f32]),
     Buffer(Buffer),
+}
+
+/// Validates compute threadgroup dimensions and workgroup memory against the device and pipeline
+/// before encoding so Metal never aborts on dispatch.
+fn validate_compute_stage(
+    device: &ProtocolObject<dyn MTLDevice>,
+    pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+    workgroup_size: [u32; 3],
+    workgroup_memory: &[usize],
+) -> Result<()> {
+    let max_threads = device.maxThreadsPerThreadgroup();
+    let total_threads = u64::from(workgroup_size[0])
+        .checked_mul(u64::from(workgroup_size[1]))
+        .and_then(|threads| threads.checked_mul(u64::from(workgroup_size[2])))
+        .context("compute workgroup size overflows")?;
+    let max_total_threads = pipeline.maxTotalThreadsPerThreadgroup();
+    anyhow::ensure!(
+        workgroup_size[0] as usize <= max_threads.width
+            && workgroup_size[1] as usize <= max_threads.height
+            && workgroup_size[2] as usize <= max_threads.depth
+            && total_threads > 0
+            && total_threads <= max_total_threads as u64,
+        "compute workgroup size {workgroup_size:?} exceeds threadgroup limit ({max_total_threads})",
+    );
+    anyhow::ensure!(
+        workgroup_memory.len() <= MAX_BINDINGS,
+        "compute shader uses {} workgroup memory slots, exceeding {MAX_BINDINGS}",
+        workgroup_memory.len(),
+    );
+    let max_memory = device.maxThreadgroupMemoryLength();
+    let total_memory = workgroup_memory
+        .iter()
+        .try_fold(pipeline.staticThreadgroupMemoryLength(), |acc, &bytes| {
+            acc.checked_add(bytes)
+        })
+        .context("compute workgroup memory size overflows")?;
+    anyhow::ensure!(
+        total_memory <= max_memory,
+        "compute shader needs {total_memory} bytes of workgroup memory, exceeding {max_memory}",
+    );
+    Ok(())
 }
 
 /// Translates WGSL to Metal's language and compiles it.
@@ -1261,7 +1382,7 @@ fn compile(device: &ProtocolObject<dyn MTLDevice>, shader: &EffectShader) -> Res
     })
 }
 
-fn translate(source: &str) -> Result<(String, HashMap<String, (String, [u32; 3])>)> {
+fn translate(source: &str) -> Result<(String, HashMap<String, EntryPointInfo>)> {
     let module = naga::front::wgsl::parse_str(source)
         .map_err(|error| anyhow::anyhow!("{}", error.emit_to_string(source)))?;
     let info = naga::valid::Validator::new(
@@ -1311,17 +1432,59 @@ fn translate(source: &str) -> Result<(String, HashMap<String, (String, [u32; 3])
         .entry_points
         .iter()
         .zip(translation.entry_point_names)
-        .map(|(entry, name)| {
+        .enumerate()
+        .map(|(entry_index, (entry, name))| {
+            let entry_info = info.get_entry_point(entry_index);
+            let workgroup_memory = if entry.stage == naga::ShaderStage::Compute {
+                module
+                    .global_variables
+                    .iter()
+                    .filter(|&(handle, var)| {
+                        var.space == naga::AddressSpace::WorkGroup && !entry_info[handle].is_empty()
+                    })
+                    .map(|(_, var)| {
+                        let size = module.types[var.ty].inner.size(module.to_ctx());
+                        usize::try_from(size)
+                            .ok()
+                            .and_then(|bytes| bytes.max(1).checked_next_multiple_of(16))
+                            .context("compute workgroup memory size overflows")
+                    })
+                    .collect::<Result<Vec<usize>>>()?
+            } else {
+                Vec::new()
+            };
             Ok((
                 entry.name.clone(),
-                (
-                    name.map_err(|error| anyhow::anyhow!("{error}"))?,
-                    entry.workgroup_size,
-                ),
+                EntryPointInfo {
+                    name: name.map_err(|error| anyhow::anyhow!("{error}"))?,
+                    workgroup_size: entry.workgroup_size,
+                    workgroup_memory,
+                },
             ))
         })
         .collect::<Result<_>>()?;
     Ok((source, names))
+}
+
+fn has_invalid_bounds(bounds: Bounds<ScaledPixels>) -> bool {
+    !bounds.origin.x.0.is_finite()
+        || !bounds.origin.y.0.is_finite()
+        || bounds.size.width.0.is_nan()
+        || bounds.size.height.0.is_nan()
+        || bounds.right().0.is_nan()
+        || bounds.bottom().0.is_nan()
+}
+
+fn checked_effect_scissor(
+    bounds: Bounds<ScaledPixels>,
+    clip: Option<&ContentMask<ScaledPixels>>,
+    width: u32,
+    height: u32,
+) -> Option<[u32; 4]> {
+    if has_invalid_bounds(bounds) || clip.is_some_and(|clip| has_invalid_bounds(clip.bounds)) {
+        return None;
+    }
+    effect_scissor(bounds, clip, width, height)
 }
 
 /// Sampling must expose the same channels and single mip as a copy of level zero.
@@ -1357,7 +1520,7 @@ fn copy_stale_areas(
             continue;
         };
         let Some([x, y, width, height]) =
-            effect_scissor(area, None, frame.width() as u32, frame.height() as u32)
+            checked_effect_scissor(area, None, frame.width() as u32, frame.height() as u32)
         else {
             continue;
         };
@@ -2817,6 +2980,387 @@ mod tests {
             )
         })?;
         assert_eq!(bgra(&pixels, 12, 12), [255, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn compute_steps_with_workgroup_memory_run_and_reset_shared_encoder_slots() -> Result<()> {
+        // Two workgroup arrays (16 KiB + 16 KiB = 32 KiB) followed in the same shared compute
+        // encoder by a single 24 KiB workgroup array: slot 1 must be cleared to 0 so Metal does
+        // not sum 24 KiB + 16 KiB > 32 KiB on the second dispatch.
+        const TWO_SLOTS_16K_EACH: EffectShader = EffectShader {
+            label: "two_workgroup_slots",
+            source: "
+                @group(0) @binding(0) var out: texture_storage_2d<rgba8unorm, write>;
+                var<workgroup> first: array<vec4<f32>, 1024>;
+                var<workgroup> second: array<vec4<f32>, 1024>;
+
+                @compute @workgroup_size(8, 8)
+                fn fill(
+                    @builtin(global_invocation_id) id: vec3<u32>,
+                    @builtin(local_invocation_index) li: u32,
+                ) {
+                    first[li] = vec4<f32>(0.0, 1.0, 0.0, 0.0);
+                    second[li] = vec4<f32>(0.0, 0.0, 1.0, 1.0);
+                    workgroupBarrier();
+                    let color = first[(li + 1u) % 64u] + second[(li + 7u) % 64u];
+                    textureStore(out, vec2<i32>(id.xy), color);
+                }
+            ",
+            half_source: None,
+        };
+        const ONE_SLOT_24K: EffectShader = EffectShader {
+            label: "one_workgroup_slot_24k",
+            source: "
+                @group(0) @binding(0) var src: texture_2d<f32>;
+                @group(0) @binding(1) var out: texture_storage_2d<rgba8unorm, write>;
+                var<workgroup> scratch: array<vec4<f32>, 1536>;
+
+                @compute @workgroup_size(8, 8)
+                fn copy(
+                    @builtin(global_invocation_id) id: vec3<u32>,
+                    @builtin(local_invocation_index) li: u32,
+                ) {
+                    scratch[li] = textureLoad(src, vec2<i32>(id.xy), 0);
+                    workgroupBarrier();
+                    textureStore(out, vec2<i32>(id.xy), scratch[li]);
+                }
+            ",
+            half_source: None,
+        };
+
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let bounds = Bounds {
+            origin: gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: gpui::size(ScaledPixels(64.), ScaledPixels(64.)),
+        };
+        let effect = BackdropEffect {
+            bounds,
+            textures: vec![
+                EffectTexture {
+                    size: SIZE,
+                    format: EffectFormat::Rgba8Unorm,
+                    mip_levels: 1,
+                },
+                EffectTexture {
+                    size: SIZE,
+                    format: EffectFormat::Rgba8Unorm,
+                    mip_levels: 1,
+                },
+            ],
+            steps: vec![
+                EffectStep::Compute {
+                    shader: TWO_SLOTS_16K_EACH,
+                    entry: "fill",
+                    bindings: vec![EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 0, mip: 0 },
+                    workgroups: [8, 8],
+                },
+                EffectStep::Compute {
+                    shader: ONE_SLOT_24K,
+                    entry: "copy",
+                    bindings: vec![EffectBinding::Texture(0), EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 1, mip: 0 },
+                    workgroups: [8, 8],
+                },
+                EffectStep::Draw {
+                    shader: SAMPLE_TEXTURE,
+                    vertex: "vertex",
+                    fragment: "fragment",
+                    bindings: vec![EffectBinding::Texture(1)],
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..4,
+                    area: Some(bounds),
+                },
+            ],
+        };
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&effect, &frame, commands)
+        })?;
+        // RGBA (0, 1, 1, 1) -> BGRA [255, 255, 0, 255].
+        assert_eq!(bgra(&pixels, 20, 20), [255, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn compute_steps_reject_excessive_workgroup_memory_and_limits() -> Result<()> {
+        const TOO_MUCH_WORKGROUP_MEMORY: EffectShader = EffectShader {
+            label: "too_much_workgroup_memory",
+            source: "
+                @group(0) @binding(0) var out: texture_storage_2d<rgba8unorm, write>;
+                var<workgroup> big: array<vec4<f32>, 4096>;
+
+                @compute @workgroup_size(8, 8)
+                fn fill(
+                    @builtin(global_invocation_id) id: vec3<u32>,
+                    @builtin(local_invocation_index) li: u32,
+                ) {
+                    big[li] = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+                    workgroupBarrier();
+                    textureStore(out, vec2<i32>(id.xy), big[li]);
+                }
+            ",
+            half_source: None,
+        };
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let effect = BackdropEffect {
+            bounds: Bounds {
+                origin: gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+                size: gpui::size(ScaledPixels(64.), ScaledPixels(64.)),
+            },
+            textures: vec![EffectTexture {
+                size: SIZE,
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            }],
+            steps: vec![EffectStep::Compute {
+                shader: TOO_MUCH_WORKGROUP_MEMORY,
+                entry: "fill",
+                bindings: vec![EffectBinding::Target],
+                target: EffectTarget::Texture { index: 0, mip: 0 },
+                workgroups: [1, 1],
+            }],
+        };
+        let commands = renderer
+            .command_queue
+            .commandBuffer()
+            .context("command buffer")?;
+        let error = encoder
+            .encode(&effect, &frame, &commands)
+            .expect_err("workgroup memory exceeding device limit must fail");
+        assert!(error.to_string().contains("workgroup memory"), "{error:#}");
+
+        // Directly verify threadgroup dimension, slot count, and memory overflow guards.
+        let stage = encoder
+            .effects
+            .compute_pipeline(&renderer.device, &FILL_TEXTURE, "fill")?;
+        let max_tg = renderer.device.maxThreadsPerThreadgroup();
+        assert!(validate_compute_stage(&renderer.device, &stage.pipeline, [0, 1, 1], &[]).is_err());
+        assert!(
+            validate_compute_stage(
+                &renderer.device,
+                &stage.pipeline,
+                [max_tg.width as u32 + 1, 1, 1],
+                &[],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_compute_stage(
+                &renderer.device,
+                &stage.pipeline,
+                [1, 1, max_tg.depth as u32 + 1],
+                &[],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_compute_stage(
+                &renderer.device,
+                &stage.pipeline,
+                [8, 8, 1],
+                &[16; MAX_BINDINGS + 1],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_compute_stage(
+                &renderer.device,
+                &stage.pipeline,
+                [8, 8, 1],
+                &[usize::MAX, 16],
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn memoryless_frame_is_rejected() -> Result<()> {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        let memoryless = new_texture(
+            &renderer.device,
+            [64, 64],
+            1,
+            MTLPixelFormat::BGRA8Unorm,
+            MTLTextureUsage::RenderTarget,
+            MTLStorageMode::Memoryless,
+        )?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let effect = test_effects::image_over(test_effects::green_image(), AREA, SIZE);
+        let commands = renderer
+            .command_queue
+            .commandBuffer()
+            .context("command buffer")?;
+        let error = encoder
+            .encode(&effect, &memoryless, &commands)
+            .expect_err("memoryless frame must be rejected before encoding");
+        assert!(error.to_string().contains("memoryless"), "{error:#}");
+
+        let job = Job {
+            effect: &effect,
+            clip: ContentMask {
+                bounds: effect.bounds,
+            },
+        };
+        encoder
+            .effects
+            .run(&renderer.device, &commands, &memoryless, &[job])?;
+        Ok(())
+    }
+
+    #[test]
+    fn shader_cache_distinguishes_half_source_and_prefix_slices() -> Result<()> {
+        const RED_AND_EXTRA_WGSL: &str = "
+            @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                let c = vec2<f32>(f32(i & 1u), f32(i >> 1u));
+                return vec4<f32>(c * 2.0 - 1.0, 0.0, 1.0);
+            }
+            @fragment fn fragment() -> @location(0) vec4<f32> {
+                return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+            }
+            @fragment fn green_fragment() -> @location(0) vec4<f32> {
+                return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+            }
+        ";
+        const BLUE_WGSL: &str = "
+            @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                let c = vec2<f32>(f32(i & 1u), f32(i >> 1u));
+                return vec4<f32>(c * 2.0 - 1.0, 0.0, 1.0);
+            }
+            @fragment fn fragment() -> @location(0) vec4<f32> {
+                return vec4<f32>(0.0, 0.0, 1.0, 1.0);
+            }
+        ";
+        // Prefix slice shares the exact `as_ptr()` with `RED_AND_EXTRA_WGSL` but omits `green_fragment`.
+        let prefix_end = RED_AND_EXTRA_WGSL
+            .find("@fragment fn green_fragment")
+            .context("prefix split")?;
+        let prefix_source = &RED_AND_EXTRA_WGSL[..prefix_end];
+        assert_eq!(prefix_source.as_ptr(), RED_AND_EXTRA_WGSL.as_ptr());
+
+        let shader_red = EffectShader {
+            label: "shared_red",
+            source: prefix_source,
+            half_source: None,
+        };
+        let shader_blue = EffectShader {
+            label: "shared_blue",
+            source: prefix_source,
+            half_source: Some(BLUE_WGSL),
+        };
+        let shader_green = EffectShader {
+            label: "shared_green",
+            source: RED_AND_EXTRA_WGSL,
+            half_source: None,
+        };
+
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let mk_effect = |shader: EffectShader, fragment: &'static str| BackdropEffect {
+            bounds: Bounds {
+                origin: gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+                size: gpui::size(ScaledPixels(64.), ScaledPixels(64.)),
+            },
+            textures: Vec::new(),
+            steps: vec![EffectStep::Draw {
+                shader,
+                vertex: "vertex",
+                fragment,
+                bindings: Vec::new(),
+                target: EffectTarget::Frame,
+                blend: EffectBlend::Replace,
+                vertices: 0..4,
+                area: Some(Bounds {
+                    origin: gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size: gpui::size(ScaledPixels(64.), ScaledPixels(64.)),
+                }),
+            }],
+        };
+
+        // Compile red first, then blue (same `source`, different `half_source`), then green
+        // (same `as_ptr()`, longer slice with `green_fragment`).
+        let blue_pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&mk_effect(shader_red, "fragment"), &frame, commands)?;
+            encoder.encode(&mk_effect(shader_blue, "fragment"), &frame, commands)
+        })?;
+        assert_eq!(bgra(&blue_pixels, 10, 10), [255, 0, 0, 255]);
+
+        let green_pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&mk_effect(shader_green, "green_fragment"), &frame, commands)
+        })?;
+        assert_eq!(bgra(&green_pixels, 10, 10), [0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn non_finite_bounds_and_clips_do_not_draw_unclipped_or_read_stale_snapshot() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let plain = draw(&mut renderer, &mut background(), &frame, |_| Ok(()))?;
+
+        // `NaN` effect bounds in `EffectRenderer::encode` must leave the frame untouched.
+        let mut nan_bounds_effect = test_effects::inversion(AREA, SIZE);
+        nan_bounds_effect.bounds.origin.x = ScaledPixels(f32::NAN);
+        let after_nan_bounds = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&nan_bounds_effect, &frame, commands)
+        })?;
+        assert_eq!(after_nan_bounds, plain);
+
+        // `NaN` clip in a scene must not drop clipping and draw unclipped.
+        let mut scene_nan_clip = background();
+        scene_nan_clip.insert_primitive(gpui::PaintCustom::backdrop_effect(
+            Rc::new(test_effects::inversion(AREA, SIZE)),
+            ContentMask {
+                bounds: Bounds {
+                    origin: gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size: gpui::size(ScaledPixels(f32::NAN), ScaledPixels(64.)),
+                },
+            },
+        ));
+        let after_nan_clip = draw(&mut renderer, &mut scene_nan_clip, &frame, |_| Ok(()))?;
+        assert_eq!(after_nan_clip, plain);
+
+        // `NaN` effect bounds paired with a finite clip in a scene must not read an uncopied snapshot.
+        let mut scene_nan_effect = background();
+        scene_nan_effect.insert_primitive(gpui::PaintCustom::backdrop_effect(
+            Rc::new(nan_bounds_effect),
+            ContentMask {
+                bounds: Bounds {
+                    origin: gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size: gpui::size(ScaledPixels(64.), ScaledPixels(64.)),
+                },
+            },
+        ));
+        let after_scene_nan = draw(&mut renderer, &mut scene_nan_effect, &frame, |_| Ok(()))?;
+        assert_eq!(after_scene_nan, plain);
+
+        // `NaN` step area in an offscreen draw must leave the kept target untouched.
+        let kept = test_effects::kept_image(SIZE);
+        let mut nan_kept_draw = test_effects::keep(kept.clone());
+        if let Some(EffectStep::Draw { area, .. }) = nan_kept_draw.steps.first_mut() {
+            *area = Some(Bounds {
+                origin: gpui::point(ScaledPixels(f32::NAN), ScaledPixels(0.)),
+                size: gpui::size(ScaledPixels(64.), ScaledPixels(64.)),
+            });
+        }
+        let kept_pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&test_effects::keep(kept.clone()), &frame, commands)?;
+            encoder.encode(&nan_kept_draw, &frame, commands)?;
+            encoder.encode(
+                &test_effects::image_over(kept, AREA, SIZE),
+                &frame,
+                commands,
+            )
+        })?;
+        assert_eq!(bgra(&kept_pixels, 12, 12), [255, 255, 0, 255]);
         Ok(())
     }
 }

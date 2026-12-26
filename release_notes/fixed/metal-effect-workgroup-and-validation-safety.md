@@ -1,0 +1,1 @@
+gpui_renderer_metal: Fixed backdrop effect compute shaders with `var<workgroup>` memory aborting Metal validation, rejected memoryless frame textures, included `half_source` and slice length in shader cache keys, and prevented non-finite effect bounds or clips from drawing unclipped or reading stale snapshots.
