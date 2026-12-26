@@ -52,6 +52,7 @@ impl WgpuRendererCore {
         target_view: &wgpu::TextureView,
         clear_color: wgpu::Color,
     ) -> Result<PresentRegions> {
+        self.keeps_depth = true;
         let extent = target.size();
         let size = Size {
             width: DevicePixels(extent.width as i32),
@@ -238,6 +239,10 @@ mod tests {
         size(DevicePixels(width), DevicePixels(height))
     }
 
+    fn renderer_for_reference() -> Result<WgpuHeadlessRenderer> {
+        WgpuHeadlessRenderer::new()
+    }
+
     fn renderer(width: u32, height: u32) -> Result<WgpuHeadlessRenderer> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         resize_surface(&mut renderer, width, height);
@@ -386,6 +391,33 @@ mod tests {
         assert!(
             partly_drawn > 200 && skipped > 100,
             "too few frames were drawn in part to compare: {partly_drawn}, {skipped}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn redrawing_changes_in_a_row_matches_redrawing_everything() -> Result<()> {
+        let mut renderer = renderer(128, 128)?;
+        let mut reference = renderer_for_reference()?;
+        let tile = insert_image(&renderer, 1, [40, 90, 200, 255])?;
+        let reference_tile = insert_image(&reference, 1, [40, 90, 200, 255])?;
+        let mut partly_drawn = 0;
+        for seed in 1..=5 {
+            let mut scenes = ChangingScene::new(seed, tile).with_effects();
+            let mut reference_scenes = ChangingScene::new(seed, reference_tile).with_effects();
+            for frame in 0..100 {
+                let scene = scenes.next_frame();
+                let kept = renderer.core.kept_frame.is_some();
+                let partial = redraw_changes(&mut renderer, &scene)?;
+                let full = reference
+                    .render_scene_to_image(&reference_scenes.next_frame(), device_size(128, 128))?;
+                assert!(partial == full, "frame {frame} of seed {seed} differs");
+                partly_drawn += usize::from(kept && renderer.core.kept_frame.is_some());
+            }
+        }
+        assert!(
+            partly_drawn > 200,
+            "too few frames were drawn in part: {partly_drawn}"
         );
         Ok(())
     }

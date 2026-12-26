@@ -94,6 +94,7 @@ fn scene_depth_format(scene: &Scene, depth_scale: f32) -> wgpu::TextureFormat {
 struct DepthTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    persistent: bool,
 }
 
 #[repr(C)]
@@ -138,6 +139,7 @@ impl PipelineMask {
     const SUBPIXEL_SPRITES: Self = Self(1 << 8);
     const POLY_SPRITES: Self = Self(1 << 9);
     const OPAQUE_GRADIENTS: Self = Self(1 << 10);
+    const DEPTH_RESET: Self = Self(1 << 11);
 
     const MAIN_SHADERS: Self = Self(
         Self::QUADS.0
@@ -151,7 +153,12 @@ impl PipelineMask {
     );
     const CLEAR_SHADERS: Self = Self(Self::CLEAR_OPAQUE.0 | Self::CLEAR_TRANSPARENT.0);
     #[cfg(not(target_family = "wasm"))]
-    const ALL: Self = Self(Self::MAIN_SHADERS.0 | Self::CLEAR_SHADERS.0 | Self::SUBPIXEL_SPRITES.0);
+    const ALL: Self = Self(
+        Self::MAIN_SHADERS.0
+            | Self::CLEAR_SHADERS.0
+            | Self::DEPTH_RESET.0
+            | Self::SUBPIXEL_SPRITES.0,
+    );
 
     const fn is_empty(self) -> bool {
         self.0 == 0
@@ -242,6 +249,7 @@ struct WgpuPipelines {
     opaque_gradients: Option<wgpu::RenderPipeline>,
     clear_opaque: Option<wgpu::RenderPipeline>,
     clear_transparent: Option<wgpu::RenderPipeline>,
+    depth_reset: Option<wgpu::RenderPipeline>,
     shadows: Option<wgpu::RenderPipeline>,
     path_tiles: Option<wgpu::RenderPipeline>,
     underlines: Option<wgpu::RenderPipeline>,
@@ -405,6 +413,8 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
+    keeps_depth: bool,
+    depth_zero: bool,
     kept_frame: Option<KeptFrame>,
     damage: FrameDamage,
     /// Whether the last frame changed most of the window.
@@ -1028,6 +1038,7 @@ impl WgpuPipelines {
             opaque_gradients: None,
             clear_opaque: None,
             clear_transparent: None,
+            depth_reset: None,
             shadows: None,
             path_tiles: None,
             underlines: None,
@@ -1102,6 +1113,7 @@ impl WgpuPipelines {
     ) -> PipelineMask {
         let mut needed = PipelineMask::EMPTY;
         if has_scissor {
+            needed = needed.union(PipelineMask::DEPTH_RESET);
             needed = needed.union(if clear_color.a >= 1.0 {
                 PipelineMask::CLEAR_OPAQUE
             } else {
@@ -1518,6 +1530,83 @@ impl WgpuPipelines {
                 self.compiled = self.compiled.union(PipelineMask::CLEAR_TRANSPARENT);
                 compiled_count += 1;
             }
+        }
+
+        if wanted(PipelineMask::DEPTH_RESET) {
+            let keep = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
+            let reset_target = wgpu::ColorTargetState {
+                format: self.surface_format,
+                blend: Some(wgpu::BlendState {
+                    color: keep,
+                    alpha: keep,
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            };
+            self.depth_reset = Some(shared.get_or_create(
+                pipeline_key("depth_reset", &reset_target),
+                || {
+                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("gpui_depth_reset_shader"),
+                        source: wgpu::ShaderSource::Wgsl(
+                            "
+                            @vertex
+                            fn vs_reset(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4<f32> {
+                                let x = select(-1.0, 1.0, (vertex_index & 1u) != 0u);
+                                let y = select(-1.0, 1.0, (vertex_index & 2u) != 0u);
+                                return vec4<f32>(x, y, 0.0, 1.0);
+                            }
+
+                            @fragment
+                            fn fs_reset() -> @location(0) vec4<f32> {
+                                return vec4<f32>(0.0);
+                            }
+                            "
+                            .into(),
+                        ),
+                    });
+                    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("depth_reset_layout"),
+                        bind_group_layouts: &[],
+                        immediate_size: 0,
+                    });
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("depth_reset"),
+                        layout: Some(&layout),
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some("vs_reset"),
+                            buffers: &[],
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some("fs_reset"),
+                            targets: &[Some(reset_target.clone())],
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleStrip,
+                            ..Default::default()
+                        },
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: depth_format,
+                            depth_write_enabled: Some(true),
+                            depth_compare: Some(wgpu::CompareFunction::Always),
+                            stencil: wgpu::StencilState::default(),
+                            bias: wgpu::DepthBiasState::default(),
+                        }),
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    })
+                },
+            ));
+            self.compiled = self.compiled.union(PipelineMask::DEPTH_RESET);
+            compiled_count += 1;
         }
 
         compiled_count
@@ -2074,6 +2163,8 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
+            keeps_depth: false,
+            depth_zero: false,
             kept_frame: None,
             damage: FrameDamage::default(),
             mostly_changed: false,
@@ -2461,8 +2552,18 @@ impl WgpuRendererCore {
             } else {
                 wgpu::LoadOp::Clear(clear_color)
             };
-            let mut pass =
-                begin_scene_pass(encoder, frame_view, depth_view, size, color_load, queries);
+            let keeps_depth = self.keeps_depth && scissor.is_some();
+            let mut depth = if keeps_depth {
+                DepthUse::Keep {
+                    zeroed: self.depth_zero,
+                }
+            } else {
+                DepthUse::Discard
+            };
+            self.depth_zero = keeps_depth;
+            let mut pass = begin_scene_pass(
+                encoder, frame_view, depth_view, size, color_load, depth, queries,
+            );
             if let Some((x, y, w, h)) = scissor {
                 pass.set_scissor_rect(x, y, w, h);
             }
@@ -2694,7 +2795,9 @@ impl WgpuRendererCore {
                                 );
                                 continue;
                             }
+                            self.reset_depth(&mut pass, depth, scissor, size);
                             end_scene_pass(pass, queries);
+                            depth = depth.zeroed();
                             let start = painted;
                             let mut effects = Vec::with_capacity(run.len());
                             for custom in run {
@@ -2723,6 +2826,7 @@ impl WgpuRendererCore {
                                 depth_view,
                                 size,
                                 wgpu::LoadOp::Load,
+                                depth,
                                 queries,
                             );
                             if let Some((x, y, w, h)) = scissor {
@@ -2750,9 +2854,41 @@ impl WgpuRendererCore {
                     PrimitiveBatch::NativeViews(_) => {}
                 }
             }
+            self.reset_depth(&mut pass, depth, scissor, size);
             end_scene_pass(pass, queries);
         }
         Ok(())
+    }
+
+    /// Writes zero over the depth that a pass drew in `scissor`, so that the next pass finds the
+    /// depth buffer as a clear leaves it.
+    fn reset_depth(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        depth: DepthUse,
+        scissor: Option<Scissor>,
+        size: Size<DevicePixels>,
+    ) {
+        let (DepthUse::Keep { .. }, Some((x, y, w, h))) = (depth, scissor) else {
+            return;
+        };
+        let pipeline = self
+            .resources()
+            .pipelines
+            .depth_reset
+            .as_ref()
+            .expect("depth_reset pipeline compiled");
+        pass.set_pipeline(pipeline);
+        pass.set_viewport(
+            0.0,
+            0.0,
+            size.width.0 as f32,
+            size.height.0 as f32,
+            0.0,
+            1.0,
+        );
+        pass.set_scissor_rect(x, y, w, h);
+        pass.draw(0..4, 0..1);
     }
 
     /// Draws the opaque ones of `quads[range]`, front to back.
@@ -2850,14 +2986,17 @@ impl WgpuRendererCore {
     }
 
     fn ensure_depth_texture(&mut self, size: wgpu::Extent3d, format: wgpu::TextureFormat) {
+        let persistent = self.keeps_depth;
         if let Some(depth_texture) = &self.depth_texture
             && depth_texture.texture.size() == size
             && depth_texture.texture.format() == format
+            && depth_texture.persistent == persistent
         {
             return;
         }
         self.depth_texture = None;
-        let usage = if self.transient_attachments {
+        self.depth_zero = false;
+        let usage = if self.transient_attachments && !persistent {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
         } else {
             wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -2877,7 +3016,11 @@ impl WgpuRendererCore {
                 texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.depth_texture = Some(DepthTexture { texture, view });
+        self.depth_texture = Some(DepthTexture {
+            texture,
+            view,
+            persistent,
+        });
     }
 
     #[cfg(all(test, not(target_family = "wasm")))]
@@ -4409,13 +4552,49 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     }
 }
 
-/// Starts a render pass of the scene, with a cleared depth buffer.
+/// What a render pass of the scene does with the depth buffer.
+#[derive(Clone, Copy)]
+enum DepthUse {
+    /// Clears it, and throws it away afterwards.
+    Discard,
+    /// Keeps it, and expects it to be all zero already when `zeroed`.
+    Keep { zeroed: bool },
+}
+
+impl DepthUse {
+    fn zeroed(self) -> Self {
+        match self {
+            Self::Discard => Self::Discard,
+            Self::Keep { .. } => Self::Keep { zeroed: true },
+        }
+    }
+
+    fn ops(self) -> wgpu::Operations<f32> {
+        match self {
+            Self::Discard => wgpu::Operations {
+                load: wgpu::LoadOp::Clear(0.0),
+                store: wgpu::StoreOp::Discard,
+            },
+            Self::Keep { zeroed } => wgpu::Operations {
+                load: if zeroed {
+                    wgpu::LoadOp::Load
+                } else {
+                    wgpu::LoadOp::Clear(0.0)
+                },
+                store: wgpu::StoreOp::Store,
+            },
+        }
+    }
+}
+
+/// Starts a render pass of the scene, with a depth buffer that is all zero.
 fn begin_scene_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     frame_view: &wgpu::TextureView,
     depth_view: &wgpu::TextureView,
     size: Size<DevicePixels>,
     load: wgpu::LoadOp<wgpu::Color>,
+    depth: DepthUse,
     queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
 ) -> wgpu::RenderPass<'a> {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4434,10 +4613,7 @@ fn begin_scene_pass<'a>(
         })],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: depth_view,
-            depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(0.0),
-                store: wgpu::StoreOp::Discard,
-            }),
+            depth_ops: Some(depth.ops()),
             stencil_ops: None,
         }),
         ..Default::default()
@@ -6288,7 +6464,11 @@ mod tests {
             });
         assert!(renderer.check_gpu_errors().is_err());
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        renderer.core.depth_texture = Some(DepthTexture { texture, view });
+        renderer.core.depth_texture = Some(DepthTexture {
+            texture,
+            view,
+            persistent: false,
+        });
 
         assert!(renderer.render_scene_to_image(&scene, viewport).is_err());
         let image = renderer.render_scene_to_image(&scene, viewport)?;
@@ -7934,6 +8114,7 @@ fn fs_main() -> @location(0) vec4<f32> {
                     &depth_view,
                     size,
                     wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    DepthUse::Discard,
                     &mut queries,
                 );
                 pass.set_bind_group(0, &self.core.resources().globals_bind_group, &[]);
@@ -7965,6 +8146,7 @@ fn fs_main() -> @location(0) vec4<f32> {
                     &depth_view,
                     size,
                     wgpu::LoadOp::Clear(clear_color),
+                    DepthUse::Discard,
                     &mut queries,
                 );
                 pass.set_bind_group(0, &self.core.resources().globals_bind_group, &[]);
@@ -8453,7 +8635,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         );
         assert_eq!(
             renderer.core.pipeline_compilations,
-            compilations_before_damage + 1
+            compilations_before_damage + 2
         );
 
         // Transparent clear and non-dual-source subpixel fallback request the right pipelines.
@@ -8491,7 +8673,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         }
         assert_eq!(
             renderer.core.pipeline_compilations,
-            compilations_before_damage + 1
+            compilations_before_damage + 2
         );
 
         assert_eq!(
@@ -8501,7 +8683,9 @@ fn fs_main() -> @location(0) vec4<f32> {
                 true,
                 wgpu::Color::TRANSPARENT,
             ),
-            PipelineMask::MONO_SPRITES.union(PipelineMask::CLEAR_TRANSPARENT)
+            PipelineMask::MONO_SPRITES
+                .union(PipelineMask::CLEAR_TRANSPARENT)
+                .union(PipelineMask::DEPTH_RESET)
         );
         fallback_pipelines.ensure(
             &renderer.core.resources.device,
