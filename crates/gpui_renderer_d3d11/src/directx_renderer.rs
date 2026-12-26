@@ -1419,6 +1419,11 @@ impl D3D11Renderer {
         }
     }
 
+    /// Whether this window renderer currently holds its swap chain and render target buffers.
+    pub fn holds_window_buffers(&self) -> bool {
+        !self.window_buffers_released && self.resources.is_some()
+    }
+
     /// Resizes the render target, requesting device recovery if the resize fails.
     pub fn resize(&mut self, new_size: Size<DevicePixels>) {
         if let Err(error) = self.try_resize(new_size) {

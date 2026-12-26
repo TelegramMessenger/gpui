@@ -1,0 +1,1 @@
+gpui_platform_windows: Release window GPU buffers after 30 seconds when a window is hidden to the tray, cloaked on another virtual desktop, or behind a locked/off display, and restore them automatically when the window becomes visible again.

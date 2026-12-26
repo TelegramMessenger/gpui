@@ -141,6 +141,16 @@ impl GraphicsRenderer {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) fn holds_window_buffers(&self) -> bool {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref renderer) => renderer.holds_window_buffers(),
+            #[cfg(test)]
+            Self::Unrendered => false,
+        }
+    }
+
     pub(crate) fn resize(&mut self, _size: Size<DevicePixels>) {
         match *self {
             #[cfg(feature = "d3d11")]

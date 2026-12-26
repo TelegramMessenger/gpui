@@ -363,7 +363,7 @@ impl WindowsWindowInner {
     }
 
     fn keep_buffers_while(self: &Rc<Self>, shown: bool) {
-        // Another SIZE_MINIMIZED does not mean the window used its buffers again.
+        // Another hidden notification does not mean the window used its buffers again.
         if !shown && self.state.buffer_release.borrow().is_hidden() {
             return;
         }
@@ -372,8 +372,7 @@ impl WindowsWindowInner {
         let background = executor.background_executor();
         let release = async move {
             while let Some(window) = weak_window.upgrade() {
-                // SAFETY: This window owns its HWND until it handles WM_DESTROY.
-                if window.destroyed.get() || !unsafe { IsIconic(window.hwnd) }.as_bool() {
+                if window.destroyed.get() || window.visibility().is_visible() {
                     return;
                 }
                 if let Some(_draw) = window.resources.draw_coordinator.try_begin_draw()
@@ -2148,8 +2147,20 @@ impl WindowsWindowInner {
         handle: HWND,
         wparam: WPARAM,
     ) -> Option<isize> {
+        let showing = wparam.0 == 1;
+        // SAFETY: `handle` is this live window on its UI thread.
+        // Don't check `is_cloaked` here: DWM can still report a newly-shown window as cloaked
+        // until after `WM_SHOWWINDOW` finishes. If it truly stays cloaked (for example on another
+        // virtual desktop), `WM_GPUI_PRESENTABILITY_CHANGED` handles releasing its buffers.
+        let shown = showing
+            && self.resources.registry.display_shows_windows()
+            && !unsafe { IsIconic(handle) }.as_bool();
+        self.keep_buffers_while(shown);
         self.report_visibility();
-        if wparam.0 == 1 {
+        if showing {
+            if shown {
+                self.state.sync_geometry();
+            }
             self.state.renderer.borrow_mut().forget_presented_frame();
             self.draw_window(handle, false);
         }
@@ -2162,6 +2173,11 @@ impl WindowsWindowInner {
     fn handle_presentability_changed(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         if wparam.0 != self.resources.validation_number {
             return None;
+        }
+        let visible = self.visibility().is_visible();
+        self.keep_buffers_while(visible);
+        if visible {
+            self.state.sync_geometry();
         }
         self.state.renderer.borrow_mut().forget_presented_frame();
         self.report_visibility();
@@ -2358,6 +2374,12 @@ impl WindowsWindowInner {
                 self.request_vsync_frame();
             }
 
+            if self.visibility().is_visible() {
+                self.state
+                    .renderer
+                    .borrow_mut()
+                    .restore_window_buffers(self.state.client_size.get());
+            }
             let force_render = force_render || self.state.force_render_pending.take();
             if force_render {
                 // Re-enable drawing after a device loss recovery. The forced render

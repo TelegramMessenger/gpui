@@ -1727,10 +1727,29 @@ impl PlatformWindow for WindowsWindow {
 
     #[cfg(feature = "test-support")]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
-        self.state
-            .renderer
-            .borrow_mut()
-            .render_to_image(scene, self.state.background_appearance.get())
+        let mut renderer = self.state.renderer.borrow_mut();
+        let was_released = !renderer.holds_window_buffers();
+        if was_released {
+            let mut size = self.state.client_size.get();
+            if size.width.0 <= 0 || size.height.0 <= 0 {
+                let mut client = RECT::default();
+                // SAFETY: `self.inner.hwnd` is live and `client` is writable.
+                if unsafe { GetClientRect(self.inner.hwnd, &mut client) }.is_ok()
+                    && client.right > 0
+                    && client.bottom > 0
+                {
+                    size = gpui::size(DevicePixels(client.right), DevicePixels(client.bottom));
+                }
+            }
+            if size.width.0 > 0 && size.height.0 > 0 {
+                renderer.restore_window_buffers(size);
+            }
+        }
+        let image = renderer.render_to_image(scene, self.state.background_appearance.get());
+        if was_released && self.state.buffer_release.borrow().is_hidden() {
+            renderer.release_window_buffers().log_err();
+        }
+        image
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
@@ -3208,6 +3227,217 @@ pub(crate) mod tests {
                 ensure!(window.draw_if_changed(&scene) == Presented);
                 window.state.renderer.borrow_mut().mark_drawable();
                 shown(&scene).context("recovered device")
+            },
+        )?
+    }
+
+    #[cfg(all(feature = "d3d11", feature = "test-support"))]
+    #[test]
+    fn hidden_cloaked_and_locked_windows_release_and_restore_buffers() -> anyhow::Result<()> {
+        use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
+        use anyhow::ensure;
+        use gpui::{BufferRelease, PlatformWindow, Scene, WindowBounds};
+        use std::{mem::ManuallyDrop, rc::Rc, time::Duration};
+        use windows::Win32::{
+            Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
+            UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNA, SendMessageW, ShowWindow},
+        };
+
+        BufferRelease::set_delay(Duration::ZERO);
+        let _restore_delay = gpui_util::defer(|| BufferRelease::set_delay(Duration::from_secs(30)));
+
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).context("missing window")?;
+                inner.state.callbacks.request_frame.take();
+                inner.state.callbacks.resize.take();
+                let window = ManuallyDrop::new(super::WindowsWindow {
+                    inner: inner.clone(),
+                });
+
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.))).scale(1.);
+                let mut scene = Scene::default();
+                scene.insert_primitive(gpui::Quad {
+                    bounds,
+                    content_mask: gpui::ContentMask { bounds },
+                    background: gpui::red().into(),
+                    ..Default::default()
+                });
+                scene.finish();
+
+                // Normalize display/session state so the test is deterministic even if the
+                // host monitor is currently asleep or locked.
+                inner.resources.registry.set_display_on(true);
+                inner.resources.registry.set_session_locked(false);
+
+                // Show the window so it starts visible with live D3D11 buffers.
+                // SAFETY: The test owns this live HWND on its UI thread.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                }
+                ensure!(inner.state.renderer.borrow().holds_window_buffers());
+                ensure!(window.render_to_image(&scene).is_ok());
+
+                // 1. Hiding to tray (SW_HIDE -> WM_SHOWWINDOW(0)) releases GPU buffers,
+                //    `render_to_image` still captures the hidden window and gives the buffers
+                //    back afterwards, and showing again (SW_SHOWNA -> WM_SHOWWINDOW(1)) restores
+                //    them without WM_SIZE.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                ensure!(inner.state.buffer_release.borrow().is_hidden());
+                ensure!(
+                    !inner.state.renderer.borrow().holds_window_buffers(),
+                    "buffers were not released while hidden to tray"
+                );
+                let hidden_shot = window
+                    .render_to_image(&scene)
+                    .context("render_to_image failed while hidden to tray")?;
+                ensure!(hidden_shot.pixels()[0][2] > 200);
+                ensure!(
+                    !inner.state.renderer.borrow().holds_window_buffers(),
+                    "render_to_image left buffers allocated on a hidden window"
+                );
+
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                }
+                ensure!(
+                    !inner.state.buffer_release.borrow().is_hidden(),
+                    "step 1 (SW_SHOWNA): buffer_release stayed hidden"
+                );
+                ensure!(
+                    inner.state.renderer.borrow().holds_window_buffers(),
+                    "step 1 (SW_SHOWNA): buffers did not restore on SW_SHOW"
+                );
+                let restored = window
+                    .render_to_image(&scene)
+                    .context("buffers did not restore on SW_SHOW")?;
+                ensure!(restored.pixels()[0][2] > 200);
+
+                // 2. Session lock & display off (WM_GPUI_PRESENTABILITY_CHANGED) release buffers,
+                //    `render_to_image` still succeeds while locked and releases again, and unlock
+                //    restores them.
+                let send_presentability = || unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_GPUI_PRESENTABILITY_CHANGED,
+                        Some(super::WPARAM(inner.resources.validation_number)),
+                        None,
+                    );
+                };
+                inner.resources.registry.set_session_locked(true);
+                send_presentability();
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                ensure!(inner.state.buffer_release.borrow().is_hidden());
+                ensure!(
+                    !inner.state.renderer.borrow().holds_window_buffers(),
+                    "buffers were not released while session was locked"
+                );
+                let locked_shot = window
+                    .render_to_image(&scene)
+                    .context("render_to_image failed while session was locked")?;
+                ensure!(locked_shot.pixels()[0][2] > 200);
+                ensure!(
+                    !inner.state.renderer.borrow().holds_window_buffers(),
+                    "render_to_image left buffers allocated while session was locked"
+                );
+
+                inner.resources.registry.set_session_locked(false);
+                send_presentability();
+                ensure!(
+                    !inner.state.buffer_release.borrow().is_hidden(),
+                    "step 2 (session unlock): buffer_release stayed hidden"
+                );
+                ensure!(
+                    inner.state.renderer.borrow().holds_window_buffers(),
+                    "step 2 (session unlock): buffers did not restore on session unlock"
+                );
+                let unlocked = window
+                    .render_to_image(&scene)
+                    .context("buffers did not restore on session unlock")?;
+                ensure!(unlocked.pixels()[0][2] > 200);
+
+                // 3. Display off releases buffers, and display on restores them.
+                inner.resources.registry.set_display_on(false);
+                send_presentability();
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                ensure!(inner.state.buffer_release.borrow().is_hidden());
+                ensure!(
+                    !inner.state.renderer.borrow().holds_window_buffers(),
+                    "buffers were not released while display was off"
+                );
+
+                inner.resources.registry.set_display_on(true);
+                send_presentability();
+                ensure!(
+                    !inner.state.buffer_release.borrow().is_hidden(),
+                    "step 3 (display on): buffer_release stayed hidden"
+                );
+                ensure!(
+                    inner.state.renderer.borrow().holds_window_buffers(),
+                    "step 3 (display on): buffers did not restore on display on"
+                );
+                let lit = window
+                    .render_to_image(&scene)
+                    .context("buffers did not restore on display on")?;
+                ensure!(lit.pixels()[0][2] > 200);
+
+                // 4. Cloaking (virtual desktop switch) releases buffers, and uncloaking restores them.
+                let set_cloak = |cloak: bool| {
+                    let value = windows::core::BOOL::from(cloak);
+                    // SAFETY: The test owns this live HWND and `value` lives through the call.
+                    unsafe {
+                        DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_CLOAK,
+                            std::ptr::from_ref(&value).cast(),
+                            size_of_val(&value) as u32,
+                        )
+                    }
+                };
+                if set_cloak(true).is_ok() {
+                    let _uncloak = gpui_util::defer(|| {
+                        let _ = set_cloak(false);
+                    });
+                    send_presentability();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(30))
+                        .await;
+                    ensure!(inner.state.buffer_release.borrow().is_hidden());
+                    ensure!(
+                        !inner.state.renderer.borrow().holds_window_buffers(),
+                        "buffers were not released while cloaked"
+                    );
+
+                    drop(_uncloak);
+                    send_presentability();
+                    ensure!(
+                        !inner.state.buffer_release.borrow().is_hidden(),
+                        "step 4 (uncloak): buffer_release stayed hidden"
+                    );
+                    ensure!(
+                        inner.state.renderer.borrow().holds_window_buffers(),
+                        "step 4 (uncloak): buffers did not restore on uncloak"
+                    );
+                    let uncloaked = window
+                        .render_to_image(&scene)
+                        .context("buffers did not restore on uncloak")?;
+                    ensure!(uncloaked.pixels()[0][2] > 200);
+                }
+
+                Ok(())
             },
         )?
     }
