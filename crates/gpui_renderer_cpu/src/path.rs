@@ -111,12 +111,18 @@ impl Paths {
             if area.is_empty() {
                 continue;
             }
-            let curves = &path.curves()[tile.curve_start as usize..][..tile.curve_count as usize];
+            let start = tile.curve_start as usize;
+            let Some(curves) = start
+                .checked_add(tile.curve_count as usize)
+                .and_then(|end| path.curves().get(start..end))
+            else {
+                continue;
+            };
             if curves.is_empty() {
                 for (y, row) in canvas.rows(area) {
                     fill.fill(row, area.left, y);
                 }
-            } else {
+            } else if tile.reference.x.is_finite() && tile.reference.y.is_finite() {
                 self.cross(tile, curves, area);
                 self.fill(tile.backdrop as f32, is_even_odd, &mut fill, canvas, area);
             }
@@ -134,6 +140,9 @@ impl Paths {
         self.up_first_steps_zero = true;
 
         for curve in curves {
+            if !curve_is_finite(curve) {
+                continue;
+            }
             // The backdrop is the winding of the curves that the tile doesn't list, for a ray from
             // the reference corner. Chains of such curves begin and end where a listed curve
             // does, so the endpoints between the corner and a pixel tell the difference.
@@ -175,6 +184,9 @@ impl Paths {
         sign: f32,
         area: DamageRegion,
     ) {
+        if !crossing.is_finite() {
+            return;
+        }
         let column = crossing.floor() as i32;
         if column < area.left {
             self.left.steps[row_offset] += sign;
@@ -267,6 +279,9 @@ impl Paths {
         area: DamageRegion,
         width: usize,
     ) {
+        if !crossing.is_finite() {
+            return;
+        }
         let row = crossing.floor() as i32;
         if row < area.top {
             self.up.steps[column] += step;
@@ -871,8 +886,21 @@ fn straight_root(b: f32, direction: f32) -> impl Fn(f32) -> f32 {
 }
 
 #[inline(always)]
+fn curve_is_finite(curve: &PathCurve) -> bool {
+    curve.p0.x.is_finite()
+        && curve.p0.y.is_finite()
+        && curve.p1.x.is_finite()
+        && curve.p1.y.is_finite()
+        && curve.a.x.is_finite()
+        && curve.a.y.is_finite()
+        && curve.b.x.is_finite()
+        && curve.b.y.is_finite()
+        && curve.sign.is_finite()
+}
+
+#[inline(always)]
 fn root(c: f32, denominator: f32) -> f32 {
-    if denominator == 0.0 {
+    if denominator == 0.0 || !denominator.is_finite() || !c.is_finite() {
         return 0.0;
     }
     (-2.0 * c / denominator).clamp(0.0, 1.0)
@@ -1106,6 +1134,9 @@ mod tests {
             out.left.reset(width * height, height);
             out.up.reset(width * height, width);
             for curve in curves {
+                if !curve_is_finite(curve) {
+                    continue;
+                }
                 for (endpoint, step) in [(curve.p0, curve.sign), (curve.p1, -curve.sign)] {
                     if endpoint.y <= tile.reference.y {
                         let column = first_center(endpoint.x).max(area.left);
@@ -1493,5 +1524,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn non_finite_curves_and_degenerate_roots_do_not_poison_steps() {
+        let mut paths = Paths::default();
+        let area = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 8,
+        };
+        let tile = PathTile {
+            paint: 0,
+            top_left: gpui::point(0.0, 0.0),
+            bottom_right: gpui::point(8.0, 8.0),
+            reference: gpui::point(0.0, 0.0),
+            curves_top_left: gpui::point(0.0, 0.0),
+            curves_bottom_right: gpui::point(8.0, 8.0),
+            curve_start: 0,
+            curve_count: 2,
+            backdrop: 0,
+        };
+        let bad_curves = [
+            PathCurve {
+                p0: gpui::point(f32::NAN, 1.0),
+                p1: gpui::point(4.0, 6.0),
+                a: gpui::point(0.0, 0.0),
+                b: gpui::point(1.0, 5.0),
+                sign: 1.0,
+                pad: 0,
+            },
+            PathCurve {
+                p0: gpui::point(1.0, f32::NEG_INFINITY),
+                p1: gpui::point(4.0, f32::INFINITY),
+                a: gpui::point(0.0, 0.0),
+                b: gpui::point(0.0, f32::INFINITY),
+                sign: 1.0,
+                pad: 0,
+            },
+        ];
+        paths.cross(&tile, &bad_curves, area);
+        assert!(paths.left.steps.iter().all(|v| v.is_finite()));
+        assert!(paths.up.steps.iter().all(|v| v.is_finite()));
+        assert_eq!(root(f32::NAN, 1.0), 0.0);
+        assert_eq!(root(1.0, f32::INFINITY), 0.0);
+        assert_eq!(root(1.0, 0.0), 0.0);
     }
 }

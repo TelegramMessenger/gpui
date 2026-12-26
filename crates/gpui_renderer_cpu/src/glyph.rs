@@ -15,7 +15,7 @@ use crate::{
     atlas::Tiles,
     blend::{self, Channels, Color},
     cache::Cache,
-    renderer::covered,
+    renderer::{countable, covered},
     sample::{BLOCK, Columns, Position, Scaler, Texel, Tile},
 };
 
@@ -70,7 +70,7 @@ impl Glyphs {
         let mut buffer = std::mem::take(&mut self.coverage);
         let mut scratch = std::mem::take(&mut self.row_scratch);
         for sprite in sprites {
-            if sprite.color.a <= 0.0 {
+            if !sprite.color.a.is_finite() || sprite.color.a <= 0.0 {
                 continue;
             }
             let transformed = transformed_bounds(&sprite.transformation, sprite.bounds);
@@ -131,7 +131,7 @@ impl Glyphs {
         let mut buffer = std::mem::take(&mut self.subpixel_coverage);
         let mut scratch = std::mem::take(&mut self.subpixel_row_scratch);
         for sprite in sprites {
-            if sprite.color.a <= 0.0 {
+            if !sprite.color.a.is_finite() || sprite.color.a <= 0.0 {
                 continue;
             }
             let transformed = transformed_bounds(&sprite.transformation, sprite.bounds);
@@ -431,7 +431,7 @@ fn place_aligned<'a, T: Texel>(
     }
     let origin = transformed.origin.map(|position| position.as_f32());
     let size = transformed.size.map(|length| length.as_f32());
-    let is_whole = |position: f32| position as i32 as f32 == position;
+    let is_whole = |position: f32| position.is_finite() && position as i32 as f32 == position;
     if !is_whole(origin.x)
         || !is_whole(origin.y)
         || size.width != tile.width as f32
@@ -439,9 +439,16 @@ fn place_aligned<'a, T: Texel>(
     {
         return None;
     }
-    let columns = (area.left - origin.x as i32) as usize..(area.right - origin.x as i32) as usize;
-    let rows = (area.top - origin.y as i32) as usize..(area.bottom - origin.y as i32) as usize;
-    Some(tile.part(columns, rows, buffer))
+    let origin_x = origin.x as i32;
+    let origin_y = origin.y as i32;
+    let col_start = usize::try_from(area.left.checked_sub(origin_x)?).ok()?;
+    let col_end = usize::try_from(area.right.checked_sub(origin_x)?).ok()?;
+    let row_start = usize::try_from(area.top.checked_sub(origin_y)?).ok()?;
+    let row_end = usize::try_from(area.bottom.checked_sub(origin_y)?).ok()?;
+    if col_end > tile.width || row_end > tile.height {
+        return None;
+    }
+    Some(tile.part(col_start..col_end, row_start..row_end, buffer))
 }
 
 fn place_area_with_scratch<'a, T: Texel>(
@@ -454,14 +461,33 @@ fn place_area_with_scratch<'a, T: Texel>(
     scratch: Option<&mut [Vec<T>; 2]>,
 ) -> Option<Tile<'a, T>> {
     let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
+    if !xx.is_finite() || !xy.is_finite() || !yx.is_finite() || !yy.is_finite() {
+        return None;
+    }
     if xy != 0.0 || yx != 0.0 {
         return rotate(tile, bounds, transformation, area, buffer);
     }
-    let origin = transformed.origin.map(|position| position.as_f32());
-    let size = transformed.size.map(|length| length.as_f32());
+    let finite_transformed = if transformed.size.width.as_f32().is_finite()
+        && transformed.size.height.as_f32().is_finite()
+    {
+        *transformed
+    } else {
+        countable(transformed)
+    };
+    let origin = finite_transformed.origin.map(|position| position.as_f32());
+    let size = finite_transformed.size.map(|length| length.as_f32());
+    if !origin.x.is_finite()
+        || !origin.y.is_finite()
+        || !size.width.is_finite()
+        || !size.height.is_finite()
+        || size.width <= 0.0
+        || size.height <= 0.0
+    {
+        return None;
+    }
     let columns = area.left..area.right;
     let rows = area.top..area.bottom;
-    let is_whole = |position: f32| position as i32 as f32 == position;
+    let is_whole = |position: f32| position.is_finite() && position as i32 as f32 == position;
     let shrinks_by = |factor: usize| {
         xx > 0.0
             && yy > 0.0
@@ -470,17 +496,25 @@ fn place_area_with_scratch<'a, T: Texel>(
             && size.width * factor as f32 == tile.width as f32
             && size.height * factor as f32 == tile.height as f32
     };
-    let from = |start: f32, range: &Range<i32>| {
-        (range.start - start as i32) as usize..(range.end - start as i32) as usize
+    let checked_from = |start: f32, range: &Range<i32>, limit: usize| -> Option<Range<usize>> {
+        let origin = start as i32;
+        let begin = usize::try_from(range.start.checked_sub(origin)?).ok()?;
+        let end = usize::try_from(range.end.checked_sub(origin)?).ok()?;
+        (end <= limit).then_some(begin..end)
     };
-    if shrinks_by(1) {
-        return Some(tile.part(from(origin.x, &columns), from(origin.y, &rows), buffer));
+    if shrinks_by(1)
+        && let Some(cols) = checked_from(origin.x, &columns, tile.width)
+        && let Some(rows) = checked_from(origin.y, &rows, tile.height)
+    {
+        return Some(tile.part(cols, rows, buffer));
     }
     // GPUI rasterizes icons at twice their size.
-    if shrinks_by(2) {
-        let (columns, rows) = (from(origin.x, &columns), from(origin.y, &rows));
-        return Some(Tile::build(buffer, columns.len(), rows.len(), |y, row| {
-            tile.halve_row(columns.clone(), rows.start + y, row);
+    if shrinks_by(2)
+        && let Some(cols) = checked_from(origin.x, &columns, tile.width / 2)
+        && let Some(rows) = checked_from(origin.y, &rows, tile.height / 2)
+    {
+        return Some(Tile::build(buffer, cols.len(), rows.len(), |y, row| {
+            tile.halve_row(cols.clone(), rows.start + y, row);
         }));
     }
     // A mirrored sprite starts at its right or bottom edge.
@@ -645,22 +679,39 @@ fn rotate<'a, T: Texel>(
     let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
     let [translate_x, translate_y] = transformation.translation;
     let determinant = xx * yy - xy * yx;
-    if determinant == 0.0 || !determinant.is_finite() {
+    if determinant == 0.0
+        || !determinant.is_finite()
+        || !translate_x.is_finite()
+        || !translate_y.is_finite()
+    {
         return None;
     }
     let [left, top] = [bounds.origin.x, bounds.origin.y].map(|position| position.as_f32());
     let [width, height] = [bounds.size.width, bounds.size.height].map(|length| length.as_f32());
-    let corners = [
+    if !left.is_finite()
+        || !top.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return None;
+    }
+    let mut corners = [[0i64; 2]; 4];
+    for (slot, (x, y)) in corners.iter_mut().zip([
         (left, top),
         (left + width, top),
         (left + width, top + height),
         (left, top + height),
-    ]
-    .map(|(x, y)| {
+    ]) {
+        let px = (xx * x + xy * y + translate_x) * 256.0;
+        let py = (yx * x + yy * y + translate_y) * 256.0;
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
         // Graphics hardware also rounds corners to 1/256 of a pixel.
-        [xx * x + xy * y + translate_x, yx * x + yy * y + translate_y]
-            .map(|position| (position * 256.0).round() as i64)
-    });
+        *slot = [px.round() as i64, py.round() as i64];
+    }
     let columns = (area.right - area.left) as usize;
     let rows = (area.bottom - area.top) as usize;
     Some(Tile::build(buffer, columns, rows, |row, texels| {
@@ -697,10 +748,13 @@ fn columns_inside(corners: &[[i64; 2]; 4], y: i32) -> Range<i32> {
             continue;
         }
         // The first pixel whose center isn't to the left of where the edge crosses the row.
-        let height = lower[1] - upper[1];
-        let crossing = upper[0] * height + (lower[0] - upper[0]) * (center - upper[1]);
+        // Use i128 so huge sprite coordinates never overflow when multiplying edge deltas.
+        let height = i128::from(lower[1]) - i128::from(upper[1]);
+        let crossing = i128::from(upper[0]) * height
+            + (i128::from(lower[0]) - i128::from(upper[0]))
+                * (i128::from(center) - i128::from(upper[1]));
         let column = -(128 * height - crossing).div_euclid(256 * height);
-        let column = column.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let column = column.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32;
         start = start.min(column);
         end = end.max(column);
     }
@@ -1335,5 +1389,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn huge_rotated_or_non_finite_glyphs_do_not_overflow_or_panic() {
+        let mut src_buf = Vec::new();
+        let tile = Tile::build(&mut src_buf, 4, 4, |_, row: &mut [u8]| row.fill(200));
+        let area = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 8,
+        };
+        let mut out_buf = Vec::new();
+
+        // Huge rotated coordinates previously overflowed i64 inside `columns_inside`.
+        let rot = TransformationMatrix {
+            rotation_scale: [[0.7, -0.7], [0.7, 0.7]],
+            translation: [0.0, 0.0],
+        };
+        let huge = Bounds::new(
+            point(ScaledPixels(-1e8), ScaledPixels(-1e8)),
+            size(ScaledPixels(2e8), ScaledPixels(2e8)),
+        );
+        let placed = place_area(tile, &huge, &huge, &rot, area, &mut out_buf);
+        assert!(placed.is_some());
+
+        // Extreme or non-finite origins/sizes/transforms must never underflow or panic.
+        let extreme_aligned = Bounds::new(
+            point(ScaledPixels(i32::MIN as f32), ScaledPixels(0.0)),
+            size(ScaledPixels(4.0), ScaledPixels(4.0)),
+        );
+        assert!(
+            place_aligned(
+                tile,
+                &extreme_aligned,
+                &TransformationMatrix::unit(),
+                area,
+                &mut out_buf,
+            )
+            .is_none()
+        );
+        for bad in [
+            Bounds::new(
+                point(ScaledPixels(f32::NAN), ScaledPixels(0.0)),
+                size(ScaledPixels(4.0), ScaledPixels(4.0)),
+            ),
+            Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(f32::INFINITY), ScaledPixels(f32::INFINITY)),
+            ),
+            Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(0.0), ScaledPixels(4.0)),
+            ),
+        ] {
+            let _ = place_area(
+                tile,
+                &bad,
+                &bad,
+                &TransformationMatrix::unit(),
+                area,
+                &mut out_buf,
+            );
+            let _ = place_area(tile, &bad, &bad, &rot, area, &mut out_buf);
+        }
+        let non_finite_transform = TransformationMatrix {
+            rotation_scale: [[f32::INFINITY, 0.0], [0.0, 1.0]],
+            translation: [f32::NAN, 0.0],
+        };
+        let normal = Bounds::new(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(4.0), ScaledPixels(4.0)),
+        );
+        assert!(
+            place_area(
+                tile,
+                &normal,
+                &normal,
+                &non_finite_transform,
+                area,
+                &mut out_buf
+            )
+            .is_none()
+        );
     }
 }

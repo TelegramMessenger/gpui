@@ -1541,4 +1541,36 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn non_finite_wavy_underlines_and_nan_alpha_glyphs_do_not_panic() {
+        let mask = ContentMask {
+            bounds: square(0.0, 0.0, SIDE as f32),
+        };
+        for (height, wave_thickness, thickness, alpha) in [
+            (f32::INFINITY, 2.0, 2.0, 1.0),
+            (f32::NAN, 2.0, 2.0, 1.0),
+            (4.0, f32::INFINITY, 2.0, 1.0),
+            (4.0, f32::NAN, 2.0, 1.0),
+            (4.0, 0.0, 2.0, 1.0),
+            (4.0, 2.0, f32::NAN, 1.0),
+            (4.0, 2.0, 2.0, f32::NAN),
+        ] {
+            let mut color = gpui::red();
+            color.a = alpha;
+            let pixels = drawn([Primitive::from(gpui::Underline {
+                order: 0,
+                wave_thickness: ScaledPixels(wave_thickness),
+                bounds: Bounds::new(
+                    point(ScaledPixels(10.0), ScaledPixels(10.0)),
+                    size(ScaledPixels(40.0), ScaledPixels(height)),
+                ),
+                content_mask: mask,
+                color,
+                thickness: ScaledPixels(thickness),
+                wavy: true.into(),
+            })]);
+            assert!(pixels.iter().all(|&pixel| pixel == 0));
+        }
+    }
 }
