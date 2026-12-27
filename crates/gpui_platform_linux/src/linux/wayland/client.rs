@@ -1222,6 +1222,14 @@ impl WaylandClientStatePtr {
         }
     }
 
+    pub(super) fn schedule_callback_frame(&self, window: WaylandWindowStatePtr) {
+        let client = self.get_client();
+        let state = client.borrow();
+        state
+            .loop_handle
+            .insert_idle(move |_| window.callback_frame_due());
+    }
+
     pub(super) fn get_serial(&self, kind: SerialKind) -> Serial {
         self.0.upgrade().unwrap().borrow().serial_tracker.get(kind)
     }

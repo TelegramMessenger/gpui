@@ -1135,6 +1135,7 @@ enum FrameLoop {
     RescheduleRequested,
     PresentationFailed,
     AwaitingCallback,
+    CallbackFired(Option<Instant>),
     Scheduled,
     RetryScheduled,
     Parked,
@@ -1594,9 +1595,21 @@ impl WaylandWindowStatePtr {
     pub(crate) fn frame_callback_fired(&self, signal_at: Option<Instant>) {
         // Another wl_surface commit may have carried this callback while a retry
         // timer owned the render-loop wakeup.
-        self.state.borrow_mut().pending_frame_callback = None;
+        let mut state = self.state.borrow_mut();
+        state.pending_frame_callback = None;
         if self.frame_loop.get() == FrameLoop::AwaitingCallback {
+            self.frame_loop.set(FrameLoop::CallbackFired(signal_at));
+            state.resize_throttle = false;
+            state.client.schedule_callback_frame(self.clone());
+        }
+    }
+
+    pub(crate) fn callback_frame_due(&self) {
+        if let FrameLoop::CallbackFired(signal_at) = self.frame_loop.get() {
             self.frame(signal_at, FrameRequestSource::NativeCallback);
+            if let Some(backend) = self.state.borrow().surface.backend().upgrade() {
+                backend.flush().ok();
+            }
         }
     }
 

@@ -17,6 +17,7 @@ cfg_select! {
         mod auxiliary_executable;
         #[path = "../desktop/mod.rs"]
         mod desktop;
+        mod animation;
         mod bounds;
         mod runner;
         mod state;
