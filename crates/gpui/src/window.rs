@@ -4522,14 +4522,15 @@ impl Window {
     /// Sets the window's minimum content size in display pixels, like
     /// [`WindowOptions::window_min_size`], or removes the limit with `None`.
     ///
-    /// If the window is resizable and smaller than the new minimum while
-    /// neither maximized nor fullscreen, this requests a resize to meet it.
+    /// Requests a resize to meet the minimum if the window is resizable,
+    /// smaller than the minimum and neither tiled, maximized nor fullscreen.
     pub fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
         self.platform_window.set_min_size(size);
         if let Some(min_size) = size
             && self.is_resizable
             && !self.is_fullscreen()
             && !self.platform_window.is_maximized()
+            && !self.is_tiled()
         {
             let current = self.platform_window.content_size();
             let grown = current.max(&min_size);
@@ -4687,6 +4688,12 @@ impl Window {
     /// Returns whether the application or the window system draws the decorations.
     pub fn window_decorations(&self) -> Decorations {
         self.platform_window.window_decorations()
+    }
+
+    /// Whether the window manager reports any tiled edges, including when
+    /// the Wayland compositor draws the window frame.
+    pub fn is_tiled(&self) -> bool {
+        self.platform_window.is_tiled()
     }
 
     /// Returns whether this window is resizable.

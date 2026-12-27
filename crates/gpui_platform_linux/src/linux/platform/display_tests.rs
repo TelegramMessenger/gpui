@@ -2938,6 +2938,8 @@ mod decoration_negotiation {
         pending: bool,
         after: bool,
         acknowledgement: SurfaceAcknowledgement,
+        expected_size: gpui::Size<Pixels>,
+        resized: gpui::Size<Pixels>,
     }
 
     thread_local! {
@@ -2978,30 +2980,30 @@ mod decoration_negotiation {
             "decoration event paired with the acknowledged surface configure"
         );
         assert_eq!(result.after, expect_server, "mode after Sway's reply");
+        assert_eq!(
+            result.resized, result.expected_size,
+            "size after raising the minimum"
+        );
     }
 
     fn scenario(cx: &mut AsyncApp) -> futures::future::LocalBoxFuture<'_, ()> {
         Box::pin(async move {
-            let (platform, waits_for_decoration) = SCENARIO_INPUT.take().unwrap();
+            let (platform, floating) = SCENARIO_INPUT.take().unwrap();
             let timeout = cx.background_executor().timer(Duration::from_secs(10));
             futures::select! {
-                _ = observe_decoration(cx, platform, waits_for_decoration).fuse() => {},
+                _ = observe_decoration(cx, platform, floating).fuse() => {},
                 _ = timeout.fuse() => {},
             }
         })
     }
 
-    async fn observe_decoration(
-        cx: &mut AsyncApp,
-        platform: Rc<LinuxPlatform>,
-        waits_for_decoration: bool,
-    ) {
+    async fn observe_decoration(cx: &mut AsyncApp, platform: Rc<LinuxPlatform>, floating: bool) {
         let (surface, opened) = oneshot::channel();
         let window = cx
             .open_window(
                 WindowOptions {
                     app_id: Some(
-                        if waits_for_decoration {
+                        if floating {
                             "gpui-decoration-floating"
                         } else {
                             "gpui-decoration-tiled"
@@ -3049,14 +3051,18 @@ mod decoration_negotiation {
 
         let acknowledgement = loop {
             let acknowledgement = acknowledgements.next().await.expect("probe surface ack");
-            if !waits_for_decoration || acknowledgement.decoration.is_some() {
+            if !floating || acknowledgement.decoration.is_some() {
                 break acknowledgement;
             }
         };
         probe.sync().await.expect("Wayland sync after ack");
-        let after = window
+        let (after, expected_size) = window
             .update(cx, |_, window, _| {
-                matches!(window.window_decorations(), Decorations::Server)
+                let server = matches!(window.window_decorations(), Decorations::Server);
+                let configured = window.bounds().size;
+                let minimum = configured + gpui::size(px(32.), px(32.));
+                window.set_min_size(Some(minimum));
+                (server, if floating { minimum } else { configured })
             })
             .unwrap();
         println!(
@@ -3065,7 +3071,16 @@ mod decoration_negotiation {
             acknowledgement.serial
         );
         println!("After the compositor reply: server-side={after}");
+        probe
+            .sync()
+            .await
+            .expect("Wayland sync after setting the minimum");
+        let resized = window
+            .update(cx, |_, window, _| window.bounds().size)
+            .unwrap();
         OBSERVATION.set(Some(Observation {
+            expected_size,
+            resized,
             before,
             pending,
             after,

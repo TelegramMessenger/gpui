@@ -3057,6 +3057,10 @@ impl PlatformWindow for WaylandWindow {
         state.surface.commit();
     }
 
+    fn is_tiled(&self) -> bool {
+        self.borrow().tiling.is_tiled()
+    }
+
     fn window_decorations(&self) -> Decorations {
         let state = self.borrow();
         match state.decorations {

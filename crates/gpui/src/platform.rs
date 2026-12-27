@@ -1890,6 +1890,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
     }
+
+    /// Whether the window manager reports any tiled edges.
+    fn is_tiled(&self) -> bool {
+        match self.window_decorations() {
+            Decorations::Client { tiling } => tiling.is_tiled(),
+            Decorations::Server => false,
+        }
+    }
+
     fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
         self.callbacks().button_layout_changed.set(callback);
     }
