@@ -229,8 +229,10 @@ fn decode_layout_name(buffer: &[u16]) -> String {
     String::from_utf16_lossy(&buffer[..len])
 }
 
+/// Keeps the extended bit, which tells the arrow keys from the number pad. Without it `ToUnicode`
+/// reads Alt+Down as Alt and the digit 2, and Windows types `☻` when Alt is released.
 fn scan_code_from_lparam(lparam: LPARAM) -> u16 {
-    lparam.hiword() & 0x80FF
+    lparam.hiword() & 0x81FF
 }
 
 pub(crate) fn parse_normal_key(
@@ -606,8 +608,10 @@ mod tests {
             Foundation::LPARAM,
             UI::Input::KeyboardAndMouse::{
                 ActivateKeyboardLayout, KLF_NOTELLSHELL, LoadKeyboardLayoutW, MAPVK_VK_TO_VSC,
-                MapVirtualKeyW, VIRTUAL_KEY, VK_3, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4,
-                VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_PERIOD, VK_S,
+                MapVirtualKeyW, SetKeyboardState, ToUnicode, VIRTUAL_KEY, VK_3, VK_DELETE, VK_DOWN,
+                VK_END, VK_HOME, VK_INSERT, VK_LEFT, VK_LMENU, VK_MENU, VK_NEXT, VK_NUMPAD2,
+                VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
+                VK_OEM_PERIOD, VK_PRIOR, VK_RIGHT, VK_S, VK_UP,
             },
         },
         core::{PCWSTR, w},
@@ -848,9 +852,50 @@ mod tests {
         use windows::Win32::Foundation::LPARAM;
 
         assert_eq!(scan_code_from_lparam(LPARAM(0x001E_0001)), 0x001E);
-        assert_eq!(scan_code_from_lparam(LPARAM(0x611E_0001)), 0x001E);
+        assert_eq!(scan_code_from_lparam(LPARAM(0x611E_0001)), 0x011E);
         assert_eq!(scan_code_from_lparam(LPARAM(0x801E_0001)), 0x801E);
-        assert_eq!(scan_code_from_lparam(LPARAM(0xE11E_0001)), 0x801E);
+        assert_eq!(scan_code_from_lparam(LPARAM(0xE11E_0001)), 0x811E);
+    }
+
+    #[test]
+    fn only_the_number_pad_enters_alt_codes() {
+        /// What Windows types when Alt is released after a key with these `lParam` flags.
+        fn typed_with_alt(vkey: VIRTUAL_KEY, scan_code: isize) -> String {
+            let mut state = [0; 256];
+            state[VK_MENU.0 as usize] = 0x80;
+            state[VK_LMENU.0 as usize] = 0x80;
+            // SAFETY: The state has an entry for each virtual key and belongs to this thread.
+            unsafe { SetKeyboardState(&state) }.unwrap();
+            parse_normal_key(vkey, LPARAM((0x2000 | scan_code) << 16), Modifiers::alt());
+
+            let released = [0; 256];
+            // SAFETY: As above.
+            unsafe { SetKeyboardState(&released) }.unwrap();
+            let mut buffer = [0; 8];
+            // SAFETY: The state has 256 entries and the buffer is writable for its whole length.
+            let len =
+                unsafe { ToUnicode(VK_MENU.0.into(), 0x8038, Some(&released), &mut buffer, 0) };
+            String::from_utf16(&buffer[..len as usize]).unwrap()
+        }
+
+        activate_layout(w!("00000409"));
+        for (vkey, scan_code) in [
+            (VK_DOWN, 0x50),
+            (VK_UP, 0x48),
+            (VK_LEFT, 0x4B),
+            (VK_RIGHT, 0x4D),
+            (VK_HOME, 0x47),
+            (VK_END, 0x4F),
+            (VK_PRIOR, 0x49),
+            (VK_NEXT, 0x51),
+            (VK_INSERT, 0x52),
+            (VK_DELETE, 0x53),
+        ] {
+            assert_eq!(typed_with_alt(vkey, 0x100 | scan_code), "", "{vkey:?}");
+        }
+        assert_eq!(typed_with_alt(VK_NUMPAD2, 0x50), "☻");
+        // The same key of the number pad without Num Lock.
+        assert_eq!(typed_with_alt(VK_DOWN, 0x50), "☻");
     }
 
     #[test]
