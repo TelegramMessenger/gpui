@@ -1,24 +1,29 @@
 use std::{
     ffi::c_void,
     ptr::NonNull,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering},
+    },
     thread::{ThreadId, current},
     time::{Duration, Instant},
 };
 
 use anyhow::Context;
 use gpui_util::ResultExt;
+use parking_lot::Mutex;
 use windows::Win32::{
     Foundation::{FILETIME, HANDLE, HWND, LPARAM, WPARAM},
     Media::{timeBeginPeriod, timeEndPeriod},
     System::Threading::{
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CloseThreadpoolTimer, CloseThreadpoolWait,
-        CreateThreadpoolTimer, CreateThreadpoolWait, CreateWaitableTimerExW, GetCurrentThread,
-        PTP_CALLBACK_INSTANCE, PTP_TIMER, PTP_WAIT, SYNCHRONIZATION_SYNCHRONIZE, SetThreadPriority,
-        SetThreadpoolTimer, SetThreadpoolWait, SetWaitableTimer, THREAD_PRIORITY_TIME_CRITICAL,
-        TIMER_MODIFY_STATE, TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY,
-        TP_CALLBACK_PRIORITY_HIGH, TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL,
-        TrySubmitThreadpoolCallback,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CloseThreadpoolTimer,
+        CloseThreadpoolWait, CreateThreadpoolTimer, CreateThreadpoolWait, CreateWaitableTimerExW,
+        GetCurrentThread, PTP_CALLBACK_INSTANCE, PTP_TIMER, PTP_WAIT, SYNCHRONIZATION_SYNCHRONIZE,
+        SetThreadPriority, SetThreadpoolTimer, SetThreadpoolWait, SetWaitableTimer,
+        THREAD_PRIORITY_TIME_CRITICAL, TIMER_MODIFY_STATE, TP_CALLBACK_ENVIRON_V3,
+        TP_CALLBACK_PRIORITY, TP_CALLBACK_PRIORITY_HIGH, TP_CALLBACK_PRIORITY_LOW,
+        TP_CALLBACK_PRIORITY_NORMAL, TrySubmitThreadpoolCallback, WaitForThreadpoolTimerCallbacks,
+        WaitForThreadpoolWaitCallbacks,
     },
     UI::WindowsAndMessaging::PostMessageW,
 };
@@ -173,6 +178,245 @@ impl WindowsDispatcher {
             }
         }
     }
+
+    fn dispatch_on_threadpool_after_cancellable(
+        &self,
+        runnable: RunnableVariant,
+        duration: Duration,
+    ) -> Box<dyn FnOnce() + Send> {
+        // A saturated delay (>= 29,247 years) can never elapse; keep the runnable alive only
+        // while the timer exists instead of arming kernel handles forever.
+        let ticks = duration.as_nanos().div_ceil(100);
+        if ticks >= i64::MAX as u128 {
+            return Box::new(move || drop(runnable));
+        }
+        let due = -(ticks as i64);
+
+        let runnable = match CancellableHighResTimer::start(runnable, due) {
+            Ok(guard) => return Box::new(move || drop(guard)),
+            Err(runnable) => runnable,
+        };
+
+        match CancellableThreadpoolTimer::start(runnable, due) {
+            Ok(guard) => Box::new(move || drop(guard)),
+            Err(runnable) => Box::new(move || drop(runnable)),
+        }
+    }
+}
+
+const TIMER_STATE_ARMED: u8 = 0;
+const TIMER_STATE_FIRED: u8 = 1;
+const TIMER_STATE_CANCELLED: u8 = 2;
+
+/// Wraps an owned Win32 kernel handle so it can be cancelled and closed from any thread.
+struct SendHandle(Owned<HANDLE>);
+
+// SAFETY: Win32 waitable timer handles are process-wide kernel objects that may be cancelled and
+// closed from any thread.
+unsafe impl Send for SendHandle {}
+
+struct HighResTimerSlot {
+    runnable: Mutex<Option<RunnableVariant>>,
+    timer: Mutex<Option<SendHandle>>,
+    wait: AtomicIsize,
+    state: AtomicU8,
+    callback_entered: AtomicBool,
+}
+
+struct CancellableHighResTimer {
+    slot: Arc<HighResTimerSlot>,
+}
+
+impl CancellableHighResTimer {
+    fn start(runnable: RunnableVariant, due: i64) -> Result<Self, RunnableVariant> {
+        // SAFETY: The new handle has no other owner. `due` is only read during the call.
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                (TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE).0,
+            )
+            .map(|timer| Owned::new(timer))
+            .and_then(|timer| SetWaitableTimer(*timer, &due, 0, None, None, false).map(|_| timer))
+        };
+        let Ok(timer) = timer else {
+            return Err(runnable);
+        };
+
+        let handle = *timer;
+        let slot = Arc::new(HighResTimerSlot {
+            runnable: Mutex::new(Some(runnable)),
+            timer: Mutex::new(Some(SendHandle(timer))),
+            wait: AtomicIsize::new(0),
+            state: AtomicU8::new(TIMER_STATE_ARMED),
+            callback_entered: AtomicBool::new(false),
+        });
+        let context = Arc::into_raw(Arc::clone(&slot)).cast_mut().cast::<c_void>();
+
+        // SAFETY: `context` owns one strong `Arc<HighResTimerSlot>` reference that is reclaimed
+        // either by `run_cancellable_wait_callback` (which sets `callback_entered = true`) or by
+        // `CancellableHighResTimer::drop` after `WaitForThreadpoolWaitCallbacks` confirms no
+        // callback ran.
+        unsafe {
+            match CreateThreadpoolWait(Some(run_cancellable_wait_callback), Some(context), None) {
+                Ok(wait) => {
+                    slot.wait.store(wait.0, Ordering::Release);
+                    SetThreadpoolWait(wait, Some(handle), None);
+                    Ok(Self { slot })
+                }
+                Err(_) => {
+                    drop(Arc::from_raw(context.cast::<HighResTimerSlot>()));
+                    let runnable = slot
+                        .runnable
+                        .lock()
+                        .take()
+                        .expect("runnable missing after failed CreateThreadpoolWait");
+                    Err(runnable)
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CancellableHighResTimer {
+    fn drop(&mut self) {
+        if self
+            .slot
+            .state
+            .compare_exchange(
+                TIMER_STATE_ARMED,
+                TIMER_STATE_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+
+        // Release the runnable immediately before tearing down OS objects.
+        let runnable = self.slot.runnable.lock().take();
+        drop(runnable);
+
+        if let Some(timer) = self.slot.timer.lock().as_ref() {
+            // SAFETY: The handle is still open until after `WaitForThreadpoolWaitCallbacks`.
+            let _ = unsafe { CancelWaitableTimer(*timer.0) };
+        }
+
+        let wait = PTP_WAIT(self.slot.wait.load(Ordering::Acquire));
+        // SAFETY: Winning `TIMER_STATE_CANCELLED` guarantees `run_cancellable_wait_callback` will
+        // never close `wait` or invoke user code. Disassociating the handle and waiting with
+        // `fCancelPendingCallbacks = true` ensures any in-flight callback returns before `wait`
+        // and the waitable timer handle are closed (and cannot deadlock because the callback only
+        // invokes `run_runnable` when it wins `TIMER_STATE_FIRED`).
+        unsafe {
+            SetThreadpoolWait(wait, None, None);
+            WaitForThreadpoolWaitCallbacks(wait, true);
+            CloseThreadpoolWait(wait);
+        }
+
+        let timer = self.slot.timer.lock().take();
+        drop(timer);
+
+        if !self.slot.callback_entered.load(Ordering::Acquire) {
+            // SAFETY: No callback ran or will ever run, so the raw `Arc` reference created in
+            // `start` has not been reclaimed yet.
+            unsafe {
+                drop(Arc::from_raw(Arc::as_ptr(&self.slot)));
+            }
+        }
+    }
+}
+
+struct ThreadpoolTimerSlot {
+    runnable: Mutex<Option<RunnableVariant>>,
+    timer: AtomicIsize,
+    state: AtomicU8,
+    callback_entered: AtomicBool,
+}
+
+struct CancellableThreadpoolTimer {
+    slot: Arc<ThreadpoolTimerSlot>,
+}
+
+impl CancellableThreadpoolTimer {
+    fn start(runnable: RunnableVariant, due: i64) -> Result<Self, RunnableVariant> {
+        let slot = Arc::new(ThreadpoolTimerSlot {
+            runnable: Mutex::new(Some(runnable)),
+            timer: AtomicIsize::new(0),
+            state: AtomicU8::new(TIMER_STATE_ARMED),
+            callback_entered: AtomicBool::new(false),
+        });
+        let context = Arc::into_raw(Arc::clone(&slot)).cast_mut().cast::<c_void>();
+
+        // SAFETY: `context` owns one strong `Arc<ThreadpoolTimerSlot>` reference that is
+        // reclaimed either by `run_cancellable_timer_callback` or by
+        // `CancellableThreadpoolTimer::drop` after `WaitForThreadpoolTimerCallbacks`.
+        unsafe {
+            match CreateThreadpoolTimer(Some(run_cancellable_timer_callback), Some(context), None) {
+                Ok(timer) => {
+                    slot.timer.store(timer.0, Ordering::Release);
+                    let due = due as u64;
+                    let due_time = FILETIME {
+                        dwLowDateTime: due as u32,
+                        dwHighDateTime: (due >> 32) as u32,
+                    };
+                    SetThreadpoolTimer(timer, Some(&due_time), 0, None);
+                    Ok(Self { slot })
+                }
+                Err(_) => {
+                    drop(Arc::from_raw(context.cast::<ThreadpoolTimerSlot>()));
+                    let runnable = slot
+                        .runnable
+                        .lock()
+                        .take()
+                        .expect("runnable missing after failed CreateThreadpoolTimer");
+                    Err(runnable)
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CancellableThreadpoolTimer {
+    fn drop(&mut self) {
+        if self
+            .slot
+            .state
+            .compare_exchange(
+                TIMER_STATE_ARMED,
+                TIMER_STATE_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+
+        let runnable = self.slot.runnable.lock().take();
+        drop(runnable);
+
+        let timer = PTP_TIMER(self.slot.timer.load(Ordering::Acquire));
+        // SAFETY: Winning `TIMER_STATE_CANCELLED` guarantees `run_cancellable_timer_callback`
+        // will never close `timer` or invoke user code. Disarming the timer and waiting with
+        // `fCancelPendingCallbacks = true` guarantees no callback is running or pending before
+        // `CloseThreadpoolTimer` frees it.
+        unsafe {
+            SetThreadpoolTimer(timer, None, 0, None);
+            WaitForThreadpoolTimerCallbacks(timer, true);
+            CloseThreadpoolTimer(timer);
+        }
+
+        if !self.slot.callback_entered.load(Ordering::Acquire) {
+            // SAFETY: No callback ran or will ever run, so the raw `Arc` reference created in
+            // `start` has not been reclaimed yet.
+            unsafe {
+                drop(Arc::from_raw(Arc::as_ptr(&self.slot)));
+            }
+        }
+    }
 }
 
 /// A runnable waiting for a timer that doesn't depend on the system clock tick.
@@ -242,6 +486,14 @@ impl PlatformDispatcher for WindowsDispatcher {
         self.dispatch_on_threadpool_after(runnable, duration);
     }
 
+    fn dispatch_after_cancellable(
+        &self,
+        duration: Duration,
+        runnable: RunnableVariant,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        Some(self.dispatch_on_threadpool_after_cancellable(runnable, duration))
+    }
+
     fn spawn_dedicated_thread(
         &self,
         name: String,
@@ -309,6 +561,68 @@ unsafe extern "system" fn run_wait_callback(
     run_runnable(runnable);
 }
 
+unsafe extern "system" fn run_cancellable_wait_callback(
+    _instance: PTP_CALLBACK_INSTANCE,
+    context: *mut c_void,
+    wait: PTP_WAIT,
+    _wait_result: u32,
+) {
+    // SAFETY: `CancellableHighResTimer::start` handed one strong `Arc` reference to this callback.
+    let slot = unsafe { Arc::from_raw(context.cast::<HighResTimerSlot>()) };
+    slot.callback_entered.store(true, Ordering::Release);
+    if slot
+        .state
+        .compare_exchange(
+            TIMER_STATE_ARMED,
+            TIMER_STATE_FIRED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        let runnable = slot.runnable.lock().take();
+        let timer = slot.timer.lock().take();
+        // SAFETY: Winning `TIMER_STATE_FIRED` guarantees `CancellableHighResTimer::drop` will not
+        // touch `wait` or `timer`. Windows frees `wait` when this callback returns.
+        unsafe { CloseThreadpoolWait(wait) };
+        drop(timer);
+        drop(slot);
+        if let Some(runnable) = runnable {
+            run_runnable(runnable);
+        }
+    }
+}
+
+unsafe extern "system" fn run_cancellable_timer_callback(
+    _instance: PTP_CALLBACK_INSTANCE,
+    context: *mut c_void,
+    timer: PTP_TIMER,
+) {
+    // SAFETY: `CancellableThreadpoolTimer::start` handed one strong `Arc` reference to this
+    // callback.
+    let slot = unsafe { Arc::from_raw(context.cast::<ThreadpoolTimerSlot>()) };
+    slot.callback_entered.store(true, Ordering::Release);
+    if slot
+        .state
+        .compare_exchange(
+            TIMER_STATE_ARMED,
+            TIMER_STATE_FIRED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        let runnable = slot.runnable.lock().take();
+        // SAFETY: Winning `TIMER_STATE_FIRED` guarantees `CancellableThreadpoolTimer::drop` will
+        // not touch `timer`. Windows frees `timer` when this callback returns.
+        unsafe { CloseThreadpoolTimer(timer) };
+        drop(slot);
+        if let Some(runnable) = runnable {
+            run_runnable(runnable);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +645,312 @@ mod tests {
         ));
         // Tests running next to this one open handles too.
         assert!(open_handles() < before + 2000);
+    }
+
+    fn make_test_runnable(
+        on_run: Box<dyn FnOnce() + Send>,
+        on_drop: Box<dyn FnOnce() + Send>,
+    ) -> RunnableVariant {
+        struct OnDrop(Option<Box<dyn FnOnce() + Send>>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                if let Some(callback) = self.0.take() {
+                    callback();
+                }
+            }
+        }
+        let guard = OnDrop(Some(on_drop));
+        let (runnable, task) = gpui::scheduler::RunnableBuilder::new()
+            .metadata(gpui::RunnableMeta::new_with_callers_location())
+            .spawn(
+                move |_| async move {
+                    on_run();
+                    drop(guard);
+                },
+                |_| {},
+            );
+        task.detach();
+        runnable
+    }
+
+    #[test]
+    fn cancellable_timers_drop_runnables_close_handles_and_never_fire() {
+        use std::sync::atomic::AtomicUsize;
+
+        let open_handles = || {
+            let mut count = 0u32;
+            // SAFETY: The pseudo-handle is always valid and `count` outlives the call.
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }.unwrap();
+            count
+        };
+
+        let queue = ForegroundQueue::new(HWND::default(), 0);
+        let dispatcher = &queue.dispatcher;
+
+        // 1. Live timer fires cleanly and completes.
+        let (fired_tx, fired_rx) = std::sync::mpsc::channel();
+        let cancel_live = dispatcher
+            .dispatch_after_cancellable(
+                Duration::from_millis(15),
+                make_test_runnable(
+                    Box::new(move || {
+                        let _ = fired_tx.send(());
+                    }),
+                    Box::new(|| {}),
+                ),
+            )
+            .expect("WindowsDispatcher supports cancellable timers");
+        fired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("live Windows timer must fire");
+        cancel_live();
+
+        // 2. Canceled finite timers drop their runnables immediately and never fire.
+        let canceled_runs = Arc::new(AtomicUsize::new(0));
+        let canceled_drops = Arc::new(AtomicUsize::new(0));
+        let mut cancels = Vec::new();
+        for _ in 0..50 {
+            let runs = Arc::clone(&canceled_runs);
+            let drops = Arc::clone(&canceled_drops);
+            cancels.push(
+                dispatcher
+                    .dispatch_after_cancellable(
+                        Duration::from_millis(35),
+                        make_test_runnable(
+                            Box::new(move || {
+                                runs.fetch_add(1, Ordering::SeqCst);
+                            }),
+                            Box::new(move || {
+                                drops.fetch_add(1, Ordering::SeqCst);
+                            }),
+                        ),
+                    )
+                    .expect("cancel handle"),
+            );
+        }
+        for cancel in cancels {
+            cancel();
+        }
+        assert_eq!(
+            canceled_drops.load(Ordering::SeqCst),
+            50,
+            "canceled timers must drop their runnables immediately"
+        );
+        std::thread::sleep(Duration::from_millis(90));
+        assert_eq!(
+            canceled_runs.load(Ordering::SeqCst),
+            0,
+            "canceled Windows timers must never fire after cancellation"
+        );
+
+        // 3. Saturated delays avoid arming kernel timer handles and drop immediately on cancel.
+        let max_dropped = Arc::new(AtomicUsize::new(0));
+        let handles_before_saturated = open_handles();
+        let mut saturated_cancels = Vec::new();
+        for _ in 0..200 {
+            for saturated in [Duration::MAX, Duration::from_secs(1_000_000_000_000)] {
+                let drops = Arc::clone(&max_dropped);
+                saturated_cancels.push(
+                    dispatcher
+                        .dispatch_after_cancellable(
+                            saturated,
+                            make_test_runnable(
+                                Box::new(|| panic!("saturated timer must never fire")),
+                                Box::new(move || {
+                                    drops.fetch_add(1, Ordering::SeqCst);
+                                }),
+                            ),
+                        )
+                        .expect("cancel handle"),
+                );
+            }
+        }
+        assert!(
+            open_handles() < handles_before_saturated + 100,
+            "saturated timers must not allocate kernel waitable timer handles"
+        );
+        for cancel in saturated_cancels {
+            cancel();
+        }
+        assert_eq!(max_dropped.load(Ordering::SeqCst), 400);
+
+        // 4. High-res timer releases its slot Arc and kernel handles immediately on drop.
+        let guard = CancellableHighResTimer::start(
+            make_test_runnable(Box::new(|| {}), Box::new(|| {})),
+            -(60_i64 * 10_000_000),
+        )
+        .expect("high-resolution timer should start");
+        let weak_slot = Arc::downgrade(&guard.slot);
+        assert!(weak_slot.upgrade().is_some());
+        drop(guard);
+        assert!(
+            weak_slot.upgrade().is_none(),
+            "canceling high-resolution timer must release HighResTimerSlot immediately"
+        );
+
+        let executor = queue.executor().background_executor();
+        let handles_before_bulk = open_handles();
+        let bulk: Vec<_> = (0..1000)
+            .map(|_| executor.timer(Duration::from_secs(60)))
+            .collect();
+        drop(bulk);
+        assert!(
+            open_handles() < handles_before_bulk + 200,
+            "dropping armed timers must close their kernel handles immediately"
+        );
+
+        // 5. Stress race between timer expiration and cancellation: every runnable runs at most
+        // once and always drops cleanly.
+        let race_drops = Arc::new(AtomicUsize::new(0));
+        let mut race_runs = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let runs = Arc::new(AtomicUsize::new(0));
+            race_runs.push(Arc::clone(&runs));
+            let drops = Arc::clone(&race_drops);
+            let cancel = dispatcher
+                .dispatch_after_cancellable(
+                    Duration::from_millis(1),
+                    make_test_runnable(
+                        Box::new(move || {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                        }),
+                        Box::new(move || {
+                            drops.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    ),
+                )
+                .expect("cancel handle");
+            std::thread::sleep(Duration::from_micros(900));
+            cancel();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(race_drops.load(Ordering::SeqCst), 64);
+        assert!(
+            race_runs
+                .iter()
+                .all(|count| count.load(Ordering::SeqCst) <= 1),
+            "no timer runnable may run more than once"
+        );
+    }
+
+    #[test]
+    fn cancellable_threadpool_timer_fallback_drops_and_cancels_cleanly() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Live fallback timer fires.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard = CancellableThreadpoolTimer::start(
+            make_test_runnable(
+                Box::new(move || {
+                    let _ = tx.send(());
+                }),
+                Box::new(|| {}),
+            ),
+            -(15_i64 * 10_000),
+        )
+        .expect("threadpool timer should start");
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("live fallback timer must fire");
+        drop(guard);
+
+        // 2. Canceled fallback timers drop runnables immediately, free their slot, and never fire.
+        let runs = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        let mut weaks = Vec::new();
+        for _ in 0..50 {
+            let r = Arc::clone(&runs);
+            let d = Arc::clone(&drops);
+            let guard = CancellableThreadpoolTimer::start(
+                make_test_runnable(
+                    Box::new(move || {
+                        r.fetch_add(1, Ordering::SeqCst);
+                    }),
+                    Box::new(move || {
+                        d.fetch_add(1, Ordering::SeqCst);
+                    }),
+                ),
+                -(35_i64 * 10_000),
+            )
+            .expect("threadpool timer should start");
+            weaks.push(Arc::downgrade(&guard.slot));
+            guards.push(guard);
+        }
+        drop(guards);
+        assert_eq!(drops.load(Ordering::SeqCst), 50);
+        assert!(weaks.iter().all(|w| w.upgrade().is_none()));
+        std::thread::sleep(Duration::from_millis(90));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        // 3. Race stress on fallback timer.
+        let race_drops = Arc::new(AtomicUsize::new(0));
+        let mut race_runs = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let r = Arc::new(AtomicUsize::new(0));
+            race_runs.push(Arc::clone(&r));
+            let d = Arc::clone(&race_drops);
+            let guard = CancellableThreadpoolTimer::start(
+                make_test_runnable(
+                    Box::new(move || {
+                        r.fetch_add(1, Ordering::SeqCst);
+                    }),
+                    Box::new(move || {
+                        d.fetch_add(1, Ordering::SeqCst);
+                    }),
+                ),
+                -10_000,
+            )
+            .expect("threadpool timer should start");
+            std::thread::sleep(Duration::from_micros(900));
+            drop(guard);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(race_drops.load(Ordering::SeqCst), 64);
+        assert!(race_runs.iter().all(|c| c.load(Ordering::SeqCst) <= 1));
+    }
+
+    #[test]
+    fn self_canceling_from_inside_timer_callback_does_not_deadlock() {
+        // High-resolution timer: drop the guard synchronously inside its own firing runnable.
+        let holder: Arc<Mutex<Option<CancellableHighResTimer>>> = Arc::new(Mutex::new(None));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let holder_cb = Arc::clone(&holder);
+        let guard = CancellableHighResTimer::start(
+            make_test_runnable(
+                Box::new(move || {
+                    let g = holder_cb.lock().take();
+                    drop(g);
+                    let _ = done_tx.send(());
+                }),
+                Box::new(|| {}),
+            ),
+            -(10_i64 * 10_000),
+        )
+        .expect("high-res timer should start");
+        *holder.lock() = Some(guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("self-canceling high-res timer must not deadlock");
+
+        // Threadpool fallback timer: drop the guard synchronously inside its own firing runnable.
+        let tp_holder: Arc<Mutex<Option<CancellableThreadpoolTimer>>> = Arc::new(Mutex::new(None));
+        let (tp_done_tx, tp_done_rx) = std::sync::mpsc::channel();
+        let tp_holder_cb = Arc::clone(&tp_holder);
+        let tp_guard = CancellableThreadpoolTimer::start(
+            make_test_runnable(
+                Box::new(move || {
+                    let g = tp_holder_cb.lock().take();
+                    drop(g);
+                    let _ = tp_done_tx.send(());
+                }),
+                Box::new(|| {}),
+            ),
+            -(10_i64 * 10_000),
+        )
+        .expect("threadpool timer should start");
+        *tp_holder.lock() = Some(tp_guard);
+        tp_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("self-canceling threadpool timer must not deadlock");
     }
 }
