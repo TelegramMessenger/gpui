@@ -1,6 +1,7 @@
 mod effect;
 mod effect_shaders;
 mod shader_cache;
+mod shared_shaders;
 
 use std::{
     ops::Range,
@@ -80,7 +81,8 @@ use windows::{
 use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, is_software_adapter, max_texture_dimension};
-use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::directx_renderer::shader_resources::ShaderModule;
+pub(crate) use crate::directx_renderer::shared_shaders::SharedShaders;
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 
@@ -172,6 +174,7 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    shaders: Arc<SharedShaders>,
     device_context1: Option<ID3D11DeviceContext1>,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
@@ -247,6 +250,7 @@ impl DirectXRendererDevices {
             dxgi_factory,
             device,
             device_context,
+            shaders,
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -265,6 +269,7 @@ impl DirectXRendererDevices {
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
+            shaders: shaders.clone(),
             device_context1,
             dxgi_device,
             annotation,
@@ -441,7 +446,7 @@ impl D3D11Renderer {
             DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
+        let pipelines = DirectXRenderPipelines::new(&devices.device, &devices.shaders)
             .context("Creating DirectX render pipelines")?;
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
 
@@ -450,7 +455,11 @@ impl D3D11Renderer {
         Ok(Self {
             target,
             atlas,
-            effects: effect::Effects::new(&devices.device, waits_for_shaders),
+            effects: effect::Effects::new(
+                &devices.device,
+                devices.shaders.clone(),
+                waits_for_shaders,
+            ),
             holds_frame: false,
             devices: Some(devices),
             resources: Some(resources),
@@ -793,7 +802,7 @@ impl D3D11Renderer {
         };
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
+        let pipelines = DirectXRenderPipelines::new(&devices.device, &devices.shaders)
             .context("Creating DirectXRenderPipelines")?;
 
         let direct_composition = if let Some(resources) = &resources {
@@ -814,7 +823,8 @@ impl D3D11Renderer {
                 );
             }
         }
-        self.effects.recreate(&devices.device);
+        self.effects
+            .recreate(&devices.device, devices.shaders.clone());
         self.devices = Some(devices);
         self.resources = resources;
         self.globals = globals;
@@ -1928,10 +1938,11 @@ impl DirectXResources {
 }
 
 impl DirectXRenderPipelines {
-    fn new(device: &ID3D11Device) -> Result<Self> {
+    fn new(device: &ID3D11Device, shaders: &SharedShaders) -> Result<Self> {
         let alpha_blend = create_blend_state(device, BlendMode::Alpha)?;
         let shadow_pipeline = PipelineState::new(
             device,
+            shaders,
             "shadow_pipeline",
             ShaderModule::Shadow,
             4,
@@ -1939,6 +1950,7 @@ impl DirectXRenderPipelines {
         )?;
         let quad_pipeline = PipelineState::new(
             device,
+            shaders,
             "quad_pipeline",
             ShaderModule::Quad,
             64,
@@ -1946,6 +1958,7 @@ impl DirectXRenderPipelines {
         )?;
         let path_tile_pipeline = PipelineState::new(
             device,
+            shaders,
             "path_tile_pipeline",
             ShaderModule::PathTile,
             64,
@@ -1955,6 +1968,7 @@ impl DirectXRenderPipelines {
         let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
         let underline_pipeline = PipelineState::new(
             device,
+            shaders,
             "underline_pipeline",
             ShaderModule::Underline,
             4,
@@ -1962,6 +1976,7 @@ impl DirectXRenderPipelines {
         )?;
         let mono_sprites = PipelineState::new(
             device,
+            shaders,
             "monochrome_sprite_pipeline",
             ShaderModule::MonochromeSprite,
             512,
@@ -1969,6 +1984,7 @@ impl DirectXRenderPipelines {
         )?;
         let subpixel_sprites = PipelineState::new(
             device,
+            shaders,
             "subpixel_sprite_pipeline",
             ShaderModule::SubpixelSprite,
             512,
@@ -1976,12 +1992,13 @@ impl DirectXRenderPipelines {
         )?;
         let poly_sprites = PipelineState::new(
             device,
+            shaders,
             "polychrome_sprite_pipeline",
             ShaderModule::PolychromeSprite,
             16,
             alpha_blend,
         )?;
-        let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
+        let opaque_quad_pipeline = OpaqueQuadPipeline::new(device, shaders)?;
 
         Ok(Self {
             shadow_pipeline,
@@ -2208,15 +2225,13 @@ struct PipelineState<T> {
 impl<T> PipelineState<T> {
     fn new(
         device: &ID3D11Device,
+        shaders: &SharedShaders,
         label: &'static str,
         shader_module: ShaderModule,
         buffer_size: usize,
         blend_state: ID3D11BlendState,
     ) -> Result<Self> {
-        let vertex =
-            create_vertex_shader(device, shader_bytes(shader_module, ShaderStage::Vertex)?)?;
-        let fragment =
-            create_fragment_shader(device, shader_bytes(shader_module, ShaderStage::Fragment)?)?;
+        let (vertex, fragment) = shaders.scene(device, shader_module)?;
 
         Ok(PipelineState {
             vertex,
@@ -2297,23 +2312,10 @@ struct OpaqueQuadPipeline {
 }
 
 impl OpaqueQuadPipeline {
-    fn new(device: &ID3D11Device) -> Result<Self> {
-        let vertex = create_vertex_shader(
-            device,
-            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Vertex)?,
-        )?;
-        let fragment = create_fragment_shader(
-            device,
-            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Fragment)?,
-        )?;
-        let gradient_vertex = create_vertex_shader(
-            device,
-            shader_bytes(ShaderModule::OpaqueGradient, ShaderStage::Vertex)?,
-        )?;
-        let gradient_fragment = create_fragment_shader(
-            device,
-            shader_bytes(ShaderModule::OpaqueGradient, ShaderStage::Fragment)?,
-        )?;
+    fn new(device: &ID3D11Device, shaders: &SharedShaders) -> Result<Self> {
+        let (vertex, fragment) = shaders.scene(device, ShaderModule::OpaqueQuad)?;
+        let (gradient_vertex, gradient_fragment) =
+            shaders.scene(device, ShaderModule::OpaqueGradient)?;
         Ok(OpaqueQuadPipeline {
             vertex,
             fragment,
@@ -2837,7 +2839,7 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
 pub(crate) mod shader_resources {
     use anyhow::Result;
 
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
     pub(crate) enum ShaderModule {
         Quad,
         OpaqueQuad,

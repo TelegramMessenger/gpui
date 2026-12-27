@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use itertools::Itertools;
@@ -22,6 +24,8 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 
+use crate::directx_renderer::SharedShaders;
+
 #[cfg(test)]
 pub(crate) mod minimized_window_tests;
 
@@ -45,6 +49,7 @@ pub(crate) struct DirectXDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    pub(crate) shaders: Arc<SharedShaders>,
 }
 
 impl DirectXDevices {
@@ -72,6 +77,7 @@ impl DirectXDevices {
             dxgi_factory,
             device,
             device_context,
+            shaders: Arc::default(),
         })
     }
 }

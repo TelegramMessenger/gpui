@@ -70,6 +70,7 @@ fn a_minimized_warp_window_stays_bufferless_during_device_recovery() -> Result<(
             dxgi_factory,
             device,
             device_context: context.context("WARP device has no immediate context")?,
+            shaders: Arc::default(),
         })
     }
 
@@ -107,6 +108,7 @@ fn release_window_buffers_shrinks_grown_pipeline_buffers() -> Result<()> {
             dxgi_factory,
             device,
             device_context: context.context("WARP device has no immediate context")?,
+            shaders: Arc::default(),
         })
     }
 

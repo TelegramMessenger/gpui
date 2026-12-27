@@ -31,7 +31,7 @@ use windows::Win32::Graphics::{
 };
 
 use super::effect_shaders::{Bytecode, COMPILER, CONSTANTS_SLOT, Program};
-use super::{rect, update_buffer};
+use super::{SharedShaders, rect, update_buffer};
 
 /// How many frames a temporary texture or buffer survives without being used.
 const IDLE_FRAMES: u64 = 2;
@@ -63,9 +63,7 @@ pub(super) struct Effects {
     incomplete: bool,
     on_ready: Option<Arc<dyn Fn() + Send + Sync>>,
     reported: Vec<String>,
-    programs: HashMap<Program, Option<Shaders>>,
-    /// The generated shaders in `programs`.
-    generated: EffectPrograms,
+    shaders: Arc<SharedShaders>,
     fixed: Option<FixedState>,
     snapshot: Option<Rc<Texture>>,
     #[cfg(test)]
@@ -82,6 +80,14 @@ type Wanted = (EffectSource, EffectEntryPoints);
 enum Shaders {
     Draw(ID3D11VertexShader, ID3D11PixelShader),
     Compute(ID3D11ComputeShader),
+}
+
+/// The shaders of effects that one device created, or `None` for those that it can't.
+#[derive(Default)]
+pub(super) struct EffectShaders {
+    programs: HashMap<Program, Option<Shaders>>,
+    /// The generated shaders in `programs`.
+    generated: EffectPrograms,
 }
 
 /// State objects that are the same for every effect.
@@ -180,7 +186,11 @@ fn draws_in(placed: &PlacedEffect, size: [u32; 2], regions: &[DamageRegion]) -> 
 }
 
 impl Effects {
-    pub(super) fn new(device: &ID3D11Device, waits_for_shaders: bool) -> Self {
+    pub(super) fn new(
+        device: &ID3D11Device,
+        shaders: Arc<SharedShaders>,
+        waits_for_shaders: bool,
+    ) -> Self {
         Self {
             // SAFETY: the device is a live COM object.
             supported: unsafe { device.GetFeatureLevel() }.0 >= D3D_FEATURE_LEVEL_11_0.0,
@@ -193,8 +203,7 @@ impl Effects {
             incomplete: false,
             on_ready: None,
             reported: Vec::new(),
-            programs: HashMap::new(),
-            generated: EffectPrograms::default(),
+            shaders,
             fixed: None,
             snapshot: None,
             #[cfg(test)]
@@ -207,7 +216,7 @@ impl Effects {
 
     /// Lets go of everything that belongs to the device.
     pub(super) fn release(&mut self) {
-        self.programs.clear();
+        self.shaders = Arc::default();
         self.fixed = None;
         self.release_transient();
     }
@@ -222,11 +231,11 @@ impl Effects {
     }
 
     /// Starts over on a new device. Compiled shaders are kept, so nothing has to wait for them again.
-    pub(super) fn recreate(&mut self, device: &ID3D11Device) {
+    pub(super) fn recreate(&mut self, device: &ID3D11Device, shaders: Arc<SharedShaders>) {
         let bytes_limit = self.pool.bytes_limit;
         *self = Self {
             on_ready: self.on_ready.take(),
-            ..Self::new(device, self.waits_for_shaders)
+            ..Self::new(device, shaders, self.waits_for_shaders)
         };
         self.pool.bytes_limit = bytes_limit;
     }
@@ -273,9 +282,10 @@ impl Effects {
         }
         let (state, build) = COMPILER.build(&wanted);
         if state == EffectState::Ready {
+            let shaders = self.shaders.effects();
             for (source, entry_points) in &wanted {
                 let program = Program::new(source, *entry_points);
-                if matches!(self.programs.get(&program), Some(None)) {
+                if matches!(shaders.programs.get(&program), Some(None)) {
                     return failed(cant_run(source, *entry_points));
                 }
             }
@@ -425,9 +435,11 @@ impl Effects {
     /// Forgets the generated shaders that are gone.
     fn release_programs(&mut self) {
         COMPILER.release_programs();
-        let programs = &mut self.programs;
-        self.generated
-            .release(|source| programs.retain(|program, _| program.source != source));
+        let EffectShaders {
+            programs,
+            generated,
+        } = &mut *self.shaders.effects();
+        generated.release(|source| programs.retain(|program, _| program.source != source));
     }
 
     fn release_unused(&mut self, has_effects: bool) {
@@ -506,9 +518,10 @@ impl Effects {
     ) -> Result<Option<Shaders>> {
         let program = Program::new(source, entry_points);
         let is_fixed = matches!(source, EffectSource::Shader(_));
-        if let Some(shaders) = self.programs.get(&program) {
+        let known = self.shaders.effects().programs.get(&program).cloned();
+        if let Some(shaders) = known {
             return match shaders {
-                Some(shaders) => Ok(Some(shaders.clone())),
+                Some(shaders) => Ok(Some(shaders)),
                 None => {
                     self.has_broken_shader |= is_fixed;
                     anyhow::bail!(cant_run(source, entry_points))
@@ -528,9 +541,12 @@ impl Effects {
                 .with_context(|| format!("{}: {entry_points:?}", source.label())),
             Err(error) => Err(anyhow::anyhow!("{error}")),
         };
-        self.generated.watch(source);
-        self.programs
+        let mut shared = self.shaders.effects();
+        shared.generated.watch(source);
+        shared
+            .programs
             .insert(program, created.as_ref().ok().cloned());
+        drop(shared);
         match created {
             Ok(shaders) => Ok(Some(shaders)),
             Err(error) => {
@@ -2336,7 +2352,10 @@ mod tests {
         }));
 
         renderer.handle_device_lost(&DirectXDevices::new()?)?;
-        assert!(renderer.effects.programs.is_empty() && renderer.effects.images.is_empty());
+        assert!(
+            renderer.effects.shaders.effects().programs.is_empty()
+                && renderer.effects.images.is_empty()
+        );
         assert!(renderer.effects.on_ready.is_some());
         // The compiled shaders outlive the device, so this frame doesn't have to wait.
         renderer.effects.waits_for_shaders = false;
@@ -2551,6 +2570,58 @@ mod tests {
     }
 
     #[test]
+    fn windows_share_the_shaders_of_their_device() -> Result<()> {
+        let source = EffectSource::Program(test_effects::generated("color"));
+        let entry_points = EffectEntryPoints::Draw {
+            vertex: "vertex",
+            fragment: "fragment",
+        };
+        let shaders = |renderer: &mut D3D11Renderer| -> Result<_> {
+            let device = &renderer.devices.as_ref().context("no device")?.device;
+            let effect = renderer.effects.shaders(device, &source, entry_points)?;
+            let Some(Shaders::Draw(vertex, fragment)) = effect else {
+                anyhow::bail!("the effect has no shaders");
+            };
+            let pipelines = &renderer.pipelines;
+            Ok((
+                [&pipelines.quad_pipeline.vertex, &vertex].map(Clone::clone),
+                [
+                    &pipelines.quad_pipeline.fragment,
+                    &pipelines.opaque_quad_pipeline.fragment,
+                    &fragment,
+                ]
+                .map(Clone::clone),
+            ))
+        };
+        let font_params = crate::FontRenderingParams {
+            gamma_ratios: [0.0; 4],
+            grayscale_enhanced_contrast: 0.0,
+            subpixel_enhanced_contrast: 0.0,
+            is_bgr: false,
+        };
+        let devices = DirectXDevices::new()?;
+        let created = shaders(&mut D3D11Renderer::new_offscreen(&devices, font_params)?)?;
+        let mut renderers = [
+            D3D11Renderer::new_offscreen(&devices, font_params)?,
+            D3D11Renderer::new_offscreen(&devices, font_params)?,
+        ];
+        for renderer in &mut renderers {
+            assert_eq!(shaders(renderer)?, created);
+        }
+
+        // Shaders can't move to the device that replaces a lost one.
+        let replacement = DirectXDevices::new()?;
+        for renderer in &mut renderers {
+            renderer.handle_device_lost(&replacement)?;
+        }
+        let [recovered, other] = renderers.each_mut().map(shaders);
+        let recovered = recovered?;
+        assert_ne!(recovered, created);
+        assert_eq!(recovered, other?);
+        Ok(())
+    }
+
+    #[test]
     fn what_a_generated_shader_compiled_goes_with_it() -> Result<()> {
         let mut renderer = test_renderer(64, 64)?;
         let [program, kept] = ["color", "color.grba"].map(test_effects::generated);
@@ -2562,7 +2633,8 @@ mod tests {
             )?;
         }
         let known = |renderer: &D3D11Renderer, source: usize| {
-            let mut programs = renderer.effects.programs.keys();
+            let shared = renderer.effects.shaders.effects();
+            let mut programs = shared.programs.keys();
             (
                 COMPILER.knows(source),
                 programs.any(|program| program.source == source),
@@ -2710,7 +2782,7 @@ mod tests {
         assert!(!renderer.effects.pool.is_empty());
         assert!(!renderer.effects.images.is_empty());
         assert!(!renderer.effects.buffers.is_empty());
-        assert!(!renderer.effects.programs.is_empty());
+        assert!(!renderer.effects.shaders.effects().programs.is_empty());
 
         renderer.release_window_buffers()?;
         assert!(renderer.effects.snapshot.is_none());
@@ -2718,7 +2790,7 @@ mod tests {
         assert!(renderer.effects.images.is_empty());
         assert!(renderer.effects.buffers.is_empty());
         // Compiled shaders stay cached across minimize/restore.
-        assert!(!renderer.effects.programs.is_empty());
+        assert!(!renderer.effects.shaders.effects().programs.is_empty());
         assert!(!renderer.shows(&effect_scene, WindowBackgroundAppearance::Opaque));
 
         // Restoring the window redraws cleanly without waiting on shader recompilation.
