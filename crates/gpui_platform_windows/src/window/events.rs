@@ -412,6 +412,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
+        self.state.in_size_move_loop.set(true);
         unsafe {
             let ret = SetTimer(
                 Some(handle),
@@ -430,6 +431,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_move_loop_exit(&self, handle: HWND) -> Option<isize> {
+        self.state.in_size_move_loop.set(false);
         unsafe {
             KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
         }
@@ -1418,8 +1420,20 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        // With `wparam` set, `rgrc` holds the new and the old window rect. A frame presented
+        // before the left edge moves would jump with it, so those resizes are left alone.
+        let resizes_in_place = wparam.0 != 0 && self.state.in_size_move_loop.get() && {
+            let rects = unsafe { &(*(lparam.0 as *const NCCALCSIZE_PARAMS)).rgrc };
+            rects[0].left == rects[1].left
+        };
         if !self.hide_title_bar || self.state.is_fullscreen() {
-            return None;
+            if !resizes_in_place {
+                return None;
+            }
+            let result = unsafe { DefWindowProcW(handle, WM_NCCALCSIZE, wparam, lparam) };
+            let next = unsafe { (*(lparam.0 as *const NCCALCSIZE_PARAMS)).rgrc[0] };
+            self.present_before_growing(next);
+            return Some(result.0);
         }
 
         unsafe {
@@ -1437,8 +1451,37 @@ impl WindowsWindowInner {
                 self.state.border_offset.top_offset.get()
             };
             (*rect).top = saved.top + top;
+            if resizes_in_place {
+                let next = *rect;
+                self.present_before_growing(next);
+            }
             Some(result.0 as isize)
         }
+    }
+
+    // The window has no redirection surface, so whatever no frame covers is see-through. A frame
+    // drawn after the window has grown is late for the next composition, while one presented
+    // before is only clipped until the window grows.
+    fn present_before_growing(&self, next: RECT) {
+        let next = size(
+            DevicePixels(next.right - next.left),
+            DevicePixels(next.bottom - next.top),
+        );
+        let now = self.state.client_size.get();
+        if !self.visibility().is_visible()
+            || next == now
+            || next.width < now.width
+            || next.height < now.height
+        {
+            return;
+        }
+        self.state.client_size.set(next);
+        self.state.renderer.borrow_mut().forget_presented_frame();
+        self.state.renderer.borrow_mut().resize(next);
+        self.state.callbacks.resize.with(|callback| {
+            callback(self.state.content_size(), self.state.scale_factor.get());
+        });
+        self.draw_window(self.hwnd, false);
     }
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {

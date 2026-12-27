@@ -196,6 +196,8 @@ struct WindowsWindowState {
     last_reported_modifiers: Cell<Option<Modifiers>>,
     last_reported_capslock: Cell<Option<Capslock>>,
     mouse_exit_sent: Cell<bool>,
+    /// Whether Windows runs its modal loop, in which a person moves or resizes the window.
+    in_size_move_loop: Cell<bool>,
     /// Where a pen went out of reach. The system cursor stays there, although nothing points at it.
     pen_left_at: Cell<Option<Point<Pixels>>>,
     hovered: Cell<bool>,
@@ -315,6 +317,7 @@ impl WindowsWindowState {
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             mouse_exit_sent: Cell::new(false),
+            in_size_move_loop: Cell::new(false),
             pen_left_at: Cell::new(None),
             hovered: Cell::new(hovered),
             nc_button_pressed: Cell::new(false),
@@ -4435,6 +4438,78 @@ pub(crate) mod tests {
             }
             gpui::Empty
         }
+    }
+
+    #[test]
+    fn a_window_that_grows_by_hand_is_drawn_at_its_new_size_before_it_grows() -> anyhow::Result<()>
+    {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetWindowPos,
+            WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let task = Rc::new(Cell::new(None));
+                let view = DuringRender(task.clone());
+                let (handle, hwnd, _) =
+                    open_idle_vsync_window_with(cx, &platform, &worker, move || view).await?;
+                let set_width = |width| {
+                    // SAFETY: The test owns this live HWND on the calling thread.
+                    unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            width,
+                            600,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+                        )
+                    }
+                };
+                set_width(500)?;
+                // SAFETY: The test owns this live HWND on the calling thread.
+                unsafe { SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None) };
+                for width in [640, 800] {
+                    let rendered = Rc::new(Cell::new(None));
+                    task.set(Some(Box::new({
+                        let rendered = rendered.clone();
+                        move |window: &mut gpui::Window| {
+                            let mut client = RECT::default();
+                            // SAFETY: The HWND is live and client is a writable RECT.
+                            if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
+                                rendered.set(Some((window.viewport_size(), client.right)));
+                            }
+                        }
+                    })));
+                    set_width(width)?;
+                    let window = platform
+                        .window_for_test(hwnd)
+                        .context("window not registered")?;
+                    let Some((drawn, client_width)) = rendered.get() else {
+                        anyhow::bail!("no frame was drawn while the window grew to {width}");
+                    };
+                    anyhow::ensure!(
+                        drawn == window.state.content_size()
+                            && client_width < window.state.client_size.get().width.0,
+                        "the frame of {drawn:?} was drawn when the client area was {client_width} wide"
+                    );
+                }
+                // SAFETY: The test owns this live HWND on the calling thread.
+                unsafe { SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None) };
+                handle.update(cx, |_, window, _| window.remove_window())?;
+                Ok(())
+            },
+        )?
     }
 
     #[test]
