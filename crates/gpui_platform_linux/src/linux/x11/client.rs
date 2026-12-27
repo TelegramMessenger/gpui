@@ -1238,7 +1238,17 @@ impl X11Client {
             }
 
             for x_window in windows_to_refresh {
-                if let Some(window) = self.get_window(x_window) {
+                let (window, is_visible) = {
+                    let state = self.0.borrow();
+                    let Some(window_ref) = state.windows.get(&x_window) else {
+                        continue;
+                    };
+                    let is_visible = window_ref
+                        .visibility(state.current_desktop, state.screen_cover.is_covered())
+                        .is_visible();
+                    (window_ref.window.clone(), is_visible)
+                };
+                if is_visible {
                     window.refresh(RequestFrameOptions {
                         bypass_inactive_throttling: false,
                         require_presentation: true,
@@ -1246,6 +1256,8 @@ impl X11Client {
                         signal_at: PlatformFrameSignal::capture(Instant::now),
                         signal_source: FrameRequestSource::NativeCallback,
                     });
+                } else {
+                    window.mark_redraw_requested();
                 }
             }
 

@@ -189,6 +189,11 @@ impl WgpuAtlas {
         std::mem::take(&mut self.state.borrow_mut().backend.changes)
     }
 
+    #[cfg(test)]
+    pub(crate) fn spare_texture_count(&self) -> usize {
+        self.state.borrow().backend.spare_textures.len()
+    }
+
     /// Whether the next frame is needed even if its scene is the same: a tile was written, or
     /// dropped textures wait to be released.
     pub fn changed_since_frame(&self) -> bool {

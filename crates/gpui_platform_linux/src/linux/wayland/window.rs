@@ -1131,6 +1131,8 @@ enum FrameLoop {
     UnconfiguredHidden,
     /// Configured, but without a buffer until the window is activated.
     Hidden,
+    /// Suspended by the compositor (`xdg_toplevel::State::Suspended`) after initial presentation.
+    Suspended,
     Ticking,
     RescheduleRequested,
     PresentationFailed,
@@ -1546,7 +1548,13 @@ impl WaylandWindowStatePtr {
         }
 
         let frame_loop = self.frame_loop.get();
-        if frame_loop == FrameLoop::AwaitingCallback {
+        if frame_loop == FrameLoop::AwaitingCallback || frame_loop == FrameLoop::Suspended {
+            return;
+        }
+        if !state.common.visibility.is_visible()
+            && state.presentation == PresentationState::Presented
+        {
+            self.frame_loop.set(FrameLoop::Suspended);
             return;
         }
 
@@ -1654,9 +1662,16 @@ impl WaylandWindowStatePtr {
             FrameLoop::Ticking => {
                 self.frame_loop.set(FrameLoop::RescheduleRequested);
             }
-            // A wake is already armed: a ping or retry timer is in flight, or a
-            // presented buffer guarantees a compositor frame callback.
-            _ => {}
+            // A wake is already armed, or the window is unconfigured, hidden, or suspended.
+            FrameLoop::Unconfigured
+            | FrameLoop::UnconfiguredHidden
+            | FrameLoop::Hidden
+            | FrameLoop::Suspended
+            | FrameLoop::RescheduleRequested
+            | FrameLoop::PresentationFailed
+            | FrameLoop::AwaitingCallback
+            | FrameLoop::Scheduled
+            | FrameLoop::RetryScheduled => {}
         }
     }
 
@@ -1696,7 +1711,15 @@ impl WaylandWindowStatePtr {
                 self.frame_loop.set(FrameLoop::Parked);
                 self.schedule_frame();
             }
-            _ => {}
+            FrameLoop::Unconfigured
+            | FrameLoop::Suspended
+            | FrameLoop::Ticking
+            | FrameLoop::RescheduleRequested
+            | FrameLoop::PresentationFailed
+            | FrameLoop::AwaitingCallback
+            | FrameLoop::Scheduled
+            | FrameLoop::RetryScheduled
+            | FrameLoop::Parked => {}
         }
     }
 
@@ -1826,11 +1849,30 @@ impl WaylandWindowStatePtr {
             looks_different = resized
                 || mode_changed
                 || tiling_changed
-                || visibility_changed
+                || (visibility_changed && configure.visibility.is_visible())
                 || configure.resizing
                 || !matches!(state.surface_state, WaylandSurfaceState::Xdg(_));
             if visibility_changed {
                 self.keep_buffers_while(configure.visibility, &mut state);
+            }
+            if !configure.visibility.is_visible()
+                && state.presentation == PresentationState::Presented
+            {
+                match self.frame_loop.get() {
+                    FrameLoop::Unconfigured
+                    | FrameLoop::UnconfiguredHidden
+                    | FrameLoop::Hidden
+                    | FrameLoop::Suspended
+                    | FrameLoop::Ticking
+                    | FrameLoop::RescheduleRequested => {}
+                    FrameLoop::PresentationFailed
+                    | FrameLoop::AwaitingCallback
+                    | FrameLoop::Scheduled
+                    | FrameLoop::RetryScheduled
+                    | FrameLoop::Parked => {
+                        self.frame_loop.set(FrameLoop::Suspended);
+                    }
+                }
             }
             drop(state);
             if visibility_changed {
@@ -1857,7 +1899,35 @@ impl WaylandWindowStatePtr {
         if from_frame {
             state.common.redraw_requested = true;
             update_window(state);
+        } else if !state.common.visibility.is_visible()
+            && state.presentation == PresentationState::Presented
+        {
+            if looks_different {
+                state.common.redraw_requested = true;
+            }
+            match self.frame_loop.get() {
+                FrameLoop::Unconfigured
+                | FrameLoop::UnconfiguredHidden
+                | FrameLoop::Hidden
+                | FrameLoop::Suspended => {}
+                FrameLoop::Ticking
+                | FrameLoop::RescheduleRequested
+                | FrameLoop::PresentationFailed
+                | FrameLoop::AwaitingCallback
+                | FrameLoop::Scheduled
+                | FrameLoop::RetryScheduled
+                | FrameLoop::Parked => {
+                    self.frame_loop.set(FrameLoop::Suspended);
+                }
+            }
+            update_window(state);
+            // The acknowledgement takes effect with the next commit, without attaching a buffer.
+            self.state.borrow().surface.commit();
         } else {
+            if state.common.visibility.is_visible() && self.frame_loop.get() == FrameLoop::Suspended
+            {
+                self.frame_loop.set(FrameLoop::Parked);
+            }
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
             // A compositor also configures a window for what it doesn't draw, such as the focus.
             let shown_already = !looks_different
@@ -2776,6 +2846,13 @@ impl PlatformWindow for WaylandWindow {
             return self.draw(scene);
         }
 
+        if !state.common.visibility.is_visible()
+            && state.presentation == PresentationState::Presented
+        {
+            self.0.frame_loop.set(FrameLoop::Suspended);
+            return gpui::DrawOutcome::Unchanged;
+        }
+
         // As after a presented frame, the compositor paces the next one. The retry timer
         // would cap it at 60 Hz and keep a hidden window drawing.
         state.request_frame_callback();
@@ -2842,7 +2919,13 @@ impl PlatformWindow for WaylandWindow {
         }
         if presented {
             state.presentation = PresentationState::Presented;
-            self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+            self.0
+                .frame_loop
+                .set(if state.common.visibility.is_visible() {
+                    FrameLoop::AwaitingCallback
+                } else {
+                    FrameLoop::Suspended
+                });
             self.0.keep_buffers_while(state.common.visibility, state);
             gpui::DrawOutcome::Presented
         } else {

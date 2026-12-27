@@ -177,7 +177,10 @@ impl<S: CpuSurface> Renderer<S> {
     pub(super) fn release_buffers(&mut self) {
         match self {
             Self::Wgpu(renderer) => renderer.unconfigure_surface(),
-            Self::Cpu(window) => window.surface.release_memory(),
+            Self::Cpu(window) => {
+                window.surface.release_memory();
+                window.renderer.release_memory();
+            }
         }
     }
 

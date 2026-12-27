@@ -1,0 +1,1 @@
+gpui_platform_linux, gpui_renderer_cpu, gpui_renderer_wgpu: Stopped suspended Wayland windows and hidden X11 windows receiving `Expose` events from redrawing or re-allocating released buffers, and released `CpuRenderer` scratch/worker threads and atlas spare textures when hidden windows drop buffers.

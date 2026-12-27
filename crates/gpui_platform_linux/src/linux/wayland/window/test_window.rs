@@ -1457,3 +1457,76 @@ fn a_configure_without_a_size_keeps_the_resize_that_waits_for_a_frame() {
     window.0.frame(None, FrameRequestSource::NativeCallback);
     assert_eq!(window.borrow().bounds.size, size(px(640.), px(480.)));
 }
+
+#[test]
+fn suspended_window_skips_redraws_and_keeps_released_buffers_across_configures() {
+    let mut client = TestClient::connect_with_foreground_executor(&[]);
+    let window = client.open_window();
+    let surface_id = window.borrow().surface.id();
+    {
+        let mut state = window.borrow_mut();
+        let cpu_surface = WaylandCpuSurface::new(state.surface.clone(), state.globals.clone());
+        let device_size = state.bounds.to_device_pixels(state.scale).size;
+        state.common.renderer = Some(Renderer::new_cpu(cpu_surface, device_size, true));
+    }
+    let frame_requests = Rc::new(Cell::new(0));
+    window.on_request_frame(Box::new({
+        let frame_requests = frame_requests.clone();
+        move |_| {
+            frame_requests.set(frame_requests.get() + 1);
+        }
+    }));
+    let has_buffers = || {
+        window
+            .borrow_mut()
+            .common
+            .renderer
+            .as_mut()
+            .and_then(Renderer::cpu_surface)
+            .is_some_and(|surface| surface.has_buffers())
+    };
+    let mut scene = Scene::default();
+    scene.finish();
+
+    send_toplevel_configure(&window, 800, 600, &[], 1);
+    window.draw(&scene);
+    assert!(has_buffers());
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::AwaitingCallback);
+    let requests_before_suspend = frame_requests.get();
+    let attaches_before_suspend = client
+        .requests(surface_id.protocol_id(), wl_surface::REQ_ATTACH_OPCODE)
+        .len();
+
+    send_toplevel_configure(&window, 800, 600, &[xdg_toplevel::State::Suspended], 2);
+    assert!(!window.visibility().is_visible());
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Suspended);
+    assert_eq!(frame_requests.get(), requests_before_suspend);
+
+    // Release buffers while suspended; subsequent invalidations and resize configures must keep them released.
+    window.borrow_mut().common.release_buffers();
+    assert!(!has_buffers());
+
+    window.0.schedule_frame();
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Suspended);
+    client.dispatch();
+    assert_eq!(frame_requests.get(), requests_before_suspend);
+    assert!(!has_buffers());
+
+    send_toplevel_configure(&window, 900, 700, &[xdg_toplevel::State::Suspended], 3);
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Suspended);
+    assert_eq!(window.borrow().bounds.size, size(px(900.), px(700.)));
+    assert!(!has_buffers());
+    client.dispatch();
+    assert_eq!(frame_requests.get(), requests_before_suspend);
+    assert_eq!(
+        client
+            .requests(surface_id.protocol_id(), wl_surface::REQ_ATTACH_OPCODE)
+            .len(),
+        attaches_before_suspend
+    );
+
+    // Leaving Suspended resumes the frame loop and schedules a redraw cleanly.
+    send_toplevel_configure(&window, 900, 700, &[], 4);
+    assert!(window.visibility().is_visible());
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Scheduled);
+}

@@ -327,6 +327,11 @@ impl CpuAtlas {
         state.backend.thumbnails.begin_frame(pixels);
         draw(Tiles(&state.backend))
     }
+
+    #[cfg(test)]
+    pub(crate) fn spare_bytes(&self) -> usize {
+        self.state.borrow().backend.spare_polychrome.total_bytes()
+    }
 }
 
 gpui::delegate_platform_atlas!(CpuAtlas, state);

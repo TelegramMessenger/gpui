@@ -3542,6 +3542,7 @@ impl WgpuRendererCore {
         self.path_scratch.release();
         self.instance_scratch.release();
         self.effects.release_temporaries();
+        gpui::PlatformAtlas::release_spare_textures(&*self.atlas);
     }
 
     /// Drops the textures and buffers that frames share, after a GPU error. When one can't be
@@ -7788,10 +7789,25 @@ fn fs_main() -> @location(0) vec4<f32> {
         assert_eq!(renderer.cached_group_target_count(), 1);
         assert!(renderer.path_scratch_capacity_bytes() > 0);
 
+        let large_key = gpui::AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(991),
+            frame_index: 0,
+        });
+        let large_size = device_size(1000, 360);
+        let bytes = vec![0xffu8; 1000 * 360 * 4];
+        gpui::PlatformAtlas::get_or_insert_with(
+            &*renderer.sprite_atlas().clone(),
+            large_key.clone(),
+            &mut || Ok(Some((large_size, std::borrow::Cow::Borrowed(&bytes)))),
+        )?;
+        gpui::PlatformAtlas::remove(&*renderer.sprite_atlas().clone(), &large_key);
+        assert_eq!(renderer.core.atlas.spare_texture_count(), 1);
+
         renderer.release_surface_attachments();
         assert_eq!(renderer.depth_texture_bytes(), 0);
         assert_eq!(renderer.cached_group_target_count(), 0);
         assert_eq!(renderer.path_scratch_capacity_bytes(), 0);
+        assert_eq!(renderer.core.atlas.spare_texture_count(), 0);
 
         let recovered = renderer.render_scene_to_image(&scene, device_size(64, 48))?;
         assert_eq!(recovered.size(), device_size(64, 48));

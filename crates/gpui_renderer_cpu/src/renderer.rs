@@ -75,6 +75,14 @@ impl CpuRenderer {
         }
     }
 
+    /// Releases scratch buffers, helper threads, and idle atlas spares until the next draw.
+    pub fn release_memory(&mut self) {
+        self.forget();
+        self.damage = FrameDamage::default();
+        self.workers = Workers::default();
+        gpui::PlatformAtlas::release_spare_textures(&*self.atlas);
+    }
+
     /// Whether the last frame looks like `scene`, so that drawing it would change nothing.
     pub fn shows(&self, scene: &Scene) -> bool {
         #[cfg(not(gpui_frame_damage))]
@@ -1572,5 +1580,61 @@ mod tests {
             })]);
             assert!(pixels.iter().all(|&pixel| pixel == 0));
         }
+    }
+
+    #[test]
+    fn release_memory_drops_workers_shown_frame_and_atlas_spares() {
+        let mut renderer = CpuRenderer::default();
+        let size = Size {
+            width: gpui::DevicePixels(640),
+            height: gpui::DevicePixels(640),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(Quad {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size.map(|v| ScaledPixels(v.0 as f32)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                    size.map(|v| ScaledPixels(v.0 as f32)),
+                ),
+            },
+            background: gpui::red().into(),
+            ..Quad::default()
+        });
+        scene.finish();
+
+        let mut pixels = vec![0u32; 640 * 640];
+        renderer.draw(&scene, Canvas::new(&mut pixels, 640, 640), 1);
+        assert!(renderer.shows(&scene));
+
+        let large_key = gpui::AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(77),
+            frame_index: 0,
+        });
+        let large_size = Size {
+            width: gpui::DevicePixels(2048),
+            height: gpui::DevicePixels(2048),
+        };
+        let bytes = vec![0xffu8; 2048 * 2048 * 4];
+        gpui::PlatformAtlas::get_or_insert_with(
+            &*renderer.sprite_atlas().clone(),
+            large_key.clone(),
+            &mut || Ok(Some((large_size, std::borrow::Cow::Borrowed(&bytes)))),
+        )
+        .unwrap();
+        gpui::PlatformAtlas::remove(&*renderer.sprite_atlas().clone(), &large_key);
+        assert_eq!(renderer.sprite_atlas().spare_bytes(), 16 * 1024 * 1024);
+
+        renderer.release_memory();
+        assert!(!renderer.shows(&scene));
+        assert_eq!(renderer.workers.len(), 1);
+        assert_eq!(renderer.sprite_atlas().spare_bytes(), 0);
+
+        let mut recovered = vec![0u32; 640 * 640];
+        renderer.draw(&scene, Canvas::new(&mut recovered, 640, 640), 1);
+        assert_eq!(recovered, pixels);
     }
 }

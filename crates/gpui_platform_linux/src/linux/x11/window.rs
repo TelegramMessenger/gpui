@@ -1995,6 +1995,11 @@ impl X11WindowStatePtr {
         is_scheduled
     }
 
+    /// Marks a redraw as pending without starting the refresh loop, used when hidden windows are exposed.
+    pub(super) fn mark_redraw_requested(&self) {
+        self.state.borrow_mut().common.redraw_requested = true;
+    }
+
     /// Calls `update` if the window is drawn on the processor.
     pub(super) fn update_cpu_surface(&self, update: impl FnOnce(&mut X11CpuSurface)) {
         let mut state = self.state.borrow_mut();
@@ -3284,6 +3289,63 @@ mod tests {
         }
         drop(window);
         assert!(!waits(), "the timer keeps a closed window");
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn isolated_display_expose_on_hidden_window_keeps_buffers_released() {
+        let (mut event_loop, _client, window, state) = x11_window_in_loop(|_| {});
+        let refresh_count = Rc::new(Cell::new(0usize));
+        window.on_request_frame(Box::new({
+            let refresh_count = refresh_count.clone();
+            move |_| {
+                refresh_count.set(refresh_count.get() + 1);
+            }
+        }));
+        let mut wait_until = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "nothing happened");
+                event_loop
+                    .dispatch(Some(Duration::from_millis(1)), &mut ())
+                    .unwrap();
+            }
+        };
+        let scene = Scene::default();
+        state.xcb.map_window(state.x_window).unwrap();
+        state.xcb.flush().unwrap();
+        wait_until(&|| window.visibility().is_visible());
+        assert!(matches!(window.draw(&scene), gpui::DrawOutcome::Presented));
+
+        state.xcb.unmap_window(state.x_window).unwrap();
+        state.xcb.flush().unwrap();
+        wait_until(&|| !window.visibility().is_visible());
+        state.state.borrow_mut().common.release_buffers();
+        state.state.borrow_mut().common.redraw_requested = false;
+        let refreshes_before = refresh_count.get();
+
+        let expose = xproto::ExposeEvent {
+            response_type: xproto::EXPOSE_EVENT,
+            sequence: 0,
+            window: state.x_window,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            count: 0,
+        };
+        state
+            .xcb
+            .send_event(false, state.x_window, xproto::EventMask::EXPOSURE, expose)
+            .unwrap();
+        state.xcb.flush().unwrap();
+        wait_until(&|| state.state.borrow().common.redraw_requested);
+        for _ in 0..5 {
+            event_loop
+                .dispatch(Some(Duration::from_millis(1)), &mut ())
+                .unwrap();
+        }
+        assert_eq!(refresh_count.get(), refreshes_before);
     }
 
     #[test]
