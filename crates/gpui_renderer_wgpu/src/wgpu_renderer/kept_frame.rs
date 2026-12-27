@@ -71,7 +71,7 @@ impl WgpuRendererCore {
             &mut self.effects.pool,
         );
         let regions = damage
-            .regions_over_effects(scene, [extent.width, extent.height])
+            .parts_over_effects(scene, [extent.width, extent.height])
             .into_iter()
             .map(Bounds::from)
             .collect::<SmallVec<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>>();
@@ -440,6 +440,52 @@ mod tests {
     }
 
     #[test]
+    fn an_effect_across_several_regions_is_drawn_like_the_whole_frame() -> Result<()> {
+        const FRAME: [u32; 2] = [320, 200];
+        let mut renderer = renderer(320, 200)?;
+        // A bar over a panel of the whole height and over a strip to its right.
+        let areas = [
+            [0., 0., 32., 200.],
+            [21., 165., 22., 22.],
+            [21., 178., 77., 22.],
+            [94., 181., 226., 19.],
+        ];
+        let frame = |spinner: f32| {
+            let stripes = (0..80).map(|stripe| {
+                quad(
+                    bounds(stripe as f32 * 4., 0., 2., 200.),
+                    gpui::hsla(stripe as f32 / 80., 1., 0.5, 1.),
+                )
+            });
+            let effects = areas.map(|[x, y, width, height]| {
+                effect(
+                    test_effects::mirror([x, y, width, height], FRAME),
+                    bounds(0., 0., 320., 200.),
+                )
+            });
+            let spinner = quad(
+                bounds(29. + spinner, 173., 5., 5.),
+                gpui::hsla(0., 0., 1., 0.5),
+            );
+            scene(stripes.chain(effects).chain([spinner]))
+        };
+        for offset in 0..3 {
+            redraw_changes(&mut renderer, &frame(offset as f32))?;
+        }
+        assert!(renderer.core.kept_frame.is_some());
+        for offset in 3..12 {
+            let scene = frame(offset as f32);
+            let runs = renderer.core.effects.runs();
+            let partial = redraw_changes(&mut renderer, &scene)?;
+            assert_eq!(renderer.core.effects.runs() - runs, areas.len() as u64);
+            let full = renderer.render_scene_to_image(&scene, device_size(320, 200))?;
+            assert!(partial == full, "frame {offset} differs");
+            assert!(renderer.core.kept_frame.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_change_redraws_only_the_effects_that_read_it() -> Result<()> {
         const FRAME: [u32; 2] = [256, 64];
         let mut renderer = renderer(256, 64)?;
@@ -547,9 +593,18 @@ mod tests {
                 over = test_effects::image_over(test_effects::green_image(), area, [128, 128]);
             }
             let scene = scene([effect(over, bounds(0.0, 0.0, 128.0, 128.0))]);
-            let mut covered = effect::cover_reads(&scene, &changes, device_size(128, 128));
+            let changes = changes.map(|region| gpui::DamageRegion {
+                left: region.left().0,
+                top: region.top().0,
+                right: region.right().0,
+                bottom: region.bottom().0,
+            });
+            let mut covered = gpui::cover_effects(&scene, changes, [128, 128])
+                .into_iter()
+                .map(Bounds::from)
+                .collect::<Vec<Bounds<DevicePixels>>>();
             covered.sort_by_key(|region| region.left());
-            covered.to_vec()
+            covered
         };
         let joined = Bounds {
             origin: changes[0].origin,

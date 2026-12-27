@@ -198,6 +198,16 @@ impl Damage {
         cover_reads(scene, self.separate_regions(), size, &self.filtered)
     }
 
+    /// [`cover_effects_in_parts`] of this damage.
+    #[doc(hidden)]
+    pub fn parts_over_effects(
+        &self,
+        scene: &Scene,
+        size: [u32; 2],
+    ) -> SmallVec<[DamageRegion; MAX_DAMAGE_REGIONS]> {
+        cover_reads_in_parts(scene, self.separate_regions(), size, &self.filtered)
+    }
+
     fn add(&mut self, region: DamageRegion) {
         if region.is_empty() {
             return;
@@ -363,6 +373,127 @@ fn cover_reads(
         covered.push(region);
     }
     covered
+}
+
+/// Like [`cover_effects`], for a renderer that draws every primitive in all regions before the next one, so that
+/// an effect only needs its bounds to be in the regions together. Effects that overlap then add their own pixels
+/// instead of the rectangle around them. Returns at most [`MAX_DAMAGE_REGIONS`] rectangles that don't overlap; if
+/// there would be more, the two that add the fewest pixels are joined.
+pub fn cover_effects_in_parts(
+    scene: &Scene,
+    regions: impl IntoIterator<Item = DamageRegion>,
+    size: [u32; 2],
+) -> SmallVec<[DamageRegion; MAX_DAMAGE_REGIONS]> {
+    cover_reads_in_parts(scene, regions, size, &[])
+}
+
+fn cover_reads_in_parts(
+    scene: &Scene,
+    regions: impl IntoIterator<Item = DamageRegion>,
+    [width, height]: [u32; 2],
+    filtered: &[usize],
+) -> SmallVec<[DamageRegion; MAX_DAMAGE_REGIONS]> {
+    let mut parts = SmallVec::<[DamageRegion; MAX_DAMAGE_REGIONS]>::new();
+    for region in regions {
+        add_part(&mut parts, region);
+    }
+    let mut grew = !parts.is_empty();
+    // A part that grew can reach an effect that it missed before.
+    while std::mem::take(&mut grew) {
+        for placed in scene.customs.iter().filter_map(PaintCustom::effect) {
+            let bounds = placed.effect.bounds;
+            if filtered.contains(&std::ptr::from_ref(placed).addr())
+                || !placed.effect.steps.iter().any(EffectStep::reads_around)
+                || effect_scissor(bounds, Some(&placed.clip), width, height).is_none()
+            {
+                continue;
+            }
+            let Some(read) = effect_scissor(bounds, None, width, height).map(DamageRegion::from)
+            else {
+                continue;
+            };
+            let covered = parts
+                .iter()
+                .map(|part| part.intersect(read).area())
+                .sum::<i64>();
+            if covered > 0 && covered < read.area() {
+                add_part(&mut parts, read);
+                grew = true;
+            }
+        }
+    }
+    parts
+}
+
+/// Adds the pixels of `region` to `parts`, which don't overlap. If there are too many of them, the two that add the
+/// fewest pixels become one rectangle.
+fn add_part(parts: &mut SmallVec<[DamageRegion; MAX_DAMAGE_REGIONS]>, region: DamageRegion) {
+    // Never more than what is cut off one region by each part.
+    let mut pending = SmallVec::<[DamageRegion; 4 * MAX_DAMAGE_REGIONS]>::new();
+    pending.push(region);
+    while let Some(region) = pending.pop() {
+        if region.is_empty() {
+            continue;
+        }
+        let hit = parts
+            .iter()
+            .map(|part| part.intersect(region))
+            .find(|hit| !hit.is_empty());
+        if let Some(hit) = hit {
+            pending.extend(
+                region
+                    .around(hit)
+                    .into_iter()
+                    .filter(|side| !side.is_empty()),
+            );
+            continue;
+        }
+        // Two that make up a rectangle are one.
+        if let Some(at) = parts
+            .iter()
+            .position(|part| part.union(region).area() == part.area() + region.area())
+        {
+            pending.push(parts.swap_remove(at).union(region));
+            continue;
+        }
+        if parts.len() < MAX_DAMAGE_REGIONS {
+            parts.push(region);
+            continue;
+        }
+        let extra = |first: DamageRegion, second: DamageRegion| {
+            first.union(second).area() - first.area() - second.area()
+        };
+        let mut closest = (0, None);
+        let mut least = i64::MAX;
+        for (at, &first) in parts.iter().enumerate() {
+            let others = parts.iter().enumerate().skip(at + 1);
+            for (other, &second) in others
+                .map(|(other, second)| (Some(other), second))
+                .chain([(None, &region)])
+            {
+                if extra(first, second) < least {
+                    least = extra(first, second);
+                    closest = (at, other);
+                }
+            }
+        }
+        let mut joined = match closest {
+            (at, Some(other)) => {
+                pending.push(region);
+                // The later one first, so that the earlier one stays where it is.
+                let second = parts.swap_remove(other);
+                parts.swap_remove(at).union(second)
+            }
+            (at, None) => parts.swap_remove(at).union(region),
+        };
+        while let Some(at) = parts
+            .iter()
+            .position(|part| !part.intersect(joined).is_empty())
+        {
+            joined = joined.union(parts.swap_remove(at));
+        }
+        parts.push(joined);
+    }
 }
 
 /// What every pixel of a frame depends on besides its scene.
@@ -1589,6 +1720,90 @@ mod tests {
         let around = covered(test_effects::mirror(whole, [100, 100]), true);
         assert_eq!(around.sparse_regions(), None);
         assert_eq!(around.bounds.area(), 100 * 100);
+    }
+
+    fn rect(left: i32, top: i32, width: i32, height: i32) -> DamageRegion {
+        DamageRegion {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+
+    fn assert_parts(parts: &[DamageRegion], covered: &[DamageRegion]) {
+        assert!(parts.len() <= MAX_DAMAGE_REGIONS);
+        for (at, part) in parts.iter().enumerate() {
+            for other in &parts[at + 1..] {
+                assert!(part.intersect(*other).is_empty(), "{part:?} {other:?}");
+            }
+        }
+        for region in covered {
+            let pixels = parts
+                .iter()
+                .map(|part| part.intersect(*region).area())
+                .sum::<i64>();
+            assert_eq!(pixels, region.area(), "{region:?} in {parts:?}");
+        }
+    }
+
+    #[test]
+    fn overlapping_effects_add_only_their_own_pixels() {
+        const FRAME: [u32; 2] = [3200, 2000];
+        // A bar at the bottom left, over a panel of the whole height and over a strip to its right.
+        let effects = [
+            rect(0, 0, 324, 2000),
+            rect(214, 1650, 221, 220),
+            rect(214, 1780, 771, 220),
+            rect(944, 1810, 2256, 190),
+        ];
+        let mut scene = Scene::default();
+        let mask = ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(3200.0), ScaledPixels(2000.0)),
+            ),
+        };
+        for effect in effects {
+            let area = [
+                effect.left,
+                effect.top,
+                effect.right - effect.left,
+                effect.bottom - effect.top,
+            ]
+            .map(|side| side as f32);
+            let effect = Rc::new(test_effects::mirror(area, FRAME));
+            scene.insert_primitive(PaintCustom::backdrop_effect(effect, mask));
+        }
+        scene.finish();
+        let spinner = rect(299, 1734, 52, 52);
+
+        let around = cover_effects(&scene, [spinner], FRAME);
+        assert_eq!(around.as_slice(), [rect(0, 0, 3200, 2000)]);
+
+        let parts = cover_effects_in_parts(&scene, [spinner], FRAME);
+        assert_parts(&parts, &effects);
+        let area = parts.iter().map(|part| part.area()).sum::<i64>();
+        assert!(area < 3200 * 2000 / 5, "{area} pixels in {parts:?}");
+    }
+
+    #[test]
+    fn parts_do_not_overlap_and_cover_every_region() {
+        let mut state = 0x2545_f491_u32;
+        let mut below = |end: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state % end) as i32
+        };
+        for _ in 0..2000 {
+            let regions = (0..1 + below(24))
+                .map(|_| rect(below(100), below(100), 1 + below(40), 1 + below(40)))
+                .collect::<Vec<_>>();
+            let parts =
+                cover_effects_in_parts(&Scene::default(), regions.iter().copied(), [140, 140]);
+            assert_parts(&parts, &regions);
+        }
     }
 
     #[test]

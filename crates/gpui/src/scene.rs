@@ -18,7 +18,8 @@ pub use composite::{CompositeCounters, CompositeGroup, CompositePath};
 pub use composite::{CompositeImage, max_channel_delta};
 pub use damage::{
     Damage, DamageRect, DamageRegion, FrameDamage, FrameTarget, MAX_DAMAGE_REGIONS, PrimitiveKey,
-    clamp_scissor_bounds, cover_effects, damage_intersects_clipped, for_each_visible_run,
+    clamp_scissor_bounds, cover_effects, cover_effects_in_parts, damage_intersects_clipped,
+    for_each_visible_run,
 };
 pub use group_targets::{GroupTarget, GroupTargetFrame, GroupTargetPool, group_target_extent};
 pub use instance_buffer::{
@@ -2757,7 +2758,7 @@ impl<'a> Iterator for BatchIterator<'a> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[cfg_attr(
     all(
         any(target_os = "linux", target_os = "freebsd"),

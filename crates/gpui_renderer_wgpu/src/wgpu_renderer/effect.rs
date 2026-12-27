@@ -101,8 +101,8 @@ pub(super) struct Frame<'a> {
     pub formats: SceneFormats,
     /// The frame's size. The texture can be larger, and then the frame is in its top left corner.
     pub size: Size<DevicePixels>,
-    /// The part of the frame to redraw. `None` is all of it.
-    pub scissor: Option<Scissor>,
+    /// The parts of the frame to redraw, which don't overlap. `None` stands for all of it.
+    pub parts: &'a [Option<Scissor>],
 }
 
 /// The formats of the pass that draws the scene, which the last draws of an effect join.
@@ -112,7 +112,7 @@ pub(super) struct SceneFormats {
     pub depth: wgpu::TextureFormat,
 }
 
-/// [`gpui::cover_effects`] with the regions that this renderer cuts with.
+/// [`gpui::cover_effects_in_parts`] with the regions that this renderer cuts with.
 pub(super) fn cover_reads(
     scene: &Scene,
     regions: &[Bounds<DevicePixels>],
@@ -125,7 +125,7 @@ pub(super) fn cover_reads(
         bottom: region.bottom().0,
     });
     let size = [size.width.0 as u32, size.height.0 as u32];
-    let covered = gpui::cover_effects(scene, regions, size);
+    let covered = gpui::cover_effects_in_parts(scene, regions, size);
     covered.into_iter().map(Bounds::from).collect()
 }
 
@@ -446,7 +446,7 @@ impl Effects {
         }
         while !runs.iter().all(Run::is_prepared) {
             if let Some(snapshot) = &snapshot {
-                copy_stale_areas(encoder, frame.texture, snapshot, &mut runs, frame.scissor);
+                copy_stale_areas(encoder, frame.texture, snapshot, &mut runs, frame.parts);
             }
             let result = self
                 .run_computes(device, encoder, frame.view, &mut runs)
@@ -1128,19 +1128,23 @@ impl Effects {
             anyhow::bail!("only draws with an area can target the frame");
         };
         let area = *area;
-        let scissor = effect_scissor(
+        let drawn = effect_scissor(
             area,
             Some(&run.placed.clip),
             frame.size.width.0 as u32,
             frame.size.height.0 as u32,
-        )
-        .and_then(|drawn| clip_scissor(drawn, frame.scissor));
-        if let Some(scissor) = scissor {
+        );
+        let mut wrote = false;
+        for &part in frame.parts {
+            let Some(scissor) = drawn.and_then(|drawn| clip_scissor(drawn, part)) else {
+                continue;
+            };
             let sources = run.sources(frame.view);
             self.encode_draw(device, pass, step, scissor, &sources)?;
-            if run.copied.is_some() {
-                run.stale = Some(run.stale.map_or(area, |stale| stale.union(&area)));
-            }
+            wrote = true;
+        }
+        if wrote && run.copied.is_some() {
+            run.stale = Some(run.stale.map_or(area, |stale| stale.union(&area)));
         }
         run.next += 1;
         Ok(())
@@ -1545,7 +1549,7 @@ fn copy_stale_areas(
     frame: &wgpu::Texture,
     snapshot: &wgpu::Texture,
     runs: &mut [Run<'_>],
-    scissor: Option<Scissor>,
+    parts: &[Option<Scissor>],
 ) {
     let needs_copy = |run: &Run<'_>| {
         run.stale.is_some()
@@ -1558,26 +1562,28 @@ fn copy_stale_areas(
         let Some(area) = run.stale.take() else {
             continue;
         };
-        let Some([x, y, width, height]) =
-            stale_copy_area(area, scissor, snapshot.width(), snapshot.height())
-        else {
-            continue;
-        };
-        let at = |texture| wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d { x, y, z: 0 },
-            aspect: wgpu::TextureAspect::All,
-        };
-        encoder.copy_texture_to_texture(
-            at(frame),
-            at(snapshot),
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        for &part in parts {
+            let Some([x, y, width, height]) =
+                stale_copy_area(area, part, snapshot.width(), snapshot.height())
+            else {
+                continue;
+            };
+            let at = |texture| wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            };
+            encoder.copy_texture_to_texture(
+                at(frame),
+                at(snapshot),
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 }
 

@@ -365,8 +365,8 @@ pub use scene::{
     NativeViewId, PaddedBool32, PaintCustom, PaintNativeView, PaintSurface, PaintedFrame,
     PaintedPath, PathPaint, PolychromeSprite, Primitive, PrimitiveBatch, Quad, Scene, Shadow,
     SpriteAnimationId, SubpixelSprite, Underline, clamp_scissor_bounds, cover_effects,
-    damage_intersects_clipped, for_each_visible_run, group_target_extent, quad_depth,
-    quad_depth_scale,
+    cover_effects_in_parts, damage_intersects_clipped, for_each_visible_run, group_target_extent,
+    quad_depth, quad_depth_scale,
 };
 #[doc(hidden)]
 pub use scene::{
