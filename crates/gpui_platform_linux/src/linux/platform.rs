@@ -1496,7 +1496,7 @@ pub(super) struct ClickState {
 #[cfg(any(feature = "wayland", feature = "x11"))]
 #[derive(Default)]
 pub(super) struct MousePress {
-    window: WindowId,
+    pub(super) window: WindowId,
     position: Point<Pixels>,
     time: u32,
 }

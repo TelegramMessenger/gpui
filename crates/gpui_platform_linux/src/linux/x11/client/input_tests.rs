@@ -750,6 +750,201 @@ fn isolated_display_ends_the_press_when_the_window_is_moved_by_its_title_bar() {
     assert_eq!(presses(), []);
 }
 
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_hears_the_releases_of_a_press_that_the_window_was_hidden_during() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let other = OtherProgram::open_window(Bounds::new(point(600, 400), size(50, 50)));
+    let connection = display.client.0.0.borrow().xcb_connection.clone();
+    let hide = |display: &mut Display| {
+        connection.unmap_window(window.id).unwrap().check().unwrap();
+        let client = display.client.0.0.clone();
+        display.wait_until("the window is hidden", || {
+            let client = client.borrow();
+            !client.windows[&window.id].is_mapped && client.mouse_focused_window.is_none()
+        });
+        window.input.borrow_mut().clear();
+    };
+    let show = |display: &mut Display| {
+        connection.map_window(window.id).unwrap().check().unwrap();
+        let client = display.client.0.0.clone();
+        display.wait_until("the window is back", || {
+            client.borrow().windows[&window.id].is_mapped
+        });
+    };
+    let settle = |display: &mut Display| (0..5).for_each(|_| display.handle_events());
+    let presses = || {
+        let input = window.input.borrow();
+        let presses = input.iter().filter_map(|input| match input {
+            PlatformInput::MouseDown(event) => Some(("down", event.button, event.position)),
+            PlatformInput::MouseUp(event) => Some(("up", event.button, event.position)),
+            _ => None,
+        });
+        presses.collect::<Vec<_>>()
+    };
+    let (left, right) = (MouseButton::Left, MouseButton::Right);
+    let inside = point(px(50.), px(50.));
+    let beside = point(px(620.), px(420.));
+
+    // A press that has ended, and then a click and a drag in another program.
+    other.move_pointer(50, 50);
+    display.wait_until("the pointer enters", || window.is_hovered.get());
+    xdotool(&["click", "1"]);
+    display.wait_until("the click arrives", || presses().len() == 2);
+    hide(&mut display);
+    xdotool(&["mousemove", "620", "420", "click", "1", "mousedown", "1"]);
+    xdotool(&["mousemove", "630", "430", "mouseup", "1"]);
+    settle(&mut display);
+    assert_eq!(presses(), []);
+
+    // Each button ends its own press.
+    other.move_pointer(50, 50);
+    show(&mut display);
+    display.wait_until("the pointer is back", || window.is_hovered.get());
+    xdotool(&["mousedown", "1", "mousedown", "3"]);
+    display.wait_until("both buttons are down", || presses().len() == 2);
+    hide(&mut display);
+    xdotool(&["click", "4", "mouseup", "3"]);
+    display.wait_until("the right button is up", || !presses().is_empty());
+    settle(&mut display);
+    assert_eq!(presses(), [("up", right, inside)]);
+    xdotool(&["mouseup", "1"]);
+    display.wait_until("the left button is up", || presses().len() == 2);
+    assert_eq!(presses(), [("up", right, inside), ("up", left, inside)]);
+
+    // The window is back before the release, under the pointer or beside it.
+    for (x, y, position) in [(50, 50, inside), (620, 420, beside)] {
+        other.move_pointer(50, 50);
+        show(&mut display);
+        display.wait_until("the pointer is back", || window.is_hovered.get());
+        xdotool(&["mousedown", "1"]);
+        display.wait_until("the button is down", || !presses().is_empty());
+        hide(&mut display);
+        show(&mut display);
+        other.move_pointer(x, y);
+        settle(&mut display);
+        xdotool(&["mouseup", "1"]);
+        display.wait_until("the button is up", || !presses().is_empty());
+        settle(&mut display);
+        assert_eq!(presses(), [("up", left, position)]);
+        hide(&mut display);
+    }
+
+    // The release comes before the client knows that the window is hidden.
+    other.move_pointer(50, 50);
+    show(&mut display);
+    display.wait_until("the pointer is back", || window.is_hovered.get());
+    xdotool(&["mousedown", "1"]);
+    display.wait_until("the button is down", || !presses().is_empty());
+    window.input.borrow_mut().clear();
+    connection.unmap_window(window.id).unwrap().check().unwrap();
+    xdotool(&["mouseup", "1"]);
+    display.wait_until("the button is up", || !presses().is_empty());
+    hide(&mut display);
+    settle(&mut display);
+    assert_eq!(presses(), []);
+
+    // Another window is hidden during a drag out of this one.
+    let popup = display.open_window(2);
+    xdotool(&["windowmove", &popup.id.to_string(), "300", "300"]);
+    other.move_pointer(50, 50);
+    show(&mut display);
+    display.wait_until("the pointer is back", || window.is_hovered.get());
+    xdotool(&["mousedown", "1", "mousemove", "620", "420"]);
+    display.wait_until("the hover ends", || !window.is_hovered.get());
+    connection.unmap_window(popup.id).unwrap().check().unwrap();
+    settle(&mut display);
+    xdotool(&["mouseup", "1"]);
+    display.wait_until("the button is up", || presses().len() > 1);
+    settle(&mut display);
+    assert_eq!(presses(), [("down", left, inside), ("up", left, beside)]);
+    let popup_input = popup.input.borrow();
+    assert!(
+        !popup_input
+            .iter()
+            .any(|input| matches!(input, PlatformInput::MouseUp(_)))
+    );
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_hears_other_programs_only_while_a_hidden_window_is_pressed() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let other = OtherProgram::open_window(Bounds::new(point(600, 400), size(50, 50)));
+    let connection = display.client.0.0.borrow().xcb_connection.clone();
+    let settle = |display: &mut Display| (0..5).for_each(|_| display.handle_events());
+    let releases_heard = |display: &mut Display| {
+        other.move_pointer(620, 420);
+        settle(display);
+        xdotool(&["click", "--repeat", "20", "--delay", "1", "4"]);
+        xdotool(&["click", "--repeat", "5", "--delay", "1", "3"]);
+        connection.sync().unwrap();
+        std::iter::from_fn(|| connection.poll_for_event().unwrap())
+            .filter(|event| matches!(event, Event::XinputRawButtonRelease(_)))
+            .count()
+    };
+    let press_and_hide = |display: &mut Display| {
+        other.move_pointer(50, 50);
+        connection.map_window(window.id).unwrap().check().unwrap();
+        display.wait_until("the pointer enters", || window.is_hovered.get());
+        xdotool(&["mousedown", "1"]);
+        settle(display);
+        connection.unmap_window(window.id).unwrap().check().unwrap();
+        display.wait_until("the window is hidden", || !window.is_hovered.get());
+        settle(display);
+    };
+    assert_eq!(releases_heard(&mut display), 0);
+
+    press_and_hide(&mut display);
+    assert_eq!(releases_heard(&mut display), 25);
+    xdotool(&["mouseup", "1"]);
+    settle(&mut display);
+    assert_eq!(releases_heard(&mut display), 0);
+
+    // The window is back when the button goes up.
+    press_and_hide(&mut display);
+    other.move_pointer(50, 50);
+    connection.map_window(window.id).unwrap().check().unwrap();
+    display.wait_until("the pointer is back", || window.is_hovered.get());
+    xdotool(&["mouseup", "1"]);
+    settle(&mut display);
+    assert_eq!(releases_heard(&mut display), 0);
+
+    // Another window is pressed, and then the hidden one is closed.
+    press_and_hide(&mut display);
+    let second = display.open_window(2);
+    other.move_pointer(50, 50);
+    display.wait_until("the pointer enters", || second.is_hovered.get());
+    xdotool(&["mousedown", "3"]);
+    settle(&mut display);
+    let client = display.client.0.0.clone();
+    assert_eq!(client.borrow().window_hidden_during_press, None);
+    xdotool(&["mouseup", "3", "mouseup", "1"]);
+    settle(&mut display);
+    assert_eq!(releases_heard(&mut display), 0);
+    drop(second);
+
+    press_and_hide(&mut display);
+    drop(window);
+    settle(&mut display);
+    assert_eq!(releases_heard(&mut display), 0);
+    assert_eq!(
+        display
+            .client
+            .0
+            .0
+            .borrow()
+            .click
+            .clicks
+            .held
+            .pressed_button(),
+        None
+    );
+    xdotool(&["mouseup", "1"]);
+}
+
 // The user can leave an overview of all windows with Escape. Then the window keeps the focus, and
 // the pointer is wherever the user moved it.
 #[test]

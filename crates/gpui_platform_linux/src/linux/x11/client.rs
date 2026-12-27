@@ -371,6 +371,8 @@ pub(crate) struct X11ClientState {
     pub(crate) atoms: XcbAtoms,
     pub(crate) windows: FxHashMap<xproto::Window, WindowRef>,
     pub(crate) mouse_focused_window: Option<xproto::Window>,
+    pressing_device: xinput::DeviceId,
+    window_hidden_during_press: Option<xproto::Window>,
     /// Set while another program has grabbed the pointer, which was over one of our windows.
     pointer_grabbed: Option<xinput::LeaveEvent>,
     pointer: PointerState,
@@ -505,6 +507,10 @@ impl X11ClientStatePtr {
         if state.mouse_focused_window == Some(x_window) {
             state.mouse_focused_window = None;
             state.click.clicks.held.clear();
+        }
+        if state.window_hidden_during_press == Some(x_window) {
+            state.click.clicks.held.clear();
+            state.listen_for_releases_of(None);
         }
         let had_focus = state.keyboard_focused_window == Some(x_window);
         if had_focus {
@@ -892,6 +898,8 @@ impl X11Connection {
                 atoms,
                 windows: FxHashMap::default(),
                 mouse_focused_window: None,
+                pressing_device: 0,
+                window_hidden_during_press: None,
                 pointer_grabbed: None,
                 pointer: PointerState::default(),
                 keyboard_focused_window: None,
@@ -2021,10 +2029,21 @@ impl X11Client {
         match event {
             Event::UnmapNotify(event) => {
                 let mut state = self.0.borrow_mut();
+                let mut is_pressed = false;
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
                     window_ref.is_mapped = false;
+                    let window = window_ref.window.state.borrow().handle.window_id();
+                    let clicks = &state.click.clicks;
+                    is_pressed = clicks.held.pressed_button().is_some()
+                        && matches!(&clicks.last, Some((_, press)) if press.window == window);
+                }
+                if is_pressed {
+                    state.listen_for_releases_of(Some(event.window));
                 }
                 handle_visibility_changed(state, event.window);
+                if is_pressed {
+                    self.report_releases_while_hidden();
+                }
             }
             Event::MapNotify(event) => {
                 let mut state = self.0.borrow_mut();
@@ -2564,6 +2583,8 @@ impl X11Client {
                 }
                 match button_or_scroll {
                     Some(ButtonOrScroll::Button(button)) => {
+                        state.listen_for_releases_of(None);
+                        state.pressing_device = event.deviceid;
                         let window_id = window.state.borrow().handle.window_id();
                         let click_count =
                             state.click.press(window_id, button, position, event.time);
@@ -2625,6 +2646,9 @@ impl X11Client {
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
                         let click_count = state.click.clicks.release(button);
+                        if state.click.clicks.held.pressed_button().is_none() {
+                            state.listen_for_releases_of(None);
+                        }
                         drop(state);
                         window.handle_input(PlatformInput::MouseUp(gpui::MouseUpEvent {
                             button,
@@ -2636,6 +2660,14 @@ impl X11Client {
                     Some(ButtonOrScroll::Scroll(_)) => {}
                     None => {}
                 }
+            }
+            Event::XinputRawButtonRelease(_) => {
+                let state = self.0.borrow();
+                if state.mouse_focused_window == state.window_hidden_during_press {
+                    return None;
+                }
+                drop(state);
+                self.report_releases_while_hidden();
             }
             Event::XinputMotion(event) => {
                 let window = self.get_window(event.event)?;
@@ -2955,6 +2987,43 @@ impl X11Client {
         Some(())
     }
 
+    fn report_releases_while_hidden(&self) -> Option<()> {
+        let mut state = self.0.borrow_mut();
+        let x_window = state.window_hidden_during_press?;
+        let window = state.windows.get(&x_window)?.window.clone();
+        let pointer = get_reply(
+            || "Failed to query the pointer",
+            state
+                .xcb_connection
+                .xinput_xi_query_pointer(x_window, state.pressing_device),
+        )
+        .log_err()?;
+        let position = xinput_event_position(pointer.win_x, pointer.win_y, state.scale_factor);
+        let modifiers = modifiers_from_xinput_info(pointer.mods);
+        let buttons = pointer.buttons.first().unwrap_or(&0);
+        let mut mouse_ups = SmallVec::<[_; 2]>::new();
+        for detail in (1..=9).filter(|detail| buttons & button_bit(*detail) == 0) {
+            if let Some(ButtonOrScroll::Button(button)) = button_or_scroll_from_event_detail(detail)
+                && state.click.clicks.held.contains(button)
+            {
+                mouse_ups.push(PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count: state.click.clicks.release(button),
+                }));
+            }
+        }
+        if state.click.clicks.held.pressed_button().is_none() {
+            state.listen_for_releases_of(None);
+        }
+        drop(state);
+        for mouse_up in mouse_ups {
+            window.handle_input(mouse_up);
+        }
+        Some(())
+    }
+
     fn handle_pointer_leave(
         &self,
         x_window: xproto::Window,
@@ -2979,6 +3048,7 @@ impl X11Client {
             state.modifiers = modifiers;
         }
         let (pressed_button, mouse_ups) = if event.mode == xinput::NotifyMode::GRAB {
+            state.listen_for_releases_of(None);
             (None, state.click.clicks.cancel(modifiers))
         } else {
             (pressed_button_from_mask(event.buttons[0]), SmallVec::new())
@@ -3756,6 +3826,30 @@ impl X11Client {
 }
 
 impl X11ClientState {
+    fn listen_for_releases_of(&mut self, x_window: Option<xproto::Window>) {
+        if self.window_hidden_during_press == x_window {
+            return;
+        }
+        self.window_hidden_during_press = x_window;
+        let mask = if x_window.is_some() {
+            xinput::XIEventMask::RAW_BUTTON_RELEASE
+        } else {
+            xinput::XIEventMask::default()
+        };
+        let root = self.xcb_connection.setup().roots[self.x_root_index].root;
+        check_reply(
+            || "Failed to select the raw button releases of the root window",
+            self.xcb_connection.xinput_xi_select_events(
+                root,
+                &[xinput::EventMask {
+                    deviceid: XINPUT_ALL_DEVICE_GROUPS,
+                    mask: vec![mask],
+                }],
+            ),
+        )
+        .log_err();
+    }
+
     /// Chooses the content that a drag has besides files, if the window accepts any.
     fn offered_xdnd_content(
         &self,
@@ -4451,6 +4545,7 @@ fn input_turn(event: &Event, atoms: &XcbAtoms) -> Turn {
         }
         Event::XinputButtonPress(_)
         | Event::XinputButtonRelease(_)
+        | Event::XinputRawButtonRelease(_)
         | Event::XinputTouchBegin(_)
         | Event::XinputTouchUpdate(_)
         | Event::XinputTouchEnd(_)
