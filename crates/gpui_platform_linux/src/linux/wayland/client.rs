@@ -2040,8 +2040,7 @@ impl WaylandConnection {
         let mut pointer = pointer;
         event_queue
             .roundtrip(&mut pointer)
-            .context("failed to receive initial Wayland state")
-            .log_err();
+            .context("failed to receive initial Wayland state")?;
 
         let backend = conn.backend();
         client.register_source(
