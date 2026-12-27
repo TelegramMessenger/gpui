@@ -19,6 +19,7 @@ type DrawKey = (
     &'static str,
     EffectBlend,
     wgpu::TextureFormat,
+    Option<wgpu::TextureFormat>,
     Vec<wgpu::BindGroupLayoutEntry>,
 );
 type ComputeKey = (ShaderKey, &'static str, Vec<wgpu::BindGroupLayoutEntry>);
@@ -94,12 +95,19 @@ struct CachedImage {
 pub(super) struct Frame<'a> {
     pub texture: &'a wgpu::Texture,
     pub view: &'a wgpu::TextureView,
-    /// The format of `view`.
-    pub view_format: wgpu::TextureFormat,
+    /// The formats of `view` and of the depth texture of the scene.
+    pub formats: SceneFormats,
     /// The frame's size. The texture can be larger, and then the frame is in its top left corner.
     pub size: Size<DevicePixels>,
     /// The part of the frame to redraw. `None` is all of it.
     pub scissor: Option<Scissor>,
+}
+
+/// The formats of the pass that draws the scene, which the last draws of an effect join.
+#[derive(Clone, Copy)]
+pub(super) struct SceneFormats {
+    pub color: wgpu::TextureFormat,
+    pub depth: wgpu::TextureFormat,
 }
 
 /// [`gpui::cover_effects`] with the regions that this renderer cuts with.
@@ -172,14 +180,33 @@ pub(super) fn reads_copy(effect: &BackdropEffect, can_sample: bool) -> bool {
         .any(|step| (!can_sample || step.target() == EffectTarget::Frame) && step.reads_frame())
 }
 
+/// Where the draws to the frame start that end `steps` and need no pass of their own. None of them reads what
+/// another one draws, so they can begin the pass that draws the rest of the scene. A pass of their own would store
+/// and load the whole frame once more, which costs the most on a GPU that draws in tiles.
+fn last_draws(steps: &[EffectStep]) -> usize {
+    let mut start = steps.len();
+    for (index, step) in steps.iter().enumerate().rev() {
+        if step.target() != EffectTarget::Frame {
+            break;
+        }
+        start = index;
+        if step.reads_frame() {
+            break;
+        }
+    }
+    start
+}
+
 /// The state of one effect while a group of effects runs.
-struct Run<'a> {
+pub(super) struct Run<'a> {
     placed: &'a PlacedEffect,
     /// The snapshot that the steps read. Without it, they read the frame itself.
     copied: Option<wgpu::TextureView>,
     pipelines: Vec<Pipeline>,
     textures: Vec<wgpu::Texture>,
     next: usize,
+    /// See [`last_draws`].
+    last_draws: usize,
     /// The part of the frame that changed since it was last copied to the snapshot.
     stale: Option<Bounds<ScaledPixels>>,
 }
@@ -201,6 +228,11 @@ impl Run<'_> {
 
     fn waits_for_copy(&self, step: &EffectStep) -> bool {
         step.reads_frame() && self.stale.is_some()
+    }
+
+    /// Whether only the draws are left that [`Effects::finish`] adds to the pass of the scene.
+    fn is_prepared(&self) -> bool {
+        self.next >= self.last_draws && !self.step().is_some_and(|step| self.waits_for_copy(step))
     }
 }
 
@@ -360,20 +392,19 @@ impl Effects {
         self.images.clear();
     }
 
-    /// Runs effects that don't overlap. Steps of the same kind share a pass.
-    pub(super) fn run(
+    /// Runs effects that don't overlap, up to their last draws. Steps of the same kind share a pass.
+    pub(super) fn run<'a>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         frame: &Frame<'_>,
-        group: &[&PlacedEffect],
-    ) -> Result<()> {
-        let first_page = self.page;
+        group: &[&'a PlacedEffect],
+    ) -> Result<Vec<Run<'a>>> {
         self.pool.begin_run();
         let snapshot = self.snapshot.clone();
         let copied = snapshot.as_ref().map(|texture| self.view(texture, None));
-        let can_sample = can_sample(frame.texture, frame.view_format, frame.size);
+        let can_sample = can_sample(frame.texture, frame.formats.color, frame.size);
         let mut runs = Vec::new();
         for placed in group {
             let effect = &placed.effect;
@@ -382,7 +413,7 @@ impl Effects {
                     device,
                     queue,
                     encoder,
-                    frame.view_format,
+                    frame.formats,
                     &effect.textures,
                     None,
                     &effect.steps,
@@ -397,6 +428,7 @@ impl Effects {
                         pipelines,
                         textures,
                         next: 0,
+                        last_draws: last_draws(&effect.steps),
                     })
                 });
             match prepared {
@@ -404,36 +436,57 @@ impl Effects {
                 Err(error) => log::error!("skipping a backdrop effect: {error:#}"),
             }
         }
-        let mut result = Ok(());
-        while runs.iter().any(|run| run.step().is_some()) {
+        while !runs.iter().all(Run::is_prepared) {
             if let Some(snapshot) = &snapshot {
                 copy_stale_areas(encoder, frame.texture, snapshot, &mut runs, frame.scissor);
             }
-            if let Err(error) = self
+            let result = self
                 .run_computes(device, encoder, frame.view, &mut runs)
                 .and_then(|()| self.run_offscreen_draws(device, encoder, frame.view, &mut runs))
-                .and_then(|()| self.run_frame_draws(device, encoder, frame, &mut runs))
-            {
-                result = Err(error);
-                break;
+                .and_then(|()| self.run_frame_draws(device, encoder, frame, &mut runs));
+            if let Err(error) = result {
+                self.end_run(queue);
+                return Err(error);
             }
         }
+        Ok(runs)
+    }
+
+    /// Adds the last draws of effects that [`Self::run`] prepared to `pass`, which draws the scene above them.
+    pub(super) fn finish(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: &Frame<'_>,
+        mut runs: Vec<Run<'_>>,
+    ) -> Result<()> {
+        let result = runs.iter_mut().try_for_each(|run| {
+            while run.step().is_some() {
+                self.draw_to_frame(device, pass, frame, run)?;
+            }
+            Ok(())
+        });
+        self.end_run(queue);
+        result
+    }
+
+    fn end_run(&mut self, queue: &wgpu::Queue) {
         // All writes precede the frame's commands. Append across groups, including
         // steps recorded for images, and reuse offsets only after submission.
-        for upload in self.uploads.iter_mut().take(self.page + 1).skip(first_page) {
-            if upload.flushed < upload.data.len() {
-                queue.write_buffer(
-                    &upload.buffer,
-                    upload.flushed as u64,
-                    &upload.data[upload.flushed..],
-                );
-                upload.flushed = upload.data.len();
-            }
+        // Once a page has nothing new, the pages before it have nothing new either.
+        let filled = self.uploads.iter_mut().take(self.page + 1).rev();
+        for upload in filled.take_while(|upload| upload.flushed < upload.data.len()) {
+            queue.write_buffer(
+                &upload.buffer,
+                upload.flushed as u64,
+                &upload.data[upload.flushed..],
+            );
+            upload.flushed = upload.data.len();
         }
         if self.pool.end_run() {
             self.clear_views();
         }
-        result
     }
 
     fn ensure_snapshot(
@@ -500,17 +553,18 @@ impl Effects {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        frame_format: wgpu::TextureFormat,
+        formats: SceneFormats,
         textures: &[EffectTexture],
         image: Option<EffectTexture>,
         steps: &[EffectStep],
     ) -> Result<Vec<Pipeline>> {
         let mut pipelines = Vec::with_capacity(steps.len());
-        for step in steps {
+        let last_draws = last_draws(steps);
+        for (index, step) in steps.iter().enumerate() {
             for binding in step.bindings() {
                 match binding {
                     EffectBinding::Image(image) => {
-                        self.prepare_image(device, queue, encoder, frame_format, image)?;
+                        self.prepare_image(device, queue, encoder, formats, image)?;
                     }
                     EffectBinding::Uniform(values) => anyhow::ensure!(
                         size_of_val(&**values) as u64
@@ -525,7 +579,8 @@ impl Effects {
                     _ => {}
                 }
             }
-            let wanted = self.wanted(frame_format, textures, image, step)?;
+            let depth = (index >= last_draws).then_some(formats.depth);
+            let wanted = self.wanted(formats, textures, image, step, depth)?;
             pipelines.push(wanted.pipeline(&self.pipelines, device)?);
         }
         Ok(pipelines)
@@ -534,10 +589,11 @@ impl Effects {
     /// Which pipeline a step runs.
     fn wanted(
         &self,
-        frame_format: wgpu::TextureFormat,
+        formats: SceneFormats,
         textures: &[EffectTexture],
         image: Option<EffectTexture>,
         step: &EffectStep,
+        joined_depth: Option<wgpu::TextureFormat>,
     ) -> Result<WantedPipeline> {
         let entries = self.layout(step, textures, image)?;
         let offscreen_format = match step.target() {
@@ -588,7 +644,7 @@ impl Effects {
             texture_format(format)
         } else {
             anyhow::ensure!(area.is_some(), "a draw to the frame needs an area");
-            frame_format
+            formats.color
         };
         let key = PipelineKey::Draw((
             source.key(),
@@ -596,6 +652,7 @@ impl Effects {
             fragment,
             *blend,
             target_format,
+            joined_depth,
             entries,
         ));
         Ok(WantedPipeline { source, key })
@@ -606,7 +663,7 @@ impl Effects {
     fn collect_wanted(
         &self,
         device: &wgpu::Device,
-        frame_format: wgpu::TextureFormat,
+        formats: SceneFormats,
         textures: &[EffectTexture],
         image: Option<EffectTexture>,
         steps: &[EffectStep],
@@ -616,7 +673,8 @@ impl Effects {
         for texture in textures {
             texture.validate(limit)?;
         }
-        for step in steps {
+        let last_draws = last_draws(steps);
+        for (index, step) in steps.iter().enumerate() {
             for binding in step.bindings() {
                 let EffectBinding::Image(image) = binding else {
                     continue;
@@ -624,10 +682,18 @@ impl Effects {
                 image.texture.validate(limit)?;
                 if let EffectContents::Steps { textures, steps } = &image.contents {
                     let image = Some(image.texture);
-                    self.collect_wanted(device, frame_format, textures, image, steps, wanted)?;
+                    self.collect_wanted(device, formats, textures, image, steps, wanted)?;
                 }
             }
-            wanted.push(self.wanted(frame_format, textures, image, step)?);
+            // The scene that is painted now decides on its depth format only when it is complete.
+            let depths: &[_] = if index >= last_draws {
+                &[Some(DEPTH16_FORMAT), Some(DEPTH32_FORMAT)]
+            } else {
+                &[None]
+            };
+            for depth in depths {
+                wanted.push(self.wanted(formats, textures, image, step, *depth)?);
+            }
         }
         Ok(())
     }
@@ -637,7 +703,7 @@ impl Effects {
     pub(super) fn state(
         &self,
         device: &wgpu::Device,
-        frame_format: wgpu::TextureFormat,
+        formats: SceneFormats,
         effect: &BackdropEffect,
     ) -> (gpui::EffectState, Option<gpui::EffectBuild>) {
         if !self.builds_in_background {
@@ -646,7 +712,7 @@ impl Effects {
         let mut wanted = Vec::with_capacity(effect.steps.len());
         if let Err(error) = self.collect_wanted(
             device,
-            frame_format,
+            formats,
             &effect.textures,
             None,
             &effect.steps,
@@ -689,7 +755,7 @@ impl Effects {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        frame_format: wgpu::TextureFormat,
+        formats: SceneFormats,
         image: &Rc<EffectImage>,
     ) -> Result<()> {
         let key = Rc::as_ptr(image);
@@ -746,7 +812,7 @@ impl Effects {
                     device,
                     queue,
                     encoder,
-                    frame_format,
+                    formats,
                     textures,
                     Some(description),
                     steps,
@@ -1005,9 +1071,10 @@ impl Effects {
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         let is_ready = |run: &Run<'_>| {
-            run.step().is_some_and(|step| {
-                step.target() == EffectTarget::Frame && !run.waits_for_copy(step)
-            })
+            run.next < run.last_draws
+                && run.step().is_some_and(|step| {
+                    step.target() == EffectTarget::Frame && !run.waits_for_copy(step)
+                })
         };
         if !runs.iter().any(is_ready) {
             return Ok(());
@@ -1017,34 +1084,47 @@ impl Effects {
         pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
         for run in runs {
             while is_ready(run) {
-                let Some(step) = run.step() else { break };
-                let (EffectStep::Draw {
-                    area: Some(area), ..
-                }
-                | EffectStep::Program {
-                    area: Some(area), ..
-                }) = step
-                else {
-                    anyhow::bail!("only draws with an area can target the frame");
-                };
-                let area = *area;
-                let scissor = effect_scissor(
-                    area,
-                    Some(&run.placed.clip),
-                    frame.size.width.0 as u32,
-                    frame.size.height.0 as u32,
-                )
-                .and_then(|drawn| clip_scissor(drawn, frame.scissor));
-                if let Some(scissor) = scissor {
-                    let sources = run.sources(frame.view);
-                    self.encode_draw(device, &mut pass, step, scissor, &sources)?;
-                    if run.copied.is_some() {
-                        run.stale = Some(run.stale.map_or(area, |stale| stale.union(&area)));
-                    }
-                }
-                run.next += 1;
+                self.draw_to_frame(device, &mut pass, frame, run)?;
             }
         }
+        Ok(())
+    }
+
+    /// Draws the next step of `run` to the frame.
+    fn draw_to_frame(
+        &mut self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: &Frame<'_>,
+        run: &mut Run<'_>,
+    ) -> Result<()> {
+        let Some(
+            step @ (EffectStep::Draw {
+                area: Some(area), ..
+            }
+            | EffectStep::Program {
+                area: Some(area), ..
+            }),
+        ) = run.step()
+        else {
+            anyhow::bail!("only draws with an area can target the frame");
+        };
+        let area = *area;
+        let scissor = effect_scissor(
+            area,
+            Some(&run.placed.clip),
+            frame.size.width.0 as u32,
+            frame.size.height.0 as u32,
+        )
+        .and_then(|drawn| clip_scissor(drawn, frame.scissor));
+        if let Some(scissor) = scissor {
+            let sources = run.sources(frame.view);
+            self.encode_draw(device, pass, step, scissor, &sources)?;
+            if run.copied.is_some() {
+                run.stale = Some(run.stale.map_or(area, |stale| stale.union(&area)));
+            }
+        }
+        run.next += 1;
         Ok(())
     }
 
@@ -1345,7 +1425,7 @@ fn draw_pipeline(
     device: &wgpu::Device,
     label: &str,
     module: &wgpu::ShaderModule,
-    (_, vertex, fragment, blend, format, entries): &DrawKey,
+    (_, vertex, fragment, blend, format, depth, entries): &DrawKey,
 ) -> Result<Pipeline, String> {
     checked(device, || {
         let (layout, bindings) = pipeline_layout(device, entries);
@@ -1377,7 +1457,14 @@ fn draw_pipeline(
                 topology: wgpu::PrimitiveTopology::TriangleStrip,
                 ..Default::default()
             },
-            depth_stencil: None,
+            // The scene draws above the effect, so the depth of the effect doesn't matter.
+            depth_stencil: depth.map(|format| wgpu::DepthStencilState {
+                format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
             multisample: Default::default(),
             multiview_mask: None,
             cache: None,
@@ -1634,7 +1721,7 @@ mod tests {
                 device,
                 &renderer.context.queue,
                 &mut device.create_command_encoder(&Default::default()),
-                renderer.core.target_format,
+                renderer.core.scene_formats(),
                 &[image.texture],
                 None,
                 &effect.steps,
@@ -2347,7 +2434,8 @@ mod tests {
             let pipelines = window.core.effects.pipelines.lock();
             pipelines.draws.keys().filter(|key| key.0 == shader).count()
         };
-        assert_eq!(built(&renderer), 1);
+        // One for each depth format of the scene.
+        assert_eq!(built(&renderer), 2);
         for window in [&mut renderer, &mut other] {
             let (state, build) = window.prepare_backdrop_effect(&effect(0..2));
             assert_eq!(state, EffectState::Ready);
@@ -2357,7 +2445,7 @@ mod tests {
             let image = window.render_scene_to_image(&scene_of(effect(0..2)), size())?;
             assert_eq!([16, 48].map(|x| pixel(&image, x, 32)), [GREEN, GREEN]);
         }
-        assert_eq!(built(&renderer), 1);
+        assert_eq!(built(&renderer), 2);
         Ok(())
     }
 
@@ -2371,6 +2459,21 @@ mod tests {
         let (state, build) = renderer.prepare_backdrop_effect(&effect);
         assert_eq!(state, EffectState::unsupported());
         assert!(build.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_ready_effect_needs_no_build_when_the_depth_format_changes() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let effect = test_effects::generated_fill(&test_effects::generated("color"), 0..2, SIZE);
+        let (_, build) = renderer.prepare_backdrop_effect(&effect);
+        build.context("nothing to build")?();
+        for depth in [DEPTH16_FORMAT, DEPTH32_FORMAT] {
+            renderer.core.use_depth_format(depth);
+            let (state, build) = renderer.prepare_backdrop_effect(&effect);
+            assert_eq!(state, EffectState::Ready, "{depth:?}");
+            assert!(build.is_none());
+        }
         Ok(())
     }
 
@@ -2401,6 +2504,120 @@ mod tests {
         renderer.render_scene_to_image(&empty, size())?;
         assert_eq!(cached(&renderer, shader), [false; 2]);
         assert_eq!(cached(&renderer, kept_shader), [true; 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_draws_that_end_an_effect_join_the_pass_of_the_scene() {
+        let draw = |target: EffectTarget, reads_frame: bool| {
+            let mut step = test_effects::inversion([0., 0., 64., 64.], SIZE)
+                .steps
+                .remove(0);
+            let EffectStep::Draw {
+                bindings,
+                target: to,
+                ..
+            } = &mut step
+            else {
+                unreachable!()
+            };
+            *to = target;
+            if !reads_frame {
+                bindings[1] = EffectBinding::Texture(0);
+            }
+            step
+        };
+        let texture = EffectTarget::Texture { index: 0, mip: 0 };
+        let frame = EffectTarget::Frame;
+        for (steps, expected) in [
+            (vec![], 0),
+            (vec![draw(texture, true)], 1),
+            (vec![draw(texture, true), draw(frame, false)], 1),
+            (vec![draw(frame, true)], 0),
+            (vec![draw(frame, false), draw(frame, false)], 0),
+            // The second one reads what the first one draws, so a pass has to end between them.
+            (vec![draw(frame, false), draw(frame, true)], 1),
+            (
+                vec![draw(frame, true), draw(frame, true), draw(frame, false)],
+                1,
+            ),
+            (
+                vec![draw(frame, false), draw(texture, true), draw(frame, false)],
+                2,
+            ),
+        ] {
+            assert_eq!(last_draws(&steps), expected, "{} steps", steps.len());
+        }
+    }
+
+    #[test]
+    fn quads_cover_an_effect_that_shares_their_pass() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let green: gpui::Hsla = gpui::rgb(0x00ff00).into();
+        // So many quads need another depth format.
+        for (quads, depth) in [(1, DEPTH16_FORMAT), (32_768, DEPTH32_FORMAT)] {
+            let mut scene = Scene::default();
+            for _ in 0..quads {
+                scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+            }
+            let mut twice = test_effects::inversion([0., 0., 32., 64.], SIZE);
+            twice.steps.push(twice.steps[0].clone());
+            paint(&mut scene, twice, 64.);
+            paint(
+                &mut scene,
+                test_effects::inversion([32., 0., 32., 64.], SIZE),
+                48.,
+            );
+            scene.insert_primitive(quad(8., 8., 8., 8., green));
+            scene.insert_primitive(quad(40., 8., 8., 8., green.opacity(0.999)));
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, size())?;
+            let shown =
+                [(4, 32), (12, 12), (36, 32), (44, 12), (56, 32)].map(|(x, y)| pixel(&image, x, y));
+            assert_eq!(shown[..3], [RED, GREEN, CYAN], "{depth:?}");
+            assert!(shown[3][1] >= 254 && shown[3][2] <= 1, "{shown:?}");
+            assert_eq!(shown[4], RED, "the clip ends before it");
+            assert_eq!(renderer.core.resources.pipelines.depth_format, depth);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_depth_of_an_effect_hides_nothing_above_it() -> anyhow::Result<()> {
+        let nearest = EffectShader {
+            label: "nearest",
+            half_source: None,
+            source: "
+                @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    return vec4f(f32(i & 1u) * 4. - 1., f32(i >> 1u) * 4. - 1., 1., 1.);
+                }
+                @fragment fn fragment() -> @location(0) vec4f {
+                    return vec4f(0., 0., 1., 1.);
+                }
+            ",
+        };
+        let bounds = quad(0., 0., 64., 64., gpui::red()).bounds;
+        let fill = EffectStep::Draw {
+            shader: nearest,
+            vertex: "vertex",
+            fragment: "fragment",
+            bindings: Vec::new(),
+            target: EffectTarget::Frame,
+            blend: EffectBlend::Replace,
+            vertices: 0..3,
+            area: Some(bounds),
+        };
+        let mut scene = Scene::default();
+        let effect = BackdropEffect {
+            bounds,
+            textures: Vec::new(),
+            steps: vec![fill],
+        };
+        paint(&mut scene, effect, 64.);
+        scene.insert_primitive(quad(0., 0., 32., 64., gpui::red()));
+        scene.finish();
+        let image = WgpuHeadlessRenderer::new()?.render_scene_to_image(&scene, size())?;
+        assert_eq!([16, 48].map(|x| pixel(&image, x, 32)), [RED, BLUE]);
         Ok(())
     }
 

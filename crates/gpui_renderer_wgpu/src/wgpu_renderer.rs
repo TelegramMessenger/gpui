@@ -2144,7 +2144,31 @@ impl WgpuRendererCore {
             return (gpui::EffectState::unsupported(), None);
         }
         self.effects
-            .state(&self.resources.device, self.target_format, effect)
+            .state(&self.resources.device, self.scene_formats(), effect)
+    }
+
+    fn scene_formats(&self) -> effect::SceneFormats {
+        effect::SceneFormats {
+            color: self.target_format,
+            depth: self.resources.pipelines.depth_format,
+        }
+    }
+
+    /// Runs effects that don't overlap and begins the pass that draws the scene above them.
+    fn begin_scene_pass_with_effects<'a>(
+        &mut self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        frame: &effect::Frame<'_>,
+        depth_view: &wgpu::TextureView,
+        group: &[&gpui::PlacedEffect],
+        queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
+    ) -> Result<wgpu::RenderPass<'a>> {
+        let (device, queue) = (&self.resources.device, &self.resources.queue);
+        let runs = self.effects.run(device, queue, encoder, frame, group)?;
+        let load = wgpu::LoadOp::Load;
+        let mut pass = begin_scene_pass(encoder, frame.view, depth_view, frame.size, load, queries);
+        self.effects.finish(device, queue, &mut pass, frame, runs)?;
+        Ok(pass)
     }
 
     fn render_frame(
@@ -2704,30 +2728,24 @@ impl WgpuRendererCore {
                             let frame = effect::Frame {
                                 texture: frame_texture,
                                 view: frame_view,
-                                view_format: self.target_format,
+                                formats: self.scene_formats(),
                                 size,
                                 scissor,
                             };
-                            for group in effect::groups(&effects) {
-                                self.effects.run(
-                                    &self.resources.device,
-                                    &self.resources.queue,
-                                    encoder,
-                                    &frame,
-                                    group,
+                            let mut groups: Vec<_> = effect::groups(&effects).collect();
+                            let last = groups.pop().unwrap_or_default();
+                            for group in groups {
+                                let pass = self.begin_scene_pass_with_effects(
+                                    encoder, &frame, depth_view, group, queries,
                                 )?;
+                                end_scene_pass(pass, queries);
                             }
-                            pass = begin_scene_pass(
-                                encoder,
-                                frame_view,
-                                depth_view,
-                                size,
-                                wgpu::LoadOp::Load,
-                                queries,
-                            );
-                            if let Some((x, y, w, h)) = scissor {
-                                pass.set_scissor_rect(x, y, w, h);
-                            }
+                            pass = self.begin_scene_pass_with_effects(
+                                encoder, &frame, depth_view, last, queries,
+                            )?;
+                            let whole = (0, 0, size.width.0 as u32, size.height.0 as u32);
+                            let (x, y, w, h) = scissor.unwrap_or(whole);
+                            pass.set_scissor_rect(x, y, w, h);
                             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
                             self.draw_opaque_quads(
                                 &scene.quads,
