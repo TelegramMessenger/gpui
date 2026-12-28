@@ -37,6 +37,31 @@ pub struct BackdropEffect {
 }
 
 impl BackdropEffect {
+    pub(crate) fn filter_end(&self) -> Option<usize> {
+        let first = self
+            .steps
+            .iter()
+            .position(|s| s.target() == EffectTarget::Frame)?;
+        let (filter, draws) = self.steps.split_at(first);
+        let local = |s: &EffectStep| s.target() == EffectTarget::Frame && !s.reads_around();
+        (filter.iter().any(EffectStep::reads_around)
+            && filter.iter().all(|s| matches!(s.target(), EffectTarget::Texture { .. }))
+            && !filter.iter().flat_map(EffectStep::bindings).any(|b| {
+                matches!(b, EffectBinding::Image(i) if matches!(i.contents, EffectContents::Kept))
+            })
+            && draws.iter().all(local)).then_some(first)
+    }
+
+    fn outputs(&self, first: usize) -> impl Iterator<Item = usize> + '_ {
+        self.steps[first..]
+            .iter()
+            .flat_map(EffectStep::bindings)
+            .filter_map(|b| match b {
+                EffectBinding::Texture(i) | EffectBinding::TextureMip(i, _) => Some(*i),
+                _ => None,
+            })
+    }
+
     /// Whether `self` and `other` touch the same [`EffectContents::Kept`] image with at least one write.
     pub fn shares_kept_image(&self, other: &Self) -> bool {
         let writes = |effect: &Self, target: &Rc<EffectImage>| {
@@ -485,6 +510,10 @@ impl PlacedEffect {
     /// An image or a program counts by its address, so a key is only good while an [`EffectImages`] of its scene is
     /// kept.
     pub(crate) fn content_key(&self) -> u64 {
+        self.steps_key(self.effect.steps.len())
+    }
+
+    pub(crate) fn steps_key(&self, count: usize) -> u64 {
         let Self { effect, clip } = self;
         let BackdropEffect {
             bounds,
@@ -492,9 +521,12 @@ impl PlacedEffect {
             steps,
         } = &**effect;
         let mut hasher = DefaultHasher::new();
-        (bounds, clip, textures, steps.len()).hash(&mut hasher);
-        for step in steps {
+        (bounds, clip, textures, count).hash(&mut hasher);
+        for step in &steps[..count] {
             step.hash_content(&mut hasher);
+        }
+        for slot in effect.outputs(count) {
+            slot.hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -906,6 +938,49 @@ pub mod test_effects {
                 draw_over(COPY, area, frame_size, EffectBinding::Texture(0)),
             ],
         }
+    }
+
+    #[doc(hidden)]
+    pub fn filtered_panels() -> impl Iterator<Item = (Scene, usize)> {
+        let cases = [
+            (false, 0., 1., 2),
+            (true, 0., 1., 0),
+            (false, 0., 0.5, 0),
+            (false, 0., 0.4, 0),
+            (false, 16., 0.5, 2),
+            (true, 16., 0.5, 0),
+        ];
+        cases.into_iter().map(|(caret, x, opacity, count)| {
+            let mut scene = Scene::default();
+            let bounds = pixels(0., 0., 64., 64.);
+            let clip = ContentMask { bounds };
+            let fill = |bounds, color: crate::Hsla| crate::Quad {
+                bounds, content_mask: clip, background: color.into(), ..Default::default()
+            };
+            scene.insert_primitive(fill(bounds, crate::red()));
+            scene.insert_primitive(fill(pixels(x, 0., 32., 64.), crate::blue()));
+            for side in [64., 40.] {
+                let mut panel = channel_rotation([0., 0., side, side], [64, 64]);
+                panel.bounds = bounds;
+                if side == 40. && let EffectStep::Draw { shader, bindings, blend, .. } = &mut panel.steps[1] {
+                    *shader = with_vertex(EffectShader {
+                        label: "test_fade",
+                        source: "@fragment fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+                            return textureLoad(source, vec2i(pos.xy), 0) * params.frame_size.z;
+                        }",
+                        half_source: None,
+                    });
+                    *blend = EffectBlend::SourceOver;
+                    bindings[0] = EffectBinding::Uniform(Rc::from([0., 0., side, side, 64., 64., opacity, 0.]));
+                }
+                scene.insert_primitive(crate::PaintCustom::backdrop_effect(Rc::new(panel), clip));
+            }
+            if caret {
+                scene.insert_primitive(fill(pixels(30., 20., 1., 12.), crate::white()));
+            }
+            scene.finish();
+            (scene, count)
+        })
     }
 
     /// A generated shader that fills the target with what `result` says, a WGSL expression that can use the uniform

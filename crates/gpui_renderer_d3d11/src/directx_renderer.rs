@@ -944,7 +944,7 @@ impl D3D11Renderer {
         clear_color: [f32; 4],
         buffer_count: usize,
     ) -> Result<()> {
-        let damage = self.damage.advance(
+        let damage = self.damage.advance_with_effects(
             scene,
             &self.atlas.take_changes(),
             FrameTarget {
@@ -953,6 +953,7 @@ impl D3D11Renderer {
                 clear_color,
             },
             buffer_count,
+            &mut self.effects.pool,
         );
         if damage.bounds.is_empty() {
             return Ok(());

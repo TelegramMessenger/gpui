@@ -81,7 +81,9 @@ pub(super) struct Effects {
     alignment: usize,
     /// A copy of the frame. Only the parts below effects are kept up to date.
     snapshot: Option<wgpu::Texture>,
-    pool: EffectTexturePool<EffectTexture, wgpu::Texture>,
+    #[cfg(test)]
+    pub(super) dispatches: usize,
+    pub(super) pool: EffectTexturePool<EffectTexture, wgpu::Texture>,
     images: FxHashMap<*const EffectImage, CachedImage>,
 }
 
@@ -266,6 +268,8 @@ impl Effects {
                 .min_uniform_buffer_offset_alignment
                 .max(limits.min_storage_buffer_offset_alignment) as usize,
             snapshot: None,
+            #[cfg(test)]
+            dispatches: 0,
             pool: EffectTexturePool::default(),
             images: Default::default(),
         }
@@ -322,7 +326,7 @@ impl Effects {
         } else if self.snapshot.take().is_some() {
             self.clear_views();
         }
-        if evicted || images_count != self.images.len() {
+        if !has_effects || evicted || images_count != self.images.len() {
             self.clear_views();
         }
     }
@@ -356,6 +360,7 @@ impl Effects {
 
     /// Forgets the images, whose steps may sit in an encoder that was never submitted.
     pub(super) fn discard_images(&mut self) {
+        self.pool.clear();
         self.clear_views();
         self.images.clear();
     }
@@ -388,7 +393,10 @@ impl Effects {
                     &effect.steps,
                 )
                 .and_then(|pipelines| {
-                    let textures = self.allocate(device, &effect.textures, &effect.steps)?;
+                    let (textures, next) = match self.pool.filtered(placed) {
+                        Some(hit) => hit,
+                        None => (self.allocate(device, &effect.textures, &effect.steps)?, 0),
+                    };
                     let copied = copied.clone().filter(|_| reads_copy(effect, can_sample));
                     Ok(Run {
                         placed,
@@ -396,7 +404,7 @@ impl Effects {
                         copied,
                         pipelines,
                         textures,
-                        next: 0,
+                        next,
                     })
                 });
             match prepared {
@@ -428,6 +436,12 @@ impl Effects {
                     &upload.data[upload.flushed..],
                 );
                 upload.flushed = upload.data.len();
+            }
+        }
+        if result.is_ok() {
+            for run in &runs {
+                self.pool
+                    .save_filter(run.placed, &run.textures, PartialEq::eq);
             }
         }
         if self.pool.end_run() {
@@ -927,6 +941,10 @@ impl Effects {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(workgroups[0], workgroups[1], 1);
+        #[cfg(test)]
+        {
+            self.dispatches += 1;
+        }
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-use super::{Scissor, WgpuRendererCore, effect};
+use super::{Scissor, WgpuRendererCore};
 use anyhow::Result;
 use gpui::{
     Bounds, Corners, DamageRegion, DevicePixels, Edges, FrameTarget, MAX_DAMAGE_REGIONS, Quad,
@@ -57,7 +57,7 @@ impl WgpuRendererCore {
             width: DevicePixels(extent.width as i32),
             height: DevicePixels(extent.height as i32),
         };
-        let damage = self.damage.advance(
+        let damage = self.damage.advance_with_effects(
             scene,
             &self.atlas.take_changes(),
             FrameTarget {
@@ -67,13 +67,13 @@ impl WgpuRendererCore {
                     .map(|channel| channel as f32),
             },
             1,
+            &mut self.effects.pool,
         );
         let regions = damage
-            .separate_regions()
+            .regions_over_effects(scene, [extent.width, extent.height])
             .into_iter()
             .map(Bounds::from)
             .collect::<SmallVec<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>>();
-        let regions = effect::cover_reads(scene, &regions, size);
         let changed = regions
             .iter()
             .map(|region| f64::from(region.size.width.0) * f64::from(region.size.height.0))
@@ -223,7 +223,7 @@ pub(super) fn uncovered(quads: &[Quad], scissor: Scissor) -> SmallVec<[Scissor; 
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use super::super::{OffscreenRenderTarget, WgpuHeadlessRenderer};
+    use super::super::{OffscreenRenderTarget, WgpuHeadlessRenderer, effect};
     use super::*;
     use anyhow::Context as _;
     use gpui::{
@@ -392,6 +392,19 @@ mod tests {
 
     fn effect(effect: BackdropEffect, clip: Bounds<ScaledPixels>) -> Primitive {
         PaintCustom::backdrop_effect(Rc::new(effect), ContentMask { bounds: clip }).into()
+    }
+
+    #[test]
+    fn unchanged_backdrops_skip_filter_dispatches() -> Result<()> {
+        let mut partial = renderer(64, 64)?;
+        let mut full = renderer(64, 64)?;
+        for (scene, count) in test_effects::filtered_panels() {
+            let before = partial.core.effects.dispatches;
+            let got = redraw_changes(&mut partial, &scene)?;
+            assert!(got == full.render_scene_to_image(&scene, device_size(64, 64))?);
+            assert_eq!(partial.core.effects.dispatches - before, count);
+        }
+        Ok(())
     }
 
     #[test]

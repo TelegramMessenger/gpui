@@ -167,6 +167,7 @@ pub struct Damage {
     /// How often no slot was free. The more often, the more pixels a change may add to a region,
     /// so that frames that change everywhere take few searches for the closest regions.
     overflows: i64,
+    filtered: Vec<usize>,
 }
 
 impl Damage {
@@ -174,18 +175,27 @@ impl Damage {
     /// left if `sparse` is false or drawing the regions saves too little.
     pub fn over_effects(&self, scene: &Scene, size: [u32; 2], sparse: bool) -> Self {
         let mut covered = Self::default();
-        let regions = cover_effects(scene, self.separate_regions(), size);
+        let regions = self.regions_over_effects(scene, size);
         for (slot, region) in covered.regions.iter_mut().zip(&regions) {
             *slot = *region;
             covered.bounds = covered.bounds.union(*region);
         }
         covered.count = regions.len();
         if !sparse || covered.sparse_regions().is_none() {
-            let whole = cover_effects(scene, [self.bounds], size);
+            let whole = cover_reads(scene, [self.bounds], size, &self.filtered);
             covered.count = 0;
             covered.bounds = whole.first().copied().unwrap_or_default();
         }
         covered
+    }
+
+    #[doc(hidden)]
+    pub fn regions_over_effects(
+        &self,
+        scene: &Scene,
+        size: [u32; 2],
+    ) -> SmallVec<[DamageRegion; MAX_DAMAGE_REGIONS]> {
+        cover_reads(scene, self.separate_regions(), size, &self.filtered)
     }
 
     fn add(&mut self, region: DamageRegion) {
@@ -297,11 +307,23 @@ impl Damage {
 pub fn cover_effects(
     scene: &Scene,
     regions: impl IntoIterator<Item = DamageRegion>,
+    size: [u32; 2],
+) -> SmallVec<[DamageRegion; MAX_DAMAGE_REGIONS]> {
+    cover_reads(scene, regions, size, &[])
+}
+
+fn cover_reads(
+    scene: &Scene,
+    regions: impl IntoIterator<Item = DamageRegion>,
     [width, height]: [u32; 2],
+    filtered: &[usize],
 ) -> SmallVec<[DamageRegion; MAX_DAMAGE_REGIONS]> {
     let mut reads = SmallVec::<[DamageRegion; MAX_DAMAGE_REGIONS]>::new();
     let mut fills = SmallVec::<[DamageRegion; MAX_DAMAGE_REGIONS]>::new();
     for placed in scene.customs.iter().filter_map(PaintCustom::effect) {
+        if filtered.contains(&std::ptr::from_ref(placed).addr()) {
+            continue;
+        }
         let bounds = placed.effect.bounds;
         let Some(drawn) = effect_scissor(bounds, Some(&placed.clip), width, height) else {
             continue;
@@ -438,6 +460,7 @@ impl DamageScratch {
 /// processor time than it saves.
 #[derive(Default)]
 pub struct FrameDamage {
+    effect_environment: (f32, crate::WindowAppearance),
     target: Option<FrameTarget>,
     batches: Vec<PrimitiveBatch>,
     batches_retention: BufferRetention,
@@ -451,6 +474,68 @@ pub struct FrameDamage {
 }
 
 impl FrameDamage {
+    #[doc(hidden)]
+    pub fn advance_with_effects<K: crate::EffectPoolKey, T: Clone>(
+        &mut self,
+        scene: &Scene,
+        atlas: &AtlasChanges,
+        target: FrameTarget,
+        buffer_count: usize,
+        pool: &mut crate::EffectTexturePool<K, T>,
+    ) -> Damage {
+        let reset = self.target != Some(target)
+            || !atlas.is_empty()
+            || self.effect_environment != scene.effect_environment;
+        self.effect_environment = scene.effect_environment;
+        let mut damage = self.advance(scene, atlas, target, buffer_count);
+        let mut filters = Vec::new();
+        if self.target.is_some() && scene.has_effects() && scene.composite_groups().is_empty() {
+            let mut start = 0;
+            let mut below: Vec<(DamageRegion, u64, &crate::BackdropEffect)> = Vec::new();
+            for batch in scene.batches() {
+                let offset = start;
+                start += batch_len(&batch);
+                let PrimitiveBatch::Customs(range) = batch else {
+                    continue;
+                };
+                let effects = scene.customs[range].iter().filter_map(PaintCustom::effect);
+                for (i, placed) in effects.enumerate() {
+                    let effect = &placed.effect;
+                    let area = DamageRegion::from(
+                        effect_scissor(effect.bounds, None, target.width, target.height)
+                            .unwrap_or_default(),
+                    );
+                    let mut inputs = FxHasher::default();
+                    for item in &self.painted[..offset + i] {
+                        if !area.intersect(item.region).is_empty() {
+                            inputs.write_u64(item.key);
+                        }
+                    }
+                    for &(region, hash, earlier) in &below {
+                        if !area.intersect(region).is_empty() || effect.shares_kept_image(earlier) {
+                            inputs.write_u64(hash);
+                        }
+                    }
+                    let inputs = inputs.finish();
+                    below.push((area, key(inputs, &self.painted[offset + i].key), effect));
+                    if let Some(first) = effect.filter_end() {
+                        let filter = key(inputs, &placed.steps_key(first));
+                        filters.push((std::ptr::from_ref(placed).addr(), filter, first));
+                    }
+                }
+            }
+        }
+        damage.filtered = pool.plan(filters, reset);
+        if buffer_count > 1
+            && scene.has_effects()
+            && let Some(last) = self.recent.back_mut()
+        {
+            last.filtered.clone_from(&damage.filtered);
+            *last = last.over_effects(scene, [target.width, target.height], true);
+        }
+        damage
+    }
+
     /// Makes the next frames redraw everything, because the buffers' contents are unknown.
     pub fn reset(&mut self) {
         self.target = None;
@@ -1422,6 +1507,39 @@ mod tests {
         height: 100,
         clear_color: [0.0; 4],
     };
+
+    #[test]
+    fn retained_filters_follow_their_window_and_budget() {
+        let mut pool = crate::EffectTexturePool::<crate::EffectTexture, u32>::default();
+        let mut history = FrameDamage::default();
+        let (mut scene, _) = test_effects::filtered_panels().next().unwrap();
+        let texture = scene.customs[0].effect().unwrap().effect.textures[0];
+        let mut advance = |scene: &Scene, budget| {
+            pool.bytes_limit = budget;
+            history.advance_with_effects(scene, &AtlasChanges::default(), TARGET, 3, &mut pool);
+            pool.begin_frame(1);
+            let placed = scene.customs.first()?.effect()?;
+            if pool.filtered(placed).is_some() {
+                return Some(true);
+            }
+            let value = pool.acquire(texture, || {}, || Ok::<_, ()>(1)).ok()?;
+            pool.save_filter(placed, &[value], PartialEq::eq);
+            pool.end_run();
+            Some(false)
+        };
+        let budget = texture.byte_size();
+        assert_eq!(advance(&scene, 0), Some(false));
+        assert_eq!(advance(&scene, budget), Some(false));
+        assert_eq!(advance(&scene, budget), Some(true));
+        assert_eq!(advance(&scene, 0), Some(false));
+        assert_eq!(advance(&scene, budget), Some(false));
+        scene.effect_environment.0 = 2.;
+        assert_eq!(advance(&scene, budget), Some(false));
+        scene.effect_environment.1 = crate::WindowAppearance::Dark;
+        assert_eq!(advance(&scene, budget), Some(false));
+        assert_eq!(advance(&Scene::default(), budget), None);
+        assert_eq!(advance(&scene, budget), Some(false));
+    }
 
     #[test]
     fn only_effects_that_read_around_grow_the_damage() {

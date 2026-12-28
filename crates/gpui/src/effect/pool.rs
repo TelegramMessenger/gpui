@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use super::{EffectStep, EffectTexture, effect_texture_aliases};
+use super::{EffectStep, EffectTexture, PlacedEffect, effect_texture_aliases};
 
 /// Unused textures are dropped while the pool takes more than this.
 #[doc(hidden)]
@@ -46,6 +46,7 @@ pub struct EffectPoolScope(u32);
 pub struct PooledEffectTexture<K, T> {
     pub key: K,
     pub texture: T,
+    filter: Option<(u64, usize)>,
     in_use_scope: u32,
     last_frame: u64,
     last_run: u64,
@@ -53,7 +54,7 @@ pub struct PooledEffectTexture<K, T> {
 
 impl<K, T> PooledEffectTexture<K, T> {
     pub fn is_in_use(&self) -> bool {
-        self.in_use_scope != 0
+        self.in_use_scope != 0 || self.filter.is_some()
     }
 }
 
@@ -74,6 +75,8 @@ pub struct EffectTexturePool<K, T> {
     frame: u64,
     run: u64,
     scope: u32,
+    filters: Vec<(usize, u64, usize)>,
+    planned: bool,
     peak_bytes: u64,
 }
 
@@ -87,12 +90,75 @@ impl<K, T> Default for EffectTexturePool<K, T> {
             frame: 0,
             run: 0,
             scope: 1,
+            filters: Vec::new(),
+            planned: false,
             peak_bytes: 0,
         }
     }
 }
 
 impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
+    pub(crate) fn plan(&mut self, filters: Vec<(usize, u64, usize)>, reset: bool) -> Vec<usize> {
+        self.planned = true;
+        self.filters = filters;
+        let mut hits = Vec::new();
+        let reset = reset || self.bytes() > self.bytes_limit;
+        for entry in &mut self.entries {
+            let Some((key, _)) = entry.filter else {
+                continue;
+            };
+            if !reset && let Some(&(id, _, _)) = self.filters.iter().find(|f| f.1 == key) {
+                entry.last_frame = self.frame + 1;
+                hits.push(id);
+            } else {
+                entry.filter = None;
+            }
+        }
+        hits
+    }
+
+    fn filter(&self, placed: &PlacedEffect) -> Option<(u64, usize)> {
+        let id = std::ptr::from_ref(placed).addr();
+        self.filters.iter().find(|f| f.0 == id).map(|f| (f.1, f.2))
+    }
+
+    pub fn filtered(&self, placed: &PlacedEffect) -> Option<(Vec<T>, usize)> {
+        let (key, first) = self.filter(placed)?;
+        let mut slots = Vec::new();
+        for entry in &self.entries {
+            if let Some((owner, i)) = entry.filter
+                && owner == key
+            {
+                slots.resize(placed.effect.textures.len(), entry.texture.clone());
+                slots[i] = entry.texture.clone();
+            }
+        }
+        (!slots.is_empty()).then_some((slots, first))
+    }
+
+    pub fn save_filter(
+        &mut self,
+        placed: &PlacedEffect,
+        textures: &[T],
+        same: impl Fn(&T, &T) -> bool,
+    ) {
+        let Some((key, first)) = self.filter(placed) else {
+            return;
+        };
+        if self.bytes() > self.bytes_limit {
+            return;
+        }
+        for i in placed.effect.outputs(first) {
+            if let Some(entry) = self
+                .entries
+                .iter_mut()
+                .find(|e| same(&e.texture, &textures[i]))
+            {
+                entry.filter = Some((key, i));
+            }
+        }
+    }
+
     pub fn frame(&self) -> u64 {
         self.frame
     }
@@ -122,6 +188,7 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
     }
 
     pub fn clear(&mut self) {
+        self.filters.clear();
         self.entries.clear();
         self.entries.shrink_to_fit();
         self.dropped.clear();
@@ -131,6 +198,10 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
 
     /// Advances the frame counter, drops idle textures, and clears active leases.
     pub fn begin_frame(&mut self, idle_frames: u64) -> bool {
+        if !std::mem::take(&mut self.planned) && !self.filters.is_empty() {
+            self.plan(Vec::new(), true);
+            self.planned = false;
+        }
         self.frame += 1;
         let oldest = self.frame.saturating_sub(idle_frames);
         let removed = self.retain_entries(|entry| entry.last_frame >= oldest);
@@ -256,6 +327,7 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
                 self.entries.push(PooledEffectTexture {
                     key,
                     texture,
+                    filter: None,
                     in_use_scope: 0,
                     last_frame: 0,
                     last_run: 0,

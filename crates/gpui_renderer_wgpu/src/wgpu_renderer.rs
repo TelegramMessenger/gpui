@@ -2313,7 +2313,7 @@ impl WgpuRendererCore {
             .peekable();
         let effects_on = effects.peek().is_some() && self.effects.usable(frame_texture);
         let covered = damage
-            .filter(|_| effects_on)
+            .filter(|_| effects_on && copy_to.is_none())
             .map(|regions| effect::cover_reads(scene, regions, size));
         let scissors = redraw_scissors(covered.as_deref().or(damage), size);
         let mut instance_offset = 0;

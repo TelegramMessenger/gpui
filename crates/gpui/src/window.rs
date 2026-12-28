@@ -5567,6 +5567,7 @@ impl Window {
                 scale_factor,
             );
         }
+        self.rendered_frame.scene.effect_environment = (self.scale_factor, self.appearance);
         self.rendered_frame.scene.finish();
         self.advance_scene_animations(cx);
         let painted_images_used = self.rendered_frame.painted_images.len();
@@ -11528,6 +11529,7 @@ impl Window {
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
+        self.rendered_frame.scene.effect_environment = (self.scale_factor, self.appearance);
         self.rendered_frame.scene.finish();
         self.rendered_frame
             .records

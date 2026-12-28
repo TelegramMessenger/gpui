@@ -68,7 +68,9 @@ pub(super) struct Effects {
     generated: EffectPrograms,
     fixed: Option<FixedState>,
     snapshot: Option<Rc<Texture>>,
-    pool: EffectTexturePool<EffectTexture, Rc<Texture>>,
+    #[cfg(test)]
+    pub(super) dispatches: usize,
+    pub(super) pool: EffectTexturePool<EffectTexture, Rc<Texture>>,
     images: HashMap<*const EffectImage, CachedImage>,
     buffers: Vec<PooledBuffer>,
 }
@@ -91,7 +93,7 @@ struct FixedState {
 }
 
 /// A texture and a view of it for everything that its format allows.
-struct Texture {
+pub(super) struct Texture {
     texture: ID3D11Texture2D,
     description: EffectTexture,
     whole: Option<ID3D11ShaderResourceView>,
@@ -195,6 +197,8 @@ impl Effects {
             generated: EffectPrograms::default(),
             fixed: None,
             snapshot: None,
+            #[cfg(test)]
+            dispatches: 0,
             pool: EffectTexturePool::default(),
             images: HashMap::new(),
             buffers: Vec::new(),
@@ -609,7 +613,10 @@ impl Effects {
                 }
             }
         }
-        let textures = self.allocate(device, &effect.textures, &effect.steps)?;
+        let (textures, first) = match self.pool.filtered(placed) {
+            Some(hit) => hit,
+            None => (self.allocate(device, &effect.textures, &effect.steps)?, 0),
+        };
         let snapshot = self.snapshot.clone();
         let sources = Sources {
             textures: &textures,
@@ -618,7 +625,7 @@ impl Effects {
         };
         // The part of the frame that changed since it was last copied to the snapshot.
         let mut stale = Some(effect.bounds);
-        for step in &effect.steps {
+        for step in &effect.steps[first..] {
             if step.reads_frame()
                 && let Some(area) = stale.take()
             {
@@ -654,6 +661,7 @@ impl Effects {
                 }
             }
         }
+        self.pool.save_filter(placed, &textures, Rc::ptr_eq);
         Ok(())
     }
 
@@ -824,6 +832,10 @@ impl Effects {
             context.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
             let unbound = vec![None; resources.len()];
             context.CSSetShaderResources(0, Some(&unbound));
+        }
+        #[cfg(test)]
+        {
+            self.dispatches += 1;
         }
         Ok(())
     }
@@ -1659,6 +1671,20 @@ mod tests {
             vertices: 0..3,
             area: Some(bounds(x, y, width, height)),
         }
+    }
+
+    #[test]
+    fn unchanged_backdrops_skip_filter_dispatches() -> Result<()> {
+        let mut partial = test_renderer(64, 64)?;
+        let mut full = test_renderer(64, 64)?;
+        for (scene, count) in test_effects::filtered_panels() {
+            let before = partial.effects.dispatches;
+            partial.render_changes(&scene, CLEAR, 1)?;
+            let got = partial.read_render_target(WindowBackgroundAppearance::Opaque)?;
+            assert!(got == render(&mut full, &scene)?);
+            assert_eq!(partial.effects.dispatches - before, count);
+        }
+        Ok(())
     }
 
     #[test]

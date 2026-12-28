@@ -229,6 +229,7 @@ struct SceneRetention {
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
+    pub(crate) effect_environment: (f32, crate::WindowAppearance),
     /// Transient buffer holding primitives only while nested layers are open.
     layer_primitives: Vec<Primitive>,
     primitive_bounds: BoundsTree,
