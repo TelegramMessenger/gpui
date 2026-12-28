@@ -294,8 +294,9 @@ pub enum EffectBinding {
     /// The frame as the previous steps left it, at its own size. Only the pixels inside the effect's bounds are
     /// defined.
     Frame,
-    /// Like [`Self::Frame`], for a step that draws to the frame and loads no pixel but the one that it draws.
-    /// When a part of the frame changes, only that part of the effect is drawn again.
+    /// Like [`Self::Frame`], for a step that draws to the frame or to [`EffectTarget::Kept`] and loads no pixel of the
+    /// frame but the one below the one that it draws. When a part of the frame changes, only that part of the effect
+    /// is drawn again, and only that part of a kept image is defined. Load a kept pixel where it was kept.
     FramePixel,
     /// All mip levels of one of the effect's textures.
     Texture(usize),
@@ -465,7 +466,9 @@ impl EffectStep {
     pub fn reads_around(&self) -> bool {
         self.bindings().iter().any(|binding| match binding {
             EffectBinding::Frame => true,
-            EffectBinding::FramePixel => self.target() != EffectTarget::Frame,
+            EffectBinding::FramePixel => {
+                !matches!(self.target(), EffectTarget::Frame | EffectTarget::Kept)
+            }
             _ => false,
         })
     }
@@ -1018,7 +1021,12 @@ pub mod test_effects {
     pub fn keep(image: Rc<EffectImage>) -> BackdropEffect {
         let size = image.texture.size;
         let [width, height] = size.map(|side| side as f32);
-        let mut step = draw_over(INVERT, [0., 0., width, height], size, EffectBinding::Frame);
+        let mut step = draw_over(
+            INVERT,
+            [0., 0., width, height],
+            size,
+            EffectBinding::FramePixel,
+        );
         if let EffectStep::Draw {
             bindings,
             target,
@@ -1215,5 +1223,35 @@ mod tests {
             step(EffectTarget::Frame, true),
             step(EffectTarget::Frame, false),
         ]));
+    }
+
+    #[test]
+    fn a_step_that_keeps_the_pixel_below_it_does_not_read_around() {
+        let step = |binding: EffectBinding, target: EffectTarget| EffectStep::Draw {
+            shader: EffectShader {
+                label: "test",
+                source: "",
+                half_source: None,
+            },
+            vertex: "v",
+            fragment: "f",
+            bindings: vec![binding],
+            target,
+            blend: EffectBlend::Replace,
+            vertices: 0..4,
+            area: None,
+        };
+        let texture = EffectTarget::Texture { index: 0, mip: 0 };
+        for (target, by_pixel) in [
+            (EffectTarget::Frame, false),
+            (EffectTarget::Kept, false),
+            (texture, true),
+        ] {
+            assert!(step(EffectBinding::Frame, target).reads_around());
+            assert_eq!(
+                step(EffectBinding::FramePixel, target).reads_around(),
+                by_pixel
+            );
+        }
     }
 }

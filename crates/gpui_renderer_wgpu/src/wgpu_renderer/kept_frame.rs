@@ -922,4 +922,47 @@ mod tests {
         assert!(partial == full);
         Ok(())
     }
+
+    #[test]
+    fn a_change_in_a_group_redraws_only_its_part() -> Result<()> {
+        const FRAME: [u32; 2] = [128, 128];
+        let (mut renderer, mut other) = (renderer(128, 128)?, renderer(128, 128)?);
+        let whole = bounds(0.0, 0.0, 128.0, 128.0);
+        let kept = [(); 2].map(|_| test_effects::kept_image(FRAME));
+        let make_scene = |[below, inside]: [f32; 2]| {
+            let [first, second] = kept.clone();
+            scene([
+                quad(whole, gpui::white()),
+                quad(bounds(below, 8.0, 8.0, 8.0), gpui::red()),
+                effect(test_effects::keep(first.clone()), whole),
+                quad(whole, gpui::green()),
+                quad(bounds(8.0, inside, 8.0, 8.0), gpui::blue().opacity(0.5)),
+                effect(test_effects::keep(second.clone()), whole),
+                effect(
+                    test_effects::image_over(first, [0.0, 0.0, 64.0, 128.0], FRAME),
+                    whole,
+                ),
+                effect(
+                    test_effects::image_over(second, [64.0, 0.0, 64.0, 128.0], FRAME),
+                    whole,
+                ),
+            ])
+        };
+        keep_frame(&mut renderer, &make_scene([8.0, 80.0]))?;
+        for places in [[16.0, 80.0], [16.0, 90.0], [70.0, 20.0], [70.0, 21.0]] {
+            let scene = make_scene(places);
+            let partial = redraw_changes(&mut renderer, &scene)?;
+            let full = other.render_scene_to_image(&scene, device_size(128, 128))?;
+            assert!(partial == full, "{places:?}");
+            assert!(renderer.core.kept_frame.is_some(), "{places:?}");
+        }
+        let changes = [Bounds {
+            origin: point(DevicePixels(8), DevicePixels(80)),
+            size: device_size(8, 8),
+        }];
+        let covered =
+            effect::cover_reads(&make_scene([8.0, 80.0]), &changes, device_size(128, 128));
+        assert_eq!(covered[..], changes);
+        Ok(())
+    }
 }
