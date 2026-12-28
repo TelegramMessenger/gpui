@@ -127,6 +127,7 @@ fn shell_quote(value: &str) -> String {
 fn is_uri_of(uri: &str, path: &Path) -> bool {
     Url::parse(uri)
         .ok()
+        .filter(|url| url.scheme() == "file")
         .and_then(|url| url.to_file_path().ok())
         .is_some_and(|file| file == path)
 }
@@ -1274,5 +1275,11 @@ mod tests {
             assert!(contents.contains(&format!("href=\"file:///home/alice/file-{index}.txt\"")));
         }
         assert_eq!(contents.matches("<bookmark ").count(), 6);
+    }
+
+    #[test]
+    fn ignores_non_file_uri_schemes_when_matching_paths() {
+        assert!(!is_uri_of("trash:///tmp/a.txt", Path::new("/tmp/a.txt")));
+        assert!(is_uri_of("file:///tmp/a.txt", Path::new("/tmp/a.txt")));
     }
 }
