@@ -5197,6 +5197,7 @@ fn create_font_cursor(
         CursorStyle::ResizeUpDown | CursorStyle::ResizeRow => 116,             // sb_v_double_arrow
         CursorStyle::ResizeUpLeftDownRight => 14, // bottom_right_corner
         CursorStyle::ResizeUpRightDownLeft => 12, // bottom_left_corner
+        CursorStyle::ScrollUpDown | CursorStyle::ScrollUp | CursorStyle::ScrollDown => 52, // fleur
     };
     let font = connection.generate_id()?;
     connection.open_font(font, b"cursor")?;

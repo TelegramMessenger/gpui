@@ -3059,9 +3059,15 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::ResizeLeft => msg_send![class!(NSCursor), resizeLeftCursor],
             CursorStyle::ResizeRight => msg_send![class!(NSCursor), resizeRightCursor],
             CursorStyle::ResizeColumn => msg_send![class!(NSCursor), resizeLeftRightCursor],
-            CursorStyle::ResizeRow => msg_send![class!(NSCursor), resizeUpDownCursor],
-            CursorStyle::ResizeUp => msg_send![class!(NSCursor), resizeUpCursor],
-            CursorStyle::ResizeDown => msg_send![class!(NSCursor), resizeDownCursor],
+            CursorStyle::ResizeRow | CursorStyle::ScrollUpDown => {
+                msg_send![class!(NSCursor), resizeUpDownCursor]
+            }
+            CursorStyle::ResizeUp | CursorStyle::ScrollUp => {
+                msg_send![class!(NSCursor), resizeUpCursor]
+            }
+            CursorStyle::ResizeDown | CursorStyle::ScrollDown => {
+                msg_send![class!(NSCursor), resizeDownCursor]
+            }
 
             // Undocumented, private class methods:
             // https://stackoverflow.com/questions/27242353/cocoa-predefined-resize-mouse-cursor

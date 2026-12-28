@@ -246,6 +246,7 @@ pub(crate) fn css_cursor(style: CursorStyle) -> &'static str {
         CursorStyle::DragLink => "alias",
         CursorStyle::DragCopy => "copy",
         CursorStyle::ContextualMenu => "context-menu",
+        CursorStyle::ScrollUpDown | CursorStyle::ScrollUp | CursorStyle::ScrollDown => "all-scroll",
     }
 }
 

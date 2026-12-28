@@ -42,5 +42,8 @@ pub(super) fn to_shape(style: CursorStyle) -> Shape {
         CursorStyle::DragLink => Shape::Alias,
         CursorStyle::DragCopy => Shape::Copy,
         CursorStyle::ContextualMenu => Shape::ContextMenu,
+        CursorStyle::ScrollUpDown | CursorStyle::ScrollUp | CursorStyle::ScrollDown => {
+            Shape::AllScroll
+        }
     }
 }

@@ -15,7 +15,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::*,
     },
-    core::{BOOL, HSTRING},
+    core::{BOOL, HSTRING, PCWSTR},
 };
 
 use gpui::*;
@@ -108,6 +108,10 @@ pub(crate) fn load_cursor(style: CursorStyle) -> windows::core::Result<HCURSOR> 
         CursorStyle::ResizeUpLeftDownRight => IDC_SIZENWSE,
         CursorStyle::ResizeUpRightDownLeft => IDC_SIZENESW,
         CursorStyle::OperationNotAllowed => IDC_NO,
+        // The cursors of a pressed wheel. `winuser.h` has no names for them.
+        CursorStyle::ScrollUpDown => PCWSTR(std::ptr::without_provenance(32652)),
+        CursorStyle::ScrollUp => PCWSTR(std::ptr::without_provenance(32655)),
+        CursorStyle::ScrollDown => PCWSTR(std::ptr::without_provenance(32656)),
     };
     // SAFETY: All names are predefined system cursors. Windows owns the shared handle.
     unsafe { LoadCursorW(None, name) }

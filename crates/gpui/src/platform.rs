@@ -4527,6 +4527,16 @@ pub enum CursorStyle {
     /// A cursor indicating that the operation will result in a context menu
     /// corresponds to the CSS cursor value `context-menu`
     ContextualMenu,
+
+    /// A cursor for content that scrolls up or down with the pointer, while it stands still.
+    /// It corresponds to the CSS cursor value `all-scroll`.
+    ScrollUpDown,
+
+    /// Like [`Self::ScrollUpDown`], while the content scrolls up.
+    ScrollUp,
+
+    /// Like [`Self::ScrollUpDown`], while the content scrolls down.
+    ScrollDown,
 }
 
 /// A clipboard provided by the operating system.

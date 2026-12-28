@@ -6490,6 +6490,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pressed_wheel_has_its_own_cursors() -> anyhow::Result<()> {
+        use crate::util::load_cursor;
+        use gpui::CursorStyle::{Arrow, ResizeUpDown, ScrollDown, ScrollUp, ScrollUpDown};
+
+        let shapes = [ScrollUpDown, ScrollUp, ScrollDown, ResizeUpDown, Arrow]
+            .map(|style| load_cursor(style).map(|cursor| cursor.0 as usize));
+        let shapes = shapes.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let distinct = shapes.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(distinct.len(), shapes.len());
+        Ok(())
+    }
+
+    #[test]
     fn restoring_the_cursor_leaves_resize_borders_to_windows() -> anyhow::Result<()> {
         use crate::util::load_cursor;
         use gpui::{CursorStyle, Platform};
