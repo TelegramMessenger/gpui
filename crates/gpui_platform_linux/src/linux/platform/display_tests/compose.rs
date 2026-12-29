@@ -210,11 +210,108 @@ async fn check_another_field(cx: &mut AsyncApp) {
         .unwrap();
 }
 
+#[cfg(feature = "x11")]
+async fn check_dead_key_on_focus(
+    handle: gpui::WindowHandle<TextField>,
+    edits: &mut mpsc::UnboundedReceiver<Edit>,
+    cx: &mut AsyncApp,
+) {
+    use x11rb::protocol::xproto::{
+        ConnectionExt as _, EventMask, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, KeyPressEvent,
+    };
+
+    #[derive(Clone, Copy)]
+    enum Intercept {
+        None,
+        MoveFocus,
+        Consume,
+    }
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let window = super::x11_window(handle, cx).parse().unwrap();
+    for intercept in [Intercept::None, Intercept::MoveFocus, Intercept::Consume] {
+        let (field, focus) = handle
+            .update(cx, |field, window, cx| {
+                window.blur(cx);
+                (cx.entity(), field.focus.clone())
+            })
+            .unwrap();
+        assert_eq!(edits.next().await, Some(Edit::Unmark));
+        let _focus = cx.update(|cx| {
+            cx.observe_keystrokes(move |event, window, cx| {
+                if event.keystroke.key == "f8" {
+                    window.focus(&focus, cx);
+                }
+            })
+        });
+        let _intercept = cx.update(|cx| {
+            let mut next = false;
+            cx.intercept_keystrokes(move |event, window, cx| {
+                if std::mem::replace(&mut next, event.keystroke.key == "f8") {
+                    match intercept {
+                        Intercept::None => {}
+                        Intercept::MoveFocus => field.update(cx, |field, cx| {
+                            field.focus = cx.focus_handle();
+                            field.client.marked = Rc::default();
+                            window.focus(&field.focus, cx);
+                            cx.notify();
+                        }),
+                        Intercept::Consume => cx.stop_propagation(),
+                    }
+                }
+            })
+        });
+
+        // Queue F8, dead acute and E together. Releasing F8 before the accent would draw
+        // the newly focused field on KeyUp and hide the bug.
+        for (response_type, detail) in [
+            (KEY_PRESS_EVENT, 74),
+            (KEY_PRESS_EVENT, 48),
+            (KEY_RELEASE_EVENT, 48),
+            (KEY_RELEASE_EVENT, 74),
+            (KEY_PRESS_EVENT, 26),
+            (KEY_RELEASE_EVENT, 26),
+        ] {
+            let key = KeyPressEvent {
+                response_type,
+                detail,
+                event: window,
+                ..Default::default()
+            };
+            connection
+                .send_event(false, window, EventMask::NO_EVENT, key)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+        let text = match intercept {
+            Intercept::None => {
+                assert_eq!(
+                    edits.next().await,
+                    Some(Edit::Mark {
+                        replacement: None,
+                        text: "´".into(),
+                        selection: None,
+                    })
+                );
+                "é"
+            }
+            Intercept::MoveFocus => {
+                assert_eq!(edits.next().await, Some(Edit::Unmark));
+                "e"
+            }
+            Intercept::Consume => "e",
+        };
+        assert_eq!(edits.next().await, Some(Edit::Commit(None, text.into())));
+    }
+}
+
 pub(super) async fn check(cx: &mut AsyncApp) {
     let (handle, mut edits) = field(cx).await;
     #[cfg(feature = "x11")]
     if cx.update(|cx| cx.compositor_name() == "X11") {
         check_repeat(handle, &mut edits, cx).await;
+        check_dead_key_on_focus(handle, &mut edits, cx).await;
 
         let escapes = Rc::new(Cell::new(0));
         let count = escapes.clone();

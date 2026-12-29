@@ -2475,6 +2475,7 @@ impl X11Client {
                 }
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
 
+                let mut first_preedit = None;
                 let keystroke = 'key: {
                     let code = event.detail.into();
                     let mut keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
@@ -2521,7 +2522,8 @@ impl X11Client {
                                 state.pre_edit_text = None;
                             }
                         }
-                        let ime_inputs = compose_key_press(
+                        let was_waiting = compose_state.status() == xkbc::Status::Composing;
+                        let mut ime_inputs = compose_key_press(
                             &mut compose_state,
                             &mut state.pre_edit_text,
                             &mut keystroke,
@@ -2530,6 +2532,11 @@ impl X11Client {
                         let is_waiting = compose_state.status() == xkbc::Status::Composing;
                         state.compose_state = Some(compose_state);
                         drop(state);
+                        // KeyDown draws a dirty window and installs the newly focused field's
+                        // handler. Only the first preedit can wait for that same key's dispatch.
+                        if is_waiting && !was_waiting && !window.callbacks.input_handler.is_some() {
+                            first_preedit = ime_inputs.pop();
+                        }
                         let cancel = keysym == xkbc::Keysym::Escape
                             && !is_waiting
                             && !ime_inputs.is_empty()
@@ -2558,11 +2565,16 @@ impl X11Client {
                         .insert(event.detail, keystroke.key.clone());
                 }
                 drop(state);
-                window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+                let down = gpui::KeyDownEvent {
                     keystroke,
                     is_held,
                     prefer_character_input: false,
-                }));
+                };
+                if let Some(preedit) = first_preedit {
+                    self.dispatch_first_preedit(&window, down, preedit);
+                } else {
+                    window.handle_input(PlatformInput::KeyDown(down));
+                }
             }
             Event::KeyRelease(event) => {
                 let window = self.get_window(event.event)?;
@@ -3022,6 +3034,45 @@ impl X11Client {
         });
         drop(state);
         window.handle_input(input);
+    }
+
+    fn dispatch_first_preedit(
+        &self,
+        window: &X11WindowStatePtr,
+        down: gpui::KeyDownEvent,
+        preedit: ImeInput,
+    ) {
+        // A composing key has no key_char. Dispatch it once and honor consumed shortcuts.
+        let key = down.keystroke.key.clone();
+        let callbacks = &window.callbacks;
+        if window.is_blocked() || callbacks.dispatch_input(PlatformInput::KeyDown(down)) {
+            self.0.borrow_mut().reset_compose();
+            return;
+        }
+        if self.0.borrow().compose_field.is_none() {
+            return;
+        }
+        let still_focused = || {
+            callbacks
+                .input_handler
+                .query(|handler| handler.query_key_was_pressed_in_focus(&key))
+        };
+        // Without a field, keep composing keystrokes as before. Neither an interceptor
+        // nor the edit itself may pass this accent to a different field.
+        match still_focused() {
+            None => return,
+            Some(false) => {
+                self.0.borrow_mut().reset_compose();
+                return;
+            }
+            Some(true) => window.handle_ime(preedit),
+        }
+        let field = window.compose_field();
+        if still_focused() == Some(true)
+            && let Some(current) = &mut self.0.borrow_mut().compose_field
+        {
+            *current = field;
+        }
     }
 
     /// Without the last scroll values, or during a grab, the lift of the fingers goes unnoticed.

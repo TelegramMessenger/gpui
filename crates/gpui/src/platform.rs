@@ -3699,6 +3699,19 @@ impl PlatformInputHandler {
             .ok()
     }
 
+    /// Whether this handler still has the focus that received the last press of `key`.
+    /// A platform may need to deliver preedit after dispatch installs the handler, but
+    /// must not send it to a field focused by a shortcut during that dispatch.
+    pub fn query_key_was_pressed_in_focus(&mut self, key: &str) -> bool {
+        let focus_id = self.focus_id;
+        self.cx
+            .update(|window, _| {
+                focus_id.is_some_and(|id| id.is_focused(window))
+                    && window.key_was_pressed_in_focus(key)
+            })
+            .unwrap_or(false)
+    }
+
     /// Checks eligibility against the current focus, including before the next frame is drawn.
     ///
     /// Unlike the legacy acceptance query, this fails closed when the window cannot
