@@ -96,6 +96,7 @@ x11rb::atom_manager! {
         // Text in unknown encoding
         // See: https://tronche.com/gui/x/icccm/sec-2.html#s-2.6.2
         TEXT,
+        COMPOUND_TEXT,
         TEXT_MIME_UNKNOWN: b"text/plain",
 
         // HTML: b"text/html",
@@ -727,6 +728,22 @@ impl Inner {
 
         log::trace!("Finished `convert_selection`");
 
+        // For TEXT the owner chooses the encoding (ICCCM 2.6.2). Decode only its reply,
+        // after any INCR chunks have been joined. An unreadable reply leaves the next
+        // target available, just like a refused conversion.
+        let finish = |data: ClipboardData| {
+            if target_format == self.atoms.TEXT && data.format == self.atoms.COMPOUND_TEXT {
+                let text =
+                    super::compound_text::decode_for_paste(&data.bytes, reader.paste_max_bytes)
+                        .ok_or(Error::ContentNotAvailable)?;
+                return Ok(ClipboardData {
+                    bytes: text.into_bytes(),
+                    format: self.atoms.UTF8_STRING,
+                });
+            }
+            Ok(data)
+        };
+
         let mut incr_data: Vec<u8> = Vec::new();
         let mut incr_type = NONE;
         let mut using_incr = false;
@@ -757,7 +774,7 @@ impl Inner {
                         event,
                     )?;
                     match result {
-                        ReadSelNotifyResult::GotData(data) => return Ok(data),
+                        ReadSelNotifyResult::GotData(data) => return finish(data),
                         ReadSelNotifyResult::IncrStarted
                         | ReadSelNotifyResult::EventNotRecognized => (),
                     }
@@ -768,7 +785,7 @@ impl Inner {
                 Event::PropertyNotify(event)
                     if event.window == reader.win_id && event.atom == property =>
                 {
-                    let result = Self::handle_read_property_notify(
+                    let result = self.handle_read_property_notify(
                         reader,
                         using_incr,
                         &mut incr_data,
@@ -776,7 +793,7 @@ impl Inner {
                         event,
                     )?;
                     if result {
-                        return Ok(ClipboardData {
+                        return finish(ClipboardData {
                             bytes: incr_data,
                             format: incr_type,
                         });
@@ -922,6 +939,9 @@ impl Inner {
             Ok(ReadSelNotifyResult::IncrStarted)
         } else {
             reader.check_paste_size(reply.value.len())?;
+            if reply.type_ == self.atoms.COMPOUND_TEXT && reply.format != 8 {
+                return Err(Error::ContentNotAvailable);
+            }
             Ok(ReadSelNotifyResult::GotData(ClipboardData {
                 bytes: reply.value,
                 format: reply.type_,
@@ -931,6 +951,7 @@ impl Inner {
 
     /// Returns Ok(true) when the incr_data is ready
     fn handle_read_property_notify(
+        &self,
         reader: &XContext,
         using_incr: bool,
         incr_data: &mut Vec<u8>,
@@ -963,6 +984,11 @@ impl Inner {
         // log::trace!("Received segment. value_len {}", reply.value_len,);
         if *incr_type == NONE {
             *incr_type = reply.type_;
+        }
+        if *incr_type == self.atoms.COMPOUND_TEXT
+            && (reply.type_ != *incr_type || reply.format != 8)
+        {
+            return Err(Error::ContentNotAvailable);
         }
         if reply.value_len == 0 {
             // This indicates that all the data has been sent.
@@ -2408,44 +2434,6 @@ mod tests {
         };
         assert_eq!(image.format, ImageFormat::GIF);
         assert_eq!(image.bytes, [42]);
-    }
-
-    #[test]
-    #[ignore = "requires an isolated X11 display"]
-    fn invalid_utf8_is_unavailable_but_the_same_string_bytes_are_valid() {
-        let display = std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap();
-        assert_eq!(std::env::var("DISPLAY").unwrap(), display);
-        let owner = Clipboard::new(&display).unwrap();
-        let reader = Inner::new(&display).unwrap();
-        let requestor = XContext::new(&display).unwrap();
-        let selection = ClipboardKind::Standard;
-        let utf8 = reader.atoms.UTF8_STRING;
-        let latin1 = reader.atoms.STRING;
-        let data = [utf8, latin1]
-            .into_iter()
-            .map(|format| {
-                ClipboardData {
-                    bytes: b"caf\xe9".to_vec(),
-                    format,
-                }
-                .into()
-            })
-            .collect();
-        owner
-            .inner
-            .write(data, selection, WaitConfig::None)
-            .unwrap();
-        assert!(owner.is_owner(selection));
-        let deadline = Instant::now() + LONG_TIMEOUT_DUR;
-        assert!(matches!(
-            reader.read_single(&requestor, selection, utf8, deadline),
-            Err(Error::ContentNotAvailable)
-        ));
-        let fallback = reader
-            .read_single(&requestor, selection, latin1, deadline)
-            .unwrap();
-        assert_eq!(fallback.format, latin1);
-        assert_eq!(fallback.bytes, b"caf\xe9");
     }
 
     #[test]

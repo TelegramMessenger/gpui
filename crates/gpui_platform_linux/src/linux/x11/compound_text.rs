@@ -70,8 +70,30 @@ fn with_utf8(message: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Decodes what libX11 writes in a UTF-8 locale.
-fn decode(mut bytes: &[u8]) -> Option<String> {
+fn decode(bytes: &[u8]) -> Option<String> {
+    decode_text(bytes, None)
+}
+
+/// A selection can be much larger than an input method message. Bound the UTF-8
+/// result too, and let the reader try another target on malformed legacy text.
+pub(super) fn decode_for_paste(bytes: &[u8], max_bytes: usize) -> Option<String> {
+    decode_text(bytes, Some(max_bytes))
+}
+
+fn decode_text(mut bytes: &[u8], paste_limit: Option<usize>) -> Option<String> {
     let mut text = String::new();
+    let mut append = |part: &str| {
+        if paste_limit.is_some_and(|limit| part.len() > limit - text.len()) {
+            return None;
+        }
+        text.push_str(part);
+        Some(())
+    };
+    // Only the legacy decoders substitute invalid bytes. A literal U+FFFD in a
+    // UTF-8 segment is valid and must survive the paste.
+    let legacy = |part: String| {
+        (paste_limit.is_none() || !part.contains(char::REPLACEMENT_CHARACTER)).then_some(part)
+    };
     // The sets of the bytes below 0x80, which is ASCII at first, and of the others.
     let mut lower = None;
     let mut upper = encoding_rs::WINDOWS_1252;
@@ -81,17 +103,19 @@ fn decode(mut bytes: &[u8]) -> Option<String> {
             [ESCAPE, b'%', b'G', rest @ ..] => {
                 let end = rest.windows(3).position(|bytes| bytes == b"\x1b%@");
                 let (part, rest) = rest.split_at(end.unwrap_or(rest.len()));
-                text.push_str(std::str::from_utf8(part).ok()?);
+                append(std::str::from_utf8(part).ok()?)?;
                 rest.get(3..).unwrap_or_default()
             }
             [ESCAPE, b'%', b'/', _, high, low, rest @ ..] => {
                 let length = usize::from(high & 0x7f) * 128 + usize::from(low & 0x7f);
                 let (part, rest) = rest.split_at_checked(length)?;
                 if let Some(part) = part.strip_prefix(b"big5-0\x02") {
-                    text.extend(part.chunks(2).map(decode_big5));
+                    for pair in part.chunks(2) {
+                        append(&legacy(decode_big5(pair))?)?;
+                    }
                 } else {
                     let part = part.strip_prefix(b"big5hkscs-0\x02")?;
-                    text.push_str(&decode_part(encoding_rs::BIG5, part));
+                    append(&legacy(decode_part(encoding_rs::BIG5, part))?)?;
                 }
                 rest
             }
@@ -113,20 +137,28 @@ fn decode(mut bytes: &[u8]) -> Option<String> {
                 let double_byte = lower.filter(|_| !is_upper);
                 let is_gl_graphic = |byte: &u8| (0x21..=0x7e).contains(byte);
                 let is_double_byte = double_byte.is_some() && is_gl_graphic(first);
-                let end = bytes.iter().position(|byte| {
+                // Keep temporary conversions small even for a single long selection.
+                // An even boundary keeps pairs together in a double-byte graphic set.
+                let len = if paste_limit.is_some() {
+                    bytes.len().min(4096)
+                } else {
+                    bytes.len()
+                };
+                let end = bytes[..len].iter().position(|byte| {
                     *byte == ESCAPE
                         || (*byte >= 0x80) != is_upper
                         || (double_byte.is_some() && is_gl_graphic(byte) != is_double_byte)
                 });
-                let (part, rest) = bytes.split_at(end.unwrap_or(bytes.len()));
+                let (part, rest) = bytes.split_at(end.unwrap_or(len));
                 if is_upper {
-                    text.push_str(&decode_part(upper, part));
+                    append(&legacy(decode_part(upper, part))?)?;
                 } else if let Some(lower) = double_byte.filter(|_| is_double_byte) {
                     let part: Vec<u8> = part.iter().map(|byte| byte | 0x80).collect();
-                    let part = decode_part(lower, &part);
-                    text.extend(part.chars().map(|sign| libx11_sign(lower, sign)));
+                    let part = legacy(decode_part(lower, &part))?;
+                    let signs: String = part.chars().map(|sign| libx11_sign(lower, sign)).collect();
+                    append(&signs)?;
                 } else {
-                    text.push_str(std::str::from_utf8(part).ok()?);
+                    append(std::str::from_utf8(part).ok()?)?;
                 }
                 rest
             }

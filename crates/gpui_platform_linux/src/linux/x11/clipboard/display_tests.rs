@@ -207,6 +207,197 @@ fn isolated_display_paste_does_not_wait_for_a_program_that_quit() {
     }
 }
 
+#[test]
+#[ignore = "requires a private display"]
+fn isolated_display_invalid_utf8_is_unavailable_but_the_same_string_bytes_are_valid() {
+    let _selection = SELECTION.lock();
+    let reader = Inner::new(&display()).unwrap();
+    let requestor = XContext::new(&display()).unwrap();
+    let selection = ClipboardKind::Standard;
+    let utf8 = reader.atoms.UTF8_STRING;
+    let latin1 = reader.atoms.STRING;
+    // GPUI derives STRING from valid UTF-8. Only another owner can answer both
+    // requests with these identical Latin-1 bytes.
+    let program = Program::new();
+    program.take(reader.atoms.CLIPBOARD);
+    let owner = thread::spawn(move || {
+        for target in [utf8, latin1] {
+            let request = program.request();
+            assert_eq!(request.target, target);
+            program.answer(&request, target, 8, b"caf\xe9");
+        }
+    });
+    let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+    assert!(matches!(
+        reader.read_single(&requestor, selection, utf8, deadline),
+        Err(Error::ContentNotAvailable)
+    ));
+    let fallback = reader
+        .read_single(&requestor, selection, latin1, deadline)
+        .unwrap();
+    assert_eq!(fallback.format, latin1);
+    assert_eq!(fallback.bytes, b"caf\xe9");
+    owner.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires a private display"]
+fn isolated_display_pastes_compound_text_from_the_primary_selection() {
+    let _selection = SELECTION.lock();
+    let clipboard = Clipboard::new(&display()).unwrap();
+    let preferences = ClipboardImagePreferences::new(&[]);
+    let paste = |targets: &[&str], replies: &'static [(&str, &str, &[u8])], expected: &str| {
+        let program = Program::new();
+        program.take(clipboard.inner.atoms.PRIMARY);
+        let offered: Vec<u8> = targets
+            .iter()
+            .flat_map(|name| program.atom(name).to_ne_bytes())
+            .collect();
+        let owner = thread::spawn(move || {
+            let request = program.request();
+            assert_eq!(request.target, program.atom("TARGETS"));
+            program.answer(&request, AtomEnum::ATOM.into(), 32, &offered);
+            for &(target, kind, bytes) in replies {
+                let request = program.request();
+                assert_eq!(request.target, program.atom(target));
+                program.answer(&request, program.atom(kind), 8, bytes);
+            }
+        });
+        let pasted = clipboard.get_any(ClipboardKind::Primary, &preferences);
+        assert_eq!(pasted.unwrap().text().as_deref(), Some(expected));
+        owner.join().unwrap();
+    };
+    paste(
+        &["TEXT", "UTF8_STRING"],
+        &[("UTF8_STRING", "UTF8_STRING", b"preferred")],
+        "preferred",
+    );
+    paste(
+        &["TEXT", "text/plain"],
+        &[
+            ("TEXT", "COMPOUND_TEXT", b"broken\x1b%G\xff"),
+            ("text/plain", "text/plain", b"fallback"),
+        ],
+        "fallback",
+    );
+    // A truncated JIS pair must not win over valid plain text.
+    paste(
+        &["TEXT", "text/plain"],
+        &[
+            ("TEXT", "COMPOUND_TEXT", b"\x1b$(B!"),
+            ("text/plain", "text/plain", b"complete"),
+        ],
+        "complete",
+    );
+    paste(
+        &["UTF8_STRING", "STRING"],
+        &[
+            ("UTF8_STRING", "COMPOUND_TEXT", b"wrong target"),
+            ("STRING", "STRING", b"caf\xe9"),
+        ],
+        "café",
+    );
+    paste(
+        &["UTF8_STRING", "TEXT"],
+        &[
+            ("UTF8_STRING", "UTF8_STRING", b"damaged\xff"),
+            ("TEXT", "COMPOUND_TEXT", b"broken\x1b"),
+        ],
+        "damaged�",
+    );
+    paste(
+        &["TEXT"],
+        &[(
+            "TEXT",
+            "COMPOUND_TEXT",
+            b"Primary caf\xe9\r\n\x1b-L\xbf\xe0\xd8\xd2\xd5\xe2\0\x1b%G\xef\xbf\xbd\x1b%@",
+        )],
+        "Primary café\nПривет\0�",
+    );
+}
+
+#[test]
+#[ignore = "requires a private display"]
+fn isolated_display_decodes_compound_text_after_the_last_incr_chunk() {
+    let _selection = SELECTION.lock();
+    let clipboard = Clipboard::new(&display()).unwrap();
+    let program = Program::new();
+    program.take(clipboard.inner.atoms.PRIMARY);
+    let owner = thread::spawn(move || {
+        program.offer("TEXT");
+        let request = program.request();
+        assert_eq!(request.target, program.atom("TEXT"));
+        let events = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+        program
+            .conn
+            .change_window_attributes(request.requestor, &events)
+            .unwrap();
+        let bytes = b"vi\x1b%G\xe1\xbb\x87\x1b%@t";
+        let size = (bytes.len() as u32).to_ne_bytes();
+        program.answer(&request, program.atom("INCR"), 32, &size);
+        let kind = program.atom("COMPOUND_TEXT");
+        for chunk in [&bytes[..6], &bytes[6..], &[]] {
+            loop {
+                if let Event::PropertyNotify(event) = program.conn.wait_for_event().unwrap()
+                    && event.atom == request.property
+                    && event.state == Property::DELETE
+                {
+                    break;
+                }
+            }
+            program
+                .conn
+                .change_property8(
+                    PropMode::REPLACE,
+                    request.requestor,
+                    request.property,
+                    kind,
+                    chunk,
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+    });
+    let preferences = ClipboardImagePreferences::new(&[]);
+    let item = clipboard
+        .get_any(ClipboardKind::Primary, &preferences)
+        .unwrap();
+    assert_eq!(item.text().as_deref(), Some("việt"));
+    owner.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires a private display"]
+fn isolated_display_limits_the_decoded_size_of_compound_text() {
+    let _selection = SELECTION.lock();
+    let clipboard = Clipboard::new(&display()).unwrap();
+    for (limit, accepted) in [(7, false), (8, true)] {
+        let mut reader = XContext::new(&display()).unwrap();
+        let program = Program::new();
+        program.take(clipboard.inner.atoms.PRIMARY);
+        let owner = thread::spawn(move || {
+            let request = program.request();
+            assert_eq!(request.target, program.atom("TEXT"));
+            program.answer(
+                &request,
+                program.atom("COMPOUND_TEXT"),
+                8,
+                b"\xe9\xe9\xe9\xe9",
+            );
+        });
+        reader.paste_max_bytes = limit;
+        let data = clipboard.inner.read_single(
+            &reader,
+            ClipboardKind::Primary,
+            clipboard.inner.atoms.TEXT,
+            Instant::now() + LONG_TIMEOUT_DUR,
+        );
+        owner.join().unwrap();
+        assert_eq!(data.is_ok(), accepted, "limit: {limit}");
+    }
+}
+
 /// Pastes from a clipboard manager that takes over from a program after it named its target.
 fn paste_after_takeover(
     clipboard: &Clipboard,
