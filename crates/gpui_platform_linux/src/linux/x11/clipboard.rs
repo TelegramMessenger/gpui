@@ -657,7 +657,7 @@ impl Inner {
             &utf8_aliases,
             targets.as_deref(),
             Instant::now() + LONG_TIMEOUT_DUR,
-            |atom, deadline| self.read_single(&reader, selection, atom, deadline),
+            |atom, deadline| self.convert_selection(&reader, selection, atom, deadline),
         )
     }
 
@@ -2617,4 +2617,33 @@ mod tests {
         );
         assert!(matches!(result, Err(Error::ContentNotAvailable)));
     }
+
+    #[test]
+    fn read_representations_keeps_lossy_utf8_when_convert_does_not_reject_it() {
+        let utf8 = 100;
+        let text_formats = TextFormats {
+            utf8: &[utf8, 101, 102],
+            fallback: &[31],
+        };
+        let result = read_representations(
+            &[],
+            &text_formats,
+            &[],
+            Some(&[utf8]),
+            Instant::now() + LONG_TIMEOUT_DUR,
+            |target, _| Ok(ClipboardData {
+                bytes: b"caf\xe9".to_vec(),
+                format: target,
+            }),
+        )
+        .unwrap();
+        match result {
+            ReadData::Text(data) => {
+                assert_eq!(data.format, utf8);
+                assert_eq!(String::from_utf8(data.bytes).unwrap(), "caf\u{fffd}");
+            }
+            ReadData::Files(_) | ReadData::Image(_) => panic!("expected text"),
+        }
+    }
+
 }
