@@ -5080,6 +5080,57 @@ impl<T> LayoutTable<T> {
             self.current.shrink_to(recent);
         }
     }
+
+    fn has_trimmable_storage(&self) -> bool {
+        !self.entries.is_empty()
+            || self.entries.capacity() > 0
+            || self.previous.capacity() > 0
+            || self.current.capacity() > 0
+    }
+
+    fn trim_idle(
+        &mut self,
+        retained_bytes: &mut usize,
+        held: impl Fn(&T) -> bool,
+        bytes: impl Fn(&CacheKey, &T) -> usize,
+    ) {
+        if !self.current.is_empty() {
+            return;
+        }
+        match self.uses {
+            LayoutUses::Replay(0) => {
+                // Every entry in `entries` belongs to `previous`; keep the last frame warm
+                // and only drop spare container capacity below.
+            }
+            LayoutUses::Replay(_) => {
+                // Mid-frame replay in progress; do not disturb active use tracking.
+                return;
+            }
+            LayoutUses::Recording | LayoutUses::Truncated => {
+                for key in &self.previous {
+                    key.used.store(true, Ordering::Relaxed);
+                }
+                self.entries.retain(|key, layout| {
+                    if key.used.swap(false, Ordering::Relaxed) || held(layout) {
+                        return true;
+                    }
+                    *retained_bytes -= bytes(key, layout);
+                    false
+                });
+            }
+        }
+        self.current = Vec::new();
+        if self.previous.is_empty() {
+            self.previous = Vec::new();
+        } else if self.previous.capacity() > 16.max(self.previous.len().saturating_mul(2)) {
+            self.previous.shrink_to_fit();
+        }
+        if self.entries.is_empty() {
+            self.entries = HashMap::default();
+        } else if self.entries.capacity() > 16.max(self.entries.len().saturating_mul(2)) {
+            self.entries.shrink_to_fit();
+        }
+    }
 }
 
 pub(super) struct LineLayoutCache {
@@ -5089,8 +5140,11 @@ pub(super) struct LineLayoutCache {
     byte_budget: usize,
     /// Advances when [`TextSystem::add_fonts`] successfully changes the font database.
     font_generation: Arc<AtomicUsize>,
-    /// Records the generation represented by the layout cache.
+    /// Records the font generation represented by the layout cache.
     cached_font_generation: AtomicUsize,
+    /// Advances whenever the cache is cleared (on font changes or hidden-window release)
+    /// so stale [`LineLayoutIndex`] ranges are ignored safely.
+    cache_generation: AtomicUsize,
 }
 
 struct GrowingLine {
@@ -5691,6 +5745,7 @@ impl LineLayoutCache {
             byte_budget: CACHE_BYTE_BUDGET,
             font_generation,
             cached_font_generation: AtomicUsize::new(cached_font_generation),
+            cache_generation: AtomicUsize::new(cached_font_generation),
         }
     }
 
@@ -5774,9 +5829,75 @@ impl LineLayoutCache {
         );
     }
 
+    pub(super) fn has_trimmable_caches(&self) -> bool {
+        let state = self.state.borrow();
+        let LineLayoutCacheState {
+            lines,
+            wrapped_lines,
+            growing_lines,
+            has_layout_index: _,
+            retained_bytes: _,
+        } = &*state;
+        lines.has_trimmable_storage()
+            || wrapped_lines.has_trimmable_storage()
+            || !growing_lines.is_empty()
+    }
+
+    /// Drops entries not referenced by the last rendered frame or held externally,
+    /// and shrinks excess container capacity while keeping the last frame warm.
+    pub(super) fn trim_idle_caches(&self) {
+        let _generation = self.clear_if_font_generation_changed();
+        let LineLayoutCacheState {
+            lines,
+            wrapped_lines,
+            growing_lines,
+            has_layout_index: _,
+            retained_bytes,
+        } = &mut *self.state.borrow_mut();
+        // Wrapped lines hold their unwrapped lines, so trim them first.
+        wrapped_lines.trim_idle(
+            retained_bytes,
+            |wrap| Arc::strong_count(&wrap.layout) > 1,
+            wrapped_line_bytes,
+        );
+        lines.trim_idle(
+            retained_bytes,
+            |line| Arc::strong_count(&line.layout) > 1,
+            |key, line| line_bytes(key, &line.layout),
+        );
+        growing_lines.clear();
+    }
+
+    /// Releases every cached line layout and container allocation when a window is hidden.
+    pub(super) fn clear(&self) {
+        let font_generation = self.font_generation.load(Ordering::Acquire);
+        *self.state.borrow_mut() = LineLayoutCacheState::default();
+        self.cached_font_generation
+            .store(font_generation, Ordering::Release);
+        self.cache_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
     #[cfg(test)]
     pub(super) fn last_frame_wrapped_line_count(&self) -> usize {
         self.state.borrow().wrapped_lines.previous.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn cache_stats(&self) -> LineLayoutCacheStats {
+        let state = self.state.borrow();
+        LineLayoutCacheStats {
+            lines_len: state.lines.entries.len(),
+            lines_capacity: state.lines.entries.capacity(),
+            lines_previous_len: state.lines.previous.len(),
+            lines_previous_capacity: state.lines.previous.capacity(),
+            lines_current_capacity: state.lines.current.capacity(),
+            wrapped_len: state.wrapped_lines.entries.len(),
+            wrapped_capacity: state.wrapped_lines.entries.capacity(),
+            wrapped_previous_len: state.wrapped_lines.previous.len(),
+            wrapped_previous_capacity: state.wrapped_lines.previous.capacity(),
+            wrapped_current_capacity: state.wrapped_lines.current.capacity(),
+            retained_bytes: state.retained_bytes,
+        }
     }
 
     pub(super) fn layout_wrapped_line<Text>(
@@ -6099,19 +6220,35 @@ impl LineLayoutCache {
     fn clear_if_font_generation_changed(&self) -> usize {
         let font_generation = self.font_generation.load(Ordering::Acquire);
         if self.cached_font_generation.load(Ordering::Acquire) == font_generation {
-            return font_generation;
+            return self.cache_generation.load(Ordering::Acquire);
         }
 
         let mut state = self.state.borrow_mut();
         if self.cached_font_generation.load(Ordering::Acquire) == font_generation {
-            return font_generation;
+            return self.cache_generation.load(Ordering::Acquire);
         }
 
         *state = LineLayoutCacheState::default();
         self.cached_font_generation
             .store(font_generation, Ordering::Release);
-        font_generation
+        self.cache_generation.fetch_add(1, Ordering::AcqRel) + 1
     }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LineLayoutCacheStats {
+    pub(crate) lines_len: usize,
+    pub(crate) lines_capacity: usize,
+    pub(crate) lines_previous_len: usize,
+    pub(crate) lines_previous_capacity: usize,
+    pub(crate) lines_current_capacity: usize,
+    pub(crate) wrapped_len: usize,
+    pub(crate) wrapped_capacity: usize,
+    pub(crate) wrapped_previous_len: usize,
+    pub(crate) wrapped_previous_capacity: usize,
+    pub(crate) wrapped_current_capacity: usize,
+    pub(crate) retained_bytes: usize,
 }
 
 /// Whether `c` is a letter from one of the blocks that Unicode reserves for right-to-left scripts.
@@ -12896,5 +13033,151 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hidden_clear_releases_replay_and_held_entries_and_invalidates_stale_indices() {
+        let platform =
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1));
+        let cache = LineLayoutCache::new(platform.clone(), Arc::new(AtomicUsize::new(0)));
+        let run = |text: &str| {
+            [FontRun {
+                len: text.len(),
+                font_id: FontId(1),
+            }]
+        };
+
+        let start = cache.layout_index();
+        let mut held_unwrapped = Vec::new();
+        let mut held_wrapped = Vec::new();
+        for i in 0..200 {
+            let line = format!("message number {i} with enough text to wrap across columns");
+            let unwrapped = cache.layout_line(line.clone(), px(16.), &run(&line), None);
+            let wrapped =
+                cache.layout_wrapped_line(line.clone(), px(16.), &run(&line), Some(px(120.)), None);
+            if i < 5 {
+                held_unwrapped.push(unwrapped);
+                held_wrapped.push(wrapped);
+            }
+        }
+        let end = cache.layout_index();
+        cache.finish_frame();
+
+        // Replay the entire previous frame so `LayoutUses::Replay(previous.len())` is active.
+        cache.reuse_layouts(start.clone()..end.clone());
+        let before = cache.cache_stats();
+        assert_eq!(before.lines_len, 200);
+        assert_eq!(before.wrapped_len, 200);
+        assert!(before.retained_bytes > 0);
+        assert!(before.lines_capacity >= 200);
+        assert!(before.wrapped_capacity >= 200);
+
+        cache.clear();
+        let after = cache.cache_stats();
+        assert_eq!(after.lines_len, 0);
+        assert_eq!(after.lines_capacity, 0);
+        assert_eq!(after.lines_previous_len, 0);
+        assert_eq!(after.lines_previous_capacity, 0);
+        assert_eq!(after.lines_current_capacity, 0);
+        assert_eq!(after.wrapped_len, 0);
+        assert_eq!(after.wrapped_capacity, 0);
+        assert_eq!(after.wrapped_previous_len, 0);
+        assert_eq!(after.wrapped_previous_capacity, 0);
+        assert_eq!(after.wrapped_current_capacity, 0);
+        assert_eq!(after.retained_bytes, 0);
+
+        // Stale indices from before `clear()` must be ignored safely without panicking.
+        cache.reuse_layouts(start.clone()..end.clone());
+        let stale_held = cache.hold_layouts(start);
+        cache.truncate_layouts(end);
+        drop(stale_held);
+        assert_eq!(cache.cache_stats().lines_len, 0);
+
+        // External Arc handles remain valid, and re-shaping after unhide produces identical layouts.
+        let calls_before = platform.layout_line_calls.load(Ordering::SeqCst);
+        let sample = "message number 0 with enough text to wrap across columns";
+        let reshaped = cache.layout_line(sample, px(16.), &run(sample), None);
+        assert_eq!(reshaped.width, held_unwrapped[0].width);
+        assert_eq!(reshaped.runs.len(), held_unwrapped[0].runs.len());
+        assert!(platform.layout_line_calls.load(Ordering::SeqCst) > calls_before);
+        drop((held_unwrapped, held_wrapped));
+    }
+
+    #[test]
+    fn idle_trim_drops_unused_entries_shrinks_capacity_and_preserves_replay() {
+        let platform =
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1));
+        let cache = LineLayoutCache::new(platform.clone(), Arc::new(AtomicUsize::new(0)));
+        let run = |text: &str| {
+            [FontRun {
+                len: text.len(),
+                font_id: FontId(1),
+            }]
+        };
+
+        // Frame 1: populate 250 unwrapped and wrapped lines to grow tables.
+        let mut temp_held = Vec::new();
+        for i in 0..250 {
+            let line = format!("scroll history line {i} with multiple words");
+            let wrapped =
+                cache.layout_wrapped_line(line.clone(), px(16.), &run(&line), Some(px(140.)), None);
+            if i < 40 {
+                temp_held.push(wrapped);
+            }
+        }
+        cache.finish_frame();
+
+        // Frame 2: only 5 visible lines stay, plus 30 rolled-back speculative lines
+        // and 40 entries still held during `finish_frame` then dropped before idle.
+        let frame2_start = cache.layout_index();
+        let visible_lines: Vec<String> = (0..5)
+            .map(|i| format!("visible line {i} currently on screen"))
+            .collect();
+        for line in &visible_lines {
+            cache.layout_wrapped_line(line.clone(), px(16.), &run(line), Some(px(140.)), None);
+        }
+        let rollback_point = cache.layout_index();
+        for i in 0..30 {
+            let line = format!("rolled back measurement {i} discarded");
+            cache.layout_wrapped_line(line.clone(), px(16.), &run(&line), Some(px(140.)), None);
+        }
+        cache.truncate_layouts(rollback_point);
+        let frame2_end = cache.layout_index();
+        cache.finish_frame();
+        drop(temp_held);
+
+        let before_idle = cache.cache_stats();
+        assert!(before_idle.lines_len > 5);
+        assert!(before_idle.wrapped_len > 5);
+        assert!(before_idle.lines_current_capacity >= 250);
+        assert!(before_idle.wrapped_current_capacity >= 250);
+
+        cache.trim_idle_caches();
+        let after_idle = cache.cache_stats();
+        assert_eq!(after_idle.lines_len, 5);
+        assert_eq!(after_idle.wrapped_len, 5);
+        assert_eq!(after_idle.lines_previous_len, 5);
+        assert_eq!(after_idle.wrapped_previous_len, 5);
+        assert_eq!(after_idle.lines_current_capacity, 0);
+        assert_eq!(after_idle.wrapped_current_capacity, 0);
+        assert!(after_idle.lines_capacity < 64);
+        assert!(after_idle.lines_previous_capacity < 64);
+        assert!(after_idle.wrapped_capacity < 64);
+        assert!(after_idle.wrapped_previous_capacity < 64);
+        assert!(after_idle.retained_bytes < before_idle.retained_bytes);
+
+        // Frame 3: replaying the last frame must hit all 5 kept lines with zero re-shaping.
+        let calls_before = platform.layout_line_calls.load(Ordering::SeqCst);
+        cache.reuse_layouts(frame2_start..frame2_end);
+        cache.finish_frame();
+        // Now in `LayoutUses::Replay(0)` steady state; trimming idle again preserves all 5 lines.
+        cache.trim_idle_caches();
+        for line in &visible_lines {
+            cache.layout_wrapped_line(line.clone(), px(16.), &run(line), Some(px(140.)), None);
+        }
+        assert_eq!(
+            platform.layout_line_calls.load(Ordering::SeqCst),
+            calls_before
+        );
     }
 }

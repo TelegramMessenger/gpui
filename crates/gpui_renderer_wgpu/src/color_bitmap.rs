@@ -71,6 +71,32 @@ impl ColorBitmaps {
         }
     }
 
+    pub(crate) fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let Self {
+            bitmap,
+            palette,
+            narrowed,
+            line,
+            filters,
+        } = self;
+        bitmap.capacity() * size_of::<u8>()
+            + palette.capacity() * size_of::<[u8; 4]>()
+            + narrowed.capacity() * size_of::<[u8; 4]>()
+            + line.capacity() * size_of::<Pixel>()
+            + filters
+                .iter()
+                .map(|filter| {
+                    filter.spans.capacity() * size_of::<Span>()
+                        + filter.weights.capacity() * size_of::<[Weight; GROUP]>()
+                })
+                .sum::<usize>()
+    }
+
     /// Draws the color bitmap of a glyph into `image`.
     ///
     /// Returns [`ColorBitmapOutcome::Fallback`] if the glyph has no PNG color bitmap or also has

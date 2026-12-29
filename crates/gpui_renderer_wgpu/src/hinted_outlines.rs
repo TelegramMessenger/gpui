@@ -50,9 +50,19 @@ impl HintedOutlines {
         self.recent.insert(key, outline);
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.recent = FxHashMap::default();
+        self.older = FxHashMap::default();
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.recent.len() + self.older.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.recent.capacity() + self.older.capacity()
     }
 }
 

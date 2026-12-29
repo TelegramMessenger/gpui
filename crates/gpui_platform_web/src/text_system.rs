@@ -15,7 +15,8 @@ use gpui::px;
 use gpui::{
     Bounds, DevicePixels, FontData, FontId, FontMetrics, FontRun, GenericFontFamily, GlyphId, Hsla,
     LineLayout, MissingGlyphSink, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ShapedGlyph, SharedString, Size, TextRenderingMode, point, size,
+    SUBPIXEL_VARIANTS_Y, ShapedGlyph, SharedString, Size, TextCacheTrimMode, TextRenderingMode,
+    point, size,
 };
 use gpui::{Font, FontStyle, FontWeight, Pixels};
 #[cfg(target_family = "wasm")]
@@ -313,6 +314,11 @@ impl PlatformTextSystem for WebTextSystem {
             .map(|font_id| self.native_font_id(*font_id))
             .collect();
         self.native.prewarm_fonts(&native_ids);
+    }
+
+    fn trim_caches(&self, mode: TextCacheTrimMode) {
+        self.native.trim_caches(mode);
+        self.state.write().measurements = FxHashMap::default();
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {

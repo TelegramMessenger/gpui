@@ -71,6 +71,30 @@ impl Default for CharWidthCache {
     }
 }
 
+impl CharWidthCache {
+    pub(super) fn trim_idle(&mut self) {
+        let Self {
+            ascii: _,
+            other,
+            graphemes,
+        } = self;
+        *other = FxHashMap::default();
+        *graphemes = FxHashMap::default();
+    }
+
+    #[cfg(test)]
+    pub(super) fn stats(&self) -> (usize, usize, usize, usize, usize) {
+        let ascii_count = self.ascii.iter().filter(|entry| entry.is_some()).count();
+        (
+            ascii_count,
+            self.other.len(),
+            self.other.capacity(),
+            self.graphemes.len(),
+            self.graphemes.capacity(),
+        )
+    }
+}
+
 /// Measures parts of styled text whose runs don't all use the wrapper's own font.
 struct RunFonts {
     text_system: Arc<TextSystem>,

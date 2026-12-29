@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::buffer_retention::{BufferRetention, shrink_vec};
 use crate::{
     Bounds, DevicePixels, Hsla, Pixels, PlatformTextSystem, Point, Result, SharedString, Size,
-    TextRenderingMode, px,
+    TextCacheTrimMode, TextRenderingMode, px,
 };
 use anyhow::Context as _;
 use core::fmt;
@@ -366,6 +366,7 @@ impl Drop for MissingGlyphReceiver {
 /// that are never painted again.
 const MAX_RASTER_BOUNDS: usize = 1 << 13;
 const MAX_IDLE_WRAPPERS: usize = 64;
+const MAX_VISIBLE_IDLE_WRAPPERS: usize = 8;
 
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
@@ -576,6 +577,34 @@ impl TextSystem {
         pool.clear();
         self.font_generation.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    pub(crate) fn has_trimmable_caches(&self) -> bool {
+        !self.raster_bounds.read().is_empty() || !self.wrapper_pool.lock().is_empty()
+    }
+
+    pub(crate) fn trim_caches(&self, mode: TextCacheTrimMode) {
+        match mode {
+            TextCacheTrimMode::Idle => {
+                *self.raster_bounds.write() = FxHashMap::default();
+                let mut pool = self.wrapper_pool.lock();
+                if pool.is_empty() {
+                    *pool = LruCache::with_hasher(MAX_IDLE_WRAPPERS, FxBuildHasher);
+                } else {
+                    while pool.len() > MAX_VISIBLE_IDLE_WRAPPERS {
+                        pool.remove_lru();
+                    }
+                    for (_, widths) in pool.iter_mut() {
+                        widths.trim_idle();
+                    }
+                }
+            }
+            TextCacheTrimMode::Hidden => {
+                *self.raster_bounds.write() = FxHashMap::default();
+                *self.wrapper_pool.lock() = LruCache::with_hasher(MAX_IDLE_WRAPPERS, FxBuildHasher);
+            }
+        }
+        self.platform_text_system.trim_caches(mode);
     }
 
     /// Takes the receiver for missing-glyph reports.
@@ -1265,6 +1294,56 @@ impl WindowTextSystem {
         self.line_layout_cache.finish_frame()
     }
 
+    pub(crate) fn shares_text_system(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.text_system, &other.text_system)
+    }
+
+    pub(crate) fn has_trimmable_caches(&self) -> bool {
+        if self.line_layout_cache.has_trimmable_caches() || self.text_system.has_trimmable_caches()
+        {
+            return true;
+        }
+        let runs = self.font_runs_buffer.take();
+        let has_runs_capacity = runs.capacity() > 0;
+        self.font_runs_buffer.set(runs);
+        has_runs_capacity
+    }
+
+    pub(crate) fn trim_idle_caches(&self) {
+        self.font_runs_buffer.set(Vec::new());
+        self.font_runs_peak.set(0);
+        self.font_runs_retention.set(BufferRetention::default());
+        self.line_layout_cache.trim_idle_caches();
+    }
+
+    pub(crate) fn release_hidden_caches(&self) {
+        self.font_runs_buffer.set(Vec::new());
+        self.font_runs_peak.set(0);
+        self.font_runs_retention.set(BufferRetention::default());
+        {
+            let mut cache = self.font_cache.borrow_mut();
+            let WindowFontCache {
+                font_generation: _,
+                last_fonts,
+                font_ids_by_font,
+                font_metrics,
+            } = &mut *cache;
+            *last_fonts = [None, None];
+            *font_ids_by_font = FxHashMap::default();
+            *font_metrics = Vec::new();
+        }
+        self.line_layout_cache.clear();
+    }
+
+    pub(crate) fn trim_shared_caches(&self, mode: TextCacheTrimMode) {
+        self.text_system.trim_caches(mode);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn line_layout_cache_stats(&self) -> LineLayoutCacheStats {
+        self.line_layout_cache.cache_stats()
+    }
+
     /// Layout the given line of text, at the given font_size.
     /// Subsets of the line can be styled independently with the `runs` parameter.
     /// Generally, you should prefer to use [`Self::shape_line`] instead, which
@@ -1924,6 +2003,7 @@ pub(crate) mod font_resolution_tests {
         pub(crate) layout_line_calls: AtomicUsize,
         pub(crate) recommends_subpixel: AtomicBool,
         pub(crate) returned_font_id: AtomicUsize,
+        pub(crate) trim_calls: Mutex<Vec<TextCacheTrimMode>>,
     }
 
     impl CountingTextSystem {
@@ -1936,6 +2016,7 @@ pub(crate) mod font_resolution_tests {
                 layout_line_calls: AtomicUsize::new(0),
                 recommends_subpixel: AtomicBool::new(false),
                 returned_font_id: AtomicUsize::new(initial_font_id),
+                trim_calls: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1944,6 +2025,9 @@ pub(crate) mod font_resolution_tests {
         fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
             self.returned_font_id.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+        fn trim_caches(&self, mode: TextCacheTrimMode) {
+            self.trim_calls.lock().push(mode);
         }
         fn all_font_names(&self) -> Vec<String> {
             Vec::new()
@@ -2667,5 +2751,83 @@ mod emoji_presentation_tests {
         ] {
             assert!(!has_emoji_presentation(text), "{text:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod trim_caches_tests {
+    use super::font_resolution_tests::CountingTextSystem;
+    use super::*;
+
+    fn glyph_params(glyph_id: u32) -> RenderGlyphParams {
+        RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(glyph_id),
+            font_size: px(14.),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        }
+    }
+
+    #[test]
+    fn trim_caches_idle_and_hidden_trim_raster_bounds_wrapper_pool_and_forward_to_platform() {
+        let platform = Arc::new(CountingTextSystem::new(1));
+        let text_system = Arc::new(TextSystem::new(platform.clone()));
+
+        for glyph in 1..=500 {
+            text_system.raster_bounds(&glyph_params(glyph)).unwrap();
+        }
+        assert_eq!(text_system.raster_bounds.read().len(), 500);
+
+        for size_px in 10..42 {
+            let mut wrapper = text_system.line_wrapper(font("Test"), px(size_px as f32));
+            let text = "Hello world Привет 你好 👩\u{200d}💻 👋🏽";
+            let _ = wrapper
+                .wrap_line(
+                    &[LineFragment::text(text)],
+                    px(60.),
+                    IndentAdjustment::NoIndent,
+                )
+                .count();
+        }
+        assert_eq!(text_system.wrapper_pool.lock().len(), 32);
+        {
+            let pool = text_system.wrapper_pool.lock();
+            for (_, widths) in pool.iter() {
+                let (ascii, other_len, _, grapheme_len, _) = widths.stats();
+                assert!(ascii > 0);
+                assert!(other_len > 0);
+                assert!(grapheme_len > 0);
+            }
+        }
+
+        text_system.trim_caches(TextCacheTrimMode::Idle);
+        assert!(text_system.raster_bounds.read().is_empty());
+        assert_eq!(text_system.raster_bounds.read().capacity(), 0);
+        {
+            let pool = text_system.wrapper_pool.lock();
+            assert_eq!(pool.len(), MAX_VISIBLE_IDLE_WRAPPERS);
+            for (_, widths) in pool.iter() {
+                let (ascii, other_len, other_cap, grapheme_len, grapheme_cap) = widths.stats();
+                assert!(ascii > 0, "ASCII widths should remain warm on visible idle");
+                assert_eq!(other_len, 0);
+                assert_eq!(other_cap, 0);
+                assert_eq!(grapheme_len, 0);
+                assert_eq!(grapheme_cap, 0);
+            }
+        }
+        assert_eq!(*platform.trim_calls.lock(), vec![TextCacheTrimMode::Idle]);
+
+        text_system.trim_caches(TextCacheTrimMode::Hidden);
+        assert!(text_system.raster_bounds.read().is_empty());
+        assert_eq!(text_system.raster_bounds.read().capacity(), 0);
+        assert!(text_system.wrapper_pool.lock().is_empty());
+        assert_eq!(
+            *platform.trim_calls.lock(),
+            vec![TextCacheTrimMode::Idle, TextCacheTrimMode::Hidden]
+        );
     }
 }

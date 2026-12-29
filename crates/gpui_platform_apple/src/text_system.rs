@@ -42,7 +42,7 @@ use gpui::{
     FontMetrics, FontRun, FontStyle, FontWeight, GenericFontFamily, GlyphId, LineLayout,
     MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, Result,
     SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun, SharedString, Size,
-    TextRenderingMode, UNSMOOTHED_GLYPH, point, px, size, swap_rgba_pa_to_bgra,
+    TextCacheTrimMode, TextRenderingMode, UNSMOOTHED_GLYPH, point, px, size, swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use gpui_util::font_data_cache::FontDataCache;
@@ -435,6 +435,17 @@ impl PlatformTextSystem for AppleTextSystem {
             let font_id = lock.instance_for_weight(font_id, font.weight);
             lock.font_selections.insert(font.clone(), font_id);
             Ok(font_id)
+        }
+    }
+
+    fn trim_caches(&self, mode: TextCacheTrimMode) {
+        self.shaped_words.trim_caches(mode);
+        self.state.write().shaped_runs = ShapedRunCache::default();
+        match mode {
+            TextCacheTrimMode::Idle => {}
+            TextCacheTrimMode::Hidden => {
+                *self.sized_fonts.0.write() = FxHashMap::default();
+            }
         }
     }
 

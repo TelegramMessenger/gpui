@@ -42,6 +42,10 @@ impl HintedSizes {
             .or_insert_with(|| is_hinted_in_whole_sizes(font, coords, whole_size))
             .then_some(whole_size)
     }
+
+    pub(crate) fn clear(&mut self) {
+        self.0 = FxHashMap::default();
+    }
 }
 
 fn is_hinted_in_whole_sizes(font: &Font, coords: &[swash::NormalizedCoord], size: f32) -> bool {

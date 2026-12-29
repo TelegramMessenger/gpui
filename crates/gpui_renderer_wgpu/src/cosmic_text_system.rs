@@ -26,8 +26,8 @@ use gpui::{
     FontMetrics, FontRun, GenericFontFamily, GlyphId, IsZero as _, LineLayout, MissingGlyph,
     MissingGlyphSink, PaintGraphImage, Pixels, PlatformTextSystem, RenderGlyphParams,
     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph, ShapedRun, SharedString, Size,
-    TextRenderingMode, has_emoji_presentation, point, px, render_paint_graph, size,
-    starts_or_requests_emoji, swap_rgba_pa_to_bgra,
+    TextCacheTrimMode, TextRenderingMode, has_emoji_presentation, point, px, render_paint_graph,
+    size, starts_or_requests_emoji, swap_rgba_pa_to_bgra,
 };
 
 use gpui_util::{
@@ -113,6 +113,24 @@ impl Rasterizer {
             color_bitmaps: ColorBitmaps::new(),
             pending_glyph: PendingGlyph::None,
             fonts: Vec::new(),
+        }
+    }
+
+    fn trim_caches(&mut self, mode: TextCacheTrimMode) {
+        self.pending_glyph = PendingGlyph::None;
+        self.outlines.clear();
+        self.color_bitmaps.clear();
+        self.scratch_outline = Outline::new();
+        self.scratch_image = swash::scale::image::Image::new();
+        self.zeno_scratch = Scratch::new();
+        match mode {
+            TextCacheTrimMode::Idle => {}
+            TextCacheTrimMode::Hidden => {
+                self.scale_context = ScaleContext::new();
+                for font in &mut self.fonts {
+                    font.hinted_sizes.clear();
+                }
+            }
         }
     }
 
@@ -1278,6 +1296,11 @@ impl PlatformTextSystem for CosmicTextSystem {
 
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
         self.0.write().prewarm_fonts(font_ids);
+    }
+
+    fn trim_caches(&self, mode: TextCacheTrimMode) {
+        self.0.write().trim_caches(mode);
+        self.1.lock().trim_caches(mode);
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
@@ -2656,6 +2679,22 @@ impl CosmicTextSystemState {
         self.font_system.shape_run_cache = Default::default();
         self.simple_words = Default::default();
         self.shaped_text_len = 0;
+    }
+
+    fn trim_caches(&mut self, mode: TextCacheTrimMode) {
+        self.clear_shaped_words();
+        self.scratch = ShapeBuffer::default();
+        self.scratch_line = None;
+        match mode {
+            TextCacheTrimMode::Idle => {}
+            TextCacheTrimMode::Hidden => {
+                self.system_fallback_faces = FxHashMap::default();
+                self.probed_system_fallbacks = FxHashSet::default();
+                self.uncovered_system_chars = FxHashSet::default();
+                self.faces_of_preferred_families = FxHashMap::default();
+                self.family_candidates_cache = FxHashMap::default();
+            }
+        }
     }
 
     fn promote_system_face(&mut self, id: cosmic_text::fontdb::ID) -> bool {
@@ -7907,6 +7946,329 @@ mod tests {
                 "expected empty bounds for {placement:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn simple_words_trim_drops_empty_fonts_shrinks_scratch_and_idle_clears_joined_pairs()
+    -> Result<()> {
+        let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        text_system.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+            Cow::Borrowed(NOTO_HEBREW),
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestEmoji.ttf")),
+        ])?;
+        let plex = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let plex_bold = text_system.font_id(&gpui::font("IBM Plex Sans").bold())?;
+        let lilex = text_system.font_id(&gpui::font("Lilex"))?;
+        let shape = |font_id: FontId, text: &str| {
+            text_system.layout_line(
+                text,
+                gpui::px(16.),
+                &[FontRun {
+                    len: text.len(),
+                    font_id,
+                }],
+            )
+        };
+
+        // Populate words, complex_words (RTL), joined_pairs, and scratch Vecs (`glyphs` & `emoji`).
+        let long_lilex = "a != b && c->d >= 0 || !e -> ".repeat(40);
+        shape(lilex, &long_lilex);
+        shape(lilex, "שלום (א->ב) בעולם");
+        let emoji_line = format!("hello {}", "😀 ".repeat(64));
+        shape(plex, &emoji_line);
+        shape(plex, "keep this word");
+        shape(plex_bold, "temporary semibold words without punctuation");
+
+        {
+            let mut state = text_system.0.write();
+            assert!(state.simple_words.fonts.contains_key(&lilex));
+            assert!(state.simple_words.fonts.contains_key(&plex));
+            assert!(state.simple_words.fonts.contains_key(&plex_bold));
+            assert!(!state.simple_words.fonts[&lilex].joined_pairs.is_empty());
+            assert!(
+                state.simple_words.fonts[&lilex]
+                    .complex_words
+                    .iter()
+                    .any(|m| !m.is_empty())
+            );
+            let (glyphs_cap, emoji_cap) = state.simple_words.scratch_capacities();
+            assert!(glyphs_cap > 0);
+            assert!(emoji_cap > 0);
+
+            // First trim ages entries (`is_used = false`) and frees scratch Vecs.
+            state.simple_words.trim();
+            assert_eq!(state.simple_words.scratch_capacities(), (0, 0));
+        }
+
+        // Touch only `plex` with a single word, then trim again: unused `plex_bold` (no joined
+        // pairs) is dropped completely, `lilex` words & complex_words drop to 0 capacity while
+        // keeping its font-level punctuation pairs warm during active shaping.
+        shape(plex, "keep");
+        {
+            let mut state = text_system.0.write();
+            state.simple_words.trim();
+            assert!(
+                !state.simple_words.fonts.contains_key(&plex_bold),
+                "empty FontWords entry for unused font should be removed"
+            );
+            let lilex_words = &state.simple_words.fonts[&lilex];
+            assert!(lilex_words.words.is_empty());
+            assert_eq!(lilex_words.words.capacity(), 0);
+            assert!(
+                lilex_words
+                    .complex_words
+                    .iter()
+                    .all(|m| m.is_empty() && m.capacity() == 0)
+            );
+            assert!(!lilex_words.joined_pairs.is_empty());
+            let plex_words = &state.simple_words.fonts[&plex];
+            assert!(plex_words.words.contains_key("keep"));
+            assert!(!plex_words.words.contains_key("word"));
+            assert!(plex_words.joined_pairs.is_empty());
+            assert_eq!(plex_words.joined_pairs.capacity(), 0);
+            assert_eq!(state.simple_words.scratch_capacities(), (0, 0));
+        }
+
+        // Idle/hidden cache trimming drops all remaining fonts and joined_pairs to 0 capacity.
+        text_system.trim_caches(TextCacheTrimMode::Idle);
+        {
+            let state = text_system.0.read();
+            assert!(state.simple_words.fonts.is_empty());
+            assert_eq!(state.simple_words.fonts.capacity(), 0);
+            assert_eq!(state.simple_words.scratch_capacities(), (0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trim_caches_releases_shaping_outline_bitmap_and_fallback_caches_and_reshapes_identically()
+    -> Result<()> {
+        let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        text_system.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+            Cow::Borrowed(NOTO_HEBREW),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestBitmap.ttf")),
+        ])?;
+        let plex = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let lilex = text_system.font_id(&gpui::font("Lilex"))?;
+        let bitmap_font = text_system.font_id(&gpui::font("GpuiTestBitmap"))?;
+
+        let sample_lines = [
+            (
+                plex,
+                "Hello world! Testing English chat line with punctuation -> ok",
+            ),
+            (
+                plex,
+                "Съешь ещё этих мягких французских булок, да выпей же чаю.",
+            ),
+            (plex, "שלום עולם! 123 (א->ב) mixed RTL line"),
+            (plex, "مرحبا بالعالم — العربية في الدردشة"),
+            (
+                lilex,
+                "tabbed\tline\tthat\tpopulates\tshape_run_cache -> != ==",
+            ),
+        ];
+
+        // Seed realistic multi-script lines plus a synthetic system_face_coverage entry to verify
+        // preloaded coverage metadata is preserved across Hidden release.
+        let mut expected_layouts = Vec::new();
+        for &(font_id, line) in &sample_lines {
+            let layout = text_system.layout_line(
+                line,
+                gpui::px(16.),
+                &[FontRun {
+                    len: line.len(),
+                    font_id,
+                }],
+            );
+            expected_layouts.push(format!("{layout:?}"));
+        }
+        // Shape extra unique lines to make caches substantial for measurement.
+        for i in 0..200 {
+            let msg = format!("chat message {i}: hello -> world != test привет שלום {i}");
+            text_system.layout_line(
+                &msg,
+                gpui::px(15.),
+                &[FontRun {
+                    len: msg.len(),
+                    font_id: plex,
+                }],
+            );
+            let tabbed = format!("tabbed\tmsg\t{i}\tshape_run_cache");
+            text_system.layout_line(
+                &tabbed,
+                gpui::px(15.),
+                &[FontRun {
+                    len: tabbed.len(),
+                    font_id: lilex,
+                }],
+            );
+        }
+
+        // Rasterize outline glyphs (populates HintedOutlines) and color bitmap glyphs (populates ColorBitmaps + scratch_image).
+        let outline_glyph = text_system.glyph_for_char(plex, 'A').unwrap();
+        let outline_params = RenderGlyphParams {
+            font_id: plex,
+            glyph_id: outline_glyph,
+            font_size: gpui::px(16.),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let outline_bounds = text_system.glyph_raster_bounds(&outline_params)?;
+        let expected_outline = text_system.rasterize_glyph(&outline_params, outline_bounds)?;
+        for ch in 'B'..='z' {
+            if let Some(gid) = text_system.glyph_for_char(plex, ch) {
+                let p = RenderGlyphParams {
+                    glyph_id: gid,
+                    ..outline_params.clone()
+                };
+                let b = text_system.glyph_raster_bounds(&p)?;
+                let _ = text_system.rasterize_glyph(&p, b)?;
+            }
+        }
+
+        let bitmap_glyph = text_system.glyph_for_char(bitmap_font, 'B').unwrap();
+        let bitmap_params = RenderGlyphParams {
+            font_id: bitmap_font,
+            glyph_id: bitmap_glyph,
+            font_size: gpui::px(40.),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let bitmap_bounds = text_system.glyph_raster_bounds(&bitmap_params)?;
+        let expected_bitmap = text_system.rasterize_glyph(&bitmap_params, bitmap_bounds)?;
+        // Leave a measured bitmap pending (e.g. a clipped-out emoji) so `scratch_image` retains data.
+        let _ = text_system.glyph_raster_bounds(&bitmap_params)?;
+
+        // Seed synthetic fallback probe / coverage entries to confirm Idle vs Hidden behavior.
+        let dummy_face_id = {
+            let mut state = text_system.0.write();
+            let id = state.font_system.db().faces().next().unwrap().id;
+            state
+                .system_face_coverage
+                .insert(id, SystemFaceCoverage::default());
+            state.uncovered_system_chars.insert('\u{E000}');
+            state
+                .probed_system_fallbacks
+                .insert(SystemFallbackProbeKey {
+                    character: '\u{E000}',
+                    script: None,
+                    weight: 400,
+                    style: Style::Normal,
+                    stretch: Stretch::Normal,
+                });
+            id
+        };
+
+        let is_tabbed_word_cached = |word: &str| {
+            let mut state = text_system.0.write();
+            let properties = state.font_match_properties(lilex).unwrap();
+            let attrs = properties.attributes(lilex, &properties.primary_family_name);
+            let key = cosmic_text::ShapeRunKey {
+                text: word.to_string(),
+                default_attrs: cosmic_text::AttrsOwned::new(&Attrs::new()),
+                attrs_spans: vec![(0..word.len(), cosmic_text::AttrsOwned::new(&attrs))],
+            };
+            state.font_system.shape_run_cache.get(&key).is_some()
+        };
+        assert!(is_tabbed_word_cached("shape_run_cache"));
+
+        {
+            let state = text_system.0.read();
+            assert!(!state.simple_words.fonts.is_empty());
+            assert!(!state.family_candidates_cache.is_empty());
+            let rasterizer = text_system.1.lock();
+            assert!(rasterizer.outlines.len() > 20);
+            assert!(rasterizer.color_bitmaps.allocated_bytes() > 0);
+            assert!(rasterizer.scratch_image.data.capacity() > 0);
+        }
+
+        // Visible Idle: releases SimpleWords, ShapeRunCache, scratch_line, HintedOutlines,
+        // ColorBitmaps, scratch_image; keeps fallback discovery metadata warm.
+        text_system.trim_caches(TextCacheTrimMode::Idle);
+        assert!(!is_tabbed_word_cached("shape_run_cache"));
+        {
+            let state = text_system.0.read();
+            assert!(state.simple_words.fonts.is_empty());
+            assert_eq!(state.simple_words.fonts.capacity(), 0);
+            assert_eq!(state.simple_words.scratch_capacities(), (0, 0));
+            assert!(state.scratch_line.is_none());
+            assert!(!state.family_candidates_cache.is_empty());
+            assert!(state.system_face_coverage.contains_key(&dummy_face_id));
+            let rasterizer = text_system.1.lock();
+            assert_eq!(rasterizer.outlines.len(), 0);
+            assert_eq!(rasterizer.outlines.capacity(), 0);
+            assert_eq!(rasterizer.color_bitmaps.allocated_bytes(), 0);
+            assert_eq!(rasterizer.scratch_image.data.capacity(), 0);
+        }
+
+        // Hidden: also releases fallback probe & family-candidate caches, while preserving
+        // preloaded `system_face_coverage` so unhide avoids synchronous font-file disk scans.
+        text_system.trim_caches(TextCacheTrimMode::Hidden);
+        {
+            let state = text_system.0.read();
+            assert!(state.family_candidates_cache.is_empty());
+            assert_eq!(state.family_candidates_cache.capacity(), 0);
+            assert!(state.faces_of_preferred_families.is_empty());
+            assert_eq!(state.faces_of_preferred_families.capacity(), 0);
+            assert!(state.probed_system_fallbacks.is_empty());
+            assert_eq!(state.probed_system_fallbacks.capacity(), 0);
+            assert!(state.uncovered_system_chars.is_empty());
+            assert_eq!(state.uncovered_system_chars.capacity(), 0);
+            assert!(state.system_fallback_faces.is_empty());
+            assert_eq!(state.system_fallback_faces.capacity(), 0);
+            assert!(state.system_face_coverage.contains_key(&dummy_face_id));
+        }
+
+        // Re-shaping and re-rasterizing after Hidden must produce byte-for-byte identical output.
+        for (&(font_id, line), expected) in sample_lines.iter().zip(&expected_layouts) {
+            let layout = text_system.layout_line(
+                line,
+                gpui::px(16.),
+                &[FontRun {
+                    len: line.len(),
+                    font_id,
+                }],
+            );
+            assert_eq!(format!("{layout:?}"), *expected, "{line:?}");
+        }
+        let outline_bounds_after = text_system.glyph_raster_bounds(&outline_params)?;
+        assert_eq!(outline_bounds_after, outline_bounds);
+        assert_eq!(
+            text_system.rasterize_glyph(&outline_params, outline_bounds_after)?,
+            expected_outline
+        );
+        let bitmap_bounds_after = text_system.glyph_raster_bounds(&bitmap_params)?;
+        assert_eq!(bitmap_bounds_after, bitmap_bounds);
+        assert_eq!(
+            text_system.rasterize_glyph(&bitmap_params, bitmap_bounds_after)?,
+            expected_bitmap
+        );
         Ok(())
     }
 }

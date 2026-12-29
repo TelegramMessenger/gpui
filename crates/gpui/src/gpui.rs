@@ -324,12 +324,12 @@ pub use platform::{
     PlatformFrameSignal, PlatformInfo, PlatformInputHandler, PlatformKeyboardLayout,
     PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem, PlatformWindow, PowerMode,
     PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, SystemMenuType, SystemNotification,
-    SystemNotificationAction, SystemNotificationResponse, TextInputAction, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, ThermalState, Tiling, TitlebarOptions, UTF16Selection,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowButton, WindowButtonLayout,
-    WindowControls, WindowDecorations, WindowInsets, WindowKind, WindowOptions, WindowParams,
-    WindowVisibility, WindowingRequest, get_gamma_correction_ratios, popup,
-    refresh_interval_from_hz, validate_url_scheme,
+    SystemNotificationAction, SystemNotificationResponse, TextCacheTrimMode, TextInputAction,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, ThermalState, Tiling,
+    TitlebarOptions, UTF16Selection, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowButton, WindowButtonLayout, WindowControls, WindowDecorations, WindowInsets, WindowKind,
+    WindowOptions, WindowParams, WindowVisibility, WindowingRequest, get_gamma_correction_ratios,
+    popup, refresh_interval_from_hz, validate_url_scheme,
 };
 pub use platform::{CallbackSlot, PlatformCallbacks, WindowCallbacks};
 #[cfg(feature = "bench-support")]

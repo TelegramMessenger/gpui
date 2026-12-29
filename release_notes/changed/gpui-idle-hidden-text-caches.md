@@ -1,0 +1,1 @@
+gpui, gpui_renderer_wgpu, gpui_platform_linux, gpui_platform_apple, gpui_platform_windows, gpui_platform_web: Trim idle and hidden line-layout, text-system, shaping, outline, and color-bitmap caches safely across multiple windows.

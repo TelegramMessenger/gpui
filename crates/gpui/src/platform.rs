@@ -2235,6 +2235,19 @@ pub struct FontData {
     pub index: u32,
 }
 
+/// How aggressively a [`PlatformTextSystem`] should release cached shaping and
+/// rasterization state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextCacheTrimMode {
+    /// A window became idle while visible and no other visible window sharing the
+    /// text system is actively drawing. Release rebuildable shaping, word, outline,
+    /// and scratch caches while keeping system-font discovery metadata warm.
+    Idle,
+    /// No visible windows sharing the text system remain. Release all rebuildable
+    /// shaping, fallback-probe, outline, and scratch caches so hidden memory stays low.
+    Hidden,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformTextSystem: Send + Sync {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()>;
@@ -2266,6 +2279,8 @@ pub trait PlatformTextSystem: Send + Sync {
     }
     /// Prewarm any system font caches needed to shape text.
     fn prewarm_fonts(&self, _font_ids: &[FontId]) {}
+    /// Releases rebuildable shaping, word, outline, and scratch caches according to `mode`.
+    fn trim_caches(&self, _mode: TextCacheTrimMode) {}
     /// Get metrics for a font.
     fn font_metrics(&self, font_id: FontId) -> FontMetrics;
     /// Get the glyph's ink bounds in unscaled font units, with y increasing

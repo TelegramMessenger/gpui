@@ -322,6 +322,21 @@ impl PlatformTextSystem for DirectWriteTextSystem {
             .fallback_font(&self.components, font_id, character, excluded)
     }
 
+    fn trim_caches(&self, mode: TextCacheTrimMode) {
+        LINE_SCRATCH.set(LineScratch::default());
+        let state = self.state.read();
+        *state.measured.lock() = None;
+        for font in &state.fonts {
+            *font.shaped_words.lock() = ShapedWords::default();
+        }
+        match mode {
+            TextCacheTrimMode::Idle => {}
+            TextCacheTrimMode::Hidden => {
+                *state.glyph_batches.lock() = GlyphBatches::default();
+            }
+        }
+    }
+
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
         self.state.read().font_metrics(font_id)
     }

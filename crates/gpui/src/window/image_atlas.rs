@@ -1,8 +1,8 @@
 use super::frame_records::{FrameRecords, FreedRecords};
 use crate::{
     App, AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, BufferRelease, DevicePixels,
-    ImageId, ParsedSvg, PlatformAtlas, RenderImage, RenderImageParams, Scene, Size, TileId, Window,
-    WindowVisibility,
+    ImageId, ParsedSvg, PlatformAtlas, RenderImage, RenderImageParams, Scene, Size,
+    TextCacheTrimMode, TileId, Window, WindowVisibility,
     buffer_retention::{BufferRetention, min_capacity_for, shrink_map},
 };
 use anyhow::Result;
@@ -1292,7 +1292,8 @@ impl Window {
         };
         if self.idle_atlas_eviction.is_some()
             || (self.image_atlas_cache.resident_tiles.is_empty()
-                && !self.glyph_cache.has_evictable_sprites())
+                && !self.glyph_cache.has_evictable_sprites()
+                && !self.text_system.has_trimmable_caches())
         {
             return;
         }
@@ -1324,6 +1325,18 @@ impl Window {
                     }
                     window.sprite_atlas.trim_tile_index();
                     window.sprite_atlas.release_spare_textures();
+                    window.text_system.trim_idle_caches();
+                    let another_visible_window_active =
+                        cx.windows.values().flatten().any(|other| {
+                            other.is_visible()
+                                && other.idle_atlas_eviction.is_some()
+                                && other.text_system.shares_text_system(&window.text_system)
+                        });
+                    if !another_visible_window_active {
+                        window
+                            .text_system
+                            .trim_shared_caches(TextCacheTrimMode::Idle);
+                    }
                     false
                 });
                 if !matches!(again, Ok(true)) {
@@ -1365,7 +1378,14 @@ impl Window {
         if let Some(layout_engine) = self.layout_engine.as_mut() {
             layout_engine.clear();
         }
-        self.text_system.finish_frame();
+        self.text_system.release_hidden_caches();
+        let any_other_visible_window = cx.windows.values().flatten().any(|other| {
+            other.is_visible() && other.text_system.shares_text_system(&self.text_system)
+        });
+        if !any_other_visible_window {
+            self.text_system
+                .trim_shared_caches(TextCacheTrimMode::Hidden);
+        }
 
         let protected_images = shared_atlas_painted_image_params(&self.sprite_atlas, cx);
         self.sprite_atlas.trim_tile_index();
@@ -1432,8 +1452,9 @@ mod tests {
         AppContext as _, AtlasKey, Bounds, ContentMask, Context, Corners, DevicePixels, Entity,
         FontId, GlyphId, Hsla, IntoElement, ParentElement, Pixels, PlatformAtlas as _, Point,
         Render, RenderGlyphParams, RenderImage, RenderSvgParams, ScaledPixels, SharedString,
-        Styled, TestAppContext, TimedTransformation, Transformation, Window, canvas, div, img,
-        point, prelude::FluentBuilder as _, px, red, size, svg, transparent_black,
+        Styled, TestAppContext, TextCacheTrimMode, TimedTransformation, Transformation, Window,
+        WindowVisibility, canvas, div, img, point, prelude::FluentBuilder as _, px, red, size, svg,
+        transparent_black,
     };
     use std::{
         borrow::Cow,
@@ -5035,5 +5056,167 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.advance_clock(Duration::from_secs(4));
         assert!(cx.update(|window, _| window.invalidator.is_dirty()));
+    }
+
+    #[gpui::test]
+    fn idle_and_hidden_text_cache_eviction_are_multi_window_safe(cx: &mut TestAppContext) {
+        struct ChatTextView {
+            lines: Vec<SharedString>,
+        }
+
+        impl Render for ChatTextView {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let run_font = crate::font("Test");
+                for line in &self.lines {
+                    let run = crate::TextRun {
+                        len: line.len(),
+                        font: run_font.clone(),
+                        color: crate::black(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let _ = window.text_system().shape_text(
+                        line.clone(),
+                        px(15.),
+                        &[run],
+                        Some(px(200.)),
+                        None,
+                    );
+                }
+                div().size(px(200.)).children(self.lines.iter().cloned())
+            }
+        }
+
+        let platform_text =
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1));
+        let mut test_cx = cx
+            .new_app_builder()
+            .with_text_system(platform_text.clone())
+            .build();
+
+        let make_lines = |prefix: &str, count: usize| -> Vec<SharedString> {
+            (0..count)
+                .map(|i| SharedString::from(format!("{prefix} message {i} with sample text")))
+                .collect()
+        };
+
+        let window_a = test_cx.add_window(|_, _| ChatTextView {
+            lines: make_lines("alpha", 120),
+        });
+        let window_b = test_cx.add_window(|_, _| ChatTextView {
+            lines: make_lines("beta", 40),
+        });
+        let view_a = window_a.root(&mut test_cx).unwrap();
+        let mut cx_a = crate::VisualTestContext::from_window(window_a.into(), &test_cx);
+        let mut cx_b = crate::VisualTestContext::from_window(window_b.into(), &test_cx);
+
+        // Draw window A with 120 lines then shrink to 4 lines so its cache has excess capacity.
+        cx_a.update(|window, cx| window.draw(cx).clear(cx));
+        view_a.update(&mut cx_a, |view, cx| {
+            view.lines = make_lines("alpha-now", 4);
+            cx.notify();
+        });
+        cx_a.update(|window, cx| window.draw(cx).clear(cx));
+        let a_before_idle = cx_a.update(|window, _| window.text_system().line_layout_cache_stats());
+        assert!(a_before_idle.lines_capacity >= 120);
+        assert!(
+            a_before_idle
+                .lines_current_capacity
+                .max(a_before_idle.lines_previous_capacity)
+                >= 120
+        );
+
+        // First 2 s tick observes that a second frame drew and arms the quiet 2 s countdown (fires at t=4 s).
+        cx_a.advance_clock(Duration::from_secs(2));
+        // Advance to t=3 s and draw window B so window B's 2 s idle timer stays active until t=5 s.
+        cx_a.advance_clock(Duration::from_secs(1));
+        cx_b.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Advance to t=4.5 s: window A becomes idle at t=4 s while window B is still active until t=5 s.
+        // Window A must trim its own LineLayoutCache WITHOUT trimming shared caches yet.
+        cx_a.advance_clock(Duration::from_millis(1500));
+        let a_after_idle = cx_a.update(|window, _| window.text_system().line_layout_cache_stats());
+        assert_eq!(a_after_idle.lines_current_capacity, 0);
+        assert!(a_after_idle.lines_previous_capacity < 64);
+        assert!(a_after_idle.lines_capacity < 64);
+        assert!(a_after_idle.lines_len >= 4);
+        assert!(
+            platform_text.trim_calls.lock().is_empty(),
+            "shared text caches must not be trimmed while another visible window is active"
+        );
+
+        // Advance to t=5.5 s: window B settles idle at t=5 s, so shared caches now trim with Idle.
+        cx_b.advance_clock(Duration::from_secs(1));
+        assert_eq!(
+            *platform_text.trim_calls.lock(),
+            vec![TextCacheTrimMode::Idle]
+        );
+
+        // Populate shared raster_bounds and wrapper_pool before testing hidden release.
+        cx_a.update(|window, _| {
+            let _ = window.text_system().raster_bounds(&RenderGlyphParams {
+                font_id: FontId(1),
+                glyph_id: GlyphId(42),
+                font_size: px(15.),
+                subpixel_variant: Point::default(),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            });
+            let _wrapper = window
+                .text_system()
+                .line_wrapper(crate::font("Test"), px(15.));
+        });
+        assert!(cx_a.update(|window, _| window.text_system().has_trimmable_caches()));
+        platform_text.trim_calls.lock().clear();
+
+        // Hide window A while window B remains visible: A's LineLayoutCache is cleared completely,
+        // B's stays intact, and shared caches are NOT cleared with Hidden.
+        let platform_a = test_cx.platform().expect_window(window_a.into());
+        let platform_b = test_cx.platform().expect_window(window_b.into());
+        platform_a.simulate_visibility_change(WindowVisibility::Hidden);
+        cx_a.advance_clock(Duration::from_secs(30));
+
+        let a_hidden = cx_a.update(|window, _| window.text_system().line_layout_cache_stats());
+        assert_eq!(a_hidden.lines_len, 0);
+        assert_eq!(a_hidden.lines_capacity, 0);
+        assert_eq!(a_hidden.lines_previous_len, 0);
+        assert_eq!(a_hidden.lines_previous_capacity, 0);
+        assert_eq!(a_hidden.wrapped_len, 0);
+        assert_eq!(a_hidden.wrapped_capacity, 0);
+        assert_eq!(a_hidden.retained_bytes, 0);
+
+        let b_still_visible =
+            cx_b.update(|window, _| window.text_system().line_layout_cache_stats());
+        assert!(b_still_visible.lines_len >= 40);
+        assert!(
+            platform_text.trim_calls.lock().is_empty(),
+            "hiding window A while window B is visible must not clear shared text caches"
+        );
+
+        // Hide the last visible window (window B): both B's cache and shared caches release.
+        platform_b.simulate_visibility_change(WindowVisibility::Hidden);
+        cx_b.advance_clock(Duration::from_secs(30));
+        let b_hidden = cx_b.update(|window, _| window.text_system().line_layout_cache_stats());
+        assert_eq!(b_hidden.lines_len, 0);
+        assert_eq!(b_hidden.lines_capacity, 0);
+        assert_eq!(b_hidden.wrapped_len, 0);
+        assert_eq!(b_hidden.retained_bytes, 0);
+        assert_eq!(
+            *platform_text.trim_calls.lock(),
+            vec![TextCacheTrimMode::Hidden]
+        );
+        assert!(!cx_b.update(|window, _| window.text_system().has_trimmable_caches()));
+
+        // Unhide window A and draw again: must re-shape cleanly without panics.
+        platform_a.simulate_visibility_change(WindowVisibility::Visible);
+        cx_a.update(|window, cx| window.draw(cx).clear(cx));
+        let a_restored = cx_a.update(|window, _| window.text_system().line_layout_cache_stats());
+        assert!(a_restored.lines_len >= 4);
+        assert!(a_restored.wrapped_len >= 4);
+
+        test_cx.quit();
     }
 }

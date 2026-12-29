@@ -20,7 +20,8 @@ use core_text::{
     string_attributes::kCTFontAttributeName,
 };
 use gpui::{
-    FontId, FontRun, GlyphId, LineLayout, Pixels, ShapedGlyph, ShapedGlyphs, ShapedRun, point, px,
+    FontId, FontRun, GlyphId, LineLayout, Pixels, ShapedGlyph, ShapedGlyphs, ShapedRun,
+    TextCacheTrimMode, point, px,
 };
 use gpui_util::collections::{FxHashMap, FxHasher};
 use parking_lot::RwLock;
@@ -84,6 +85,20 @@ pub(crate) struct ShapedWordCache(RwLock<ShapedWordCacheState>);
 impl Default for ShapedWordCache {
     fn default() -> Self {
         Self(RwLock::new(ShapedWordCacheState::default()))
+    }
+}
+
+impl ShapedWordCache {
+    pub(crate) fn trim_caches(&self, mode: TextCacheTrimMode) {
+        let mut state = self.0.write();
+        state.current = WordGeneration::default();
+        state.previous = WordGeneration::default();
+        match mode {
+            TextCacheTrimMode::Idle => {}
+            TextCacheTrimMode::Hidden => {
+                state.seen.fill(0);
+            }
+        }
     }
 }
 

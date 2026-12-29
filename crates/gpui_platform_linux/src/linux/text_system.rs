@@ -4,7 +4,7 @@ use anyhow::Result;
 use gpui::{
     Bounds, DevicePixels, Font, FontData, FontId, FontMetrics, FontRun, GenericFontFamily, GlyphId,
     Hsla, LineLayout, MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams,
-    SharedString, Size, TextRenderingMode,
+    SharedString, Size, TextCacheTrimMode, TextRenderingMode,
 };
 use gpui_renderer_wgpu::CosmicTextSystem;
 use gpui_util::ResultExt as _;
@@ -140,6 +140,12 @@ impl PlatformTextSystem for BackgroundTextSystem {
         self.loaded().prewarm_fonts(font_ids);
     }
 
+    fn trim_caches(&self, mode: TextCacheTrimMode) {
+        if let Some(loaded) = self.loaded.get() {
+            loaded.trim_caches(mode);
+        }
+    }
+
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
         self.loaded().font_metrics(font_id)
     }
@@ -213,6 +219,8 @@ mod tests {
         let fonts = || vec![Cow::Borrowed(LILEX)];
         background.add_fonts(fonts()).unwrap();
         background.set_missing_glyph_sink(None);
+        background.trim_caches(TextCacheTrimMode::Idle);
+        background.trim_caches(TextCacheTrimMode::Hidden);
         let gray = SystemTextRenderingMode::Grayscale;
         assert!(background.set_system_rendering_mode(gray));
         assert!(!background.set_system_rendering_mode(gray));
@@ -233,6 +241,11 @@ mod tests {
             let layout = text_system.layout_line(text, px(16.), &[run]);
             format!("{font_id:?} {mode:?} {layout:?}")
         };
+        for family in ["Lilex", "IBM Plex Sans"] {
+            assert_eq!(layout(&background, family), layout(&immediate, family));
+        }
+        background.trim_caches(TextCacheTrimMode::Idle);
+        background.trim_caches(TextCacheTrimMode::Hidden);
         for family in ["Lilex", "IBM Plex Sans"] {
             assert_eq!(layout(&background, family), layout(&immediate, family));
         }

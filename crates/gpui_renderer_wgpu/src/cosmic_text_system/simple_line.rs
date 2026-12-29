@@ -53,12 +53,23 @@ struct Emoji {
 /// The words and emoji of text in a font.
 #[derive(Default)]
 pub(super) struct FontWords {
-    words: FxHashMap<Box<str>, SimpleWord>,
+    pub(super) words: FxHashMap<Box<str>, SimpleWord>,
     /// The words of [`complex_line`](super::complex_line) that are read from left to right, and
     /// from right to left. Brackets have other glyphs in each.
     pub(super) complex_words: [FxHashMap<Box<str>, SimpleWord>; 2],
     /// Whether the font joins two punctuation characters. `None` if it can't draw them by itself.
     pub(super) joined_pairs: FxHashMap<[char; 2], Option<bool>>,
+}
+
+impl FontWords {
+    fn is_empty(&self) -> bool {
+        let Self {
+            words,
+            complex_words,
+            joined_pairs,
+        } = self;
+        words.is_empty() && complex_words.iter().all(FxHashMap::is_empty) && joined_pairs.is_empty()
+    }
 }
 
 pub(super) struct SimpleWord {
@@ -120,13 +131,37 @@ impl SimpleGlyph {
 }
 
 impl SimpleWords {
-    /// Removes the words that no line had since the last call.
+    /// Removes words that no line had since the last call, drops fonts that became empty,
+    /// and shrinks excess table and scratch capacities.
     pub(super) fn trim(&mut self) {
-        for font in self.fonts.values_mut() {
+        self.fonts.retain(|_, font| {
             for words in iter::once(&mut font.words).chain(&mut font.complex_words) {
                 words.retain(|_, word| mem::take(&mut word.is_used));
+                if words.is_empty() {
+                    *words = FxHashMap::default();
+                } else {
+                    words.shrink_to_fit();
+                }
             }
+            if font.joined_pairs.is_empty() {
+                font.joined_pairs = FxHashMap::default();
+            } else {
+                font.joined_pairs.shrink_to_fit();
+            }
+            !font.is_empty()
+        });
+        if self.fonts.is_empty() {
+            self.fonts = FxHashMap::default();
+        } else {
+            self.fonts.shrink_to_fit();
         }
+        self.glyphs = Vec::new();
+        self.emoji = Vec::new();
+    }
+
+    #[cfg(test)]
+    pub(super) fn scratch_capacities(&self) -> (usize, usize) {
+        (self.glyphs.capacity(), self.emoji.capacity())
     }
 }
 
