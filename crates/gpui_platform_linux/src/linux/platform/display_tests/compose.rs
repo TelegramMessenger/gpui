@@ -206,6 +206,24 @@ pub(super) async fn check(cx: &mut AsyncApp) {
     #[cfg(feature = "x11")]
     if cx.update(|cx| cx.compositor_name() == "X11") {
         check_repeat(handle, &mut edits, cx).await;
+
+        let escapes = Rc::new(Cell::new(0));
+        let count = escapes.clone();
+        let _subscription = cx.update(|cx| {
+            cx.observe_keystrokes(move |event, _, _| {
+                if event.keystroke.key == "escape" {
+                    count.update(|n| n + 1);
+                }
+            })
+        });
+        press_keys(handle, &["dead_acute", "Escape", "e"], cx).await;
+        assert!(matches!(edits.next().await, Some(Edit::Mark { .. })));
+        assert!(matches!(edits.next().await, Some(Edit::Mark { text, .. }) if text.is_empty()));
+        assert_eq!(edits.next().await, Some(Edit::Commit(None, "e".into())));
+        assert_eq!(escapes.get(), 0);
+        press_keys(handle, &["Escape", "x"], cx).await;
+        assert_eq!(edits.next().await, Some(Edit::Commit(None, "x".into())));
+        assert_eq!(escapes.get(), 1);
     }
     press_keys(handle, &["dead_acute", "e"], cx).await;
     {

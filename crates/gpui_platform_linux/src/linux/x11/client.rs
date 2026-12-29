@@ -406,6 +406,8 @@ pub(crate) struct X11ClientState {
     monitor_refresh_rates: Vec<(Bounds<i32>, Duration)>,
     /// The last pressed key, until its release. Another press of it is an auto-repeat.
     held_key: Option<xproto::Keycode>,
+    /// A press used to cancel preedit. Its repeats and release also belong to Compose.
+    consumed_escape: Option<xproto::Keycode>,
     /// What the held key typed if it is part of a Compose sequence. It types that again when it
     /// repeats, because Compose would take every repeat for the next key of the sequence.
     composed_repeat: Option<Keystroke>,
@@ -923,6 +925,7 @@ impl X11Connection {
                 pre_key_char_down: None,
                 monitor_refresh_rates: Vec::new(),
                 held_key: None,
+                consumed_escape: None,
                 composed_repeat: None,
                 pressed_keys: Default::default(),
                 composing: false,
@@ -2346,6 +2349,9 @@ impl X11Client {
             Event::KeymapNotify(event) => {
                 let mut state = self.0.borrow_mut();
                 state.held_key.take_if(|key| !is_key_down(&event, *key));
+                state
+                    .consumed_escape
+                    .take_if(|key| !is_key_down(&event, *key));
                 let released = state
                     .pressed_keys
                     .extract_if(|key, _| !is_key_down(&event, *key))
@@ -2464,6 +2470,9 @@ impl X11Client {
                 let modifiers = modifiers_from_state(event.state);
                 state.modifiers = modifiers;
                 state.pre_key_char_down.take();
+                if state.consumed_escape == Some(event.detail) {
+                    return Some(());
+                }
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
 
                 let keystroke = 'key: {
@@ -2521,8 +2530,18 @@ impl X11Client {
                         let is_waiting = compose_state.status() == xkbc::Status::Composing;
                         state.compose_state = Some(compose_state);
                         drop(state);
+                        let cancel = keysym == xkbc::Keysym::Escape
+                            && !is_waiting
+                            && !ime_inputs.is_empty()
+                            && window.is_marked();
+                        if cancel {
+                            self.0.borrow_mut().consumed_escape = Some(event.detail);
+                        }
                         for input in ime_inputs {
                             window.handle_ime(input);
+                        }
+                        if cancel {
+                            return Some(());
                         }
                         let field = is_waiting.then(|| window.compose_field());
                         state = self.0.borrow_mut();
@@ -2548,6 +2567,10 @@ impl X11Client {
             Event::KeyRelease(event) => {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
+                if state.consumed_escape == Some(event.detail) {
+                    state.consumed_escape = None;
+                    return Some(());
+                }
 
                 let modifiers = modifiers_from_state(event.state);
                 state.modifiers = modifiers;
@@ -5872,6 +5895,12 @@ fn compose_key_press(
             let pre_edit = pre_edit_text.clone().unwrap_or_default();
             ime_inputs.push(ImeInput::SetMarkedText(pre_edit, None));
         }
+        xkbc::Status::Cancelled if keysym == xkbc::Keysym::Escape => {
+            compose_state.reset();
+            if pre_edit_text.take().is_some() {
+                ime_inputs.push(ImeInput::SetMarkedText(String::new(), None));
+            }
+        }
         xkbc::Status::Cancelled => {
             if let Some(pre_edit) = pre_edit_text.take() {
                 ime_inputs.push(ImeInput::InsertText(pre_edit));
@@ -6384,6 +6413,33 @@ mod tests {
             }),
             vec![extra, plain_utf8, plain, uri_list]
         );
+    }
+
+    #[test]
+    fn escape_clears_the_dead_key_without_committing_it() {
+        let context = xkbc::Context::new(xkbc::CONTEXT_NO_FLAGS);
+        let table = xkbc::compose::Table::new_from_buffer(
+            &context,
+            "<dead_acute> <e> : \"é\"\n",
+            "C",
+            xkbc::compose::FORMAT_TEXT_V1,
+            xkbc::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("test compose table should compile");
+        let mut state = xkbc::compose::State::new(&table, xkbc::compose::STATE_NO_FLAGS);
+        let mut pending = None;
+        let mut press =
+            |key| compose_key_press(&mut state, &mut pending, &mut Keystroke::default(), key);
+        assert!(matches!(
+            press(xkbc::Keysym::dead_acute).as_slice(),
+            [ImeInput::SetMarkedText(text, None)] if text == "´"
+        ));
+        assert!(matches!(
+            press(xkbc::Keysym::Escape).as_slice(),
+            [ImeInput::SetMarkedText(text, None)] if text.is_empty()
+        ));
+        assert!(pending.is_none());
+        assert_eq!(state.status(), xkbc::Status::Nothing);
     }
 
     #[test]
