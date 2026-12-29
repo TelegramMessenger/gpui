@@ -8080,12 +8080,16 @@ impl Window {
             let crops_between_texels = data.svg.is_none()
                 && (is_between_texels(x_offset_ratio, width_ratio, tile_width)
                     || is_between_texels(y_offset_ratio, height_ratio, tile_height));
+            let pixels = image_bounds_snapped.size;
+            let enlarged_crop = data.svg.is_none()
+                && ((width_ratio < 1. && pixels.width.0 > tile_width as f32)
+                    || (height_ratio < 1. && pixels.height.0 > tile_height as f32));
             if crops_between_texels && corner_radii == Corners::default() {
                 sprite_bounds = image_bounds_snapped;
                 content_mask.bounds = content_mask.bounds.intersect(&visible_bounds_snapped);
                 tile
-            } else if crops_between_texels {
-                // The corners are rounded where the sprite ends, so it has to end with the crop.
+            } else if crops_between_texels || enlarged_crop {
+                // Keep the crop bounds and the neighboring texels needed for filtering.
                 let fraction = |position: Point<ScaledPixels>| {
                     let offset = position - image_bounds_snapped.origin;
                     point(

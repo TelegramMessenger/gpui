@@ -1189,6 +1189,45 @@ fn image_cover_keeps_both_colors_when_cropping_between_texels() -> Result<()> {
 
 #[cfg(feature = "test-support")]
 #[test]
+fn cover_keeps_the_filtered_edges_of_an_enlarged_bitmap() -> Result<()> {
+    use gpui::{
+        Context, ImageFrame, IntoElement, ObjectFit, ParentElement as _, Render, RenderImage,
+        Styled as _, StyledImage as _, TestAppContext, Window, div, img,
+    };
+
+    struct Page(Arc<RenderImage>);
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let image = || img(self.0.clone()).h(px(64.)).object_fit(ObjectFit::Cover);
+            div()
+                .child(image().w(px(128.)))
+                .child(image().w(px(64.)))
+                .child(image().w(px(64.)).rounded(px(8.)))
+        }
+    }
+
+    let row = [RED, BLUE, BLUE, RED].map(bgra).concat();
+    let frame = ImageFrame::from_bgra(4, 2, row.repeat(2), std::time::Duration::ZERO)?;
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_platform::current_text_system())
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
+    let window = cx.open_window(size(px(128.), px(192.)), |_, _| {
+        Page(Arc::new(RenderImage::from_frames([frame])))
+    });
+    let page = cx.capture_screenshot(window.into())?;
+    let side = usize::from(page.size().width) / 2;
+    for x in 0..side {
+        let expected = rgba_pixel(&page, x + side / 2, side / 2);
+        assert_pixel(&page, x, side + side / 2, expected);
+        assert_pixel(&page, x, 2 * side + side / 2, expected);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+#[test]
 fn rounded_corners_leave_the_rest_of_a_cropped_image_in_place() -> Result<()> {
     use gpui::{
         App, Context, ImageFrame, IntoElement, Pixels, Render, RenderImage, Styled as _,

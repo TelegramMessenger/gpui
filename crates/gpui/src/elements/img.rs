@@ -1098,8 +1098,9 @@ mod tests {
             assert_eq!(sprite.bounds, bounds.scale(1.));
             assert_eq!(
                 sprite.tile.bounds.size,
-                size(DevicePixels(12), DevicePixels(1))
+                size(DevicePixels(14), DevicePixels(1))
             );
+            assert_eq!(sprite.tile.padding.to_le_bytes(), [128, 0, 128, 0]);
         });
     }
 
@@ -1405,14 +1406,14 @@ mod tests {
                 .into_any_element()
         });
 
-        let (rendered_bounds, rendered_tile_bounds, scale_factor) = window.update(|window, _| {
+        let (rendered_bounds, tile, scale_factor) = window.update(|window, _| {
             let sprite = window
                 .rendered_frame
                 .scene
                 .polychrome_sprites
                 .last()
                 .expect("cover image should paint a sprite");
-            (sprite.bounds, sprite.tile.bounds, window.scale_factor())
+            (sprite.bounds, sprite.tile, window.scale_factor())
         });
         assert_eq!(
             rendered_bounds,
@@ -1423,13 +1424,14 @@ mod tests {
         );
         assert_eq!(
             (
-                rendered_tile_bounds.origin.x.0 - full_tile_bounds.origin.x.0,
-                rendered_tile_bounds.origin.y.0 - full_tile_bounds.origin.y.0,
-                rendered_tile_bounds.size.width.0,
-                rendered_tile_bounds.size.height.0,
+                tile.bounds.origin.x.0 - full_tile_bounds.origin.x.0,
+                tile.bounds.origin.y.0 - full_tile_bounds.origin.y.0,
+                tile.bounds.size.width.0,
+                tile.bounds.size.height.0,
             ),
-            (50, 0, 100, 100),
+            (49, 0, 102, 100),
         );
+        assert_eq!(tile.padding.to_le_bytes(), [128, 0, 128, 0]);
     }
 
     #[gpui::test]
