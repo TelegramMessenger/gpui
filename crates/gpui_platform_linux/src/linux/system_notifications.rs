@@ -599,11 +599,11 @@ fn build_notification(
     app_identity: Option<&AppIdentity>,
     notification: &SystemNotification,
 ) -> NotifyArguments {
-    let set = |value: &String| (!value.is_empty()).then(|| value.clone());
+    let set = |value: &String| (!value.is_empty()).then(|| dbus_string(value));
     NotifyArguments {
         app_name: app_identity
             .and_then(|identity| set(&identity.name))
-            .or_else(executable_name)
+            .or_else(|| executable_name().map(|name| dbus_string(&name)))
             .unwrap_or_default(),
         desktop_entry: app_identity.and_then(|identity| set(&identity.identifier)),
         summary: dbus_string(&notification.title),
@@ -1494,4 +1494,23 @@ mod tests {
         let empty_id = build_notification(Some(&identity("")), &notification);
         assert_eq!(empty_id.desktop_entry, None);
     }
+
+    #[test]
+    fn build_notification_strips_nul_from_app_name_and_desktop_entry() {
+        let built = build_notification(
+            Some(&AppIdentity {
+                identifier: "app\0id".to_owned(),
+                name: "App\0Name".to_owned(),
+            }),
+            &SystemNotification {
+                tag: "test-tag".into(),
+                title: "Title".into(),
+                body: "Body".into(),
+                actions: Vec::new(),
+            },
+        );
+        assert_eq!(built.app_name, "App Name");
+        assert_eq!(built.desktop_entry.as_deref(), Some("app id"));
+    }
+
 }
