@@ -937,14 +937,18 @@ impl D3D11Renderer {
             .devices
             .as_ref()
             .map(DirectXRendererDevices::buffer_count);
-        match (self.target, buffer_count) {
+        let result = match (self.target, buffer_count) {
             (RenderTargetKind::Window { .. }, Some(buffer_count)) => {
                 self.render_changes(scene, clear_color, buffer_count)
             }
             (RenderTargetKind::Window { .. }, None) => self.render_region(scene, clear_color, None),
             #[cfg(any(test, feature = "headless-renderer"))]
             (RenderTargetKind::Offscreen, _) => self.render_region(scene, clear_color, None),
+        };
+        if result.is_ok() && !self.holds_frame {
+            self.atlas.finish_frame();
         }
+        result
     }
 
     /// Redraws what changed since the render target was last drawn, `buffer_count` frames ago.
