@@ -1390,6 +1390,10 @@ impl PlatformWindow for WindowsWindow {
         self.state.is_maximized()
     }
 
+    fn is_tiled(&self) -> bool {
+        window_arranged(self.hwnd)
+    }
+
     fn window_bounds(&self) -> WindowBounds {
         self.state.window_bounds()
     }
@@ -3025,6 +3029,21 @@ fn is_shown_and_not_minimized(hwnd: HWND) -> bool {
 
 fn is_cloaked(hwnd: HWND) -> bool {
     window_cloaked(hwnd).unwrap_or(false)
+}
+
+fn window_arranged(hwnd: HWND) -> bool {
+    // SAFETY: User32 stays loaded for the life of the process. The optional export
+    // takes a live window handle and returns BOOL.
+    unsafe {
+        let Ok(module) = GetModuleHandleA(s!("user32.dll")) else {
+            return false;
+        };
+        let Some(raw) = GetProcAddress(module, s!("IsWindowArranged")) else {
+            return false;
+        };
+        let is_arranged: unsafe extern "system" fn(HWND) -> BOOL = std::mem::transmute(raw);
+        is_arranged(hwnd).as_bool()
+    }
 }
 
 fn window_cloaked(hwnd: HWND) -> Option<bool> {
@@ -9523,6 +9542,69 @@ pub(crate) mod tests {
         assert_eq!(bounds.size.height, control_bounds.size.height);
         assert!(viewport.height >= minimum.height);
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "sends Win+Left on an interactive Windows desktop with snapping enabled"]
+    fn raising_the_minimum_keeps_a_snapped_window_in_place() -> anyhow::Result<()> {
+        use gpui::{AppContext, FutureExt, WindowBounds};
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+        inspect_window(WindowBounds::Windowed, None, async |cx, hwnd, _| {
+            update_and_wait(cx, |window| window.activate_window()).await;
+            anyhow::ensure!(!cx.update(|window, _| window.is_tiled())?);
+            let (send, received) = futures::channel::oneshot::channel();
+            let _observer = cx.update(|window, cx| {
+                cx.new(|cx| {
+                    let mut send = Some(send);
+                    cx.observe_window_bounds(window, move |_, _, _| {
+                        if let Some(send) = send.take() {
+                            let _ = send.send(());
+                        }
+                    })
+                    .detach();
+                })
+            })?;
+
+            let key = |vk, flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            };
+            let keys = [
+                key(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
+                key(VK_LEFT, KEYEVENTF_EXTENDEDKEY),
+                key(VK_LEFT, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+                key(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+            ];
+            // SAFETY: Only send keys to our foreground window. The input array lives through the call.
+            unsafe {
+                anyhow::ensure!(super::GetForegroundWindow() == hwnd);
+                anyhow::ensure!(SendInput(&keys, size_of::<INPUT>() as i32) == keys.len() as u32);
+            }
+            received
+                .with_timeout(Duration::from_secs(5), cx.background_executor())
+                .await??;
+            anyhow::ensure!(
+                super::window_arranged(hwnd),
+                "Windows did not snap the window"
+            );
+            let before = cx.update(|window, _| window.bounds())?;
+            let minimum = size(before.size.width + px(100.), px(100.));
+            update_and_wait(cx, |window| window.set_min_size(Some(minimum))).await;
+            let after = cx.update(|window, _| window.bounds())?;
+            anyhow::ensure!(
+                after == before,
+                "snapped window grew from {before:?} to {after:?}"
+            );
+            anyhow::ensure!(cx.update(|window, _| window.is_tiled())?);
+            Ok(())
+        })?
     }
 
     #[test]
