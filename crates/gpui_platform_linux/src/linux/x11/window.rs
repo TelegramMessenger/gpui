@@ -584,6 +584,22 @@ impl X11WindowState {
             renderer.update_transparency(is_transparent);
         }
     }
+
+    fn tiling(&self) -> Tiling {
+        if self.wm_state.fullscreen {
+            Tiling::tiled()
+        } else if let Some(edge_constraints) = &self.edge_constraints {
+            edge_constraints.to_tiling()
+        } else {
+            // https://source.chromium.org/chromium/chromium/src/+/main:ui/ozone/platform/x11/x11_window.cc;l=2519;drc=1f14cc876cc5bf899d13284a12c451498219bb2d
+            Tiling {
+                top: self.wm_state.maximized_vertical,
+                bottom: self.wm_state.maximized_vertical,
+                left: self.wm_state.maximized_horizontal,
+                right: self.wm_state.maximized_horizontal,
+            }
+        }
+    }
 }
 
 /// What a window and its refresh loop tell each other about the next frame.
@@ -2980,6 +2996,10 @@ impl PlatformWindow for X11Window {
             .log_err();
     }
 
+    fn is_tiled(&self) -> bool {
+        self.0.state.borrow().tiling().is_tiled()
+    }
+
     fn window_decorations(&self) -> gpui::Decorations {
         let state = self.0.state.borrow();
 
@@ -2990,22 +3010,9 @@ impl PlatformWindow for X11Window {
 
         match state.decorations {
             WindowDecorations::Server => Decorations::Server,
-            WindowDecorations::Client => {
-                let tiling = if state.wm_state.fullscreen {
-                    Tiling::tiled()
-                } else if let Some(edge_constraints) = &state.edge_constraints {
-                    edge_constraints.to_tiling()
-                } else {
-                    // https://source.chromium.org/chromium/chromium/src/+/main:ui/ozone/platform/x11/x11_window.cc;l=2519;drc=1f14cc876cc5bf899d13284a12c451498219bb2d
-                    Tiling {
-                        top: state.wm_state.maximized_vertical,
-                        bottom: state.wm_state.maximized_vertical,
-                        left: state.wm_state.maximized_horizontal,
-                        right: state.wm_state.maximized_horizontal,
-                    }
-                };
-                Decorations::Client { tiling }
-            }
+            WindowDecorations::Client => Decorations::Client {
+                tiling: state.tiling(),
+            },
         }
     }
 

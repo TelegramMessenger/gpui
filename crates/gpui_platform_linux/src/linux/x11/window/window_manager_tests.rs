@@ -802,3 +802,111 @@ fn isolated_display_updates_a_window_when_its_decorations_change() {
         );
     });
 }
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_tiled_server_window_keeps_size_when_min_size_grows() {
+    let _display = DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+    run(
+        WindowManager::connect(),
+        async |manager, window, seen, cx| {
+            let id = window
+                .update(cx, |_, window, _| {
+                    assert_eq!(window.window_decorations(), Decorations::Server);
+                    assert!(!window.is_tiled());
+                    x_window(window)
+                })
+                .unwrap();
+
+            window
+                .update(cx, |_, window, _| {
+                    window.set_min_size(Some(size(px(440.), px(340.))));
+                })
+                .unwrap();
+            wait_until(cx, |cx| {
+                window
+                    .update(cx, |_, window, _| {
+                        window.bounds().size == size(px(440.), px(340.))
+                    })
+                    .unwrap()
+            })
+            .await;
+
+            window
+                .update(cx, |_, window, _| window.set_min_size(None))
+                .unwrap();
+            manager
+                .change(
+                    window,
+                    &[],
+                    Bounds::new(Default::default(), size(400, 300)),
+                    cx,
+                )
+                .await;
+
+            while seen.try_recv().is_ok() {}
+            manager.set_cardinal(
+                id,
+                "_GTK_EDGE_CONSTRAINTS",
+                &[(1 << 0) | (1 << 4) | (1 << 6)],
+            );
+            wait_for(Seen::Frame(Decorations::Server), seen).await;
+            let (is_tiled, _) = window
+                .update(cx, |_, window, _| {
+                    let tiled = window.is_tiled();
+                    window.set_min_size(Some(size(px(500.), px(400.))));
+                    (tiled, window.bounds().size)
+                })
+                .unwrap();
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            let geometry = manager.0.get_geometry(id).unwrap().reply().unwrap();
+            assert_eq!(
+                (geometry.width, geometry.height),
+                (400, 300),
+                "tiled server-decorated window grew past its tile"
+            );
+            assert!(is_tiled);
+
+            window
+                .update(cx, |_, window, _| window.set_min_size(None))
+                .unwrap();
+            while seen.try_recv().is_ok() {}
+            manager.set_cardinal(id, "_GTK_EDGE_CONSTRAINTS", &[]);
+            wait_for(Seen::Frame(Decorations::Server), seen).await;
+
+            for (state, min_w, min_h) in [
+                ("_NET_WM_STATE_MAXIMIZED_VERT", 520., 420.),
+                ("_NET_WM_STATE_MAXIMIZED_HORZ", 540., 440.),
+            ] {
+                while seen.try_recv().is_ok() {}
+                manager.set_atoms(id, "_NET_WM_STATE", &[state]);
+                wait_for(Seen::Frame(Decorations::Server), seen).await;
+                let is_tiled = window
+                    .update(cx, |_, window, _| {
+                        let tiled = window.is_tiled();
+                        window.set_min_size(Some(size(px(min_w), px(min_h))));
+                        tiled
+                    })
+                    .unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let geometry = manager.0.get_geometry(id).unwrap().reply().unwrap();
+                assert_eq!(
+                    (geometry.width, geometry.height),
+                    (400, 300),
+                    "half-snapped server-decorated window grew for {state}"
+                );
+                assert!(is_tiled, "expected is_tiled for {state}");
+                window
+                    .update(cx, |_, window, _| window.set_min_size(None))
+                    .unwrap();
+                while seen.try_recv().is_ok() {}
+                manager.set_atoms(id, "_NET_WM_STATE", &[]);
+                wait_for(Seen::Frame(Decorations::Server), seen).await;
+            }
+        },
+    );
+}
