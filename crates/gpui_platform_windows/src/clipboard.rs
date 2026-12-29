@@ -27,14 +27,25 @@ use windows::Win32::{
 use windows::core::{Owned, PCWSTR};
 
 use gpui::{
-    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalPaths,
-    Image, ImageDecodeLimits, ImageFormat, TextDrag, clipboard_string_from_native,
+    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalContent,
+    ExternalPaths, Image, ImageDecodeLimits, ImageFormat, TextDrag, clipboard_string_from_native,
     joined_clipboard_string, normalize_clipboard_line_endings,
 };
 
 use crate::platform::shell_path;
 
 pub(crate) mod promised_files;
+
+/// The most formats read from a single clipboard offer.
+const MAX_CLIPBOARD_FORMATS: usize = 256;
+/// The most bytes read from `CF_UNICODETEXT`.
+const MAX_CLIPBOARD_TEXT_BYTES: usize = ExternalContent::MAX_BYTES;
+/// The most bytes read from `CLIPBOARD_METADATA_FORMAT`.
+const MAX_CLIPBOARD_METADATA_BYTES: usize = 1 << 20;
+/// The most files read from a `CF_HDROP` (`DROPFILES`) list.
+const MAX_DROP_FILES: usize = 65_536;
+/// The longest path read from a `CF_HDROP` (`DROPFILES`) entry (Windows extended-length limit).
+const MAX_DROP_PATH_UNITS: usize = 32_768;
 
 static CLIPBOARD_HASH_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal text hash")));
@@ -310,31 +321,32 @@ impl ClipboardRead {
         let mut have_contents = false;
 
         let count = unsafe { CountClipboardFormats() };
-        let mut format = 0;
-        for _ in 0..count {
-            format = unsafe { EnumClipboardFormats(format) };
-
-            if !have_text && format == CF_UNICODETEXT.0 as u32 {
-                if let Some(entry) = read_string() {
-                    entries.push(entry);
-                    have_text = true;
+        enumerate_clipboard_formats(
+            count,
+            |format| unsafe { EnumClipboardFormats(format) },
+            |format| {
+                if !have_text && format == CF_UNICODETEXT.0 as u32 {
+                    if let Some(entry) = read_string() {
+                        entries.push(entry);
+                        have_text = true;
+                    }
+                } else if !have_files && format == CF_HDROP.0 as u32 {
+                    if let Some(entry) = read_files() {
+                        entries.push(entry);
+                        have_files = true;
+                    }
+                } else if format == *FILE_DESCRIPTORS_FORMAT {
+                    files_at = Some(entries.len());
+                } else if format == *FILE_CONTENTS_FORMAT {
+                    have_contents = true;
+                } else if let Some(image) = image_format(format) {
+                    if images.is_empty() {
+                        image_index = entries.len();
+                    }
+                    images.push((format, image));
                 }
-            } else if !have_files && format == CF_HDROP.0 as u32 {
-                if let Some(entry) = read_files() {
-                    entries.push(entry);
-                    have_files = true;
-                }
-            } else if format == *FILE_DESCRIPTORS_FORMAT {
-                files_at = Some(entries.len());
-            } else if format == *FILE_CONTENTS_FORMAT {
-                have_contents = true;
-            } else if let Some(image) = image_format(format) {
-                if images.is_empty() {
-                    image_index = entries.len();
-                }
-                images.push((format, image));
-            }
-        }
+            },
+        );
 
         // Another program may render its image only when asked, and its text is what a paste takes.
         // As on the other platforms, ask for the image only if there is no text. The same goes for
@@ -425,9 +437,36 @@ where
     }
 }
 
+fn enumerate_clipboard_formats(
+    count: i32,
+    mut next: impl FnMut(u32) -> u32,
+    mut visit: impl FnMut(u32),
+) {
+    let limit = usize::try_from(count)
+        .unwrap_or(0)
+        .min(MAX_CLIPBOARD_FORMATS);
+    let mut format = 0;
+    for _ in 0..limit {
+        format = next(format);
+        if format == 0 {
+            break;
+        }
+        visit(format);
+    }
+}
+
 /// Reads the names of a `DROPFILES` block in one pass. `DragQueryFileW` walks the list from its
 /// start for each name, so tens of thousands of files froze the window for seconds.
-fn drop_file_names(block: &[u8], mut f: impl FnMut(OsString)) {
+fn drop_file_names(block: &[u8], f: impl FnMut(OsString)) {
+    drop_file_names_with_limits(block, MAX_DROP_FILES, MAX_DROP_PATH_UNITS, f);
+}
+
+fn drop_file_names_with_limits(
+    block: &[u8],
+    max_files: usize,
+    max_path_units: usize,
+    mut f: impl FnMut(OsString),
+) {
     let header_size = std::mem::size_of::<DROPFILES>();
     let field = |at: usize| Some(u32::from_le_bytes(*block.get(at..)?.first_chunk()?));
     let (Some(offset), Some(wide)) = (
@@ -440,23 +479,39 @@ fn drop_file_names(block: &[u8], mut f: impl FnMut(OsString)) {
     let Some(list) = block.get(offset..).filter(|_| offset >= header_size) else {
         return;
     };
+    let mut emitted = 0usize;
     // An empty name ends the list, and a name that the block cuts off is left out.
     if wide != 0 {
-        let words = list.chunks_exact(2);
-        let words = words.map(|word| u16::from_le_bytes([word[0], word[1]]));
-        let words = words.collect_vec();
-        for name in words.split_inclusive(|word| *word == 0) {
-            match name.split_last() {
-                Some((0, name)) if !name.is_empty() => f(OsString::from_wide(name)),
-                _ => return,
+        let mut current = Vec::new();
+        for word in list
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        {
+            if word == 0 {
+                if current.is_empty() || emitted >= max_files {
+                    return;
+                }
+                f(OsString::from_wide(&current));
+                current.clear();
+                emitted += 1;
+            } else {
+                if current.len() >= max_path_units {
+                    return;
+                }
+                current.push(word);
             }
         }
     } else {
+        let max_ansi_bytes = max_path_units.saturating_mul(4);
         for name in list.split_inclusive(|byte| *byte == 0) {
             match name.split_last() {
                 Some((0, name)) if !name.is_empty() => {
-                    if let Some(name) = ansi_name(name) {
+                    if emitted >= max_files || name.len() > max_ansi_bytes {
+                        return;
+                    }
+                    if let Some(name) = ansi_name(name, max_path_units) {
                         f(name);
+                        emitted += 1;
                     }
                 }
                 _ => return,
@@ -465,10 +520,14 @@ fn drop_file_names(block: &[u8], mut f: impl FnMut(OsString)) {
     }
 }
 
-fn ansi_name(name: &[u8]) -> Option<OsString> {
+fn ansi_name(name: &[u8], max_units: usize) -> Option<OsString> {
     // SAFETY: The function reads the slice, and writes nothing when no buffer is passed.
     let len = unsafe { MultiByteToWideChar(CP_ACP, Default::default(), name, None) };
-    let mut wide = vec![0; usize::try_from(len).ok()?];
+    let len = usize::try_from(len).ok()?;
+    if len == 0 || len > max_units {
+        return None;
+    }
+    let mut wide = vec![0; len];
     // SAFETY: The binding passes the length of the writable buffer.
     let len = unsafe { MultiByteToWideChar(CP_ACP, Default::default(), name, Some(&mut wide)) };
     let wide = wide.get(..usize::try_from(len).ok()?)?;
@@ -541,8 +600,8 @@ pub(crate) fn global_bytes<T: Copy>(data: &[T]) -> Result<Owned<HGLOBAL>> {
     }
 }
 
-fn get_clipboard_string(format: u32) -> Option<String> {
-    Some(utf16_text(get_clipboard_data(format)?.as_bytes()))
+fn get_clipboard_string(format: u32, max_bytes: usize) -> Option<String> {
+    utf16_text_with_limit(get_clipboard_data(format)?.as_bytes(), max_bytes)
 }
 
 /// The UTF-16 text in `bytes` up to its terminator.
@@ -551,6 +610,27 @@ pub(crate) fn utf16_text(bytes: &[u8]) -> String {
     let words = words.map(|word| u16::from_le_bytes([word[0], word[1]]));
     let words = words.take_while(|word| *word != 0).collect_vec();
     String::from_utf16_lossy(&words)
+}
+
+/// Decodes UTF-16LE text up to its NUL terminator, returning `None` if the text exceeds
+/// `max_bytes` bytes before allocating.
+fn utf16_text_with_limit(bytes: &[u8], max_bytes: usize) -> Option<String> {
+    let max_units = max_bytes / 2;
+    let mut units = 0usize;
+    for pair in bytes.chunks_exact(2) {
+        if u16::from_le_bytes([pair[0], pair[1]]) == 0 {
+            break;
+        }
+        units += 1;
+        if units > max_units {
+            return None;
+        }
+    }
+    let mut wide = Vec::with_capacity(units);
+    for pair in bytes.chunks_exact(2).take(units) {
+        wide.push(u16::from_le_bytes([pair[0], pair[1]]));
+    }
+    Some(String::from_utf16_lossy(&wide))
 }
 
 fn prepare_string(item: &ClipboardString, formats: &mut Vec<(u32, Owned<HGLOBAL>)>) -> Result<()> {
@@ -576,7 +656,10 @@ fn prepare_string(item: &ClipboardString, formats: &mut Vec<(u32, Owned<HGLOBAL>
 
 fn read_string() -> Option<ClipboardEntry> {
     // Normalize to LF before hashing because Windows stores CF_UNICODETEXT with CRLF.
-    let text = normalize_clipboard_line_endings(get_clipboard_string(CF_UNICODETEXT.0 as u32)?);
+    let text = normalize_clipboard_line_endings(get_clipboard_string(
+        CF_UNICODETEXT.0 as u32,
+        MAX_CLIPBOARD_TEXT_BYTES,
+    )?);
     Some(ClipboardEntry::String(clipboard_string_from_native(
         text,
         read_clipboard_metadata,
@@ -590,7 +673,7 @@ fn read_clipboard_metadata(text: &str) -> Option<String> {
     if hash != ClipboardString::text_hash(text) {
         return None;
     }
-    get_clipboard_string(*CLIPBOARD_METADATA_FORMAT)
+    get_clipboard_string(*CLIPBOARD_METADATA_FORMAT, MAX_CLIPBOARD_METADATA_BYTES)
 }
 
 fn read_image(id: u32, format: ImageFormat) -> Option<ClipboardEntry> {
@@ -747,22 +830,24 @@ fn convert_dib_to_bmp_with_limit(dib: &[u8], max_bytes: u64) -> Option<Vec<u8>> 
 
 fn log_unsupported_clipboard_formats() {
     let count = unsafe { CountClipboardFormats() };
-    let mut format = 0;
-    for _ in 0..count {
-        format = unsafe { EnumClipboardFormats(format) };
-        let mut buffer = [0u16; 64];
-        let len = unsafe { GetClipboardFormatNameW(format, &mut buffer) };
-        let len = usize::try_from(len)
-            .ok()
-            .filter(|&len| len <= buffer.len())
-            .unwrap_or(0);
-        let format_name = String::from_utf16_lossy(&buffer[..len]);
-        log::warn!(
-            "Try to paste with unsupported clipboard format: {}, {}.",
-            format,
-            format_name
-        );
-    }
+    enumerate_clipboard_formats(
+        count,
+        |format| unsafe { EnumClipboardFormats(format) },
+        |format| {
+            let mut buffer = [0u16; 64];
+            let len = unsafe { GetClipboardFormatNameW(format, &mut buffer) };
+            let len = usize::try_from(len)
+                .ok()
+                .filter(|&len| len <= buffer.len())
+                .unwrap_or(0);
+            let format_name = String::from_utf16_lossy(&buffer[..len]);
+            log::warn!(
+                "Try to paste with unsupported clipboard format: {}, {}.",
+                format,
+                format_name
+            );
+        },
+    );
 }
 
 struct ClipboardGuard;
@@ -1126,7 +1211,7 @@ mod tests {
             assert_eq!(
                 {
                     let _clip = ClipboardGuard::open(None).unwrap();
-                    get_clipboard_string(CF_UNICODETEXT.0 as u32)
+                    get_clipboard_string(CF_UNICODETEXT.0 as u32, MAX_CLIPBOARD_TEXT_BYTES)
                 }
                 .as_deref(),
                 Some(native)
@@ -1838,5 +1923,85 @@ mod tests {
         let formats = prepare_formats(&item).unwrap();
         assert_eq!(formats.len(), 1);
         assert_eq!(formats[0].0, CF_UNICODETEXT.0 as u32);
+    }
+
+    #[test]
+    fn clipboard_format_enumeration_stops_at_zero_and_caps_count() {
+        let mut seen = Vec::new();
+        let mut calls = 0usize;
+        enumerate_clipboard_formats(
+            10,
+            |prev| {
+                calls += 1;
+                match prev {
+                    0 => 1,
+                    1 => 2,
+                    _ => 0,
+                }
+            },
+            |format| seen.push(format),
+        );
+        assert_eq!(seen, [1, 2]);
+        assert_eq!(calls, 3);
+
+        let mut capped = Vec::new();
+        enumerate_clipboard_formats(10_000, |prev| prev + 1, |format| capped.push(format));
+        assert_eq!(capped.len(), MAX_CLIPBOARD_FORMATS);
+        assert_eq!(capped.first(), Some(&1));
+        assert_eq!(capped.last(), Some(&(MAX_CLIPBOARD_FORMATS as u32)));
+
+        let mut negative = Vec::new();
+        enumerate_clipboard_formats(-5, |_| 1, |format| negative.push(format));
+        assert!(negative.is_empty());
+    }
+
+    #[test]
+    fn utf16_text_with_limit_rejects_oversized_and_accepts_padded_blocks() {
+        let mut bytes: Vec<u8> = "hi\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        // Trailing bytes after the NUL terminator do not count toward the string length.
+        bytes.extend(std::iter::repeat_n(0x41u8, 64));
+        assert_eq!(utf16_text_with_limit(&bytes, 4).as_deref(), Some("hi"));
+        assert_eq!(utf16_text_with_limit(&bytes, 2), None);
+
+        let unterminated: Vec<u8> = "abcd".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(
+            utf16_text_with_limit(&unterminated, 8).as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(utf16_text_with_limit(&unterminated, 6), None);
+    }
+
+    #[test]
+    fn drop_file_names_caps_file_count_and_path_length() {
+        let wide_list = |names: &[&str]| {
+            let mut raw = Vec::new();
+            for name in names {
+                raw.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+                raw.extend_from_slice(&0u16.to_le_bytes());
+            }
+            raw.extend_from_slice(&0u16.to_le_bytes());
+            drop_block(true, &raw)
+        };
+        let block = wide_list(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        let mut limited = Vec::new();
+        drop_file_names_with_limits(&block, 2, 16, |name| limited.push(name));
+        assert_eq!(limited, ["a.txt", "b.txt"]);
+
+        let long = "x".repeat(20);
+        let long_block = wide_list(&["ok.txt", &long, "after.txt"]);
+        let mut bounded_path = Vec::new();
+        drop_file_names_with_limits(&long_block, 10, 16, |name| bounded_path.push(name));
+        assert_eq!(bounded_path, ["ok.txt"]);
+
+        let mut ansi_raw = Vec::new();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            ansi_raw.extend_from_slice(name.as_bytes());
+            ansi_raw.push(0);
+        }
+        ansi_raw.push(0);
+        let ansi_block = drop_block(false, &ansi_raw);
+        let mut ansi_limited = Vec::new();
+        drop_file_names_with_limits(&ansi_block, 2, 16, |name| ansi_limited.push(name));
+        assert_eq!(ansi_limited, ["a.txt", "b.txt"]);
     }
 }

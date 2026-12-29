@@ -2870,12 +2870,26 @@ fn read_ime_composition(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<
     })
 }
 
+/// Maximum bytes allocated for an IME composition or result string from `ImmGetCompositionStringW`.
+const MAX_IME_COMPOSITION_BYTES: usize = 1 << 20;
+
 /// Asks `read` for a size in bytes, then calls it again with a buffer of that size.
 ///
 /// `read` returns what `ImmGetCompositionStringW` does: a number of bytes, or a negative
-/// `IMM_ERROR_*` code, for which this returns `None`.
-fn read_sized(mut read: impl FnMut(Option<&mut [u8]>) -> i32) -> Option<Vec<u8>> {
+/// `IMM_ERROR_*` code, for which this returns `None`. Sizes exceeding
+/// [`MAX_IME_COMPOSITION_BYTES`] are rejected before allocating.
+fn read_sized(read: impl FnMut(Option<&mut [u8]>) -> i32) -> Option<Vec<u8>> {
+    read_sized_with_limit(MAX_IME_COMPOSITION_BYTES, read)
+}
+
+fn read_sized_with_limit(
+    max_bytes: usize,
+    mut read: impl FnMut(Option<&mut [u8]>) -> i32,
+) -> Option<Vec<u8>> {
     let size = usize::try_from(read(None)).ok()?;
+    if size > max_bytes {
+        return None;
+    }
     let mut bytes = vec![0; size];
     if size > 0 {
         let written = usize::try_from(read(Some(&mut bytes))).ok()?;
@@ -3150,6 +3164,18 @@ mod tests {
         assert_eq!(utf16_from_bytes(b"A\0B\0C"), [0x41, 0x42]);
         let read = read_sized(|buffer| if buffer.is_some() { 8 } else { 4 });
         assert_eq!(read, Some(vec![0; 4]));
+
+        let mut called_with_buffer = false;
+        let rejected = super::read_sized_with_limit(16, |buffer| {
+            if buffer.is_some() {
+                called_with_buffer = true;
+            }
+            i32::MAX
+        });
+        assert_eq!(rejected, None);
+        assert!(!called_with_buffer);
+        assert_eq!(super::read_sized_with_limit(16, |_| 16), Some(vec![0; 16]));
+        assert_eq!(super::read_sized_with_limit(16, |_| 17), None);
     }
 
     #[test]
