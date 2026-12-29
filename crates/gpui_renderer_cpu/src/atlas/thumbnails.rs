@@ -41,8 +41,14 @@ pub(super) struct Thumbnails {
 struct Copies {
     /// How each tile was drawn lately, by the index of the tile and the first texel of the part
     /// that was drawn. A sheet of icons has a lot of parts.
-    of_tiles: HashMap<usize, HashMap<Point<DevicePixels>, SmallVec<[Entry; 1]>>>,
+    of_tiles: HashMap<usize, TileCopies>,
     /// How many pixels the copies have once all rows are scaled.
+    pixels: usize,
+}
+
+#[derive(Default)]
+struct TileCopies {
+    parts: HashMap<Point<DevicePixels>, SmallVec<[Entry; 1]>>,
     pixels: usize,
 }
 
@@ -83,7 +89,8 @@ impl Thumbnails {
         self.room = window * WINDOWS;
         let copies = self.copies.get_mut();
         let Copies { of_tiles, pixels } = copies.unwrap_or_else(PoisonError::into_inner);
-        of_tiles.retain(|_, parts| {
+        of_tiles.retain(|_, tile| {
+            let parts = &mut tile.parts;
             parts.retain(|_, entries| {
                 entries.retain(|entry| {
                     let patience = match entry.rows {
@@ -93,6 +100,7 @@ impl Thumbnails {
                     let is_kept = self.frame - entry.last_frame <= patience;
                     if !is_kept {
                         *pixels -= entry.pixels();
+                        tile.pixels -= entry.pixels();
                     }
                     is_kept
                 });
@@ -105,16 +113,21 @@ impl Thumbnails {
     pub(super) fn remove(&mut self, origin: Point<DevicePixels>) {
         let copies = self.copies.get_mut();
         let copies = copies.unwrap_or_else(PoisonError::into_inner);
-        if let Some(parts) = copies.of_tiles.remove(&index_of(origin)) {
-            let entries = parts.values().flatten();
-            copies.pixels -= entries.map(Entry::pixels).sum::<usize>();
+        if let Some(tile) = copies.of_tiles.remove(&index_of(origin)) {
+            copies.pixels -= tile.pixels;
         }
     }
 
-    /// The memory of all copies, as if all of their rows were scaled. This is asked for whenever a
-    /// picture is painted.
+    /// The memory of all copies, as if all of their rows were scaled.
     pub(super) fn bytes(&self) -> usize {
         self.lock().pixels * size_of::<u32>()
+    }
+
+    pub(super) fn bytes_for(&self, index: usize) -> usize {
+        self.lock()
+            .of_tiles
+            .get(&index)
+            .map_or(0, |tile| tile.pixels * size_of::<u32>())
     }
 
     fn lock(&self) -> MutexGuard<'_, Copies> {
@@ -201,8 +214,8 @@ impl<'a> Tiles<'a> {
         let mut copies = self.0.thumbnails.lock();
         let Copies { of_tiles, pixels } = &mut *copies;
         let first_texel = sprite.tile.bounds.origin;
-        let parts = of_tiles.entry(index_of(first_texel)).or_default();
-        let entries = parts.entry(first_texel).or_default();
+        let copies = of_tiles.entry(index_of(first_texel)).or_default();
+        let entries = copies.parts.entry(first_texel).or_default();
         let place = entries.iter().position(|entry| entry.view == view);
         let place = place.unwrap_or_else(|| {
             entries.push(Entry {
@@ -217,6 +230,7 @@ impl<'a> Tiles<'a> {
         let Range { start, end } = entry.columns;
         if columns.start < start || end < columns.end {
             *pixels -= entry.pixels();
+            copies.pixels -= entry.pixels();
             entry.rows = None;
             // A frame can draw many parts of a picture. They have one copy together.
             entry.columns = if entry.last_frame == frame {
@@ -232,6 +246,7 @@ impl<'a> Tiles<'a> {
             let rows = std::iter::repeat_with(OnceLock::new).take(extent[1]);
             entry.rows = Some(rows.collect());
             *pixels += needed;
+            copies.pixels += needed;
         }
         entry.last_frame = frame;
         let columns = entry.columns.start as i32..entry.columns.end as i32;
@@ -280,7 +295,11 @@ mod tests {
     fn scaled_pixels(atlas: &CpuAtlas) -> usize {
         let state = atlas.state.borrow();
         let copies = state.backend.thumbnails.lock();
-        let entries = copies.of_tiles.values().flat_map(HashMap::values).flatten();
+        let entries = copies
+            .of_tiles
+            .values()
+            .flat_map(|tile| tile.parts.values())
+            .flatten();
         let pixels: usize = entries.clone().map(Entry::pixels).sum();
         assert_eq!(copies.pixels, pixels);
         let rows = entries.filter_map(|entry| entry.rows.as_deref()).flatten();
@@ -443,6 +462,11 @@ mod tests {
                 ask(tiles, photos[photo], bounds, columns, side as usize)
             });
             let bytes = atlas.texture_bytes(texture);
+            let per_image: usize = photos
+                .iter()
+                .map(|photo| atlas.independent_image_bytes(photo.tile_id).unwrap())
+                .sum();
+            assert_eq!(per_image, bytes);
             assert_eq!(
                 bytes - sources,
                 scaled_pixels(&atlas) * 4,
@@ -486,7 +510,10 @@ mod tests {
             scaled_pixels(&atlas);
             let state = atlas.state.borrow();
             let parts = &state.backend.thumbnails.lock().of_tiles;
-            let entries = parts.values().flat_map(HashMap::values).flatten();
+            let entries = parts
+                .values()
+                .flat_map(|tile| tile.parts.values())
+                .flatten();
             assert_eq!(entries.count(), 1);
             copies
         };

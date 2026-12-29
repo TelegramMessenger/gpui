@@ -2615,6 +2615,13 @@ pub trait PlatformAtlas {
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
 
+    /// Storage of a polychrome image that can be evicted on its own. Atlases with
+    /// shared texture allocations return `None` and are charged by texture instead.
+    #[doc(hidden)]
+    fn independent_image_bytes(&self, _tile: TileId) -> Option<usize> {
+        None
+    }
+
     /// Sample tile index usage once per window draw, outside eviction batches.
     #[doc(hidden)]
     fn trim_tile_index(&self) {}

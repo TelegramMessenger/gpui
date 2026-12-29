@@ -334,7 +334,16 @@ impl CpuAtlas {
     }
 }
 
-gpui::delegate_platform_atlas!(CpuAtlas, state);
+gpui::delegate_platform_atlas!(
+    CpuAtlas,
+    state,
+    fn independent_image_bytes(&self, tile: TileId) -> Option<usize> {
+        let textures = &self.state.borrow().backend;
+        let index = tile.0 as usize;
+        let stored = textures.polychrome.slots.get(index)?;
+        Some(size_of_val(&*stored.texels) + textures.thumbnails.bytes_for(index))
+    }
+);
 
 impl Textures {
     /// The tile that was just stored at `origin`.
@@ -698,6 +707,10 @@ mod tests {
                 assert_eq!(is_opaque, !is_premultiplied);
                 assert_eq!(share()?, Some(tile));
                 assert_eq!(Arc::strong_count(&pixels), 2);
+                assert_eq!(
+                    atlas.independent_image_bytes(tile.tile_id),
+                    Some(pixels.len())
+                );
 
                 // Nothing is written into the pixels of an image, not even once it is gone.
                 atlas.remove(&AtlasKey::Image(params));
