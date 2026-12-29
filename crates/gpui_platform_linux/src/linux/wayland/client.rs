@@ -784,6 +784,7 @@ const FILE_READ_TIME: Duration = Duration::from_secs(10 * 60);
 
 /// Content that was dropped on a window and has to be read.
 struct ContentDrop<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
+    previous_drop: Option<Shared<oneshot::Receiver<()>>>,
     data_offer: DataOffer,
     window: Window,
     position: Point<Pixels>,
@@ -922,6 +923,8 @@ where
     ) -> Option<ContentDrag<DataOffer, Window>> {
         if let Some(position) = read.dropped_at.take() {
             return Some(ContentDrag::Dropped(ContentDrop {
+                // The URI read already waited for the preceding drop.
+                previous_drop: None,
                 data_offer,
                 window,
                 position,
@@ -936,7 +939,7 @@ where
         Some(ContentDrag::Entered(window, event))
     }
 
-    /// Takes a drop of content. Files wait until the returned sender has announced it.
+    /// Takes a drop of content. Later drops wait until the returned sender has announced it.
     fn take_dropped_content(
         &mut self,
     ) -> Option<(ContentDrop<DataOffer, Window>, oneshot::Sender<()>)> {
@@ -959,9 +962,10 @@ where
             return None;
         }
         let (delivered, wait) = oneshot::channel();
-        self.previous_drop = Some(wait.shared());
+        let previous_drop = self.previous_drop.replace(wait.shared());
         let position = self.position;
         let dropped = ContentDrop {
+            previous_drop,
             data_offer,
             window,
             position,
@@ -4765,6 +4769,7 @@ impl WaylandClientStatePtr {
         executor: &ForegroundExecutor,
     ) {
         let ContentDrop {
+            previous_drop,
             data_offer,
             window,
             position,
@@ -4775,6 +4780,10 @@ impl WaylandClientStatePtr {
         let this = self.clone();
         executor
             .spawn(async move {
+                // Read the sources in parallel, but deliver their drops in order.
+                if let Some(previous) = previous_drop {
+                    let _ = previous.await;
+                }
                 this.deliver_content(data_offer, window, read.await);
                 if let Some(delivered) = delivered {
                     let _ = delivered.send(());
@@ -8268,6 +8277,49 @@ mod tests {
         let folder = promised.folder().to_owned();
         drop(promised);
         assert!(!folder.exists());
+    }
+
+    #[gpui::test]
+    fn a_content_drop_waits_for_the_previous_drop(cx: &mut TestAppContext) {
+        let client = TestClient::connect();
+        let window = client.open_window();
+        client.state().common.borrow_mut().foreground_executor = cx.foreground_executor().clone();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let events = events.clone();
+            move |input| {
+                if let PlatformInput::FileDrop(event) = input {
+                    events.borrow_mut().push(event);
+                }
+                Default::default()
+            }
+        }));
+        let backend = client.connection().backend().downgrade();
+        let device = wl_data_device::WlDataDevice::inert(backend.clone());
+        let first = client.state_mut().drag.begin_uri_read(Point::default());
+        client.send(&device, wl_data_device::Event::Drop);
+        // A second source offers text but sends nothing. Its exit must not overtake the file.
+        client.state_mut().drag.enter_content(
+            wl_data_offer::WlDataOffer::inert(backend),
+            window.0.clone(),
+            DragContent::Entries(vec![(
+                "text/plain".into(),
+                crate::linux::dropped_content::ContentFormat::Text,
+            )]),
+        );
+        client.send(&device, wl_data_device::Event::Drop);
+        let last = client.state().drag.previous_drop.clone().unwrap();
+        cx.run_until_parked();
+        assert!(events.borrow().is_empty(), "{:?}", events.borrow());
+        assert!(last.clone().now_or_never().is_none());
+
+        first.delivered.take().unwrap().send(()).unwrap();
+        cx.run_until_parked();
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [FileDropEvent::Exited]
+        ));
+        assert_eq!(last.now_or_never(), Some(Ok(())));
     }
 
     #[test]
