@@ -89,6 +89,7 @@ impl Keystroke {
             let remaining_modifiers = Modifiers {
                 control: self.modifiers.control && !self.modifiers.alt,
                 platform: self.modifiers.platform,
+                function: self.modifiers.function,
                 ..Default::default()
             };
 
@@ -1224,4 +1225,14 @@ mod tests {
             assert!(Keystroke::parse(source).is_err(), "parsed {source:?}");
         }
     }
+
+    #[test]
+    fn key_char_matching_preserves_function_modifier() {
+        let typed = Keystroke::parse("fn-alt-s->ß").unwrap();
+        let plain = KeyBinding::new("ß", NoAction, None);
+        let with_fn = KeyBinding::new("fn-ß", NoAction, None);
+        assert_eq!(plain.match_keystrokes(&[typed.clone()]), None);
+        assert_eq!(with_fn.match_keystrokes(&[typed]), Some(false));
+    }
+
 }
