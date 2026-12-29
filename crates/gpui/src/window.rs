@@ -7349,8 +7349,9 @@ impl Window {
         let element_bounds = self.snap_bounds(bounds);
         let element_corner_radii =
             self.snap_corner_radii(corner_radii, bounds.size, element_bounds.size);
-        // Holes are measured from the snapped edges, so the shadow is as wide on opposite sides.
+        // Measure the hole from the snapped edges and corners of the element.
         let snapped_bounds = element_bounds.map(|value| px(value.0 / scale_factor));
+        let corner_radii = element_corner_radii.map(|radius| px(radius.0 / scale_factor));
         for shadow in shadows {
             let color = shadow.color.opacity(opacity);
             if !shadow.inset || color.is_transparent() {
@@ -18789,6 +18790,21 @@ mod tests {
                     assert_eq!(hole.origin.y.0.fract(), 0., "{message}");
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn inset_shadow_hole_follows_the_snapped_corners(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(10.6), px(20.6)), size(px(40.), px(17.8)));
+            let radii = Corners::all(bounds.size.height / 2.);
+            let shadow = crate::BoxShadow::new(px(0.), px(4.), crate::black()).inset();
+            window.clear_painted_scene();
+            window.paint_inset_shadows(bounds, radii, &[shadow]);
+
+            let shadow = &window.flatten_painted_scene().shadows[0];
+            assert_eq!(shadow.shape_bounds.size, shadow.bounds.size);
+            assert_eq!(shadow.shape_corner_radii, shadow.corner_radii);
         });
     }
 
