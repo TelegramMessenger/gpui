@@ -488,7 +488,7 @@ impl AtlasBackend for WgpuAtlasTextures {
         let Some(texture) = self.storage.get_mut(id) else {
             return;
         };
-        texture.page.deallocate(tile.tile_id);
+        texture.page.deallocate(tile.tile_id, tile.bounds.size);
         if !texture.page.is_unreferenced() {
             return;
         }
@@ -538,6 +538,14 @@ impl AtlasBackend for WgpuAtlasTextures {
         self.storage
             .get(texture_id)
             .map_or(0, |texture| texture.byte_size)
+    }
+
+    fn sparse_packed_textures(
+        &self,
+        can_evict: &mut dyn FnMut(AtlasTextureId) -> bool,
+    ) -> Vec<AtlasTextureId> {
+        self.storage
+            .sparse_packed_textures(|texture| &texture.page, can_evict)
     }
 
     fn release_spare_textures(&mut self) {
@@ -3760,6 +3768,93 @@ mod tests {
         };
         let glyph_actual = extract_region_bytes(&glyph_full, glyph_tex_width, 1, glyph_tile.bounds);
         assert!(glyph_actual.iter().all(|&byte| byte == 0xAB));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_packed_textures_compacts_fragmented_pages_and_stops_once_packed() -> Result<()> {
+        use gpui::{AtlasKey, ImageId, PlatformAtlas as _, RenderImageParams};
+        use std::borrow::Cow;
+
+        let context = WgpuContext::new_headless()?.0;
+        let atlas = WgpuAtlas::from_context(&context);
+
+        // Alternate 250x250 and 252x250 tiles so WgpuAtlas allocates full 1024x1024 (4 MiB)
+        // packed pages (16 tiles per page; 64 tiles fill 4 pages = 16 MiB).
+        let tile_size_for = |id: usize| Size {
+            width: DevicePixels(if id.is_multiple_of(2) { 250 } else { 252 }),
+            height: DevicePixels(250),
+        };
+        let key = |id: usize| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            })
+        };
+
+        let mut tiles = Vec::new();
+        for id in 0..64 {
+            let tile_size = tile_size_for(id);
+            let pixels = vec![0x7fu8; tile_size.width.0 as usize * tile_size.height.0 as usize * 4];
+            let tile = atlas
+                .get_or_insert_with(key(id), &mut || {
+                    Ok(Some((tile_size, Cow::Borrowed(&pixels))))
+                })?
+                .context("expected packed tile")?;
+            tiles.push((id, tile));
+        }
+
+        // Group keys by packed texture page and keep exactly 1 surviving tile per page.
+        let mut by_page =
+            gpui_util::collections::FxHashMap::<AtlasTextureId, Vec<usize>>::default();
+        for (id, tile) in &tiles {
+            by_page.entry(tile.texture_id).or_default().push(*id);
+        }
+        assert_eq!(by_page.len(), 4, "expected 4 full packed pages");
+        let stats_peak = atlas.memory_stats();
+        assert_eq!(stats_peak.live_textures, 4);
+        assert_eq!(stats_peak.packed_bytes, 4 * 4 * 1024 * 1024);
+
+        let mut survivors = Vec::new();
+        for ids in by_page.values() {
+            survivors.push(ids[0]);
+            for &id in &ids[1..] {
+                atlas.remove(&key(id));
+            }
+        }
+
+        // Before sparse-page compaction, 4 surviving tiles still pin all 4 pages (16 MiB).
+        let stats_fragmented = atlas.memory_stats();
+        assert_eq!(stats_fragmented.live_textures, 4);
+        assert_eq!(stats_fragmented.packed_bytes, 4 * 4 * 1024 * 1024);
+
+        let sparse = atlas.sparse_packed_textures(&mut |_| true);
+        assert_eq!(sparse.len(), 4);
+
+        // Simulate Window idle compaction: evict keys on the sparse pages and re-upload survivors.
+        for &id in &survivors {
+            atlas.remove(&key(id));
+        }
+        assert_eq!(atlas.memory_stats().live_textures, 0);
+        assert_eq!(atlas.memory_stats().packed_bytes, 0);
+
+        for &id in &survivors {
+            let tile_size = tile_size_for(id);
+            let pixels = vec![0x7fu8; tile_size.width.0 as usize * tile_size.height.0 as usize * 4];
+            atlas
+                .get_or_insert_with(key(id), &mut || {
+                    Ok(Some((tile_size, Cow::Borrowed(&pixels))))
+                })?
+                .context("expected compacted tile")?;
+        }
+
+        // 4 fragmented 4 MiB pages (16 MiB) compacted into 1 packed page (4 MiB, -75% VRAM).
+        let stats_compacted = atlas.memory_stats();
+        assert_eq!(stats_compacted.live_textures, 1);
+        assert_eq!(stats_compacted.packed_bytes, 4 * 1024 * 1024);
+
+        // Next idle check must report 0 sparse pages so no repeat compaction can occur.
+        assert!(atlas.sparse_packed_textures(&mut |_| true).is_empty());
         Ok(())
     }
 }

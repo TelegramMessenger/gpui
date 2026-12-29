@@ -3780,6 +3780,15 @@ impl WgpuRendererCore {
         self.effects.release_temporaries();
         self.atlas.release_staging_buffers();
         gpui::PlatformAtlas::release_spare_textures(&*self.atlas);
+        let bind_groups = &mut self.resources.atlas_texture_bind_groups;
+        bind_groups.retain(|id, group| {
+            self.atlas.texture_generation(*id) == Some(group.texture_generation)
+        });
+        if bind_groups.is_empty()
+            || bind_groups.capacity() > bind_groups.len().saturating_mul(4).max(16)
+        {
+            bind_groups.shrink_to_fit();
+        }
     }
 
     fn release_surface_attachments(&mut self) {
@@ -8219,6 +8228,83 @@ fn fs_main() -> @location(0) vec4<f32> {
             renderer.instance_data_reallocation_count(),
             reallocs_before + 1
         );
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn release_surface_attachments_prunes_evicted_atlas_texture_bind_groups_without_redraw()
+    -> anyhow::Result<()> {
+        use gpui::{AtlasKey, AtlasTile, ImageId, PlatformAtlas as _, RenderImageParams};
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let atlas = renderer.core.atlas.clone();
+        let key = |image_id| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(image_id),
+                frame_index: 0,
+            })
+        };
+        let insert_dedicated = |image_id| -> anyhow::Result<AtlasTile> {
+            let tile_size = device_size(600, 600);
+            let pixels = vec![0xffu8; 600 * 600 * 4];
+            atlas
+                .get_or_insert_with(key(image_id), &mut || {
+                    Ok(Some((tile_size, std::borrow::Cow::Borrowed(&pixels))))
+                })?
+                .ok_or_else(|| anyhow::anyhow!("expected dedicated atlas tile"))
+        };
+        let sprite = |tile: AtlasTile| PolychromeSprite {
+            order: 0,
+            bounds: scaled_bounds(0., 0., 16., 16.),
+            content_mask: ContentMask {
+                bounds: scaled_bounds(0., 0., 64., 64.),
+            },
+            corner_radii: gpui::Corners::default(),
+            corner_curve: Default::default(),
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+        };
+
+        let first = insert_dedicated(1001)?;
+        let second = insert_dedicated(1002)?;
+        let third = insert_dedicated(1003)?;
+        assert_ne!(first.texture_id, second.texture_id);
+        assert_ne!(second.texture_id, third.texture_id);
+        assert_ne!(first.texture_id, third.texture_id);
+
+        let mut scene = Scene::default();
+        scene
+            .polychrome_sprites
+            .extend([sprite(first), sprite(second), sprite(third)]);
+        scene.finish();
+        renderer.render_scene(&scene, device_size(64, 64))?;
+        assert_eq!(renderer.core.resources().atlas_texture_bind_groups.len(), 3);
+
+        // Simulate idle eviction removing two dedicated textures while one remains live,
+        // and reusing one freed texture slot with a newer generation.
+        atlas.remove(&key(1001));
+        atlas.remove(&key(1002));
+        let replacement = insert_dedicated(1004)?;
+        assert_eq!(replacement.texture_id, second.texture_id);
+        assert_eq!(renderer.core.resources().atlas_texture_bind_groups.len(), 3);
+
+        // Without drawing another frame, release_surface_attachments must drop bind groups for
+        // both the removed texture and the stale-generation slot while preserving the live one.
+        renderer.release_surface_attachments();
+        let groups = &renderer.core.resources().atlas_texture_bind_groups;
+        assert_eq!(groups.len(), 1);
+        assert!(groups.contains_key(&third.texture_id));
+
+        // Evicting the remaining live texture and releasing attachments drops the map to 0/0.
+        atlas.remove(&key(1003));
+        atlas.remove(&key(1004));
+        renderer.release_surface_attachments();
+        let groups = &renderer.core.resources().atlas_texture_bind_groups;
+        assert_eq!(groups.len(), 0);
+        assert_eq!(groups.capacity(), 0);
         Ok(())
     }
 

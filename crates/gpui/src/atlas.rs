@@ -210,6 +210,10 @@ pub fn page_of_whole_tiles(tile: Size<DevicePixels>, vertical_shelves: bool) -> 
     })
 }
 
+fn tile_pixels(size: Size<DevicePixels>) -> u64 {
+    u64::from(size.width.0.max(0) as u32).saturating_mul(u64::from(size.height.0.max(0) as u32))
+}
+
 /// Allocator, identity, and tile-lifetime bookkeeping shared by GPU atlas pages.
 ///
 /// Tracks `live_atlas_keys` separately from `allocated_tiles` so backends with immediate
@@ -227,6 +231,8 @@ pub struct AtlasPage {
     allocator: etagere::AtlasAllocator,
     live_atlas_keys: u32,
     allocated_tiles: u32,
+    live_pixels: u64,
+    evicted_pixels: u64,
     uniform_tile: Option<(Size<DevicePixels>, etagere::Size)>,
     ever_allocated: bool,
 }
@@ -252,6 +258,8 @@ impl AtlasPage {
             ),
             live_atlas_keys: 0,
             allocated_tiles: 0,
+            live_pixels: 0,
+            evicted_pixels: 0,
             uniform_tile: None,
             ever_allocated: false,
         }
@@ -285,6 +293,28 @@ impl AtlasPage {
     /// any unreferenced tiles awaiting deferred GPU reclamation.
     pub fn allocated_tiles(&self) -> u32 {
         self.allocated_tiles
+    }
+
+    /// Returns the sum of pixel areas of all live tiles currently on this page.
+    pub fn live_pixels(&self) -> u64 {
+        self.live_pixels
+    }
+
+    /// Returns the total pixel area of this page.
+    pub fn total_pixels(&self) -> u64 {
+        tile_pixels(self.size())
+    }
+
+    /// Returns whether at least one tile has been evicted from this page since creation.
+    pub fn has_evictions(&self) -> bool {
+        self.evicted_pixels > 0
+    }
+
+    /// Returns whether this is a non-empty packed page with under 25% live pixel occupancy.
+    pub fn is_sparse(&self) -> bool {
+        !self.dedicated
+            && self.live_atlas_keys > 0
+            && self.live_pixels.saturating_mul(4) < self.total_pixels()
     }
 
     /// Returns the shared tile size if every tile ever allocated on this page had the same size.
@@ -333,6 +363,7 @@ impl AtlasPage {
         };
         self.live_atlas_keys += 1;
         self.allocated_tiles += 1;
+        self.live_pixels = self.live_pixels.saturating_add(tile_pixels(size));
         Some((tile, shelf_height))
     }
 
@@ -342,16 +373,24 @@ impl AtlasPage {
     }
 
     /// Releases one live key reference and immediately frees `tile_id` in the page allocator.
-    pub fn deallocate(&mut self, tile_id: TileId) {
+    pub fn deallocate(&mut self, tile_id: TileId, size: Size<DevicePixels>) {
+        let pixels = tile_pixels(size);
         self.allocator.deallocate(tile_id.into());
         self.allocated_tiles -= 1;
         self.live_atlas_keys -= 1;
+        self.live_pixels = self.live_pixels.saturating_sub(pixels);
+        self.evicted_pixels = self.evicted_pixels.saturating_add(pixels);
+        debug_assert!(self.live_atlas_keys > 0 || self.live_pixels == 0);
     }
 
     /// Releases one live key reference while deferring allocator reclamation until the GPU is done
     /// reading the tile (paired with [`Self::deallocate_tile`]).
-    pub fn decrement_ref_count(&mut self) {
+    pub fn decrement_ref_count(&mut self, size: Size<DevicePixels>) {
+        let pixels = tile_pixels(size);
         self.live_atlas_keys -= 1;
+        self.live_pixels = self.live_pixels.saturating_sub(pixels);
+        self.evicted_pixels = self.evicted_pixels.saturating_add(pixels);
+        debug_assert!(self.live_atlas_keys > 0 || self.live_pixels == 0);
     }
 
     /// Frees a previously unreferenced `tile_id` in the page allocator once it is safe to overwrite.
@@ -359,6 +398,61 @@ impl AtlasPage {
         self.allocator.deallocate(tile_id.into());
         self.allocated_tiles -= 1;
     }
+}
+
+/// Selects fragmented packed atlas pages that can be evicted and repacked into fewer pages.
+///
+/// Pages are grouped by `(AtlasTextureKind, is_image)` because non-image and image tiles never
+/// share a packed page. Within each group, pages are reclaimed only when at least two evictable
+/// sparse pages exist, at least one has had tiles evicted since creation (preventing repeated
+/// compaction of freshly packed pages whose shelf geometry spans multiple pages), and their
+/// combined live pixel area fits within 50% of the capacity remaining after dropping the largest
+/// page.
+pub fn select_sparse_packed_textures<'a>(
+    pages: impl IntoIterator<Item = &'a AtlasPage>,
+    mut can_evict: impl FnMut(AtlasTextureId) -> bool,
+) -> Vec<AtlasTextureId> {
+    let mut groups: [Vec<&AtlasPage>; 6] = std::array::from_fn(|_| Vec::new());
+    for page in pages {
+        if !page.is_sparse() {
+            continue;
+        }
+        let kind_index = match page.id.kind {
+            AtlasTextureKind::Monochrome => 0,
+            AtlasTextureKind::Polychrome => 1,
+            AtlasTextureKind::Subpixel => 2,
+        };
+        groups[kind_index * 2 + usize::from(page.is_image)].push(page);
+    }
+
+    let mut selected = Vec::new();
+    for group in &mut groups {
+        if group.len() < 2 || !group.iter().any(|page| page.has_evictions()) {
+            continue;
+        }
+        group.retain(|page| can_evict(page.id));
+        if group.len() < 2 || !group.iter().any(|page| page.has_evictions()) {
+            continue;
+        }
+        let total_live: u64 = group
+            .iter()
+            .fold(0u64, |acc, page| acc.saturating_add(page.live_pixels()));
+        let total_capacity: u64 = group
+            .iter()
+            .fold(0u64, |acc, page| acc.saturating_add(page.total_pixels()));
+        let largest_page = group
+            .iter()
+            .map(|page| page.total_pixels())
+            .max()
+            .unwrap_or(0);
+        let target_capacity = total_capacity.saturating_sub(largest_page);
+        if total_live.saturating_mul(2) > target_capacity {
+            continue;
+        }
+        group.sort_unstable_by_key(|page| (page.live_pixels(), page.id.index));
+        selected.extend(group.iter().map(|page| page.id));
+    }
+    selected
 }
 
 /// Converts device-pixel dimensions into an `etagere::Size`.
@@ -1075,28 +1169,39 @@ mod tests {
         assert_eq!(page.page_for_grid(px(356, 356)), Some(px(712, 768)));
 
         // Deferred removal separates live keys from allocator slots until GPU reclamation.
-        page.decrement_ref_count();
+        assert_eq!(page.live_pixels(), 2 * 356 * 356);
+        assert_eq!(page.total_pixels(), 1024 * 1024);
+        assert!(!page.has_evictions());
+        assert!(page.is_sparse());
+        page.decrement_ref_count(first.bounds.size);
         assert!(!page.is_unreferenced());
         assert_eq!(page.allocated_tiles(), 2);
+        assert_eq!(page.live_pixels(), 356 * 356);
+        assert!(page.has_evictions());
         page.deallocate_tile(first.tile_id);
         assert_eq!(page.allocated_tiles(), 1);
+        assert_eq!(page.live_pixels(), 356 * 356);
 
         // Mixing a second tile size clears uniform-tile tracking permanently.
         let mixed = page.allocate(px(64, 64)).unwrap();
         assert_eq!(page.uniform_tile_size(), None);
         assert_eq!(page.page_for_grid(px(356, 356)), None);
+        assert_eq!(page.live_pixels(), 356 * 356 + 64 * 64);
 
         // Immediate deallocation drops both live keys and allocated slots together.
-        page.deallocate(mixed.tile_id);
+        page.deallocate(mixed.tile_id, mixed.bounds.size);
         assert!(!page.is_unreferenced());
         assert_eq!(page.allocated_tiles(), 1);
-        page.deallocate(second.tile_id);
+        assert_eq!(page.live_pixels(), 356 * 356);
+        page.deallocate(second.tile_id, second.bounds.size);
         assert!(page.is_unreferenced());
         assert_eq!(page.allocated_tiles(), 0);
+        assert_eq!(page.live_pixels(), 0);
+        assert!(!page.is_sparse());
         // Even after draining to zero, a mixed page stays non-uniform.
         let after = page.allocate(px(356, 356)).unwrap();
         assert_eq!(page.uniform_tile_size(), None);
-        page.deallocate(after.tile_id);
+        page.deallocate(after.tile_id, after.bounds.size);
 
         // Narrow tiles at or below ITEM_SPLIT_THRESHOLD never trigger page_for_grid trimming.
         let mut narrow = AtlasPage::new(poly_id, 8, DEFAULT_ATLAS_SIZE, false, true, false);
@@ -1106,7 +1211,7 @@ mod tests {
             Some(px(ITEM_SPLIT_THRESHOLD, 64))
         );
         assert_eq!(narrow.page_for_grid(px(ITEM_SPLIT_THRESHOLD, 64)), None);
-        narrow.deallocate(narrow_tile.tile_id);
+        narrow.deallocate(narrow_tile.tile_id, narrow_tile.bounds.size);
 
         // Dedicated and non-image pages never match page_for_grid; only dedicated Polychrome images are large.
         let mut dedicated_image = AtlasPage::new(poly_id, 9, px(600, 600), true, true, false);
@@ -1114,8 +1219,9 @@ mod tests {
         assert!(!dedicated_image.can_pack(true));
         assert!(!dedicated_image.can_pack(false));
         let dedicated_tile = dedicated_image.allocate(px(600, 600)).unwrap();
+        assert!(!dedicated_image.is_sparse());
         assert_eq!(dedicated_image.page_for_grid(px(600, 600)), None);
-        dedicated_image.deallocate(dedicated_tile.tile_id);
+        dedicated_image.deallocate(dedicated_tile.tile_id, dedicated_tile.bounds.size);
         dedicated_image.dedicated = false;
         assert!(!dedicated_image.dedicated);
         assert!(!dedicated_image.is_large_image());
@@ -1135,10 +1241,189 @@ mod tests {
         }
         assert_eq!(capped.allocated_tiles(), MAX_PACKED_TILES_PER_TEXTURE);
         assert!(capped.allocate(px(1, 1)).is_none());
-        capped.decrement_ref_count();
+        capped.decrement_ref_count(first_capped.bounds.size);
         assert!(capped.allocate(px(1, 1)).is_none());
         capped.deallocate_tile(first_capped.tile_id);
         assert!(capped.allocate(px(1, 1)).is_some());
+    }
+
+    #[test]
+    fn select_sparse_packed_textures_reclaims_only_consolidatable_fragmented_groups() {
+        use AtlasTextureKind::{Monochrome, Polychrome};
+
+        let px = |w, h| size(DevicePixels(w), DevicePixels(h));
+        let make_page = |index: u32,
+                         kind: AtlasTextureKind,
+                         page_size: Size<DevicePixels>,
+                         dedicated: bool,
+                         is_image: bool,
+                         live_tiles: usize,
+                         evict_tiles: usize,
+                         tile_size: Size<DevicePixels>| {
+            let mut page = AtlasPage::new(
+                AtlasTextureId { index, kind },
+                u64::from(index),
+                page_size,
+                dedicated,
+                is_image,
+                false,
+            );
+            let mut tiles = Vec::new();
+            for _ in 0..(live_tiles + evict_tiles) {
+                tiles.push(page.allocate(tile_size).expect("tile fits"));
+            }
+            for tile in tiles.into_iter().take(evict_tiles) {
+                page.deallocate(tile.tile_id, tile.bounds.size);
+            }
+            page
+        };
+
+        // Single fragmented sparse page cannot consolidate into fewer pages.
+        let single = make_page(
+            0,
+            Polychrome,
+            DEFAULT_ATLAS_SIZE,
+            false,
+            true,
+            1,
+            2,
+            px(128, 128),
+        );
+        assert!(select_sparse_packed_textures([&single], |_| true).is_empty());
+
+        // Two sparse pages with ZERO evictions (freshly packed) are never churned.
+        let fresh_a = make_page(
+            0,
+            Polychrome,
+            DEFAULT_ATLAS_SIZE,
+            false,
+            true,
+            1,
+            0,
+            px(128, 128),
+        );
+        let fresh_b = make_page(
+            1,
+            Polychrome,
+            DEFAULT_ATLAS_SIZE,
+            false,
+            true,
+            1,
+            0,
+            px(128, 128),
+        );
+        assert!(select_sparse_packed_textures([&fresh_a, &fresh_b], |_| true).is_empty());
+
+        // Two sparse pages in the same (kind, is_image) group where at least one had evictions
+        // consolidate cleanly; a dense page and a dedicated page in the same kind are untouched.
+        let evicted = make_page(
+            2,
+            Polychrome,
+            DEFAULT_ATLAS_SIZE,
+            false,
+            true,
+            1,
+            3,
+            px(128, 128),
+        );
+        let dense = make_page(
+            3,
+            Polychrome,
+            DEFAULT_ATLAS_SIZE,
+            false,
+            true,
+            4,
+            1,
+            px(256, 256),
+        );
+        assert!(!dense.is_sparse());
+        let dedicated = make_page(4, Polychrome, px(600, 600), true, true, 1, 0, px(600, 600));
+        let emoji_sparse = make_page(
+            5,
+            Polychrome,
+            DEFAULT_ATLAS_SIZE,
+            false,
+            false,
+            1,
+            2,
+            px(64, 64),
+        );
+        let selected = select_sparse_packed_textures(
+            [&evicted, &fresh_b, &dense, &dedicated, &emoji_sparse],
+            |_| true,
+        );
+        assert_eq!(selected, vec![fresh_b.id, evicted.id]);
+
+        // Respecting `can_evict`: skipping the only evicted page or leaving < 2 pages cancels
+        // compaction for that group.
+        assert!(
+            select_sparse_packed_textures([&evicted, &fresh_b], |id| id != evicted.id).is_empty()
+        );
+        let evicted_c = make_page(
+            6,
+            Polychrome,
+            DEFAULT_ATLAS_SIZE,
+            false,
+            true,
+            2,
+            1,
+            px(128, 128),
+        );
+        assert_eq!(
+            select_sparse_packed_textures([&evicted, &fresh_b, &evicted_c], |id| id != evicted.id),
+            vec![fresh_b.id, evicted_c.id]
+        );
+
+        // Mixed page sizes: a 512x512 + 1024x1024 pair whose combined live pixels exceed 50% of
+        // the smaller page (512x512 = 262,144 px) is skipped, while one that fits cleanly is
+        // reclaimed so the 1024x1024 page can be freed.
+        let small_heavy = make_page(
+            0,
+            Monochrome,
+            INITIAL_NON_IMAGE_ATLAS_SIZE,
+            false,
+            false,
+            1,
+            1,
+            px(240, 240),
+        );
+        let large_heavy = make_page(
+            1,
+            Monochrome,
+            DEFAULT_ATLAS_SIZE,
+            false,
+            false,
+            1,
+            1,
+            px(450, 450),
+        );
+        assert!(small_heavy.is_sparse() && large_heavy.is_sparse());
+        assert!(select_sparse_packed_textures([&small_heavy, &large_heavy], |_| true).is_empty());
+
+        let small_light = make_page(
+            0,
+            Monochrome,
+            INITIAL_NON_IMAGE_ATLAS_SIZE,
+            false,
+            false,
+            1,
+            1,
+            px(128, 128),
+        );
+        let large_light = make_page(
+            1,
+            Monochrome,
+            DEFAULT_ATLAS_SIZE,
+            false,
+            false,
+            1,
+            1,
+            px(256, 256),
+        );
+        assert_eq!(
+            select_sparse_packed_textures([&small_light, &large_light], |_| true),
+            vec![small_light.id, large_light.id]
+        );
     }
 
     #[test]

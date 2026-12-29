@@ -2630,6 +2630,15 @@ pub trait PlatformAtlas {
     #[doc(hidden)]
     fn release_spare_textures(&self) {}
 
+    /// Returns fragmented packed texture pages eligible for idle compaction.
+    ///
+    /// Only pages for which `can_evict` returns `true` are considered.
+    #[doc(hidden)]
+    fn sparse_packed_textures(
+        &self,
+        can_evict: &mut dyn FnMut(AtlasTextureId) -> bool,
+    ) -> Vec<AtlasTextureId>;
+
     /// Returns `true` if the atlas was cleared or any glyph tile was removed
     /// since the last call.
     fn take_glyphs_invalidated(&self) -> bool;
@@ -2674,6 +2683,11 @@ pub trait AtlasBackend {
     fn remove(&mut self, tile: AtlasTile);
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
+
+    fn sparse_packed_textures(
+        &self,
+        can_evict: &mut dyn FnMut(AtlasTextureId) -> bool,
+    ) -> Vec<AtlasTextureId>;
 
     fn trim(&mut self) {}
 
@@ -2841,6 +2855,13 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn release_spare_textures(&mut self) {
         self.backend.release_spare_textures();
     }
+
+    pub fn sparse_packed_textures(
+        &self,
+        can_evict: &mut dyn FnMut(AtlasTextureId) -> bool,
+    ) -> Vec<AtlasTextureId> {
+        self.backend.sparse_packed_textures(can_evict)
+    }
 }
 
 /// Shared cell and glyph-invalidation tracking backing a [`PlatformAtlas`] implementation.
@@ -2954,6 +2975,13 @@ macro_rules! delegate_platform_atlas {
                 self.$field.borrow_mut().release_spare_textures();
             }
 
+            fn sparse_packed_textures(
+                &self,
+                can_evict: &mut dyn FnMut($crate::AtlasTextureId) -> bool,
+            ) -> Vec<$crate::AtlasTextureId> {
+                self.$field.borrow().sparse_packed_textures(can_evict)
+            }
+
             fn take_glyphs_invalidated(&self) -> bool {
                 self.$field.take_glyphs_invalidated()
             }
@@ -3021,6 +3049,13 @@ impl AtlasBackend for HeadlessAtlasBackend {
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
         self.texture_bytes.get(&texture_id).copied().unwrap_or(0)
+    }
+
+    fn sparse_packed_textures(
+        &self,
+        _can_evict: &mut dyn FnMut(AtlasTextureId) -> bool,
+    ) -> Vec<AtlasTextureId> {
+        Vec::new()
     }
 }
 
@@ -3194,6 +3229,18 @@ impl<T> AtlasTextureStorage<T> {
     /// Returns the total number of freed slots waiting for reuse across all texture kinds.
     pub fn free_slot_count(&self) -> usize {
         self.lists.iter().map(|list| list.free_list.len()).sum()
+    }
+
+    /// Returns sparse packed texture IDs eligible for idle compaction across all texture kinds.
+    pub fn sparse_packed_textures(
+        &self,
+        page: impl Fn(&T) -> &crate::AtlasPage,
+        can_evict: &mut dyn FnMut(AtlasTextureId) -> bool,
+    ) -> Vec<AtlasTextureId> {
+        crate::select_sparse_packed_textures(
+            self.lists.iter().flat_map(|list| list.iter().map(&page)),
+            can_evict,
+        )
     }
 }
 
@@ -4939,6 +4986,13 @@ mod atlas_tests {
         fn texture_bytes(&self, _texture_id: AtlasTextureId) -> usize {
             0
         }
+
+        fn sparse_packed_textures(
+            &self,
+            _can_evict: &mut dyn FnMut(AtlasTextureId) -> bool,
+        ) -> Vec<AtlasTextureId> {
+            Vec::new()
+        }
     }
 
     fn image_key(image_id: usize) -> AtlasKey {
@@ -5203,6 +5257,13 @@ mod atlas_tests {
 
             fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
                 self.bytes.get(&texture_id).copied().unwrap_or(0)
+            }
+
+            fn sparse_packed_textures(
+                &self,
+                _can_evict: &mut dyn FnMut(AtlasTextureId) -> bool,
+            ) -> Vec<AtlasTextureId> {
+                Vec::new()
             }
 
             fn trim(&mut self) {

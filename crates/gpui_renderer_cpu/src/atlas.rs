@@ -482,6 +482,13 @@ impl AtlasBackend for Textures {
         }
     }
 
+    fn sparse_packed_textures(
+        &self,
+        _can_evict: &mut dyn FnMut(AtlasTextureId) -> bool,
+    ) -> Vec<AtlasTextureId> {
+        Vec::new()
+    }
+
     fn trim(&mut self) {
         self.spare_polychrome.trim();
         self.monochrome.trim();

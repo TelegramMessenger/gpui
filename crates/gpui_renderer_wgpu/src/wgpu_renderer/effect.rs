@@ -1359,6 +1359,15 @@ impl Effects {
     }
 }
 
+impl PipelineKey {
+    fn shader_key(&self) -> ShaderKey {
+        match self {
+            Self::Draw(draw) => draw.0,
+            Self::Compute(compute) => compute.0,
+        }
+    }
+}
+
 impl EffectPipelines {
     fn get(&self, key: &PipelineKey) -> Option<&Result<Pipeline, String>> {
         match key {
@@ -1372,14 +1381,15 @@ impl EffectPipelines {
         let Self {
             modules,
             draws,
-            computes: _,
+            computes,
             building,
             programs,
         } = self;
         programs.release(|key| {
             modules.remove(&key);
             draws.retain(|draw, _| draw.0 != key);
-            building.retain(|wanted| !matches!(wanted, PipelineKey::Draw(draw) if draw.0 == key));
+            computes.retain(|compute, _| compute.0 != key);
+            building.retain(|wanted| wanted.shader_key() != key);
         });
     }
 }
@@ -2938,5 +2948,52 @@ mod tests {
         assert_eq!(rounds[3].len(), 3);
         assert!(rounds[2..].iter().all(|textures| *textures == rounds[2]));
         Ok(())
+    }
+
+    #[test]
+    fn release_programs_evicts_dropped_compute_pipelines_and_building_keys() {
+        let dropped = Arc::new(gpui::EffectProgram {
+            label: "dropped_compute".into(),
+            source: "@compute @workgroup_size(1) fn main() {}".into(),
+        });
+        let kept = Arc::new(gpui::EffectProgram {
+            label: "kept_compute".into(),
+            source: "@compute @workgroup_size(1) fn main() {}".into(),
+        });
+        let dropped_source = EffectSource::Program(dropped.clone());
+        let kept_source = EffectSource::Program(kept.clone());
+        let dropped_key: ComputeKey = (dropped_source.key(), "main", Vec::new());
+        let kept_key: ComputeKey = (kept_source.key(), "main", Vec::new());
+
+        let mut pipelines = EffectPipelines::default();
+        pipelines.programs.watch(&dropped_source);
+        pipelines.programs.watch(&kept_source);
+        pipelines
+            .computes
+            .insert(dropped_key.clone(), Err("dropped".into()));
+        pipelines
+            .computes
+            .insert(kept_key.clone(), Err("kept".into()));
+        pipelines
+            .building
+            .insert(PipelineKey::Compute(dropped_key.clone()));
+        pipelines
+            .building
+            .insert(PipelineKey::Compute(kept_key.clone()));
+
+        drop(dropped_source);
+        drop(dropped);
+        pipelines.release_programs();
+
+        assert!(!pipelines.computes.contains_key(&dropped_key));
+        assert!(pipelines.computes.contains_key(&kept_key));
+        assert!(
+            !pipelines
+                .building
+                .contains(&PipelineKey::Compute(dropped_key))
+        );
+        assert!(pipelines.building.contains(&PipelineKey::Compute(kept_key)));
+        drop(kept_source);
+        drop(kept);
     }
 }

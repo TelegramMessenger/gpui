@@ -1,0 +1,1 @@
+gpui, gpui_renderer_wgpu, gpui_renderer_metal, gpui_renderer_d3d11: Compact fragmented packed atlas pages on idle, prune evicted WGPU atlas texture bind groups during idle/surface release, and release dropped WGPU compute effect pipelines.

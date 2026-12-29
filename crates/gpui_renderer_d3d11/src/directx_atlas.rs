@@ -191,7 +191,7 @@ impl AtlasBackend for DirectXAtlasTextures {
         let Some(texture) = self.storage.get_mut(id) else {
             return;
         };
-        texture.page.deallocate(tile.tile_id);
+        texture.page.deallocate(tile.tile_id, tile.bounds.size);
         if texture.page.is_unreferenced() {
             if self.image_strip.is_some_and(|(target, _)| target == id) {
                 self.image_strip = None;
@@ -208,6 +208,14 @@ impl AtlasBackend for DirectXAtlasTextures {
         self.storage.get(texture_id).map_or(0, |texture| {
             atlas_texture_byte_size(texture_id.kind, texture.backing.size)
         })
+    }
+
+    fn sparse_packed_textures(
+        &self,
+        can_evict: &mut dyn FnMut(AtlasTextureId) -> bool,
+    ) -> Vec<AtlasTextureId> {
+        self.storage
+            .sparse_packed_textures(|texture| &texture.page, can_evict)
     }
 }
 
@@ -295,7 +303,7 @@ impl DirectXAtlasTextures {
                     texture
                         .backing
                         .grow(&self.device, &self.device_context, texture_kind)
-                        .inspect_err(|_| texture.page.deallocate(tile.tile_id))?;
+                        .inspect_err(|_| texture.page.deallocate(tile.tile_id, tile.bounds.size))?;
                 }
                 return Ok(tile);
             }

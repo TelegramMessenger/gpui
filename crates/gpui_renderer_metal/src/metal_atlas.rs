@@ -238,7 +238,7 @@ impl AtlasBackend for MetalAtlasTextures {
         if texture.page.id != id {
             return;
         }
-        texture.page.decrement_ref_count();
+        texture.page.decrement_ref_count(tile.bounds.size);
         if texture.page.is_unreferenced() {
             // The last key still owns one allocation. Only other allocations can be pending.
             if texture.page.allocated_tiles() > 1 {
@@ -270,6 +270,14 @@ impl AtlasBackend for MetalAtlasTextures {
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
         self.texture(texture_id)
             .map_or(0, |texture| texture.byte_size)
+    }
+
+    fn sparse_packed_textures(
+        &self,
+        can_evict: &mut dyn FnMut(AtlasTextureId) -> bool,
+    ) -> Vec<AtlasTextureId> {
+        self.storage
+            .sparse_packed_textures(|texture| &texture.page, can_evict)
     }
 
     fn release_spare_textures(&mut self) {

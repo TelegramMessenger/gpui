@@ -637,6 +637,43 @@ impl WindowImageAtlasCache {
         Some(tile)
     }
 
+    fn collect_dropped_textures(&self, protected: &mut FxHashSet<AtlasTextureId>) {
+        if !self.owners.has_expired_owner() {
+            return;
+        }
+        for (&key, tile) in &self.resident_tiles {
+            if let ImageAllocation::Texture(id) = tile.allocation
+                && self.owners.is_dropped(key)
+            {
+                protected.insert(id);
+            }
+        }
+    }
+
+    fn forget_textures(&mut self, textures: &FxHashSet<AtlasTextureId>) -> bool {
+        if !textures
+            .iter()
+            .any(|id| self.totals.textures.contains_key(id))
+        {
+            return false;
+        }
+        let mut removed = false;
+        self.resident_tiles.retain(|key, tile| {
+            let on_reclaimed = matches!(
+                tile.allocation,
+                ImageAllocation::Texture(id) if textures.contains(&id)
+            );
+            if !on_reclaimed {
+                return true;
+            }
+            self.totals.remove(tile);
+            self.owners.remove_tile(*key);
+            removed = true;
+            false
+        });
+        removed
+    }
+
     fn retain_tiles(
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
@@ -1123,6 +1160,121 @@ impl Window {
         Ok(())
     }
 
+    fn collect_referenced_textures(&self, textures: &mut FxHashSet<AtlasTextureId>) {
+        textures.extend(self.image_atlas_cache.totals.textures.keys().copied());
+        textures.extend(
+            self.glyph_cache
+                .entries
+                .values()
+                .filter_map(|glyph| glyph.tile.map(|tile| tile.texture_id)),
+        );
+        let mut painted = FxHashSet::default();
+        self.collect_painted_tiles(&mut painted);
+        textures.extend(painted.into_iter().map(|(texture_id, _)| texture_id));
+    }
+
+    fn paints_any_texture(&self, textures: &FxHashSet<AtlasTextureId>) -> bool {
+        let mut painted = FxHashSet::default();
+        self.collect_painted_tiles(&mut painted);
+        painted
+            .into_iter()
+            .any(|(texture_id, _)| textures.contains(&texture_id))
+    }
+
+    fn forget_reclaimed_textures(&mut self, reclaimed: &FxHashSet<AtlasTextureId>) {
+        let removed_images = self.image_atlas_cache.forget_textures(reclaimed);
+        let glyphs_before = self.glyph_cache.entries.len();
+        self.glyph_cache.entries.retain(|_, glyph| {
+            glyph
+                .tile
+                .is_none_or(|tile| !reclaimed.contains(&tile.texture_id))
+        });
+        let removed_glyphs = self.glyph_cache.entries.len() != glyphs_before;
+        if removed_glyphs {
+            self.glyph_cache.invalidate_hot_cache();
+        }
+        if removed_images || removed_glyphs || self.paints_any_texture(reclaimed) {
+            self.refresh_glyphs();
+        }
+    }
+
+    fn reclaim_sparse_packed_pages(&mut self, cx: &mut App) {
+        match self.visibility {
+            WindowVisibility::Visible => {}
+            WindowVisibility::Hidden => return,
+        }
+
+        let mut protected: Option<FxHashSet<AtlasTextureId>> = None;
+        let sparse = self.sprite_atlas.sparse_packed_textures(&mut |id| {
+            let protected = protected.get_or_insert_with(|| {
+                let mut textures = FxHashSet::default();
+                self.image_atlas_cache
+                    .collect_dropped_textures(&mut textures);
+                for other in cx.windows.values().flatten() {
+                    if !Rc::ptr_eq(&other.sprite_atlas, &self.sprite_atlas) {
+                        continue;
+                    }
+                    match other.visibility {
+                        WindowVisibility::Visible => {
+                            other
+                                .image_atlas_cache
+                                .collect_dropped_textures(&mut textures);
+                        }
+                        WindowVisibility::Hidden => {
+                            other.collect_referenced_textures(&mut textures);
+                        }
+                    }
+                }
+                textures
+            });
+            !protected.contains(&id)
+        });
+        if sparse.is_empty() {
+            return;
+        }
+
+        let reclaimed: FxHashSet<AtlasTextureId> = sparse.into_iter().collect();
+        let mut candidate_keys = Vec::new();
+        self.sprite_atlas.remove_where(&mut |key| {
+            candidate_keys.push(key.clone());
+            false
+        });
+        let mut evict_keys = FxHashSet::default();
+        for key in candidate_keys {
+            if let Some(tile) = self
+                .sprite_atlas
+                .get_or_insert_with(key.clone(), &mut || Ok(None))
+                .log_err()
+                .flatten()
+                && reclaimed.contains(&tile.texture_id)
+            {
+                evict_keys.insert(key);
+            }
+        }
+        if evict_keys.is_empty() {
+            return;
+        }
+
+        let prior_glyphs_invalidated = self.sprite_atlas.take_glyphs_invalidated();
+        self.sprite_atlas
+            .remove_where(&mut |key| evict_keys.contains(key));
+        self.sprite_atlas.take_glyphs_invalidated();
+
+        if prior_glyphs_invalidated {
+            self.glyph_cache.clear();
+        }
+        self.forget_reclaimed_textures(&reclaimed);
+        for other in cx.windows.values_mut().flatten() {
+            if !Rc::ptr_eq(&other.sprite_atlas, &self.sprite_atlas) {
+                continue;
+            }
+            if prior_glyphs_invalidated {
+                other.glyph_cache.clear();
+            }
+            other.forget_reclaimed_textures(&reclaimed);
+        }
+    }
+
     pub(super) fn schedule_idle_atlas_eviction(&mut self, cx: &App) {
         if self.idle_atlas_eviction.is_some()
             || (self.image_atlas_cache.resident_tiles.is_empty()
@@ -1152,6 +1304,7 @@ impl Window {
                     window.finish_image_atlas_frame(cx);
                     window.image_atlas_cache.max_inactive_bytes = budget;
                     window.evict_unused_sprites(SpriteEvictionMode::Idle, cx);
+                    window.reclaim_sparse_packed_pages(cx);
                     window.sprite_atlas.trim_tile_index();
                     window.sprite_atlas.release_spare_textures();
                     false
@@ -2803,6 +2956,13 @@ mod tests {
             self.atlas.texture_bytes(texture_id)
         }
 
+        fn sparse_packed_textures(
+            &self,
+            can_evict: &mut dyn FnMut(crate::AtlasTextureId) -> bool,
+        ) -> Vec<crate::AtlasTextureId> {
+            self.atlas.sparse_packed_textures(can_evict)
+        }
+
         fn take_glyphs_invalidated(&self) -> bool {
             self.atlas.take_glyphs_invalidated()
         }
@@ -3388,6 +3548,13 @@ mod tests {
             if has_tile { self.texture_bytes } else { 0 }
         }
 
+        fn sparse_packed_textures(
+            &self,
+            _can_evict: &mut dyn FnMut(crate::AtlasTextureId) -> bool,
+        ) -> Vec<crate::AtlasTextureId> {
+            Vec::new()
+        }
+
         fn take_glyphs_invalidated(&self) -> bool {
             false
         }
@@ -3511,6 +3678,13 @@ mod tests {
 
         fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {
             self.tiles.texture_bytes(texture_id)
+        }
+
+        fn sparse_packed_textures(
+            &self,
+            can_evict: &mut dyn FnMut(crate::AtlasTextureId) -> bool,
+        ) -> Vec<crate::AtlasTextureId> {
+            self.tiles.sparse_packed_textures(can_evict)
         }
 
         fn take_glyphs_invalidated(&self) -> bool {
@@ -3756,6 +3930,13 @@ mod tests {
 
         fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {
             self.atlas.texture_bytes(texture_id)
+        }
+
+        fn sparse_packed_textures(
+            &self,
+            can_evict: &mut dyn FnMut(crate::AtlasTextureId) -> bool,
+        ) -> Vec<crate::AtlasTextureId> {
+            self.atlas.sparse_packed_textures(can_evict)
         }
 
         fn release_spare_textures(&self) {
@@ -4335,6 +4516,440 @@ mod tests {
         assert_eq!(atlas.live_counts_by_kind(), (0, 0, 0));
         assert_eq!(atlas.live_key_count(), 0);
         assert_eq!(atlas.live_bytes(), 0);
+
+        test_cx.quit();
+    }
+
+    #[derive(Default)]
+    struct PackedPageTestBackend {
+        storage: crate::AtlasTextureStorage<crate::AtlasPage>,
+        uploads: usize,
+    }
+
+    impl crate::AtlasBackend for PackedPageTestBackend {
+        fn insert(
+            &mut self,
+            kind: crate::AtlasTextureKind,
+            is_image: bool,
+            size: crate::Size<DevicePixels>,
+            _bytes: &[u8],
+        ) -> anyhow::Result<crate::AtlasTile> {
+            self.uploads += 1;
+            let dedicated = crate::is_dedicated_atlas_size(size);
+            if !dedicated
+                && let Some(tile) = self.storage[kind]
+                    .iter_mut()
+                    .rev()
+                    .filter(|page| page.can_pack(is_image))
+                    .find_map(|page| page.allocate(size))
+            {
+                return Ok(tile);
+            }
+            let page_size = if dedicated {
+                size
+            } else {
+                crate::DEFAULT_ATLAS_SIZE
+            };
+            let mut page = self
+                .storage
+                .new_page(kind, page_size, dedicated, is_image, false);
+            let tile = page
+                .allocate(size)
+                .ok_or_else(|| anyhow::anyhow!("tile did not fit test page"))?;
+            self.storage[kind].insert_at_next_index(page);
+            Ok(tile)
+        }
+
+        fn remove(&mut self, tile: crate::AtlasTile) {
+            let id = tile.texture_id;
+            let Some(page) = self.storage.get_mut(id) else {
+                return;
+            };
+            page.deallocate(tile.tile_id, tile.bounds.size);
+            if page.is_unreferenced() {
+                self.storage.remove_slot(id);
+            }
+        }
+
+        fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {
+            self.storage.get(texture_id).map_or(0, |page| {
+                crate::atlas_texture_byte_size(texture_id.kind, page.size())
+            })
+        }
+
+        fn sparse_packed_textures(
+            &self,
+            can_evict: &mut dyn FnMut(crate::AtlasTextureId) -> bool,
+        ) -> Vec<crate::AtlasTextureId> {
+            self.storage.sparse_packed_textures(|page| page, can_evict)
+        }
+    }
+
+    #[derive(Default)]
+    struct PackedPageTestAtlas {
+        state: crate::SharedAtlas<PackedPageTestBackend>,
+    }
+
+    impl PackedPageTestAtlas {
+        fn live_packed_pages(&self, kind: crate::AtlasTextureKind) -> usize {
+            self.state.borrow().backend.storage[kind]
+                .iter()
+                .filter(|page| !page.dedicated)
+                .count()
+        }
+
+        fn live_packed_bytes(&self, kind: crate::AtlasTextureKind) -> usize {
+            self.state.borrow().backend.storage[kind]
+                .iter()
+                .filter(|page| !page.dedicated)
+                .map(|page| crate::atlas_texture_byte_size(kind, page.size()))
+                .sum()
+        }
+
+        fn upload_count(&self) -> usize {
+            self.state.borrow().backend.uploads
+        }
+
+        fn live_tile_count(&self, kind: crate::AtlasTextureKind) -> u32 {
+            self.state.borrow().backend.storage[kind]
+                .iter()
+                .map(|page| page.allocated_tiles())
+                .sum()
+        }
+
+        fn texture_for_image(&self, image: &RenderImage) -> Option<crate::AtlasTextureId> {
+            let key = AtlasKey::from(crate::RenderImageParams {
+                image_id: image.id,
+                frame_index: 0,
+            });
+            self.get_or_insert_with(key, &mut || Ok(None))
+                .ok()
+                .flatten()
+                .map(|tile| tile.texture_id)
+        }
+    }
+
+    crate::delegate_platform_atlas!(
+        PackedPageTestAtlas,
+        state,
+        fn contains(&self, key: &AtlasKey) -> bool {
+            self.state.borrow().contains(key)
+        }
+    );
+
+    struct MultiImageView {
+        images: Vec<Arc<RenderImage>>,
+        cached_child: Option<Entity<CachedImageChild>>,
+    }
+
+    impl Render for MultiImageView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let images = self.images.clone();
+            div()
+                .size_full()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            for image in images {
+                                let bounds =
+                                    Bounds::new(point(px(0.), px(0.)), size(px(64.), px(64.)));
+                                window
+                                    .paint_image(
+                                        bounds,
+                                        bounds,
+                                        Corners::default(),
+                                        image,
+                                        0,
+                                        false,
+                                    )
+                                    .unwrap();
+                            }
+                        },
+                    )
+                    .size(px(64.)),
+                )
+                .when_some(self.cached_child.clone(), |element, child| {
+                    element.child(child.cached(crate::StyleRefinement::default().size(px(32.))))
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn idle_compaction_reclaims_fragmented_packed_pages_once_without_looping(
+        cx: &mut TestAppContext,
+    ) {
+        let atlas = Rc::new(PackedPageTestAtlas::default());
+        let all_images: Vec<_> = (0..64)
+            .map(|_| make_test_render_image(1, 256, 256))
+            .collect();
+
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
+            window.sprite_atlas = atlas.clone();
+            MultiImageView {
+                images: all_images.clone(),
+                cached_child: None,
+            }
+        });
+        let cx: &mut crate::VisualTestContext = cx;
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            atlas.live_packed_pages(crate::AtlasTextureKind::Polychrome),
+            4
+        );
+        assert_eq!(
+            atlas.live_packed_bytes(crate::AtlasTextureKind::Polychrome),
+            16 * 1024 * 1024
+        );
+
+        // Keep exactly 1 surviving image on each of the 4 packed pages.
+        let mut by_page =
+            gpui_util::collections::FxHashMap::<crate::AtlasTextureId, Arc<RenderImage>>::default();
+        for image in &all_images {
+            let texture = atlas.texture_for_image(image).expect("image uploaded");
+            by_page.entry(texture).or_insert_with(|| image.clone());
+        }
+        assert_eq!(by_page.len(), 4);
+        let survivors: Vec<_> = by_page.into_values().collect();
+
+        view.update(cx, |view, cx| {
+            view.images = survivors.clone();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            atlas.live_packed_pages(crate::AtlasTextureKind::Polychrome),
+            4
+        );
+
+        // After a quiet idle interval, idle eviction removes the 60 inactive images, detects
+        // 4 fragmented sparse pages, reclaims them, and requests one redraw to repack the 4
+        // surviving images.
+        cx.advance_clock(Duration::from_secs(4));
+        assert_eq!(
+            atlas.live_packed_pages(crate::AtlasTextureKind::Polychrome),
+            0
+        );
+        assert!(cx.update(|window, _| window.invalidator.is_dirty()));
+
+        // That single redraw repacks all 4 surviving images into 1 page (16 MiB -> 4 MiB).
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            atlas.live_packed_pages(crate::AtlasTextureKind::Polychrome),
+            1
+        );
+        assert_eq!(
+            atlas.live_packed_bytes(crate::AtlasTextureKind::Polychrome),
+            4 * 1024 * 1024
+        );
+        for image in &survivors {
+            assert!(cx.update(|window, _| window.has_image_atlas_entry(image)));
+        }
+
+        // Subsequent idle ticks must NOT request any redraw or re-upload any tile.
+        let uploads_after_compaction = atlas.upload_count();
+        cx.update(|window, _| {
+            window.invalidator.set_dirty(
+                false,
+                #[cfg(feature = "profiler")]
+                || window.window_profiler.now(),
+            );
+        });
+        cx.advance_clock(Duration::from_secs(4));
+        assert!(!cx.update(|window, _| window.invalidator.is_dirty()));
+        assert_eq!(
+            atlas.live_packed_pages(crate::AtlasTextureKind::Polychrome),
+            1
+        );
+        assert_eq!(atlas.upload_count(), uploads_after_compaction);
+
+        cx.advance_clock(Duration::from_secs(10));
+        assert!(!cx.update(|window, _| window.invalidator.is_dirty()));
+        assert_eq!(atlas.upload_count(), uploads_after_compaction);
+    }
+
+    #[gpui::test]
+    fn idle_compaction_skips_sparse_pages_with_dropped_images(cx: &mut TestAppContext) {
+        let atlas = Rc::new(PackedPageTestAtlas::default());
+        let all_images: Vec<_> = (0..48)
+            .map(|_| make_test_render_image(1, 256, 256))
+            .collect();
+        let child_renders = Rc::new(Cell::new(0usize));
+
+        let (view, ref mut cx) = cx.add_window_view(|window, cx| {
+            window.sprite_atlas = atlas.clone();
+            let cached_child = cx.new(|_| CachedImageChild {
+                image: None,
+                render_count: child_renders.clone(),
+            });
+            MultiImageView {
+                images: all_images.clone(),
+                cached_child: Some(cached_child),
+            }
+        });
+        let cx: &mut crate::VisualTestContext = cx;
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            atlas.live_packed_pages(crate::AtlasTextureKind::Polychrome),
+            3
+        );
+
+        // Pick 1 surviving image from each of the 3 pages.
+        let mut by_page =
+            gpui_util::collections::FxHashMap::<crate::AtlasTextureId, Arc<RenderImage>>::default();
+        for image in &all_images {
+            let texture = atlas.texture_for_image(image).expect("image uploaded");
+            by_page.entry(texture).or_insert_with(|| image.clone());
+        }
+        assert_eq!(by_page.len(), 3);
+        let mut survivors: Vec<_> = by_page.into_iter().collect();
+        survivors.sort_by_key(|(id, _)| id.index);
+        let (_dropped_page_id, dropped_image) = survivors.remove(0);
+        let dropped_image_id = dropped_image.id;
+        let live_survivors: Vec<_> = survivors.into_iter().map(|(_, img)| img).collect();
+
+        // Pin `dropped_image` in a cached child view, then drop every Arc<RenderImage> handle
+        // while keeping the cached child's recorded paint intact.
+        let cached_child = view.read_with(cx, |view, _| view.cached_child.clone().unwrap());
+        cached_child.update(cx, |child, cx| {
+            child.image = Some(dropped_image);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| {
+            view.images = live_survivors.clone();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        drop(all_images);
+        // Remove the last Arc<RenderImage> from the child WITHOUT notifying it so its cached
+        // paint record still references the dropped tile on `dropped_page_id`.
+        cached_child.update(cx, |child, _| {
+            child.image = None;
+        });
+
+        // Idle fires: the page holding the dropped image MUST be preserved while the other 2
+        // sparse pages are reclaimed for compaction.
+        cx.advance_clock(Duration::from_secs(4));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(dropped_image_id, 0)));
+        assert_eq!(
+            atlas.live_packed_pages(crate::AtlasTextureKind::Polychrome),
+            1
+        );
+        assert_eq!(
+            atlas.live_tile_count(crate::AtlasTextureKind::Polychrome),
+            1
+        );
+        assert!(cx.update(|window, _| window.invalidator.is_dirty()));
+
+        // One redraw repacks the 2 live survivors into 1 fresh page (and full_refresh re-renders
+        // the cached child without the dropped image, releasing the old page).
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            atlas.live_packed_pages(crate::AtlasTextureKind::Polychrome),
+            1
+        );
+        for image in &live_survivors {
+            assert!(cx.update(|window, _| window.has_image_atlas_entry(image)));
+        }
+    }
+
+    #[gpui::test]
+    fn idle_compaction_skips_sparse_pages_referenced_by_hidden_sharing_window(
+        cx: &mut TestAppContext,
+    ) {
+        let mut test_cx = cx.new_app_builder().build();
+        let shared_atlas = Rc::new(PackedPageTestAtlas::default());
+        let all_images: Vec<_> = (0..32)
+            .map(|_| make_test_render_image(1, 256, 256))
+            .collect();
+
+        let window_a = test_cx.add_window(|window, _| {
+            window.sprite_atlas = shared_atlas.clone();
+            MultiImageView {
+                images: all_images.clone(),
+                cached_child: None,
+            }
+        });
+        let view_a = window_a.root(&mut test_cx).unwrap();
+        let mut cx_a = crate::VisualTestContext::from_window(window_a.into(), &test_cx);
+        cx_a.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            shared_atlas.live_packed_pages(crate::AtlasTextureKind::Polychrome),
+            2
+        );
+
+        let mut by_page =
+            gpui_util::collections::FxHashMap::<crate::AtlasTextureId, Arc<RenderImage>>::default();
+        for image in &all_images {
+            let texture = shared_atlas
+                .texture_for_image(image)
+                .expect("image uploaded");
+            by_page.entry(texture).or_insert_with(|| image.clone());
+        }
+        assert_eq!(by_page.len(), 2);
+        let mut survivors: Vec<_> = by_page.into_values().collect();
+        let shared_survivor = survivors[0].clone();
+        let only_a_survivor = survivors.pop().unwrap();
+
+        let window_b = test_cx.add_window(|window, _| {
+            window.sprite_atlas = shared_atlas.clone();
+            MultiImageView {
+                images: vec![shared_survivor.clone()],
+                cached_child: None,
+            }
+        });
+        let mut cx_b = crate::VisualTestContext::from_window(window_b.into(), &test_cx);
+        cx_b.update(|window, cx| window.draw(cx).clear(cx));
+
+        view_a.update(&mut cx_a, |view, cx| {
+            view.images = vec![shared_survivor.clone(), only_a_survivor.clone()];
+            cx.notify();
+        });
+        cx_a.update(|window, cx| window.draw(cx).clear(cx));
+        cx_a.update(|window, _| {
+            window.invalidator.set_dirty(
+                false,
+                #[cfg(feature = "profiler")]
+                || window.window_profiler.now(),
+            );
+        });
+
+        // Hide window B: during its 30s grace period it still references `shared_survivor`'s page.
+        let platform_b = test_cx.platform().expect_window(window_b.into());
+        platform_b.simulate_visibility_change(crate::WindowVisibility::Hidden);
+
+        // Idle on window A evicts the 30 inactive images (32 -> 2 tiles), leaving 2 sparse pages,
+        // but must NOT reclaim the page referenced by hidden window B (and thus cannot compact a
+        // single remaining sparse page).
+        cx_a.advance_clock(Duration::from_secs(4));
+        assert_eq!(
+            shared_atlas.live_tile_count(crate::AtlasTextureKind::Polychrome),
+            2
+        );
+        assert_eq!(
+            shared_atlas.live_packed_pages(crate::AtlasTextureKind::Polychrome),
+            2
+        );
+        assert!(!cx_a.update(|window, _| window.invalidator.is_dirty()));
+        assert!(cx_a.update(|window, _| window.has_image_atlas_entry(&shared_survivor)));
+        assert!(cx_a.update(|window, _| window.has_image_atlas_entry(&only_a_survivor)));
+
+        // After window B's 30s hidden release runs, its references are cleared and window A can
+        // compact both sparse pages into 1 page on its next idle tick.
+        cx_a.advance_clock(Duration::from_secs(30));
+        cx_a.update(|window, cx| window.draw(cx).clear(cx));
+        cx_a.advance_clock(Duration::from_secs(2));
+        assert_eq!(
+            shared_atlas.live_packed_pages(crate::AtlasTextureKind::Polychrome),
+            0
+        );
+        cx_a.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            shared_atlas.live_packed_pages(crate::AtlasTextureKind::Polychrome),
+            1
+        );
 
         test_cx.quit();
     }

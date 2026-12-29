@@ -13584,6 +13584,13 @@ mod tests {
                 self.inner.texture_bytes(texture_id)
             }
 
+            fn sparse_packed_textures(
+                &self,
+                can_evict: &mut dyn FnMut(AtlasTextureId) -> bool,
+            ) -> Vec<AtlasTextureId> {
+                self.inner.sparse_packed_textures(can_evict)
+            }
+
             fn take_glyphs_invalidated(&self) -> bool {
                 self.inner.take_glyphs_invalidated()
             }

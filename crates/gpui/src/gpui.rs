@@ -183,7 +183,8 @@ pub use atlas::{
     MAX_SPARE_TEXTURE_BYTES, MAX_SPARE_TEXTURES, SpareAtlasPool, atlas_texture_byte_size,
     bgra_pixels_are_opaque, device_size_to_etagere, etagere_allocator_options,
     etagere_point_to_device, is_dedicated_atlas_size, is_large_atlas_image,
-    is_valid_atlas_tile_size, page_of_whole_tiles, validate_atlas_tile_upload,
+    is_valid_atlas_tile_size, page_of_whole_tiles, select_sparse_packed_textures,
+    validate_atlas_tile_upload,
 };
 #[doc(hidden)]
 pub use buffer_retention::{BufferRetention, MAX_IDLE_BUFFER_BYTES, SHRINK_FRAMES};
