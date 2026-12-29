@@ -252,13 +252,20 @@ fn remove_old_folders(parent: &Path, now: SystemTime) {
     }
 }
 
+const MAX_FILE_NAME_BYTES: usize = 255;
+
 /// The name of another file with the same name, `a (2).txt`.
 fn numbered(path: &Path, number: usize) -> PathBuf {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let extension = path.extension().map(|it| it.to_string_lossy());
     let dot = if extension.is_some() { "." } else { "" };
     let extension = extension.unwrap_or_default();
-    path.with_file_name(format!("{stem} ({number}){dot}{extension}"))
+    let mut suffix = format!(" ({number}){dot}{extension}");
+    if suffix.len() >= MAX_FILE_NAME_BYTES {
+        suffix = format!(" ({number})");
+    }
+    let keep = stem.floor_char_boundary(MAX_FILE_NAME_BYTES.saturating_sub(suffix.len()));
+    path.with_file_name(format!("{}{suffix}", &stem[..keep]))
 }
 
 /// The path that the source gave a file, which can't lead out of the folder.
@@ -273,7 +280,7 @@ fn relative_path(name: &str, is_windows: bool) -> Option<PathBuf> {
 
 /// The name without what a file system refuses or understands as something else than a name.
 fn file_name(name: &str, is_windows: bool) -> Option<String> {
-    const LONGEST: usize = 255;
+    const LONGEST: usize = MAX_FILE_NAME_BYTES;
 
     let is_reserved = |it: char| it.is_control() || is_windows && r#"<>:"|?*"#.contains(it);
     let mut name = name.replace(is_reserved, "_");
@@ -508,4 +515,21 @@ mod tests {
         let mode = fs::metadata(files.folder()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
     }
+
+    #[test]
+    fn numbered_respects_max_file_name_length() {
+        let long_name = format!("{}.txt", "a".repeat(251));
+        assert_eq!(long_name.len(), MAX_FILE_NAME_BYTES);
+        let duplicate = numbered(Path::new(&long_name), 2);
+        let name = duplicate.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name.len(), MAX_FILE_NAME_BYTES);
+        assert!(name.ends_with(" (2).txt"));
+
+        let utf8_name = format!("{}.txt", "я".repeat(125)); // 250 + 4 = 254 bytes
+        let duplicate_utf8 = numbered(Path::new(&utf8_name), 12);
+        let utf8_file = duplicate_utf8.file_name().unwrap().to_str().unwrap();
+        assert!(utf8_file.len() <= MAX_FILE_NAME_BYTES);
+        assert!(utf8_file.ends_with(" (12).txt"));
+    }
+
 }
