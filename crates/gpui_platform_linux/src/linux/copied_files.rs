@@ -8,7 +8,7 @@ use url::Url;
 /// <https://wiki.freedesktop.org/Specifications/XDND/>
 fn local_file_path(url: &Url) -> Option<PathBuf> {
     // `Url::to_file_path` ignores the scheme and would turn `trash:///a.txt` into `/a.txt`.
-    if url.scheme() != "file" {
+    if url.scheme() != "file" || url.path().contains("%00") {
         return None;
     }
     let names_this_computer = url
@@ -99,4 +99,15 @@ mod tests {
         let list = format!("{}file:///tmp/early\r\n", "# comment\r\n".repeat(100));
         assert_eq!(parse_uri_list(&list).len(), 1);
     }
+
+    #[test]
+    fn rejects_file_uris_with_embedded_nul_bytes() {
+        assert_eq!(paths_from_uri_list(b"file:///tmp/a%00b.txt\r\n"), None);
+        let name = gethostname::gethostname().into_string().unwrap();
+        assert_eq!(
+            paths_from_uri_list(format!("file://{name}/tmp/a%00b.txt\r\n").as_bytes()),
+            None
+        );
+    }
+
 }
