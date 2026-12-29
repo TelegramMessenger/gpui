@@ -2205,6 +2205,7 @@ pub(super) fn keystroke_from_xkb(
         Keysym::Home => "home".to_owned(),
         Keysym::End => "end".to_owned(),
         Keysym::Insert => "insert".to_owned(),
+        Keysym::Print => "printscreen".to_owned(),
 
         _ if modifiers.shift
             && state.get_keymap().key_get_syms_by_level(
@@ -2768,6 +2769,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn print_screen_maps_to_printscreen_and_is_not_ime_input() {
+        let state = xkb_state("us", false);
+        let keycode = state.get_keymap().key_by_name("PRSC").unwrap();
+        let keystroke = keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode);
+        assert_eq!(keystroke.key, "printscreen");
+        assert!(!keystroke.is_ime_in_progress());
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
