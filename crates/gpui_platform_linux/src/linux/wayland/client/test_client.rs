@@ -763,7 +763,7 @@ mod hold_gesture_wire {
             },
         );
 
-        for cancelled in [0, 1] {
+        let begin = || {
             client.send(
                 &hold,
                 hold::Event::Begin {
@@ -773,6 +773,9 @@ mod hold_gesture_wire {
                     fingers: 2,
                 },
             );
+        };
+        for cancelled in [0, 1] {
+            begin();
             client.send(
                 &hold,
                 hold::Event::End {
@@ -789,6 +792,93 @@ mod hold_gesture_wire {
                 TouchPhase::Ended,
                 TouchPhase::Started,
                 TouchPhase::Cancelled,
+            ]
+        );
+
+        phases.borrow_mut().clear();
+        begin();
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::empty()),
+            },
+        );
+        assert_eq!(
+            *phases.borrow(),
+            [TouchPhase::Started, TouchPhase::Cancelled]
+        );
+    }
+
+    #[test]
+    fn a_hold_ends_on_the_window_where_it_started() {
+        let client = connect(&[RegistryEvent::Global(6, "zwp_pointer_gestures_v1", 3)]);
+        let first = client.open_window();
+        let other = client.open_window();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        for (window, name) in [(&first, "first"), (&other, "other")] {
+            let events = events.clone();
+            window.on_input(Box::new(move |input| {
+                if let PlatformInput::Scroll(event) = input {
+                    events
+                        .borrow_mut()
+                        .push((name, event.touch_phase, event.position));
+                }
+                DispatchEventResult::default()
+            }));
+        }
+        let pointer = client.state().wl_pointer.clone().unwrap();
+        let hold = client.state().hold_gesture.clone().unwrap();
+        let enter = |surface, serial, x| {
+            client.send(
+                &pointer,
+                wl_pointer::Event::Enter {
+                    serial,
+                    surface,
+                    surface_x: x,
+                    surface_y: 35.,
+                },
+            )
+        };
+        enter(first.0.surface(), 1, 20.);
+        client.send(
+            &hold,
+            hold::Event::Begin {
+                serial: 2,
+                time: 2,
+                surface: first.0.surface(),
+                fingers: 2,
+            },
+        );
+        client.send(
+            &pointer,
+            wl_pointer::Event::Motion {
+                time: 3,
+                surface_x: 25.,
+                surface_y: 35.,
+            },
+        );
+        client.send(
+            &pointer,
+            wl_pointer::Event::Leave {
+                serial: 4,
+                surface: first.0.surface(),
+            },
+        );
+        enter(other.0.surface(), 5, 90.);
+        client.send(
+            &hold,
+            hold::Event::End {
+                serial: 6,
+                time: 6,
+                cancelled: 0,
+            },
+        );
+        assert_eq!(
+            *events.borrow(),
+            [
+                ("first", TouchPhase::Started, point(px(20.), px(35.))),
+                ("first", TouchPhase::Ended, point(px(25.), px(35.))),
             ]
         );
     }

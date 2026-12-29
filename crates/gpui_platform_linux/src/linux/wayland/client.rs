@@ -507,6 +507,7 @@ pub(crate) struct WaylandClientState {
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     pinch_target: Option<(ObjectId, Point<Pixels>)>,
+    hold_target: Option<(ObjectId, Point<Pixels>)>,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
     wl_touch: Option<wl_touch::WlTouch>,
     /// The fingers on the touchscreen, with the surface each one landed on.
@@ -1860,6 +1861,7 @@ impl WaylandConnection {
             pinch_gesture: None,
             pinch_scale: 1.0,
             pinch_target: None,
+            hold_target: None,
             cursor_shape_device: None,
             data_device,
             primary_selection,
@@ -3028,9 +3030,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
                         cursor_shape_device.destroy();
                     }
-                    if let Some(hold_gesture) = state.hold_gesture.take() {
-                        hold_gesture.destroy();
-                    }
+                    let hold_gesture = state.hold_gesture.take();
                     let pinch_gesture = state.pinch_gesture.take();
                     let window = state.mouse_focused_window.clone();
                     drop(state);
@@ -3050,6 +3050,22 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                         );
                     }
                     wl_pointer.release();
+                    if let Some(hold_gesture) = hold_gesture {
+                        let cancel = zwp_pointer_gesture_hold_v1::Event::End {
+                            serial: 0,
+                            time: 0,
+                            cancelled: 1,
+                        };
+                        <Self as Dispatch<_, _>>::event(
+                            this,
+                            &hold_gesture,
+                            cancel,
+                            &(),
+                            connection,
+                            qh,
+                        );
+                        hold_gesture.destroy();
+                    }
                     if let Some(pinch_gesture) = pinch_gesture {
                         let cancel = zwp_pointer_gesture_pinch_v1::Event::End {
                             serial: 0,
@@ -3898,11 +3914,18 @@ impl WaylandClientStatePtr {
                     started
                 });
                 // The gesture can end after the pointer has left the surface it began on.
-                if let Some(position) = state.mouse_location
-                    && let Some((target, last_position)) = &mut state.pinch_target
-                    && *target == surface.id()
-                {
-                    *last_position = position;
+                if let Some(position) = state.mouse_location {
+                    let WaylandClientState {
+                        pinch_target,
+                        hold_target,
+                        ..
+                    } = &mut *state;
+                    for (target, last_position) in [pinch_target, hold_target].into_iter().flatten()
+                    {
+                        if *target == surface.id() {
+                            *last_position = position;
+                        }
+                    }
                 }
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
                     let position = state.mouse_location.unwrap();
@@ -4203,28 +4226,46 @@ impl Dispatch<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, ()> for Wayl
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let touch_phase = match event {
-            zwp_pointer_gesture_hold_v1::Event::Begin { .. } => TouchPhase::Started,
-            zwp_pointer_gesture_hold_v1::Event::End { cancelled: 0, .. } => TouchPhase::Ended,
-            zwp_pointer_gesture_hold_v1::Event::End { .. } => TouchPhase::Cancelled,
+        this.send_pending_mouse_move();
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        let (window, position, touch_phase) = match event {
+            zwp_pointer_gesture_hold_v1::Event::Begin { surface, .. } => {
+                let Some(window) = state.windows.get(&surface.id()).cloned() else {
+                    return;
+                };
+                let Some(position) = state.mouse_position_in(&window) else {
+                    return;
+                };
+                state.hold_target = Some((surface.id(), position));
+                (window, position, TouchPhase::Started)
+            }
+            zwp_pointer_gesture_hold_v1::Event::End { cancelled, .. } => {
+                let Some((surface, last_position)) = state.hold_target.take() else {
+                    return;
+                };
+                let Some(window) = state.windows.get(&surface).cloned() else {
+                    return;
+                };
+                let position = state.mouse_position_in(&window).unwrap_or(last_position);
+                let phase = if cancelled == 0 {
+                    TouchPhase::Ended
+                } else {
+                    TouchPhase::Cancelled
+                };
+                (window, position, phase)
+            }
             _ => return,
         };
-
-        let client = this.get_client();
-        let state = client.borrow();
-        if let Some((window, position)) =
-            state.mouse_focused_window.clone().zip(state.mouse_location)
-        {
-            let input = PlatformInput::Scroll(ScrollEvent {
-                position,
-                delta: ScrollDelta::Pixels(Point::default()),
-                modifiers: state.modifiers,
-                touch_phase,
-                source: ScrollSource::Pointer,
-            });
-            drop(state);
-            window.handle_input(input);
-        }
+        let input = PlatformInput::Scroll(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(Point::default()),
+            modifiers: state.modifiers,
+            touch_phase,
+            source: ScrollSource::Pointer,
+        });
+        drop(state);
+        window.handle_input(input);
     }
 }
 
