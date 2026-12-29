@@ -346,11 +346,34 @@ pub(super) fn read_optional(path: &Path) -> Result<Option<String>> {
     }
 }
 
+fn resolve_write_target(path: &Path) -> Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&current)?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    match current.parent() {
+                        Some(parent) => parent.join(target),
+                        None => target,
+                    }
+                };
+            }
+            Ok(_) => return Ok(fs::canonicalize(&current).unwrap_or(current)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(current),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(anyhow!("too many levels of symbolic links resolving {path:?}"))
+}
+
 /// The umask removes bits of `mode`.
 pub(super) fn write_atomically(path: &Path, contents: &str, mode: u32) -> Result<()> {
     // A link, as tools for dotfiles make, stays one.
-    let target = fs::canonicalize(path);
-    let path = target.as_deref().unwrap_or(path);
+    let target = resolve_write_target(path)?;
+    let path = target.as_path();
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -701,4 +724,32 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn write_atomically_preserves_dangling_relative_symlink() {
+        let dir = TempDir::new("dangling-symlink");
+        let dotfiles = dir.0.join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        let linked = dotfiles.join("mimeapps.list");
+        let link = dir.0.join("mimeapps.list");
+        std::os::unix::fs::symlink(Path::new("dotfiles/mimeapps.list"), &link).unwrap();
+
+        write_atomically(&link, "hello", 0o600).unwrap();
+
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_to_string(&linked).unwrap(), "hello");
+    }
+
+    #[test]
+    fn write_atomically_rejects_symlink_loop() {
+        let dir = TempDir::new("symlink-loop");
+        let a = dir.0.join("a");
+        let b = dir.0.join("b");
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+
+        let err = write_atomically(&a, "hello", 0o600).unwrap_err();
+        assert!(err.to_string().contains("symbolic links"));
+        assert!(a.is_symlink());
+    }
+
 }
