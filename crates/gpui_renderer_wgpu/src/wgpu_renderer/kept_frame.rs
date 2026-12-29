@@ -427,6 +427,34 @@ mod tests {
     }
 
     #[test]
+    fn changing_transparency_refreshes_the_filtered_backdrop() -> Result<()> {
+        let mut renderer = renderer(64, 64)?;
+        let panel = scene([effect(
+            test_effects::channel_rotation([0., 0., 32., 64.], [64, 64]),
+            bounds(0., 0., 64., 64.),
+        )]);
+        for (mode, alpha) in [
+            (wgpu::CompositeAlphaMode::Opaque, 255),
+            (wgpu::CompositeAlphaMode::PreMultiplied, 0),
+        ] {
+            let core = &mut renderer.core;
+            core.rebuild_pipelines(core.target_format, mode);
+            core.is_opaque = mode == wgpu::CompositeAlphaMode::Opaque;
+            let surface = renderer.render_target.as_ref().context("no surface")?;
+            core.render_changes(
+                &panel,
+                &surface.texture,
+                &surface.view,
+                wgpu::Color::TRANSPARENT,
+            )?;
+            let image = renderer.read_image()?;
+            assert_eq!(image.pixels()[48][3], alpha, "outside the panel");
+            assert_eq!(image.pixels()[16][3], alpha, "inside the panel");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unchanged_backdrops_skip_filter_dispatches() -> Result<()> {
         let mut partial = renderer(64, 64)?;
         let mut full = renderer(64, 64)?;

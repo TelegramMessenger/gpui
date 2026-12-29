@@ -2185,6 +2185,8 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
+        // A cached backdrop can still contain the old window background.
+        self.damage.reset();
         self.kept_frame = None;
         self.rebuild_pipelines_with_depth(
             surface_format,
