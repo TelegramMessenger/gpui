@@ -84,7 +84,11 @@ fn gzip_stored(data: &[u8]) -> Vec<u8> {
 ///
 /// `chars` maps each ASCII character to a glyph ID (starting at 1), and `svg_records` defines
 /// `(start_glyph_id, end_glyph_id, document_bytes)`.
-fn build_svg_test_font(family: &str, chars: &[char], svg_records: &[(u16, u16, &[u8])]) -> Vec<u8> {
+pub(super) fn build_svg_test_font(
+    family: &str,
+    chars: &[char],
+    svg_records: &[(u16, u16, &[u8])],
+) -> Vec<u8> {
     fn pad4(bytes: &mut Vec<u8>) {
         while !bytes.len().is_multiple_of(4) {
             bytes.push(0);
@@ -294,7 +298,7 @@ fn build_svg_test_font(family: &str, chars: &[char], svg_records: &[(u16, u16, &
 
 const SOLID_RED_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg"><rect id="glyph1" x="100" y="-700" width="800" height="600" fill="#ff0000"/></svg>"##;
 
-const GRADIENT_TRANSFORM_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg">
+pub(super) const GRADIENT_TRANSFORM_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg">
   <defs>
     <linearGradient id="grad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#ff0000"/>

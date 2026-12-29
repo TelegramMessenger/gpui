@@ -1,6 +1,10 @@
 use anyhow::{Context as _, Result, ensure};
 use gpui::ImageDecodeLimits;
-use std::ptr;
+use std::{
+    cell::{Cell, RefCell},
+    ptr,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use windows::{
     Win32::{
         Foundation::RPC_E_CHANGED_MODE,
@@ -12,7 +16,7 @@ use windows::{
             WICBitmapInterpolationModeHighQualityCubic, WICBitmapTransformFlipHorizontal,
             WICBitmapTransformFlipVertical, WICBitmapTransformOptions, WICBitmapTransformRotate0,
             WICBitmapTransformRotate90, WICBitmapTransformRotate180, WICBitmapTransformRotate270,
-            WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
+            WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand, WICRect,
         },
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
@@ -24,6 +28,122 @@ use windows::{
 };
 
 use crate::util::ComApartment;
+
+static WIC_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+struct CachedWicFactory {
+    factory: IWICImagingFactory,
+    generation: u64,
+}
+
+thread_local! {
+    static OWNED_COM_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static CACHED_WIC_FACTORY: RefCell<Option<CachedWicFactory>> = const { RefCell::new(None) };
+}
+
+/// Returns whether the calling thread is inside a GPUI-owned COM apartment where thread-local
+/// WIC/Direct2D caches may reuse objects without holding extra COM apartment guards.
+pub(crate) fn in_owned_com_apartment() -> bool {
+    OWNED_COM_APARTMENT_DEPTH
+        .try_with(|depth| depth.get() > 0)
+        .unwrap_or(false)
+}
+
+pub(crate) fn enter_owned_com_apartment() {
+    let _ = OWNED_COM_APARTMENT_DEPTH.try_with(|depth| {
+        depth.set(depth.get().saturating_add(1));
+    });
+}
+
+/// Returns whether exiting the current GPUI-owned COM apartment scope drops the depth to zero.
+pub(crate) fn will_exit_owned_com_apartment() -> bool {
+    OWNED_COM_APARTMENT_DEPTH
+        .try_with(|depth| depth.get() == 1)
+        .unwrap_or(true)
+}
+
+/// Exits one GPUI-owned COM apartment scope on this thread, releasing the cached WIC factory when
+/// the outermost owned scope ends.
+pub(crate) fn exit_owned_com_apartment() {
+    let exited_outermost = OWNED_COM_APARTMENT_DEPTH
+        .try_with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            next == 0
+        })
+        .unwrap_or(true);
+    if exited_outermost {
+        let _ = CACHED_WIC_FACTORY.try_with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                *guard = None;
+            }
+        });
+    }
+}
+
+/// Drops any cached thread-local `IWICImagingFactory` on this thread and invalidates caches on
+/// other threads so they release on next use.
+pub(crate) fn clear_cached_factory() {
+    WIC_CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let _ = CACHED_WIC_FACTORY.try_with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = None;
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn has_cached_factory_on_current_thread() -> bool {
+    CACHED_WIC_FACTORY
+        .try_with(|slot| slot.try_borrow().is_ok_and(|guard| guard.is_some()))
+        .unwrap_or(false)
+}
+
+/// Runs `f` with an `IWICImagingFactory` on the calling thread.
+///
+/// Inside a GPUI-owned COM apartment (such as the UI thread between `OleInitialize` and
+/// `OleUninitialize`), the factory is reused from thread-local storage without holding an extra
+/// `ComApartment` guard. On all other threads, a temporary local factory is created and dropped
+/// before returning so worker threads never retain extra COM guards.
+pub(crate) fn with_wic_factory<R>(f: impl FnOnce(&IWICImagingFactory) -> Result<R>) -> Result<R> {
+    if in_owned_com_apartment() {
+        let generation = WIC_CACHE_GENERATION.load(Ordering::Acquire);
+        let cached = CACHED_WIC_FACTORY.try_with(|slot| -> Result<Option<IWICImagingFactory>> {
+            let Ok(mut guard) = slot.try_borrow_mut() else {
+                return Ok(None);
+            };
+            let needs_init = guard
+                .as_ref()
+                .is_none_or(|entry| entry.generation != generation);
+            if needs_init {
+                *guard = None;
+                // SAFETY: The enclosing GPUI-owned COM apartment stays initialized until it exits
+                // and drops `CACHED_WIC_FACTORY`.
+                let factory: IWICImagingFactory = unsafe {
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?
+                };
+                *guard = Some(CachedWicFactory {
+                    factory,
+                    generation,
+                });
+            }
+            Ok(Some(
+                guard.as_ref().expect("just initialized").factory.clone(),
+            ))
+        });
+
+        if let Ok(Ok(Some(factory))) = cached {
+            return f(&factory);
+        }
+    }
+
+    // Keep `_com` first so the temporary factory drops before `CoUninitialize`.
+    let _com = ensure_com_apartment()?;
+    // SAFETY: COM is initialized on this thread for the duration of this call.
+    let factory: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+    f(&factory)
+}
 
 /// The first frame of an image, in straight BGRA.
 pub(crate) struct Frame {
@@ -84,59 +204,61 @@ pub(crate) fn decode_first_frame_pbgra(
         "invalid glyph bitmap length"
     );
 
-    // Keep `_com` first so all COM objects drop before `CoUninitialize`.
-    let _com = ensure_com_apartment()?;
-    // SAFETY: COM is initialized on this thread for the duration of this call, and all COM
-    // objects remain local to this apartment. `SHCreateMemStream` copies the bounded input, and
-    // the stream outlives its decoder.
-    unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let input = SHCreateMemStream(Some(bytes)).context("creating WIC glyph input stream")?;
-        let decoder =
-            factory.CreateDecoderFromStream(&input, ptr::null(), WICDecodeMetadataCacheOnDemand)?;
-        let frame = decoder.GetFrame(0)?;
-        let (mut width, mut height) = (0, 0);
-        frame.GetSize(&mut width, &mut height)?;
-        let info: IWICPixelFormatInfo = factory
-            .CreateComponentInfo(&frame.GetPixelFormat()?)?
-            .cast()?;
-        let pixel_bytes = info.GetBitsPerPixel()?.div_ceil(8).max(4);
-        ensure!(
-            width > 0
-                && height > 0
-                && width <= max_dim
-                && height <= max_dim
-                && u64::from(width) * u64::from(height) <= max_bytes / u64::from(pixel_bytes),
-            "glyph bitmap exceeds the decode limit"
-        );
+    with_wic_factory(|factory| {
+        // SAFETY: `with_wic_factory` guarantees COM is initialized and `factory` belongs to this
+        // thread's apartment. `SHCreateMemStream` copies the bounded input, and the stream
+        // outlives its decoder.
+        unsafe {
+            let input =
+                SHCreateMemStream(Some(bytes)).context("creating WIC glyph input stream")?;
+            let decoder = factory.CreateDecoderFromStream(
+                &input,
+                ptr::null(),
+                WICDecodeMetadataCacheOnDemand,
+            )?;
+            let frame = decoder.GetFrame(0)?;
+            let (mut width, mut height) = (0, 0);
+            frame.GetSize(&mut width, &mut height)?;
+            let info: IWICPixelFormatInfo = factory
+                .CreateComponentInfo(&frame.GetPixelFormat()?)?
+                .cast()?;
+            let pixel_bytes = info.GetBitsPerPixel()?.div_ceil(8).max(4);
+            ensure!(
+                width > 0
+                    && height > 0
+                    && width <= max_dim
+                    && height <= max_dim
+                    && u64::from(width) * u64::from(height) <= max_bytes / u64::from(pixel_bytes),
+                "glyph bitmap exceeds the decode limit"
+            );
 
-        let transform = orientation(&frame);
-        if transform.0 & WICBitmapTransformRotate90.0 != 0 {
-            (width, height) = (height, width);
-        }
-        let mut source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)?;
-        if transform != WICBitmapTransformRotate0 {
-            source = transformed(&factory, &source, transform)?;
-        }
-        let (out_width, out_height) = match target_size {
-            Some((target_width, target_height))
-                if (target_width, target_height) != (width, height) =>
-            {
-                source = scale_bitmap_source(
-                    &factory,
-                    &source,
-                    (width, height),
-                    (target_width, target_height),
-                    max_dim,
-                    max_bytes,
-                )?;
-                (target_width, target_height)
+            let transform = orientation(&frame);
+            if transform.0 & WICBitmapTransformRotate90.0 != 0 {
+                (width, height) = (height, width);
             }
-            _ => (width, height),
-        };
-        copy_pbgra_frame(&source, out_width, out_height, max_bytes)
-    }
+            let mut source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)?;
+            if transform != WICBitmapTransformRotate0 {
+                source = transformed(factory, &source, transform)?;
+            }
+            let (out_width, out_height) = match target_size {
+                Some((target_width, target_height))
+                    if (target_width, target_height) != (width, height) =>
+                {
+                    source = scale_bitmap_source(
+                        factory,
+                        &source,
+                        (width, height),
+                        (target_width, target_height),
+                        max_dim,
+                        max_bytes,
+                    )?;
+                    (target_width, target_height)
+                }
+                _ => (width, height),
+            };
+            copy_pbgra_frame(&source, out_width, out_height, max_bytes)
+        }
+    })
 }
 
 /// Scales a tightly packed premultiplied BGRA bitmap to `(target_width, target_height)`.
@@ -165,32 +287,30 @@ pub(crate) fn scale_pbgra(
         "invalid source glyph bitmap dimensions"
     );
 
-    // Keep `_com` first so all COM objects drop before `CoUninitialize`.
-    let _com = ensure_com_apartment()?;
-    // SAFETY: COM is initialized on this thread for the duration of this call. `src_pbgra`
-    // outlives the WIC bitmap and scaler created below.
-    unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let source: IWICBitmapSource = factory
-            .CreateBitmapFromMemory(
-                src_width,
-                src_height,
-                &GUID_WICPixelFormat32bppPBGRA,
-                src_stride,
-                &src_pbgra[..required as usize],
-            )?
-            .cast()?;
-        let scaled = scale_bitmap_source(
-            &factory,
-            &source,
-            (src_width, src_height),
-            (target_width, target_height),
-            max_dim,
-            max_bytes,
-        )?;
-        copy_pbgra_frame(&scaled, target_width, target_height, max_bytes)
-    }
+    with_wic_factory(|factory| {
+        // SAFETY: `with_wic_factory` guarantees COM is initialized and `factory` belongs to this
+        // thread's apartment. `src_pbgra` outlives the WIC bitmap and scaler created below.
+        unsafe {
+            let source: IWICBitmapSource = factory
+                .CreateBitmapFromMemory(
+                    src_width,
+                    src_height,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    src_stride,
+                    &src_pbgra[..required as usize],
+                )?
+                .cast()?;
+            let scaled = scale_bitmap_source(
+                factory,
+                &source,
+                (src_width, src_height),
+                (target_width, target_height),
+                max_dim,
+                max_bytes,
+            )?;
+            copy_pbgra_frame(&scaled, target_width, target_height, max_bytes)
+        }
+    })
 }
 
 /// # Safety
@@ -228,8 +348,8 @@ unsafe fn scale_bitmap_source(
 }
 
 /// # Safety
-/// `source` must be a valid `32bppPBGRA` bitmap of dimensions `(width, height)` in the current
-/// COM apartment.
+/// `source` must be a valid `32bppPBGRA` bitmap with dimensions at least `(width, height)` in the
+/// current COM apartment.
 pub(crate) unsafe fn copy_pbgra_frame(
     source: &IWICBitmapSource,
     width: u32,
@@ -243,10 +363,16 @@ pub(crate) unsafe fn copy_pbgra_frame(
         .checked_mul(u64::from(height))
         .context("glyph bitmap size overflow")?;
     ensure!(total <= max_bytes, "glyph bitmap exceeds the decode limit");
+    let rect = WICRect {
+        X: 0,
+        Y: 0,
+        Width: i32::try_from(width).context("glyph bitmap width overflows i32")?,
+        Height: i32::try_from(height).context("glyph bitmap height overflows i32")?,
+    };
     let mut pbgra = vec![0u8; usize::try_from(total)?];
-    // SAFETY: Caller guarantees `source` is `width x height` in `32bppPBGRA`, and `pbgra` has
-    // exact capacity `stride * height`.
-    unsafe { source.CopyPixels(ptr::null(), stride, &mut pbgra)? };
+    // SAFETY: Caller guarantees `source` has at least `width x height` pixels in `32bppPBGRA`,
+    // and `pbgra` has exact capacity `stride * height`.
+    unsafe { source.CopyPixels(&rect, stride, &mut pbgra)? };
     Ok(PremultipliedFrame {
         width,
         height,

@@ -19,8 +19,8 @@ use windows::{
 use windows_numerics::{Matrix3x2, Vector2};
 
 use super::d2d_color_glyph::{
-    create_probe_target, is_non_empty_rect, paint_bounds_from_rect, render_to_tight_bgra,
-    transform_rect as transform_d2d_rect,
+    PaintReaderCache, create_probe_target_with, is_non_empty_rect, paint_bounds_from_rect,
+    render_to_tight_bgra, shared_d2d_factory, transform_rect as transform_d2d_rect,
 };
 use crate::wic;
 
@@ -29,7 +29,7 @@ use crate::wic;
 /// The underlying multi-threaded `ID2D1Factory` is safe to share across threads; per-call WIC
 /// objects stay strictly inside the calling thread's COM apartment guard.
 pub(super) struct ColrV1Renderer {
-    factory: ID2D1Factory,
+    factory: &'static ID2D1Factory,
 }
 
 /// Returns the process-wide `COLR` v1 renderer if this Windows version supports it.
@@ -54,11 +54,12 @@ impl ColrV1Renderer {
     /// Probes whether this Windows version supports `ID2D1DeviceContext7` and `COLR` v1 paint
     /// graphs on a software WIC bitmap render target.
     fn new() -> Option<Self> {
+        let factory = shared_d2d_factory()?;
         // Keep `_com` first so all COM objects drop before `CoUninitialize`.
         let _com = wic::ensure_com_apartment().ok()?;
         // SAFETY: COM is initialized on this thread while the probe target lives.
         unsafe {
-            let (factory, render_target) = create_probe_target()?;
+            let render_target = create_probe_target_with(factory)?;
             let device_context: ID2D1DeviceContext7 = render_target.cast().ok()?;
             (device_context.GetPaintFeatureLevel().0 >= DWRITE_PAINT_FEATURE_LEVEL_COLR_V1.0)
                 .then_some(Self { factory })
@@ -108,7 +109,8 @@ impl ColrV1Renderer {
     }
 
     /// Renders a single `COLR` v1 paint-graph glyph run into tight straight-BGRA pixels and
-    /// device-pixel bounds.
+    /// device-pixel bounds, reusing cached apartment-local Direct2D/WIC surfaces and
+    /// `paint_reader_cache` when provided.
     ///
     /// Returns `Ok(None)` when the glyph has no `COLR` v1 paint tree, has no visible ink, or
     /// exceeds the bitmap limits.
@@ -118,6 +120,7 @@ impl ColrV1Renderer {
         glyph_run: &DWRITE_GLYPH_RUN,
         run_glyph_id: u16,
         baseline_origin: Vector2,
+        paint_reader_cache: Option<&PaintReaderCache>,
     ) -> Result<Option<(Bounds<DevicePixels>, Vec<u8>)>> {
         let em_size = glyph_run.fontEmSize;
         if !em_size.is_finite()
@@ -131,44 +134,57 @@ impl ColrV1Renderer {
             return Ok(None);
         };
 
-        // SAFETY: `font_face7` supports `paint_level`, and all out pointers are valid.
-        let em_bounds = unsafe {
-            let reader = font_face7
-                .CreatePaintReader(DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE, paint_level)?;
-            let mut root = DWRITE_PAINT_ELEMENT::default();
-            let mut clip_box = D2D_RECT_F::default();
-            reader.SetCurrentGlyph(
-                u32::from(run_glyph_id),
-                &mut root,
-                size_of::<DWRITE_PAINT_ELEMENT>() as u32,
-                &mut clip_box,
-                None,
-            )?;
-            if root.paintType == DWRITE_PAINT_TYPE_NONE {
-                return Ok(None);
-            }
-            if is_non_empty_rect(clip_box) {
-                Some(clip_box)
-            } else {
-                // No `ClipBox` in `COLR` v1 `ClipList`; compute tight upper bounds from the
-                // paint graph itself (handles glyphs with empty `glyf` outlines).
-                let mut font_metrics = DWRITE_FONT_METRICS1::default();
-                font_face.GetMetrics(&mut font_metrics);
-                if font_metrics.Base.designUnitsPerEm == 0 {
-                    None
+        let measure_with_reader = |reader: &IDWritePaintReader| -> Result<Option<D2D_RECT_F>> {
+            // SAFETY: `reader` belongs to `font_face`, and all out pointers are valid.
+            unsafe {
+                let mut root = DWRITE_PAINT_ELEMENT::default();
+                let mut clip_box = D2D_RECT_F::default();
+                reader.SetCurrentGlyph(
+                    u32::from(run_glyph_id),
+                    &mut root,
+                    size_of::<DWRITE_PAINT_ELEMENT>() as u32,
+                    &mut clip_box,
+                    None,
+                )?;
+                if root.paintType == DWRITE_PAINT_TYPE_NONE {
+                    return Ok(None);
+                }
+                if is_non_empty_rect(clip_box) {
+                    Ok(Some(clip_box))
                 } else {
-                    let mut visited = 0;
-                    measure_paint_node(
-                        &reader,
-                        font_face,
-                        f32::from(font_metrics.Base.designUnitsPerEm),
-                        &root,
-                        IDENTITY_MATRIX,
-                        0,
-                        &mut visited,
-                    )
+                    // No `ClipBox` in `COLR` v1 `ClipList`; compute tight upper bounds from the
+                    // paint graph itself (handles glyphs with empty `glyf` outlines).
+                    let mut font_metrics = DWRITE_FONT_METRICS1::default();
+                    font_face.GetMetrics(&mut font_metrics);
+                    if font_metrics.Base.designUnitsPerEm == 0 {
+                        Ok(None)
+                    } else {
+                        let mut visited = 0;
+                        Ok(measure_paint_node(
+                            reader,
+                            font_face,
+                            f32::from(font_metrics.Base.designUnitsPerEm),
+                            &root,
+                            IDENTITY_MATRIX,
+                            0,
+                            &mut visited,
+                        ))
+                    }
                 }
             }
+        };
+
+        let use_cache = paint_reader_cache.is_some();
+        let em_bounds = if let Some(cache) = paint_reader_cache {
+            // SAFETY: `font_face7` supports `paint_level`.
+            unsafe { cache.with_reader(&font_face7, paint_level, measure_with_reader)? }
+        } else {
+            // SAFETY: `font_face7` supports `paint_level`.
+            let reader = unsafe {
+                font_face7
+                    .CreatePaintReader(DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE, paint_level)?
+            };
+            measure_with_reader(&reader)?
         };
         let Some(em_bounds) = em_bounds else {
             return Ok(None);
@@ -177,7 +193,8 @@ impl ColrV1Renderer {
             return Ok(None);
         };
         render_to_tight_bgra::<ID2D1DeviceContext7>(
-            &self.factory,
+            self.factory,
+            use_cache,
             target,
             "Direct2D COLRv1 EndDraw",
             |dc, default_brush| {

@@ -138,13 +138,27 @@ impl FontInfo {
     }
 }
 
+pub(crate) use d2d_color_glyph::OwnedComApartmentCache;
+
+pub(crate) fn enter_owned_com_apartment() -> OwnedComApartmentCache {
+    OwnedComApartmentCache::enter()
+}
+
 pub(crate) struct DirectWriteTextSystem {
     components: DirectWriteComponents,
     state: RwLock<DirectWriteState>,
 }
 
+impl Drop for DirectWriteTextSystem {
+    fn drop(&mut self) {
+        self.components.paint_reader_cache.clear();
+        d2d_color_glyph::clear_cached_surfaces();
+    }
+}
+
 struct DirectWriteComponents {
     font_files: Mutex<FontDataCache<FontFileKey>>,
+    paint_reader_cache: d2d_color_glyph::PaintReaderCache,
     locale: HSTRING,
     factory: IDWriteFactory5,
     in_memory_loader: IDWriteInMemoryFontFileLoader,
@@ -231,6 +245,7 @@ impl DirectWriteTextSystem {
         let system_ui_font_name = get_system_ui_font_name();
         let components = DirectWriteComponents {
             font_files: Mutex::default(),
+            paint_reader_cache: d2d_color_glyph::PaintReaderCache::default(),
             locale,
             factory,
             in_memory_loader,
@@ -335,6 +350,8 @@ impl PlatformTextSystem for DirectWriteTextSystem {
             *emoji_font.known_emoji.lock() = KnownEmoji::default();
         }
         state.fallback_fonts.trim(mode);
+        self.components.paint_reader_cache.clear();
+        d2d_color_glyph::clear_cached_surfaces();
         match mode {
             TextCacheTrimMode::Idle => {
                 state.glyph_batches.lock().trim_idle();
@@ -1709,8 +1726,13 @@ impl DirectWriteState {
             let font = &self.fonts[params.font_id.0];
             if font.paint_graphs() == PaintGraphs::Direct2D
                 && let Some(renderer) = colr_v1::renderer()
-                && let Some((bounds, pixels)) =
-                    renderer.render_glyph(&font.font_face, glyph_run, glyph_id, origin)?
+                && let Some((bounds, pixels)) = renderer.render_glyph(
+                    &font.font_face,
+                    glyph_run,
+                    glyph_id,
+                    origin,
+                    Some(&components.paint_reader_cache),
+                )?
             {
                 return Ok(Some(ColorGlyph::Bitmap { bounds, pixels }));
             }
@@ -1750,6 +1772,7 @@ impl DirectWriteState {
                             &layer.glyphRun,
                             run_glyph_id,
                             baseline_origin,
+                            true,
                         )?;
                     }
                 } else if layers.is_empty()
@@ -5977,6 +6000,480 @@ mod tests {
             .font_data(segoe)
             .context("reloading segoe font data after hidden trim")?;
         assert_eq!((*reloaded.data).as_ref().len(), loaded_len);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_d2d_surface_reuses_and_matches_uncached_across_sizes_and_trim() -> Result<()> {
+        use crate::util::ComApartment;
+        use gpui::{TextCacheTrimMode, point};
+        use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+        let Some(colr_renderer) = super::colr_v1::renderer() else {
+            return Ok(());
+        };
+        // Inside a GPUI-owned COM apartment, thread-local WIC/D2D surfaces are reused and cleared
+        // on idle trim, text-system drop, and owned-apartment exit without holding extra COM guards.
+        std::thread::spawn(move || -> Result<()> {
+            let _com = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+            let owned_cache = super::enter_owned_com_apartment();
+
+            let fonts = DirectWriteTextSystem::new()?;
+            let emoji_font = fonts.font_id(&Font {
+                family: "Segoe UI Emoji".into(),
+                ..Default::default()
+            })?;
+            let emojis = ['😀', '🎉', '🚀', '🔥', '👍', '🌟'];
+            let sizes = [14.0f32, 32.0, 96.0, 16.0, 180.0, 20.0, 280.0];
+
+            let mut glyph_ids = Vec::new();
+            for ch in emojis {
+                if let Some(id) = fonts.glyph_for_char(emoji_font, ch) {
+                    glyph_ids.push(id);
+                }
+            }
+            anyhow::ensure!(!glyph_ids.is_empty(), "Segoe UI Emoji has no test emojis");
+
+            let mut first_result = None;
+            let state = fonts.state.read();
+            let font = &state.fonts[emoji_font.0];
+            for &font_size in &sizes {
+                for &glyph_id in &glyph_ids {
+                    let params = RenderGlyphParams {
+                        font_id: emoji_font,
+                        glyph_id,
+                        font_size: px(font_size),
+                        subpixel_variant: point(0, 0),
+                        scale_factor: 1.0,
+                        is_emoji: true,
+                        subpixel_rendering: false,
+                        dilation: 0,
+                    };
+                    let glyph_id_u16 = glyph_id.0 as u16;
+                    let cached =
+                        state.with_glyph_run(&params, &[glyph_id_u16], |run, origin| {
+                            colr_renderer.render_glyph(
+                                &font.font_face,
+                                run,
+                                glyph_id_u16,
+                                origin,
+                                Some(&fonts.components.paint_reader_cache),
+                            )
+                        })?;
+                    let uncached =
+                        state.with_glyph_run(&params, &[glyph_id_u16], |run, origin| {
+                            colr_renderer.render_glyph(
+                                &font.font_face,
+                                run,
+                                glyph_id_u16,
+                                origin,
+                                None,
+                            )
+                        })?;
+                    assert_eq!(
+                        cached, uncached,
+                        "cached Direct2D surface differed from uncached render at size {font_size}"
+                    );
+                    if first_result.is_none()
+                        && let Some(rendered) = cached
+                    {
+                        first_result = Some((params, glyph_id_u16, rendered));
+                    }
+                }
+            }
+            let (first_params, first_glyph_u16, expected_first) =
+                first_result.context("expected at least one COLR v1 emoji render")?;
+            assert!(
+                super::d2d_color_glyph::has_cached_surface_on_current_thread(),
+                "expected thread-local D2D/WIC surface cache to be populated in GPUI-owned apartment"
+            );
+            assert!(
+                crate::wic::has_cached_factory_on_current_thread(),
+                "expected thread-local WIC factory cache to be populated in GPUI-owned apartment"
+            );
+            assert!(
+                fonts.components.paint_reader_cache.is_cached(),
+                "expected DirectWrite paint reader cache to be populated"
+            );
+            drop(state);
+
+            // Idle trim must release cached D2D/WIC surfaces, WIC factory, and paint reader.
+            fonts.trim_caches(TextCacheTrimMode::Idle);
+            assert!(
+                !super::d2d_color_glyph::has_cached_surface_on_current_thread(),
+                "idle trim should release thread-local cached D2D/WIC surface"
+            );
+            assert!(
+                !crate::wic::has_cached_factory_on_current_thread(),
+                "idle trim should release thread-local cached WIC factory"
+            );
+            assert!(
+                !fonts.components.paint_reader_cache.is_cached(),
+                "idle trim should release cached DirectWrite paint reader"
+            );
+
+            // Rendering again after trim must recreate the surface cleanly with identical pixels.
+            let state = fonts.state.read();
+            let font = &state.fonts[emoji_font.0];
+            let after_trim =
+                state.with_glyph_run(&first_params, &[first_glyph_u16], |run, origin| {
+                    colr_renderer.render_glyph(
+                        &font.font_face,
+                        run,
+                        first_glyph_u16,
+                        origin,
+                        Some(&fonts.components.paint_reader_cache),
+                    )
+                })?;
+            assert_eq!(after_trim, Some(expected_first));
+            assert!(super::d2d_color_glyph::has_cached_surface_on_current_thread());
+            assert!(crate::wic::has_cached_factory_on_current_thread());
+            drop(state);
+
+            // Exiting the GPUI-owned apartment must release both caches while `fonts` stays alive.
+            drop(owned_cache);
+            assert!(
+                !super::d2d_color_glyph::has_cached_surface_on_current_thread(),
+                "exiting owned COM apartment should release thread-local D2D/WIC surface"
+            );
+            assert!(
+                !crate::wic::has_cached_factory_on_current_thread(),
+                "exiting owned COM apartment should release thread-local WIC factory"
+            );
+            drop(fonts);
+            Ok(())
+        })
+        .join()
+        .expect("GPUI-owned STA test thread panicked")?;
+
+        // A worker thread outside a GPUI-owned apartment must not populate the TLS caches.
+        std::thread::spawn(move || -> Result<()> {
+            let fonts = DirectWriteTextSystem::new()?;
+            let emoji_font = fonts.font_id(&Font {
+                family: "Segoe UI Emoji".into(),
+                ..Default::default()
+            })?;
+            let glyph_id = fonts
+                .glyph_for_char(emoji_font, '😀')
+                .context("missing emoji glyph")?;
+            let params = RenderGlyphParams {
+                font_id: emoji_font,
+                glyph_id,
+                font_size: px(32.0),
+                subpixel_variant: point(0, 0),
+                scale_factor: 1.0,
+                is_emoji: true,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let state = fonts.state.read();
+            let font = &state.fonts[emoji_font.0];
+            let rendered = state.with_glyph_run(&params, &[glyph_id.0 as u16], |run, origin| {
+                colr_renderer.render_glyph(
+                    &font.font_face,
+                    run,
+                    glyph_id.0 as u16,
+                    origin,
+                    Some(&fonts.components.paint_reader_cache),
+                )
+            })?;
+            assert!(rendered.is_some());
+            assert!(
+                !super::d2d_color_glyph::has_cached_surface_on_current_thread(),
+                "non-GPUI worker thread must not keep a cached WIC/D2D surface"
+            );
+            assert!(
+                !crate::wic::has_cached_factory_on_current_thread(),
+                "non-GPUI worker thread must not keep a cached WIC factory"
+            );
+            Ok(())
+        })
+        .join()
+        .expect("worker test thread panicked")
+    }
+
+    #[test]
+    fn colr_v1_and_svg_glyphs_match_on_sta_and_mta_threads() -> Result<()> {
+        use crate::util::ComApartment;
+        use gpui::{Bounds, DevicePixels, point};
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
+
+        let colr_renderer = super::colr_v1::renderer();
+        let has_svg = super::svg_glyph::renderer().is_some();
+        if colr_renderer.is_none() && !has_svg {
+            return Ok(());
+        }
+
+        let fonts = Arc::new(DirectWriteTextSystem::new()?);
+        let svg_font = if has_svg {
+            let font_data = super::svg_glyph_tests::build_svg_test_font(
+                "GpuiTestSvgStaMta",
+                &['A'],
+                &[(1, 1, super::svg_glyph_tests::GRADIENT_TRANSFORM_SVG)],
+            );
+            fonts.add_fonts(vec![Cow::Owned(font_data)])?;
+            let font_id = fonts.font_id(&Font {
+                family: "GpuiTestSvgStaMta".into(),
+                ..Default::default()
+            })?;
+            let glyph_id = fonts
+                .glyph_for_char(font_id, 'A')
+                .context("missing 'A' in GpuiTestSvgStaMta")?;
+            Some((font_id, glyph_id))
+        } else {
+            None
+        };
+        let emoji_font = if colr_renderer.is_some() {
+            Some(fonts.font_id(&Font {
+                family: "Segoe UI Emoji".into(),
+                ..Default::default()
+            })?)
+        } else {
+            None
+        };
+
+        type GlyphSample = (Bounds<DevicePixels>, Vec<u8>);
+        let render_samples = move |fonts: &DirectWriteTextSystem| -> Result<(
+            Vec<Option<GlyphSample>>,
+            Vec<(Bounds<DevicePixels>, Vec<u8>)>,
+            Vec<u8>,
+        )> {
+            let mut colr_results = Vec::new();
+            if let (Some(colr_renderer), Some(emoji_font)) = (colr_renderer, emoji_font) {
+                let state = fonts.state.read();
+                let font = &state.fonts[emoji_font.0];
+                for &font_size in &[14.0f32, 32.0, 96.0, 20.0, 280.0] {
+                    for ch in ['😀', '🎉', '🚀', '🔥'] {
+                        if let Some(glyph_id) = font.glyph_for_char(ch) {
+                            let params = RenderGlyphParams {
+                                font_id: emoji_font,
+                                glyph_id,
+                                font_size: px(font_size),
+                                subpixel_variant: point(0, 0),
+                                scale_factor: 1.0,
+                                is_emoji: true,
+                                subpixel_rendering: false,
+                                dilation: 0,
+                            };
+                            let glyph_u16 = glyph_id.0 as u16;
+                            let rendered =
+                                state.with_glyph_run(&params, &[glyph_u16], |run, origin| {
+                                    colr_renderer.render_glyph(
+                                        &font.font_face,
+                                        run,
+                                        glyph_u16,
+                                        origin,
+                                        Some(&fonts.components.paint_reader_cache),
+                                    )
+                                })?;
+                            colr_results.push(rendered);
+                        }
+                    }
+                }
+            }
+
+            let mut svg_results = Vec::new();
+            if let Some((svg_font, glyph_id)) = svg_font {
+                for &font_size in &[16.0f32, 64.0, 280.0] {
+                    let params = RenderGlyphParams {
+                        font_id: svg_font,
+                        glyph_id,
+                        font_size: px(font_size),
+                        subpixel_variant: point(0, 0),
+                        scale_factor: 1.0,
+                        is_emoji: true,
+                        subpixel_rendering: false,
+                        dilation: 0,
+                    };
+                    let bounds = fonts.glyph_raster_bounds(&params)?;
+                    let (size, pixels) = fonts.rasterize_glyph(&params, bounds)?;
+                    anyhow::ensure!(
+                        !pixels.is_empty() && size == bounds.size,
+                        "expected non-empty SVG glyph pixels"
+                    );
+                    svg_results.push((bounds, pixels));
+                }
+            }
+
+            let mut src_pbgra = vec![0u8; 8 * 8 * 4];
+            for (i, chunk) in src_pbgra.chunks_exact_mut(4).enumerate() {
+                let v = ((i * 37) % 255) as u8;
+                chunk.copy_from_slice(&[v / 2, v / 3, v, 200]);
+            }
+            let scaled = crate::wic::scale_pbgra(
+                8,
+                8,
+                &src_pbgra,
+                16,
+                16,
+                super::MAX_BITMAP_GLYPH_DIM,
+                super::MAX_BITMAP_GLYPH_BYTES,
+            )?
+            .pbgra;
+
+            Ok((colr_results, svg_results, scaled))
+        };
+
+        // On a worker thread outside a GPUI-owned apartment, rendering in STA then dropping the
+        // STA guard and entering MTA on the SAME thread while `fonts` stays alive must not fail
+        // with `RPC_E_CHANGED_MODE`, and must produce bit-identical bounds and pixels.
+        let worker_fonts = Arc::clone(&fonts);
+        let worker_handle = std::thread::spawn(move || -> Result<_> {
+            let sta_results = {
+                let _sta = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+                let samples = render_samples(&worker_fonts)?;
+                assert!(
+                    !super::d2d_color_glyph::has_cached_surface_on_current_thread(),
+                    "worker STA thread must not retain cached D2D surface"
+                );
+                assert!(
+                    !crate::wic::has_cached_factory_on_current_thread(),
+                    "worker STA thread must not retain cached WIC factory"
+                );
+                samples
+            };
+
+            // Same thread, while `worker_fonts` is still alive: switching to MTA must succeed.
+            let mta_results = {
+                let _mta = ComApartment::new(COINIT_MULTITHREADED)?;
+                let samples = render_samples(&worker_fonts)?;
+                assert!(
+                    !super::d2d_color_glyph::has_cached_surface_on_current_thread(),
+                    "worker MTA thread must not retain cached D2D surface"
+                );
+                assert!(
+                    !crate::wic::has_cached_factory_on_current_thread(),
+                    "worker MTA thread must not retain cached WIC factory"
+                );
+                samples
+            };
+
+            Ok((sta_results, mta_results))
+        });
+
+        // Also compare against a GPUI-owned STA apartment where thread-local caching is active.
+        let owned_fonts = Arc::clone(&fonts);
+        let owned_handle = std::thread::spawn(move || -> Result<_> {
+            let _sta = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+            let owned_cache = super::enter_owned_com_apartment();
+            let samples = render_samples(&owned_fonts)?;
+            assert!(super::d2d_color_glyph::has_cached_surface_on_current_thread());
+            assert!(crate::wic::has_cached_factory_on_current_thread());
+            drop(owned_cache);
+            Ok(samples)
+        });
+
+        let ((sta_colr, sta_svg, sta_scaled), (mta_colr, mta_svg, mta_scaled)) = worker_handle
+            .join()
+            .expect("worker STA->MTA thread panicked")?;
+        let (owned_colr, owned_svg, owned_scaled) =
+            owned_handle.join().expect("owned STA thread panicked")?;
+
+        if colr_renderer.is_some() {
+            assert!(
+                sta_colr.iter().any(Option::is_some),
+                "expected at least one rendered COLR v1 glyph"
+            );
+            assert_eq!(
+                sta_colr, mta_colr,
+                "COLR v1 glyph bounds and pixels must match between STA and MTA"
+            );
+            assert_eq!(
+                sta_colr, owned_colr,
+                "COLR v1 glyph bounds and pixels must match cached GPUI-owned STA"
+            );
+        }
+        if has_svg {
+            assert!(!sta_svg.is_empty());
+            assert_eq!(
+                sta_svg, mta_svg,
+                "SVG glyph bounds and pixels must match between STA and MTA"
+            );
+            assert_eq!(
+                sta_svg, owned_svg,
+                "SVG glyph bounds and pixels must match cached GPUI-owned STA"
+            );
+        }
+        assert_eq!(sta_scaled, mta_scaled);
+        assert_eq!(sta_scaled, owned_scaled);
+        drop(fonts);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_color_emoji_rasterization_matches_single_thread() -> Result<()> {
+        use gpui::{Bounds, DevicePixels, point};
+        use std::sync::Barrier;
+
+        let Some(colr_renderer) = super::colr_v1::renderer() else {
+            return Ok(());
+        };
+        let fonts = DirectWriteTextSystem::new()?;
+        let emoji_font = fonts.font_id(&Font {
+            family: "Segoe UI Emoji".into(),
+            ..Default::default()
+        })?;
+        let chars = ['😀', '🎉', '🚀', '🔥', '❤', '👍', '🌟', '🎨'];
+        let mut params_list = Vec::new();
+        for (index, ch) in chars.into_iter().enumerate() {
+            if let Some(glyph_id) = fonts.glyph_for_char(emoji_font, ch) {
+                params_list.push(RenderGlyphParams {
+                    font_id: emoji_font,
+                    glyph_id,
+                    font_size: px(16.0 + (index % 4) as f32 * 8.0),
+                    subpixel_variant: point(0, 0),
+                    scale_factor: 1.0,
+                    is_emoji: true,
+                    subpixel_rendering: false,
+                    dilation: 0,
+                });
+            }
+        }
+        anyhow::ensure!(!params_list.is_empty(), "Segoe UI Emoji has no test emojis");
+
+        let render_one =
+            |params: &RenderGlyphParams| -> Result<Option<(Bounds<DevicePixels>, Vec<u8>)>> {
+                let state = fonts.state.read();
+                let font = &state.fonts[emoji_font.0];
+                let glyph_u16 = params.glyph_id.0 as u16;
+                state.with_glyph_run(params, &[glyph_u16], |run, origin| {
+                    colr_renderer.render_glyph(
+                        &font.font_face,
+                        run,
+                        glyph_u16,
+                        origin,
+                        Some(&fonts.components.paint_reader_cache),
+                    )
+                })
+            };
+
+        let expected: Vec<_> = params_list.iter().map(render_one).collect::<Result<_>>()?;
+
+        let barrier = Barrier::new(4);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|worker| {
+                    let render_one = &render_one;
+                    let params_list = &params_list;
+                    let expected = &expected;
+                    let barrier = &barrier;
+                    scope.spawn(move || -> Result<()> {
+                        barrier.wait();
+                        for round in 0..3 {
+                            for offset in 0..params_list.len() {
+                                let index = (offset + worker * 3 + round) % params_list.len();
+                                assert_eq!(render_one(&params_list[index])?, expected[index]);
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().expect("worker panicked")?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
         Ok(())
     }
 }

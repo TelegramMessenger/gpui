@@ -107,6 +107,7 @@ pub struct WindowsPlatform {
     app_identity: RefCell<Option<(String, String)>>,
     system_notifications: RefCell<SystemNotificationState>,
     text_scale_listener: RefCell<Option<TextScaleListener>>,
+    owned_com_cache: Option<crate::direct_write::OwnedComApartmentCache>,
 }
 
 struct TextScaleListener {
@@ -271,6 +272,7 @@ impl WindowsPlatform {
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
+        let owned_com_cache = Some(crate::direct_write::enter_owned_com_apartment());
         let text_system: Arc<dyn PlatformTextSystem> =
             Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?);
 
@@ -347,6 +349,7 @@ impl WindowsPlatform {
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
             text_scale_listener: RefCell::new(None),
+            owned_com_cache,
         })
     }
 
@@ -1847,6 +1850,7 @@ impl Drop for WindowsPlatform {
             DestroyWindow(self.handle)
                 .context("Destroying platform window")
                 .log_err();
+            self.owned_com_cache.take();
             OleUninitialize();
         }
     }

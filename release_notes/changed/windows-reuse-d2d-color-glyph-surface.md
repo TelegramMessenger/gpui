@@ -1,0 +1,1 @@
+gpui_platform_windows: Reuse GPUI-apartment-scoped Direct2D/WIC color glyph surfaces, WIC factory, and COLR v1 paint reader, copy bounded glyph rects via CopyPixels, and release cached surfaces on idle/hidden trims.
