@@ -262,11 +262,12 @@ fn unescape_xml_attr(value: &str) -> String {
             _ => {
                 let decoded = entity
                     .strip_prefix("#x")
-                    .or_else(|| entity.strip_prefix("#X"))
+                    .filter(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
                     .and_then(|hex| u32::from_str_radix(hex, 16).ok())
                     .or_else(|| {
                         entity
                             .strip_prefix('#')
+                            .filter(|dec| !dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit()))
                             .and_then(|dec| dec.parse::<u32>().ok())
                     })
                     .and_then(char::from_u32);
@@ -1351,4 +1352,14 @@ mod tests {
         assert_eq!(updated_twice.matches("xmlns:bookmark=").count(), 1);
         assert_eq!(updated_twice.matches("xmlns:mime=").count(), 1);
     }
+
+    #[test]
+    fn unescape_xml_rejects_invalid_numeric_char_refs() {
+        assert_eq!(unescape_xml_attr("&#65;"), "A");
+        assert_eq!(unescape_xml_attr("&#x41;"), "A");
+        assert_eq!(unescape_xml_attr("&#+65;"), "&#+65;");
+        assert_eq!(unescape_xml_attr("&#x+41;"), "&#x+41;");
+        assert_eq!(unescape_xml_attr("&#X41;"), "&#X41;");
+    }
+
 }
