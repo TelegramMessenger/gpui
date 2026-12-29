@@ -2971,6 +2971,59 @@ impl<'a> VisualRow<'a> {
         Some(first..next.map_or(self.layout.len, |at| self.layout.glyph(at).index))
     }
 
+    fn unwrapped_rtl_caret_run(self, index: usize) -> Option<Self> {
+        if self.unwrapped_rtl_caret_edges().is_some() {
+            return Some(self);
+        }
+        if self.start.is_some() || self.end.is_some() || !self.layout.has_mixed_order() {
+            return None;
+        }
+        // Only a descending suffix that reaches the logical end has a free right edge.
+        // Use the cached order of each font run rather than walking every glyph on each key.
+        let start = self.rtl_right_index();
+        if index < start {
+            return None;
+        }
+        let mut boundary = None;
+        let mut previous = self.layout.len;
+        for (run_ix, run) in self.layout.runs.iter().enumerate() {
+            let glyphs = &run.glyphs;
+            let Some(last) = glyphs.last() else { continue };
+            let glyph_ix = match glyphs.order {
+                GlyphIndexOrder::Descending | GlyphIndexOrder::Constant => {
+                    if glyphs[0].index < start {
+                        glyphs.len()
+                    } else {
+                        0
+                    }
+                }
+                GlyphIndexOrder::Ascending => glyphs.partition_point(|g| g.index < start),
+                GlyphIndexOrder::Unordered => glyphs.iter().take_while(|g| g.index < start).count(),
+            };
+            if glyph_ix > 0 && boundary.is_some() {
+                return None;
+            }
+            let Some(first) = glyphs.get(glyph_ix) else {
+                continue;
+            };
+            if first.index > previous
+                || first.index >= self.layout.len
+                || last.index < start
+                || (glyphs.order == GlyphIndexOrder::Ascending && first.index != last.index)
+                || (glyphs.order == GlyphIndexOrder::Unordered
+                    && !glyphs[glyph_ix..].is_sorted_by(|a, b| a.index >= b.index))
+            {
+                return None;
+            }
+            boundary.get_or_insert(WrapBoundary { run_ix, glyph_ix });
+            previous = last.index;
+        }
+        (self.layout.glyph(boundary?).index > start).then_some(Self {
+            start: boundary,
+            ..self
+        })
+    }
+
     fn unwrapped_rtl_caret_edges(self) -> Option<(usize, usize)> {
         if self.start.is_some() || self.end.is_some() {
             return None;
@@ -3119,13 +3172,14 @@ impl<'a> PlacedRow<'a> {
 
     fn closest_caret_index_for_x(self, x: Pixels) -> usize {
         let index = self.closest_index_for_x(x);
-        let Some((mut preceding, right)) = self.row.unwrapped_rtl_caret_edges() else {
+        let Some(run) = self.row.unwrapped_rtl_caret_run(index) else {
             return index;
         };
+        let mut preceding = self.row.layout.len;
         if index == preceding {
-            return right;
+            return run.rtl_right_index();
         }
-        for (_, glyphs) in self.row.runs() {
+        for (_, glyphs) in run.runs() {
             let Some(last) = glyphs.last() else {
                 continue;
             };
@@ -3140,8 +3194,8 @@ impl<'a> PlacedRow<'a> {
         index
     }
 
-    fn rtl_caret_x(self, index: usize) -> Pixels {
-        for (_, glyphs) in self.row.runs() {
+    fn rtl_caret_x(self, run: VisualRow<'_>, index: usize) -> Pixels {
+        for (_, glyphs) in run.runs() {
             if glyphs.last().is_some_and(|glyph| glyph.index < index) {
                 let next = glyphs.partition_point(|glyph| glyph.index >= index);
                 return self.glyph_x(&glyphs[next]);
@@ -4450,9 +4504,9 @@ impl<'a> PlacedLine<'a> {
         let origin = if self.boundaries.is_empty()
             && index <= self.layout.len
             && let Some(row) = self.placed_row(0)
-            && row.row.unwrapped_rtl_caret_edges().is_some()
+            && let Some(run) = row.row.unwrapped_rtl_caret_run(index)
         {
-            point(row.rtl_caret_x(index), row.origin.y)
+            point(row.rtl_caret_x(run, index), row.origin.y)
         } else {
             self.position_for_index(index, affinity)?
         };
@@ -9479,6 +9533,13 @@ mod tests {
             }
             let row_starts = text.char_indices().map(|(index, _)| index).step_by(columns).collect_vec();
             prop_assert_eq!(layout.source_breaks().collect_vec(), &row_starts[1..]);
+            let mut stops = order.iter().map(|&(_, index)| index).chain([text.len()]).collect_vec();
+            let tail = order.last().unwrap().0;
+            if !wraps && tail + 1 < order.len()
+                && order[tail..].iter().map(|&(i, _)| i).eq((tail..order.len()).rev())
+            {
+                stops[tail..].rotate_right(1);
+            }
             let unwrapped_rtl = order.len() > 1 && order.len() <= columns
                 && order.windows(2).all(|pair| pair[0].0 > pair[1].0);
             for (align, inset) in [(TextAlign::Left, 0.), (TextAlign::Center, 0.5), (TextAlign::Right, 1.)] {
@@ -9507,10 +9568,12 @@ mod tests {
                             let hit = placed.closest_index_for_position(caret);
                             prop_assert_eq!(hit, if column + 1 == chunk.len() { Err(index) } else { Ok(index) });
                             (previous, index)
+                        } else if !wraps {
+                            (stops[column], stops[column + 1])
                         } else {
                             let next = match chunk.get(column + 1) {
                                 Some(&(_, next)) => next,
-                                None if wraps && order[0].0 != 0 => row_starts[row],
+                                None if order[0].0 != 0 => row_starts[row],
                                 None => row_starts.get(row + 1).copied().unwrap_or(text.len()),
                             };
                             (index, next)

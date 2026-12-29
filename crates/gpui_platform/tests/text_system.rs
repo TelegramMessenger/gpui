@@ -1585,6 +1585,35 @@ fn wrapped_hebrew_keeps_the_logical_start_on_the_first_row() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn caret_steps_across_the_hebrew_word_at_the_end_of_a_mixed_line() -> Result<()> {
+    let platform = gpui_platform::current_text_system();
+    platform.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW), Cow::Borrowed(IBM_PLEX)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
+    let text = "abc אבג";
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("Noto Sans Hebrew"),
+        ..Default::default()
+    }];
+    let line = system.shape_line(text.into(), px(16.), &runs, None);
+    let height = px(20.);
+    let caret = |index| line.caret_bounds_for_index(index, height).unwrap().origin.x;
+    let mut end = text.len();
+    for (start, _) in text.char_indices().rev().take(3) {
+        let letter = line.selection_bounds_for_range(start..end, height)[0];
+        assert_eq!(
+            line.visual_index_from(end, gpui::VisualCaretDirection::Right, 1),
+            Some(start)
+        );
+        assert!((caret(end) - letter.left()).abs() < px(0.01));
+        assert!((caret(start) - letter.right()).abs() < px(0.01));
+        assert_eq!(line.closest_index_for_x(caret(end)), end);
+        end = start;
+    }
+    Ok(())
+}
+
 /// A space at the end of a right-to-left line is at its left edge. The caret after it is there too,
 /// and the caret before the first letter stays at the right edge.
 #[test]
