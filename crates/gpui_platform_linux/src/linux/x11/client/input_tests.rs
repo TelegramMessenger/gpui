@@ -223,6 +223,14 @@ fn isolated_display_first_key_can_be_a_dead_key() {
     let state = display.client.0.0.clone();
     assert!(state.borrow().compose_state.is_none());
 
+    // The test window normally consumes every key. Let the dead key compose
+    // instead of treating it as a shortcut.
+    window
+        .window
+        .on_input(Box::new(|_| gpui::DispatchEventResult {
+            propagate: true,
+            default_prevented: false,
+        }));
     xdotool(&["windowfocus", &window.id.to_string(), "key", "dead_acute"]);
     display.wait_until("the accent is pending", || {
         state.borrow().pre_edit_text.as_deref() == Some("´")
@@ -234,6 +242,38 @@ fn isolated_display_first_key_can_be_a_dead_key() {
     let state = state.borrow();
     let compose = state.compose_state.as_ref().expect("compose state");
     assert_eq!(compose.utf8().as_deref(), Some("é"));
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_a_consumed_dead_key_does_not_accent_the_next_letter() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    let presses = Rc::new(RefCell::new(Vec::new()));
+    window.window.on_input(Box::new({
+        let presses = presses.clone();
+        move |event| {
+            let mut propagate = true;
+            if let PlatformInput::KeyDown(event) = event {
+                let mut presses = presses.borrow_mut();
+                propagate = !presses.is_empty();
+                presses.push(event.keystroke.key_char);
+            }
+            gpui::DispatchEventResult {
+                propagate,
+                default_prevented: false,
+            }
+        }
+    }));
+    xdotool(&[
+        "windowfocus",
+        &window.id.to_string(),
+        "key",
+        "dead_acute",
+        "e",
+    ]);
+    display.wait_until("both presses arrive", || presses.borrow().len() >= 2);
+    assert_eq!(*presses.borrow(), [None, Some("e".into())]);
 }
 
 // An app that keeps the keys that are down matches the release to the press by the name.
