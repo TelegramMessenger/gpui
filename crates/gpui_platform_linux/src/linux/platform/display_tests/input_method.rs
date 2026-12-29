@@ -1,6 +1,6 @@
 //! What X11 windows do with the answers of an input method.
 use super::{LinuxPlatform, open_window, press_keys, run_app, x11_window};
-use crate::linux::x11::{ANSWER_LIMIT, answer_limit_for_tests};
+use crate::linux::x11::{ANSWER_LIMIT, HANG_LIMIT, WAITING_HANG_LIMIT, answer_limit_for_tests};
 use async_process::Command;
 use futures::{
     FutureExt, StreamExt,
@@ -17,7 +17,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -66,15 +66,8 @@ fn isolated_display_click_keeps_composed_text_once() {
 #[test]
 #[ignore = "requires a private display and input devices"]
 fn isolated_display_click_waits_for_the_keys_before_it() {
-    let received = Arc::<AtomicUsize>::default();
-    let input_method = InputMethod::start_passing_keys_on(received.clone());
-    RECEIVED.set(received);
-    run_with(input_method, |cx| {
+    run_passing_keys_on(|window, mut field, cx| {
         Box::pin(async move {
-            let (window, mut field) = open_field(cx).await;
-            let letters = connect(window, cx).await;
-            field.wait_for(|text| text.committed.len() == letters).await;
-            field.text.borrow_mut().committed.clear();
             let mut clicks = watch_clicks(window, &field, cx).await;
             send_at_once(&["key", "a", "b", "click", "1", "key", "c"]);
             assert_eq!(clicks.next().await.as_deref(), Some("ab"));
@@ -115,11 +108,14 @@ fn isolated_display_click_arrives_when_the_input_method_ends() {
             let (window, field) = open_field(cx).await;
             connect(window, cx).await;
             let mut clicks = watch_clicks(window, &field, cx).await;
+            field.text.borrow_mut().committed.clear();
             send_at_once(&["key", "a", "click", "1"]);
             pause(cx, ANSWER_LIMIT / 10).await;
             assert!(clicks.try_recv().is_err());
             InputMethod::end();
-            clicks.next().await.unwrap();
+            // It never got as far as the last letters.
+            let text = clicks.next().await.unwrap();
+            assert!(text.ends_with('a'), "{text:?}");
         })
     });
 }
@@ -158,6 +154,177 @@ fn isolated_display_click_arrives_when_the_window_of_the_keys_closes() {
             clicks.next().await.unwrap();
         })
     });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_keys_arrive_once_when_the_input_method_hangs() {
+    run_passing_keys_on(|window, mut field, cx| {
+        Box::pin(async move {
+            let mut pressed = watch_keys(cx);
+            let contexts = CONTEXTS.load(Ordering::SeqCst);
+            InputMethod::hang(true);
+            let typed = Instant::now();
+            send_at_once(&["key", "a", "ctrl+k", "b", "Return", "Escape"]);
+            for key in ["a", "k", "b", "enter", "escape"] {
+                assert_eq!(pressed.next().await.as_deref(), Some(key));
+            }
+            assert!(typed.elapsed() >= HANG_LIMIT);
+            // The next key doesn't wait again.
+            let typed = Instant::now();
+            send_at_once(&["key", "c"]);
+            assert_eq!(pressed.next().await.as_deref(), Some("c"));
+            assert!(typed.elapsed() < HANG_LIMIT);
+
+            // It answers the first keys before it makes the next input context.
+            InputMethod::hang(false);
+            while CONTEXTS.load(Ordering::SeqCst) == contexts {
+                pause(cx, Duration::from_millis(10)).await;
+            }
+            pause(cx, ANSWER_LIMIT).await;
+            let received = RECEIVED.with_borrow(Arc::clone);
+            let before = received.load(Ordering::SeqCst);
+            press_keys(window, &["d"], cx).await;
+            let text = field.wait_for(|text| text.committed.contains('d')).await;
+            assert_eq!(text.committed, "abcd");
+            assert!(received.load(Ordering::SeqCst) > before);
+            assert_eq!(pressed.next().await.as_deref(), Some("d"));
+            assert!(pressed.try_recv().is_err());
+        })
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_click_follows_the_keys_when_the_input_method_hangs() {
+    run_passing_keys_on(|window, mut field, cx| {
+        Box::pin(async move {
+            let mut clicks = watch_clicks(window, &field, cx).await;
+            InputMethod::hang(true);
+            send_at_once(&["key", "a", "b", "click", "1", "key", "c"]);
+            assert_eq!(clicks.next().await.as_deref(), Some("ab"));
+            field.wait_for(|text| text.committed == "abc").await;
+        })
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_click_waits_for_a_slow_input_method() {
+    run_passing_keys_on(|window, field, cx| {
+        Box::pin(async move {
+            let mut clicks = watch_clicks(window, &field, cx).await;
+            let contexts = CONTEXTS.load(Ordering::SeqCst);
+            InputMethod::hang(true);
+            send_at_once(&["key", "a", "b", "click", "1"]);
+            pause(cx, WAITING_HANG_LIMIT / 2).await;
+            assert!(clicks.try_recv().is_err());
+            InputMethod::hang(false);
+            assert_eq!(clicks.next().await.as_deref(), Some("ab"));
+            pause(cx, WAITING_HANG_LIMIT).await;
+            assert_eq!(field.text.borrow().committed, "ab");
+            assert_eq!(CONTEXTS.load(Ordering::SeqCst), contexts);
+        })
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_composition_ends_when_the_input_method_hangs() {
+    run(|cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            field.compose(window, cx).await;
+            let mut clicks = watch_clicks(window, &field, cx).await;
+            let mut pressed = watch_keys(cx);
+            InputMethod::hang(true);
+            send_at_once(&["key", "b", "Return", "click", "1"]);
+            assert_eq!(clicks.next().await.as_deref(), Some("1"));
+            assert_eq!(field.text.borrow().composed, "");
+            assert!(pressed.try_recv().is_err());
+        })
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_letters_to_compose_are_not_typed_when_the_input_method_hangs() {
+    run(|cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            field.compose(window, cx).await;
+            press_keys(window, &["Return"], cx).await;
+            field.wait_for(|text| text.committed == "1").await;
+            // The input method hasn't sent the letter back by then.
+            pause(cx, 2 * ANSWER_LIMIT).await;
+            let mut clicks = watch_clicks(window, &field, cx).await;
+            let mut pressed = watch_keys(cx);
+            InputMethod::hang(true);
+            send_at_once(&["key", "Escape", "b", "Return", "click", "1"]);
+            assert_eq!(clicks.next().await.as_deref(), Some("1"));
+            assert_eq!(pressed.next().await.as_deref(), Some("escape"));
+            assert!(pressed.try_recv().is_err());
+        })
+    });
+}
+
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_consumed_keys_are_not_typed_when_the_input_method_hangs() {
+    run(|cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            let mut clicks = watch_clicks(window, &field, cx).await;
+            field.compose(window, cx).await;
+            let mut pressed = watch_keys(cx);
+            press_keys(window, &["Return"], cx).await;
+            field.wait_for(|text| text.committed == "1").await;
+            // It has sent text, but not the keys.
+            InputMethod::hang(true);
+            send_at_once(&["click", "1"]);
+            assert_eq!(clicks.next().await.as_deref(), Some("1"));
+            assert!(pressed.try_recv().is_err());
+        })
+    });
+}
+
+/// Runs a scenario with an empty field whose input method sends every key back.
+fn run_passing_keys_on(
+    scenario: fn(WindowHandle<TextField>, Field, &mut AsyncApp) -> LocalBoxFuture<'_, ()>,
+) {
+    thread_local! {
+        static SCENARIO: Cell<
+            Option<fn(WindowHandle<TextField>, Field, &mut AsyncApp) -> LocalBoxFuture<'_, ()>>,
+        > = const { Cell::new(None) };
+    }
+    SCENARIO.set(Some(scenario));
+    let received = Arc::<AtomicUsize>::default();
+    let input_method = InputMethod::start_passing_keys_on(received.clone());
+    RECEIVED.set(received);
+    run_with(input_method, |cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            let letters = connect(window, cx).await;
+            field.wait_for(|text| text.committed.len() == letters).await;
+            field.text.borrow_mut().committed.clear();
+            SCENARIO.take().unwrap()(window, field, cx).await;
+        })
+    });
+}
+
+/// Reports the keys that arrive in the window.
+fn watch_keys(cx: &mut AsyncApp) -> mpsc::UnboundedReceiver<String> {
+    let (keys, pressed) = mpsc::unbounded();
+    cx.update(|cx| {
+        let observer = cx.observe_keystrokes(move |event, _, _| {
+            // The window hears of a modifier from the X server.
+            if event.keystroke.key != "control" {
+                let _ = keys.unbounded_send(event.keystroke.key.clone());
+            }
+        });
+        observer.detach();
+    });
+    pressed
 }
 
 thread_local! {
@@ -705,7 +872,8 @@ impl InputMethod {
         })
     }
 
-    /// Like IBus with a plain layout, it sends every key back.
+    /// Like Fcitx 5 with a plain layout, it sends every key back, after its
+    /// answers to other messages.
     fn start_passing_keys_on(received: Arc<AtomicUsize>) -> Self {
         Self::serve(Reply::PassOn(received))
     }
@@ -720,6 +888,11 @@ impl InputMethod {
         let thread = std::thread::spawn(move || serve(started, reply).unwrap());
         ready.recv().unwrap();
         Self(Some(thread))
+    }
+
+    /// It stops working, and later goes on with everything that has come in.
+    fn hang(hangs: bool) {
+        HANGS.store(hangs, Ordering::SeqCst);
     }
 
     /// Hears of each reset from now on.
@@ -743,6 +916,7 @@ impl InputMethod {
 
 impl Drop for InputMethod {
     fn drop(&mut self) {
+        Self::hang(false);
         Self::end();
         if let Some(thread) = self.0.take() {
             let _ = thread.join();
@@ -751,6 +925,9 @@ impl Drop for InputMethod {
 }
 
 static RESETS: Mutex<Option<mpsc::UnboundedSender<()>>> = Mutex::new(None);
+static HANGS: AtomicBool = AtomicBool::new(false);
+/// How many input contexts the input method has made.
+static CONTEXTS: AtomicUsize = AtomicUsize::new(0);
 const SELECTION: &[u8] = b"@server=gpui-test";
 const RETURN_KEY: u8 = 36;
 
@@ -815,8 +992,31 @@ fn serve(started: std::sync::mpsc::Sender<()>, reply: Reply) -> anyhow::Result<(
     let mut input_contexts = 0;
     let mut letters = 0;
     let mut answers = 0;
+    let mut answer = |client, reply: &Request| {
+        answers += 1;
+        let property = atom(format!("_server{answers}").as_bytes())?;
+        let (kind, data) = (AtomEnum::STRING, xim::write_to_vec(reply));
+        connection.change_property8(PropMode::REPLACE, client, property, kind, &data)?;
+        send(client, protocol, [data.len() as u32, property, 0, 0, 0])?;
+        anyhow::Ok(())
+    };
+    let mut passed_on = Vec::new();
     loop {
-        let request = match connection.wait_for_event()? {
+        let event = match connection.poll_for_event()? {
+            Some(event) => event,
+            None if passed_on.is_empty() => connection.wait_for_event()?,
+            None => {
+                std::thread::sleep(ANSWER_LIMIT / 4);
+                for (client, key) in passed_on.drain(..) {
+                    answer(client, &key)?;
+                }
+                continue;
+            }
+        };
+        while HANGS.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let request = match event {
             Event::SelectionClear(_) => return Ok(()),
             Event::SelectionRequest(request) => {
                 let (window, property) = (request.requestor, request.property);
@@ -864,7 +1064,8 @@ fn serve(started: std::sync::mpsc::Sender<()>, reply: Reply) -> anyhow::Result<(
         let replies = match request {
             Request::ForwardEvent { .. } if let Reply::PassOn(received) = &reply => {
                 received.fetch_add(1, Ordering::SeqCst);
-                vec![request]
+                passed_on.push((client, request));
+                continue;
             }
             Request::ForwardEvent { .. } if let Reply::Nothing(received) = &reply => {
                 received.fetch_add(1, Ordering::SeqCst);
@@ -890,6 +1091,7 @@ fn serve(started: std::sync::mpsc::Sender<()>, reply: Reply) -> anyhow::Result<(
             }],
             Request::CreateIc { .. } => {
                 input_contexts += 1;
+                CONTEXTS.fetch_add(1, Ordering::SeqCst);
                 vec![Request::CreateIcReply {
                     input_method_id: 1,
                     input_context_id: input_contexts,
@@ -924,11 +1126,7 @@ fn serve(started: std::sync::mpsc::Sender<()>, reply: Reply) -> anyhow::Result<(
             _ => continue,
         };
         for reply in replies {
-            answers += 1;
-            let property = atom(format!("_server{answers}").as_bytes())?;
-            let (kind, data) = (AtomEnum::STRING, xim::write_to_vec(&reply));
-            connection.change_property8(PropMode::REPLACE, client, property, kind, &data)?;
-            send(client, protocol, [data.len() as u32, property, 0, 0, 0])?;
+            answer(client, &reply)?;
         }
     }
 }

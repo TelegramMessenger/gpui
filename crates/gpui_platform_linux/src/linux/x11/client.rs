@@ -48,7 +48,7 @@ use super::{
     clipboard::{self, Clipboard},
     file_drag::FileDrag,
     get_reply, get_valuator_axis_index, handle_connection_error,
-    input_order::{InputOrder, Turn},
+    input_order::{InputOrder, Overdue, Turn},
     modifiers_from_state, pressed_button_from_mask, rewrite_message,
     screen_cover::{self, ScreenCover},
     xcb_flush,
@@ -446,7 +446,7 @@ pub(crate) struct X11ClientState {
     /// Whether the event loop is about to handle the events that didn't fit in a time slice.
     resumes_events: bool,
     input_order: InputOrder,
-    /// Whether a timer will deliver what the input order holds.
+    /// Whether a timer will look after the keys that the input method hasn't answered.
     times_input_order: bool,
 }
 
@@ -1237,7 +1237,7 @@ impl X11Client {
             });
             if should_stop {
                 // The queue is empty, so no answer of the input method is still in it.
-                if self.give_up_input_method() {
+                if self.check_input_method() {
                     continue;
                 }
                 break;
@@ -1324,6 +1324,9 @@ impl X11Client {
 
         let mut state = self.0.borrow_mut();
         state.restore_xim(ximc, xim_handler);
+        if matches!(xim_filtered, Ok(true)) {
+            state.input_order.heard(Instant::now());
+        }
         drop(state);
 
         if let Some(event) = xim_callback_event {
@@ -1352,15 +1355,30 @@ impl X11Client {
         }
     }
 
-    /// Delivers the input that waits for an input method that has been silent for too long.
-    fn give_up_input_method(&self) -> bool {
+    /// Goes on without an input method that hangs, and delivers the input that has waited long
+    /// enough. Returns whether there may be more events.
+    fn check_input_method(&self) -> bool {
         let mut state = self.0.borrow_mut();
-        if !state.input_order.is_holding() {
-            return false;
+        let overdue = state.input_order.overdue(Instant::now());
+        match overdue {
+            None => drop(state),
+            Some(Overdue::Question) => {
+                let X11ClientState {
+                    ximc, xim_handler, ..
+                } = &mut *state;
+                if let (Some(ximc), Some(xim_handler)) = (ximc, xim_handler) {
+                    xim_handler.ask(ximc).log_err();
+                }
+                drop(state);
+            }
+            Some(Overdue::InputMethod) => {
+                drop(state);
+                log::warn!("the X11 input method hangs, so keys go to the window until it answers");
+                self.disconnect_xim();
+                self.connect_xim();
+            }
         }
-        state.input_order.give_up(Instant::now());
-        drop(state);
-        self.deliver_held_input()
+        self.deliver_held_input() || overdue.is_some()
     }
 
     /// Delivers the input that waited for the input method, as far as its answers allow.
@@ -1376,7 +1394,7 @@ impl X11Client {
         }
 
         let mut state = self.0.borrow_mut();
-        if !state.input_order.is_holding() || state.times_input_order {
+        if state.times_input_order {
             return delivered;
         }
         let Some(time_left) = state.input_order.time_left(Instant::now()) else {
@@ -1485,22 +1503,27 @@ impl X11Client {
             .detach();
     }
 
-    /// Sends the next keys to the window, and keeps the text of an unfinished composition there.
+    /// Sends the next keys to the window, and those that the input method hasn't answered. Keeps
+    /// the text of an unfinished composition there.
     fn disconnect_xim(&self) {
         let mut state = self.0.borrow_mut();
         state.ximc = None;
-        state.input_order.forget_all();
         let Some(xim_handler) = state.xim_handler.take() else {
             return;
         };
+        // The answers go to this window. Without it, a late one can't type a key again.
         if let Some(client_window) = xim_handler.client_window {
             state.xcb_connection.destroy_window(client_window).log_err();
         }
         let was_composing = std::mem::take(&mut state.composing);
+        let keys = state.input_order.take_unanswered(was_composing);
         drop(state);
         if was_composing && let Some(window) = self.get_window(xim_handler.window) {
             window.handle_ime(ImeInput::UnmarkText);
             window.forget_composed_text();
+        }
+        for key in keys {
+            self.handle_event(key);
         }
     }
 
@@ -3130,10 +3153,18 @@ impl X11Client {
                 self.handle_event(event);
             }
             XimCallbackEvent::XimCommitEvent(window, text) => {
+                self.0.borrow_mut().input_order.consumed();
                 self.xim_handle_commit(window, text);
             }
             XimCallbackEvent::XimPreeditEvent(window, text, caret) => {
+                // The text of a commit is taken out of the composition with another message.
+                if !text.is_empty() {
+                    self.0.borrow_mut().input_order.consumed();
+                }
                 self.xim_handle_preedit(window, text, caret);
+            }
+            XimCallbackEvent::XimAnswerEvent => {
+                self.0.borrow_mut().input_order.question_answered();
             }
             XimCallbackEvent::XimReadyEvent => {
                 if self.0.borrow().keyboard_focused_window.is_some() {
@@ -3218,11 +3249,13 @@ impl X11Client {
                     return self.handle_event(event);
                 };
                 let mut state = self.0.borrow_mut();
-                state.pre_key_char_down = Some(keystroke_from_xkb(
-                    &state.xkb,
-                    state.modifiers,
-                    key.detail.into(),
-                ));
+                let keystroke = keystroke_from_xkb(&state.xkb, state.modifiers, key.detail.into());
+                let is_letter = keystroke.modifiers.is_subset_of(&Modifiers::shift())
+                    && keystroke
+                        .key_char
+                        .as_ref()
+                        .is_some_and(|text| text.chars().all(char::is_alphabetic));
+                state.pre_key_char_down = Some(keystroke);
                 let (mut ximc, xim_handler) = state.take_xim()?;
                 drop(state);
                 ximc.forward_event(
@@ -3234,7 +3267,7 @@ impl X11Client {
                 .context("X11: Failed to forward XIM event")
                 .log_err();
                 let mut state = self.0.borrow_mut();
-                state.input_order.sent(&key, Instant::now());
+                state.input_order.sent(&key, is_letter, Instant::now());
                 state.restore_xim(ximc, xim_handler);
                 drop(state);
             }

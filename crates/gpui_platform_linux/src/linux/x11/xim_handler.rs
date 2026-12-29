@@ -9,6 +9,8 @@ pub(crate) enum XimCallbackEvent {
     XimCommitEvent(xproto::Window, String),
     /// The server can make the next input context.
     XimReadyEvent,
+    /// The server has answered `XimHandler::ask`.
+    XimAnswerEvent,
 }
 
 /// Bit 7 of X11's `response_type` marks synthetic events from `SendEvent`.
@@ -75,6 +77,11 @@ impl XimHandler {
             input_contexts: AHashMap::default(),
             requested_window: None,
         }
+    }
+
+    /// Asks the server something that it always answers. Its handshake ends with the same question.
+    pub(super) fn ask<C: Client>(&self, client: &mut C) -> Result<(), ClientError> {
+        client.get_im_values(self.im_id, &[AttributeName::QueryInputStyle])
     }
 
     pub(super) fn input_context(&self, window: xproto::Window) -> Option<u16> {
@@ -187,8 +194,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
 
     fn handle_open(&mut self, client: &mut C, input_method_id: u16) -> Result<(), ClientError> {
         self.im_id = input_method_id;
-
-        client.get_im_values(input_method_id, &[AttributeName::QueryInputStyle])
+        self.ask(client)
     }
 
     fn handle_get_im_values(
@@ -197,8 +203,12 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         _input_method_id: u16,
         _attributes: AHashMap<AttributeName, Vec<u8>>,
     ) -> Result<(), ClientError> {
-        self.connected = true;
-        self.last_callback_event = Some(XimCallbackEvent::XimReadyEvent);
+        let was_connected = std::mem::replace(&mut self.connected, true);
+        self.last_callback_event = Some(if was_connected {
+            XimCallbackEvent::XimAnswerEvent
+        } else {
+            XimCallbackEvent::XimReadyEvent
+        });
         Ok(())
     }
 
