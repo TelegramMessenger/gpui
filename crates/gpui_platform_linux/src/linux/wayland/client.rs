@@ -1115,6 +1115,12 @@ impl WaylandClientStatePtr {
         }
     }
 
+    pub(super) fn reset_gpu_recovery(&self) {
+        if let Some(client) = self.0.upgrade() {
+            client.borrow().gpu_recovery.reset();
+        }
+    }
+
     fn arm_gpu_recovery(&self, state: &WaylandClientState) {
         state.gpu_recovery.schedule(
             &state.loop_handle,

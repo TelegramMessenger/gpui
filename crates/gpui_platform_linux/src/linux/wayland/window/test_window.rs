@@ -1548,3 +1548,158 @@ fn resizing_out_of_suspension_does_not_wait_for_a_frame() {
     assert_eq!(window.content_size(), size(px(830.), px(630.)));
     assert_eq!(window.0.frame_loop.get(), FrameLoop::Scheduled);
 }
+
+#[test]
+fn occluded_window_waits_for_frame_callback_instead_of_retry_timer() {
+    let client = TestClient::connect_with_foreground_executor(&[]);
+    let window = client.open_window();
+    send_toplevel_configure(&window, 800, 600, &[], 1);
+
+    // After an Occluded outcome (both immediately after PresentationFailed and on a subsequent
+    // throttled Ticking turn), complete_frame must pace via a compositor frame callback rather
+    // than arming a 16 ms RetryScheduled timer.
+    for frame_loop in [FrameLoop::PresentationFailed, FrameLoop::Ticking] {
+        window.borrow_mut().presentation = PresentationState::Occluded;
+        window.0.frame_loop.set(frame_loop);
+        window.0.complete_frame();
+        assert_eq!(window.0.frame_loop.get(), FrameLoop::AwaitingCallback);
+    }
+
+    // When hidden/suspended while occluded, complete_frame must suspend instead of polling.
+    window.borrow_mut().common.visibility = WindowVisibility::Hidden;
+    window.borrow_mut().presentation = PresentationState::Occluded;
+    window.0.frame_loop.set(FrameLoop::PresentationFailed);
+    window.0.complete_frame();
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Suspended);
+}
+
+#[test]
+fn presented_frame_arms_idle_buffer_release_and_hiding_cancels_it() {
+    let client = TestClient::connect_with_foreground_executor(&[]);
+    let window = client.open_window();
+    {
+        let mut state = window.borrow_mut();
+        let cpu_surface = WaylandCpuSurface::new(state.surface.clone(), state.globals.clone());
+        let device_size = state.bounds.to_device_pixels(state.scale).size;
+        state.common.renderer = Some(Renderer::new_cpu(cpu_surface, device_size, true));
+    }
+    let mut scene = Scene::default();
+    scene.finish();
+
+    send_toplevel_configure(&window, 800, 600, &[], 1);
+    assert!(!window.borrow().common.idle_buffer_release.is_armed());
+    assert_eq!(window.draw(&scene), gpui::DrawOutcome::Presented);
+    assert!(window.borrow().common.idle_buffer_release.is_armed());
+
+    // Suspending/hiding cancels the visible idle timer and hands off to the hidden buffer release.
+    send_toplevel_configure(&window, 800, 600, &[xdg_toplevel::State::Suspended], 2);
+    assert!(!window.borrow().common.idle_buffer_release.is_armed());
+    assert!(window.borrow().common.buffer_release.is_hidden());
+}
+
+#[test]
+fn failed_wgpu_draw_returns_deferred_instead_of_presented() {
+    let client = TestClient::connect_with_foreground_executor(&[]);
+    let window = client.open_window();
+    let (gpu, _) = WgpuContext::new_headless().unwrap();
+    gpu.errors().simulate_device_loss();
+    let context = GpuContext::default();
+    context.replace(Some(gpu));
+    let config = WgpuSurfaceConfig {
+        size: size(DevicePixels(800), DevicePixels(600)),
+        transparent: false,
+        preferred_present_mode: None,
+    };
+    let handle = RawWindow {
+        window: std::ptr::null_mut(),
+        display: std::ptr::null_mut(),
+    };
+    let renderer = WgpuRenderer::new(context, &handle, config, None).unwrap();
+    window.borrow_mut().common.renderer = Some(Renderer::Wgpu(renderer));
+
+    let mut scene = Scene::default();
+    scene.finish();
+    assert_eq!(window.draw(&scene), gpui::DrawOutcome::Deferred);
+}
+
+#[test]
+fn visible_same_size_configure_wakes_parked_window_after_gpu_recovery_cap() {
+    let mut client = TestClient::connect_with_foreground_executor(&[]);
+    let window = Rc::new(client.open_window());
+    let (gpu, _) = WgpuContext::new_headless().unwrap();
+    gpu.errors().simulate_device_loss();
+    let context = GpuContext::default();
+    context.replace(Some(gpu));
+    let config = WgpuSurfaceConfig {
+        size: size(DevicePixels(800), DevicePixels(600)),
+        transparent: false,
+        preferred_present_mode: None,
+    };
+    let handle = RawWindow {
+        window: std::ptr::null_mut(),
+        display: std::ptr::null_mut(),
+    };
+    let renderer = WgpuRenderer::new(context, &handle, config, None).unwrap();
+    window.borrow_mut().common.renderer = Some(Renderer::Wgpu(renderer));
+
+    let frames = Rc::new(Cell::new(0u32));
+    window.on_request_frame(Box::new({
+        let window = Rc::downgrade(&window);
+        let frames = frames.clone();
+        move |_| {
+            frames.set(frames.get() + 1);
+            let mut scene = Scene::default();
+            scene.finish();
+            let outcome = window.upgrade().expect("window is alive").draw(&scene);
+            assert_eq!(outcome, gpui::DrawOutcome::Deferred);
+        }
+    }));
+
+    send_toplevel_configure(&window, 800, 600, &[], 1);
+    window.borrow_mut().presentation = PresentationState::Presented;
+    client.exhaust_gpu_recovery();
+
+    // Drive a frame while recovery is exhausted: draw fails recovery, clears redraw_requested,
+    // and complete_frame parks the window without arming another timer.
+    window.0.frame(None, FrameRequestSource::NativeCallback);
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Parked);
+    assert!(!window.borrow().common.redraw_requested);
+    assert!(!client.is_gpu_recovery_pending());
+    assert!(window.0.needs_gpu_recovery());
+
+    let frames_before = frames.get();
+    client.dispatch();
+    assert_eq!(frames.get(), frames_before);
+
+    // A visible same-size configure (for example, activation) must reset the cap and wake the
+    // parked window so recovery runs again instead of staying asleep under `shown_already`.
+    send_toplevel_configure(&window, 800, 600, &[xdg_toplevel::State::Activated], 2);
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Scheduled);
+    assert!(window.borrow().common.redraw_requested);
+
+    client.dispatch();
+    assert_eq!(frames.get(), frames_before + 1);
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Parked);
+    assert!(client.is_gpu_recovery_pending());
+
+    // Even if the frame loop was waiting on a compositor frame callback that never arrives after
+    // device loss, a visible same-size configure wakes recovery via `wake_gpu_recovery()`.
+    window.borrow_mut().common.redraw_requested = false;
+    window.0.frame_loop.set(FrameLoop::AwaitingCallback);
+    send_toplevel_configure(&window, 800, 600, &[xdg_toplevel::State::Activated], 3);
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Scheduled);
+    assert!(window.borrow().common.redraw_requested);
+
+    // A healthy visible window receiving a same-size configure stays parked and draws no frame.
+    let healthy = client.open_window();
+    send_toplevel_configure(&healthy, 800, 600, &[], 10);
+    {
+        let mut state = healthy.borrow_mut();
+        state.presentation = PresentationState::Presented;
+        state.common.redraw_requested = false;
+    }
+    healthy.0.frame_loop.set(FrameLoop::Parked);
+    send_toplevel_configure(&healthy, 800, 600, &[xdg_toplevel::State::Activated], 11);
+    assert_eq!(healthy.0.frame_loop.get(), FrameLoop::Parked);
+    assert!(!healthy.borrow().common.redraw_requested);
+}

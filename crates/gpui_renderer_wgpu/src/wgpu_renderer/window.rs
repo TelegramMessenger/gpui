@@ -3,7 +3,7 @@ use std::{rc::Rc, sync::Arc, time::Instant};
 use gpui::{DevicePixels, GpuSpecs, Scene, Size};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
-use super::{RendererState, SurfaceRenderer, WgpuRendererCore};
+use super::{RendererState, SurfaceRenderer, WgpuDrawOutcome, WgpuRendererCore};
 use crate::{
     CompositorGpuHint, DeviceErrorState, GpuContext, WgpuAtlas, WgpuContext, WgpuSurfaceConfig,
 };
@@ -312,9 +312,11 @@ impl WindowRenderer {
         self.ready().and_then(SurfaceRenderer::frame_crop)
     }
 
-    pub fn draw(&mut self, scene: &Scene) -> bool {
-        self.ready_mut()
-            .is_some_and(|renderer| renderer.draw(scene))
+    pub fn draw(&mut self, scene: &Scene) -> WgpuDrawOutcome {
+        match &mut self.state {
+            State::Ready(renderer) => renderer.draw(scene),
+            State::Deferred(_) | State::Released(_) => WgpuDrawOutcome::Lost,
+        }
     }
 
     pub fn shows(&self, scene: &Scene) -> bool {
@@ -397,6 +399,14 @@ impl WindowRenderer {
             .ready_mut()
             .ok_or_else(|| anyhow::anyhow!("render_to_image unavailable without a GPU surface"))?;
         renderer.render_to_image(scene, background)
+    }
+
+    /// Frees transient GPU and CPU buffers while keeping the surface configured and showing its
+    /// last presented frame.
+    pub fn release_idle_buffers(&mut self) {
+        if let Some(renderer) = self.ready_mut() {
+            renderer.release_idle_buffers();
+        }
     }
 
     pub fn unconfigure_surface(&mut self) {

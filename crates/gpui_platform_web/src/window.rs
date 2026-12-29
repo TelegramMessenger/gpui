@@ -13,7 +13,7 @@ use gpui::{
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowControls,
     WindowInsets, WindowParams, WindowVisibility, px,
 };
-use gpui_renderer_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use gpui_renderer_wgpu::{WgpuContext, WgpuDrawOutcome, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
 
 pub(crate) struct WebWindowMutableState {
@@ -946,16 +946,21 @@ impl PlatformWindow for WebWindow {
         }
 
         let mut state = self.inner.state.borrow_mut();
-        let presented = state.renderer.draw(scene);
+        let outcome = state.renderer.draw(scene);
         if state.renderer.needs_redraw() {
             self.inner.redraw_requested.set(true);
         }
         // A lost browser context does not come back, so there is nothing to retry.
-        if presented || state.renderer.device_lost() {
-            gpui::DrawOutcome::Presented
-        } else {
-            // The surface refused the frame, so the next refresh has to present it again.
-            gpui::DrawOutcome::Deferred
+        match outcome {
+            WgpuDrawOutcome::Presented | WgpuDrawOutcome::Lost => gpui::DrawOutcome::Presented,
+            WgpuDrawOutcome::Occluded | WgpuDrawOutcome::Retryable => {
+                if state.renderer.device_lost() {
+                    gpui::DrawOutcome::Presented
+                } else {
+                    // The surface refused the frame, so the next refresh has to present it again.
+                    gpui::DrawOutcome::Deferred
+                }
+            }
         }
     }
 

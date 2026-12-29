@@ -345,10 +345,8 @@ impl Effects {
             has_effects && used
         });
         self.page = 0;
-        let images_count = self.images.len();
         let mut evicted = self.pool.begin_frame(IDLE_FRAMES);
-        self.images
-            .retain(|_, image| image.owner.strong_count() > 0);
+        let evicted_images = self.evict_dropped_images();
         self.pipelines.lock().release_programs();
         if !has_effects {
             evicted |= self.pool.trim_unprotected();
@@ -358,9 +356,16 @@ impl Effects {
         } else if self.snapshot.take().is_some() {
             self.clear_views();
         }
-        if !has_effects || evicted || images_count != self.images.len() {
+        if !has_effects || evicted || evicted_images {
             self.clear_views();
         }
+    }
+
+    fn evict_dropped_images(&mut self) -> bool {
+        let images_count = self.images.len();
+        self.images
+            .retain(|_, image| image.owner.strong_count() > 0);
+        images_count != self.images.len()
     }
 
     fn clear_views(&mut self) {
@@ -374,6 +379,11 @@ impl Effects {
         self.pool.run()
     }
 
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn cached_image_count(&self) -> usize {
+        self.images.len()
+    }
+
     /// Drops the temporary textures that the current frame didn't use. Only a frame that draws
     /// everything shows which ones are needed, but an idle window may not draw another one.
     pub(super) fn release_unused(&mut self) {
@@ -382,12 +392,16 @@ impl Effects {
         }
     }
 
-    /// Drops the textures that are only needed while a frame is drawn.
+    /// Drops the textures that are only needed while a frame is drawn, and any kept images whose
+    /// owners were dropped.
     pub(super) fn release_temporaries(&mut self) {
         self.clear_views();
         self.uploads.clear();
+        self.uploads.shrink_to_fit();
         self.pool.clear();
         self.snapshot = None;
+        self.evict_dropped_images();
+        self.pipelines.lock().release_programs();
     }
 
     /// Forgets the images, whose steps may sit in an encoder that was never submitted.

@@ -112,7 +112,7 @@ fn config(width: i32, transparent: bool) -> WgpuSurfaceConfig {
 
 /// Returns whether one of several frames was presented.
 fn draw(renderer: &mut WgpuRenderer) -> bool {
-    let presented = [(); 5].map(|()| renderer.draw(&Scene::default()));
+    let presented = [(); 5].map(|()| renderer.draw(&Scene::default()).is_presented());
     presented.contains(&true)
 }
 
@@ -243,7 +243,7 @@ fn isolated_display_draws_again_after_a_lost_surface() {
         if renderer.device_lost() {
             renderer.recover(&replacement).unwrap();
         }
-        presented = renderer.draw(&Scene::default());
+        presented = renderer.draw(&Scene::default()).is_presented();
     }
     assert!(presented);
 }

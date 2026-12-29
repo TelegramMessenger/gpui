@@ -35,8 +35,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 use super::cpu_surface::WaylandCpuSurface;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
-    Globals, ImeInput, Output, PendingActivation, Renderer, RendererContext, TitlebarDoubleClick,
-    WaylandClientStatePtr, get_window, usable_extent, usable_scale, usable_whole_scale,
+    Globals, ImeInput, Output, PendingActivation, RenderOutcome, Renderer, RendererContext,
+    TitlebarDoubleClick, WaylandClientStatePtr, get_window, usable_extent, usable_scale,
+    usable_whole_scale,
     window::{WindowEvents, WindowState},
 };
 use gpui::{
@@ -1106,20 +1107,30 @@ enum PresentationState {
     Presented,
     RetryBeforeFirstPresent,
     RetryAfterPresent,
+    /// The surface reported `Occluded`; wait for the compositor's frame callback or a configure
+    /// event rather than arming a 16 ms retry timer.
+    Occluded,
 }
 
 impl PresentationState {
     fn requires_presentation(self) -> bool {
-        matches!(
-            self,
-            Self::RetryBeforeFirstPresent | Self::RetryAfterPresent
-        )
+        match self {
+            Self::Unpresented | Self::Presented => false,
+            Self::RetryBeforeFirstPresent | Self::RetryAfterPresent | Self::Occluded => true,
+        }
     }
 
     fn failed(self) -> Self {
         match self {
             Self::Unpresented | Self::RetryBeforeFirstPresent => Self::RetryBeforeFirstPresent,
-            Self::Presented | Self::RetryAfterPresent => Self::RetryAfterPresent,
+            Self::Presented | Self::RetryAfterPresent | Self::Occluded => Self::RetryAfterPresent,
+        }
+    }
+
+    fn allows_suspend(self) -> bool {
+        match self {
+            Self::Presented | Self::RetryAfterPresent | Self::Occluded => true,
+            Self::Unpresented | Self::RetryBeforeFirstPresent => false,
         }
     }
 }
@@ -1552,31 +1563,35 @@ impl WaylandWindowStatePtr {
         if frame_loop == FrameLoop::AwaitingCallback || frame_loop == FrameLoop::Suspended {
             return;
         }
-        if !state.common.visibility.is_visible()
-            && state.presentation == PresentationState::Presented
-        {
+        if !state.common.visibility.is_visible() && state.presentation.allows_suspend() {
             self.frame_loop.set(FrameLoop::Suspended);
             return;
         }
 
-        if state.presentation.requires_presentation() {
-            // Before the first present, or when throttling skipped draw, a
-            // callback may never arrive. Otherwise let the compositor pace
-            // retries so an occluded window does not keep polling.
-            if frame_loop == FrameLoop::PresentationFailed
-                && state.presentation == PresentationState::RetryAfterPresent
-            {
+        match state.presentation {
+            PresentationState::Occluded => {
+                // Let the compositor pace occluded retries with a frame callback instead of
+                // polling on a 16 ms timer.
                 state.request_frame_callback();
                 self.frame_loop.set(FrameLoop::AwaitingCallback);
                 return;
             }
-
-            self.frame_loop.set(FrameLoop::RetryScheduled);
-            let surface_id = state.surface.id();
-            let client = state.client.clone();
-            drop(state);
-            client.schedule_frame_retry(&surface_id);
-            return;
+            PresentationState::RetryAfterPresent if frame_loop == FrameLoop::PresentationFailed => {
+                // Let the compositor pace retries after an initial present so an occluded window
+                // does not keep polling.
+                state.request_frame_callback();
+                self.frame_loop.set(FrameLoop::AwaitingCallback);
+                return;
+            }
+            PresentationState::RetryBeforeFirstPresent | PresentationState::RetryAfterPresent => {
+                self.frame_loop.set(FrameLoop::RetryScheduled);
+                let surface_id = state.surface.id();
+                let client = state.client.clone();
+                drop(state);
+                client.schedule_frame_retry(&surface_id);
+                return;
+            }
+            PresentationState::Unpresented | PresentationState::Presented => {}
         }
 
         if frame_loop == FrameLoop::RescheduleRequested || state.common.redraw_requested {
@@ -1698,6 +1713,9 @@ impl WaylandWindowStatePtr {
     }
 
     fn keep_buffers_while(&self, visibility: WindowVisibility, state: &mut WaylandWindowState) {
+        if !visibility.is_visible() {
+            state.common.idle_buffer_release.cancel();
+        }
         let window = self.clone();
         let release = async move {
             let mut state = window.state.borrow_mut();
@@ -1709,6 +1727,22 @@ impl WaylandWindowStatePtr {
         };
         let buffers = &mut state.common.buffer_release;
         buffers.keep_while(visibility.is_visible(), &state.globals.executor, release);
+    }
+
+    fn schedule_idle_buffer_release(&self, state: &mut WaylandWindowState) {
+        let weak_state = Rc::downgrade(&self.state);
+        let release = async move {
+            if let Some(state) = weak_state.upgrade() {
+                let mut state = state.borrow_mut();
+                if state.common.visibility.is_visible() {
+                    state.common.release_idle_buffers();
+                }
+            }
+        };
+        state
+            .common
+            .idle_buffer_release
+            .note_presented(&state.globals.executor, release);
     }
 
     /// Draws the first frame of a window that was opened with `show: false`.
@@ -1870,9 +1904,7 @@ impl WaylandWindowStatePtr {
             if visibility_changed {
                 self.keep_buffers_while(configure.visibility, &mut state);
             }
-            if !configure.visibility.is_visible()
-                && state.presentation == PresentationState::Presented
-            {
+            if !configure.visibility.is_visible() && state.presentation.allows_suspend() {
                 match self.frame_loop.get() {
                     FrameLoop::Unconfigured
                     | FrameLoop::UnconfiguredHidden
@@ -1915,9 +1947,7 @@ impl WaylandWindowStatePtr {
         if from_frame {
             state.common.redraw_requested = true;
             update_window(state);
-        } else if !state.common.visibility.is_visible()
-            && state.presentation == PresentationState::Presented
-        {
+        } else if !state.common.visibility.is_visible() && state.presentation.allows_suspend() {
             if looks_different {
                 state.common.redraw_requested = true;
             }
@@ -1945,9 +1975,15 @@ impl WaylandWindowStatePtr {
             {
                 self.frame_loop.set(FrameLoop::Parked);
             }
+            let wake_gpu_recovery =
+                state.common.visibility.is_visible() && state.common.needs_gpu_recovery();
+            if wake_gpu_recovery {
+                state.client.reset_gpu_recovery();
+            }
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
             // A compositor also configures a window for what it doesn't draw, such as the focus.
             let shown_already = !looks_different
+                && !wake_gpu_recovery
                 && !state.common.redraw_requested
                 && !state.resize_throttle
                 && state.unanswered_resizes.is_empty()
@@ -1958,6 +1994,8 @@ impl WaylandWindowStatePtr {
             } else if shown_already {
                 // The acknowledgement takes effect with the next commit.
                 self.state.borrow().surface.commit();
+            } else if wake_gpu_recovery {
+                self.wake_gpu_recovery();
             } else {
                 self.request_redraw();
             }
@@ -2868,9 +2906,7 @@ impl PlatformWindow for WaylandWindow {
             return self.draw(scene);
         }
 
-        if !state.common.visibility.is_visible()
-            && state.presentation == PresentationState::Presented
-        {
+        if !state.common.visibility.is_visible() && state.presentation.allows_suspend() {
             self.0.frame_loop.set(FrameLoop::Suspended);
             return gpui::DrawOutcome::Unchanged;
         }
@@ -2905,11 +2941,12 @@ impl PlatformWindow for WaylandWindow {
                 crate::linux::gpu_recovery::GpuRecovery::log_attempt_error(&error);
                 state.common.redraw_requested = false;
                 state.client.schedule_gpu_recovery();
-                return gpui::DrawOutcome::Presented;
+                return gpui::DrawOutcome::Deferred;
             }
 
+            state.client.reset_gpu_recovery();
             state.common.redraw_requested = true;
-            return gpui::DrawOutcome::Presented;
+            return gpui::DrawOutcome::Deferred;
         }
 
         // Surface state changed during this GPUI tick is included in this presentation.
@@ -2923,40 +2960,48 @@ impl PlatformWindow for WaylandWindow {
         }
         // Presenting commits the buffer together with the part of it that the frame covers. Without
         // a new buffer, the old one keeps its part: one outside of the buffer is a protocol error.
-        let presented = if renderer.restore_surface(&raw_window) {
+        let outcome = if renderer.restore_surface(&raw_window) {
             let shown_crop = state.crop;
             let crop = renderer.frame_crop();
             set_crop(state.viewport.as_ref(), &mut state.crop, crop);
-            let presented = renderer.draw(scene);
-            if !presented {
+            let outcome = renderer.draw(scene);
+            if !outcome.is_presented() {
                 set_crop(state.viewport.as_ref(), &mut state.crop, shown_crop);
             }
-            presented
+            outcome
+        } else if state.common.visibility.is_visible() {
+            RenderOutcome::Retryable
         } else {
-            false
+            RenderOutcome::Occluded
         };
-        let is_cpu = renderer.cpu_surface().is_some();
         if renderer.needs_redraw() {
             state.common.redraw_requested = true;
         }
-        if presented {
-            state.presentation = PresentationState::Presented;
-            self.0
-                .frame_loop
-                .set(if state.common.visibility.is_visible() {
-                    FrameLoop::AwaitingCallback
-                } else {
-                    FrameLoop::Suspended
-                });
-            self.0.keep_buffers_while(state.common.visibility, state);
-            gpui::DrawOutcome::Presented
-        } else {
-            state.presentation = state.presentation.failed();
-            self.0.frame_loop.set(FrameLoop::PresentationFailed);
-            if is_cpu {
-                gpui::DrawOutcome::Deferred
-            } else {
+        match outcome {
+            RenderOutcome::Presented => {
+                state.presentation = PresentationState::Presented;
+                self.0
+                    .frame_loop
+                    .set(if state.common.visibility.is_visible() {
+                        FrameLoop::AwaitingCallback
+                    } else {
+                        FrameLoop::Suspended
+                    });
+                self.0.keep_buffers_while(state.common.visibility, state);
+                if state.common.visibility.is_visible() {
+                    self.0.schedule_idle_buffer_release(state);
+                }
                 gpui::DrawOutcome::Presented
+            }
+            RenderOutcome::Occluded => {
+                state.presentation = PresentationState::Occluded;
+                self.0.frame_loop.set(FrameLoop::PresentationFailed);
+                gpui::DrawOutcome::Deferred
+            }
+            RenderOutcome::Retryable | RenderOutcome::Lost => {
+                state.presentation = state.presentation.failed();
+                self.0.frame_loop.set(FrameLoop::PresentationFailed);
+                gpui::DrawOutcome::Deferred
             }
         }
     }
@@ -3817,14 +3862,28 @@ mod presentation_state_tests {
             PresentationState::RetryAfterPresent.failed(),
             PresentationState::RetryAfterPresent
         );
+        assert_eq!(
+            PresentationState::Occluded.failed(),
+            PresentationState::RetryAfterPresent
+        );
     }
 
     #[test]
-    fn only_retry_states_require_presentation() {
+    fn only_retry_and_occluded_states_require_presentation() {
         assert!(!PresentationState::Unpresented.requires_presentation());
         assert!(!PresentationState::Presented.requires_presentation());
         assert!(PresentationState::RetryBeforeFirstPresent.requires_presentation());
         assert!(PresentationState::RetryAfterPresent.requires_presentation());
+        assert!(PresentationState::Occluded.requires_presentation());
+    }
+
+    #[test]
+    fn allows_suspend_for_presented_retry_after_present_and_occluded() {
+        assert!(!PresentationState::Unpresented.allows_suspend());
+        assert!(!PresentationState::RetryBeforeFirstPresent.allows_suspend());
+        assert!(PresentationState::Presented.allows_suspend());
+        assert!(PresentationState::RetryAfterPresent.allows_suspend());
+        assert!(PresentationState::Occluded.allows_suspend());
     }
 }
 

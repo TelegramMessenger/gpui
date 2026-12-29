@@ -193,6 +193,14 @@ impl TestClient {
         self.state().globals.clone()
     }
 
+    pub(in crate::linux::wayland) fn exhaust_gpu_recovery(&self) {
+        self.state().gpu_recovery.exhaust_for_test();
+    }
+
+    pub(in crate::linux::wayland) fn is_gpu_recovery_pending(&self) -> bool {
+        self.state().gpu_recovery.is_pending_for_test()
+    }
+
     pub(super) fn state(&self) -> Ref<'_, WaylandClientState> {
         self.wayland.0.borrow()
     }

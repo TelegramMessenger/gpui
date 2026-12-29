@@ -123,6 +123,27 @@ pub struct WgpuSurfaceConfig {
     pub preferred_present_mode: Option<wgpu::PresentMode>,
 }
 
+/// The outcome of [`WgpuRenderer::draw`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WgpuDrawOutcome {
+    /// The frame was rendered and presented to the surface.
+    Presented,
+    /// The surface is occluded or unconfigured; callers should wait for visibility, exposure, or
+    /// reconfigure events rather than retrying on a timer.
+    Occluded,
+    /// Presentation did not complete because of a transient condition (`Timeout`, `Outdated`, or a
+    /// recoverable frame error) and may succeed if retried.
+    Retryable,
+    /// The device or surface was lost and requires recovery before drawing can resume.
+    Lost,
+}
+
+impl WgpuDrawOutcome {
+    pub fn is_presented(self) -> bool {
+        matches!(self, Self::Presented)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PipelineMask(u16);
 
@@ -1858,7 +1879,7 @@ impl SurfaceRenderer {
         gpui::bgra_image_from_readback(pixels.width, pixels.height, pixels.bytes, opaque)
     }
 
-    pub fn draw(&mut self, scene: &Scene) -> bool {
+    pub fn draw(&mut self, scene: &Scene) -> WgpuDrawOutcome {
         let crop = self.frame_crop();
         let mut shown = self.shown.take().unwrap_or_default();
         #[cfg(target_family = "wasm")]
@@ -1869,7 +1890,7 @@ impl SurfaceRenderer {
                 );
                 self.unconfigure_surface();
             }
-            return false;
+            return WgpuDrawOutcome::Lost;
         }
 
         self.drop_spare_texture_space();
@@ -1878,8 +1899,10 @@ impl SurfaceRenderer {
         // Android background/rotation transitions).  Attempting to acquire
         // a texture from an unconfigured surface can block indefinitely on
         // some drivers (Adreno).
-        let RendererState::Ready { surface, core } = &mut self.state else {
-            return false;
+        let (surface, core) = match &mut self.state {
+            RendererState::Ready { surface, core } => (surface, core),
+            RendererState::Unconfigured { .. } => return WgpuDrawOutcome::Occluded,
+            RendererState::Released => return WgpuDrawOutcome::Lost,
         };
         surface.prepare_frame(&core.resources.device, &self.surface_config);
 
@@ -1904,7 +1927,7 @@ impl SurfaceRenderer {
                 self.atlas.clear();
                 self.needs_redraw = true;
                 self.failed_frame_count = 0;
-                return false;
+                return WgpuDrawOutcome::Retryable;
             }
         } else {
             self.failed_frame_count = 0;
@@ -1927,21 +1950,24 @@ impl SurfaceRenderer {
         if matches!(texture, wgpu::CurrentSurfaceTexture::Lost) {
             log::warn!("The surface of the window was lost");
             self.surface_lost = true;
-            return false;
+            return WgpuDrawOutcome::Lost;
         }
         let frame = match texture {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 surface.configure(&core.resources.device, &self.surface_config);
-                return false;
+                return WgpuDrawOutcome::Retryable;
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return false;
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                return WgpuDrawOutcome::Retryable;
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                return WgpuDrawOutcome::Occluded;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 self.last_surface_error = Some("Surface texture validation error".to_string());
-                return false;
+                return WgpuDrawOutcome::Retryable;
             }
         };
         drop(acquiring);
@@ -1976,7 +2002,7 @@ impl SurfaceRenderer {
             Ok(changed) => changed,
             Err(error) => {
                 log::error!("{error:#}");
-                return false;
+                return WgpuDrawOutcome::Retryable;
             }
         };
 
@@ -2000,7 +2026,7 @@ impl SurfaceRenderer {
         if shown.record(scene) {
             self.shown = Some(shown);
         }
-        true
+        WgpuDrawOutcome::Presented
     }
 }
 
@@ -3698,23 +3724,47 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    fn release_surface_attachments(&mut self) {
+    fn shrink_instance_data_to_min(&mut self) {
+        let min_capacity = self.instance_retention.min_capacity;
+        let target_capacity = if self.uses_texture_instance_data {
+            let max_dim = self.resources.device.limits().max_texture_dimension_2d;
+            Self::instance_texture_dimensions(min_capacity, max_dim).2
+        } else {
+            min_capacity
+        };
+        if self.instance_data_capacity > target_capacity {
+            self.instance_retention.reset();
+            self.reallocate_instance_data(min_capacity);
+        }
+    }
+
+    fn release_transient_attachments(&mut self) {
         self.depth_texture = None;
+        self.depth_zero = false;
         self.kept_frame = None;
         self.group_targets.release_unused(&self.resources.device);
         self.path_scratch.release();
         self.instance_scratch.release();
         self.effects.release_temporaries();
+        self.atlas.release_staging_buffers();
         gpui::PlatformAtlas::release_spare_textures(&*self.atlas);
+    }
+
+    fn release_surface_attachments(&mut self) {
+        self.release_transient_attachments();
+        self.shrink_instance_data_to_min();
+        let _ = self.resources.device.poll(wgpu::PollType::Poll);
     }
 
     /// Drops the textures and buffers that frames share, after a GPU error. When one can't be
     /// allocated, wgpu still returns an object of the requested size, and every frame that uses
     /// it fails.
     fn discard_allocations(&mut self) {
-        self.release_surface_attachments();
+        self.release_transient_attachments();
         self.effects.discard_images();
+        self.instance_retention.reset();
         self.reallocate_instance_data(self.instance_retention.min_capacity);
+        let _ = self.resources.device.poll(wgpu::PollType::Poll);
     }
 
     /// Drops the images and buffers that frames reuse, so that the next one uploads them again.
@@ -3730,6 +3780,14 @@ impl WgpuRendererCore {
     expect(unreachable_pub, reason = "`WindowRenderer` wraps it")
 )]
 impl SurfaceRenderer {
+    /// Frees transient GPU and CPU buffers while keeping the surface configured and showing its
+    /// last presented frame.
+    pub fn release_idle_buffers(&mut self) {
+        if let Some(core) = self.core_mut() {
+            core.release_surface_attachments();
+        }
+    }
+
     /// Mark the surface as unconfigured so rendering is skipped until a new
     /// surface is provided via [`replace_surface`](Self::replace_surface).
     ///
@@ -8012,6 +8070,129 @@ fn fs_main() -> @location(0) vec4<f32> {
         let recovered = renderer.render_scene_to_image(&scene, device_size(64, 48))?;
         assert_eq!(recovered.size(), device_size(64, 48));
         assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 2);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn release_surface_attachments_shrinks_instance_buffer_staging_and_evicts_dropped_effect_images()
+    -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let min_capacity = renderer.core.instance_retention.min_capacity;
+
+        // Grow instance_data_buffer well past min_capacity with many quads.
+        let mut big_scene = Scene::default();
+        for index in 0..2_000 {
+            let x = (index % 64) as f32;
+            let y = (index / 64) as f32;
+            big_scene.insert_primitive(Quad {
+                bounds: gpui::Bounds {
+                    origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+                    size: gpui::size(ScaledPixels(1.0), ScaledPixels(1.0)),
+                },
+                content_mask: ContentMask {
+                    bounds: gpui::Bounds {
+                        origin: gpui::point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                        size: gpui::size(ScaledPixels(64.0), ScaledPixels(64.0)),
+                    },
+                },
+                background: gpui::red().into(),
+                ..Quad::default()
+            });
+        }
+        big_scene.finish();
+        renderer.render_scene(&big_scene, device_size(64, 64))?;
+        assert!(renderer.instance_data_capacity() > min_capacity);
+
+        // Stage a small image into the atlas so CPU staging buffers are non-empty.
+        let small_key = gpui::AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(992),
+            frame_index: 0,
+        });
+        let small_bytes = vec![0x55u8; 32 * 32 * 4];
+        gpui::PlatformAtlas::get_or_insert_with(
+            &*renderer.sprite_atlas().clone(),
+            small_key,
+            &mut || {
+                Ok(Some((
+                    device_size(32, 32),
+                    std::borrow::Cow::Borrowed(&small_bytes),
+                )))
+            },
+        )?;
+        assert!(renderer.core.atlas.staging_buffer_bytes() > 0);
+
+        // Cache two effect images: drop one owner and keep the other alive.
+        let live_image = Rc::new(gpui::EffectImage {
+            texture: gpui::EffectTexture {
+                size: [4, 4],
+                format: gpui::EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            },
+            contents: gpui::EffectContents::Pixels(vec![0xffu8; 4 * 4 * 4]),
+        });
+        let dropped_image = Rc::new(gpui::EffectImage {
+            texture: gpui::EffectTexture {
+                size: [4, 4],
+                format: gpui::EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            },
+            contents: gpui::EffectContents::Pixels(vec![0x88u8; 4 * 4 * 4]),
+        });
+        let effects_supported = renderer
+            .core
+            .effects
+            .supports(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT);
+        if effects_supported {
+            let mut effect_scene = Scene::default();
+            let mask = ContentMask {
+                bounds: gpui::Bounds {
+                    origin: gpui::point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                    size: gpui::size(ScaledPixels(64.0), ScaledPixels(64.0)),
+                },
+            };
+            effect_scene.insert_primitive(gpui::PaintCustom::backdrop_effect(
+                Rc::new(gpui::test_effects::image_over(
+                    live_image.clone(),
+                    [0.0, 0.0, 16.0, 16.0],
+                    [64, 64],
+                )),
+                mask,
+            ));
+            effect_scene.insert_primitive(gpui::PaintCustom::backdrop_effect(
+                Rc::new(gpui::test_effects::image_over(
+                    dropped_image.clone(),
+                    [16.0, 0.0, 16.0, 16.0],
+                    [64, 64],
+                )),
+                mask,
+            ));
+            effect_scene.finish();
+            renderer.render_scene(&effect_scene, device_size(64, 64))?;
+            assert_eq!(renderer.core.effects.cached_image_count(), 2);
+            drop(effect_scene);
+            drop(dropped_image);
+        }
+
+        let reallocs_before = renderer.instance_data_reallocation_count();
+        renderer.release_surface_attachments();
+        assert_eq!(renderer.instance_data_capacity(), min_capacity);
+        assert_eq!(
+            renderer.instance_data_reallocation_count(),
+            reallocs_before + 1
+        );
+        assert_eq!(renderer.core.atlas.staging_buffer_bytes(), 0);
+        if effects_supported {
+            assert_eq!(renderer.core.effects.cached_image_count(), 1);
+            assert!(Rc::strong_count(&live_image) == 1);
+        }
+
+        // Calling release_surface_attachments a second time must not reallocate again.
+        renderer.release_surface_attachments();
+        assert_eq!(
+            renderer.instance_data_reallocation_count(),
+            reallocs_before + 1
+        );
         Ok(())
     }
 

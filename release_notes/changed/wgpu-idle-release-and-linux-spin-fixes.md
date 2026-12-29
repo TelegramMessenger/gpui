@@ -1,0 +1,1 @@
+gpui_renderer_wgpu, gpui_platform_linux: Release oversized instance buffers, atlas staging buffers, and dropped effect images when hidden or idle, stop occluded X11/Wayland retry spinning with explicit `WgpuDrawOutcome` handling, and cap Linux GPU recovery retries with exponential backoff.

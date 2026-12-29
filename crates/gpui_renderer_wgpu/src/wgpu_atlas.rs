@@ -184,6 +184,19 @@ impl WgpuAtlas {
         textures.frame += 1;
     }
 
+    /// Flushes any staged tile writes and releases the CPU staging buffers used to batch uploads.
+    pub fn release_staging_buffers(&self) {
+        let textures = &mut self.state.borrow_mut().backend;
+        if textures.device_lost() {
+            textures.image_strip.clear();
+        } else {
+            textures.flush_strips();
+        }
+        textures.shelf_strips.clear();
+        textures.image_strip.release();
+        textures.shelf_strips.release();
+    }
+
     /// Takes the tiles that were written or cleared since the last frame.
     pub(crate) fn take_changes(&self) -> AtlasChanges {
         std::mem::take(&mut self.state.borrow_mut().backend.changes)
@@ -192,6 +205,12 @@ impl WgpuAtlas {
     #[cfg(test)]
     pub(crate) fn spare_texture_count(&self) -> usize {
         self.state.borrow().backend.spare_textures.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn staging_buffer_bytes(&self) -> usize {
+        let backend = &self.state.borrow().backend;
+        backend.image_strip.capacity_bytes() + backend.shelf_strips.bytes.capacity()
     }
 
     /// Whether the next frame is needed even if its scene is the same: a tile was written, or
@@ -993,6 +1012,12 @@ impl ImageUploadStrip {
         self.frame_peak_bytes = 0;
         self.retention.reset();
     }
+
+    fn release(&mut self) {
+        debug_assert!(self.region.is_none() && self.pixels.is_empty());
+        self.pixels = Vec::new();
+        self.reset_retention();
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1371,6 +1396,12 @@ impl ShelfUploadStaging {
     fn reset_retention(&mut self) {
         self.frame_peak_bytes = 0;
         self.retention.reset();
+    }
+
+    fn release(&mut self) {
+        debug_assert!(!self.has_active_slots() && self.used_len == 0);
+        self.bytes = Vec::new();
+        self.reset_retention();
     }
 }
 
@@ -3651,6 +3682,86 @@ mod tests {
                 .chunks_exact(4)
                 .all(|pixel| pixel == [0x30, 0x20, 0x10, 0xFF])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn release_staging_buffers_flushes_pending_writes_and_frees_cpu_capacity_immediately()
+    -> Result<()> {
+        let context = WgpuContext::new_headless()?.0;
+        let atlas = WgpuAtlas::from_context(&context);
+
+        let image_size = Size {
+            width: DevicePixels(40),
+            height: DevicePixels(40),
+        };
+        let image_bytes = [0x11u8, 0x22, 0x33, 0xFF].repeat(40 * 40);
+        let image_tile = atlas.state.borrow_mut().backend.insert(
+            AtlasTextureKind::Polychrome,
+            true,
+            image_size,
+            &image_bytes,
+        )?;
+
+        let glyph_size = Size {
+            width: DevicePixels(12),
+            height: DevicePixels(16),
+        };
+        let glyph_bytes = vec![0xABu8; 12 * 16];
+        let glyph_tile = atlas.state.borrow_mut().backend.insert(
+            AtlasTextureKind::Monochrome,
+            false,
+            glyph_size,
+            &glyph_bytes,
+        )?;
+
+        assert!(atlas.staging_buffer_bytes() > 0);
+
+        atlas.release_staging_buffers();
+        assert_eq!(atlas.staging_buffer_bytes(), 0);
+        {
+            let backend = &atlas.state.borrow().backend;
+            assert!(backend.image_strip.region.is_none());
+            assert!(!backend.shelf_strips.has_active_slots());
+            assert_eq!(backend.shelf_strips.used_len, 0);
+        }
+
+        // Flushed writes must survive releasing the CPU staging vectors.
+        context.queue.submit([]);
+        let (image_tex_width, image_full) = {
+            let state = atlas.state.borrow();
+            let texture = &state
+                .backend
+                .storage
+                .get(image_tile.texture_id)
+                .context("image page exists")?
+                .texture;
+            readback_full_texture(&context.device, &context.queue, texture, 4)?
+        };
+        let image_actual = extract_region_bytes(&image_full, image_tex_width, 4, image_tile.bounds);
+        let expected_pixel = if context.color_texture_format() == wgpu::TextureFormat::Rgba8Unorm {
+            [0x33, 0x22, 0x11, 0xFF]
+        } else {
+            [0x11, 0x22, 0x33, 0xFF]
+        };
+        assert!(
+            image_actual
+                .chunks_exact(4)
+                .all(|pixel| pixel == expected_pixel)
+        );
+
+        let (glyph_tex_width, glyph_full) = {
+            let state = atlas.state.borrow();
+            let texture = &state
+                .backend
+                .storage
+                .get(glyph_tile.texture_id)
+                .context("glyph page exists")?
+                .texture;
+            readback_full_texture(&context.device, &context.queue, texture, 1)?
+        };
+        let glyph_actual = extract_region_bytes(&glyph_full, glyph_tex_width, 1, glyph_tile.bounds);
+        assert!(glyph_actual.iter().all(|&byte| byte == 0xAB));
         Ok(())
     }
 }

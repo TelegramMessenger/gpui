@@ -465,6 +465,12 @@ impl X11ClientStatePtr {
         }
     }
 
+    pub(super) fn reset_gpu_recovery(&self) {
+        if let Some(client) = self.0.upgrade() {
+            client.borrow().gpu_recovery.reset();
+        }
+    }
+
     fn arm_gpu_recovery(&self, state: &X11ClientState) {
         state.gpu_recovery.schedule(
             &state.loop_handle,
@@ -1257,6 +1263,7 @@ impl X11Client {
                     (window_ref.window.clone(), is_visible)
                 };
                 if is_visible {
+                    window.reset_present_retry();
                     window.refresh(RequestFrameOptions {
                         bypass_inactive_throttling: false,
                         require_presentation: true,
@@ -2279,6 +2286,7 @@ impl X11Client {
                     .set_bounds(bounds, is_synthetic)
                     .context("X11: Failed to set window bounds")
                     .log_err();
+                window.resume_after_visibility_event();
                 self.report_pointer(&window);
                 self.0
                     .borrow_mut()
@@ -4183,10 +4191,11 @@ impl X11ClientState {
                 refresh_rate: Duration::from_micros(1_000_000 / 60),
             });
         }
-        let is_visible = window_ref
+        let should_run = window_ref
             .visibility(self.current_desktop, self.screen_cover.is_covered())
-            .is_visible();
-        match (is_visible, window_ref.refresh_state.take()) {
+            .is_visible()
+            && !window_ref.is_present_retry_gated();
+        match (should_run, window_ref.refresh_state.take()) {
             (false, refresh_state @ Some(RefreshState::Stopped { .. }))
             | (false, refresh_state @ None)
             | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
@@ -4281,6 +4290,7 @@ impl X11ClientState {
     fn run_refresh_loop(&mut self, x_window: xproto::Window, refresh_rate: Duration) {
         let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
         if let Some(window_ref) = self.windows.get_mut(&x_window) {
+            window_ref.mark_refresh_loop_running();
             window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
                 refresh_rate,
                 event_loop_token,
@@ -4297,6 +4307,7 @@ impl X11ClientState {
         {
             self.loop_handle.remove(event_loop_token);
             window_ref.refresh_state = Some(RefreshState::Stopped { refresh_rate });
+            window_ref.mark_refresh_loop_stopped();
         }
     }
 
@@ -4650,6 +4661,9 @@ fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xp
     drop(state);
     window.set_mapped(is_mapped);
     window.set_visibility(visibility);
+    if visibility.is_visible() {
+        window.resume_after_visibility_event();
+    }
 }
 
 fn pinch_end_phase(flags: xinput::GesturePinchEventFlags) -> gpui::TouchPhase {

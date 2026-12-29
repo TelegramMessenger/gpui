@@ -1,12 +1,12 @@
 use anyhow::{Context as _, anyhow};
 use calloop::{
-    LoopHandle,
+    LoopHandle, RegistrationToken,
     timer::{TimeoutAction, Timer},
 };
 use x11rb::connection::RequestConnection;
 
 use crate::linux::{
-    ImeInput, Renderer, RendererContext, TitlebarDoubleClick, X11ClientStatePtr,
+    ImeInput, RenderOutcome, Renderer, RendererContext, TitlebarDoubleClick, X11ClientStatePtr,
     window::{WindowEvents, WindowState},
 };
 use gpui::{
@@ -42,6 +42,7 @@ use std::{
     num::NonZeroU32,
     ptr::NonNull,
     rc::Rc,
+    time::Duration,
 };
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, cpu_surface::X11CpuSurface};
@@ -567,6 +568,250 @@ pub(crate) struct X11WindowState {
     blur_region: Option<Vec<u32>>,
 }
 
+const PRESENT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(16);
+const PRESENT_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
+const PRESENT_RETRY_MAX_ATTEMPTS: u32 = 8;
+
+#[derive(Default)]
+enum PresentRetry {
+    #[default]
+    Active,
+    /// A backoff timer is armed; suppress refresh-loop ticks until it fires or an external event
+    /// wakes the window.
+    Pending {
+        attempts: u32,
+        token: RegistrationToken,
+    },
+    /// A backoff timer fired or an external visibility/configure event woke a previously failed
+    /// presentation; allow one retry frame with `require_presentation = true`.
+    RetryDue { attempts: u32 },
+    /// Retries are exhausted, the surface is occluded, or GPU recovery owns the wake.
+    WaitingForExternalWake,
+}
+
+/// Coordinates X11's periodic refresh loop with bounded retry backoff so active animations cannot
+/// spin full redraws while presentation is waiting on a backoff timer or external wake.
+struct X11FrameLoop {
+    next_frame: Cell<NextFrame>,
+    present_retry: RefCell<PresentRetry>,
+}
+
+impl X11FrameLoop {
+    fn new() -> Self {
+        Self {
+            next_frame: Cell::new(NextFrame::Unscheduled),
+            present_retry: RefCell::new(PresentRetry::Active),
+        }
+    }
+
+    fn delay_for_attempt(attempt: u32) -> Option<Duration> {
+        if attempt >= PRESENT_RETRY_MAX_ATTEMPTS {
+            return None;
+        }
+        let multiplier = 1u32.checked_shl(attempt.min(31)).unwrap_or(u32::MAX);
+        Some(
+            PRESENT_RETRY_INITIAL_DELAY
+                .saturating_mul(multiplier)
+                .min(PRESENT_RETRY_MAX_DELAY),
+        )
+    }
+
+    fn is_gated(&self) -> bool {
+        match *self.present_retry.borrow() {
+            PresentRetry::Active | PresentRetry::RetryDue { .. } => false,
+            PresentRetry::Pending { .. } | PresentRetry::WaitingForExternalWake => true,
+        }
+    }
+
+    fn schedule_frame(&self, restart_loop: impl FnOnce()) -> bool {
+        if self.is_gated() {
+            return false;
+        }
+        if self.next_frame.replace(NextFrame::Scheduled) == NextFrame::LoopStopped {
+            restart_loop();
+        }
+        true
+    }
+
+    fn take_scheduled_frame(&self) -> bool {
+        if self.is_gated() {
+            self.next_frame.set(NextFrame::LoopStopped);
+            return false;
+        }
+        let is_scheduled = self.next_frame.get() == NextFrame::Scheduled;
+        self.next_frame.set(if is_scheduled {
+            NextFrame::Unscheduled
+        } else {
+            NextFrame::LoopStopped
+        });
+        is_scheduled
+    }
+
+    fn mark_loop_stopped(&self) {
+        self.next_frame.set(NextFrame::LoopStopped);
+    }
+
+    fn mark_loop_running(&self) {
+        if self.next_frame.get() == NextFrame::LoopStopped {
+            self.next_frame.set(NextFrame::Unscheduled);
+        }
+    }
+
+    fn refresh(
+        &self,
+        mut options: RequestFrameOptions,
+        is_visible: impl FnOnce() -> bool,
+        mark_redraw_requested: impl FnOnce(),
+        take_redraw_requested: impl FnOnce() -> bool,
+        callbacks: &gpui::WindowCallbacks,
+    ) -> bool {
+        if !is_visible() {
+            mark_redraw_requested();
+            return false;
+        }
+        match *self.present_retry.borrow() {
+            PresentRetry::Active => {}
+            PresentRetry::RetryDue { .. } => {
+                options.require_presentation = true;
+            }
+            PresentRetry::Pending { .. } | PresentRetry::WaitingForExternalWake => {
+                return false;
+            }
+        }
+        callbacks.request_frame.with(|callback| {
+            options.force_render |= take_redraw_requested();
+            callback(options);
+        });
+        true
+    }
+
+    fn schedule_present_retry_with(
+        &self,
+        loop_handle: &LoopHandle<'_, ()>,
+        make_timer: impl FnOnce(Duration) -> Timer,
+        mut on_fire: impl FnMut() + 'static,
+    ) -> Option<Duration> {
+        let mut retry = self.present_retry.borrow_mut();
+        let attempts = match *retry {
+            PresentRetry::Active => 0,
+            PresentRetry::RetryDue { attempts } => attempts,
+            PresentRetry::Pending { .. } | PresentRetry::WaitingForExternalWake => {
+                return None;
+            }
+        };
+        let Some(delay) = Self::delay_for_attempt(attempts) else {
+            *retry = PresentRetry::WaitingForExternalWake;
+            return None;
+        };
+        match loop_handle.insert_source(make_timer(delay), move |_, (), _| {
+            on_fire();
+            TimeoutAction::Drop
+        }) {
+            Ok(token) => {
+                *retry = PresentRetry::Pending {
+                    attempts: attempts + 1,
+                    token,
+                };
+                Some(delay)
+            }
+            Err(error) => {
+                *retry = PresentRetry::WaitingForExternalWake;
+                log::error!("Failed to schedule X11 present retry: {error}");
+                None
+            }
+        }
+    }
+
+    fn on_present_retry_fired(&self, is_visible: bool, restart_loop: impl FnOnce()) -> bool {
+        let should_schedule = {
+            let mut retry = self.present_retry.borrow_mut();
+            match *retry {
+                PresentRetry::Pending { attempts, .. } => {
+                    if is_visible {
+                        *retry = PresentRetry::RetryDue { attempts };
+                        true
+                    } else {
+                        *retry = PresentRetry::WaitingForExternalWake;
+                        false
+                    }
+                }
+                PresentRetry::Active
+                | PresentRetry::RetryDue { .. }
+                | PresentRetry::WaitingForExternalWake => false,
+            }
+        };
+        if should_schedule {
+            self.schedule_frame(restart_loop);
+        }
+        should_schedule
+    }
+
+    fn wait_for_external_wake(&self, loop_handle: &LoopHandle<'_, ()>) {
+        let mut retry = self.present_retry.borrow_mut();
+        if let PresentRetry::Pending { token, .. } =
+            std::mem::replace(&mut *retry, PresentRetry::WaitingForExternalWake)
+        {
+            loop_handle.remove(token);
+        }
+    }
+
+    fn reset(&self, loop_handle: &LoopHandle<'_, ()>) -> bool {
+        let mut retry = self.present_retry.borrow_mut();
+        match std::mem::replace(&mut *retry, PresentRetry::Active) {
+            PresentRetry::Active => false,
+            PresentRetry::Pending { token, .. } => {
+                loop_handle.remove(token);
+                true
+            }
+            PresentRetry::RetryDue { .. } | PresentRetry::WaitingForExternalWake => true,
+        }
+    }
+
+    fn wake_from_visibility_event(&self, loop_handle: &LoopHandle<'_, ()>, visible: bool) -> bool {
+        let mut retry = self.present_retry.borrow_mut();
+        let next = if visible {
+            PresentRetry::RetryDue { attempts: 0 }
+        } else {
+            PresentRetry::Active
+        };
+        match std::mem::replace(&mut *retry, PresentRetry::Active) {
+            PresentRetry::Active => false,
+            PresentRetry::Pending { token, .. } => {
+                loop_handle.remove(token);
+                *retry = next;
+                true
+            }
+            PresentRetry::RetryDue { .. } | PresentRetry::WaitingForExternalWake => {
+                *retry = next;
+                true
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum X11DrawAction {
+    Presented,
+    WaitForVisibilityEvent,
+    RetryWithBackoff,
+    ScheduleGpuRecovery,
+}
+
+fn x11_draw_action(outcome: RenderOutcome, visible: bool) -> X11DrawAction {
+    match outcome {
+        RenderOutcome::Presented => X11DrawAction::Presented,
+        RenderOutcome::Lost => X11DrawAction::ScheduleGpuRecovery,
+        RenderOutcome::Occluded => X11DrawAction::WaitForVisibilityEvent,
+        RenderOutcome::Retryable => {
+            if visible {
+                X11DrawAction::RetryWithBackoff
+            } else {
+                X11DrawAction::WaitForVisibilityEvent
+            }
+        }
+    }
+}
+
 impl X11WindowState {
     pub(super) fn screen_index(&self) -> usize {
         self.x_screen_index
@@ -599,7 +844,7 @@ enum NextFrame {
 pub(crate) struct X11WindowStatePtr {
     pub(super) state: Rc<RefCell<X11WindowState>>,
     events: Rc<WindowEvents>,
-    next_frame: Rc<Cell<NextFrame>>,
+    frame_loop: Rc<X11FrameLoop>,
     client: X11ClientStatePtr,
     loop_handle: LoopHandle<'static, ()>,
     xcb: Rc<XCBConnection>,
@@ -1304,6 +1549,7 @@ impl Drop for X11Window {
 
         // The renderer's GPU objects use the X connection, and a display mode switch closes the
         // connection once no window is left in the client's window map, so both go now.
+        self.0.reset_present_retry();
         state.common.drop_renderer();
         // The window can be dropped during the frame that its window manager waits for.
         state.sync_counter_after_frame.take();
@@ -1431,7 +1677,7 @@ impl X11Window {
                 is_bgr,
             )?)),
             events: Rc::default(),
-            next_frame: Rc::new(Cell::new(NextFrame::Unscheduled)),
+            frame_loop: Rc::new(X11FrameLoop::new()),
             client,
             loop_handle,
             xcb: xcb.clone(),
@@ -1857,6 +2103,7 @@ impl X11WindowStatePtr {
 
     pub(super) fn wake_gpu_recovery(&self) {
         if self.needs_gpu_recovery() {
+            self.reset_present_retry();
             self.request_redraw();
         }
     }
@@ -1965,12 +2212,7 @@ impl X11WindowStatePtr {
         state.blur_region = region;
     }
 
-    /// Refreshes the window at the next tick of its refresh loop, or at once when the loop has
-    /// stopped.
-    fn schedule_frame(&self) {
-        if self.next_frame.replace(NextFrame::Scheduled) != NextFrame::LoopStopped {
-            return;
-        }
+    fn restart_refresh_loop(&self) {
         // The client can be borrowed here, so the event loop restarts the refresh loop.
         let (client, x_window) = (self.client.clone(), self.x_window);
         self.loop_handle
@@ -1984,20 +2226,75 @@ impl X11WindowStatePtr {
             .log_err();
     }
 
+    /// Refreshes the window at the next tick of its refresh loop, or at once when the loop has
+    /// stopped.
+    fn schedule_frame(&self) {
+        self.frame_loop
+            .schedule_frame(|| self.restart_refresh_loop());
+    }
+
     /// Whether a frame was scheduled since the last call. When not, the refresh loop has to stop.
     pub(super) fn take_scheduled_frame(&self) -> bool {
-        let is_scheduled = self.next_frame.get() == NextFrame::Scheduled;
-        self.next_frame.set(if is_scheduled {
-            NextFrame::Unscheduled
-        } else {
-            NextFrame::LoopStopped
-        });
-        is_scheduled
+        self.frame_loop.take_scheduled_frame()
+    }
+
+    pub(super) fn is_present_retry_gated(&self) -> bool {
+        self.frame_loop.is_gated()
+    }
+
+    pub(super) fn mark_refresh_loop_stopped(&self) {
+        self.frame_loop.mark_loop_stopped();
+    }
+
+    pub(super) fn mark_refresh_loop_running(&self) {
+        self.frame_loop.mark_loop_running();
     }
 
     /// Marks a redraw as pending without starting the refresh loop, used when hidden windows are exposed.
     pub(super) fn mark_redraw_requested(&self) {
         self.state.borrow_mut().common.redraw_requested = true;
+    }
+
+    pub(super) fn reset_present_retry(&self) {
+        self.frame_loop.reset(&self.loop_handle);
+    }
+
+    /// Resumes an occluded or retry-exhausted window once X11 reports a visibility, map, or
+    /// configure event while the window is visible.
+    pub(super) fn resume_after_visibility_event(&self) {
+        let (visible, redraw_requested, client_for_recovery) = {
+            let state = self.state.borrow();
+            let visible = state.common.visibility.is_visible();
+            let client_for_recovery =
+                (visible && state.common.needs_gpu_recovery()).then(|| state.client.clone());
+            (visible, state.common.redraw_requested, client_for_recovery)
+        };
+        if let Some(client) = client_for_recovery {
+            self.reset_present_retry();
+            client.reset_gpu_recovery();
+            self.wake_gpu_recovery();
+            return;
+        }
+        let was_waiting = self
+            .frame_loop
+            .wake_from_visibility_event(&self.loop_handle, visible);
+        if visible && (was_waiting || redraw_requested) {
+            self.schedule_frame();
+        }
+    }
+
+    fn schedule_present_retry(&self) {
+        let window = self.clone();
+        self.frame_loop.schedule_present_retry_with(
+            &self.loop_handle,
+            Timer::from_duration,
+            move || {
+                let visible = window.state.borrow().common.visibility.is_visible();
+                window.frame_loop.on_present_retry_fired(visible, || {
+                    window.restart_refresh_loop();
+                });
+            },
+        );
     }
 
     /// Calls `update` if the window is drawn on the processor.
@@ -2013,21 +2310,20 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub(crate) fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
+    pub(crate) fn refresh(&self, request_frame_options: RequestFrameOptions) {
         // An Expose can arrive before the window manager clears _NET_WM_STATE_HIDDEN.
-        if !self.state.borrow().common.visibility.is_visible() {
-            self.request_redraw();
-            return;
+        // Expose events can also present a frame before the refresh timer runs, so every frame
+        // request honors a pending redraw: after device recovery, when the renderer needs one, or
+        // after a setting that changes what text paints.
+        if self.frame_loop.refresh(
+            request_frame_options,
+            || self.state.borrow().common.visibility.is_visible(),
+            || self.mark_redraw_requested(),
+            || std::mem::take(&mut self.state.borrow_mut().common.redraw_requested),
+            &self.callbacks,
+        ) {
+            self.answer_sync_request(&mut self.state.borrow_mut());
         }
-        self.callbacks.request_frame.with(|callback| {
-            // Expose events can present a frame before the refresh timer runs, so every frame
-            // request must honor a pending redraw: after device recovery, when the renderer needs
-            // one, or after a setting that changes what text paints.
-            request_frame_options.force_render |=
-                std::mem::take(&mut self.state.borrow_mut().common.redraw_requested);
-            callback(request_frame_options);
-        });
-        self.answer_sync_request(&mut self.state.borrow_mut());
     }
 
     /// Lets the window manager show the last size it set, and send the next one.
@@ -2302,6 +2598,12 @@ impl X11WindowStatePtr {
     }
 
     fn keep_buffers_while(&self, visibility: WindowVisibility, state: &mut X11WindowState) {
+        if !visibility.is_visible() {
+            state.common.idle_buffer_release.cancel();
+            if self.frame_loop.reset(&self.loop_handle) {
+                state.common.redraw_requested = true;
+            }
+        }
         let window = self.clone();
         let release = async move {
             window.state.borrow_mut().common.release_buffers();
@@ -2315,6 +2617,22 @@ impl X11WindowStatePtr {
         };
         let buffers = &mut state.common.buffer_release;
         buffers.keep_while(visibility.is_visible(), &state.executor, release);
+    }
+
+    fn schedule_idle_buffer_release(&self, state: &mut X11WindowState) {
+        let weak_state = Rc::downgrade(&self.state);
+        let release = async move {
+            if let Some(state) = weak_state.upgrade() {
+                let mut state = state.borrow_mut();
+                if state.common.visibility.is_visible() {
+                    state.common.release_idle_buffers();
+                }
+            }
+        };
+        state
+            .common
+            .idle_buffer_release
+            .note_presented(&state.executor, release);
     }
 
     pub(crate) fn set_visibility(&self, visibility: WindowVisibility) {
@@ -2888,6 +3206,7 @@ impl PlatformWindow for X11Window {
         let inner = &mut *inner;
         self.0.update_opaque_region(inner);
         let Some(renderer) = &mut inner.common.renderer else {
+            self.0.reset_present_retry();
             return gpui::DrawOutcome::Presented;
         };
 
@@ -2903,28 +3222,62 @@ impl PlatformWindow for X11Window {
         if renderer.device_lost() {
             if let Err(error) = renderer.recover(&raw_window) {
                 crate::linux::gpu_recovery::GpuRecovery::log_attempt_error(&error);
+                self.0
+                    .frame_loop
+                    .wait_for_external_wake(&self.0.loop_handle);
                 inner.common.redraw_requested = false;
                 inner.client.schedule_gpu_recovery();
-                return gpui::DrawOutcome::Presented;
+                return gpui::DrawOutcome::Unchanged;
             }
 
+            inner.client.reset_gpu_recovery();
+            self.0.reset_present_retry();
             inner.common.redraw_requested = true;
             self.0.schedule_frame();
             return gpui::DrawOutcome::Presented;
         }
 
-        let presented = renderer.restore_surface(&raw_window) && renderer.draw(scene);
-
-        if renderer.needs_redraw() {
-            inner.common.redraw_requested = true;
-            self.0.schedule_frame();
-        }
-        if presented {
-            self.0.keep_buffers_while(inner.common.visibility, inner);
-            gpui::DrawOutcome::Presented
+        let visible = inner.common.visibility.is_visible();
+        let outcome = if renderer.restore_surface(&raw_window) {
+            renderer.draw(scene)
+        } else if visible {
+            RenderOutcome::Retryable
         } else {
-            // The surface refused the frame, so the next refresh has to present it again.
-            gpui::DrawOutcome::Deferred
+            RenderOutcome::Occluded
+        };
+        let needs_redraw = renderer.needs_redraw();
+
+        match x11_draw_action(outcome, visible) {
+            X11DrawAction::Presented => {
+                self.0.reset_present_retry();
+                if needs_redraw {
+                    inner.common.redraw_requested = true;
+                    self.0.schedule_frame();
+                }
+                self.0.keep_buffers_while(inner.common.visibility, inner);
+                if visible {
+                    self.0.schedule_idle_buffer_release(inner);
+                }
+                gpui::DrawOutcome::Presented
+            }
+            X11DrawAction::WaitForVisibilityEvent => {
+                self.0
+                    .frame_loop
+                    .wait_for_external_wake(&self.0.loop_handle);
+                gpui::DrawOutcome::Unchanged
+            }
+            X11DrawAction::RetryWithBackoff => {
+                self.0.schedule_present_retry();
+                gpui::DrawOutcome::Unchanged
+            }
+            X11DrawAction::ScheduleGpuRecovery => {
+                self.0
+                    .frame_loop
+                    .wait_for_external_wake(&self.0.loop_handle);
+                inner.common.redraw_requested = false;
+                inner.client.schedule_gpu_recovery();
+                gpui::DrawOutcome::Unchanged
+            }
         }
     }
 
@@ -4001,5 +4354,305 @@ mod tests {
         assert_eq!(*observed.borrow(), vec![(false, Some(false))]);
         assert!(state.state.borrow().common.active);
         assert_eq!(state.state.borrow().common.a11y.last_focus, Some(true));
+    }
+
+    #[test]
+    fn x11_draw_action_never_spins_when_occluded_or_hidden() {
+        assert_eq!(
+            x11_draw_action(RenderOutcome::Presented, true),
+            X11DrawAction::Presented
+        );
+        assert_eq!(
+            x11_draw_action(RenderOutcome::Presented, false),
+            X11DrawAction::Presented
+        );
+        assert_eq!(
+            x11_draw_action(RenderOutcome::Occluded, true),
+            X11DrawAction::WaitForVisibilityEvent
+        );
+        assert_eq!(
+            x11_draw_action(RenderOutcome::Occluded, false),
+            X11DrawAction::WaitForVisibilityEvent
+        );
+        assert_eq!(
+            x11_draw_action(RenderOutcome::Retryable, true),
+            X11DrawAction::RetryWithBackoff
+        );
+        assert_eq!(
+            x11_draw_action(RenderOutcome::Retryable, false),
+            X11DrawAction::WaitForVisibilityEvent
+        );
+        assert_eq!(
+            x11_draw_action(RenderOutcome::Lost, true),
+            X11DrawAction::ScheduleGpuRecovery
+        );
+        assert_eq!(
+            x11_draw_action(RenderOutcome::Lost, false),
+            X11DrawAction::ScheduleGpuRecovery
+        );
+    }
+
+    #[test]
+    fn x11_present_retry_backs_off_caps_and_cancels_cleanly() {
+        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let handle = event_loop.handle();
+        let frame_loop = Rc::new(X11FrameLoop::new());
+        let fires = Rc::new(Cell::new(0u32));
+
+        let expected = [
+            Duration::from_millis(16),
+            Duration::from_millis(32),
+            Duration::from_millis(64),
+            Duration::from_millis(128),
+            Duration::from_millis(256),
+            Duration::from_millis(512),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ];
+        assert_eq!(expected.len() as u32, PRESENT_RETRY_MAX_ATTEMPTS);
+
+        let mut observed = Vec::new();
+        for _ in 0..PRESENT_RETRY_MAX_ATTEMPTS {
+            let fires_clone = fires.clone();
+            let frame_loop_clone = frame_loop.clone();
+            let delay = frame_loop.schedule_present_retry_with(
+                &handle,
+                |_| Timer::immediate(),
+                move || {
+                    fires_clone.set(fires_clone.get() + 1);
+                    frame_loop_clone.on_present_retry_fired(true, || {});
+                },
+            );
+            observed.push(delay.expect("retry within cap should schedule"));
+
+            // Duplicate schedule while a timer is already pending is ignored.
+            let dup =
+                frame_loop.schedule_present_retry_with(&handle, |_| Timer::immediate(), || {});
+            assert_eq!(dup, None);
+
+            event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+        }
+        assert_eq!(observed, expected);
+        assert_eq!(fires.get(), PRESENT_RETRY_MAX_ATTEMPTS);
+
+        // Exhausted retries stop arming timers and park until an external wake.
+        assert_eq!(
+            frame_loop.schedule_present_retry_with(&handle, |_| Timer::immediate(), || {}),
+            None
+        );
+
+        // Reset restores initial delay and cancels any armed timer before it fires.
+        assert!(frame_loop.reset(&handle));
+        let fires_after_cancel = fires.clone();
+        assert_eq!(
+            frame_loop.schedule_present_retry_with(
+                &handle,
+                |_| Timer::immediate(),
+                move || {
+                    fires_after_cancel.set(fires_after_cancel.get() + 1);
+                }
+            ),
+            Some(PRESENT_RETRY_INITIAL_DELAY)
+        );
+        assert!(frame_loop.reset(&handle));
+        event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+        assert_eq!(fires.get(), PRESENT_RETRY_MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn x11_frame_loop_gates_animated_retries_across_backoff_exhaustion_and_wake() {
+        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let handle = event_loop.handle();
+        let frame_loop = Rc::new(X11FrameLoop::new());
+        let callbacks = Rc::new(gpui::WindowCallbacks::default());
+        let redraw_requested = Rc::new(Cell::new(false));
+        let visible = Rc::new(Cell::new(true));
+        let loop_restarts = Rc::new(Cell::new(0u32));
+        let draw_outcome = Rc::new(Cell::new(RenderOutcome::Retryable));
+        let observed_options = Rc::new(RefCell::new(Vec::<RequestFrameOptions>::new()));
+        let retry_delays = Rc::new(RefCell::new(Vec::<Duration>::new()));
+
+        callbacks.request_frame.set(Box::new({
+            let handle = handle.clone();
+            let frame_loop = frame_loop.clone();
+            let redraw_requested = redraw_requested.clone();
+            let visible = visible.clone();
+            let loop_restarts = loop_restarts.clone();
+            let draw_outcome = draw_outcome.clone();
+            let observed_options = observed_options.clone();
+            let retry_delays = retry_delays.clone();
+            move |options| {
+                observed_options.borrow_mut().push(options);
+                match x11_draw_action(draw_outcome.get(), visible.get()) {
+                    X11DrawAction::Presented => {
+                        frame_loop.reset(&handle);
+                    }
+                    X11DrawAction::WaitForVisibilityEvent => {
+                        frame_loop.wait_for_external_wake(&handle);
+                    }
+                    X11DrawAction::RetryWithBackoff => {
+                        let frame_loop_for_timer = frame_loop.clone();
+                        let visible_for_timer = visible.clone();
+                        let loop_restarts_for_timer = loop_restarts.clone();
+                        let retry_delays_for_timer = retry_delays.clone();
+                        frame_loop.schedule_present_retry_with(
+                            &handle,
+                            move |delay| {
+                                retry_delays_for_timer.borrow_mut().push(delay);
+                                Timer::immediate()
+                            },
+                            move || {
+                                frame_loop_for_timer.on_present_retry_fired(
+                                    visible_for_timer.get(),
+                                    || {
+                                        loop_restarts_for_timer
+                                            .set(loop_restarts_for_timer.get() + 1);
+                                    },
+                                );
+                            },
+                        );
+                    }
+                    X11DrawAction::ScheduleGpuRecovery => {
+                        frame_loop.wait_for_external_wake(&handle);
+                        redraw_requested.set(false);
+                    }
+                }
+                // Simulate an active scene animation requesting the next frame on every tick.
+                frame_loop.schedule_frame(|| {
+                    loop_restarts.set(loop_restarts.get() + 1);
+                });
+            }
+        }));
+
+        let run_periodic_tick = |require_presentation: bool| {
+            frame_loop.refresh(
+                RequestFrameOptions {
+                    bypass_inactive_throttling: false,
+                    require_presentation,
+                    force_render: false,
+                    signal_at: None,
+                    signal_source: gpui::FrameRequestSource::LocalSchedule,
+                },
+                || visible.get(),
+                || redraw_requested.set(true),
+                || redraw_requested.replace(false),
+                &callbacks,
+            )
+        };
+
+        // Initial animated tick times out: retry timer is armed, animation's schedule_frame is
+        // suppressed, and the periodic refresh loop stops immediately.
+        assert!(run_periodic_tick(false));
+        assert_eq!(observed_options.borrow().len(), 1);
+        assert!(!observed_options.borrow()[0].force_render);
+        assert!(!observed_options.borrow()[0].require_presentation);
+        assert!(!redraw_requested.get());
+        assert!(!frame_loop.take_scheduled_frame());
+        frame_loop.mark_loop_stopped();
+
+        // Repeated timeouts back off across the cap without allowing intermediate animation ticks
+        // or forced full redraws while each retry timer is pending.
+        for retry_index in 0..PRESENT_RETRY_MAX_ATTEMPTS {
+            let restarts_before = loop_restarts.get();
+            assert!(!frame_loop.schedule_frame(|| {
+                loop_restarts.set(loop_restarts.get() + 1);
+            }));
+            assert_eq!(loop_restarts.get(), restarts_before);
+            assert!(!run_periodic_tick(false));
+            assert_eq!(observed_options.borrow().len(), (retry_index + 1) as usize);
+
+            // Fire the pending backoff timer: wakes one retry tick with require_presentation.
+            event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+            assert_eq!(loop_restarts.get(), restarts_before + 1);
+            frame_loop.mark_loop_running();
+
+            assert!(run_periodic_tick(false));
+            let latest = *observed_options.borrow().last().unwrap();
+            assert!(latest.require_presentation);
+            assert!(!latest.force_render);
+            assert!(!redraw_requested.get());
+            assert!(!frame_loop.take_scheduled_frame());
+            frame_loop.mark_loop_stopped();
+        }
+
+        assert_eq!(
+            *retry_delays.borrow(),
+            vec![
+                Duration::from_millis(16),
+                Duration::from_millis(32),
+                Duration::from_millis(64),
+                Duration::from_millis(128),
+                Duration::from_millis(256),
+                Duration::from_millis(512),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            ]
+        );
+        let frames_at_exhaustion = observed_options.borrow().len();
+        assert_eq!(
+            frames_at_exhaustion,
+            (PRESENT_RETRY_MAX_ATTEMPTS + 1) as usize
+        );
+
+        // Once exhausted, no timer fires and animation schedule_frame/refresh ticks stay gated.
+        let restarts_at_exhaustion = loop_restarts.get();
+        event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+        assert_eq!(loop_restarts.get(), restarts_at_exhaustion);
+        for _ in 0..3 {
+            assert!(!frame_loop.schedule_frame(|| {
+                loop_restarts.set(loop_restarts.get() + 1);
+            }));
+            assert!(!run_periodic_tick(false));
+            assert!(!frame_loop.take_scheduled_frame());
+        }
+        assert_eq!(loop_restarts.get(), restarts_at_exhaustion);
+        assert_eq!(observed_options.borrow().len(), frames_at_exhaustion);
+
+        // A visibility/configure event wakes the parked window, and once presentation succeeds the
+        // animation resumes scheduling normal frames.
+        assert!(frame_loop.wake_from_visibility_event(&handle, true));
+        assert!(frame_loop.schedule_frame(|| {
+            loop_restarts.set(loop_restarts.get() + 1);
+        }));
+        assert_eq!(loop_restarts.get(), restarts_at_exhaustion + 1);
+        frame_loop.mark_loop_running();
+
+        draw_outcome.set(RenderOutcome::Presented);
+        assert!(run_periodic_tick(false));
+        let wake_options = *observed_options.borrow().last().unwrap();
+        assert!(wake_options.require_presentation);
+        assert!(!wake_options.force_render);
+        assert!(frame_loop.take_scheduled_frame());
+
+        // Occluded surfaces also gate active animations until an external Expose/visibility wake.
+        draw_outcome.set(RenderOutcome::Occluded);
+        assert!(run_periodic_tick(false));
+        assert!(!frame_loop.take_scheduled_frame());
+        frame_loop.mark_loop_stopped();
+        assert!(!run_periodic_tick(false));
+
+        // Expose resets the gate and presents again.
+        assert!(frame_loop.reset(&handle));
+        draw_outcome.set(RenderOutcome::Presented);
+        assert!(run_periodic_tick(true));
+        assert!(frame_loop.take_scheduled_frame());
+
+        // Lost GPU parks active animations until GPU recovery wakes the window with a forced redraw.
+        draw_outcome.set(RenderOutcome::Lost);
+        assert!(run_periodic_tick(false));
+        assert!(!frame_loop.take_scheduled_frame());
+        frame_loop.mark_loop_stopped();
+        assert!(!run_periodic_tick(false));
+
+        assert!(frame_loop.reset(&handle));
+        redraw_requested.set(true);
+        assert!(frame_loop.schedule_frame(|| {
+            loop_restarts.set(loop_restarts.get() + 1);
+        }));
+        frame_loop.mark_loop_running();
+        draw_outcome.set(RenderOutcome::Presented);
+        assert!(run_periodic_tick(false));
+        assert!(observed_options.borrow().last().unwrap().force_render);
+        assert!(frame_loop.take_scheduled_frame());
     }
 }

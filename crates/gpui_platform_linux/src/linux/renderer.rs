@@ -6,7 +6,9 @@ use gpui::{
 #[cfg(feature = "test-support")]
 use gpui_renderer_cpu::Canvas;
 use gpui_renderer_cpu::CpuRenderer;
-use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext, WgpuRenderer, WgpuSurfaceConfig};
+use gpui_renderer_wgpu::{
+    CompositorGpuHint, GpuContext, WgpuDrawOutcome, WgpuRenderer, WgpuSurfaceConfig,
+};
 use gpui_util::ResultExt as _;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
@@ -172,6 +174,25 @@ trait OptionalRendererFeatures {
 
 impl OptionalRendererFeatures for WgpuRenderer {}
 
+/// The outcome of [`Renderer::draw`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenderOutcome {
+    /// The frame was submitted and presented.
+    Presented,
+    /// The surface is occluded or unconfigured and should wait for visibility/exposure events.
+    Occluded,
+    /// Presentation failed transiently and may succeed if retried.
+    Retryable,
+    /// The GPU device or surface was lost and requires recovery.
+    Lost,
+}
+
+impl RenderOutcome {
+    pub(crate) fn is_presented(self) -> bool {
+        matches!(self, Self::Presented)
+    }
+}
+
 impl<S: CpuSurface> Renderer<S> {
     /// Gives back the memory that shows the window until [`Self::restore_surface`] is called.
     pub(super) fn release_buffers(&mut self) {
@@ -180,6 +201,17 @@ impl<S: CpuSurface> Renderer<S> {
             Self::Cpu(window) => {
                 window.surface.release_memory();
                 window.renderer.release_memory();
+            }
+        }
+    }
+
+    /// Releases transient renderer buffers while keeping the surface configured and displaying its
+    /// last presented frame.
+    pub(super) fn release_idle_buffers(&mut self) {
+        match self {
+            Self::Wgpu(renderer) => renderer.release_idle_buffers(),
+            Self::Cpu(window) => {
+                gpui::PlatformAtlas::release_spare_textures(&**window.renderer.sprite_atlas());
             }
         }
     }
@@ -351,16 +383,22 @@ impl<S: CpuSurface> Renderer<S> {
         }
     }
 
-    /// Returns whether the frame was presented.
-    pub(crate) fn draw(&mut self, scene: &Scene) -> bool {
+    /// Draws `scene` and reports whether it was presented, occluded, retryable, or lost.
+    pub(crate) fn draw(&mut self, scene: &Scene) -> RenderOutcome {
         match self {
-            Self::Wgpu(renderer) => renderer.draw(scene),
+            Self::Wgpu(renderer) => match renderer.draw(scene) {
+                WgpuDrawOutcome::Presented => RenderOutcome::Presented,
+                WgpuDrawOutcome::Occluded => RenderOutcome::Occluded,
+                WgpuDrawOutcome::Retryable => RenderOutcome::Retryable,
+                WgpuDrawOutcome::Lost => RenderOutcome::Lost,
+            },
             Self::Cpu(window) => match window.surface.draw(&mut window.renderer, scene) {
-                Ok(presented) => presented,
+                Ok(true) => RenderOutcome::Presented,
+                Ok(false) => RenderOutcome::Retryable,
                 Err(error) => {
                     log::error!("Failed to draw a frame on the processor: {error:#}");
                     window.renderer.forget();
-                    false
+                    RenderOutcome::Retryable
                 }
             },
         }
@@ -541,7 +579,7 @@ mod tests {
         let mut pixels = |transparent, side| {
             window.update_drawable_size(gpui::size(DevicePixels(side), DevicePixels(side)));
             window.update_transparency(transparent);
-            assert!(window.draw(&empty));
+            assert_eq!(window.draw(&empty), RenderOutcome::Presented);
             window.cpu_surface().unwrap().pixels.clone()
         };
         assert_eq!(pixels(false, 2), [0xff00_0000; 4]);

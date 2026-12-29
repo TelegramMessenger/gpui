@@ -3,10 +3,65 @@ use super::{
     reaches_blocked_window,
 };
 use gpui::{
-    BufferRelease, ExternalContentKinds, FileDropEvent, Modifiers, PlatformInput,
-    WindowBackgroundAppearance, WindowCallbacks, WindowVisibility,
+    BufferRelease, ExternalContentKinds, FileDropEvent, ForegroundExecutor, Modifiers,
+    PlatformInput, Task, WindowBackgroundAppearance, WindowCallbacks, WindowVisibility,
 };
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Duration};
+
+const IDLE_BUFFER_RELEASE_DELAY: Duration = Duration::from_secs(30);
+
+/// Releases transient renderer buffers once a visible window has not presented a frame for 30
+/// seconds, without unconfiguring its surface or waking the CPU periodically once trimmed.
+#[derive(Default)]
+pub(super) struct IdleBufferRelease {
+    generation: Rc<Cell<u64>>,
+    armed: Rc<Cell<bool>>,
+    task: Option<Task<()>>,
+}
+
+impl IdleBufferRelease {
+    /// Marks that the window presented a frame. While already armed, this only increments a
+    /// generation counter so 60/120 Hz rendering performs no allocations or timer churn; once the
+    /// window stays idle for `IDLE_BUFFER_RELEASE_DELAY`, `release` runs once and the timer exits.
+    pub(super) fn note_presented(
+        &mut self,
+        executor: &ForegroundExecutor,
+        release: impl Future<Output = ()> + 'static,
+    ) {
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        if self.armed.get() {
+            return;
+        }
+        self.armed.set(true);
+        let background = executor.background_executor();
+        let shared_generation = self.generation.clone();
+        let armed = self.armed.clone();
+        let mut observed = generation;
+        self.task = Some(executor.spawn(async move {
+            loop {
+                background.timer(IDLE_BUFFER_RELEASE_DELAY).await;
+                let current = shared_generation.get();
+                if current == observed {
+                    break;
+                }
+                observed = current;
+            }
+            armed.set(false);
+            release.await;
+        }));
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.armed.set(false);
+        self.task = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_armed(&self) -> bool {
+        self.armed.get()
+    }
+}
 
 /// What the windows of both display servers keep.
 pub(super) struct WindowState<S> {
@@ -14,6 +69,7 @@ pub(super) struct WindowState<S> {
     pub(super) background_appearance: WindowBackgroundAppearance,
     pub(super) visibility: WindowVisibility,
     pub(super) buffer_release: BufferRelease,
+    pub(super) idle_buffer_release: IdleBufferRelease,
     /// Whether the window has the keyboard focus.
     pub(super) active: bool,
     pub(super) hovered: bool,
@@ -29,6 +85,7 @@ impl<S: CpuSurface> WindowState<S> {
             background_appearance: WindowBackgroundAppearance::Opaque,
             visibility,
             buffer_release: BufferRelease::default(),
+            idle_buffer_release: IdleBufferRelease::default(),
             active: false,
             hovered: false,
             redraw_requested: false,
@@ -40,6 +97,7 @@ impl<S: CpuSurface> WindowState<S> {
     pub(super) fn drop_renderer(&mut self) {
         self.renderer.take();
         self.buffer_release = BufferRelease::default();
+        self.idle_buffer_release.cancel();
     }
 
     pub(super) fn needs_gpu_recovery(&self) -> bool {
@@ -47,9 +105,16 @@ impl<S: CpuSurface> WindowState<S> {
     }
 
     pub(super) fn release_buffers(&mut self) {
+        self.idle_buffer_release.cancel();
         if let Some(renderer) = &mut self.renderer {
             renderer.release_buffers();
             self.redraw_requested = true;
+        }
+    }
+
+    pub(super) fn release_idle_buffers(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_idle_buffers();
         }
     }
 
@@ -302,3 +367,60 @@ macro_rules! platform_window_methods {
     };
 }
 pub(super) use platform_window_methods;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn idle_buffer_release_runs_once_after_idle_and_does_not_wake_again(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let releases = Rc::new(Cell::new(0usize));
+        let mut idle = IdleBufferRelease::default();
+        let arm = |idle: &mut IdleBufferRelease| {
+            let releases = releases.clone();
+            idle.note_presented(cx.foreground_executor(), async move {
+                releases.set(releases.get() + 1);
+            });
+        };
+
+        arm(&mut idle);
+        assert!(idle.is_armed());
+
+        // Presenting again during the 30 s window keeps the timer alive without firing early.
+        cx.advance_clock(Duration::from_secs(20));
+        cx.run_until_parked();
+        assert_eq!(releases.get(), 0);
+        arm(&mut idle);
+        assert!(idle.is_armed());
+
+        // Advancing 10 s reaches the initial timer wakeup, which observes the newer frame and waits
+        // another full interval instead of trimming while active.
+        cx.advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        assert_eq!(releases.get(), 0);
+        assert!(idle.is_armed());
+
+        // After a full idle interval with no new frames, release runs once and disarms.
+        cx.advance_clock(IDLE_BUFFER_RELEASE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(releases.get(), 1);
+        assert!(!idle.is_armed());
+
+        // Staying idle for hours does not fire again.
+        cx.advance_clock(Duration::from_secs(3600));
+        cx.run_until_parked();
+        assert_eq!(releases.get(), 1);
+        assert!(!idle.is_armed());
+
+        // Presenting a new frame re-arms cleanly, and cancel() prevents release.
+        arm(&mut idle);
+        assert!(idle.is_armed());
+        idle.cancel();
+        assert!(!idle.is_armed());
+        cx.advance_clock(IDLE_BUFFER_RELEASE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(releases.get(), 1);
+    }
+}
