@@ -187,6 +187,9 @@ pub(crate) struct A11y {
     /// The hitbox of each node whose element has one.
     pub(crate) node_hitboxes: FxHashMap<NodeId, NodeHitbox>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    /// Counts everything elements have given to the tree, so that a cached view can tell
+    /// whether drawing it gave anything. Never reset.
+    contributions: u64,
     retention: A11yRetention,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
@@ -248,6 +251,7 @@ impl A11y {
             node_content_masks: FxHashMap::default(),
             node_hitboxes: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
+            contributions: 0,
             retention: A11yRetention::default(),
             window_title,
             last_focus_without_node: None,
@@ -264,6 +268,7 @@ impl A11y {
     /// of the focused element. The fix is to give the element both an
     /// `.id(...)` and a `.role(...)`.
     pub(crate) fn note_focus_without_node(&mut self, focus_id: FocusId, reason: &str) {
+        self.contributions += 1;
         if self.last_focus_without_node != Some(focus_id) {
             self.last_focus_without_node = Some(focus_id);
             log::info!(
@@ -299,6 +304,13 @@ impl A11y {
         self.active_this_frame
     }
 
+    /// How many nodes, focus registrations and action listeners elements have given so far.
+    /// A cached view whose draw leaves this unchanged has nothing in the tree, and the tree
+    /// loses nothing when the view's previous output is reused.
+    pub(crate) fn contributions(&self) -> u64 {
+        self.contributions
+    }
+
     pub(crate) fn push_node(
         &mut self,
         id: NodeId,
@@ -306,6 +318,7 @@ impl A11y {
         bounds: Bounds<Pixels>,
         content_mask: ContentMask<Pixels>,
     ) -> bool {
+        self.contributions += 1;
         if !self.nodes.push(id, node) {
             return false;
         }
@@ -333,6 +346,7 @@ impl A11y {
     }
 
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
+        self.contributions += 1;
         let previous = self.focus_ids.insert(node_id, focus_id);
         if self.transaction_depth > 0 {
             self.undo_log
@@ -346,6 +360,7 @@ impl A11y {
         action: Action,
         listener: A11yActionListener,
     ) {
+        self.contributions += 1;
         self.action_listeners
             .entry(node_id)
             .or_default()
@@ -428,6 +443,7 @@ impl A11y {
     ///
     /// Must only be called for the nodes of one focus handle in a frame.
     pub(crate) fn set_focus(&mut self, node_id: NodeId) {
+        self.contributions += 1;
         // A focused node must have been registered as focusable this frame.
         if !self.focus_ids.contains_key(&node_id) {
             if cfg!(debug_assertions) {
@@ -459,6 +475,7 @@ impl A11y {
     }
 
     pub(crate) fn set_active_descendant(&mut self, node_id: NodeId) {
+        self.contributions += 1;
         // The active descendant must be a descendant of the focused container,
         // not the focused node itself.
         if self.nodes.node_is_focused(node_id) {

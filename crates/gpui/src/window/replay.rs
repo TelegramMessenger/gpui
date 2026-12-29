@@ -32,6 +32,10 @@ struct ViewRecording {
     corner_curve: crate::CornerCurve,
     /// A hover style can clip the view in paint and not in prepaint, or the other way round.
     painted_clip: Option<PaintedClip>,
+    /// Whether the view was drawn with accessibility active and gave the tree nothing in
+    /// either phase. The tree is built anew in every draw, so only such a view can be reused
+    /// while accessibility is active.
+    a11y_empty: bool,
 }
 
 type PaintedClip = (ContentMask<Pixels>, Option<crate::Point<Pixels>>);
@@ -130,7 +134,10 @@ impl Window {
                     && !window.refreshing
                     // What the recording deferred must not be drawn.
                     && !window.in_invisible_element
-                    && !window.is_a11y_active()
+                    // A reused view gives the accessibility tree nothing, and what it
+                    // deferred is not prepainted again.
+                    && (!window.is_a11y_active()
+                        || (recording.a11y_empty && recording.deferred_parent_depth.is_none()))
                     && !window.is_view_dirty(entity_id)
                     && recording.deferred_parent_depth.is_none_or(|depth| {
                         depth == window.rendered_frame.records.depth() as u32
@@ -153,6 +160,7 @@ impl Window {
                 }
 
                 let first_draw = window.rendered_frame.active_deferred_draws.len();
+                let a11y_before = window.a11y.contributions();
                 let (record, (element, accessed_entities)) = window.record_prepaint(|window| {
                     cx.detect_accessed_entities(|cx| {
                         let mut element = render(window, cx);
@@ -179,6 +187,8 @@ impl Window {
                     accessed_entities,
                     corner_curve: window.corner_curve,
                     painted_clip: None,
+                    a11y_empty: window.a11y.is_active()
+                        && window.a11y.contributions() == a11y_before,
                 });
                 PrepaintedView {
                     element: Some(element),
@@ -226,6 +236,7 @@ impl Window {
                         .as_ref()
                         .is_some_and(|recording| recording.painted_clip.as_ref() != Some(&clip));
                     if let Some(element) = element {
+                        let a11y_before = window.a11y.contributions();
                         window.record_paint(record, |window| {
                             let paint = |cx: &mut App| element.paint(window, cx);
                             match &recording {
@@ -236,6 +247,7 @@ impl Window {
                             }
                         });
                         if let Some(recording) = recording {
+                            recording.a11y_empty &= window.a11y.contributions() == a11y_before;
                             recording.corner_curve = corner_curve;
                             recording.painted_clip = Some(clip);
                             if opacity_changed {
@@ -254,6 +266,9 @@ impl Window {
         });
     }
 }
+
+#[cfg(test)]
+mod a11y_reuse_tests;
 
 #[cfg(test)]
 mod corner_curve_tests;
