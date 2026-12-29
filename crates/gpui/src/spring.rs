@@ -31,8 +31,11 @@ impl SpringConfig {
 
     /// Returns the natural angular frequency and damping ratio $(\omega_0, \zeta)$.
     pub fn canonical(&self) -> (f32, f32) {
-        let natural_frequency = (self.stiffness / self.mass).sqrt();
-        let damping_ratio = self.damping / (2.0 * (self.stiffness * self.mass).sqrt());
+        let stiffness = f64::from(self.stiffness);
+        let damping = f64::from(self.damping);
+        let mass = f64::from(self.mass);
+        let natural_frequency = (stiffness / mass).sqrt() as f32;
+        let damping_ratio = (damping / (2.0 * (stiffness * mass).sqrt())) as f32;
         (natural_frequency, damping_ratio)
     }
 
@@ -985,4 +988,13 @@ mod tests {
             ],
         ]
     }
+
+    #[test]
+    fn canonical_scales_without_overflowing_stiffness_times_mass() {
+        let a = SpringConfig::new(1., 2., 1.);
+        let b = SpringConfig::new(1e20, 2e20, 1e20);
+        assert_eq!(a.canonical(), b.canonical());
+        assert!(b.settle_time(SpringState::default(), 1., 0.001) < Duration::MAX);
+    }
+
 }
