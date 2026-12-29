@@ -16,8 +16,17 @@ use crate::{
     blend::{self, Channels, Color},
     cache::Cache,
     renderer::{countable, covered},
-    sample::{BLOCK, Columns, Position, Scaler, Texel, Tile},
+    sample::{BLOCK, Columns, PackedTile64, Position, Scaler, Texel, Tile, mix_columns_u8},
 };
+
+/// Reusable scratch buffers for scaling monochrome glyphs without per-glyph heap allocations.
+#[derive(Default)]
+struct MonoScaleScratch {
+    rows: [Vec<u8>; 2],
+    first: Vec<u32>,
+    second: Vec<u32>,
+    weights: Vec<u16>,
+}
 
 /// Draws glyphs, and remembers how to correct them for the latest colors.
 pub(crate) struct Glyphs {
@@ -26,8 +35,9 @@ pub(crate) struct Glyphs {
     /// Memory for sprites that don't show their tile as it is.
     coverage: Vec<u8>,
     subpixel_coverage: Vec<u32>,
-    /// Reusable horizontally-mixed rows for 2D shifted glyphs.
-    row_scratch: [Vec<u8>; 2],
+    /// Reusable scratch buffers for shifted and scaled monochrome glyphs.
+    mono_scratch: MonoScaleScratch,
+    /// Reusable horizontally-mixed rows for 2D shifted subpixel glyphs.
     subpixel_row_scratch: [Vec<u32>; 2],
 }
 
@@ -36,6 +46,8 @@ struct Ink {
     channels: [Channels; 4],
     /// Precomputed pixel when monochrome `coverage == 255` has `weight == FULL`.
     opaque: Option<u32>,
+    /// Precomputed `[source, keep]` pairs for monochrome glyphs (16 bytes per coverage value).
+    mono_layers: Option<Box<[[Channels; 2]; 256]>>,
     /// One table for all channels. Subpixel glyphs have three, one for each subpixel, whose weights
     /// are only in the channel of that subpixel, so that joining them gives the weights of a pixel.
     weights: Vec<[Channels; 256]>,
@@ -48,7 +60,7 @@ impl Default for Glyphs {
             inks: Cache::default(),
             coverage: Vec::new(),
             subpixel_coverage: Vec::new(),
-            row_scratch: [Vec::new(), Vec::new()],
+            mono_scratch: MonoScaleScratch::default(),
             subpixel_row_scratch: [Vec::new(), Vec::new()],
         }
     }
@@ -68,7 +80,7 @@ impl Glyphs {
         let mut last_slot = 0;
         let stride = canvas.stride();
         let mut buffer = std::mem::take(&mut self.coverage);
-        let mut scratch = std::mem::take(&mut self.row_scratch);
+        let mut scratch = std::mem::take(&mut self.mono_scratch);
         for sprite in sprites {
             if sprite.color.a.is_nan() || sprite.color.a <= 0.0 {
                 continue;
@@ -86,15 +98,26 @@ impl Glyphs {
             let Some(tile) = tiles.monochrome(&sprite.tile) else {
                 continue;
             };
-            if let Some(tile) = place_area_with_scratch(
+            let placed = if let Some(tile) = place_aligned(
                 tile,
-                &sprite.bounds,
                 &transformed,
                 &sprite.transformation,
                 area,
                 &mut buffer,
-                Some(&mut scratch),
             ) {
+                Some(tile)
+            } else {
+                place_monochrome_area(
+                    tile,
+                    &sprite.bounds,
+                    &transformed,
+                    &sprite.transformation,
+                    area,
+                    &mut buffer,
+                    &mut scratch,
+                )
+            };
+            if let Some(tile) = placed {
                 let color_bits = color_key(sprite.color);
                 let slot = if last_color == Some(color_bits) {
                     last_slot
@@ -112,7 +135,7 @@ impl Glyphs {
             }
         }
         self.coverage = buffer;
-        self.row_scratch = scratch;
+        self.mono_scratch = scratch;
     }
 
     #[inline(never)]
@@ -238,16 +261,25 @@ impl Ink {
         let opaque = (!is_subpixel && weights[0][255][0] == blend::FULL).then(|| {
             u32::from_le_bytes(channels.map(|channel| blend::mix(channel, blend::FULL, 0)))
         });
+        let mono_layers = (!is_subpixel).then(|| {
+            let mut entries = [[Channels::default(); 2]; 256];
+            for (cov, w) in weights[0].iter().enumerate() {
+                let (src, keep) = blend::Layer::weighted(channels, w[0]).parts();
+                entries[cov] = [src, keep];
+            }
+            Box::new(entries)
+        });
         Self {
             channels: [channels; 4],
             opaque,
+            mono_layers,
             weights,
         }
     }
 
     #[inline(never)]
     fn blend_monochrome(&self, pixels: &mut [u32], stride: usize, tile: Tile<'_, u8>) {
-        let [weights] = self.weights.as_slice() else {
+        let Some(layers) = self.mono_layers.as_deref() else {
             return;
         };
         let opaque = self.opaque;
@@ -261,8 +293,24 @@ impl Ink {
                 *pixels = [opaque; BLOCK];
                 return;
             }
-            let weights = coverage.map(|coverage| weights[usize::from(coverage)]);
-            blend::blend_looked_up(pixels, &self.channels, &weights);
+            let [c0, c1, c2, c3] = coverage.map(usize::from);
+            let e0 = &layers[c0];
+            let e1 = &layers[c1];
+            let e2 = &layers[c2];
+            let e3 = &layers[c3];
+            let src = [
+                [e0[0][0], e0[0][1], e0[0][2], e0[0][3]],
+                [e1[0][0], e1[0][1], e1[0][2], e1[0][3]],
+                [e2[0][0], e2[0][1], e2[0][2], e2[0][3]],
+                [e3[0][0], e3[0][1], e3[0][2], e3[0][3]],
+            ];
+            let keep = [
+                [e0[1][0], e0[1][1], e0[1][2], e0[1][3]],
+                [e1[1][0], e1[1][1], e1[1][2], e1[1][3]],
+                [e2[1][0], e2[1][1], e2[1][2], e2[1][3]],
+                [e3[1][0], e3[1][1], e3[1][2], e3[1][3]],
+            ];
+            blend::blend_four_layers(pixels, &src, &keep);
         });
     }
 
@@ -451,6 +499,375 @@ fn place_aligned<'a, T: Texel>(
     Some(tile.part(col_start..col_end, row_start..row_end, buffer))
 }
 
+/// Places a monochrome sprite using reusable row and column scratch buffers, avoiding per-glyph
+/// heap allocations for arbitrary scaled glyphs.
+fn place_monochrome_area<'a>(
+    tile: Tile<'a, u8>,
+    bounds: &Bounds<ScaledPixels>,
+    transformed: &Bounds<ScaledPixels>,
+    transformation: &TransformationMatrix,
+    area: DamageRegion,
+    buffer: &'a mut Vec<u8>,
+    scratch: &mut MonoScaleScratch,
+) -> Option<Tile<'a, u8>> {
+    let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
+    if !xx.is_finite() || !xy.is_finite() || !yx.is_finite() || !yy.is_finite() {
+        return None;
+    }
+    if xy != 0.0 || yx != 0.0 {
+        return rotate(tile, bounds, transformation, area, buffer);
+    }
+    let finite_transformed = if transformed.size.width.as_f32().is_finite()
+        && transformed.size.height.as_f32().is_finite()
+    {
+        *transformed
+    } else {
+        countable(transformed)
+    };
+    let origin = finite_transformed.origin.map(|position| position.as_f32());
+    let size = finite_transformed.size.map(|length| length.as_f32());
+    if !origin.x.is_finite()
+        || !origin.y.is_finite()
+        || !size.width.is_finite()
+        || !size.height.is_finite()
+        || size.width <= 0.0
+        || size.height <= 0.0
+    {
+        return None;
+    }
+    let columns = area.left..area.right;
+    let rows = area.top..area.bottom;
+    let is_whole = |position: f32| position as i32 as f32 == position;
+    let shrinks_by = |factor: usize| {
+        xx > 0.0
+            && yy > 0.0
+            && is_whole(origin.x)
+            && is_whole(origin.y)
+            && size.width * factor as f32 == tile.width as f32
+            && size.height * factor as f32 == tile.height as f32
+    };
+    let checked_from = |start: f32, range: &Range<i32>, limit: usize| -> Option<Range<usize>> {
+        let origin = start as i32;
+        let begin = usize::try_from(range.start.checked_sub(origin)?).ok()?;
+        let end = usize::try_from(range.end.checked_sub(origin)?).ok()?;
+        (end <= limit).then_some(begin..end)
+    };
+    if shrinks_by(1)
+        && let Some(cols) = checked_from(origin.x, &columns, tile.width)
+        && let Some(rows) = checked_from(origin.y, &rows, tile.height)
+    {
+        return Some(tile.part(cols, rows, buffer));
+    }
+    if shrinks_by(2)
+        && let Some(cols) = checked_from(origin.x, &columns, tile.width / 2)
+        && let Some(rows) = checked_from(origin.y, &rows, tile.height / 2)
+    {
+        return Some(Tile::build_overwrite(
+            buffer,
+            cols.len(),
+            rows.len(),
+            |y, row| {
+                tile.halve_row(cols.clone(), rows.start + y, row);
+            },
+        ));
+    }
+    let along = |scale: f32, start: f32, length: f32| {
+        if scale < 0.0 {
+            (start + length, -length)
+        } else {
+            (start, length)
+        }
+    };
+    let (left, width) = along(xx, origin.x, size.width);
+    let (top, height) = along(yy, origin.y, size.height);
+    let (across, down) = (columns.len(), rows.len());
+    if let Some(start) = consecutive_texels(columns.clone(), left, width, tile.width) {
+        let scaled = Tile::build_overwrite(buffer, across, down, |offset, row| {
+            let pixel = area.top + offset as i32;
+            let y = Position::new((pixel as f32 + 0.5 - top) / height, tile.height);
+            let part = |index: u32| &tile.row(index as usize)[start..start + across];
+            if y.weight == 0 || y.first == y.second {
+                row.copy_from_slice(part(y.first));
+            } else {
+                u8::mix_rows(row, part(y.first), part(y.second), y.weight);
+            }
+        });
+        return Some(scaled);
+    }
+    if let Some(uniform) = UniformColumns::new(columns.clone(), left, width, tile.width) {
+        return Some(place_uniform_columns(
+            tile,
+            &uniform,
+            rows,
+            top,
+            height,
+            across,
+            down,
+            buffer,
+            &mut scratch.rows,
+        ));
+    }
+    // General scaled monochrome glyph: populate reusable column buffers and mix in SIMD chunks.
+    scratch.first.clear();
+    scratch.second.clear();
+    scratch.weights.clear();
+    let mut max_index = 0usize;
+    for pos in Position::along(columns, left, width, tile.width) {
+        max_index = max_index.max(pos.first as usize).max(pos.second as usize);
+        scratch.first.push(pos.first);
+        scratch.second.push(pos.second);
+        scratch.weights.push(pos.weight);
+    }
+    let first = &scratch.first;
+    let second = &scratch.second;
+    let weights = &scratch.weights;
+    if let Some(start) = consecutive_texels(rows.clone(), top, height, tile.height) {
+        let scaled = Tile::build_overwrite(buffer, across, down, |y, row| {
+            mix_columns_u8(row, tile.row(start + y), first, second, weights, max_index);
+        });
+        return Some(scaled);
+    }
+    let [above, below] = &mut scratch.rows;
+    if above.len() < across {
+        above.resize(across, 0);
+    }
+    if below.len() < across {
+        below.resize(across, 0);
+    }
+    let (slice, stride) = Tile::prepare_overwrite(buffer, across, down);
+    if stride > 0 {
+        let mut cached = [None::<u32>; 2];
+        let mut rows_iter = Position::along(rows, top, height, tile.height);
+        for out_full in slice.chunks_exact_mut(stride) {
+            let row = &mut out_full[..across];
+            let y = rows_iter.next().unwrap_or_default();
+            if y.weight == 0 || y.first == y.second {
+                if cached[0] == Some(y.first) {
+                    row.copy_from_slice(&above[..across]);
+                } else if cached[1] == Some(y.first) {
+                    std::mem::swap(above, below);
+                    cached.swap(0, 1);
+                    row.copy_from_slice(&above[..across]);
+                } else if cached[0].is_some_and(|n| y.first > n + 1) {
+                    mix_columns_u8(
+                        row,
+                        tile.row(y.first as usize),
+                        first,
+                        second,
+                        weights,
+                        max_index,
+                    );
+                } else {
+                    cached[0] = Some(y.first);
+                    mix_columns_u8(
+                        &mut above[..across],
+                        tile.row(y.first as usize),
+                        first,
+                        second,
+                        weights,
+                        max_index,
+                    );
+                    row.copy_from_slice(&above[..across]);
+                }
+            } else {
+                if cached[1] == Some(y.first) {
+                    std::mem::swap(above, below);
+                    cached.swap(0, 1);
+                }
+                if cached[0] != Some(y.first) {
+                    cached[0] = Some(y.first);
+                    mix_columns_u8(
+                        &mut above[..across],
+                        tile.row(y.first as usize),
+                        first,
+                        second,
+                        weights,
+                        max_index,
+                    );
+                }
+                if cached[1] != Some(y.second) {
+                    cached[1] = Some(y.second);
+                    mix_columns_u8(
+                        &mut below[..across],
+                        tile.row(y.second as usize),
+                        first,
+                        second,
+                        weights,
+                        max_index,
+                    );
+                }
+                u8::mix_rows(row, &above[..across], &below[..across], y.weight);
+            }
+            if stride > across {
+                out_full[across..].fill(0);
+            }
+        }
+    }
+    Some(Tile {
+        texels: slice,
+        stride,
+        width: across,
+        height: down,
+        is_padded: true,
+    })
+}
+
+#[expect(clippy::too_many_arguments)]
+fn place_uniform_columns<'a, T: Texel>(
+    tile: Tile<'_, T>,
+    uniform: &UniformColumns,
+    rows: Range<i32>,
+    top: f32,
+    height: f32,
+    across: usize,
+    down: usize,
+    buffer: &'a mut Vec<T>,
+    scratch: &mut [Vec<T>; 2],
+) -> Tile<'a, T> {
+    let [above, below] = scratch;
+    if above.len() < across {
+        above.resize(across, T::default());
+    }
+    if below.len() < across {
+        below.resize(across, T::default());
+    }
+    let (slice, stride) = Tile::prepare_overwrite(buffer, across, down);
+    if stride == 0 || down == 0 {
+        return Tile {
+            texels: slice,
+            stride,
+            width: across,
+            height: down,
+            is_padded: true,
+        };
+    }
+    if let Some(uniform_y) = UniformColumns::new(rows.clone(), top, height, tile.height) {
+        let mut out_rows = slice.chunks_exact_mut(stride);
+        // First row (`y_idx == 0`)
+        let first_out = out_rows.next().unwrap();
+        let y0 = uniform_y.first;
+        let mut cur_src;
+        if y0.weight == 0 || y0.first == y0.second {
+            uniform.mix_row(&mut above[..across], tile.row(y0.first as usize));
+            cur_src = y0.first;
+            first_out[..across].copy_from_slice(&above[..across]);
+        } else {
+            uniform.mix_row(&mut above[..across], tile.row(y0.first as usize));
+            uniform.mix_row(&mut below[..across], tile.row(y0.second as usize));
+            cur_src = y0.second;
+            T::mix_rows(
+                &mut first_out[..across],
+                &above[..across],
+                &below[..across],
+                y0.weight,
+            );
+            std::mem::swap(above, below);
+        }
+        if stride > across {
+            first_out[across..].fill(T::default());
+        }
+
+        // Middle rows (`1..down - 1`): straight-line step with invariant vertical weight.
+        let mid_count = down - 2;
+        if mid_count > 0 {
+            let mid_weight = uniform_y.middle.weight;
+            let mut src0 = uniform_y.middle.first;
+            if cur_src != src0 {
+                uniform.mix_row(&mut above[..across], tile.row(src0 as usize));
+            }
+            for out_full in out_rows.by_ref().take(mid_count) {
+                let src1 = src0 + 1;
+                uniform.mix_row(&mut below[..across], tile.row(src1 as usize));
+                T::mix_rows(
+                    &mut out_full[..across],
+                    &above[..across],
+                    &below[..across],
+                    mid_weight,
+                );
+                if stride > across {
+                    out_full[across..].fill(T::default());
+                }
+                std::mem::swap(above, below);
+                src0 = src1;
+            }
+            cur_src = src0;
+        }
+
+        // Last row (`y_idx == down - 1`)
+        if let Some(last_out) = out_rows.next() {
+            let yl = uniform_y.last;
+            if yl.weight == 0 || yl.first == yl.second {
+                if cur_src == yl.first {
+                    last_out[..across].copy_from_slice(&above[..across]);
+                } else {
+                    uniform.mix_row(&mut last_out[..across], tile.row(yl.first as usize));
+                }
+            } else {
+                if cur_src != yl.first {
+                    uniform.mix_row(&mut above[..across], tile.row(yl.first as usize));
+                }
+                uniform.mix_row(&mut below[..across], tile.row(yl.second as usize));
+                T::mix_rows(
+                    &mut last_out[..across],
+                    &above[..across],
+                    &below[..across],
+                    yl.weight,
+                );
+            }
+            if stride > across {
+                last_out[across..].fill(T::default());
+            }
+        }
+        return Tile {
+            texels: slice,
+            stride,
+            width: across,
+            height: down,
+            is_padded: true,
+        };
+    }
+
+    let mut cached = [None::<u32>; 2];
+    let mut rows_iter = Position::along(rows, top, height, tile.height);
+    for out_full in slice.chunks_exact_mut(stride) {
+        let row = &mut out_full[..across];
+        let y = rows_iter.next().unwrap_or_default();
+        if y.weight == 0 || y.first == y.second {
+            if cached[0] == Some(y.first) {
+                row.copy_from_slice(&above[..across]);
+            } else if cached[1] == Some(y.first) {
+                row.copy_from_slice(&below[..across]);
+            } else {
+                uniform.mix_row(row, tile.row(y.first as usize));
+            }
+        } else {
+            if cached[1] == Some(y.first) {
+                std::mem::swap(above, below);
+                cached.swap(0, 1);
+            }
+            if cached[0] != Some(y.first) {
+                cached[0] = Some(y.first);
+                uniform.mix_row(&mut above[..across], tile.row(y.first as usize));
+            }
+            if cached[1] != Some(y.second) {
+                cached[1] = Some(y.second);
+                uniform.mix_row(&mut below[..across], tile.row(y.second as usize));
+            }
+            T::mix_rows(row, &above[..across], &below[..across], y.weight);
+        }
+        if stride > across {
+            out_full[across..].fill(T::default());
+        }
+    }
+    Tile {
+        texels: slice,
+        stride,
+        width: across,
+        height: down,
+        is_padded: true,
+    }
+}
+
 fn place_area_with_scratch<'a, T: Texel>(
     tile: Tile<'a, T>,
     bounds: &Bounds<ScaledPixels>,
@@ -513,9 +930,14 @@ fn place_area_with_scratch<'a, T: Texel>(
         && let Some(cols) = checked_from(origin.x, &columns, tile.width / 2)
         && let Some(rows) = checked_from(origin.y, &rows, tile.height / 2)
     {
-        return Some(Tile::build(buffer, cols.len(), rows.len(), |y, row| {
-            tile.halve_row(cols.clone(), rows.start + y, row);
-        }));
+        return Some(Tile::build_overwrite(
+            buffer,
+            cols.len(),
+            rows.len(),
+            |y, row| {
+                tile.halve_row(cols.clone(), rows.start + y, row);
+            },
+        ));
     }
     // A mirrored sprite starts at its right or bottom edge.
     let along = |scale: f32, start: f32, length: f32| {
@@ -529,7 +951,7 @@ fn place_area_with_scratch<'a, T: Texel>(
     let (top, height) = along(yy, origin.y, size.height);
     let (across, down) = (columns.len(), rows.len());
     if let Some(start) = consecutive_texels(columns.clone(), left, width, tile.width) {
-        let scaled = Tile::build(buffer, across, down, |offset, row| {
+        let scaled = Tile::build_overwrite(buffer, across, down, |offset, row| {
             let pixel = area.top + offset as i32;
             let y = Position::new((pixel as f32 + 0.5 - top) / height, tile.height);
             let part = |index: u32| &tile.row(index as usize)[start..start + across];
@@ -543,49 +965,17 @@ fn place_area_with_scratch<'a, T: Texel>(
     }
     if let Some(uniform) = UniformColumns::new(columns.clone(), left, width, tile.width) {
         let mut local = [Vec::new(), Vec::new()];
-        let [above, below] = scratch.unwrap_or(&mut local);
-        let mut cached = [None::<u32>; 2];
-        let mut rows_iter = Position::along(rows, top, height, tile.height);
-        let scaled = Tile::build(buffer, across, down, |_, row| {
-            let y = rows_iter.next().unwrap_or_default();
-            if y.weight == 0 || y.first == y.second {
-                if cached[0] == Some(y.first) {
-                    row.copy_from_slice(&above[..across]);
-                } else if cached[1] == Some(y.first) {
-                    row.copy_from_slice(&below[..across]);
-                } else {
-                    uniform.mix_row(row, tile.row(y.first as usize));
-                }
-                return;
-            }
-            if above.len() < across {
-                above.resize(across, T::default());
-            }
-            if below.len() < across {
-                below.resize(across, T::default());
-            }
-            if cached[1] == Some(y.first) {
-                std::mem::swap(above, below);
-                cached.swap(0, 1);
-            }
-            if cached[0] != Some(y.first) {
-                cached[0] = Some(y.first);
-                uniform.mix_row(&mut above[..across], tile.row(y.first as usize));
-            }
-            if cached[1] != Some(y.second) {
-                cached[1] = Some(y.second);
-                uniform.mix_row(&mut below[..across], tile.row(y.second as usize));
-            }
-            T::mix_rows(row, &above[..across], &below[..across], y.weight);
-        });
-        return Some(scaled);
+        let scratch = scratch.unwrap_or(&mut local);
+        return Some(place_uniform_columns(
+            tile, &uniform, rows, top, height, across, down, buffer, scratch,
+        ));
     }
     if let Some(start) = consecutive_texels(rows.clone(), top, height, tile.height) {
         let columns = Columns::new(
             Position::along(columns, left, width, tile.width),
             tile.width,
         );
-        let scaled = Tile::build(buffer, across, down, |y, row| {
+        let scaled = Tile::build_overwrite(buffer, across, down, |y, row| {
             T::mix_columns(row, tile.row(start + y), &columns);
         });
         return Some(scaled);
@@ -593,7 +983,7 @@ fn place_area_with_scratch<'a, T: Texel>(
     let columns = Position::along(columns, left, width, tile.width);
     let mut scaler = Scaler::new(columns, tile.width);
     let mut rows = Position::along(rows, top, height, tile.height);
-    let scaled = Tile::build(buffer, across, down, |_, row| {
+    let scaled = Tile::build_overwrite(buffer, across, down, |_, row| {
         scaler.sample_row(&tile, rows.next().unwrap_or_default(), row);
     });
     Some(scaled)
@@ -604,6 +994,8 @@ struct UniformColumns {
     first: Position,
     middle: Position,
     last: Position,
+    first_in_middle: bool,
+    last_in_middle: bool,
 }
 
 impl UniformColumns {
@@ -629,25 +1021,43 @@ impl UniformColumns {
             previous = position;
         }
         let last = positions.next()?;
+        let first_in_middle = first.first + 1 == middle.first
+            && first.second == middle.first
+            && first.weight == middle.weight;
+        let last_in_middle = last.first == previous.first + 1
+            && last.second == last.first + 1
+            && last.weight == middle.weight;
         Some(Self {
             first,
             middle,
             last,
+            first_in_middle,
+            last_in_middle,
         })
     }
 
+    #[inline(always)]
     fn mix_row<T: Texel>(&self, row: &mut [T], texels: &[T]) {
         let mix = |position: Position| {
             texels[position.first as usize].mix(texels[position.second as usize], position.weight)
         };
         let last = row.len() - 1;
-        row[0] = mix(self.first);
-        row[last] = mix(self.last);
-        let start = self.middle.first as usize;
+        let (dst_start, src_start) = if self.first_in_middle {
+            (0, self.first.first as usize)
+        } else {
+            row[0] = mix(self.first);
+            (1, self.middle.first as usize)
+        };
+        let dst_end = if self.last_in_middle {
+            row.len()
+        } else {
+            row[last] = mix(self.last);
+            last
+        };
         T::mix_rows(
-            &mut row[1..last],
-            &texels[start..],
-            &texels[start + 1..],
+            &mut row[dst_start..dst_end],
+            &texels[src_start..],
+            &texels[src_start + 1..],
             self.middle.weight,
         );
     }
@@ -667,6 +1077,136 @@ fn consecutive_texels(
         .enumerate()
         .all(|(i, p)| p.weight == 0 && p.first as usize == start + i)
         .then_some(start)
+}
+
+/// Whether `value` is a normal IEEE-754 power of two whose reciprocal is also exact and normal,
+/// guaranteeing `x / value == x * (1.0 / value)` bit-for-bit for every `f32`.
+#[inline(always)]
+fn is_exact_pow2(value: f32) -> bool {
+    let bits = value.to_bits();
+    let exp = (bits >> 23) & 0xff;
+    exp > 0 && exp < 254 && (bits & 0x007f_ffff) == 0
+}
+
+#[derive(Clone, Copy)]
+struct RotateAffine {
+    xx: f32,
+    xy: f32,
+    yx: f32,
+    yy: f32,
+    translate_x: f32,
+    translate_y: f32,
+    determinant: f32,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+#[inline(never)]
+fn rotate_rows_packed_pow2<T: Texel>(
+    packed: &PackedTile64<T>,
+    corners: &[[i64; 2]; 4],
+    area: DamageRegion,
+    affine: RotateAffine,
+    slice: &mut [T],
+    stride: usize,
+) {
+    let inv_w = 1.0 / affine.width;
+    let inv_h = 1.0 / affine.height;
+    let det_is_one = affine.determinant == 1.0;
+
+    for (row_idx, row_full) in slice.chunks_exact_mut(stride).enumerate() {
+        let y = area.top + row_idx as i32;
+        let columns = columns_inside(corners, y);
+        let (start, end) = (columns.start.max(area.left), columns.end.min(area.right));
+        if start >= end {
+            continue;
+        }
+        let from_top = y as f32 + 0.5 - affine.translate_y;
+        let xy_from_top = affine.xy * from_top;
+        let xx_from_top = affine.xx * from_top;
+        let texels = &mut row_full[(start - area.left) as usize..(end - area.left) as usize];
+        if det_is_one {
+            packed.sample_across(texels, |index| {
+                let from_left = (start + index as i32) as f32 + 0.5 - affine.translate_x;
+                let across = affine.yy * from_left - xy_from_top;
+                let down = xx_from_top - affine.yx * from_left;
+                [(across - affine.left) * inv_w, (down - affine.top) * inv_h]
+            });
+        } else {
+            packed.sample_across(texels, |index| {
+                let from_left = (start + index as i32) as f32 + 0.5 - affine.translate_x;
+                let across = (affine.yy * from_left - xy_from_top) / affine.determinant;
+                let down = (xx_from_top - affine.yx * from_left) / affine.determinant;
+                [(across - affine.left) * inv_w, (down - affine.top) * inv_h]
+            });
+        }
+    }
+}
+
+#[inline(never)]
+fn rotate_rows_packed_general<T: Texel>(
+    packed: &PackedTile64<T>,
+    corners: &[[i64; 2]; 4],
+    area: DamageRegion,
+    affine: RotateAffine,
+    slice: &mut [T],
+    stride: usize,
+) {
+    for (row_idx, row_full) in slice.chunks_exact_mut(stride).enumerate() {
+        let y = area.top + row_idx as i32;
+        let columns = columns_inside(corners, y);
+        let (start, end) = (columns.start.max(area.left), columns.end.min(area.right));
+        if start >= end {
+            continue;
+        }
+        let from_top = y as f32 + 0.5 - affine.translate_y;
+        let xy_from_top = affine.xy * from_top;
+        let xx_from_top = affine.xx * from_top;
+        let texels = &mut row_full[(start - area.left) as usize..(end - area.left) as usize];
+        packed.sample_across(texels, |index| {
+            let from_left = (start + index as i32) as f32 + 0.5 - affine.translate_x;
+            let across = (affine.yy * from_left - xy_from_top) / affine.determinant;
+            let down = (xx_from_top - affine.yx * from_left) / affine.determinant;
+            [
+                (across - affine.left) / affine.width,
+                (down - affine.top) / affine.height,
+            ]
+        });
+    }
+}
+
+#[inline(never)]
+fn rotate_rows_general<T: Texel>(
+    tile: Tile<'_, T>,
+    corners: &[[i64; 2]; 4],
+    area: DamageRegion,
+    affine: RotateAffine,
+    slice: &mut [T],
+    stride: usize,
+) {
+    for (row_idx, row_full) in slice.chunks_exact_mut(stride).enumerate() {
+        let y = area.top + row_idx as i32;
+        let columns = columns_inside(corners, y);
+        let (start, end) = (columns.start.max(area.left), columns.end.min(area.right));
+        if start >= end {
+            continue;
+        }
+        let from_top = y as f32 + 0.5 - affine.translate_y;
+        let xy_from_top = affine.xy * from_top;
+        let xx_from_top = affine.xx * from_top;
+        let texels = &mut row_full[(start - area.left) as usize..(end - area.left) as usize];
+        tile.sample_across(texels, |index| {
+            let from_left = (start + index as i32) as f32 + 0.5 - affine.translate_x;
+            let across = (affine.yy * from_left - xy_from_top) / affine.determinant;
+            let down = (xx_from_top - affine.yx * from_left) / affine.determinant;
+            [
+                (across - affine.left) / affine.width,
+                (down - affine.top) / affine.height,
+            ]
+        });
+    }
 }
 
 fn rotate<'a, T: Texel>(
@@ -714,22 +1254,40 @@ fn rotate<'a, T: Texel>(
     }
     let columns = (area.right - area.left) as usize;
     let rows = (area.bottom - area.top) as usize;
-    Some(Tile::build(buffer, columns, rows, |row, texels| {
-        let y = area.top + row as i32;
-        let columns = columns_inside(&corners, y);
-        let (start, end) = (columns.start.max(area.left), columns.end.min(area.right));
-        if start >= end {
-            return;
+    let stride = columns.next_multiple_of(BLOCK);
+    buffer.clear();
+    buffer.resize(stride * rows, T::default());
+    if stride > 0 && rows > 0 {
+        let affine = RotateAffine {
+            xx,
+            xy,
+            yx,
+            yy,
+            translate_x,
+            translate_y,
+            determinant,
+            left,
+            top,
+            width,
+            height,
+        };
+        if let Some(packed) = PackedTile64::new(&tile) {
+            if is_exact_pow2(width) && is_exact_pow2(height) {
+                rotate_rows_packed_pow2(&packed, &corners, area, affine, buffer, stride);
+            } else {
+                rotate_rows_packed_general(&packed, &corners, area, affine, buffer, stride);
+            }
+        } else {
+            rotate_rows_general(tile, &corners, area, affine, buffer, stride);
         }
-        let from_top = y as f32 + 0.5 - translate_y;
-        let texels = &mut texels[(start - area.left) as usize..(end - area.left) as usize];
-        tile.sample_across(texels, |index| {
-            let from_left = (start + index as i32) as f32 + 0.5 - translate_x;
-            let across = (yy * from_left - xy * from_top) / determinant;
-            let down = (xx * from_top - yx * from_left) / determinant;
-            [(across - left) / width, (down - top) / height]
-        });
-    }))
+    }
+    Some(Tile {
+        texels: buffer,
+        stride,
+        width: columns,
+        height: rows,
+        is_padded: true,
+    })
 }
 
 /// Corners of rotated sprites are brought this near, in 1/256 of a pixel, so that products of two
@@ -1474,5 +2032,187 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn monochrome_packed_lut_and_scaled_area_match_reference() {
+        let correction = GlyphCorrection::from_env();
+        // Verify packed 16-byte `mono_layers` LUT against scalar `blend::mix` for all 256
+        // coverage values and multiple tile widths/colors.
+        for color in [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.2, 0.55, 0.9, 0.63],
+            [1.0, 1.0, 1.0, 1.0],
+        ] {
+            let ink = Ink::new(color, false, &correction);
+            let ch = blend::channels(color);
+            for width in [1usize, 3, 4, 7, 16, 17, 33, 64] {
+                let height = 4;
+                let stride = width + 5;
+                let below: Vec<u32> = (0..stride * height)
+                    .map(|i| (i as u32).wrapping_mul(0x9e37_79b9))
+                    .collect();
+                let mut cov_buf = Vec::new();
+                let tile = Tile::build(&mut cov_buf, width, height, |y, row| {
+                    for (x, slot) in row.iter_mut().enumerate() {
+                        *slot = match (y, x % 4) {
+                            (0, _) => 0,
+                            (1, _) => 255,
+                            _ => ((y * 73 + x * 19 + 1) & 0xff) as u8,
+                        };
+                    }
+                });
+                let mut got = below.clone();
+                ink.blend_monochrome(&mut got, stride, tile);
+                let mut expected = below;
+                for y in 0..height {
+                    for x in 0..width {
+                        let cov = tile.row(y)[x];
+                        let w = weights(&ink, 0)[usize::from(cov)];
+                        let px = &mut expected[y * stride + x];
+                        let mut bytes = px.to_le_bytes();
+                        for (b, &c) in bytes.iter_mut().zip(&ch) {
+                            *b = blend::mix(c, w, *b);
+                        }
+                        *px = u32::from_le_bytes(bytes);
+                    }
+                }
+                assert_eq!(got, expected, "color={color:?} width={width}");
+            }
+        }
+
+        // Verify `place_monochrome_area` with reused `MonoScaleScratch` across growing/shrinking
+        // scaled and shifted glyphs matches direct `Tile::sample`.
+        let mut scratch = MonoScaleScratch::default();
+        let mut buffer = Vec::new();
+        for (src_w, src_h, dst_w, dst_h, ox, oy) in [
+            (18usize, 22usize, 27.0f32, 31.0f32, 1.3f32, 2.7f32),
+            (10, 12, 10.0, 12.0, 0.25, 0.6),
+            (40, 28, 19.5, 13.25, -0.4, 1.1),
+            (9, 11, 9.0, 15.0, 2.0, 0.35),
+            (11, 9, 17.0, 9.0, 0.45, 3.0),
+        ] {
+            let src: Vec<u8> = (0..src_w * src_h)
+                .map(|i| ((i * 53 + 11) & 0xff) as u8)
+                .collect();
+            let tile = Tile {
+                texels: &src,
+                stride: src_w,
+                width: src_w,
+                height: src_h,
+                is_padded: false,
+            };
+            let bounds = Bounds::new(
+                point(ScaledPixels(ox), ScaledPixels(oy)),
+                size(ScaledPixels(dst_w), ScaledPixels(dst_h)),
+            );
+            let area = DamageRegion {
+                left: 0,
+                top: 0,
+                right: dst_w.ceil() as i32 + 2,
+                bottom: dst_h.ceil() as i32 + 2,
+            };
+            let placed = place_monochrome_area(
+                tile,
+                &bounds,
+                &bounds,
+                &TransformationMatrix::unit(),
+                area,
+                &mut buffer,
+                &mut scratch,
+            )
+            .expect("valid placement");
+            for (dy, y) in Position::along(area.top..area.bottom, oy, dst_h, src_h).enumerate() {
+                for (dx, x) in Position::along(area.left..area.right, ox, dst_w, src_w).enumerate()
+                {
+                    assert_eq!(
+                        placed.row(dy)[dx],
+                        tile.sample(x, y),
+                        "{src_w}x{src_h}->{dst_w}x{dst_h} at ({dx},{dy})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotate_pow2_and_non_pow2_packed_and_unpacked_match_tile_sample() {
+        assert!(!is_exact_pow2(0.0));
+        assert!(!is_exact_pow2(-0.0));
+        assert!(!is_exact_pow2(f32::NAN));
+        assert!(!is_exact_pow2(f32::INFINITY));
+        assert!(!is_exact_pow2(f32::from_bits(1))); // subnormal
+        assert!(!is_exact_pow2(f32::from_bits(254 << 23))); // 2^127 reciprocal is subnormal
+        assert!(is_exact_pow2(f32::MIN_POSITIVE)); // 2^-126
+        assert!(is_exact_pow2(0.5));
+        assert!(is_exact_pow2(1.0));
+        assert!(is_exact_pow2(32.0));
+        assert!(is_exact_pow2(64.0));
+        assert!(!is_exact_pow2(3.0));
+        assert!(!is_exact_pow2(32.5));
+
+        let cases = [
+            // Packed + pow2 bounds (hits `rotate_rows_packed_pow2`).
+            (24usize, 24usize, 32.0f32, 32.0f32),
+            // Packed + non-pow2 bounds (hits `rotate_rows_packed_general`).
+            (24, 19, 30.0, 25.0),
+            // Unpacked (>= 64) (hits `rotate_rows_general`).
+            (66, 65, 64.0, 64.0),
+        ];
+        let mut buffer = Vec::new();
+        for (width, height, bw, bh) in cases {
+            let texels: Vec<u8> = (0..width * height)
+                .map(|i| ((i * 37 % 251) + 1) as u8)
+                .collect();
+            let tile = Tile {
+                texels: &texels,
+                stride: width,
+                width,
+                height,
+                is_padded: false,
+            };
+            let bounds = Bounds::new(
+                point(ScaledPixels(12.25), ScaledPixels(10.5)),
+                size(ScaledPixels(bw), ScaledPixels(bh)),
+            );
+            let area = DamageRegion {
+                left: 0,
+                top: 0,
+                right: 90,
+                bottom: 90,
+            };
+            let center = bounds.center();
+            for (angle, scale) in [(0.37f32, 1.0f32), (1.15, 1.25)] {
+                let transformation = TransformationMatrix::unit()
+                    .translate(center)
+                    .rotate(gpui::Radians(angle))
+                    .scale(size(scale, scale))
+                    .translate(point(-center.x, -center.y));
+                let rotated =
+                    rotate(tile, &bounds, &transformation, area, &mut buffer).expect("invertible");
+                let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
+                let [tx, ty] = transformation.translation;
+                let det = xx * yy - xy * yx;
+                for y in area.top..area.bottom {
+                    for x in area.left..area.right {
+                        let shown = rotated.row((y - area.top) as usize)[(x - area.left) as usize];
+                        if shown == 0 {
+                            continue;
+                        }
+                        let fl = x as f32 + 0.5 - tx;
+                        let ft = y as f32 + 0.5 - ty;
+                        let across = ((yy * fl - xy * ft) / det - bounds.origin.x.0) / bw;
+                        let down = ((xx * ft - yx * fl) / det - bounds.origin.y.0) / bh;
+                        let expected =
+                            tile.sample(Position::new(across, width), Position::new(down, height));
+                        assert_eq!(
+                            shown, expected,
+                            "case {width}x{height} ({bw}x{bh}) angle={angle} scale={scale} at ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

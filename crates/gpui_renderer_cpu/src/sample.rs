@@ -41,6 +41,307 @@ pub(crate) trait Texel: Default + bytemuck::Pod {
     }
 }
 
+#[inline(always)]
+fn mix_u8_rows_le127_chunk<const N: usize>(
+    out: &mut [u8; N],
+    base: &[u8; N],
+    other: &[u8; N],
+    weight: i16,
+) {
+    for i in 0..N {
+        out[i] = mix_u8_le127(base[i], other[i], weight);
+    }
+}
+
+fn mix_u8_rows_le127(row: &mut [u8], base: &[u8], other: &[u8], weight: i16) {
+    let len = row.len().min(base.len()).min(other.len());
+    let (row, base, other) = (&mut row[..len], &base[..len], &other[..len]);
+    if len >= 16 {
+        let (blocks, rest) = row.as_chunks_mut::<16>();
+        let base_blocks = base.as_chunks::<16>().0;
+        let other_blocks = other.as_chunks::<16>().0;
+        for ((out, a), b) in blocks.iter_mut().zip(base_blocks).zip(other_blocks) {
+            mix_u8_rows_le127_chunk(out, a, b, weight);
+        }
+        if !rest.is_empty()
+            && let (Some(out), Some(a), Some(b)) = (
+                row.last_chunk_mut::<16>(),
+                base.last_chunk::<16>(),
+                other.last_chunk::<16>(),
+            )
+        {
+            mix_u8_rows_le127_chunk(out, a, b, weight);
+        }
+        return;
+    }
+    if len >= 8 {
+        if let (Some(out), Some(a), Some(b)) = (
+            row.first_chunk_mut::<8>(),
+            base.first_chunk::<8>(),
+            other.first_chunk::<8>(),
+        ) {
+            mix_u8_rows_le127_chunk(out, a, b, weight);
+        }
+        if len > 8
+            && let (Some(out), Some(a), Some(b)) = (
+                row.last_chunk_mut::<8>(),
+                base.last_chunk::<8>(),
+                other.last_chunk::<8>(),
+            )
+        {
+            mix_u8_rows_le127_chunk(out, a, b, weight);
+        }
+        return;
+    }
+    if len >= 4 {
+        if let (Some(out), Some(a), Some(b)) = (
+            row.first_chunk_mut::<4>(),
+            base.first_chunk::<4>(),
+            other.first_chunk::<4>(),
+        ) {
+            mix_u8_rows_le127_chunk(out, a, b, weight);
+        }
+        if len > 4
+            && let (Some(out), Some(a), Some(b)) = (
+                row.last_chunk_mut::<4>(),
+                base.last_chunk::<4>(),
+                other.last_chunk::<4>(),
+            )
+        {
+            mix_u8_rows_le127_chunk(out, a, b, weight);
+        }
+        return;
+    }
+    for ((out, &a), &b) in row.iter_mut().zip(base).zip(other) {
+        *out = mix_u8_le127(a, b, weight);
+    }
+}
+
+#[inline(always)]
+fn mix_u8_rows_half_chunk<const N: usize>(out: &mut [u8; N], above: &[u8; N], below: &[u8; N]) {
+    for i in 0..N {
+        out[i] = ((u16::from(above[i]) + u16::from(below[i]) + 1) >> 1) as u8;
+    }
+}
+
+fn mix_u8_rows_half(row: &mut [u8], above: &[u8], below: &[u8]) {
+    let len = row.len().min(above.len()).min(below.len());
+    let (row, above, below) = (&mut row[..len], &above[..len], &below[..len]);
+    if len >= 16 {
+        let (blocks, rest) = row.as_chunks_mut::<16>();
+        let above_blocks = above.as_chunks::<16>().0;
+        let below_blocks = below.as_chunks::<16>().0;
+        for ((out, a), b) in blocks.iter_mut().zip(above_blocks).zip(below_blocks) {
+            mix_u8_rows_half_chunk(out, a, b);
+        }
+        if !rest.is_empty()
+            && let (Some(out), Some(a), Some(b)) = (
+                row.last_chunk_mut::<16>(),
+                above.last_chunk::<16>(),
+                below.last_chunk::<16>(),
+            )
+        {
+            mix_u8_rows_half_chunk(out, a, b);
+        }
+        return;
+    }
+    if len >= 8 {
+        if let (Some(out), Some(a), Some(b)) = (
+            row.first_chunk_mut::<8>(),
+            above.first_chunk::<8>(),
+            below.first_chunk::<8>(),
+        ) {
+            mix_u8_rows_half_chunk(out, a, b);
+        }
+        if len > 8
+            && let (Some(out), Some(a), Some(b)) = (
+                row.last_chunk_mut::<8>(),
+                above.last_chunk::<8>(),
+                below.last_chunk::<8>(),
+            )
+        {
+            mix_u8_rows_half_chunk(out, a, b);
+        }
+        return;
+    }
+    for ((out, &a), &b) in row.iter_mut().zip(above).zip(below) {
+        *out = ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
+    }
+}
+
+#[inline(always)]
+fn mix_columns_u8_fixed<const N: usize, const TABLE: usize>(
+    out: &mut [u8; N],
+    table: &[u8; TABLE],
+    first: &[u32; N],
+    second: &[u32; N],
+    weights: &[u16; N],
+) {
+    const { assert!(TABLE.is_power_of_two()) }
+    let mask = TABLE - 1;
+    let mut a = [0u8; N];
+    let mut b = [0u8; N];
+    for i in 0..N {
+        a[i] = table[(first[i] as usize) & mask];
+        b[i] = table[(second[i] as usize) & mask];
+    }
+    for i in 0..N {
+        out[i] = a[i].mix(b[i], weights[i]);
+    }
+}
+
+#[inline(always)]
+fn mix_columns_u8_table<const TABLE: usize>(
+    row: &mut [u8],
+    table: &[u8; TABLE],
+    first: &[u32],
+    second: &[u32],
+    weights: &[u16],
+) {
+    let len = row.len();
+    if len >= 16 {
+        let has_tail = {
+            let (row_16, rest) = row.as_chunks_mut::<16>();
+            let f_16 = first.as_chunks::<16>().0;
+            let s_16 = second.as_chunks::<16>().0;
+            let w_16 = weights.as_chunks::<16>().0;
+            for (((out, f), s), w) in row_16.iter_mut().zip(f_16).zip(s_16).zip(w_16) {
+                mix_columns_u8_fixed(out, table, f, s, w);
+            }
+            !rest.is_empty()
+        };
+        if has_tail
+            && let (Some(out), Some(f), Some(s), Some(w)) = (
+                row.last_chunk_mut::<16>(),
+                first.last_chunk::<16>(),
+                second.last_chunk::<16>(),
+                weights.last_chunk::<16>(),
+            )
+        {
+            mix_columns_u8_fixed(out, table, f, s, w);
+        }
+        return;
+    }
+    if len >= 8 {
+        if let (Some(out), Some(f), Some(s), Some(w)) = (
+            row.first_chunk_mut::<8>(),
+            first.first_chunk::<8>(),
+            second.first_chunk::<8>(),
+            weights.first_chunk::<8>(),
+        ) {
+            mix_columns_u8_fixed(out, table, f, s, w);
+        }
+        if len > 8
+            && let (Some(out), Some(f), Some(s), Some(w)) = (
+                row.last_chunk_mut::<8>(),
+                first.last_chunk::<8>(),
+                second.last_chunk::<8>(),
+                weights.last_chunk::<8>(),
+            )
+        {
+            mix_columns_u8_fixed(out, table, f, s, w);
+        }
+        return;
+    }
+    if len >= 4 {
+        if let (Some(out), Some(f), Some(s), Some(w)) = (
+            row.first_chunk_mut::<4>(),
+            first.first_chunk::<4>(),
+            second.first_chunk::<4>(),
+            weights.first_chunk::<4>(),
+        ) {
+            mix_columns_u8_fixed(out, table, f, s, w);
+        }
+        if len > 4
+            && let (Some(out), Some(f), Some(s), Some(w)) = (
+                row.last_chunk_mut::<4>(),
+                first.last_chunk::<4>(),
+                second.last_chunk::<4>(),
+                weights.last_chunk::<4>(),
+            )
+        {
+            mix_columns_u8_fixed(out, table, f, s, w);
+        }
+        return;
+    }
+    let mask = TABLE - 1;
+    for (((out, &f), &s), &w) in row.iter_mut().zip(first).zip(second).zip(weights) {
+        *out = table[(f as usize) & mask].mix(table[(s as usize) & mask], w);
+    }
+}
+
+/// Mixes a row of monochrome (`u8`) texels horizontally using precomputed `(first, second, weight)`
+/// columns without heap allocation or `u32`-specific layout classification.
+#[inline(never)]
+pub(crate) fn mix_columns_u8(
+    row: &mut [u8],
+    texels: &[u8],
+    first: &[u32],
+    second: &[u32],
+    weights: &[u16],
+    max_index: usize,
+) {
+    let len = row
+        .len()
+        .min(first.len())
+        .min(second.len())
+        .min(weights.len());
+    if len == 0 {
+        return;
+    }
+    let (row, first, second, weights) = (
+        &mut row[..len],
+        &first[..len],
+        &second[..len],
+        &weights[..len],
+    );
+    if max_index < texels.len() {
+        if max_index < 16
+            && let Some(table) = texels.first_chunk::<16>()
+        {
+            mix_columns_u8_table(row, table, first, second, weights);
+            return;
+        }
+        if max_index < 32
+            && let Some(table) = texels.first_chunk::<32>()
+        {
+            mix_columns_u8_table(row, table, first, second, weights);
+            return;
+        }
+        if max_index < 64
+            && let Some(table) = texels.first_chunk::<64>()
+        {
+            mix_columns_u8_table(row, table, first, second, weights);
+            return;
+        }
+        let texels = &texels[..=max_index];
+        let (row_8, row_rem) = row.as_chunks_mut::<8>();
+        let (f_8, f_rem) = first.as_chunks::<8>();
+        let (s_8, s_rem) = second.as_chunks::<8>();
+        let (w_8, w_rem) = weights.as_chunks::<8>();
+        for (((out, f), s), w) in row_8.iter_mut().zip(f_8).zip(s_8).zip(w_8) {
+            let mut a = [0u8; 8];
+            let mut b = [0u8; 8];
+            for i in 0..8 {
+                a[i] = texels[(f[i] as usize).min(max_index)];
+                b[i] = texels[(s[i] as usize).min(max_index)];
+            }
+            for i in 0..8 {
+                out[i] = a[i].mix(b[i], w[i]);
+            }
+        }
+        for (((out, &f), &s), &w) in row_rem.iter_mut().zip(f_rem).zip(s_rem).zip(w_rem) {
+            *out = texels[(f as usize).min(max_index)].mix(texels[(s as usize).min(max_index)], w);
+        }
+        return;
+    }
+    for i in 0..len {
+        let a = texels.get(first[i] as usize).copied().unwrap_or(0);
+        let b = texels.get(second[i] as usize).copied().unwrap_or(0);
+        row[i] = a.mix(b, weights[i]);
+    }
+}
+
 impl Texel for u8 {
     #[inline(always)]
     fn mix(self, other: Self, weight: u16) -> Self {
@@ -50,26 +351,18 @@ impl Texel for u8 {
     }
 
     fn mix_rows(row: &mut [Self], above: &[Self], below: &[Self], weight: u16) {
-        let len = row.len();
-        let inv = 256 - weight;
-        let (blocks, rest) = row.as_chunks_mut::<16>();
-        let (above_blocks, above_rest) = above[..len].as_chunks::<16>();
-        let (below_blocks, below_rest) = below[..len].as_chunks::<16>();
-        for ((out, a), b) in blocks.iter_mut().zip(above_blocks).zip(below_blocks) {
-            for i in 0..16 {
-                out[i] = ((u16::from(a[i]) * inv + u16::from(b[i]) * weight + 128) >> 8) as u8;
-            }
-        }
-        let (quads, rest) = rest.as_chunks_mut::<4>();
-        let (above_quads, above_rest) = above_rest.as_chunks::<4>();
-        let (below_quads, below_rest) = below_rest.as_chunks::<4>();
-        for ((out, a), b) in quads.iter_mut().zip(above_quads).zip(below_quads) {
-            for i in 0..4 {
-                out[i] = ((u16::from(a[i]) * inv + u16::from(b[i]) * weight + 128) >> 8) as u8;
-            }
-        }
-        for ((out, &a), &b) in rest.iter_mut().zip(above_rest).zip(below_rest) {
-            *out = ((u16::from(a) * inv + u16::from(b) * weight + 128) >> 8) as u8;
+        let len = row.len().min(above.len()).min(below.len());
+        let (row, above, below) = (&mut row[..len], &above[..len], &below[..len]);
+        if weight == 0 {
+            row.copy_from_slice(above);
+        } else if weight >= 256 {
+            row.copy_from_slice(below);
+        } else if weight == 128 {
+            mix_u8_rows_half(row, above, below);
+        } else if weight < 128 {
+            mix_u8_rows_le127(row, above, below, weight as i16);
+        } else {
+            mix_u8_rows_le127(row, below, above, (256 - weight) as i16);
         }
     }
 
@@ -115,25 +408,42 @@ fn mix_rows_le127_chunk<const N: usize>(
 
 #[inline(never)]
 fn mix_rows_le127(row: &mut [u32], base: &[u32], other: &[u32], weight: i16) {
-    let (blocks, rest) = row.as_chunks_mut::<16>();
-    let (base_blocks, rest_base) = base.as_chunks::<16>();
-    let (other_blocks, rest_other) = other.as_chunks::<16>();
-    for ((texels, base), other) in blocks.iter_mut().zip(base_blocks).zip(other_blocks) {
-        mix_rows_le127_chunk(texels, base, other, weight);
-    }
-    let (quads, rest) = rest.as_chunks_mut::<4>();
-    let (base_quads, rest_base) = rest_base.as_chunks::<4>();
-    let (other_quads, rest_other) = rest_other.as_chunks::<4>();
-    for ((texels, base), other) in quads.iter_mut().zip(base_quads).zip(other_quads) {
-        mix_rows_le127_chunk(texels, base, other, weight);
-    }
-    for ((texel, base), other) in rest.iter_mut().zip(rest_base).zip(rest_other) {
-        let mut bytes = base.to_le_bytes();
-        let other = other.to_le_bytes();
-        for (byte, other) in bytes.iter_mut().zip(other) {
-            *byte = mix_u8_le127(*byte, other, weight);
+    let len = row.len().min(base.len()).min(other.len());
+    let (row, base, other) = (&mut row[..len], &base[..len], &other[..len]);
+    if len < 4 {
+        for ((texel, base), other) in row.iter_mut().zip(base).zip(other) {
+            let mut bytes = base.to_le_bytes();
+            let other = other.to_le_bytes();
+            for (byte, other) in bytes.iter_mut().zip(other) {
+                *byte = mix_u8_le127(*byte, other, weight);
+            }
+            *texel = u32::from_le_bytes(bytes);
         }
-        *texel = u32::from_le_bytes(bytes);
+        return;
+    }
+    let has_tail = {
+        let (blocks, rest) = row.as_chunks_mut::<16>();
+        let (base_blocks, rest_base) = base.as_chunks::<16>();
+        let (other_blocks, rest_other) = other.as_chunks::<16>();
+        for ((texels, base), other) in blocks.iter_mut().zip(base_blocks).zip(other_blocks) {
+            mix_rows_le127_chunk(texels, base, other, weight);
+        }
+        let (quads, rest) = rest.as_chunks_mut::<4>();
+        let base_quads = rest_base.as_chunks::<4>().0;
+        let other_quads = rest_other.as_chunks::<4>().0;
+        for ((texels, base), other) in quads.iter_mut().zip(base_quads).zip(other_quads) {
+            mix_rows_le127_chunk(texels, base, other, weight);
+        }
+        !rest.is_empty()
+    };
+    if has_tail
+        && let (Some(texels), Some(base), Some(other)) = (
+            row.last_chunk_mut::<4>(),
+            base.last_chunk::<4>(),
+            other.last_chunk::<4>(),
+        )
+    {
+        mix_rows_le127_chunk(texels, base, other, weight);
     }
 }
 
@@ -153,25 +463,42 @@ fn mix_rows_half_chunk<const N: usize>(texels: &mut [u32; N], above: &[u32; N], 
 
 #[inline(never)]
 fn mix_rows_half(row: &mut [u32], above: &[u32], below: &[u32]) {
-    let (blocks, rest) = row.as_chunks_mut::<16>();
-    let (above_blocks, rest_above) = above.as_chunks::<16>();
-    let (below_blocks, rest_below) = below.as_chunks::<16>();
-    for ((texels, above), below) in blocks.iter_mut().zip(above_blocks).zip(below_blocks) {
-        mix_rows_half_chunk(texels, above, below);
-    }
-    let (quads, rest) = rest.as_chunks_mut::<4>();
-    let (above_quads, rest_above) = rest_above.as_chunks::<4>();
-    let (below_quads, rest_below) = rest_below.as_chunks::<4>();
-    for ((texels, above), below) in quads.iter_mut().zip(above_quads).zip(below_quads) {
-        mix_rows_half_chunk(texels, above, below);
-    }
-    for ((texel, above), below) in rest.iter_mut().zip(rest_above).zip(rest_below) {
-        let mut bytes = above.to_le_bytes();
-        let below = below.to_le_bytes();
-        for (byte, below) in bytes.iter_mut().zip(below) {
-            *byte = ((u16::from(*byte) + u16::from(below) + 1) >> 1) as u8;
+    let len = row.len().min(above.len()).min(below.len());
+    let (row, above, below) = (&mut row[..len], &above[..len], &below[..len]);
+    if len < 4 {
+        for ((texel, above), below) in row.iter_mut().zip(above).zip(below) {
+            let mut bytes = above.to_le_bytes();
+            let below = below.to_le_bytes();
+            for (byte, below) in bytes.iter_mut().zip(below) {
+                *byte = ((u16::from(*byte) + u16::from(below) + 1) >> 1) as u8;
+            }
+            *texel = u32::from_le_bytes(bytes);
         }
-        *texel = u32::from_le_bytes(bytes);
+        return;
+    }
+    let has_tail = {
+        let (blocks, rest) = row.as_chunks_mut::<16>();
+        let (above_blocks, rest_above) = above.as_chunks::<16>();
+        let (below_blocks, rest_below) = below.as_chunks::<16>();
+        for ((texels, above), below) in blocks.iter_mut().zip(above_blocks).zip(below_blocks) {
+            mix_rows_half_chunk(texels, above, below);
+        }
+        let (quads, rest) = rest.as_chunks_mut::<4>();
+        let above_quads = rest_above.as_chunks::<4>().0;
+        let below_quads = rest_below.as_chunks::<4>().0;
+        for ((texels, above), below) in quads.iter_mut().zip(above_quads).zip(below_quads) {
+            mix_rows_half_chunk(texels, above, below);
+        }
+        !rest.is_empty()
+    };
+    if has_tail
+        && let (Some(texels), Some(above), Some(below)) = (
+            row.last_chunk_mut::<4>(),
+            above.last_chunk::<4>(),
+            below.last_chunk::<4>(),
+        )
+    {
+        mix_rows_half_chunk(texels, above, below);
     }
 }
 
@@ -313,12 +640,38 @@ impl Texel for u32 {
                     return;
                 }
             }
+            PairLayout::Double { lead, start, pairs }
+                if row.len() == columns.first.len()
+                    && (*start as usize) + (*pairs as usize) < texels.len() =>
+            {
+                let lead = usize::from(*lead);
+                let start = *start as usize;
+                let pairs = *pairs as usize;
+                if lead == 1 {
+                    let [a, b] = pair(texels, columns.first[0]);
+                    row[0] = a.mix(b, columns.weights[0][0]);
+                }
+                let body_end = lead + pairs * 2;
+                mix_double_u32(
+                    &mut row[lead..body_end],
+                    &texels[start..start + pairs],
+                    &texels[start + 1..start + pairs + 1],
+                );
+                if body_end < row.len() {
+                    let [a, b] = pair(texels, columns.first[body_end]);
+                    row[body_end] = a.mix(b, columns.weights[body_end][0]);
+                }
+                return;
+            }
             PairLayout::Grouped(groups) if row.len() == columns.first.len() => {
                 if mix_groups(row, texels, groups, &columns.weights).is_some() {
                     return;
                 }
             }
-            PairLayout::Overlapping | PairLayout::Grouped(_) | PairLayout::Scattered => {}
+            PairLayout::Overlapping
+            | PairLayout::Double { .. }
+            | PairLayout::Grouped(_)
+            | PairLayout::Scattered => {}
         }
 
         /// How many texels are looked up before the first of them are mixed. A processor waits
@@ -365,6 +718,73 @@ impl Texel for u32 {
         } else {
             mix_rows_le127(row, below, above, (256 - weight) as i16);
         }
+    }
+}
+
+#[inline(always)]
+fn mix_quarter_u32_block<const N: usize>(out: &mut [u32; N], major: &[u32; N], minor: &[u32; N]) {
+    let mut a = major.map(u32::to_le_bytes);
+    let b = minor.map(u32::to_le_bytes);
+    for (byte, &other) in a.as_flattened_mut().iter_mut().zip(b.as_flattened()) {
+        *byte = ((u16::from(*byte) * 3 + u16::from(other) + 2) >> 2) as u8;
+    }
+    *out = a.map(u32::from_le_bytes);
+}
+
+/// Mixes consecutive source pairs at exact 2x horizontal upscale weights (64 and 192):
+/// `(3*a + b + 2) >> 2` and `(a + 3*b + 2) >> 2` per channel, matching `u8::mix` bit-for-bit.
+#[inline(never)]
+fn mix_double_u32(out: &mut [u32], left: &[u32], right: &[u32]) {
+    let pairs = left.len().min(right.len()).min(out.len() / 2);
+    let (out, left, right) = (&mut out[..pairs * 2], &left[..pairs], &right[..pairs]);
+    let (out_blocks, out_rem) = out.as_chunks_mut::<32>();
+    let (a_blocks, a_rem) = left.as_chunks::<16>();
+    let (b_blocks, b_rem) = right.as_chunks::<16>();
+    for ((dst, a), b) in out_blocks.iter_mut().zip(a_blocks).zip(b_blocks) {
+        let mut p0 = [0u32; 16];
+        let mut p1 = [0u32; 16];
+        mix_quarter_u32_block(&mut p0, a, b);
+        mix_quarter_u32_block(&mut p1, b, a);
+        for (pair, (&x, &y)) in dst
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(p0.iter().zip(&p1))
+        {
+            *pair = [x, y];
+        }
+    }
+    let (out_quads, out_tail_slice) = out_rem.as_chunks_mut::<8>();
+    let (a_quads, a_tail) = a_rem.as_chunks::<4>();
+    let (b_quads, b_tail) = b_rem.as_chunks::<4>();
+    for ((dst, a), b) in out_quads.iter_mut().zip(a_quads).zip(b_quads) {
+        let mut p0 = [0u32; 4];
+        let mut p1 = [0u32; 4];
+        mix_quarter_u32_block(&mut p0, a, b);
+        mix_quarter_u32_block(&mut p1, b, a);
+        for (pair, (&x, &y)) in dst
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(p0.iter().zip(&p1))
+        {
+            *pair = [x, y];
+        }
+    }
+    let out_tail = out_tail_slice.as_chunks_mut::<2>().0;
+    for ((dst, &a), &b) in out_tail.iter_mut().zip(a_tail).zip(b_tail) {
+        let a_bytes = a.to_le_bytes();
+        let b_bytes = b.to_le_bytes();
+        let mut o0 = [0u8; 4];
+        let mut o1 = [0u8; 4];
+        for c in 0..4 {
+            let av = u16::from(a_bytes[c]);
+            let bv = u16::from(b_bytes[c]);
+            let sum = av + bv;
+            o0[c] = ((sum + (av << 1) + 2) >> 2) as u8;
+            o1[c] = ((sum + (bv << 1) + 2) >> 2) as u8;
+        }
+        *dst = [u32::from_le_bytes(o0), u32::from_le_bytes(o1)];
     }
 }
 
@@ -466,7 +886,14 @@ impl Position {
     #[inline(always)]
     fn fixed(fraction: f32, length: usize) -> i32 {
         let last = length as f32 - 0.5;
-        ((fraction * length as f32).clamp(0.5, last) * 256.0) as i32 - 128
+        ((fraction * length as f32).max(0.5).min(last) * 256.0) as i32 - 128
+    }
+
+    /// Unsigned variant of [`fixed`](Self::fixed) for tiles with `length >= 1`.
+    #[inline(always)]
+    fn fixed_u32(fraction: f32, length: usize) -> u32 {
+        let last = length as f32 - 0.5;
+        (((fraction * length as f32).max(0.5).min(last) * 256.0) as u32).saturating_sub(128)
     }
 
     #[inline(always)]
@@ -520,6 +947,14 @@ enum PairLayout {
         /// Positions whose weight is neither 0 nor 256, when at most one eighth of the row differs.
         exceptions: SmallVec<[(u32, u16); 16]>,
     },
+    /// Exact 2x horizontal upscale: after `lead` (0 or 1) edge column, each pair of output
+    /// columns mixes consecutive source texels `(start + p, start + p + 1)` with weights 64 and
+    /// 192, followed by 0 or 1 trailing edge column.
+    Double {
+        lead: u8,
+        start: u32,
+        pairs: u32,
+    },
     /// Neighboring pairs are close to each other, as in a picture at two thirds of its width. The
     /// last group has the last columns once more, so that none is left over.
     Grouped(Vec<ColumnGroup>),
@@ -544,18 +979,21 @@ impl ColumnGroup {
     /// narrow or the pairs of a group are too far apart.
     fn split(first: &[u32], width: usize) -> Option<Vec<Self>> {
         let last = width.checked_sub(REACH + 1)? as u32;
-        let groups = first.as_chunks().0.iter().chain([first.last_chunk()?]);
-        groups
-            .map(|first| {
-                let start = first.iter().fold(last, |start, first| start.min(*first));
-                let offsets = first.map(|first| first - start);
-                let is_near = offsets.iter().all(|offset| *offset < REACH as u32);
-                is_near.then(|| Self {
-                    start,
-                    offsets: offsets.map(|offset| offset as u8),
-                })
-            })
-            .collect()
+        let last_chunk = first.last_chunk::<GROUP>()?;
+        let chunks = first.as_chunks::<GROUP>().0;
+        let mut out = Vec::with_capacity(chunks.len() + 1);
+        for chunk in chunks.iter().chain(std::iter::once(last_chunk)) {
+            let start = chunk.iter().fold(last, |start, &first| start.min(first));
+            let offsets = chunk.map(|first| first - start);
+            if !offsets.iter().all(|&offset| offset < REACH as u32) {
+                return None;
+            }
+            out.push(Self {
+                start,
+                offsets: offsets.map(|offset| offset as u8),
+            });
+        }
+        Some(out)
     }
 
     /// The remainder of an offset is the offset itself, but spares the check of each index.
@@ -576,6 +1014,45 @@ impl ColumnGroup {
         }
         Some(bytes.map(u32::from_le_bytes))
     }
+}
+
+/// Detects an exact 2x horizontal upscale layout (`weights` alternating 64 and 192 over
+/// consecutive source pairs after 0 or 1 leading edge column).
+fn detect_double_layout(
+    first: &[u32],
+    weights: &[Channels],
+    width: usize,
+) -> Option<(u8, u32, u32)> {
+    if first.len() < 8 || width <= 1 {
+        return None;
+    }
+    let lead = if weights[0][0] == 64 {
+        0usize
+    } else if weights[1][0] == 64 {
+        1usize
+    } else {
+        return None;
+    };
+    let pairs = (first.len() - lead) / 2;
+    if pairs < 4 {
+        return None;
+    }
+    let start = first[lead];
+    if (start as usize) + pairs >= width {
+        return None;
+    }
+    for p in 0..pairs {
+        let i = lead + p * 2;
+        let expected = start + p as u32;
+        if first[i] != expected
+            || first[i + 1] != expected
+            || weights[i][0] != 64
+            || weights[i + 1][0] != 192
+        {
+            return None;
+        }
+    }
+    Some((lead as u8, start, pairs as u32))
 }
 
 impl Columns {
@@ -657,6 +1134,9 @@ impl Columns {
                     _ => None,
                 };
                 PairLayout::Exact { stride, exceptions }
+            } else if let Some((lead, start, pairs)) = detect_double_layout(&first, &weights, width)
+            {
+                PairLayout::Double { lead, start, pairs }
             } else if let Some(groups) = ColumnGroup::split(&first, width) {
                 PairLayout::Grouped(groups)
             } else {
@@ -700,6 +1180,53 @@ impl<'a, T: Texel> Tile<'a, T> {
         }
         Self {
             texels: buffer,
+            stride,
+            width,
+            height,
+            is_padded: true,
+        }
+    }
+
+    /// Ensures `buffer` has space for `height` block-aligned rows of `width` texels and returns
+    /// the mutable backing slice and row stride without zeroing existing contents.
+    #[inline(always)]
+    pub(crate) fn prepare_overwrite(
+        buffer: &'a mut Vec<T>,
+        width: usize,
+        height: usize,
+    ) -> (&'a mut [T], usize) {
+        let stride = width.next_multiple_of(BLOCK);
+        let total = stride * height;
+        if buffer.len() < total {
+            buffer.resize(total, T::default());
+        }
+        (&mut buffer[..total], stride)
+    }
+
+    /// Like [`build`](Self::build), but reuses existing buffer storage without zeroing active
+    /// `[..width]` columns when `fill` overwrites every texel of each row.
+    #[inline(always)]
+    pub(crate) fn build_overwrite(
+        buffer: &'a mut Vec<T>,
+        width: usize,
+        height: usize,
+        mut fill: impl FnMut(usize, &mut [T]),
+    ) -> Self {
+        let (slice, stride) = Self::prepare_overwrite(buffer, width, height);
+        if stride > 0 {
+            if stride == width {
+                for (y, row) in slice.chunks_exact_mut(stride).enumerate() {
+                    fill(y, row);
+                }
+            } else {
+                for (y, row) in slice.chunks_exact_mut(stride).enumerate() {
+                    fill(y, &mut row[..width]);
+                    row[width..].fill(T::default());
+                }
+            }
+        }
+        Self {
+            texels: slice,
             stride,
             width,
             height,
@@ -768,36 +1295,204 @@ impl<'a, T: Texel> Tile<'a, T> {
         };
         across(y.first).mix(across(y.second), y.weight)
     }
+}
 
+/// Compact, power-of-two-strided copy of a small tile (`width <= 63 && height <= 63`) with its
+/// right column and bottom row duplicated so bilinear neighbor gathers at `idx`, `idx + 1`,
+/// `idx + 64`, `idx + 65` need zero multiplies, clamps, or bounds checks.
+pub(crate) struct PackedTile64<T> {
+    texels: [T; 65 * 64 + 1],
+    width: usize,
+    height: usize,
+}
+
+impl<T: Texel> PackedTile64<T> {
+    pub(crate) fn new(tile: &Tile<'_, T>) -> Option<Self> {
+        if tile.width == 0 || tile.height == 0 || tile.width > 63 || tile.height > 63 {
+            return None;
+        }
+        let mut texels = [T::default(); 65 * 64 + 1];
+        for y in 0..tile.height {
+            let src = tile.row(y);
+            let dst = &mut texels[y * 64..y * 64 + tile.width + 1];
+            dst[..tile.width].copy_from_slice(src);
+            dst[tile.width] = src[tile.width - 1];
+        }
+        let last_src = tile.height - 1;
+        let (before, after) = texels.split_at_mut(tile.height * 64);
+        after[..tile.width + 1]
+            .copy_from_slice(&before[last_src * 64..last_src * 64 + tile.width + 1]);
+        Some(Self {
+            texels,
+            width: tile.width,
+            height: tile.height,
+        })
+    }
+
+    #[inline(always)]
+    fn sample_chunk<const N: usize>(
+        &self,
+        out: &mut [T; N],
+        start: usize,
+        position: &impl Fn(usize) -> [f32; 2],
+    ) {
+        let mut across = [0u32; N];
+        let mut down = [0u32; N];
+        for index in 0..N {
+            let [x, y] = position(start + index);
+            across[index] = Position::fixed_u32(x, self.width);
+            down[index] = Position::fixed_u32(y, self.height);
+        }
+        let mut one = [T::default(); N];
+        let mut two = [T::default(); N];
+        let mut three = [T::default(); N];
+        let mut four = [T::default(); N];
+        let texels = &self.texels;
+        for index in 0..N {
+            let x0 = ((across[index] >> 8) as usize) & 63;
+            let y0 = ((down[index] >> 8) as usize) & 63;
+            let base = (y0 << 6) | x0;
+            one[index] = texels[base];
+            two[index] = texels[base + 1];
+            three[index] = texels[base + 64];
+            four[index] = texels[base + 65];
+        }
+        for index in 0..N {
+            let wx = (across[index] & 0xff) as u16;
+            let wy = (down[index] & 0xff) as u16;
+            let above = one[index].mix(two[index], wx);
+            out[index] = above.mix(three[index].mix(four[index], wx), wy);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn sample_across(&self, row: &mut [T], position: impl Fn(usize) -> [f32; 2]) {
+        let (chunks16, rest) = row.as_chunks_mut::<16>();
+        let mut start = 0;
+        for out in chunks16 {
+            self.sample_chunk::<16>(out, start, &position);
+            start += 16;
+        }
+        let (chunks4, tail) = rest.as_chunks_mut::<4>();
+        for out in chunks4 {
+            self.sample_chunk::<4>(out, start, &position);
+            start += 4;
+        }
+        let texels = &self.texels;
+        for (i, out) in tail.iter_mut().enumerate() {
+            let [x, y] = position(start + i);
+            let across = Position::fixed_u32(x, self.width);
+            let down = Position::fixed_u32(y, self.height);
+            let x0 = ((across >> 8) as usize) & 63;
+            let y0 = ((down >> 8) as usize) & 63;
+            let base = (y0 << 6) | x0;
+            let wx = (across & 0xff) as u16;
+            let wy = (down & 0xff) as u16;
+            let above = texels[base].mix(texels[base + 1], wx);
+            *out = above.mix(texels[base + 64].mix(texels[base + 65], wx), wy);
+        }
+    }
+}
+
+impl<'a, T: Texel> Tile<'a, T> {
     /// Samples a row whose positions don't follow the rows of the tile. `position` gives the
     /// fractions of the width and the height for the center of each pixel.
+    #[inline(always)]
     pub(crate) fn sample_across(&self, row: &mut [T], position: impl Fn(usize) -> [f32; 2]) {
-        // Each loop only does one kind of work, so that compilers turn all but the second into
-        // SIMD code.
+        if row.is_empty() || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let width = self.width;
+        let height = self.height;
+        let stride = self.stride;
+        let max_x = width - 1;
+        let max_y = height - 1;
+        let required = max_y * stride + width;
+        let texels = &self.texels[..required];
+        let last_idx = texels.len() - 1;
+
+        // Each loop only does one kind of work, so that compilers turn the coordinate and blend
+        // loops into SIMD code without intermediate copies.
         const MANY: usize = 16;
-        for (start, row) in (0..).step_by(MANY).zip(row.chunks_mut(MANY)) {
-            let (mut across, mut down) = ([0; MANY], [0; MANY]);
-            for (index, (across, down)) in across.iter_mut().zip(&mut down).enumerate() {
-                let [x, y] = position(start + index);
-                *across = Position::fixed(x, self.width);
-                *down = Position::fixed(y, self.height);
-            }
-            let mut neighbors = [[T::default(); MANY]; 4];
-            let [one, two, three, four] = &mut neighbors;
-            for index in 0..row.len() {
-                let x = Position::at(across[index], self.width);
-                let y = Position::at(down[index], self.height);
-                let [above, below] = [y.first, y.second].map(|y| self.row(y as usize));
-                (one[index], two[index]) = (above[x.first as usize], above[x.second as usize]);
-                (three[index], four[index]) = (below[x.first as usize], below[x.second as usize]);
-            }
-            let mut mixed = [T::default(); MANY];
+        let (chunks, rest) = row.as_chunks_mut::<MANY>();
+        let mut start = 0;
+        for out in chunks {
+            let (mut across, mut down) = ([0u32; MANY], [0u32; MANY]);
             for index in 0..MANY {
-                let [x, y] = [across[index], down[index]].map(|fixed| (fixed & 0xff) as u16);
-                let above = one[index].mix(two[index], x);
-                mixed[index] = above.mix(three[index].mix(four[index], x), y);
+                let [x, y] = position(start + index);
+                across[index] = Position::fixed_u32(x, width);
+                down[index] = Position::fixed_u32(y, height);
             }
-            row.copy_from_slice(&mixed[..row.len()]);
+            let mut one = [T::default(); MANY];
+            let mut two = [T::default(); MANY];
+            let mut three = [T::default(); MANY];
+            let mut four = [T::default(); MANY];
+            for index in 0..MANY {
+                let x0 = ((across[index] >> 8) as usize).min(max_x);
+                let x1 = if x0 < max_x { x0 + 1 } else { x0 };
+                let y0 = ((down[index] >> 8) as usize).min(max_y);
+                let r0 = y0 * stride;
+                let r1 = if y0 < max_y { r0 + stride } else { r0 };
+                one[index] = texels[(r0 + x0).min(last_idx)];
+                two[index] = texels[(r0 + x1).min(last_idx)];
+                three[index] = texels[(r1 + x0).min(last_idx)];
+                four[index] = texels[(r1 + x1).min(last_idx)];
+            }
+            for index in 0..MANY {
+                let wx = (across[index] & 0xff) as u16;
+                let wy = (down[index] & 0xff) as u16;
+                let above = one[index].mix(two[index], wx);
+                out[index] = above.mix(three[index].mix(four[index], wx), wy);
+            }
+            start += MANY;
+        }
+        let (chunks4, tail) = rest.as_chunks_mut::<4>();
+        for out in chunks4 {
+            let (mut across, mut down) = ([0u32; 4], [0u32; 4]);
+            for index in 0..4 {
+                let [x, y] = position(start + index);
+                across[index] = Position::fixed_u32(x, width);
+                down[index] = Position::fixed_u32(y, height);
+            }
+            let mut one = [T::default(); 4];
+            let mut two = [T::default(); 4];
+            let mut three = [T::default(); 4];
+            let mut four = [T::default(); 4];
+            for index in 0..4 {
+                let x0 = ((across[index] >> 8) as usize).min(max_x);
+                let x1 = if x0 < max_x { x0 + 1 } else { x0 };
+                let y0 = ((down[index] >> 8) as usize).min(max_y);
+                let r0 = y0 * stride;
+                let r1 = if y0 < max_y { r0 + stride } else { r0 };
+                one[index] = texels[(r0 + x0).min(last_idx)];
+                two[index] = texels[(r0 + x1).min(last_idx)];
+                three[index] = texels[(r1 + x0).min(last_idx)];
+                four[index] = texels[(r1 + x1).min(last_idx)];
+            }
+            for index in 0..4 {
+                let wx = (across[index] & 0xff) as u16;
+                let wy = (down[index] & 0xff) as u16;
+                let above = one[index].mix(two[index], wx);
+                out[index] = above.mix(three[index].mix(four[index], wx), wy);
+            }
+            start += 4;
+        }
+        for (i, out) in tail.iter_mut().enumerate() {
+            let [x, y] = position(start + i);
+            let across = Position::fixed_u32(x, width);
+            let down = Position::fixed_u32(y, height);
+            let x0 = ((across >> 8) as usize).min(max_x);
+            let x1 = if x0 < max_x { x0 + 1 } else { x0 };
+            let y0 = ((down >> 8) as usize).min(max_y);
+            let r0 = y0 * stride;
+            let r1 = if y0 < max_y { r0 + stride } else { r0 };
+            let wx = (across & 0xff) as u16;
+            let wy = (down & 0xff) as u16;
+            let above = texels[(r0 + x0).min(last_idx)].mix(texels[(r0 + x1).min(last_idx)], wx);
+            *out = above.mix(
+                texels[(r1 + x0).min(last_idx)].mix(texels[(r1 + x1).min(last_idx)], wx),
+                wy,
+            );
         }
     }
 
@@ -1396,6 +2091,188 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn packed_tile64_matches_tile_sample_across_and_rejects_oversized() {
+        let mut seed = 0x1234_9876_u32;
+        let mut frac = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as f32 / 40000.0 - 0.3
+        };
+        let oversized = vec![0u8; 64 * 64];
+        assert!(
+            PackedTile64::new(&Tile {
+                texels: &oversized,
+                stride: 64,
+                width: 64,
+                height: 1,
+                is_padded: false,
+            })
+            .is_none()
+        );
+        assert!(
+            PackedTile64::new(&Tile {
+                texels: &oversized,
+                stride: 64,
+                width: 1,
+                height: 64,
+                is_padded: false,
+            })
+            .is_none()
+        );
+        for (width, height) in [(1, 1), (1, 63), (63, 1), (17, 23), (48, 48), (63, 63)] {
+            let stride = width + 5;
+            let texels_u8: Vec<u8> = (0..stride * height)
+                .map(|i| ((i * 41 + 17) & 0xff) as u8)
+                .collect();
+            let tile_u8 = Tile {
+                texels: &texels_u8,
+                stride,
+                width,
+                height,
+                is_padded: false,
+            };
+            let packed_u8 = PackedTile64::new(&tile_u8).expect("fits in PackedTile64");
+            let texels_u32: Vec<u32> = (0..stride * height)
+                .map(|i| (i as u32).wrapping_mul(0x9e37_79b9))
+                .collect();
+            let tile_u32 = Tile {
+                texels: &texels_u32,
+                stride,
+                width,
+                height,
+                is_padded: false,
+            };
+            let packed_u32 = PackedTile64::new(&tile_u32).expect("fits in PackedTile64");
+            for len in [0, 1, 3, 4, 5, 15, 16, 17, 31, 32, 37] {
+                let positions: Vec<[f32; 2]> = (0..len).map(|_| [frac(), frac()]).collect();
+                let mut got_u8 = vec![0u8; len];
+                let mut ref_u8 = vec![0u8; len];
+                packed_u8.sample_across(&mut got_u8, |i| positions[i]);
+                tile_u8.sample_across(&mut ref_u8, |i| positions[i]);
+                assert_eq!(got_u8, ref_u8, "u8 {width}x{height} len={len}");
+                let mut got_u32 = vec![0u32; len];
+                let mut ref_u32 = vec![0u32; len];
+                packed_u32.sample_across(&mut got_u32, |i| positions[i]);
+                tile_u32.sample_across(&mut ref_u32, |i| positions[i]);
+                assert_eq!(got_u32, ref_u32, "u32 {width}x{height} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn double_upscale_layout_matches_scalar_mix_across_widths_and_clips() {
+        for src in [2usize, 3, 16, 17, 19, 32, 33, 64, 1280] {
+            let dst = src * 2;
+            let pixels: Vec<u32> = (0..src)
+                .map(|i| (i as u32).wrapping_mul(0x2916_fa83) ^ 0x55aa_33cc)
+                .collect();
+            let clips = [
+                0..dst as i32,
+                1..dst as i32,
+                2..dst as i32,
+                3..(dst as i32 - 1).max(3),
+                0..(dst as i32).min(37),
+            ];
+            for range in clips {
+                if range.is_empty() {
+                    continue;
+                }
+                let positions: Vec<Position> =
+                    Position::along(range.clone(), 0.0, dst as f32, src).collect();
+                let columns = Columns::new(positions.iter().copied(), src);
+                if matches!(src, 16 | 32 | 64 | 1280)
+                    && range.len() >= 16
+                    && range.start <= 2
+                    && range.end >= dst as i32 - 2
+                {
+                    assert!(
+                        matches!(columns.layout, PairLayout::Double { .. }),
+                        "expected PairLayout::Double for src={src} range={range:?}"
+                    );
+                }
+                let mut got = vec![0u32; positions.len()];
+                u32::mix_columns(&mut got, &pixels, &columns);
+                let expected: Vec<u32> = positions
+                    .iter()
+                    .map(|p| pixels[p.first as usize].mix(pixels[p.second as usize], p.weight))
+                    .collect();
+                assert_eq!(got, expected, "src={src} range={range:?}");
+            }
+        }
+        // Shifted or non-2x scales must still match scalar mix without mis-triggering Double.
+        let src = 64usize;
+        let pixels: Vec<u32> = (0..src)
+            .map(|i| (i as u32).wrapping_mul(0x85eb_ca6b))
+            .collect();
+        for (dst, offset) in [(128usize, 0.25f32), (127, 0.0), (129, 0.0)] {
+            let positions: Vec<Position> =
+                Position::along(0..dst as i32, offset, dst as f32, src).collect();
+            let columns = Columns::new(positions.iter().copied(), src);
+            assert!(!matches!(columns.layout, PairLayout::Double { .. }));
+            let mut got = vec![0u32; dst];
+            u32::mix_columns(&mut got, &pixels, &columns);
+            let expected: Vec<u32> = positions
+                .iter()
+                .map(|p| pixels[p.first as usize].mix(pixels[p.second as usize], p.weight))
+                .collect();
+            assert_eq!(got, expected, "dst={dst} offset={offset}");
+        }
+    }
+
+    #[test]
+    fn mix_columns_u8_tiers_and_prepare_overwrite_handle_dirty_buffers() {
+        for src_len in [1usize, 8, 16, 25, 32, 48, 64, 96] {
+            let texels: Vec<u8> = (0..src_len).map(|i| ((i * 29 + 5) & 0xff) as u8).collect();
+            for dst_len in [1usize, 7, 16, 17, 32, 33, 64, 65, 80] {
+                let positions: Vec<Position> =
+                    Position::along(0..dst_len as i32, 0.3, dst_len as f32, src_len).collect();
+                let first: Vec<u32> = positions.iter().map(|p| p.first).collect();
+                let second: Vec<u32> = positions.iter().map(|p| p.second).collect();
+                let weights: Vec<u16> = positions.iter().map(|p| p.weight).collect();
+                let max_index = positions
+                    .iter()
+                    .map(|p| p.first.max(p.second) as usize)
+                    .max()
+                    .unwrap_or(0);
+                let mut got = vec![0u8; dst_len];
+                mix_columns_u8(&mut got, &texels, &first, &second, &weights, max_index);
+                let expected: Vec<u8> = positions
+                    .iter()
+                    .map(|p| texels[p.first as usize].mix(texels[p.second as usize], p.weight))
+                    .collect();
+                assert_eq!(got, expected, "src={src_len} dst={dst_len}");
+            }
+        }
+        // Dirty buffer reuse and zero-size safety for `Tile::build_overwrite`.
+        let mut buf = vec![0xAAu8; 256];
+        let empty = Tile::build_overwrite(&mut buf, 0, 4, |_, _| panic!("should not run"));
+        assert_eq!(empty.width, 0);
+        assert_eq!(empty.stride, 0);
+        let tile = Tile::build_overwrite(&mut buf, 5, 3, |y, row| {
+            for (x, slot) in row.iter_mut().enumerate() {
+                *slot = (y * 10 + x + 1) as u8;
+            }
+        });
+        assert!(tile.is_padded);
+        for y in 0..3 {
+            assert_eq!(
+                &tile.row(y)[..5],
+                &[
+                    (y * 10 + 1) as u8,
+                    (y * 10 + 2) as u8,
+                    (y * 10 + 3) as u8,
+                    (y * 10 + 4) as u8,
+                    (y * 10 + 5) as u8,
+                ]
+            );
+            assert!(
+                tile.texels[y * tile.stride + 5..(y + 1) * tile.stride]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
         }
     }
 }

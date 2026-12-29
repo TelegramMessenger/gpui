@@ -29,9 +29,15 @@ pub(crate) struct Paths {
     /// The winding number along the ray up, for each column of the current row.
     winding_up: Vec<f32>,
     coverage: Vec<f32>,
-    /// Whether any curve wrote to `left` or `up` on a given tile row during `cross`.
+    /// Per-row bitmask of 4-pixel column blocks touched in `left`/`up` during `cross`.
+    /// Each row uses `mask_words` `u64` words (`bit b` covers columns `4*b..4*b+4`).
     /// Cleared at the end of `fill_rows` so direct test calls to `fill` safely read all buffers.
-    row_has_crossings: Vec<bool>,
+    row_masks: Vec<u64>,
+    /// Number of `u64` words per row in `row_masks`.
+    mask_words: usize,
+    /// Whether `self.left.{steps,closeness}` and `self.up.{steps,closeness}` are already zeroed
+    /// everywhere and only need growth on the next `cross`.
+    buffers_clean: bool,
     /// Whether `self.winding_up` is guaranteed uniform across all columns on rows before the
     /// first crossing. Reset to `false` at the end of `fill_rows` so direct test calls safely
     /// read `self.up.first_steps`.
@@ -51,6 +57,7 @@ struct Crossings {
 }
 
 impl Crossings {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn reset(&mut self, pixels: usize, lines: usize) {
         for (values, length) in [
             (&mut self.steps, pixels),
@@ -64,6 +71,37 @@ impl Crossings {
                 values[..length].fill(0.0);
                 values.truncate(length);
             }
+        }
+    }
+
+    /// Prepares crossing buffers for a tile with `pixels` cells and `lines` edge steps.
+    /// When `already_clean` is true, `steps` and `closeness` are guaranteed all-zero across their
+    /// current length, avoiding full-tile `memset`.
+    fn prepare(&mut self, pixels: usize, lines: usize, already_clean: bool) {
+        if already_clean {
+            if self.steps.len() < pixels {
+                self.steps.resize(pixels, 0.0);
+            }
+            if self.closeness.len() < pixels {
+                self.closeness.resize(pixels, 0.0);
+            }
+        } else {
+            for values in [&mut self.steps, &mut self.closeness] {
+                if values.len() < pixels {
+                    values.clear();
+                    values.resize(pixels, 0.0);
+                } else {
+                    values[..pixels].fill(0.0);
+                    values.truncate(pixels);
+                }
+            }
+        }
+        if self.first_steps.len() < lines {
+            self.first_steps.clear();
+            self.first_steps.resize(lines, 0.0);
+        } else {
+            self.first_steps[..lines].fill(0.0);
+            self.first_steps.truncate(lines);
         }
     }
 
@@ -82,6 +120,47 @@ impl Crossings {
 }
 
 impl Paths {
+    #[inline(always)]
+    fn mark_col(&mut self, row_idx: usize, col: usize) {
+        let block = col >> 2;
+        self.row_masks[row_idx * self.mask_words + (block >> 6)] |= 1u64 << (block & 63);
+    }
+
+    #[inline(always)]
+    fn mark_col_range(&mut self, row_idx: usize, start_col: usize, end_col: usize) {
+        if start_col >= end_col {
+            return;
+        }
+        let first_block = start_col >> 2;
+        let last_block = (end_col - 1) >> 2;
+        let row_base = row_idx * self.mask_words;
+        let first_word = first_block >> 6;
+        let last_word = last_block >> 6;
+        if first_word == last_word {
+            let lo = first_block & 63;
+            let hi = last_block & 63;
+            let mask = (!0u64 << lo) & (!0u64 >> (63 - hi));
+            self.row_masks[row_base + first_word] |= mask;
+        } else {
+            self.row_masks[row_base + first_word] |= !0u64 << (first_block & 63);
+            for w in first_word + 1..last_word {
+                self.row_masks[row_base + w] = !0u64;
+            }
+            self.row_masks[row_base + last_word] |= !0u64 >> (63 - (last_block & 63));
+        }
+    }
+
+    #[cfg(test)]
+    fn row_has_any_crossing(&self, row_idx: usize) -> bool {
+        if self.mask_words == 0 {
+            return false;
+        }
+        let base = row_idx * self.mask_words;
+        self.row_masks[base..base + self.mask_words]
+            .iter()
+            .any(|&w| w != 0)
+    }
+
     pub(crate) fn draw(
         &mut self,
         path: &PaintedPath,
@@ -133,10 +212,15 @@ impl Paths {
     fn cross(&mut self, tile: &PathTile, curves: &[PathCurve], area: DamageRegion) {
         let width = (area.right - area.left) as usize;
         let height = (area.bottom - area.top) as usize;
-        self.left.reset(width * height, height);
-        self.up.reset(width * height, width);
-        self.row_has_crossings.clear();
-        self.row_has_crossings.resize(height, false);
+        let clean = self.buffers_clean;
+        self.buffers_clean = false;
+        self.left.prepare(width * height, height, clean);
+        self.up.prepare(width * height, width, clean);
+        let blocks = width.div_ceil(4);
+        let mask_words = blocks.div_ceil(64).max(1);
+        self.mask_words = mask_words;
+        self.row_masks.clear();
+        self.row_masks.resize(height * mask_words, 0);
         self.up_first_steps_zero = true;
 
         for curve in curves {
@@ -187,13 +271,18 @@ impl Paths {
         let column = crossing.floor() as i32;
         if column < area.left {
             self.left.steps[row_offset] += sign;
-            self.row_has_crossings[row_idx] = true;
+            self.mark_col(row_idx, 0);
         } else if column < area.right {
-            let pixel = row_offset + (column - area.left) as usize;
-            let next = (column + 1 < area.right).then_some(pixel + 1);
+            let col = (column - area.left) as usize;
+            let pixel = row_offset + col;
+            let has_next = column + 1 < area.right;
+            let next = has_next.then_some(pixel + 1);
             let covered = (column + 1) as f32 - crossing;
             self.left.add(pixel, next, covered, sign);
-            self.row_has_crossings[row_idx] = true;
+            self.mark_col(row_idx, col);
+            if has_next {
+                self.mark_col(row_idx, col + 1);
+            }
         }
     }
 
@@ -215,7 +304,7 @@ impl Paths {
             if column < area.left {
                 for _ in row_start..row_end {
                     self.left.steps[row_offset] += sign;
-                    self.row_has_crossings[row_idx] = true;
+                    self.mark_col(row_idx, 0);
                     row_idx += 1;
                     row_offset += width;
                 }
@@ -233,7 +322,10 @@ impl Paths {
                         self.left.steps[pixel + 1] += step_next;
                     }
                     self.left.closeness[pixel] = self.left.closeness[pixel].max(closeness);
-                    self.row_has_crossings[row_idx] = true;
+                    self.mark_col(row_idx, col_offset);
+                    if has_next {
+                        self.mark_col(row_idx, col_offset + 1);
+                    }
                     row_idx += 1;
                     row_offset += width;
                 }
@@ -259,11 +351,30 @@ impl Paths {
         rows: Range<i32>,
         root: impl Fn(f32) -> f32,
     ) {
-        for y in rows {
+        let mut y = rows.start;
+        let end = rows.end;
+        let mut row = (y - area.top) as usize;
+        let mut row_offset = row * width;
+        while y + 4 <= end {
+            let mut crossings = [0.0f32; 4];
+            for (i, slot) in crossings.iter_mut().enumerate() {
+                let t = root(curve.p0.y - ((y + i as i32) as f32 + 0.5));
+                *slot = (curve.a.x * t + curve.b.x) * t + curve.p0.x;
+            }
+            for crossing in crossings {
+                self.record_left_crossing(row, row_offset, crossing, curve.sign, area);
+                row += 1;
+                row_offset += width;
+            }
+            y += 4;
+        }
+        while y < end {
             let t = root(curve.p0.y - (y as f32 + 0.5));
             let crossing = (curve.a.x * t + curve.b.x) * t + curve.p0.x;
-            let row = (y - area.top) as usize;
-            self.record_left_crossing(row, row * width, crossing, curve.sign, area);
+            self.record_left_crossing(row, row_offset, crossing, curve.sign, area);
+            row += 1;
+            row_offset += width;
+            y += 1;
         }
     }
 
@@ -279,16 +390,16 @@ impl Paths {
         let row = crossing.floor() as i32;
         if row < area.top {
             self.up.steps[column] += step;
-            self.row_has_crossings[0] = true;
+            self.mark_col(0, column);
         } else if row < area.bottom {
             let row_idx = (row - area.top) as usize;
             let pixel = row_idx * width + column;
             let has_next = row + 1 < area.bottom;
             let next = has_next.then_some(pixel + width);
             self.up.add(pixel, next, (row + 1) as f32 - crossing, step);
-            self.row_has_crossings[row_idx] = true;
+            self.mark_col(row_idx, column);
             if has_next {
-                self.row_has_crossings[row_idx + 1] = true;
+                self.mark_col(row_idx + 1, column);
             }
         }
     }
@@ -303,13 +414,15 @@ impl Paths {
     ) {
         let direction = if curve.p1.x > curve.p0.x { 1.0 } else { -1.0 };
         let step = -curve.sign * direction;
-        let mut column = (col_start - area.left) as usize;
+        let col_start_off = (col_start - area.left) as usize;
+        let col_end_off = (col_end - area.left) as usize;
+        let mut column = col_start_off;
 
         if curve.a.y == 0.0 && curve.b.y == 0.0 {
             let crossing = curve.p0.y;
             let row = crossing.floor() as i32;
             if row < area.top {
-                self.row_has_crossings[0] = true;
+                self.mark_col_range(0, col_start_off, col_end_off);
                 for _ in col_start..col_end {
                     self.up.steps[column] += step;
                     column += 1;
@@ -322,9 +435,9 @@ impl Paths {
                 let closeness = 1.0 - 2.0 * (covered - 0.5).abs();
                 let step_cur = step * covered;
                 let step_next = step * (1.0 - covered);
-                self.row_has_crossings[row_idx] = true;
+                self.mark_col_range(row_idx, col_start_off, col_end_off);
                 if has_next {
-                    self.row_has_crossings[row_idx + 1] = true;
+                    self.mark_col_range(row_idx + 1, col_start_off, col_end_off);
                 }
                 for _ in col_start..col_end {
                     let pixel = row_offset + column;
@@ -359,11 +472,49 @@ impl Paths {
         step: f32,
         root: impl Fn(f32) -> f32,
     ) {
-        for x in columns {
+        let mut x = columns.start;
+        let end = columns.end;
+        let mut column = (x - area.left) as usize;
+        while x + 4 <= end {
+            let mut crossings = [0.0f32; 4];
+            for (i, slot) in crossings.iter_mut().enumerate() {
+                let t = root(curve.p0.x - ((x + i as i32) as f32 + 0.5));
+                *slot = (curve.a.y * t + curve.b.y) * t + curve.p0.y;
+            }
+            for crossing in crossings {
+                self.record_up_crossing(column, crossing, step, area, width);
+                column += 1;
+            }
+            x += 4;
+        }
+        while x < end {
             let t = root(curve.p0.x - (x as f32 + 0.5));
             let crossing = (curve.a.y * t + curve.b.y) * t + curve.p0.y;
-            let column = (x - area.left) as usize;
             self.record_up_crossing(column, crossing, step, area, width);
+            column += 1;
+            x += 1;
+        }
+    }
+
+    fn clear_masked_blocks(&mut self, width: usize, height: usize) {
+        let mask_words = self.mask_words;
+        for row_idx in 0..height {
+            let base = row_idx * width;
+            let mask_base = row_idx * mask_words;
+            for w in 0..mask_words {
+                let mut bits = self.row_masks[mask_base + w];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let col = (w * 64 + tz) * 4;
+                    let end = (col + 4).min(width);
+                    let range = base + col..base + end;
+                    self.left.steps[range.clone()].fill(0.0);
+                    self.left.closeness[range.clone()].fill(0.0);
+                    self.up.steps[range.clone()].fill(0.0);
+                    self.up.closeness[range].fill(0.0);
+                }
+            }
         }
     }
 
@@ -390,6 +541,9 @@ impl Paths {
         area: DamageRegion,
     ) {
         let width = (area.right - area.left) as usize;
+        let height = (area.bottom - area.top) as usize;
+        let mask_words = self.mask_words;
+        let has_masks = mask_words > 0 && self.row_masks.len() == height * mask_words;
         let mut up_uniform = self.up_first_steps_zero;
         self.winding_up.clear();
         if up_uniform {
@@ -406,7 +560,12 @@ impl Paths {
             BackgroundPaint::Solid { color, four, .. } => {
                 let alpha = color[3];
                 if alpha <= 0.0 {
-                    self.row_has_crossings.clear();
+                    if has_masks {
+                        self.clear_masked_blocks(width, height);
+                        self.buffers_clean = true;
+                    }
+                    self.row_masks.clear();
+                    self.mask_words = 0;
                     self.up_first_steps_zero = false;
                     return;
                 }
@@ -414,13 +573,30 @@ impl Paths {
                 let colors = &four.channels;
                 let channels = colors[0];
                 let full_weight = blend::weight(alpha);
-                let full_is_opaque = full_weight == blend::FULL;
                 let full_layer = blend::Layer::weighted(channels, full_weight);
+                let style = SolidStyle {
+                    alpha,
+                    opaque_px,
+                    full_is_opaque: full_weight == blend::FULL,
+                    full_layer,
+                    full_source: [full_layer.source(); 4],
+                    full_keep257: [[full_layer.keep257(); 4]; 4],
+                    colors: *colors,
+                    channels,
+                };
                 let mut first_winding = backdrop;
 
                 for (index, y) in (area.top..area.bottom).enumerate() {
                     first_winding += self.left.first_steps[index];
-                    let row_clean = self.row_has_crossings.get(index) == Some(&false);
+                    let row_mask_start = index * mask_words;
+                    let row_clean = has_masks
+                        && if mask_words == 1 {
+                            self.row_masks[index] == 0
+                        } else {
+                            self.row_masks[row_mask_start..row_mask_start + mask_words]
+                                .iter()
+                                .all(|&w| w == 0)
+                        };
                     if row_clean && first_winding == 0.0 {
                         continue;
                     }
@@ -442,13 +618,49 @@ impl Paths {
                             blend_solid_clean_row::<EVEN_ODD>(
                                 row,
                                 first_winding,
-                                &self.winding_up,
-                                alpha,
-                                opaque_px,
-                                full_is_opaque,
-                                full_layer,
-                                colors,
-                                channels,
+                                &self.winding_up[..width],
+                                &style,
+                            );
+                        }
+                    } else if has_masks {
+                        up_uniform = false;
+                        let base = index * width;
+                        let mut wl = first_winding;
+                        let mut cursor = 0usize;
+                        for w_idx in 0..mask_words {
+                            let mut bits = self.row_masks[row_mask_start + w_idx];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let col = (w_idx * 64 + tz) * 4;
+                                if col > cursor && wl != 0.0 {
+                                    blend_solid_clean_row::<EVEN_ODD>(
+                                        &mut row[cursor..col],
+                                        wl,
+                                        &self.winding_up[cursor..col],
+                                        &style,
+                                    );
+                                }
+                                let block_end = (col + 4).min(width);
+                                wl = blend_solid_dirty_block::<EVEN_ODD>(
+                                    &mut row[col..block_end],
+                                    wl,
+                                    &mut self.left.steps[base + col..base + block_end],
+                                    &mut self.up.steps[base + col..base + block_end],
+                                    &mut self.left.closeness[base + col..base + block_end],
+                                    &mut self.up.closeness[base + col..base + block_end],
+                                    &mut self.winding_up[col..block_end],
+                                    &style,
+                                );
+                                cursor = block_end;
+                            }
+                        }
+                        if cursor < width && wl != 0.0 {
+                            blend_solid_clean_row::<EVEN_ODD>(
+                                &mut row[cursor..width],
+                                wl,
+                                &self.winding_up[cursor..width],
+                                &style,
                             );
                         }
                     } else {
@@ -457,17 +669,12 @@ impl Paths {
                         blend_solid_row::<EVEN_ODD>(
                             row,
                             first_winding,
-                            &self.left.steps[pixels.clone()],
-                            &self.up.steps[pixels.clone()],
-                            &self.left.closeness[pixels.clone()],
-                            &self.up.closeness[pixels],
-                            &mut self.winding_up,
-                            alpha,
-                            opaque_px,
-                            full_is_opaque,
-                            full_layer,
-                            colors,
-                            channels,
+                            &mut self.left.steps[pixels.clone()],
+                            &mut self.up.steps[pixels.clone()],
+                            &mut self.left.closeness[pixels.clone()],
+                            &mut self.up.closeness[pixels],
+                            &mut self.winding_up[..width],
+                            &style,
                         );
                     }
                 }
@@ -476,7 +683,15 @@ impl Paths {
                 let mut first_winding = backdrop;
                 for (index, y) in (area.top..area.bottom).enumerate() {
                     first_winding += self.left.first_steps[index];
-                    let row_clean = self.row_has_crossings.get(index) == Some(&false);
+                    let row_mask_start = index * mask_words;
+                    let row_clean = has_masks
+                        && if mask_words == 1 {
+                            self.row_masks[index] == 0
+                        } else {
+                            self.row_masks[row_mask_start..row_mask_start + mask_words]
+                                .iter()
+                                .all(|&w| w == 0)
+                        };
                     if row_clean && first_winding == 0.0 {
                         continue;
                     }
@@ -495,155 +710,235 @@ impl Paths {
                         continue;
                     }
 
-                    self.coverage.resize(width, 0.0);
-                    if row_clean {
+                    if self.coverage.len() < width {
+                        self.coverage.resize(width, 0.0);
+                    }
+                    let (active_start, active_end) = if row_clean {
                         fill_coverage_clean_row::<EVEN_ODD>(
-                            &mut self.coverage,
+                            &mut self.coverage[..width],
                             first_winding,
-                            &self.winding_up,
+                            &self.winding_up[..width],
                         );
+                        (0, width)
+                    } else if has_masks {
+                        up_uniform = false;
+                        let base = index * width;
+                        let mut wl = first_winding;
+                        let mut cursor = 0usize;
+                        let mut active_start = if first_winding == 0.0 { usize::MAX } else { 0 };
+                        for w_idx in 0..mask_words {
+                            let mut bits = self.row_masks[row_mask_start + w_idx];
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let col = (w_idx * 64 + tz) * 4;
+                                if active_start == usize::MAX {
+                                    // `col` is always a multiple of 4, preserving `blend_covered`'s
+                                    // exact 4-pixel phase for `paint.cover` vs `paint.fill`.
+                                    active_start = col;
+                                } else if col > cursor {
+                                    if wl == 0.0 {
+                                        self.coverage[cursor..col].fill(0.0);
+                                    } else {
+                                        fill_coverage_clean_row::<EVEN_ODD>(
+                                            &mut self.coverage[cursor..col],
+                                            wl,
+                                            &self.winding_up[cursor..col],
+                                        );
+                                    }
+                                }
+                                let block_end = (col + 4).min(width);
+                                wl = fill_coverage_dirty_block::<EVEN_ODD>(
+                                    &mut self.coverage[col..block_end],
+                                    wl,
+                                    &mut self.left.steps[base + col..base + block_end],
+                                    &mut self.up.steps[base + col..base + block_end],
+                                    &mut self.left.closeness[base + col..base + block_end],
+                                    &mut self.up.closeness[base + col..base + block_end],
+                                    &mut self.winding_up[col..block_end],
+                                );
+                                cursor = block_end;
+                            }
+                        }
+                        if active_start == usize::MAX {
+                            continue;
+                        }
+                        let active_end = if cursor < width && wl != 0.0 {
+                            fill_coverage_clean_row::<EVEN_ODD>(
+                                &mut self.coverage[cursor..width],
+                                wl,
+                                &self.winding_up[cursor..width],
+                            );
+                            width
+                        } else {
+                            cursor
+                        };
+                        (active_start, active_end)
                     } else {
                         up_uniform = false;
                         let pixels = index * width..(index + 1) * width;
                         fill_coverage_row::<EVEN_ODD>(
-                            &mut self.coverage,
+                            &mut self.coverage[..width],
                             first_winding,
-                            &self.left.steps[pixels.clone()],
-                            &self.up.steps[pixels.clone()],
-                            &self.left.closeness[pixels.clone()],
-                            &self.up.closeness[pixels],
-                            &mut self.winding_up,
+                            &mut self.left.steps[pixels.clone()],
+                            &mut self.up.steps[pixels.clone()],
+                            &mut self.left.closeness[pixels.clone()],
+                            &mut self.up.closeness[pixels],
+                            &mut self.winding_up[..width],
                         );
-                    }
-                    let row = canvas.pixels_from(area.left, y);
-                    blend_covered(row, &self.coverage, paint, area.left, y);
+                        (0, width)
+                    };
+                    let row = &mut canvas.pixels_from(area.left, y)[active_start..active_end];
+                    blend_covered(
+                        row,
+                        &self.coverage[active_start..active_end],
+                        paint,
+                        area.left + active_start as i32,
+                        y,
+                    );
                 }
             }
         }
 
-        self.row_has_crossings.clear();
+        if has_masks {
+            self.buffers_clean = true;
+        }
+        self.row_masks.clear();
+        self.mask_words = 0;
         self.up_first_steps_zero = false;
     }
 }
 
-#[inline(always)]
-fn blend_solid_chunk(
-    dst: &mut [u32; 4],
-    cov: [f32; 4],
+struct SolidStyle {
     alpha: f32,
     opaque_px: u32,
     full_is_opaque: bool,
     full_layer: blend::Layer,
-    colors: &[Channels; 4],
-) {
-    if cov == [0.0; 4] {
+    full_source: [Channels; 4],
+    full_keep257: [[u32; 4]; 4],
+    colors: [Channels; 4],
+    channels: Channels,
+}
+
+const ABS_F32_PAIR_MASK: u64 = 0x7fff_ffff_7fff_ffff;
+const ONE_F32_PAIR: u64 = 0x3f80_0000_3f80_0000;
+
+#[inline(always)]
+fn abs_bits_or_4(v: [f32; 4]) -> u64 {
+    let [lo, hi]: [u64; 2] = bytemuck::cast(v);
+    (lo | hi) & ABS_F32_PAIR_MASK
+}
+
+#[inline(always)]
+fn all_one_4(v: [f32; 4]) -> bool {
+    let [lo, hi]: [u64; 2] = bytemuck::cast(v);
+    ((lo ^ ONE_F32_PAIR) | (hi ^ ONE_F32_PAIR)) == 0
+}
+
+#[inline(always)]
+fn all_abs_ge_one_4(v: [f32; 4]) -> bool {
+    let [lo, hi]: [u64; 2] = bytemuck::cast(v);
+    if (((lo & ABS_F32_PAIR_MASK) ^ ONE_F32_PAIR) | ((hi & ABS_F32_PAIR_MASK) ^ ONE_F32_PAIR)) == 0
+    {
+        return true;
+    }
+    v[0].abs().min(v[1].abs()).min(v[2].abs()).min(v[3].abs()) >= 1.0
+}
+
+#[inline(always)]
+fn blend_solid_chunk(dst: &mut [u32; 4], cov: [f32; 4], style: &SolidStyle) {
+    if abs_bits_or_4(cov) == 0 {
         return;
     }
-    if cov == [1.0; 4] {
-        if full_is_opaque {
-            *dst = [opaque_px; 4];
+    if all_one_4(cov) {
+        if style.full_is_opaque {
+            *dst = [style.opaque_px; 4];
         } else {
-            blend::blend_four_uniform_layer(dst, full_layer);
+            blend::blend_four_layers_257(dst, &style.full_source, &style.full_keep257);
         }
         return;
     }
     let weights = [
-        blend::weight(cov[0] * alpha),
-        blend::weight(cov[1] * alpha),
-        blend::weight(cov[2] * alpha),
-        blend::weight(cov[3] * alpha),
+        blend::weight(cov[0] * style.alpha),
+        blend::weight(cov[1] * style.alpha),
+        blend::weight(cov[2] * style.alpha),
+        blend::weight(cov[3] * style.alpha),
     ];
     if weights == [0; 4] {
         return;
     }
     if weights == [blend::FULL; 4] {
-        *dst = [opaque_px; 4];
+        *dst = [style.opaque_px; 4];
     } else {
-        blend::blend_weighted(dst, colors, &blend::each_channel(weights));
+        blend::blend_weighted(dst, &style.colors, &blend::each_channel(weights));
     }
 }
 
 #[inline(always)]
-fn blend_solid_pixel(below: &mut u32, cov: f32, alpha: f32, opaque_px: u32, channels: Channels) {
-    let weight = blend::weight(cov * alpha);
+fn blend_solid_pixel(below: &mut u32, cov: f32, style: &SolidStyle) {
+    let weight = blend::weight(cov * style.alpha);
     if weight == 0 {
         return;
     }
     if weight == blend::FULL {
-        *below = opaque_px;
+        *below = style.opaque_px;
     } else {
         let mut bytes = below.to_le_bytes();
-        for (byte, c) in bytes.iter_mut().zip(channels) {
+        for (byte, c) in bytes.iter_mut().zip(style.channels) {
             *byte = blend::mix(c, weight, *byte);
         }
         *below = u32::from_le_bytes(bytes);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn blend_solid_clean_row<const EVEN_ODD: bool>(
-    row: &mut [u32],
-    first_winding: f32,
-    winding_up: &[f32],
-    alpha: f32,
-    opaque_px: u32,
-    full_is_opaque: bool,
-    full_layer: blend::Layer,
-    colors: &[Channels; 4],
-    channels: Channels,
-) {
-    let wl = [first_winding; 4];
-    let (dst_blocks, dst_tail) = row.as_chunks_mut::<4>();
-    let (wu_blocks, wu_tail) = winding_up.as_chunks::<4>();
-    for (dst, &wu) in dst_blocks.iter_mut().zip(wu_blocks) {
-        let cov = coverage_no_closeness_4::<EVEN_ODD>(wl, wu);
-        blend_solid_chunk(
-            dst,
-            cov,
-            alpha,
-            opaque_px,
-            full_is_opaque,
-            full_layer,
-            colors,
-        );
-    }
-    for (below, &wu) in dst_tail.iter_mut().zip(wu_tail) {
-        let cov = coverage_no_closeness::<EVEN_ODD>(first_winding, wu);
-        blend_solid_pixel(below, cov, alpha, opaque_px, channels);
+#[inline(always)]
+fn coverage_const_left_4<const EVEN_ODD: bool>(wl_abs: f32, wu: [f32; 4]) -> [f32; 4] {
+    if !EVEN_ODD || wl_abs <= 1.0 {
+        let cap = wl_abs.min(1.0);
+        let mut raw = [0.0f32; 4];
+        for i in 0..4 {
+            raw[i] = wu[i].abs().min(cap);
+        }
+        raw
+    } else {
+        let mut raw = [0.0f32; 4];
+        for i in 0..4 {
+            raw[i] = wu[i].abs().min(wl_abs);
+        }
+        if raw[0].max(raw[1]).max(raw[2]).max(raw[3]) <= 1.0 {
+            raw
+        } else {
+            raw.map(fold_even_odd)
+        }
     }
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn blend_solid_row<const EVEN_ODD: bool>(
+fn blend_solid_dirty_block<const EVEN_ODD: bool>(
     row: &mut [u32],
     mut winding_left: f32,
-    left_steps: &[f32],
-    up_steps: &[f32],
-    left_closeness: &[f32],
-    up_closeness: &[f32],
+    left_steps: &mut [f32],
+    up_steps: &mut [f32],
+    left_closeness: &mut [f32],
+    up_closeness: &mut [f32],
     winding_up: &mut [f32],
-    alpha: f32,
-    opaque_px: u32,
-    full_is_opaque: bool,
-    full_layer: blend::Layer,
-    colors: &[Channels; 4],
-    channels: Channels,
-) {
-    let (dst_blocks, dst_tail) = row.as_chunks_mut::<4>();
-    let (ls_blocks, ls_tail) = left_steps.as_chunks::<4>();
-    let (us_blocks, us_tail) = up_steps.as_chunks::<4>();
-    let (lc_blocks, lc_tail) = left_closeness.as_chunks::<4>();
-    let (uc_blocks, uc_tail) = up_closeness.as_chunks::<4>();
-    let (wu_blocks, wu_tail) = winding_up.as_chunks_mut::<4>();
+    style: &SolidStyle,
+) -> f32 {
+    if let (Ok(dst), Ok(ls_ref), Ok(us_ref), Ok(lc_ref), Ok(uc_ref), Ok(wu)) = (
+        <&mut [u32; 4]>::try_from(&mut *row),
+        <&mut [f32; 4]>::try_from(&mut *left_steps),
+        <&mut [f32; 4]>::try_from(&mut *up_steps),
+        <&mut [f32; 4]>::try_from(&mut *left_closeness),
+        <&mut [f32; 4]>::try_from(&mut *up_closeness),
+        <&mut [f32; 4]>::try_from(&mut *winding_up),
+    ) {
+        let (ls, us, lc, uc) = (*ls_ref, *us_ref, *lc_ref, *uc_ref);
+        *ls_ref = [0.0; 4];
+        *us_ref = [0.0; 4];
+        *lc_ref = [0.0; 4];
+        *uc_ref = [0.0; 4];
 
-    for (((((dst, ls), us), lc), uc), wu) in dst_blocks
-        .iter_mut()
-        .zip(ls_blocks)
-        .zip(us_blocks)
-        .zip(lc_blocks)
-        .zip(uc_blocks)
-        .zip(wu_blocks)
-    {
         let wl0 = winding_left + ls[0];
         let wl1 = wl0 + ls[1];
         let wl2 = wl1 + ls[2];
@@ -654,23 +949,236 @@ fn blend_solid_row<const EVEN_ODD: bool>(
         let next_wu = [wu[0] + us[0], wu[1] + us[1], wu[2] + us[2], wu[3] + us[3]];
         *wu = next_wu;
 
-        let cov = if *lc == [0.0; 4] && *uc == [0.0; 4] {
+        let c_bits = abs_bits_or_4(lc) | abs_bits_or_4(uc);
+        let cov = if c_bits == 0 {
             coverage_no_closeness_4::<EVEN_ODD>(wl, next_wu)
         } else {
-            coverage_4::<EVEN_ODD>(wl, next_wu, *lc, *uc)
+            coverage_4::<EVEN_ODD>(wl, next_wu, lc, uc)
         };
-        blend_solid_chunk(
-            dst,
-            cov,
-            alpha,
-            opaque_px,
-            full_is_opaque,
-            full_layer,
-            colors,
-        );
+        blend_solid_chunk(dst, cov, style);
+        return winding_left;
+    }
+    for (((((below, ls_ref), us_ref), lc_ref), uc_ref), wu) in row
+        .iter_mut()
+        .zip(left_steps)
+        .zip(up_steps)
+        .zip(left_closeness)
+        .zip(up_closeness)
+        .zip(winding_up)
+    {
+        let (ls, us, lc, uc) = (*ls_ref, *us_ref, *lc_ref, *uc_ref);
+        *ls_ref = 0.0;
+        *us_ref = 0.0;
+        *lc_ref = 0.0;
+        *uc_ref = 0.0;
+        winding_left += ls;
+        *wu += us;
+        let cov = coverage([winding_left, *wu], [lc, uc], EVEN_ODD);
+        blend_solid_pixel(below, cov, style);
+    }
+    winding_left
+}
+
+#[inline(always)]
+fn fill_coverage_dirty_block<const EVEN_ODD: bool>(
+    out: &mut [f32],
+    mut winding_left: f32,
+    left_steps: &mut [f32],
+    up_steps: &mut [f32],
+    left_closeness: &mut [f32],
+    up_closeness: &mut [f32],
+    winding_up: &mut [f32],
+) -> f32 {
+    if let (Ok(dst), Ok(ls_ref), Ok(us_ref), Ok(lc_ref), Ok(uc_ref), Ok(wu)) = (
+        <&mut [f32; 4]>::try_from(&mut *out),
+        <&mut [f32; 4]>::try_from(&mut *left_steps),
+        <&mut [f32; 4]>::try_from(&mut *up_steps),
+        <&mut [f32; 4]>::try_from(&mut *left_closeness),
+        <&mut [f32; 4]>::try_from(&mut *up_closeness),
+        <&mut [f32; 4]>::try_from(&mut *winding_up),
+    ) {
+        let (ls, us, lc, uc) = (*ls_ref, *us_ref, *lc_ref, *uc_ref);
+        *ls_ref = [0.0; 4];
+        *us_ref = [0.0; 4];
+        *lc_ref = [0.0; 4];
+        *uc_ref = [0.0; 4];
+
+        let wl0 = winding_left + ls[0];
+        let wl1 = wl0 + ls[1];
+        let wl2 = wl1 + ls[2];
+        let wl3 = wl2 + ls[3];
+        winding_left = wl3;
+        let wl = [wl0, wl1, wl2, wl3];
+
+        let next_wu = [wu[0] + us[0], wu[1] + us[1], wu[2] + us[2], wu[3] + us[3]];
+        *wu = next_wu;
+
+        let c_bits = abs_bits_or_4(lc) | abs_bits_or_4(uc);
+        *dst = if c_bits == 0 {
+            coverage_no_closeness_4::<EVEN_ODD>(wl, next_wu)
+        } else {
+            coverage_4::<EVEN_ODD>(wl, next_wu, lc, uc)
+        };
+        return winding_left;
+    }
+    for (((((dst, ls_ref), us_ref), lc_ref), uc_ref), wu) in out
+        .iter_mut()
+        .zip(left_steps)
+        .zip(up_steps)
+        .zip(left_closeness)
+        .zip(up_closeness)
+        .zip(winding_up)
+    {
+        let (ls, us, lc, uc) = (*ls_ref, *us_ref, *lc_ref, *uc_ref);
+        *ls_ref = 0.0;
+        *us_ref = 0.0;
+        *lc_ref = 0.0;
+        *uc_ref = 0.0;
+        winding_left += ls;
+        *wu += us;
+        *dst = coverage([winding_left, *wu], [lc, uc], EVEN_ODD);
+    }
+    winding_left
+}
+
+fn blend_solid_clean_row<const EVEN_ODD: bool>(
+    row: &mut [u32],
+    first_winding: f32,
+    winding_up: &[f32],
+    style: &SolidStyle,
+) {
+    let len = row.len().min(winding_up.len());
+    let (row, winding_up) = (&mut row[..len], &winding_up[..len]);
+    let wl_abs = first_winding.abs();
+    let full_when_wu_ge_one = if EVEN_ODD {
+        wl_abs == 1.0
+    } else {
+        wl_abs >= 1.0
+    };
+    if full_when_wu_ge_one && len >= 4 {
+        let blocks = len / 4;
+        let wu_chunks = winding_up.as_chunks::<4>().0;
+        let mut i = 0;
+        while i < blocks {
+            let wu = wu_chunks[i];
+            if abs_bits_or_4(wu) == 0 {
+                i += 1;
+                continue;
+            }
+            if all_abs_ge_one_4(wu) {
+                let start = i;
+                i += 1;
+                while i < blocks && all_abs_ge_one_4(wu_chunks[i]) {
+                    i += 1;
+                }
+                let px_start = start * 4;
+                let px_end = i * 4;
+                if i - start == 1 {
+                    let dst: &mut [u32; 4] = (&mut row[px_start..px_end]).try_into().unwrap();
+                    if style.full_is_opaque {
+                        *dst = [style.opaque_px; 4];
+                    } else {
+                        blend::blend_four_layers_257(dst, &style.full_source, &style.full_keep257);
+                    }
+                } else if style.full_is_opaque {
+                    blend::fill(&mut row[px_start..px_end], style.opaque_px);
+                } else {
+                    blend::blend_uniform_layer(&mut row[px_start..px_end], style.full_layer);
+                }
+                continue;
+            }
+            let cov = coverage_const_left_4::<EVEN_ODD>(wl_abs, wu);
+            let dst: &mut [u32; 4] = (&mut row[i * 4..i * 4 + 4]).try_into().unwrap();
+            blend_solid_chunk(dst, cov, style);
+            i += 1;
+        }
+        for (below, &wu) in row[blocks * 4..].iter_mut().zip(&winding_up[blocks * 4..]) {
+            let cov = coverage_no_closeness::<EVEN_ODD>(first_winding, wu);
+            blend_solid_pixel(below, cov, style);
+        }
+        return;
+    }
+    let (dst_blocks, dst_tail) = row.as_chunks_mut::<4>();
+    let (wu_blocks, wu_tail) = winding_up.as_chunks::<4>();
+    for (dst, &wu) in dst_blocks.iter_mut().zip(wu_blocks) {
+        let cov = coverage_const_left_4::<EVEN_ODD>(wl_abs, wu);
+        blend_solid_chunk(dst, cov, style);
+    }
+    for (below, &wu) in dst_tail.iter_mut().zip(wu_tail) {
+        let cov = coverage_no_closeness::<EVEN_ODD>(first_winding, wu);
+        blend_solid_pixel(below, cov, style);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blend_solid_row<const EVEN_ODD: bool>(
+    row: &mut [u32],
+    mut winding_left: f32,
+    left_steps: &mut [f32],
+    up_steps: &mut [f32],
+    left_closeness: &mut [f32],
+    up_closeness: &mut [f32],
+    winding_up: &mut [f32],
+    style: &SolidStyle,
+) -> f32 {
+    let len = row
+        .len()
+        .min(left_steps.len())
+        .min(up_steps.len())
+        .min(left_closeness.len())
+        .min(up_closeness.len())
+        .min(winding_up.len());
+    let (dst_blocks, dst_tail) = row[..len].as_chunks_mut::<4>();
+    let (ls_blocks, ls_tail) = left_steps[..len].as_chunks_mut::<4>();
+    let (us_blocks, us_tail) = up_steps[..len].as_chunks_mut::<4>();
+    let (lc_blocks, lc_tail) = left_closeness[..len].as_chunks_mut::<4>();
+    let (uc_blocks, uc_tail) = up_closeness[..len].as_chunks_mut::<4>();
+    let (wu_blocks, wu_tail) = winding_up[..len].as_chunks_mut::<4>();
+
+    for (((((dst, ls_ref), us_ref), lc_ref), uc_ref), wu) in dst_blocks
+        .iter_mut()
+        .zip(ls_blocks)
+        .zip(us_blocks)
+        .zip(lc_blocks)
+        .zip(uc_blocks)
+        .zip(wu_blocks)
+    {
+        let (ls, us, lc, uc) = (*ls_ref, *us_ref, *lc_ref, *uc_ref);
+        let c_bits = abs_bits_or_4(lc) | abs_bits_or_4(uc);
+        if (c_bits | abs_bits_or_4(ls) | abs_bits_or_4(us)) == 0 {
+            if winding_left == 0.0 {
+                continue;
+            }
+            let cov = coverage_const_left_4::<EVEN_ODD>(winding_left.abs(), *wu);
+            blend_solid_chunk(dst, cov, style);
+            continue;
+        }
+        *ls_ref = [0.0; 4];
+        *us_ref = [0.0; 4];
+        *lc_ref = [0.0; 4];
+        *uc_ref = [0.0; 4];
+
+        let wl0 = winding_left + ls[0];
+        let wl1 = wl0 + ls[1];
+        let wl2 = wl1 + ls[2];
+        let wl3 = wl2 + ls[3];
+        winding_left = wl3;
+        let wl = [wl0, wl1, wl2, wl3];
+
+        let next_wu = [wu[0] + us[0], wu[1] + us[1], wu[2] + us[2], wu[3] + us[3]];
+        *wu = next_wu;
+
+        let cov = if c_bits == 0 {
+            coverage_no_closeness_4::<EVEN_ODD>(wl, next_wu)
+        } else {
+            coverage_4::<EVEN_ODD>(wl, next_wu, lc, uc)
+        };
+        blend_solid_chunk(dst, cov, style);
     }
 
-    for (((((below, &ls), &us), &lc), &uc), wu) in dst_tail
+    for (((((below, ls_ref), us_ref), lc_ref), uc_ref), wu) in dst_tail
         .iter_mut()
         .zip(ls_tail)
         .zip(us_tail)
@@ -678,11 +1186,17 @@ fn blend_solid_row<const EVEN_ODD: bool>(
         .zip(uc_tail)
         .zip(wu_tail)
     {
+        let (ls, us, lc, uc) = (*ls_ref, *us_ref, *lc_ref, *uc_ref);
+        *ls_ref = 0.0;
+        *us_ref = 0.0;
+        *lc_ref = 0.0;
+        *uc_ref = 0.0;
         winding_left += ls;
         *wu += us;
         let cov = coverage([winding_left, *wu], [lc, uc], EVEN_ODD);
-        blend_solid_pixel(below, cov, alpha, opaque_px, channels);
+        blend_solid_pixel(below, cov, style);
     }
+    winding_left
 }
 
 fn fill_coverage_clean_row<const EVEN_ODD: bool>(
@@ -690,34 +1204,54 @@ fn fill_coverage_clean_row<const EVEN_ODD: bool>(
     first_winding: f32,
     winding_up: &[f32],
 ) {
-    let wl = [first_winding; 4];
+    let len = out.len().min(winding_up.len());
+    let (out, winding_up) = (&mut out[..len], &winding_up[..len]);
+    let wl_abs = first_winding.abs();
     let (out_blocks, out_tail) = out.as_chunks_mut::<4>();
     let (wu_blocks, wu_tail) = winding_up.as_chunks::<4>();
-    for (dst, &wu) in out_blocks.iter_mut().zip(wu_blocks) {
-        *dst = coverage_no_closeness_4::<EVEN_ODD>(wl, wu);
+    if !EVEN_ODD || wl_abs <= 1.0 {
+        let cap = wl_abs.min(1.0);
+        for (dst, &wu) in out_blocks.iter_mut().zip(wu_blocks) {
+            for k in 0..4 {
+                dst[k] = wu[k].abs().min(cap);
+            }
+        }
+    } else {
+        for (dst, &wu) in out_blocks.iter_mut().zip(wu_blocks) {
+            *dst = coverage_const_left_4::<EVEN_ODD>(wl_abs, wu);
+        }
     }
     for (dst, &wu) in out_tail.iter_mut().zip(wu_tail) {
         *dst = coverage_no_closeness::<EVEN_ODD>(first_winding, wu);
     }
 }
 
+#[cold]
+#[inline(never)]
 fn fill_coverage_row<const EVEN_ODD: bool>(
     out: &mut [f32],
     mut winding_left: f32,
-    left_steps: &[f32],
-    up_steps: &[f32],
-    left_closeness: &[f32],
-    up_closeness: &[f32],
+    left_steps: &mut [f32],
+    up_steps: &mut [f32],
+    left_closeness: &mut [f32],
+    up_closeness: &mut [f32],
     winding_up: &mut [f32],
-) {
-    let (out_blocks, out_tail) = out.as_chunks_mut::<4>();
-    let (ls_blocks, ls_tail) = left_steps.as_chunks::<4>();
-    let (us_blocks, us_tail) = up_steps.as_chunks::<4>();
-    let (lc_blocks, lc_tail) = left_closeness.as_chunks::<4>();
-    let (uc_blocks, uc_tail) = up_closeness.as_chunks::<4>();
-    let (wu_blocks, wu_tail) = winding_up.as_chunks_mut::<4>();
+) -> f32 {
+    let len = out
+        .len()
+        .min(left_steps.len())
+        .min(up_steps.len())
+        .min(left_closeness.len())
+        .min(up_closeness.len())
+        .min(winding_up.len());
+    let (out_blocks, out_tail) = out[..len].as_chunks_mut::<4>();
+    let (ls_blocks, ls_tail) = left_steps[..len].as_chunks_mut::<4>();
+    let (us_blocks, us_tail) = up_steps[..len].as_chunks_mut::<4>();
+    let (lc_blocks, lc_tail) = left_closeness[..len].as_chunks_mut::<4>();
+    let (uc_blocks, uc_tail) = up_closeness[..len].as_chunks_mut::<4>();
+    let (wu_blocks, wu_tail) = winding_up[..len].as_chunks_mut::<4>();
 
-    for (((((dst, ls), us), lc), uc), wu) in out_blocks
+    for (((((dst, ls_ref), us_ref), lc_ref), uc_ref), wu) in out_blocks
         .iter_mut()
         .zip(ls_blocks)
         .zip(us_blocks)
@@ -725,6 +1259,21 @@ fn fill_coverage_row<const EVEN_ODD: bool>(
         .zip(uc_blocks)
         .zip(wu_blocks)
     {
+        let (ls, us, lc, uc) = (*ls_ref, *us_ref, *lc_ref, *uc_ref);
+        let c_bits = abs_bits_or_4(lc) | abs_bits_or_4(uc);
+        if (c_bits | abs_bits_or_4(ls) | abs_bits_or_4(us)) == 0 {
+            if winding_left == 0.0 {
+                *dst = [0.0; 4];
+            } else {
+                *dst = coverage_const_left_4::<EVEN_ODD>(winding_left.abs(), *wu);
+            }
+            continue;
+        }
+        *ls_ref = [0.0; 4];
+        *us_ref = [0.0; 4];
+        *lc_ref = [0.0; 4];
+        *uc_ref = [0.0; 4];
+
         let wl0 = winding_left + ls[0];
         let wl1 = wl0 + ls[1];
         let wl2 = wl1 + ls[2];
@@ -735,14 +1284,14 @@ fn fill_coverage_row<const EVEN_ODD: bool>(
         let next_wu = [wu[0] + us[0], wu[1] + us[1], wu[2] + us[2], wu[3] + us[3]];
         *wu = next_wu;
 
-        *dst = if *lc == [0.0; 4] && *uc == [0.0; 4] {
+        *dst = if c_bits == 0 {
             coverage_no_closeness_4::<EVEN_ODD>(wl, next_wu)
         } else {
-            coverage_4::<EVEN_ODD>(wl, next_wu, *lc, *uc)
+            coverage_4::<EVEN_ODD>(wl, next_wu, lc, uc)
         };
     }
 
-    for (((((dst, &ls), &us), &lc), &uc), wu) in out_tail
+    for (((((dst, ls_ref), us_ref), lc_ref), uc_ref), wu) in out_tail
         .iter_mut()
         .zip(ls_tail)
         .zip(us_tail)
@@ -750,10 +1299,16 @@ fn fill_coverage_row<const EVEN_ODD: bool>(
         .zip(uc_tail)
         .zip(wu_tail)
     {
+        let (ls, us, lc, uc) = (*ls_ref, *us_ref, *lc_ref, *uc_ref);
+        *ls_ref = 0.0;
+        *us_ref = 0.0;
+        *lc_ref = 0.0;
+        *uc_ref = 0.0;
         winding_left += ls;
         *wu += us;
         *dst = coverage([winding_left, *wu], [lc, uc], EVEN_ODD);
     }
+    winding_left
 }
 
 /// Blends `paint` over a row by how much of each pixel is covered.
@@ -765,18 +1320,48 @@ fn blend_covered(
     y: i32,
 ) {
     let mut first = 0;
-    while first < coverage.len() {
-        let rest = &coverage[first..];
-        let full = rest.iter().take_while(|&&coverage| coverage >= 1.0).count();
+    let len = coverage.len();
+    while first < len {
+        while first + 4 <= len {
+            let chunk: [f32; 4] = [
+                coverage[first],
+                coverage[first + 1],
+                coverage[first + 2],
+                coverage[first + 3],
+            ];
+            if abs_bits_or_4(chunk) != 0 {
+                break;
+            }
+            first += 4;
+        }
+        if first >= len {
+            break;
+        }
+        let mut full = 0;
+        while first + full + 4 <= len {
+            let chunk: [f32; 4] = [
+                coverage[first + full],
+                coverage[first + full + 1],
+                coverage[first + full + 2],
+                coverage[first + full + 3],
+            ];
+            if !all_one_4(chunk) {
+                break;
+            }
+            full += 4;
+        }
+        while first + full < len && coverage[first + full] >= 1.0 {
+            full += 1;
+        }
         let x = left + first as i32;
         if full > 0 {
             paint.fill(&mut row[first..first + full], x, y);
             first += full;
             continue;
         }
-        let coverage = blend::four_or_fewer(rest);
-        if coverage != [0.0; 4] {
-            with_four(row, first, |pixels| paint.cover(pixels, x, y, &coverage));
+        let cov = blend::four_or_fewer(&coverage[first..]);
+        if abs_bits_or_4(cov) != 0 {
+            with_four(row, first, |pixels| paint.cover(pixels, x, y, &cov));
         }
         first += 4;
     }
@@ -1040,9 +1625,10 @@ mod tests {
                     let mut paths = Paths::default();
                     paths.left.reset(width * height, height);
                     paths.up.reset(width * height, width);
-                    paths.row_has_crossings = vec![false; height];
+                    paths.mask_words = width.div_ceil(4).div_ceil(64).max(1);
+                    paths.row_masks = vec![0; height * paths.mask_words];
                     for r in [1usize, 2, 4] {
-                        paths.row_has_crossings[r] = true;
+                        paths.mark_col_range(r, 0, width);
                         paths.left.steps[r * width] = 0.75;
                         paths.left.closeness[r * width] = 0.5;
                         if width > 2 {
@@ -1095,7 +1681,7 @@ mod tests {
                         &mut opt_canvas,
                         area,
                     );
-                    assert!(paths.row_has_crossings.is_empty());
+                    assert!(paths.row_masks.is_empty());
                     assert_eq!(
                         opt_pixels, ref_pixels,
                         "mismatch width={width} even_odd={even_odd} alpha={}",
@@ -1294,8 +1880,8 @@ mod tests {
             }];
             let mut spill = Paths::default();
             spill.cross(&spill_tile, &spill_curve, small_area);
-            assert!(spill.row_has_crossings[1]);
-            assert!(spill.row_has_crossings[2]);
+            assert!(spill.row_has_any_crossing(1));
+            assert!(spill.row_has_any_crossing(2));
         }
     }
 
@@ -1307,16 +1893,18 @@ mod tests {
         let left_closeness = [0.0, 0.75, 0.0, 0.5, 0.0, 0.0, 0.25];
         let up_closeness = [0.5, 0.0, 0.0, 0.25, 0.0, 0.0, 1.0];
         for closeness in [1.0, 0.0] {
-            let [left_closeness, up_closeness] =
+            let [mut left_steps_buf, mut up_steps_buf] = [left_steps, up_steps];
+            let [mut left_closeness_buf, mut up_closeness_buf] =
                 [left_closeness, up_closeness].map(|values| values.map(|value| value * closeness));
+            let [expected_lc, expected_uc] = [left_closeness_buf, up_closeness_buf];
             let [mut covered, mut winding_up] = [[0.0; WIDTH]; 2];
             fill_coverage_row::<false>(
                 &mut covered,
                 0.5,
-                &left_steps,
-                &up_steps,
-                &left_closeness,
-                &up_closeness,
+                &mut left_steps_buf,
+                &mut up_steps_buf,
+                &mut left_closeness_buf,
+                &mut up_closeness_buf,
                 &mut winding_up,
             );
             let mut winding_left = 0.5;
@@ -1324,7 +1912,7 @@ mod tests {
                 winding_left += left_steps[x];
                 assert_eq!(winding_up[x], up_steps[x]);
                 let winding = [winding_left, up_steps[x]];
-                let expected = coverage(winding, [left_closeness[x], up_closeness[x]], false);
+                let expected = coverage(winding, [expected_lc[x], expected_uc[x]], false);
                 assert_eq!(covered[x], expected, "pixel {x}");
             }
         }
@@ -1355,13 +1943,13 @@ mod tests {
         let setup = |paths: &mut Paths, with_clean_flags: bool| {
             paths.left.reset(width * height, height);
             paths.up.reset(width * height, width);
-            paths.row_has_crossings = if with_clean_flags {
-                vec![false; height]
-            } else {
-                Vec::new()
-            };
             if with_clean_flags {
-                paths.row_has_crossings[1] = true;
+                paths.mask_words = width.div_ceil(4).div_ceil(64).max(1);
+                paths.row_masks = vec![0; height * paths.mask_words];
+                paths.mark_col_range(1, 1, 3);
+            } else {
+                paths.mask_words = 0;
+                paths.row_masks.clear();
             }
             paths.left.steps[width + 1] = 0.6;
             paths.left.closeness[width + 1] = 0.4;
@@ -1434,7 +2022,7 @@ mod tests {
         assert!(paths.up.steps.iter().all(|&v| v == 0.0));
         assert!(paths.up.closeness.iter().all(|&v| v == 0.0));
         assert_eq!(paths.left.steps.len(), 16);
-        assert_eq!(paths.row_has_crossings, vec![false; 4]);
+        assert!((0..4).all(|r| !paths.row_has_any_crossing(r)));
     }
 
     #[test]
@@ -1469,8 +2057,14 @@ mod tests {
                         let setup = |paths: &mut Paths, allow_fast: bool| {
                             paths.left.reset(width * height, height);
                             paths.up.reset(width * height, width);
-                            paths.row_has_crossings.clear();
-                            paths.row_has_crossings.resize(height, !allow_fast);
+                            if allow_fast {
+                                paths.mask_words = width.div_ceil(4).div_ceil(64).max(1);
+                                paths.row_masks.clear();
+                                paths.row_masks.resize(height * paths.mask_words, 0);
+                            } else {
+                                paths.mask_words = 0;
+                                paths.row_masks.clear();
+                            }
                             paths.up_first_steps_zero = allow_fast && !up_first_nonzero;
                             if up_first_nonzero {
                                 paths.up.first_steps[5] = 1.0;
@@ -1481,7 +2075,9 @@ mod tests {
                             paths.left.first_steps[2] = -0.4;
                             paths.left.first_steps[4] = 0.4;
                             // Row 5 has crossings to verify up_uniform resets cleanly afterward.
-                            paths.row_has_crossings[5] = true;
+                            if allow_fast {
+                                paths.mark_col_range(5, 2, 7);
+                            }
                             paths.left.steps[5 * width + 2] = 0.5;
                             paths.left.closeness[5 * width + 2] = 0.8;
                             paths.up.steps[5 * width + 6] = 1.0;
@@ -1556,5 +2152,149 @@ mod tests {
         assert!(paths.left.steps.iter().all(|v| v.is_finite()));
         assert!(paths.up.steps.iter().all(|v| v.is_finite()));
         assert_eq!(root(1.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn dirty_block_masks_multi_word_reuse_and_zero_alpha_cleanup() {
+        // Test width > 256 so `row_masks` spans multiple `u64` words (256 pixels = 64 4-px blocks).
+        let wide_area = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 12,
+        };
+        let wide_tile = PathTile {
+            paint: 0,
+            top_left: Point::new(0.0, 0.0),
+            bottom_right: Point::new(300.0, 12.0),
+            reference: Point::new(0.0, 0.0),
+            curves_top_left: Point::new(0.0, 0.0),
+            curves_bottom_right: Point::new(300.0, 12.0),
+            curve_start: 0,
+            curve_count: 2,
+            backdrop: 0,
+        };
+        let wide_curves = [
+            PathCurve {
+                p0: Point::new(10.25, 1.0),
+                p1: Point::new(22.75, 10.0),
+                a: Point::new(2.0, 1.0),
+                b: Point::new(10.5, 8.0),
+                sign: 1.0,
+                pad: 0,
+            },
+            PathCurve {
+                p0: Point::new(275.5, 1.0),
+                p1: Point::new(290.25, 10.0),
+                a: Point::new(-1.5, 1.0),
+                b: Point::new(16.25, 8.0),
+                sign: -1.0,
+                pad: 0,
+            },
+        ];
+
+        let mut paths = Paths::default();
+        // 1) Cross wide tile, then fill with zero-alpha paint (must STILL clean dirty blocks so
+        //    `buffers_clean` never poisons the subsequent tile!).
+        paths.cross(&wide_tile, &wide_curves, wide_area);
+        assert!(paths.mask_words >= 2);
+        let mut zero_px = vec![0xff33_4455u32; 300 * 12];
+        let mut zero_canvas = Canvas::new(&mut zero_px, 300, 12);
+        paths.fill(
+            0.0,
+            true,
+            &mut BackgroundPaint::solid(gpui::hsla(0.5, 0.5, 0.5, 0.0)),
+            &mut zero_canvas,
+            wide_area,
+        );
+        assert!(paths.buffers_clean);
+        assert!(paths.left.steps.iter().all(|&v| v == 0.0));
+        assert!(paths.up.steps.iter().all(|&v| v == 0.0));
+        assert!(paths.left.closeness.iter().all(|&v| v == 0.0));
+        assert!(paths.up.closeness.iter().all(|&v| v == 0.0));
+
+        // 2) Draw wide tile for both `even_odd = true` (default FillRule::EvenOdd, including
+        //    `wl_abs == 1.0` full-coverage solid runs) and `even_odd = false`, comparing against
+        //    a fresh `Paths` with `row_masks` disabled.
+        let colors = [
+            gpui::hsla(0.6, 0.8, 0.5, 1.0),
+            gpui::hsla(0.15, 0.9, 0.55, 0.55),
+        ];
+        for even_odd in [true, false] {
+            for color in colors {
+                paths.cross(&wide_tile, &wide_curves, wide_area);
+                let mut got = vec![0xff12_3456u32; 300 * 12];
+                let mut canvas = Canvas::new(&mut got, 300, 12);
+                paths.fill(
+                    0.0,
+                    even_odd,
+                    &mut BackgroundPaint::solid(color),
+                    &mut canvas,
+                    wide_area,
+                );
+                assert!(paths.buffers_clean);
+
+                let mut ref_paths = Paths::default();
+                ref_paths.cross(&wide_tile, &wide_curves, wide_area);
+                ref_paths.row_masks.clear();
+                ref_paths.mask_words = 0;
+                let mut want = vec![0xff12_3456u32; 300 * 12];
+                let mut ref_canvas = Canvas::new(&mut want, 300, 12);
+                ref_paths.fill(
+                    0.0,
+                    even_odd,
+                    &mut BackgroundPaint::solid(color),
+                    &mut ref_canvas,
+                    wide_area,
+                );
+                assert_eq!(got, want, "wide even_odd={even_odd} alpha={}", color.a);
+            }
+        }
+
+        // 3) Reuse the SAME `Paths` on a smaller tile with an interior backdrop = 2.0 (even-odd
+        //    cancels to 0, non-zero saturates to 1.0) and verify clean reuse.
+        let small_area = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 20,
+            bottom: 8,
+        };
+        let small_tile = PathTile {
+            paint: 0,
+            top_left: Point::new(0.0, 0.0),
+            bottom_right: Point::new(20.0, 8.0),
+            reference: Point::new(0.0, 0.0),
+            curves_top_left: Point::new(0.0, 0.0),
+            curves_bottom_right: Point::new(20.0, 8.0),
+            curve_start: 0,
+            curve_count: 0,
+            backdrop: 2,
+        };
+        for even_odd in [true, false] {
+            paths.cross(&small_tile, &[], small_area);
+            let mut got = vec![0xffaa_bbccu32; 20 * 8];
+            let mut canvas = Canvas::new(&mut got, 20, 8);
+            paths.fill(
+                2.0,
+                even_odd,
+                &mut BackgroundPaint::solid(gpui::hsla(0.3, 0.8, 0.5, 0.7)),
+                &mut canvas,
+                small_area,
+            );
+            let mut ref_paths = Paths::default();
+            ref_paths.cross(&small_tile, &[], small_area);
+            ref_paths.row_masks.clear();
+            ref_paths.mask_words = 0;
+            let mut want = vec![0xffaa_bbccu32; 20 * 8];
+            let mut ref_canvas = Canvas::new(&mut want, 20, 8);
+            ref_paths.fill(
+                2.0,
+                even_odd,
+                &mut BackgroundPaint::solid(gpui::hsla(0.3, 0.8, 0.5, 0.7)),
+                &mut ref_canvas,
+                small_area,
+            );
+            assert_eq!(got, want, "backdrop=2 even_odd={even_odd}");
+        }
     }
 }

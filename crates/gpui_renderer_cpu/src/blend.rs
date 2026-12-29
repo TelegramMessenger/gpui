@@ -21,7 +21,7 @@ pub(crate) const FULL: u16 = 0xff01;
 pub(crate) const ROUND: u16 = 0x80 + 1;
 
 /// How many pixels a [`Pattern`] repeats.
-const PATTERN: usize = 16;
+const PATTERN: usize = 4;
 
 pub(crate) fn color(color: Hsla) -> Color {
     let Rgba { r, g, b, a } = color.into();
@@ -110,6 +110,16 @@ impl Layer {
     pub(crate) fn parts(self) -> (Channels, Channels) {
         (self.source, [self.keep; 4])
     }
+
+    #[inline(always)]
+    pub(crate) fn source(self) -> Channels {
+        self.source
+    }
+
+    #[inline(always)]
+    pub(crate) fn keep257(self) -> u32 {
+        u32::from(self.keep) * 257
+    }
 }
 
 /// Layers that repeat along a row.
@@ -129,12 +139,35 @@ impl Pattern {
         }
     }
 
-    pub(crate) fn blend(&self, row: &mut [u32]) {
-        let (blocks, rest) = row.as_chunks_mut();
-        for pixels in blocks {
-            blend_layers(pixels, &self.source, &self.keep);
+    /// Repeats pre-expanded `(source, keep)` channel arrays, starting with `first`.
+    pub(crate) fn from_channels(
+        source: [Channels; PATTERN],
+        keep: [Channels; PATTERN],
+        first: usize,
+    ) -> Self {
+        Self {
+            source: std::array::from_fn(|index| source[(first + index) % PATTERN]),
+            keep: std::array::from_fn(|index| keep[(first + index) % PATTERN]),
         }
-        blend_row(rest, &self.source, &self.keep);
+    }
+
+    #[inline(never)]
+    pub(crate) fn blend(&self, row: &mut [u32]) {
+        let source = self.source;
+        let keep257: [[u32; 4]; 4] = self.keep.map(|k| k.map(|v| u32::from(v) * 257));
+        let (quads, rest) = row.as_chunks_mut::<16>();
+        for chunk in quads {
+            for pixels in chunk.as_chunks_mut::<4>().0 {
+                blend_four_layers_257(pixels, &source, &keep257);
+            }
+        }
+        let (blocks, tail) = rest.as_chunks_mut::<4>();
+        for pixels in blocks {
+            blend_four_layers_257(pixels, &source, &keep257);
+        }
+        for ((pixel, source), keep) in tail.iter_mut().zip(&source).zip(&self.keep) {
+            blend_layers(std::array::from_mut(pixel), &[*source], &[*keep]);
+        }
     }
 }
 
@@ -166,19 +199,37 @@ impl Wash {
     }
 }
 
+#[inline(always)]
+pub(crate) fn blend_four_layers_257(
+    pixels: &mut [u32; 4],
+    source: &[Channels; 4],
+    keep257: &[[u32; 4]; 4],
+) {
+    let mut bytes = pixels.map(u32::to_le_bytes);
+    for ((byte, source), keep) in bytes
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(source.as_flattened())
+        .zip(keep257.as_flattened())
+    {
+        *byte = ((source + ((u32::from(*byte) * *keep) >> 16) as u16) >> 8) as u8;
+    }
+    *pixels = bytes.map(u32::from_le_bytes);
+}
+
 #[inline(never)]
 pub(crate) fn blend_uniform_layer(row: &mut [u32], layer: Layer) {
     let source = [layer.source; 4];
-    let keep = [[layer.keep; 4]; 4];
+    let keep257 = [[u32::from(layer.keep) * 257; 4]; 4];
     let (quads, rest) = row.as_chunks_mut::<16>();
     for chunk in quads {
         for pixels in chunk.as_chunks_mut::<4>().0 {
-            blend_layers(pixels, &source, &keep);
+            blend_four_layers_257(pixels, &source, &keep257);
         }
     }
     let (blocks, tail) = rest.as_chunks_mut::<4>();
     for pixels in blocks {
-        blend_layers(pixels, &source, &keep);
+        blend_four_layers_257(pixels, &source, &keep257);
     }
     for pixel in tail {
         blend_layers(
@@ -189,6 +240,7 @@ pub(crate) fn blend_uniform_layer(row: &mut [u32], layer: Layer) {
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn blend_four_uniform_layer(pixels: &mut [u32; 4], layer: Layer) {
     blend_layers(pixels, &[layer.source; 4], &[[layer.keep; 4]; 4]);
@@ -230,13 +282,13 @@ pub(crate) fn fill(row: &mut [u32], pixel: u32) {
 #[derive(Default)]
 pub(crate) struct Layers {
     source: Vec<Channels>,
-    keep: Vec<Channels>,
+    keep257: Vec<u32>,
 }
 
 impl Layers {
     pub(crate) fn push(&mut self, layer: Layer) {
         self.source.push(layer.source);
-        self.keep.push([layer.keep; 4]);
+        self.keep257.push(layer.keep257());
     }
 
     /// Replaces the layers by `color`, each as strong as `strengths` say, where `u16::MAX` is the
@@ -244,28 +296,41 @@ impl Layers {
     pub(crate) fn replace(&mut self, color: Color, strengths: &[u16]) {
         let (channels, alpha) = (channels(color), weight(color[3]));
         self.source.clear();
-        self.keep.clear();
-        for strength in strengths {
-            self.push(Layer::weighted(channels, upper_half(*strength, alpha)));
+        self.keep257.clear();
+        self.source.reserve(strengths.len());
+        self.keep257.reserve(strengths.len());
+        for &strength in strengths {
+            let w = upper_half(strength, alpha);
+            self.source
+                .push(channels.map(|channel| upper_half(channel, w) + ROUND));
+            self.keep257.push(u32::from(FULL - w) * 257);
         }
     }
 
     /// Blends the layers from the one at `first` on over a row.
     pub(crate) fn blend(&self, row: &mut [u32], first: usize) {
-        blend_row(row, &self.source[first..], &self.keep[first..]);
+        blend_row(row, &self.source[first..], &self.keep257[first..]);
     }
 }
 
-pub(crate) fn blend_row(row: &mut [u32], source: &[Channels], keep: &[Channels]) {
-    let (source, keep) = (&source[..row.len()], &keep[..row.len()]);
+pub(crate) fn blend_row(row: &mut [u32], source: &[Channels], keep257: &[u32]) {
+    let (source, keep257) = (&source[..row.len()], &keep257[..row.len()]);
     let (blocks, rest) = row.as_chunks_mut::<4>();
-    let (sources, rest_source) = source.as_chunks();
-    let (keeps, rest_keep) = keep.as_chunks();
+    let (sources, rest_source) = source.as_chunks::<4>();
+    let (keeps, rest_keep) = keep257.as_chunks::<4>();
     for ((pixels, source), keep) in blocks.iter_mut().zip(sources).zip(keeps) {
-        blend_layers(pixels, source, keep);
+        let k = [[keep[0]; 4], [keep[1]; 4], [keep[2]; 4], [keep[3]; 4]];
+        blend_four_layers_257(pixels, source, &k);
     }
-    for ((pixel, source), keep) in rest.iter_mut().zip(rest_source).zip(rest_keep) {
-        blend_layers(std::array::from_mut(pixel), &[*source], &[*keep]);
+    for ((pixel, source), &keep) in rest.iter_mut().zip(rest_source).zip(rest_keep) {
+        let bytes = pixel.to_le_bytes();
+        let out = [
+            ((source[0] + ((u32::from(bytes[0]) * keep) >> 16) as u16) >> 8) as u8,
+            ((source[1] + ((u32::from(bytes[1]) * keep) >> 16) as u16) >> 8) as u8,
+            ((source[2] + ((u32::from(bytes[2]) * keep) >> 16) as u16) >> 8) as u8,
+            ((source[3] + ((u32::from(bytes[3]) * keep) >> 16) as u16) >> 8) as u8,
+        ];
+        *pixel = u32::from_le_bytes(out);
     }
 }
 
@@ -411,8 +476,55 @@ pub(crate) fn with_four(pixels: &mut [u32], first: usize, draw: impl FnOnce(&mut
     }
 }
 
-/// Blends one color over a row. `weight` turns the strength of each pixel into its weight.
+/// Blends one color over a row with strengths scaled by `scale` (`upper_half(strength, scale)`).
 /// `pixels` can go on after them.
+#[inline(always)]
+pub(crate) fn blend_mask_scaled(
+    pixels: &mut [u32],
+    channels: Channels,
+    strengths: &[u16],
+    scale: u16,
+) {
+    if scale > FULL {
+        blend_mask(pixels, channels, strengths, |strength| {
+            upper_half(strength, scale)
+        });
+        return;
+    }
+    let (blocks, rest) = strengths.as_chunks::<4>();
+    if channels == [0, 0, 0, u16::MAX] {
+        if !blocks.is_empty() {
+            blend_black_scaled_blocks(pixels.as_chunks_mut().0, blocks, scale);
+        }
+        if !rest.is_empty() {
+            let tail = four_or_fewer(rest);
+            if tail != [0; 4] {
+                with_four(pixels, strengths.len() - rest.len(), |pixels| {
+                    blend_black_scaled_blocks(std::array::from_mut(pixels), &[tail], scale);
+                });
+            }
+        }
+    } else {
+        if !blocks.is_empty() {
+            blend_color_scaled_blocks(pixels.as_chunks_mut().0, &channels, blocks, scale);
+        }
+        if !rest.is_empty() {
+            let tail = four_or_fewer(rest);
+            if tail != [0; 4] {
+                with_four(pixels, strengths.len() - rest.len(), |pixels| {
+                    blend_color_scaled_blocks(
+                        std::array::from_mut(pixels),
+                        &channels,
+                        &[tail],
+                        scale,
+                    );
+                });
+            }
+        }
+    }
+}
+
+/// Blends one color over a row using pre-scaled weights (`0..=FULL`).
 #[inline(always)]
 pub(crate) fn blend_mask(
     pixels: &mut [u32],
@@ -434,6 +546,155 @@ pub(crate) fn blend_mask(
     }
 }
 
+#[inline(always)]
+fn blend_four_black_w(pixels: &mut [u32; 4], w: [u32; 4]) {
+    let keep257 = [
+        [(u32::from(FULL) - w[0]) * 257; 4],
+        [(u32::from(FULL) - w[1]) * 257; 4],
+        [(u32::from(FULL) - w[2]) * 257; 4],
+        [(u32::from(FULL) - w[3]) * 257; 4],
+    ];
+    let src = [
+        [ROUND, ROUND, ROUND, (w[0] as u16).saturating_sub(1) + ROUND],
+        [ROUND, ROUND, ROUND, (w[1] as u16).saturating_sub(1) + ROUND],
+        [ROUND, ROUND, ROUND, (w[2] as u16).saturating_sub(1) + ROUND],
+        [ROUND, ROUND, ROUND, (w[3] as u16).saturating_sub(1) + ROUND],
+    ];
+    blend_four_layers_257(pixels, &src, &keep257);
+}
+
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
+fn blend_black_scaled_blocks(pixels: &mut [[u32; 4]], blocks: &[[u16; 4]], scale: u16) {
+    let len = pixels.len().min(blocks.len());
+    let (pixel_pairs, pixel_rem) = pixels[..len].as_chunks_mut::<2>();
+    let (block_pairs, block_rem) = blocks[..len].as_chunks::<2>();
+    for ([p0, p1], [s0, s1]) in pixel_pairs.iter_mut().zip(block_pairs) {
+        let flat = [s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]];
+        if flat == [0; 8] {
+            continue;
+        }
+        let w = [
+            (u32::from(flat[0]) * u32::from(scale)) >> 16,
+            (u32::from(flat[1]) * u32::from(scale)) >> 16,
+            (u32::from(flat[2]) * u32::from(scale)) >> 16,
+            (u32::from(flat[3]) * u32::from(scale)) >> 16,
+            (u32::from(flat[4]) * u32::from(scale)) >> 16,
+            (u32::from(flat[5]) * u32::from(scale)) >> 16,
+            (u32::from(flat[6]) * u32::from(scale)) >> 16,
+            (u32::from(flat[7]) * u32::from(scale)) >> 16,
+        ];
+        if *s0 != [0; 4] {
+            blend_four_black_w(p0, [w[0], w[1], w[2], w[3]]);
+        }
+        if *s1 != [0; 4] {
+            blend_four_black_w(p1, [w[4], w[5], w[6], w[7]]);
+        }
+    }
+    for (pixels, &strengths) in pixel_rem.iter_mut().zip(block_rem) {
+        if strengths == [0; 4] {
+            continue;
+        }
+        let w = [
+            (u32::from(strengths[0]) * u32::from(scale)) >> 16,
+            (u32::from(strengths[1]) * u32::from(scale)) >> 16,
+            (u32::from(strengths[2]) * u32::from(scale)) >> 16,
+            (u32::from(strengths[3]) * u32::from(scale)) >> 16,
+        ];
+        blend_four_black_w(pixels, w);
+    }
+}
+
+#[inline(always)]
+fn blend_four_color_w(pixels: &mut [u32; 4], ch32: [u32; 4], w: [u32; 4]) {
+    let keep257 = [
+        [(u32::from(FULL) - w[0]) * 257; 4],
+        [(u32::from(FULL) - w[1]) * 257; 4],
+        [(u32::from(FULL) - w[2]) * 257; 4],
+        [(u32::from(FULL) - w[3]) * 257; 4],
+    ];
+    let src = [
+        [
+            ((ch32[0] * w[0]) >> 16) as u16 + ROUND,
+            ((ch32[1] * w[0]) >> 16) as u16 + ROUND,
+            ((ch32[2] * w[0]) >> 16) as u16 + ROUND,
+            ((ch32[3] * w[0]) >> 16) as u16 + ROUND,
+        ],
+        [
+            ((ch32[0] * w[1]) >> 16) as u16 + ROUND,
+            ((ch32[1] * w[1]) >> 16) as u16 + ROUND,
+            ((ch32[2] * w[1]) >> 16) as u16 + ROUND,
+            ((ch32[3] * w[1]) >> 16) as u16 + ROUND,
+        ],
+        [
+            ((ch32[0] * w[2]) >> 16) as u16 + ROUND,
+            ((ch32[1] * w[2]) >> 16) as u16 + ROUND,
+            ((ch32[2] * w[2]) >> 16) as u16 + ROUND,
+            ((ch32[3] * w[2]) >> 16) as u16 + ROUND,
+        ],
+        [
+            ((ch32[0] * w[3]) >> 16) as u16 + ROUND,
+            ((ch32[1] * w[3]) >> 16) as u16 + ROUND,
+            ((ch32[2] * w[3]) >> 16) as u16 + ROUND,
+            ((ch32[3] * w[3]) >> 16) as u16 + ROUND,
+        ],
+    ];
+    blend_four_layers_257(pixels, &src, &keep257);
+}
+
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
+fn blend_color_scaled_blocks(
+    pixels: &mut [[u32; 4]],
+    channels: &Channels,
+    blocks: &[[u16; 4]],
+    scale: u16,
+) {
+    let ch32 = [
+        u32::from(channels[0]),
+        u32::from(channels[1]),
+        u32::from(channels[2]),
+        u32::from(channels[3]),
+    ];
+    let len = pixels.len().min(blocks.len());
+    let (pixel_pairs, pixel_rem) = pixels[..len].as_chunks_mut::<2>();
+    let (block_pairs, block_rem) = blocks[..len].as_chunks::<2>();
+    for ([p0, p1], [s0, s1]) in pixel_pairs.iter_mut().zip(block_pairs) {
+        let flat = [s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]];
+        if flat == [0; 8] {
+            continue;
+        }
+        let w = [
+            (u32::from(flat[0]) * u32::from(scale)) >> 16,
+            (u32::from(flat[1]) * u32::from(scale)) >> 16,
+            (u32::from(flat[2]) * u32::from(scale)) >> 16,
+            (u32::from(flat[3]) * u32::from(scale)) >> 16,
+            (u32::from(flat[4]) * u32::from(scale)) >> 16,
+            (u32::from(flat[5]) * u32::from(scale)) >> 16,
+            (u32::from(flat[6]) * u32::from(scale)) >> 16,
+            (u32::from(flat[7]) * u32::from(scale)) >> 16,
+        ];
+        if *s0 != [0; 4] {
+            blend_four_color_w(p0, ch32, [w[0], w[1], w[2], w[3]]);
+        }
+        if *s1 != [0; 4] {
+            blend_four_color_w(p1, ch32, [w[4], w[5], w[6], w[7]]);
+        }
+    }
+    for (pixels, &strengths) in pixel_rem.iter_mut().zip(block_rem) {
+        if strengths == [0; 4] {
+            continue;
+        }
+        let w = [
+            (u32::from(strengths[0]) * u32::from(scale)) >> 16,
+            (u32::from(strengths[1]) * u32::from(scale)) >> 16,
+            (u32::from(strengths[2]) * u32::from(scale)) >> 16,
+            (u32::from(strengths[3]) * u32::from(scale)) >> 16,
+        ];
+        blend_four_color_w(pixels, ch32, w);
+    }
+}
+
 /// Not inlined on ARM for the same reason as [`blend_weighted`].
 #[cfg_attr(target_arch = "x86_64", inline(always))]
 #[cfg_attr(not(target_arch = "x86_64"), inline(never))]
@@ -449,16 +710,7 @@ fn blend_strength_blocks(
             continue;
         }
         let weights = each_channel(strengths.map(&weight));
-        let mut bytes = pixels.map(u32::to_le_bytes);
-        for ((byte, color), weight) in bytes
-            .as_flattened_mut()
-            .iter_mut()
-            .zip(colors.as_flattened())
-            .zip(weights.as_flattened())
-        {
-            *byte = mix(*color, *weight, *byte);
-        }
-        *pixels = bytes.map(u32::from_le_bytes);
+        blend_looked_up(pixels, &colors, &weights);
     }
 }
 
@@ -648,9 +900,9 @@ mod tests {
             for &color in &edge_colors {
                 let channels = [color, color.wrapping_mul(17), !color, u16::MAX];
                 let layer = Layer::weighted(channels, weight);
-                let (source, keep) = layer.parts();
+                let (source, keep257) = (layer.source(), layer.keep257());
                 let mut got = before;
-                blend_row(&mut got, &[source; 256], &[keep; 256]);
+                blend_row(&mut got, &[source; 256], &[keep257; 256]);
                 let mut want = before;
                 for pixel in &mut want {
                     let mut bytes = pixel.to_le_bytes();
@@ -729,6 +981,63 @@ mod tests {
                     }
                     assert_eq!(got, expected, "color={color:?} scale={scale} len={len}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn blend_mask_scaled_matches_reference_across_colors_scales_and_tails() {
+        let before = pixels();
+        let patterns: [&[u16]; 3] = [
+            &[0, 0, 0, 0, 0, 0, 0, 0, 12345, 0, 0, 0, 65535],
+            &[1, 255, 4096, 32768, 0, 0, 0, 0, 65000, 17, 65535, 999],
+            &[0, 65535, 0, 128, 32767, 0, 0, 0, 0, 42, 0, 65534, 1],
+        ];
+        let colors = [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 0.35],
+            [0.21, 0.53, 0.87, 0.62],
+            [1.0, 1.0, 1.0, 0.8],
+        ];
+        for color in colors {
+            let ch = channels(color);
+            for scale in [0u16, 1, 128, 16384, 32768, FULL - 1, FULL, FULL + 1] {
+                for pat in patterns {
+                    for len in 0..=29 {
+                        let strengths: Vec<u16> =
+                            (0..len).map(|i| pat[(i + len) % pat.len()]).collect();
+                        let mut got = before;
+                        blend_mask_scaled(&mut got, ch, &strengths, scale);
+                        let mut expected = before;
+                        blend_mask(&mut expected, ch, &strengths, |s| upper_half(s, scale));
+                        assert_eq!(got, expected, "color={color:?} scale={scale} len={len}");
+                        assert_eq!(got[len..], before[len..], "touched pixels past len={len}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pattern_from_channels_matches_layers_across_offsets_and_lengths() {
+        let before = pixels();
+        let layers = [
+            Layer::new([0.1, 0.2, 0.3, 0.25]),
+            Layer::new([0.8, 0.4, 0.1, 0.5]),
+            Layer::new([0.3, 0.9, 0.6, 0.75]),
+            Layer::new([0.95, 0.15, 0.85, 0.99]),
+        ];
+        let source = layers.map(Layer::source);
+        let keep = layers.map(|l| l.parts().1);
+        for first in 0..4 {
+            let from_layers = Pattern::new(layers, first);
+            let from_ch = Pattern::from_channels(source, keep, first);
+            for len in 0..=37 {
+                let mut got = before[..len].to_vec();
+                let mut want = before[..len].to_vec();
+                from_ch.blend(&mut got);
+                from_layers.blend(&mut want);
+                assert_eq!(got, want, "first={first} len={len}");
             }
         }
     }

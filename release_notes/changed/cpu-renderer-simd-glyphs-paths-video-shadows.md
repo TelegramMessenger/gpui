@@ -1,0 +1,1 @@
+gpui_renderer_cpu: Speed up rotated and shifted glyphs, 2x upscaled video, filled vector paths, diagonal and axis gradients, bordered rounded quads, and blurred shadows via bit-exact SIMD blending and dirty-block path tracking.

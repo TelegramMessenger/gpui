@@ -10,7 +10,7 @@ use crate::{
     corner::{CornerCurve, Cover, StraightEdges, inner_edge, is_opposite_deeper},
     frame::COVERED,
     gradient::Ramps,
-    paint::{BackgroundPaint, Paint, Strips},
+    paint::{BackgroundPaint, Strips},
     renderer::covered,
     shape::{Middle, Row, Shape, Shapes, Side, ceil, floor},
 };
@@ -310,12 +310,39 @@ impl Frame {
                 }
             }
         } else {
-            for (y, row) in canvas.rows(DamageRegion {
+            let plain_area = DamageRegion {
                 top: plain.start,
                 bottom: plain.end,
                 ..area
-            }) {
-                paint.fill(row, area.left, y);
+            };
+            match paint {
+                BackgroundPaint::Solid {
+                    wash: Wash::Nothing,
+                    ..
+                } => {}
+                BackgroundPaint::Solid {
+                    wash: Wash::Opaque(pixel),
+                    ..
+                } => {
+                    let pixel = *pixel;
+                    for (_, row) in canvas.rows(plain_area) {
+                        blend::fill(row, pixel);
+                    }
+                }
+                BackgroundPaint::Solid {
+                    wash: Wash::Translucent(layer),
+                    ..
+                } => {
+                    let layer = *layer;
+                    for (_, row) in canvas.rows(plain_area) {
+                        blend::blend_uniform_layer(row, layer);
+                    }
+                }
+                BackgroundPaint::Varied(varied) => {
+                    for (y, row) in canvas.rows(plain_area) {
+                        varied.fill(row, area.left, y);
+                    }
+                }
             }
         }
         for y in bottom.end..area.bottom {
@@ -348,9 +375,7 @@ impl Frame {
                         whole,
                         border,
                     );
-                    continue;
-                }
-                if whole.len() <= 4 {
+                } else if whole.len() < 4 {
                     self.blend_solid_short(
                         four.channels[0],
                         four.alpha[0],
@@ -358,8 +383,16 @@ impl Frame {
                         whole,
                         border,
                     );
-                    continue;
+                } else {
+                    self.blend_solid_row(
+                        four.channels[0],
+                        four.alpha[0],
+                        canvas.pixels_from(x, rows.start),
+                        whole,
+                        border,
+                    );
                 }
+                continue;
             }
             for y in rows.clone() {
                 let covers = whole.iter().zip(border);
@@ -368,40 +401,61 @@ impl Frame {
             }
         }
         for Middle { columns, cover } in middles {
-            if columns.is_empty() {
+            if columns.is_empty() || (cover.whole == 0.0 && cover.border == 0.0) {
                 continue;
             }
             let x = columns.start;
-            if cover.border == 0.0
-                && cover.whole == 1.0
-                && match paint {
-                    BackgroundPaint::Solid { color, .. } => color[3] >= 1.0 || color[3] <= 0.0,
-                    BackgroundPaint::Varied(_) => true,
+            let len = columns.len();
+            if cover.border == 0.0 && cover.whole == 1.0 {
+                match paint {
+                    BackgroundPaint::Solid {
+                        wash: Wash::Nothing,
+                        ..
+                    } => continue,
+                    BackgroundPaint::Solid {
+                        wash: Wash::Opaque(pixel),
+                        ..
+                    } => {
+                        let pixel = *pixel;
+                        for y in rows.clone() {
+                            blend::fill(&mut canvas.pixels_from(x, y)[..len], pixel);
+                        }
+                        continue;
+                    }
+                    BackgroundPaint::Varied(varied) => {
+                        for y in rows.clone() {
+                            varied.fill(&mut canvas.pixels_from(x, y)[..len], x, y);
+                        }
+                        continue;
+                    }
+                    BackgroundPaint::Solid {
+                        wash: Wash::Translucent(_),
+                        ..
+                    } => {}
                 }
-            {
-                for y in rows.clone() {
-                    paint.fill(&mut canvas.pixels_from(x, y)[..columns.len()], x, y);
-                }
-                continue;
             }
             let wash = if self.dashes.is_some() && cover.border > 0.0 {
                 None
             } else {
                 self.wash(cover, paint)
             };
-            for y in rows.clone() {
-                if let Some(wash) = &wash {
-                    wash.blend(&mut canvas.pixels_from(x, y)[..columns.len()]);
-                } else if cover.border == 0.0 && cover.whole == 1.0 {
-                    paint.fill(&mut canvas.pixels_from(x, y)[..columns.len()], x, y);
-                } else {
-                    self.blend(
-                        paint,
-                        canvas,
-                        x,
-                        y,
-                        std::iter::repeat_n(cover, columns.len()),
-                    );
+            if let Some(wash) = wash {
+                match wash {
+                    Wash::Nothing => {}
+                    Wash::Opaque(pixel) => {
+                        for y in rows.clone() {
+                            blend::fill(&mut canvas.pixels_from(x, y)[..len], pixel);
+                        }
+                    }
+                    Wash::Translucent(layer) => {
+                        for y in rows.clone() {
+                            blend::blend_uniform_layer(&mut canvas.pixels_from(x, y)[..len], layer);
+                        }
+                    }
+                }
+            } else {
+                for y in rows.clone() {
+                    self.blend(paint, canvas, x, y, std::iter::repeat_n(cover, len));
                 }
             }
         }
@@ -427,9 +481,9 @@ impl Frame {
         Some(Wash::new(color))
     }
 
-    /// Blends a short (1–4 pixel) non-dashed solid side on a single row inline, writing opaque
-    /// pixels directly and avoiding four-pixel SIMD setup for narrow corner edges.
-    #[inline(always)]
+    /// Blends a short (1–3 pixel) non-dashed solid side on a single row in a leaf call with
+    /// zero callee-saved spills, skipping untouched pixels.
+    #[inline(never)]
     fn blend_solid_short(
         &self,
         bg_channels: Channels,
@@ -438,36 +492,119 @@ impl Frame {
         whole: &[f32],
         border: &[f32],
     ) {
+        let len = pixels.len().min(whole.len()).min(border.len());
         let border_channels = self.channels[0];
         let border_alpha = self.color[3];
-        for (pixel, (&whole, &border)) in pixels.iter_mut().zip(whole.iter().zip(border)) {
+        for (pixel, (&whole, &border)) in pixels[..len]
+            .iter_mut()
+            .zip(whole[..len].iter().zip(&border[..len]))
+        {
             let border_cov = border * border_alpha;
             let w0 = blend::weight(border_cov);
             let w1 = blend::weight((whole - border_cov) * bg_alpha);
+            if (w0 | w1) == 0 {
+                continue;
+            }
             let keep = blend::FULL.saturating_sub(w0 + w1);
             if keep == 0 {
-                let bytes = std::array::from_fn(|c| {
-                    ((blend::upper_half(border_channels[c], w0)
-                        + blend::upper_half(bg_channels[c], w1)
+                let bytes = [
+                    ((blend::upper_half(border_channels[0], w0)
+                        + blend::upper_half(bg_channels[0], w1)
                         + blend::ROUND)
-                        >> 8) as u8
-                });
+                        >> 8) as u8,
+                    ((blend::upper_half(border_channels[1], w0)
+                        + blend::upper_half(bg_channels[1], w1)
+                        + blend::ROUND)
+                        >> 8) as u8,
+                    ((blend::upper_half(border_channels[2], w0)
+                        + blend::upper_half(bg_channels[2], w1)
+                        + blend::ROUND)
+                        >> 8) as u8,
+                    ((blend::upper_half(border_channels[3], w0)
+                        + blend::upper_half(bg_channels[3], w1)
+                        + blend::ROUND)
+                        >> 8) as u8,
+                ];
                 *pixel = u32::from_le_bytes(bytes);
             } else {
-                let mut bytes = pixel.to_le_bytes();
-                for (c, byte) in bytes.iter_mut().enumerate() {
-                    let sum = blend::upper_half(border_channels[c], w0)
-                        + blend::upper_half(bg_channels[c], w1)
-                        + blend::upper_half(blend::widen(*byte), keep);
-                    *byte = ((sum + blend::ROUND) >> 8) as u8;
-                }
-                *pixel = u32::from_le_bytes(bytes);
+                let keep257 = u32::from(keep) * 257;
+                let bytes = pixel.to_le_bytes();
+                let out = [
+                    ((blend::upper_half(border_channels[0], w0)
+                        + blend::upper_half(bg_channels[0], w1)
+                        + ((u32::from(bytes[0]) * keep257) >> 16) as u16
+                        + blend::ROUND)
+                        >> 8) as u8,
+                    ((blend::upper_half(border_channels[1], w0)
+                        + blend::upper_half(bg_channels[1], w1)
+                        + ((u32::from(bytes[1]) * keep257) >> 16) as u16
+                        + blend::ROUND)
+                        >> 8) as u8,
+                    ((blend::upper_half(border_channels[2], w0)
+                        + blend::upper_half(bg_channels[2], w1)
+                        + ((u32::from(bytes[2]) * keep257) >> 16) as u16
+                        + blend::ROUND)
+                        >> 8) as u8,
+                    ((blend::upper_half(border_channels[3], w0)
+                        + blend::upper_half(bg_channels[3], w1)
+                        + ((u32::from(bytes[3]) * keep257) >> 16) as u16
+                        + blend::ROUND)
+                        >> 8) as u8,
+                ];
+                *pixel = u32::from_le_bytes(out);
             }
+        }
+    }
+
+    /// Blends a single-row non-dashed solid side of 4+ pixels via 4-pixel SIMD blocks and
+    /// [`Self::blend_solid_short`] for any remaining tail.
+    #[inline(never)]
+    fn blend_solid_row(
+        &self,
+        bg_channels: Channels,
+        bg_alpha: f32,
+        pixels: &mut [u32],
+        whole: &[f32],
+        border: &[f32],
+    ) {
+        let len = pixels.len().min(whole.len()).min(border.len());
+        let border_alpha = self.color[3];
+        let (pixel_blocks, pixel_tail) = pixels[..len].as_chunks_mut::<4>();
+        let (whole_blocks, whole_tail) = whole[..len].as_chunks::<4>();
+        let (border_blocks, border_tail) = border[..len].as_chunks::<4>();
+        let bg_four = [bg_channels; 4];
+        for ((px, wb), bb) in pixel_blocks.iter_mut().zip(whole_blocks).zip(border_blocks) {
+            let border_cov = [
+                bb[0] * border_alpha,
+                bb[1] * border_alpha,
+                bb[2] * border_alpha,
+                bb[3] * border_alpha,
+            ];
+            let w0 = [
+                blend::weight(border_cov[0]),
+                blend::weight(border_cov[1]),
+                blend::weight(border_cov[2]),
+                blend::weight(border_cov[3]),
+            ];
+            let w1 = [
+                blend::weight((wb[0] - border_cov[0]) * bg_alpha),
+                blend::weight((wb[1] - border_cov[1]) * bg_alpha),
+                blend::weight((wb[2] - border_cov[2]) * bg_alpha),
+                blend::weight((wb[3] - border_cov[3]) * bg_alpha),
+            ];
+            if w0 == [0; 4] && w1 == [0; 4] {
+                continue;
+            }
+            blend::blend_neighbors(px, [&self.channels, &bg_four], [w0, w1]);
+        }
+        if !pixel_tail.is_empty() {
+            self.blend_solid_short(bg_channels, bg_alpha, pixel_tail, whole_tail, border_tail);
         }
     }
 
     /// Blends a row-invariant solid-background, non-dashed side across multiple rows by
     /// precomputing the combined border+fill pixel (when opaque) or `(source, keep)` layers once.
+    #[inline(never)]
     #[expect(clippy::too_many_arguments)]
     fn blend_solid_rows(
         &self,
@@ -483,7 +620,7 @@ impl Frame {
         let border_alpha = self.color[3];
         let len = whole.len();
         let mut sources: SmallVec<[Channels; 8]> = SmallVec::with_capacity(len);
-        let mut keeps: SmallVec<[Channels; 8]> = SmallVec::with_capacity(len);
+        let mut keeps: SmallVec<[u32; 8]> = SmallVec::with_capacity(len);
         let mut all_opaque = true;
         for (&whole, &border) in whole.iter().zip(border) {
             let border_cov = border * border_alpha;
@@ -499,7 +636,7 @@ impl Frame {
                     + blend::ROUND
             });
             sources.push(source);
-            keeps.push([keep; 4]);
+            keeps.push(u32::from(keep) * 257);
         }
         if all_opaque {
             if len == 1 {
@@ -1139,6 +1276,19 @@ mod tests {
                         };
                         if let Some(wash) = &wash {
                             wash.blend(&mut canvas.pixels_from(x, y)[..columns.len()]);
+                        } else if cover.border == 0.0 && cover.whole == 1.0 {
+                            match &mut paint {
+                                BackgroundPaint::Solid { wash, .. } => {
+                                    wash.blend(&mut canvas.pixels_from(x, y)[..columns.len()]);
+                                }
+                                BackgroundPaint::Varied(varied) => {
+                                    varied.fill(
+                                        &mut canvas.pixels_from(x, y)[..columns.len()],
+                                        x,
+                                        y,
+                                    );
+                                }
+                            }
                         } else {
                             frame.blend(
                                 &mut paint,
@@ -1265,6 +1415,182 @@ mod tests {
                 );
                 let expected = reference_draw(quad, clip);
                 assert_eq!(got, expected, "case {case_idx} clip {clip:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn solid_row_simd_blocks_short_tails_and_varied_middles_match_reference() {
+        use gpui::{Background, linear_color_stop, linear_gradient, point, rgba, size};
+
+        const W: usize = 128;
+        const H: usize = 96;
+        let full = DamageRegion {
+            left: 0,
+            top: 0,
+            right: W as i32,
+            bottom: H as i32,
+        };
+        let mask = gpui::ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(W as f32), ScaledPixels(H as f32)),
+            ),
+        };
+        let backdrop: Vec<u32> = (0..W * H)
+            .map(|i| 0xff00_0000 | ((i as u32).wrapping_mul(0x2916_fa83) & 0x00ff_ffff))
+            .collect();
+
+        let reference_draw = |quad: &Quad, clip: DamageRegion| {
+            let mut pixels = backdrop.clone();
+            let mut base_canvas = Canvas::new(&mut pixels, W, H);
+            let mut canvas = base_canvas.limited(clip);
+            let mut shapes = Shapes::default();
+            let mut strips = Strips::default();
+            let mut ramps = Ramps::default();
+            let whole = covered(&quad.bounds, &quad.content_mask, full);
+            let area = canvas.cut(whole);
+            if !area.is_empty() {
+                let shape = shapes.get(
+                    &quad.bounds,
+                    &quad.corner_radii,
+                    crate::corner::curve!(quad),
+                    StraightEdges::Hard,
+                    Some(&quad.border_widths),
+                    area,
+                );
+                let mut paint = BackgroundPaint::new(
+                    &quad.background,
+                    &quad.bounds,
+                    whole,
+                    &mut strips,
+                    &mut ramps,
+                );
+                let frame = Frame::new(quad, shape);
+                for y in area.top..area.bottom {
+                    let Row { sides, middles } = frame.shape.row(y, &area);
+                    for Side { x, whole, border } in sides {
+                        if !whole.is_empty() {
+                            let covers = whole
+                                .iter()
+                                .zip(border)
+                                .map(|(&whole, &border)| Cover { whole, border });
+                            frame.blend(&mut paint, &mut canvas, x, y, covers);
+                        }
+                    }
+                    for Middle { columns, cover } in middles {
+                        if columns.is_empty() {
+                            continue;
+                        }
+                        let x = columns.start;
+                        let wash = if frame.dashes.is_some() && cover.border > 0.0 {
+                            None
+                        } else {
+                            frame.wash(cover, &paint)
+                        };
+                        if let Some(wash) = &wash {
+                            wash.blend(&mut canvas.pixels_from(x, y)[..columns.len()]);
+                        } else if cover.border == 0.0 && cover.whole == 1.0 {
+                            match &mut paint {
+                                BackgroundPaint::Solid { wash, .. } => {
+                                    wash.blend(&mut canvas.pixels_from(x, y)[..columns.len()]);
+                                }
+                                BackgroundPaint::Varied(varied) => {
+                                    varied.fill(
+                                        &mut canvas.pixels_from(x, y)[..columns.len()],
+                                        x,
+                                        y,
+                                    );
+                                }
+                            }
+                        } else {
+                            frame.blend(
+                                &mut paint,
+                                &mut canvas,
+                                x,
+                                y,
+                                std::iter::repeat_n(cover, columns.len()),
+                            );
+                        }
+                    }
+                }
+            }
+            pixels
+        };
+
+        let cases = [
+            // Large corner radius -> wide 4+ px sides hitting `blend_solid_row` SIMD blocks and
+            // 1..3 px `blend_solid_short` tails, plus opaque solid middles.
+            Quad {
+                bounds: Bounds::new(
+                    point(ScaledPixels(6.25), ScaledPixels(5.5)),
+                    size(ScaledPixels(112.0), ScaledPixels(84.0)),
+                ),
+                content_mask: mask,
+                background: Background::from(rgba(0x284c_72ff)),
+                corner_radii: Corners::all(ScaledPixels(26.0)),
+                border_widths: Edges::all(ScaledPixels(2.0)),
+                border_color: rgba(0x88aa_ddff).into(),
+                border_style: BorderStyle::Solid,
+                ..Quad::default()
+            },
+            // Zero-alpha background + translucent border on large rounded corners.
+            Quad {
+                bounds: Bounds::new(
+                    point(ScaledPixels(8.0), ScaledPixels(6.0)),
+                    size(ScaledPixels(100.0), ScaledPixels(76.0)),
+                ),
+                content_mask: mask,
+                background: Background::from(rgba(0x1122_3300)),
+                corner_radii: Corners::all(ScaledPixels(22.0)),
+                border_widths: Edges::all(ScaledPixels(3.0)),
+                border_color: rgba(0xcc99_4499).into(),
+                border_style: BorderStyle::Solid,
+                ..Quad::default()
+            },
+            // Translucent linear gradient background + rounded solid border.
+            Quad {
+                bounds: Bounds::new(
+                    point(ScaledPixels(10.0), ScaledPixels(8.0)),
+                    size(ScaledPixels(104.0), ScaledPixels(78.0)),
+                ),
+                content_mask: mask,
+                background: linear_gradient(
+                    135.0,
+                    linear_color_stop(rgba(0x3366_ccaa), 0.0),
+                    linear_color_stop(rgba(0xee55_22cc), 1.0),
+                ),
+                corner_radii: Corners::all(ScaledPixels(18.0)),
+                border_widths: Edges::all(ScaledPixels(1.5)),
+                border_color: rgba(0xffff_ff88).into(),
+                border_style: BorderStyle::Solid,
+                ..Quad::default()
+            },
+        ];
+
+        for (idx, quad) in cases.iter().enumerate() {
+            for clip in [
+                full,
+                DamageRegion {
+                    left: 11,
+                    top: 9,
+                    right: 115,
+                    bottom: 85,
+                },
+            ] {
+                let mut got = backdrop.clone();
+                let mut shapes = Shapes::default();
+                let mut strips = Strips::default();
+                let mut ramps = Ramps::default();
+                draw(
+                    quad,
+                    &mut shapes,
+                    &mut strips,
+                    &mut ramps,
+                    &mut Canvas::new(&mut got, W, H).limited(clip),
+                    full,
+                );
+                assert_eq!(got, reference_draw(quad, clip), "case {idx} clip {clip:?}");
             }
         }
     }

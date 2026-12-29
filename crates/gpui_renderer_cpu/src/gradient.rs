@@ -21,7 +21,9 @@ pub(crate) enum Direction<'a> {
 const RAMP: usize = 1024;
 
 /// How many pixels of a row look up their colors in a [`Ramp`] at once.
-const CHUNK: usize = 64;
+const CHUNK: usize = 256;
+/// Chunk size for the cold non-layer translucent fallback before layer ramps initialize.
+const COLD_CHUNK: usize = 64;
 
 /// The colors from one stop to the other in equal steps.
 pub(crate) enum Ramp {
@@ -43,8 +45,11 @@ pub(crate) struct TranslucentRamp {
     layers: OnceCell<Box<LayerRamps>>,
 }
 
-/// Layers with dithering for each row and column of [`DITHER`].
-type LayerRamps = [[[Layer; RAMP]; 4]; 4];
+/// Separate `source` and pre-multiplied `keep * 257` ramps for power-of-2 indexed lookups.
+struct LayerRamps {
+    source: [[[Channels; RAMP]; 4]; 4],
+    keep257: [[[u32; RAMP]; 4]; 4],
+}
 
 impl TranslucentRamp {
     /// The layers for the next `pixels`, if enough were drawn without them.
@@ -58,8 +63,17 @@ impl TranslucentRamp {
     }
 
     fn compute_layers(&self) -> Box<LayerRamps> {
-        let mut ramps = Box::new([[[Layer::default(); RAMP]; 4]; 4]);
-        for (ramp, dither) in ramps.iter_mut().flatten().zip(DITHER.as_flattened()) {
+        let mut ramps = Box::new(LayerRamps {
+            source: [[[Channels::default(); RAMP]; 4]; 4],
+            keep257: [[[0; RAMP]; 4]; 4],
+        });
+        for ((src_ramp, keep_ramp), dither) in ramps
+            .source
+            .iter_mut()
+            .flatten()
+            .zip(ramps.keep257.iter_mut().flatten())
+            .zip(DITHER.as_flattened())
+        {
             let color_offset = dither * 65535.0;
             let (color_more, color_less) = (
                 color_offset.max(0.0) as u16,
@@ -70,7 +84,11 @@ impl TranslucentRamp {
                 weight_offset.max(0.0) as u16,
                 (-weight_offset).max(0.0) as u16,
             );
-            for (layer, &[b, g, r, alpha]) in ramp.iter_mut().zip(self.colors.iter()) {
+            for ((src_out, keep_out), &[b, g, r, alpha]) in src_ramp
+                .iter_mut()
+                .zip(keep_ramp.iter_mut())
+                .zip(self.colors.iter())
+            {
                 let channels = [
                     b.saturating_add(color_more).saturating_sub(color_less),
                     g.saturating_add(color_more).saturating_sub(color_less),
@@ -81,7 +99,9 @@ impl TranslucentRamp {
                     .saturating_add(weight_more)
                     .saturating_sub(weight_less)
                     .min(FULL);
-                *layer = Layer::weighted(channels, weight);
+                let (source, keep) = Layer::weighted(channels, weight).parts();
+                *src_out = source;
+                *keep_out = u32::from(keep[0]) * 257;
             }
         }
         ramps
@@ -220,73 +240,39 @@ impl<'a> Gradient<'a> {
         let [start, end] = self.stops;
         let center_x = self.center[0];
         let step_x = self.step[0];
-        let mut steps = [0; CHUNK];
         match ramp {
-            Ramp::Opaque(ramps) => {
-                let row_ramps = &ramps[y as usize % 4];
-                for (pixels, chunk_x) in row.chunks_mut(CHUNK).zip((x..).step_by(CHUNK)) {
-                    let len = pixels.len();
-                    let p_first = progress_at(chunk_x as f32, center_x, step_x, y_term);
-                    let p_last =
-                        progress_at((chunk_x + len as i32 - 1) as f32, center_x, step_x, y_term);
-                    if let Some(step) = uniform_step(p_first, p_last, start, end) {
-                        let colors = row_ramps
-                            .each_ref()
-                            .map(|ramp| u32::from_le_bytes(ramp[step]));
-                        blend::repeat(pixels, colors, chunk_x as usize % 4);
-                        continue;
-                    }
-                    let chunk_steps = &mut steps[..len];
-                    fill_steps(
-                        chunk_steps,
-                        chunk_x,
+            Ramp::Opaque(ramps) => fill_diagonal_opaque(
+                row,
+                x,
+                &ramps[y as usize % 4],
+                center_x,
+                step_x,
+                y_term,
+                start,
+                end,
+            ),
+            Ramp::Translucent(ramp) => {
+                if let Some(layers) = ramp.layers(row.len()) {
+                    let row_idx = y as usize % 4;
+                    fill_diagonal_translucent(
+                        row,
+                        x,
+                        &layers.source[row_idx],
+                        &layers.keep257[row_idx],
                         center_x,
                         step_x,
                         y_term,
                         start,
                         end,
-                        p_first,
-                        p_last,
                     );
-                    look_up(pixels, chunk_x, row_ramps, chunk_steps);
-                }
-            }
-            Ramp::Translucent(ramp) => {
-                if let Some(layers) = ramp.layers(row.len()) {
-                    let row_layers = &layers[y as usize % 4];
-                    for (pixels, chunk_x) in row.chunks_mut(CHUNK).zip((x..).step_by(CHUNK)) {
-                        let len = pixels.len();
-                        let p_first = progress_at(chunk_x as f32, center_x, step_x, y_term);
-                        let p_last = progress_at(
-                            (chunk_x + len as i32 - 1) as f32,
-                            center_x,
-                            step_x,
-                            y_term,
-                        );
-                        if let Some(step) = uniform_step(p_first, p_last, start, end) {
-                            let layers = row_layers.each_ref().map(|ramp| ramp[step]);
-                            Pattern::new(layers, chunk_x as usize % 4).blend(pixels);
-                            continue;
-                        }
-                        let chunk_steps = &mut steps[..len];
-                        fill_steps(
-                            chunk_steps,
-                            chunk_x,
-                            center_x,
-                            step_x,
-                            y_term,
-                            start,
-                            end,
-                            p_first,
-                            p_last,
-                        );
-                        look_up_layers(pixels, chunk_x, row_layers, chunk_steps);
-                    }
                 } else {
-                    let mut sources = [Channels::default(); CHUNK];
-                    let mut weights = [0u16; CHUNK];
+                    let mut steps = [0; COLD_CHUNK];
+                    let mut sources = [Channels::default(); COLD_CHUNK];
+                    let mut weights = [0u16; COLD_CHUNK];
                     let dither = Dither::at(x, y);
-                    for (pixels, chunk_x) in row.chunks_mut(CHUNK).zip((x..).step_by(CHUNK)) {
+                    for (pixels, chunk_x) in
+                        row.chunks_mut(COLD_CHUNK).zip((x..).step_by(COLD_CHUNK))
+                    {
                         let len = pixels.len();
                         let p_first = progress_at(chunk_x as f32, center_x, step_x, y_term);
                         let p_last = progress_at(
@@ -356,18 +342,144 @@ impl<'a> Gradient<'a> {
     }
 }
 
-/// Draws the pixels from column `x` on with the ramps for the columns of their row of [`DITHER`].
-fn look_up(pixels: &mut [u32], x: i32, ramps: &[[[u8; 4]; RAMP]; 4], steps: &[u32]) {
+#[expect(clippy::too_many_arguments)]
+#[inline(never)]
+fn fill_diagonal_opaque(
+    row: &mut [u32],
+    x: i32,
+    row_ramps: &[[[u8; 4]; RAMP]; 4],
+    center_x: f32,
+    step_x: f32,
+    y_term: f32,
+    start: f32,
+    end: f32,
+) {
+    for (pixels, chunk_x) in row.chunks_mut(CHUNK).zip((x..).step_by(CHUNK)) {
+        let len = pixels.len();
+        let p_first = progress_at(chunk_x as f32, center_x, step_x, y_term);
+        let p_last = progress_at((chunk_x + len as i32 - 1) as f32, center_x, step_x, y_term);
+        if let Some(step) = uniform_step(p_first, p_last, start, end) {
+            let colors = row_ramps
+                .each_ref()
+                .map(|ramp| u32::from_le_bytes(ramp[step]));
+            blend::repeat(pixels, colors, chunk_x as usize % 4);
+            continue;
+        }
+        fill_steps(
+            pixels, chunk_x, center_x, step_x, y_term, start, end, p_first, p_last,
+        );
+        look_up_in_place(pixels, chunk_x, row_ramps);
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn fill_diagonal_translucent(
+    row: &mut [u32],
+    x: i32,
+    row_sources: &[[Channels; RAMP]; 4],
+    row_keeps: &[[u32; RAMP]; 4],
+    center_x: f32,
+    step_x: f32,
+    y_term: f32,
+    start: f32,
+    end: f32,
+) {
+    if row.len() <= 32 {
+        fill_diagonal_translucent_chunked::<32>(
+            row,
+            x,
+            row_sources,
+            row_keeps,
+            center_x,
+            step_x,
+            y_term,
+            start,
+            end,
+        );
+    } else if row.len() <= 64 {
+        fill_diagonal_translucent_chunked::<64>(
+            row,
+            x,
+            row_sources,
+            row_keeps,
+            center_x,
+            step_x,
+            y_term,
+            start,
+            end,
+        );
+    } else {
+        fill_diagonal_translucent_chunked::<CHUNK>(
+            row,
+            x,
+            row_sources,
+            row_keeps,
+            center_x,
+            step_x,
+            y_term,
+            start,
+            end,
+        );
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+#[inline(never)]
+fn fill_diagonal_translucent_chunked<const N: usize>(
+    row: &mut [u32],
+    x: i32,
+    row_sources: &[[Channels; RAMP]; 4],
+    row_keeps: &[[u32; RAMP]; 4],
+    center_x: f32,
+    step_x: f32,
+    y_term: f32,
+    start: f32,
+    end: f32,
+) {
+    let mut steps = [0; N];
+    for (pixels, chunk_x) in row.chunks_mut(N).zip((x..).step_by(N)) {
+        let len = pixels.len();
+        let p_first = progress_at(chunk_x as f32, center_x, step_x, y_term);
+        let p_last = progress_at((chunk_x + len as i32 - 1) as f32, center_x, step_x, y_term);
+        if let Some(step) = uniform_step(p_first, p_last, start, end) {
+            let sources = row_sources.each_ref().map(|ramp| ramp[step]);
+            let keeps = row_keeps
+                .each_ref()
+                .map(|ramp| [(ramp[step] / 257) as u16; 4]);
+            Pattern::from_channels(sources, keeps, chunk_x as usize % 4).blend(pixels);
+            continue;
+        }
+        let chunk_steps = &mut steps[..len];
+        fill_steps(
+            chunk_steps,
+            chunk_x,
+            center_x,
+            step_x,
+            y_term,
+            start,
+            end,
+            p_first,
+            p_last,
+        );
+        look_up_layers(pixels, chunk_x, row_sources, row_keeps, chunk_steps);
+    }
+}
+
+/// Replaces ramp step indices stored in `pixels` with the corresponding opaque dithered pixels.
+fn look_up_in_place(pixels: &mut [u32], x: i32, ramps: &[[[u8; 4]; RAMP]; 4]) {
     let ramps: [_; 4] = std::array::from_fn(|index| &ramps[(x as usize % 4 + index) % 4]);
     let (blocks, rest) = pixels.as_chunks_mut::<4>();
-    let (step_blocks, rest_steps) = steps.as_chunks::<4>();
-    for (pixels, steps) in blocks.iter_mut().zip(step_blocks) {
-        for ((pixel, step), ramp) in pixels.iter_mut().zip(steps).zip(ramps) {
-            *pixel = u32::from_le_bytes(ramp[*step as usize % RAMP]);
-        }
+    for pixels in blocks {
+        let [s0, s1, s2, s3] = *pixels;
+        *pixels = [
+            u32::from_le_bytes(ramps[0][s0 as usize % RAMP]),
+            u32::from_le_bytes(ramps[1][s1 as usize % RAMP]),
+            u32::from_le_bytes(ramps[2][s2 as usize % RAMP]),
+            u32::from_le_bytes(ramps[3][s3 as usize % RAMP]),
+        ];
     }
-    for ((pixel, step), ramp) in rest.iter_mut().zip(rest_steps).zip(ramps) {
-        *pixel = u32::from_le_bytes(ramp[*step as usize % RAMP]);
+    for (pixel, ramp) in rest.iter_mut().zip(ramps) {
+        *pixel = u32::from_le_bytes(ramp[*pixel as usize % RAMP]);
     }
 }
 
@@ -391,31 +503,57 @@ fn uniform_step(p_first: f32, p_last: f32, start: f32, end: f32) -> Option<usize
 }
 
 #[inline(never)]
-fn look_up_layers(pixels: &mut [u32], x: i32, ramps: &[[Layer; RAMP]; 4], steps: &[u32]) {
-    let ramps: [_; 4] = std::array::from_fn(|index| &ramps[(x as usize % 4 + index) % 4]);
+fn look_up_layers(
+    pixels: &mut [u32],
+    x: i32,
+    sources: &[[Channels; RAMP]; 4],
+    keeps: &[[u32; RAMP]; 4],
+    steps: &[u32],
+) {
+    let src_ramps: [_; 4] = std::array::from_fn(|index| &sources[(x as usize % 4 + index) % 4]);
+    let keep_ramps: [_; 4] = std::array::from_fn(|index| &keeps[(x as usize % 4 + index) % 4]);
     let (pixel_blocks, pixel_rest) = pixels.as_chunks_mut::<4>();
     let (step_blocks, step_rest) = steps.as_chunks::<4>();
     for (pixels, steps) in pixel_blocks.iter_mut().zip(step_blocks) {
-        let mut sources = [Channels::default(); 4];
-        let mut keeps = [Channels::default(); 4];
-        for i in 0..4 {
-            (sources[i], keeps[i]) = ramps[i][steps[i] as usize % RAMP].parts();
-        }
-        blend::blend_four_layers(pixels, &sources, &keeps);
+        let i0 = steps[0] as usize % RAMP;
+        let i1 = steps[1] as usize % RAMP;
+        let i2 = steps[2] as usize % RAMP;
+        let i3 = steps[3] as usize % RAMP;
+        let s0 = &src_ramps[0][i0];
+        let s1 = &src_ramps[1][i1];
+        let s2 = &src_ramps[2][i2];
+        let s3 = &src_ramps[3][i3];
+        let s = [
+            [s0[0], s0[1], s0[2], s0[3]],
+            [s1[0], s1[1], s1[2], s1[3]],
+            [s2[0], s2[1], s2[2], s2[3]],
+            [s3[0], s3[1], s3[2], s3[3]],
+        ];
+        let k = [
+            [keep_ramps[0][i0]; 4],
+            [keep_ramps[1][i1]; 4],
+            [keep_ramps[2][i2]; 4],
+            [keep_ramps[3][i3]; 4],
+        ];
+        blend::blend_four_layers_257(pixels, &s, &k);
     }
     if !pixel_rest.is_empty() {
-        let mut sources = [Channels::default(); 4];
-        let mut keeps = [Channels::default(); 4];
-        for i in 0..pixel_rest.len() {
-            (sources[i], keeps[i]) = ramps[i][step_rest[i] as usize % RAMP].parts();
+        for (i, pixel) in pixel_rest.iter_mut().enumerate() {
+            let idx = step_rest[i] as usize % RAMP;
+            let src = src_ramps[i][idx];
+            let k = keep_ramps[i][idx];
+            let mut bytes = pixel.to_le_bytes();
+            for (byte, s) in bytes.iter_mut().zip(src) {
+                *byte = ((s + ((u32::from(*byte) * k) >> 16) as u16) >> 8) as u8;
+            }
+            *pixel = u32::from_le_bytes(bytes);
         }
-        blend::blend_row(pixel_rest, &sources, &keeps);
     }
 }
 
 fn look_up_translucent(
-    colors: &mut [Channels; CHUNK],
-    weights: &mut [u16; CHUNK],
+    colors: &mut [Channels; COLD_CHUNK],
+    weights: &mut [u16; COLD_CHUNK],
     ramp: &[Channels; RAMP],
     steps: &[u32],
 ) {
@@ -725,7 +863,12 @@ impl Dither {
     // would be vectorized across the blocks, which takes several times as long on ARM.
 
     #[inline(never)]
-    fn blend(&self, pixels: &mut [u32], colors: &[Channels; CHUNK], weights: &[u16; CHUNK]) {
+    fn blend(
+        &self,
+        pixels: &mut [u32],
+        colors: &[Channels; COLD_CHUNK],
+        weights: &[u16; COLD_CHUNK],
+    ) {
         let layers = colors.as_chunks().0.iter().zip(weights.as_chunks::<4>().0);
         for (first, (colors, weights)) in (0..pixels.len()).step_by(4).zip(layers) {
             let colors = self.colors.apply(colors);
@@ -1116,5 +1259,64 @@ mod tests {
             }
         }
         assert_eq!(COMPUTED_RAMPS.get(), 1);
+    }
+
+    #[test]
+    fn diagonal_translucent_chunk_tiers_match_single_pixels() {
+        let bounds = Bounds {
+            origin: point(0.0.into(), 0.0.into()),
+            size: size(600.0.into(), 600.0.into()),
+        };
+        let mut ramps = Ramps::default();
+        let gradient = Gradient::new(
+            127.0,
+            [
+                ([0.12, 0.71, 0.93, 0.42], 0.1),
+                ([0.94, 0.22, 0.18, 0.83], 0.9),
+            ],
+            ColorSpace::Oklab,
+            &bounds,
+            &mut ramps,
+        );
+        let Direction::Diagonal(ramp) = gradient.direction else {
+            panic!("expected diagonal gradient");
+        };
+        // Exercise both cold (before layers are materialized) and warm (split source + keep257
+        // LayerRamps) paths across all 32 / 64 / 256 chunk tier boundaries.
+        let lengths: [usize; 14] = [0, 1, 15, 31, 32, 33, 63, 64, 65, 128, 255, 256, 257, 513];
+        for pass in 0..2 {
+            if pass == 1 {
+                let mut warm = vec![0x80_40_60_80_u32; 256];
+                for y in 0..80 {
+                    gradient.fill_diagonal(ramp, &mut warm, 0, y);
+                }
+                let Some(Ramp::Translucent(translucent)) = ramp.get() else {
+                    panic!("expected translucent ramp");
+                };
+                assert!(translucent.layers.get().is_some());
+            }
+            for &len in &lengths {
+                for x in [-1, 0, 1, 3] {
+                    let y = (len as i32 + pass) & 7;
+                    let mut row: Vec<u32> = (0..len)
+                        .map(|i| {
+                            u32::from_le_bytes([
+                                (i * 29 + 7) as u8,
+                                (i * 53 + 11) as u8,
+                                (i * 97 + 19) as u8,
+                                (i * 13 + 200) as u8,
+                            ])
+                        })
+                        .collect();
+                    let want: Vec<u32> = row
+                        .iter()
+                        .zip(x..)
+                        .map(|(&below, px)| expected(&gradient, px, y, below))
+                        .collect();
+                    gradient.fill_diagonal(ramp, &mut row, x, y);
+                    assert_eq!(row, want, "pass={pass} len={len} x={x} y={y}");
+                }
+            }
+        }
     }
 }

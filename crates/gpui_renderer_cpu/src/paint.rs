@@ -328,7 +328,7 @@ impl VariedPaint<'_> {
         }
     }
 
-    fn fill(&mut self, row: &mut [u32], x: i32, y: i32) {
+    pub(crate) fn fill(&mut self, row: &mut [u32], x: i32, y: i32) {
         let area = self.area;
         let width = area.right - area.left;
         // Which strip the row shows, how far to the left the strip starts, and how long it is.

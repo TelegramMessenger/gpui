@@ -71,7 +71,14 @@ impl Shadows {
             Hole::Sharp(shape(&shadow.shape_bounds, &shadow.shape_corner_radii))
         };
         let element = shape(&shadow.bounds, &shadow.corner_radii);
-        hole.fill_around(&element, color, &mut self.strengths, canvas, area);
+        hole.fill_around(
+            &element,
+            color,
+            &mut self.strengths,
+            &mut self.sides,
+            canvas,
+            area,
+        );
     }
 }
 
@@ -82,6 +89,7 @@ impl Hole {
         element: &Shape,
         color: Color,
         strengths: &mut [u16],
+        sides: &mut [Layers; 2],
         canvas: &mut Canvas<'_>,
         area: DamageRegion,
     ) {
@@ -125,10 +133,41 @@ impl Hole {
                     .iter()
                     .position(|&strength| strength != 0)
                     .map_or(strengths.len(), |i| i + middle);
-                for row in y..until {
-                    let pixels = canvas.pixels_from(area.left, row);
-                    ink.blend(pixels, &strengths[..left]);
-                    ink.blend(&mut pixels[right..], &strengths[right..]);
+                let left_slice = &strengths[..left];
+                let left_first = left_slice
+                    .iter()
+                    .position(|&s| s != 0)
+                    .unwrap_or(left_slice.len());
+                let left_active = &left_slice[left_first..];
+                let right_slice = &strengths[right..];
+                let right_last = right_slice
+                    .iter()
+                    .rposition(|&s| s != 0)
+                    .map_or(0, |i| i + 1);
+                let right_active = &right_slice[..right_last];
+                if until - y >= 2 {
+                    if !left_active.is_empty() {
+                        sides[0].replace(color, left_active);
+                    }
+                    if !right_active.is_empty() {
+                        sides[1].replace(color, right_active);
+                    }
+                    for row in y..until {
+                        let pixels = canvas.pixels_from(area.left, row);
+                        if !left_active.is_empty() {
+                            sides[0]
+                                .blend(&mut pixels[left_first..left_first + left_active.len()], 0);
+                        }
+                        if !right_active.is_empty() {
+                            sides[1].blend(&mut pixels[right..right + right_active.len()], 0);
+                        }
+                    }
+                } else {
+                    for row in y..until {
+                        let pixels = canvas.pixels_from(area.left, row);
+                        ink.blend(pixels, &strengths[..left]);
+                        ink.blend(&mut pixels[right..], &strengths[right..]);
+                    }
                 }
                 y = until;
             }
@@ -191,9 +230,7 @@ impl Ink {
 
     /// Blends the color over as many pixels as there are strengths.
     fn blend(&self, pixels: &mut [u32], strengths: &[u16]) {
-        blend::blend_mask(pixels, self.channels, strengths, |strength| {
-            upper_half(strength, self.weight)
-        });
+        blend::blend_mask_scaled(pixels, self.channels, strengths, self.weight);
     }
 }
 
@@ -239,6 +276,8 @@ struct BlurredCorner {
     straight: Vec<u16>,
     /// The strengths in the bend, row by row.
     bent: Vec<u16>,
+    /// One past the last non-zero column in each row of `bent`.
+    bent_end: Vec<i32>,
 }
 
 /// A bend with more columns than this keeps no strengths. They would take megabytes for each
@@ -619,7 +658,7 @@ impl BlurredRow<'_> {
 impl PlacedCorner {
     /// The columns in a row where the strength changes, as far as they are in `half`.
     fn changing(&self, row: i32, half: Range<i32>) -> Range<i32> {
-        let (bend, start, end) = (self.bend[0], self.corner.start(row), self.corner.outer);
+        let (bend, start, end) = (self.bend[0], self.corner.start(row), self.corner.end(row));
         let [start, end] = if self.is_right {
             [bend + start, bend + end]
         } else {
@@ -679,6 +718,7 @@ impl BlurredCorner {
                 outer,
                 straight: Vec::new(),
                 bent: Vec::new(),
+                bent_end: Vec::new(),
             };
         }
         let BlurredCornerShape {
@@ -775,12 +815,21 @@ impl BlurredCorner {
         let straight = (-inner..outer)
             .map(|column| shape.strength(offset_x + column as f32))
             .collect();
+        let bent_end = bent
+            .chunks_exact(width)
+            .map(|row| {
+                row.iter()
+                    .rposition(|&strength| strength != 0)
+                    .map_or(0, |last| last as i32 + 1)
+            })
+            .collect();
         Self {
             shape,
             inner,
             outer,
             straight,
             bent,
+            bent_end,
         }
     }
 
@@ -811,13 +860,26 @@ impl BlurredCorner {
         i32::MIN
     }
 
-    /// The first column of a row where the strength changes. It does until `outer`.
+    /// The first column of a row where the strength changes. It does until [`end`](Self::end).
     fn start(&self, row: i32) -> i32 {
         if row >= 0 {
             return if row < self.outer { 0 } else { self.outer };
         }
         let [offset_x, offset_y] = self.shape.offset;
         (floor(offset_y + row as f32 - offset_x) + 1).max(-self.inner)
+    }
+
+    /// One past the last column of a row with a non-zero strength.
+    #[inline(always)]
+    fn end(&self, row: i32) -> i32 {
+        if row >= 0 {
+            self.bent_end
+                .get(row as usize)
+                .copied()
+                .unwrap_or(self.outer)
+        } else {
+            self.outer
+        }
     }
 
     /// The strength in a row in front of the column where it starts to change.
@@ -1040,11 +1102,13 @@ mod tests {
                             (0u32..10000).map(|i| i.wrapping_mul(1234567)).collect();
                         let mut canvas = Canvas::new(&mut pixels, 100, 100);
                         let mut strengths = vec![0; columns.len()];
+                        let mut sides = [Layers::default(), Layers::default()];
                         let mut fill = |area| {
                             hole.fill_around(
                                 &element,
                                 [0.2, 0.4, 0.7, 0.83],
                                 &mut strengths,
+                                &mut sides,
                                 &mut canvas,
                                 area,
                             )
@@ -1253,6 +1317,7 @@ mod tests {
             let computing = BlurredCorner {
                 straight: Vec::new(),
                 bent: Vec::new(),
+                bent_end: Vec::new(),
                 ..corner
             };
             let outer = corner.outer;
@@ -1357,11 +1422,13 @@ mod tests {
                                 (0u32..10000).map(|i| i.wrapping_mul(1234567)).collect();
                             let mut canvas = Canvas::new(&mut pixels, 100, 100);
                             let mut strengths = vec![0; columns.len()];
+                            let mut sides = [Layers::default(), Layers::default()];
                             let mut fill = |region| {
                                 hole.fill_around(
                                     &element,
                                     [0.2, 0.4, 0.7, 0.83],
                                     &mut strengths,
+                                    &mut sides,
                                     &mut canvas,
                                     region,
                                 )
@@ -1565,5 +1632,36 @@ mod tests {
                 .fill(y, &ink, &mut strengths, &mut ref_canvas, gap);
         }
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn bent_end_trims_only_trailing_zeros_for_every_corner_row() {
+        for radius in [0.0f32, 6.0, 20.0, 48.0] {
+            for inverse_scale in [0.05f32, 0.15, 0.5] {
+                for offset in [[0.0, 0.0], [0.25, 0.75], [0.5, 0.5]] {
+                    let shape = BlurredCornerShape {
+                        radius,
+                        exponent: 2.0,
+                        peak: 0.5,
+                        inverse_scale,
+                        min_edge: 80.0,
+                        offset,
+                    };
+                    let corner = BlurredCorner::new(shape);
+                    let outer = corner.outer as usize;
+                    assert_eq!(corner.bent_end.len(), outer);
+                    for row in 0..outer {
+                        let slice = &corner.bent[row * outer..(row + 1) * outer];
+                        assert!(corner.bent_end[row] >= 0);
+                        let end = corner.bent_end[row] as usize;
+                        assert!(end <= outer);
+                        assert!(slice[end..].iter().all(|&s| s == 0));
+                        if end > 0 {
+                            assert_ne!(slice[end - 1], 0);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
