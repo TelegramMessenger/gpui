@@ -14,6 +14,8 @@ use super::url_scheme;
 
 static FILES: Mutex<()> = Mutex::new(());
 
+const BOOKMARK_NS: &str = "http://www.freedesktop.org/standards/desktop-bookmarks";
+const MIME_NS: &str = "http://www.freedesktop.org/standards/shared-mime-info";
 const XBEL_HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <xbel version=\"1.0\"\n\
       xmlns:bookmark=\"http://www.freedesktop.org/standards/desktop-bookmarks\"\n\
@@ -314,6 +316,26 @@ fn format_unix_seconds_rfc3339(total_seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+fn ensure_xbel_namespaces(xml: &str, xbel_start: usize, xbel_open_end: usize) -> (String, usize) {
+    let open_tag = &xml[xbel_start..xbel_open_end];
+    let mut missing = String::new();
+    if get_attr(open_tag, "xmlns:bookmark").is_none() {
+        missing.push_str(&format!(r#" xmlns:bookmark="{BOOKMARK_NS}""#));
+    }
+    if get_attr(open_tag, "xmlns:mime").is_none() {
+        missing.push_str(&format!(r#" xmlns:mime="{MIME_NS}""#));
+    }
+    if missing.is_empty() {
+        return (xml.to_string(), 0);
+    }
+    let insert_at = xbel_open_end - 1;
+    let mut out = String::with_capacity(xml.len() + missing.len());
+    out.push_str(&xml[..insert_at]);
+    out.push_str(&missing);
+    out.push_str(&xml[insert_at..]);
+    (out, missing.len())
+}
+
 fn update_xbel(
     existing: Option<&str>,
     path: &Path,
@@ -337,8 +359,11 @@ fn update_xbel(
         return Ok(out);
     };
 
-    let (_, xbel_open_end) = find_opening_tag(xml, 0, "xbel")
+    let (xbel_start, xbel_open_end) = find_opening_tag(xml, 0, "xbel")
         .ok_or_else(|| invalid_xbel("missing <xbel> root element"))?;
+    let (patched_xml, ns_added) = ensure_xbel_namespaces(xml, xbel_start, xbel_open_end);
+    let xml = patched_xml.as_str();
+    let xbel_open_end = xbel_open_end + ns_added;
     let (xbel_close_start, _) = find_closing_tag(xml, xbel_open_end, "xbel")
         .ok_or_else(|| invalid_xbel("missing </xbel> closing tag"))?;
 
@@ -1282,4 +1307,49 @@ mod tests {
         assert!(!is_uri_of("trash:///tmp/a.txt", Path::new("/tmp/a.txt")));
         assert!(is_uri_of("file:///tmp/a.txt", Path::new("/tmp/a.txt")));
     }
+    #[test]
+    fn update_xbel_adds_missing_namespaces_without_duplicating_existing() {
+        let bare = r#"<xbel version="1.0"></xbel>"#;
+        let updated = update_xbel(
+            Some(bare),
+            Path::new("/tmp/a.txt"),
+            "file:///tmp/a.txt",
+            "text/plain",
+            "Telegram",
+            "telegram",
+            "2026-12-29T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(updated.matches("xmlns:bookmark=").count(), 1);
+        assert_eq!(updated.matches("xmlns:mime=").count(), 1);
+
+        let partial = r#"<xbel version="1.0" xmlns:bookmark="http://example.invalid/custom"></xbel>"#;
+        let updated_partial = update_xbel(
+            Some(partial),
+            Path::new("/tmp/a.txt"),
+            "file:///tmp/a.txt",
+            "text/plain",
+            "Telegram",
+            "telegram",
+            "2026-12-29T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(updated_partial.matches("xmlns:bookmark=").count(), 1);
+        assert!(updated_partial.contains("http://example.invalid/custom"));
+        assert_eq!(updated_partial.matches("xmlns:mime=").count(), 1);
+
+        let updated_twice = update_xbel(
+            Some(&updated),
+            Path::new("/tmp/b.txt"),
+            "file:///tmp/b.txt",
+            "text/plain",
+            "Telegram",
+            "telegram",
+            "2026-12-29T00:00:01Z",
+        )
+        .unwrap();
+        assert_eq!(updated_twice.matches("xmlns:bookmark=").count(), 1);
+        assert_eq!(updated_twice.matches("xmlns:mime=").count(), 1);
+    }
+
 }
