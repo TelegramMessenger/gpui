@@ -432,19 +432,37 @@ pub trait Interpolate: Sized {
 
 impl Interpolate for f32 {
     fn interpolate(from: Self, to: Self, phase: f32) -> Self {
-        from + (to - from) * phase
+        if phase == 0.0 {
+            from
+        } else if phase == 1.0 {
+            to
+        } else {
+            from + (to - from) * phase
+        }
     }
 }
 
 impl Interpolate for Pixels {
     fn interpolate(from: Self, to: Self, phase: f32) -> Self {
-        from + (to - from) * phase
+        if phase == 0.0 {
+            from
+        } else if phase == 1.0 {
+            to
+        } else {
+            from + (to - from) * phase
+        }
     }
 }
 
 impl Interpolate for Rems {
     fn interpolate(from: Self, to: Self, phase: f32) -> Self {
-        from + (to - from) * phase
+        if phase == 0.0 {
+            from
+        } else if phase == 1.0 {
+            to
+        } else {
+            from + (to - from) * phase
+        }
     }
 }
 
@@ -937,6 +955,16 @@ mod tests {
         assert_eq!(easing(0.0), 0.0);
         assert_eq!(easing(1.0), 1.0);
         assert!((1..100).any(|step| easing(step as f32 / 100.0) > 1.0));
+    }
+
+    #[test]
+    fn interpolate_returns_exact_endpoints() {
+        assert_eq!(f32::interpolate(16_777_216.0, -1.0, 0.0), 16_777_216.0);
+        assert_eq!(f32::interpolate(16_777_216.0, -1.0, 1.0), -1.0);
+        assert_eq!(Pixels::interpolate(crate::px(16_777_216.0), crate::px(-1.0), 1.0), crate::px(-1.0));
+        assert_eq!(Rems::interpolate(crate::rems(16_777_216.0), crate::rems(-1.0), 1.0), crate::rems(-1.0));
+        assert_eq!(f32::interpolate(0.0, 10.0, 0.5), 5.0);
+        assert_eq!(f32::interpolate(0.0, 10.0, 1.5), 15.0);
     }
 
     fn multiply(left: [[f32; 2]; 2], right: [[f32; 2]; 2]) -> [[f32; 2]; 2] {
