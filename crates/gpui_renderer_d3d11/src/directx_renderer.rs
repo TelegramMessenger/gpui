@@ -24,6 +24,7 @@ use gpui::{
     can_use_depth16, for_each_visible_path_tile_run, quad_depth, quad_depth_scale,
 };
 use gpui_util::{ResultExt, defer};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 #[cfg(any(test, feature = "headless-renderer"))]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
@@ -58,8 +59,9 @@ use windows::{
                 ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
             },
             DirectComposition::{
-                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
-                IDCompositionVisual,
+                DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                DCOMPOSITION_BORDER_MODE_HARD, DCompositionCreateDevice, IDCompositionDevice,
+                IDCompositionTarget, IDCompositionVisual,
             },
             Dxgi::{
                 Common::{
@@ -76,6 +78,7 @@ use windows::{
     },
     core::{HSTRING, Interface},
 };
+use windows_numerics::Matrix3x2;
 
 use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
@@ -135,6 +138,10 @@ pub struct D3D11Renderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    /// Whether [`FrameEdges`] cover what the window has gained since its last frame.
+    repeats_edges: bool,
+    /// Whether nothing behind the window shows through its last frame.
+    is_opaque: bool,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
 
@@ -236,7 +243,22 @@ impl Drop for Annotation<'_> {
 struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
+    comp_root: IDCompositionVisual,
     comp_visual: IDCompositionVisual,
+    /// Below the frame, the newest last and on top. The compositor shows the frame before until the
+    /// GPU has finished the newest one, so the edges of both are kept.
+    edges: Vec<FrameEdges>,
+}
+
+/// Visuals that repeat the last column and row of a frame past its right and bottom edges.
+///
+/// The compositor shows a window's new size before the app has presented a frame of it. Without
+/// these, the part that the window has gained would show what lies behind the window.
+struct FrameEdges {
+    size: [u32; 2],
+    group: IDCompositionVisual,
+    /// Past the right edge, past the bottom edge, and in the corner between them.
+    visuals: [IDCompositionVisual; 3],
 }
 
 impl DirectXRendererDevices {
@@ -460,6 +482,8 @@ impl D3D11Renderer {
             globals,
             pipelines,
             direct_composition,
+            repeats_edges: false,
+            is_opaque: false,
             font_rendering_params,
             invalidate_devices,
             width: 1,
@@ -740,6 +764,7 @@ impl D3D11Renderer {
             return Err(error);
         }
         resources.shows_frame = true;
+        self.update_edges().log_err();
         // Other success codes, such as `DXGI_STATUS_OCCLUDED`, may mean nobody sees the frame
         // and DXGI may not have rotated the swap chain.
         if result != S_OK {
@@ -852,6 +877,7 @@ impl D3D11Renderer {
         }
         // The frame shows the tiles as they are now. Without a GPU, `render` already took these.
         self.atlas.take_changes();
+        self.is_opaque = background_appearance == WindowBackgroundAppearance::Opaque;
         if self.present()? && !self.effects.incomplete() && painted.record(scene) {
             self.presented = Some((background_appearance, painted));
         }
@@ -1490,7 +1516,7 @@ impl D3D11Renderer {
         if self.window_buffers_released || !matches!(self.target, RenderTargetKind::Window { .. }) {
             return Ok(());
         }
-        if let Some(composition) = &self.direct_composition {
+        if let Some(composition) = &mut self.direct_composition {
             composition.clear_swap_chain()?;
         }
         self.effects.release_transient();
@@ -1510,6 +1536,30 @@ impl D3D11Renderer {
         self.presented = None;
         self.window_buffers_released = true;
         Ok(())
+    }
+
+    /// Sets whether the last column and row of the frame are repeated past its right and bottom edges,
+    /// so that a window that grows faster than it is drawn doesn't show what lies behind it.
+    pub fn set_repeats_edges(&mut self, repeats_edges: bool) {
+        self.repeats_edges = repeats_edges;
+        // If the window has no frame of its size yet, presenting that updates the edges.
+        if !self.is_blank() {
+            self.update_edges().log_err();
+        }
+    }
+
+    fn update_edges(&mut self) -> Result<()> {
+        let Some(composition) = &mut self.direct_composition else {
+            return Ok(());
+        };
+        let resources = self.resources.as_ref();
+        match resources.and_then(|resources| resources.swap_chain.as_ref()) {
+            // Through a frame that isn't opaque, the edges below it would show as a second layer.
+            Some(swap_chain) if self.repeats_edges && self.is_opaque => {
+                composition.repeat_edges(swap_chain, [self.width, self.height])
+            }
+            _ => composition.remove_edges(),
+        }
     }
 
     /// Recreates the buffers if a minimized window gave them back.
@@ -1967,7 +2017,9 @@ impl DirectXRenderPipelines {
 }
 
 impl DirectComposition {
-    fn clear_swap_chain(&self) -> Result<()> {
+    fn clear_swap_chain(&mut self) -> Result<()> {
+        // They would keep the swap chain alive.
+        self.remove_edges()?;
         // SAFETY: Both COM objects are live. Null content detaches the swap chain.
         unsafe {
             self.comp_visual
@@ -1980,23 +2032,136 @@ impl DirectComposition {
     fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
+        let comp_root = unsafe { comp_device.CreateVisual() }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
+        // SAFETY: both visuals belong to this device.
+        unsafe { comp_root.AddVisual(&comp_visual, false, None::<&IDCompositionVisual>) }?;
 
         Ok(Self {
             comp_device,
             comp_target,
+            comp_root,
             comp_visual,
+            edges: Vec::new(),
         })
     }
 
     fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
         unsafe {
             self.comp_visual.SetContent(swap_chain)?;
-            self.comp_target.SetRoot(&self.comp_visual)?;
+            self.comp_target.SetRoot(&self.comp_root)?;
             self.comp_device.Commit()?;
         }
         Ok(())
     }
+
+    /// Repeats the edges of the frame of `size` that `swap_chain` has presented.
+    fn repeat_edges(&mut self, swap_chain: &IDXGISwapChain1, size: [u32; 2]) -> Result<()> {
+        if self.edges.last().is_some_and(|edges| edges.size == size) {
+            return Ok(());
+        }
+        let mut edges = if self.edges.len() < 2 {
+            FrameEdges::new(&self.comp_device, swap_chain)?
+        } else {
+            let oldest = self.edges.remove(0);
+            // SAFETY: the group is a child of the root.
+            unsafe { self.comp_root.RemoveVisual(&oldest.group)? };
+            oldest
+        };
+        edges.place(size)?;
+        // SAFETY: the visuals belong to this device, and the frame is a child of the root.
+        unsafe {
+            self.comp_root
+                .AddVisual(&edges.group, false, &self.comp_visual)?;
+            self.comp_device.Commit()?;
+        }
+        self.edges.push(edges);
+        Ok(())
+    }
+
+    fn remove_edges(&mut self) -> Result<()> {
+        if self.edges.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: the groups are children of the root.
+        unsafe {
+            for edges in self.edges.drain(..) {
+                self.comp_root.RemoveVisual(&edges.group)?;
+            }
+            self.comp_device.Commit()?;
+        }
+        Ok(())
+    }
+}
+
+impl FrameEdges {
+    fn new(device: &IDCompositionDevice, swap_chain: &IDXGISwapChain1) -> Result<Self> {
+        // SAFETY: all visuals belong to `device`.
+        unsafe {
+            let group = device.CreateVisual()?;
+            let visuals = [
+                device.CreateVisual()?,
+                device.CreateVisual()?,
+                device.CreateVisual()?,
+            ];
+            for visual in &visuals {
+                visual.SetContent(swap_chain)?;
+                visual.SetBitmapInterpolationMode(
+                    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                )?;
+                visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
+                group.AddVisual(visual, false, None::<&IDCompositionVisual>)?;
+            }
+            Ok(Self {
+                size: [0; 2],
+                group,
+                visuals,
+            })
+        }
+    }
+
+    fn place(&mut self, size: [u32; 2]) -> Result<()> {
+        self.size = size;
+        let [width, height] = size.map(|length| length as f32);
+        let repeats = [(true, false), (false, true), (true, true)];
+        for (visual, (repeats_x, repeats_y)) in self.visuals.iter().zip(repeats) {
+            let (left, scale_x, offset_x) = edge_transform(width, repeats_x);
+            let (top, scale_y, offset_y) = edge_transform(height, repeats_y);
+            let clip = D2D_RECT_F {
+                left,
+                top,
+                right: width,
+                bottom: height,
+            };
+            let transform = Matrix3x2 {
+                M11: scale_x,
+                M22: scale_y,
+                M31: offset_x,
+                M32: offset_y,
+                ..Default::default()
+            };
+            // SAFETY: the visual is live, and both calls copy what they point to.
+            unsafe {
+                visual.SetClip2(&clip)?;
+                visual.SetTransform2(&transform)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where the shown part of a frame starts along an axis, and how it is scaled and moved. If it
+/// repeats an edge, the last pixel covers what lies past the frame.
+fn edge_transform(length: f32, repeats: bool) -> (f32, f32, f32) {
+    // A window grows less than this between two frames. As this is a power of two, `f32` holds the
+    // products for the largest textures exactly.
+    const SCALE: f32 = 1024.0;
+    if !repeats {
+        return (0.0, 1.0, 0.0);
+    }
+    // Inside the last pixel, so that nothing is sampled from the one before.
+    let start = length - 0.75;
+    (start, SCALE, length - SCALE * start)
 }
 
 impl DirectXGlobalElements {

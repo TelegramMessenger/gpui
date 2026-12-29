@@ -159,6 +159,16 @@ impl GraphicsRenderer {
         }
     }
 
+    /// Sets whether the frame's edges are repeated where the window is larger than the frame.
+    pub(crate) fn set_repeats_edges(&mut self, _repeats_edges: bool) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.set_repeats_edges(_repeats_edges),
+            #[cfg(test)]
+            Self::Unrendered => {}
+        }
+    }
+
     pub(crate) fn draw(
         &mut self,
         _scene: &Scene,

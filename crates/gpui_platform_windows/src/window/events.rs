@@ -162,8 +162,17 @@ impl WindowsWindowInner {
                 }
                 None
             }
-            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
-            WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
+            WM_ENTERSIZEMOVE => {
+                // Windows shows each new size before a frame of it can be drawn.
+                self.state.renderer.borrow_mut().set_repeats_edges(true);
+                self.handle_size_move_loop(handle)
+            }
+            WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
+            WM_EXITSIZEMOVE => {
+                self.state.renderer.borrow_mut().set_repeats_edges(false);
+                self.handle_size_move_loop_exit(handle)
+            }
+            WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
             WM_GETDPISCALEDSIZE => self.handle_get_dpi_scaled_size_msg(handle, wparam, lparam),

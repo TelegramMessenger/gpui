@@ -3631,6 +3631,202 @@ pub(crate) mod tests {
         )?
     }
 
+    /// What the compositor shows at the right edge, at the bottom edge and in the corner between them.
+    #[cfg(feature = "d3d11")]
+    fn colors_at_edges(
+        hwnd: super::HWND,
+    ) -> anyhow::Result<[windows::Win32::Foundation::COLORREF; 3]> {
+        use windows::Win32::{
+            Foundation::RECT,
+            Graphics::{
+                Dwm::DwmFlush,
+                Gdi::{
+                    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+                    GetPixel, ReleaseDC, SelectObject,
+                },
+            },
+            Storage::Xps::{PRINT_WINDOW_FLAGS, PW_CLIENTONLY, PrintWindow},
+            UI::WindowsAndMessaging::{GetClientRect, PW_RENDERFULLCONTENT},
+        };
+
+        // SAFETY: The test owns this live HWND, and every object is released after its last use.
+        unsafe {
+            // The compositor takes over changes with its next frame.
+            DwmFlush()?;
+            DwmFlush()?;
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client)?;
+            let (right, bottom) = (client.right - 1, client.bottom - 1);
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, client.right, client.bottom);
+            let previous = SelectObject(dc, bitmap.into());
+            let flags = PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | PW_RENDERFULLCONTENT);
+            let printed = PrintWindow(hwnd, dc, flags);
+            let colors = [(right, bottom / 2), (right / 2, bottom), (right, bottom)]
+                .map(|(x, y)| GetPixel(dc, x, y));
+            SelectObject(dc, previous);
+            let deleted = [DeleteObject(bitmap.into()), DeleteDC(dc)];
+            ReleaseDC(None, screen);
+            printed.ok()?;
+            for deleted in deleted {
+                deleted.ok()?;
+            }
+            Ok(colors)
+        }
+    }
+
+    /// Makes the window larger, as dragging its bottom right corner does.
+    #[cfg(feature = "d3d11")]
+    fn grow(hwnd: super::HWND) -> anyhow::Result<()> {
+        use windows::Win32::{
+            Foundation::RECT,
+            UI::WindowsAndMessaging::{
+                GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+            },
+        };
+
+        // SAFETY: The test owns this live HWND, and the rectangle outlives the call.
+        unsafe {
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect)?;
+            let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+            let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+            SetWindowPos(hwnd, None, 0, 0, width + 60, height + 40, flags)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn a_window_dragged_larger_is_covered_before_its_next_frame() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::COLORREF,
+            Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow},
+            UI::WindowsAndMessaging::{
+                SW_SHOWNA, SendMessageW, ShowWindow, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+            },
+        };
+
+        // What an empty window draws.
+        const WHITE: COLORREF = COLORREF(0xffffff);
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let window = platform.window_for_test(hwnd).context("missing window")?;
+                let draw = || {
+                    // SAFETY: The test owns this live HWND on the calling thread.
+                    unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW) }
+                };
+                let edges = || {
+                    // `PrintWindow` asks the window to paint, which would draw the next frame.
+                    let _drawing = window.resources.draw_coordinator.try_begin_draw();
+                    colors_at_edges(hwnd)
+                };
+
+                // SAFETY: The test owns this live HWND, and the messages carry no data.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                    draw().ok()?;
+                    SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None);
+                    for step in 0..3 {
+                        ensure!(
+                            edges()? == [WHITE; 3],
+                            "step {step}: the window was not drawn"
+                        );
+                        grow(hwnd)?;
+                        let shown = edges()?;
+                        ensure!(shown == [WHITE; 3], "step {step}: the edges show {shown:?}");
+                        draw().ok()?;
+                    }
+                    SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
+                }
+                ensure!(edges()? == [WHITE; 3], "the window lost its frame");
+                Ok(())
+            },
+        )?
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn a_see_through_window_dragged_larger_shows_its_frame_once() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::{
+            DrawOutcome::Presented,
+            PlatformWindow, Scene,
+            WindowBackgroundAppearance::{Opaque, Transparent},
+            WindowBounds,
+        };
+        use std::{mem::ManuallyDrop, rc::Rc};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_SHOWNA, SendMessageW, ShowWindow, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+        };
+
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(4000.), px(4000.))).scale(1.);
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::Quad {
+            bounds,
+            content_mask: gpui::ContentMask { bounds },
+            background: gpui::white().opacity(0.5).into(),
+            ..Default::default()
+        });
+        scene.finish();
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).context("missing window")?;
+                // Only the scene above reaches the renderer.
+                inner.state.callbacks.request_frame.take();
+                inner.state.callbacks.resize.take();
+                // The window still belongs to GPUI, so don't destroy it with this handle.
+                let window = ManuallyDrop::new(super::WindowsWindow { inner });
+                let shown = |step| {
+                    ensure!(window.draw_if_changed(&scene) == Presented, "{step}");
+                    colors_at_edges(hwnd)
+                };
+                let send = |message| {
+                    // SAFETY: The test owns this live HWND, and the messages carry no data.
+                    unsafe { SendMessageW(hwnd, message, None, None) };
+                };
+
+                // SAFETY: The test owns this live HWND on its private desktop.
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
+                window.set_background_appearance(Transparent);
+                let once = shown("before the drag")?;
+                window.set_background_appearance(Opaque);
+                let opaque = shown("opaque")?;
+                ensure!(once != opaque, "nothing shows through: {once:?}");
+
+                send(WM_ENTERSIZEMOVE);
+                for step in ["opaque and larger", "opaque and larger again"] {
+                    grow(hwnd)?;
+                    ensure!(shown(step)? == opaque, "{step}");
+                }
+                window.set_background_appearance(Transparent);
+                for step in ["see-through", "larger", "larger again"] {
+                    let colors = shown(step)?;
+                    ensure!(colors == once, "{step}: {colors:?} instead of {once:?}");
+                    grow(hwnd)?;
+                }
+                send(WM_EXITSIZEMOVE);
+                Ok(())
+            },
+        )?
+    }
+
     /// A shader that inverts a texture and that nothing has compiled yet, as those are found by the address of their
     /// source.
     #[cfg(feature = "d3d11")]
