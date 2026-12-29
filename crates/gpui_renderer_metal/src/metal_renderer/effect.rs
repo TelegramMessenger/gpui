@@ -17,6 +17,7 @@ use objc2_metal::{
 };
 use std::{
     any::Any,
+    borrow::Cow,
     collections::HashMap,
     rc::{Rc, Weak},
 };
@@ -39,20 +40,41 @@ const MAX_SAMPLERS: usize = 16;
 const IDLE_FRAMES: u64 = 2;
 /// How many [`EffectRenderer::encode`] calls a temporary texture survives without being used.
 const IDLE_ENCODES: u64 = 64;
+/// Metal requires constant and storage buffer offsets to be 256-byte aligned on macOS.
+const EFFECT_BUFFER_ALIGNMENT: usize = 256;
+/// Minimum capacity of a pooled effect upload buffer.
+const MIN_EFFECT_UPLOAD_BUFFER_BYTES: usize = 16 * 1024;
+/// Maximum retained idle upload buffer bytes across frames.
+const MAX_EFFECT_UPLOAD_POOL_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct EffectEncodeStats {
+    pub(super) upload_buffer_allocations: usize,
+    pub(super) mip_view_creations: usize,
+    pub(super) compute_pipeline_binds: usize,
+    pub(super) draw_pipeline_binds: usize,
+    pub(super) sampler_binds: usize,
+    pub(super) stage_buffer_binds: usize,
+}
 
 /// GPU objects for backdrop effects, reused across frames.
 #[derive(Default)]
 pub(super) struct Effects {
     modules: HashMap<ShaderKey, Result<Module, String>>,
-    draws: HashMap<DrawKey, Result<RenderPipeline, String>>,
+    draws: HashMap<DrawKey, Result<DrawStage, String>>,
     computes: HashMap<(ShaderKey, &'static str), Result<ComputeStage, String>>,
     sampler: Option<Retained<ProtocolObject<dyn MTLSamplerState>>>,
     /// Intermediate textures and copies of frames, shared by all effects.
-    pool: EffectTexturePool<PoolKey, Texture>,
+    pool: EffectTexturePool<PoolKey, PooledTexture>,
     images: HashMap<*const EffectImage, CachedImage>,
+    /// Reusable shared buffers for bindings larger than [`INLINE_BYTES`].
+    upload_buffers: UploadBufferPool,
     /// Everything the current run binds, for command buffers that don't retain their resources. `None` when the
     /// command buffers are known to retain them.
     used: Option<Vec<Box<dyn Any>>>,
+    #[cfg(test)]
+    stats: EffectEncodeStats,
 }
 
 /// Identifies the active static WGSL source (`half_source` when present, otherwise `source`)
@@ -67,7 +89,12 @@ type DrawKey = (
     MTLPixelFormat,
 );
 
-#[derive(Clone)]
+struct DrawStage {
+    pipeline: RenderPipeline,
+    vertex_buffers: u32,
+    fragment_buffers: u32,
+}
+
 struct ComputeStage {
     pipeline: ComputePipeline,
     workgroup_size: [u32; 3],
@@ -79,6 +106,207 @@ struct EntryPointInfo {
     name: String,
     workgroup_size: [u32; 3],
     workgroup_memory: Vec<usize>,
+    used_buffers: u32,
+}
+
+#[derive(Clone)]
+struct PooledTexture {
+    texture: Texture,
+    /// Cached single-mip views when `mipmapLevelCount() > 1`.
+    mip_views: Option<Rc<RefCell<Box<[Option<Texture>]>>>>,
+}
+
+impl PooledTexture {
+    fn new(texture: Texture) -> Self {
+        let mip_levels = texture.mipmapLevelCount();
+        let mip_views = (mip_levels > 1)
+            .then(|| Rc::new(RefCell::new(vec![None; mip_levels].into_boxed_slice())));
+        Self { texture, mip_views }
+    }
+
+    fn with_mip_view<R>(
+        &self,
+        mip: u32,
+        #[cfg(test)] stats: &mut EffectEncodeStats,
+        f: impl FnOnce(&Texture) -> Result<R>,
+    ) -> Result<R> {
+        if let Some(views) = &self.mip_views {
+            let mut views = views.borrow_mut();
+            let slot = views.get_mut(mip as usize).context("no such mip level")?;
+            if slot.is_none() {
+                *slot = Some(mip_view(&self.texture, mip)?);
+                #[cfg(test)]
+                {
+                    stats.mip_view_creations += 1;
+                }
+            }
+            f(slot.as_ref().expect("mip view initialized"))
+        } else {
+            anyhow::ensure!(mip == 0, "no such mip level");
+            f(&self.texture)
+        }
+    }
+}
+
+struct UploadBuffer {
+    buffer: Buffer,
+    capacity: usize,
+    offset: usize,
+    last_frame: u64,
+    in_flight: Option<objc2::rc::Weak<CommandBuffer>>,
+}
+
+impl UploadBuffer {
+    fn is_for(&self, command_buffer: &CommandBuffer) -> bool {
+        self.in_flight
+            .as_ref()
+            .and_then(objc2::rc::Weak::load)
+            .is_some_and(|writer| ptr::eq(&*writer, command_buffer))
+    }
+
+    fn is_reclaimable(&self) -> bool {
+        self.in_flight
+            .as_ref()
+            .and_then(objc2::rc::Weak::load)
+            .is_none_or(|writer| {
+                matches!(
+                    writer.status(),
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                )
+            })
+    }
+}
+
+#[derive(Default)]
+struct UploadBufferPool {
+    buffers: Vec<UploadBuffer>,
+    frame: u64,
+}
+
+impl UploadBufferPool {
+    fn begin_frame(&mut self, idle: u64) {
+        self.frame = self.frame.saturating_add(1);
+        for entry in &mut self.buffers {
+            if entry.in_flight.is_some() && entry.is_reclaimable() {
+                entry.in_flight = None;
+                entry.offset = 0;
+            }
+        }
+        let frame = self.frame;
+        self.buffers.retain(|entry| {
+            entry.in_flight.is_some() || frame.saturating_sub(entry.last_frame) <= idle
+        });
+        let mut idle_bytes: usize = self
+            .buffers
+            .iter()
+            .filter(|entry| entry.in_flight.is_none())
+            .map(|entry| entry.capacity)
+            .sum();
+        if idle_bytes > MAX_EFFECT_UPLOAD_POOL_BYTES {
+            self.buffers.retain(|entry| {
+                if entry.in_flight.is_none() && idle_bytes > MAX_EFFECT_UPLOAD_POOL_BYTES {
+                    idle_bytes = idle_bytes.saturating_sub(entry.capacity);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buffers.clear();
+        self.buffers.shrink_to_fit();
+    }
+
+    fn upload(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
+        values: &[f32],
+        #[cfg(test)] stats: &mut EffectEncodeStats,
+    ) -> Result<(&ProtocolObject<dyn MTLBuffer>, usize)> {
+        let byte_len = mem::size_of_val(values);
+        let index = if let Some(index) = self.buffers.iter().position(|entry| {
+            entry.is_for(command_buffer)
+                && entry
+                    .offset
+                    .checked_next_multiple_of(EFFECT_BUFFER_ALIGNMENT)
+                    .and_then(|start| start.checked_add(byte_len))
+                    .is_some_and(|end| end <= entry.capacity)
+        }) {
+            index
+        } else if let Some(index) = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.is_reclaimable() && entry.capacity >= byte_len)
+            .min_by_key(|(_, entry)| entry.capacity)
+            .map(|(index, _)| index)
+        {
+            let entry = &mut self.buffers[index];
+            entry.offset = 0;
+            entry.in_flight = Some(objc2::rc::Weak::from_retained(&command_buffer.retain()));
+            entry.last_frame = self.frame;
+            index
+        } else {
+            let max_length = device.maxBufferLength();
+            anyhow::ensure!(
+                byte_len <= max_length,
+                "effect buffer of {byte_len} bytes exceeds device limit of {max_length} bytes"
+            );
+            let capacity = byte_len
+                .checked_next_power_of_two()
+                .unwrap_or(byte_len)
+                .max(MIN_EFFECT_UPLOAD_BUFFER_BYTES)
+                .min(max_length);
+            let buffer = device
+                .newBufferWithLength_options(capacity, MTLResourceOptions::StorageModeShared)
+                .context("allocating effect buffer")?;
+            #[cfg(test)]
+            {
+                stats.upload_buffer_allocations += 1;
+            }
+            self.buffers.push(UploadBuffer {
+                buffer,
+                capacity,
+                offset: 0,
+                last_frame: self.frame,
+                in_flight: Some(objc2::rc::Weak::from_retained(&command_buffer.retain())),
+            });
+            self.buffers.len() - 1
+        };
+        let entry = &mut self.buffers[index];
+        let offset = entry
+            .offset
+            .checked_next_multiple_of(EFFECT_BUFFER_ALIGNMENT)
+            .context("effect upload buffer offset overflow")?;
+        entry.offset = offset + byte_len;
+        // SAFETY: `offset + byte_len <= entry.capacity` was verified above, and this slice is
+        // uniquely reserved for the current `command_buffer` while earlier command buffers have finished.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                values.as_ptr().cast::<u8>(),
+                entry.buffer.contents().as_ptr().cast::<u8>().add(offset),
+                byte_len,
+            );
+        }
+        Ok((&*entry.buffer, offset))
+    }
+}
+
+#[derive(Default)]
+struct ComputeEncoderState {
+    pipeline: Option<*const ProtocolObject<dyn MTLComputePipelineState>>,
+    bound_threadgroup_slots: usize,
+    bound_samplers: u16,
+}
+
+#[derive(Default)]
+struct DrawEncoderState {
+    pipeline: Option<*const ProtocolObject<dyn MTLRenderPipelineState>>,
+    scissor: Option<[u32; 4]>,
+    bound_samplers: u16,
 }
 
 struct Module {
@@ -163,7 +391,7 @@ impl<'a> Job<'a> {
 /// The state of one effect while a group of effects runs.
 struct Run<'a> {
     job: Job<'a>,
-    textures: Vec<Texture>,
+    textures: Vec<PooledTexture>,
     next: usize,
     /// The part of the frame that changed since it was last copied to the snapshot.
     stale: Option<Bounds<ScaledPixels>>,
@@ -328,6 +556,16 @@ impl EffectRenderer {
     pub(super) fn pooled(&self) -> (usize, u64) {
         self.effects.pooled()
     }
+
+    #[cfg(test)]
+    pub(super) fn stats(&self) -> EffectEncodeStats {
+        self.effects.stats
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_stats(&mut self) {
+        self.effects.stats = EffectEncodeStats::default();
+    }
 }
 
 impl Effects {
@@ -344,11 +582,13 @@ impl Effects {
     /// Drops pooled temporary textures and dead cached images when a window stays hidden.
     pub(super) fn release_temporaries(&mut self) {
         self.pool.clear();
+        self.upload_buffers.clear();
         self.release_dead_images();
     }
 
     fn begin_frame_keeping(&mut self, idle: u64) {
         self.pool.begin_frame(idle);
+        self.upload_buffers.begin_frame(idle);
         self.release_dead_images();
     }
 
@@ -408,11 +648,19 @@ impl Effects {
         frame: &ProtocolObject<dyn MTLTexture>,
         jobs: &[Job<'_>],
     ) -> Result<()> {
-        let valid_jobs: Vec<Job<'_>> = jobs
+        let valid_jobs: Cow<'_, [Job<'_>]> = if jobs
             .iter()
-            .copied()
-            .filter(|job| !has_invalid_bounds(job.effect.bounds))
-            .collect();
+            .all(|job| !has_invalid_bounds(job.effect.bounds))
+        {
+            Cow::Borrowed(jobs)
+        } else {
+            Cow::Owned(
+                jobs.iter()
+                    .copied()
+                    .filter(|job| !has_invalid_bounds(job.effect.bounds))
+                    .collect(),
+            )
+        };
         if valid_jobs.is_empty() {
             return Ok(());
         }
@@ -465,19 +713,19 @@ impl Effects {
                 let size = [frame.width(), frame.height()];
                 let format = frame.pixelFormat();
                 self.acquire(PoolKey::Snapshot(size, format), || {
-                    new_texture(
+                    Ok(PooledTexture::new(new_texture(
                         device,
                         size,
                         1,
                         format,
                         MTLTextureUsage::ShaderRead,
                         MTLStorageMode::Private,
-                    )
+                    )?))
                 })
             })
             .transpose()?;
-        let direct_frame = direct.then(|| frame.retain());
-        let input = snapshot.as_ref().or(direct_frame.as_ref());
+        let snapshot_texture = snapshot.as_ref().map(|pooled| &*pooled.texture);
+        let input = snapshot_texture.or(direct.then_some(frame));
         let mut runs = Vec::with_capacity(group.len());
         for job in group {
             runs.push(Run {
@@ -488,12 +736,12 @@ impl Effects {
             });
         }
         while runs.iter().any(|run| run.step().is_some()) {
-            if let Some(snapshot) = &snapshot {
+            if let Some(snapshot) = snapshot_texture {
                 copy_stale_areas(command_buffer, frame, snapshot, &mut runs)?;
             }
             self.run_computes(device, command_buffer, input, &mut runs)?;
             self.run_offscreen_draws(device, command_buffer, input, &mut runs)?;
-            self.run_frame_draws(device, command_buffer, frame, snapshot.as_ref(), &mut runs)?;
+            self.run_frame_draws(device, command_buffer, frame, snapshot_texture, &mut runs)?;
         }
         Ok(())
     }
@@ -501,10 +749,10 @@ impl Effects {
     fn acquire(
         &mut self,
         key: PoolKey,
-        create: impl FnOnce() -> Result<Texture>,
-    ) -> Result<Texture> {
+        create: impl FnOnce() -> Result<PooledTexture>,
+    ) -> Result<PooledTexture> {
         let texture = self.pool.acquire(key, || {}, create)?;
-        self.keep(&texture);
+        self.keep(&texture.texture);
         Ok(texture)
     }
 
@@ -513,13 +761,20 @@ impl Effects {
         device: &ProtocolObject<dyn MTLDevice>,
         descriptions: &[EffectTexture],
         steps: &[EffectStep],
-    ) -> Result<Vec<Texture>> {
-        let create = |description| new_effect_texture(device, &description);
+    ) -> Result<Vec<PooledTexture>> {
+        let create = |description| -> Result<PooledTexture> {
+            Ok(PooledTexture::new(new_effect_texture(
+                device,
+                &description,
+            )?))
+        };
         let textures = self
             .pool
             .allocate_slots(descriptions, steps, || {}, create)?;
-        for texture in &textures {
-            self.keep(texture);
+        if self.used.is_some() {
+            for texture in &textures {
+                self.keep(&texture.texture);
+            }
         }
         Ok(textures)
     }
@@ -536,7 +791,7 @@ impl Effects {
         textures: &[EffectTexture],
         steps: &[EffectStep],
     ) -> Result<()> {
-        self.prepare_pipelines(
+        let has_images = self.prepare_pipelines(
             device,
             command_buffer,
             frame.pixelFormat(),
@@ -544,10 +799,14 @@ impl Effects {
             steps,
             None,
         )?;
-        self.prepare_images(device, command_buffer, steps)
+        if has_images {
+            self.prepare_images(device, command_buffer, steps)?;
+        }
+        Ok(())
     }
 
     /// Validates `steps` and builds their shaders and pipelines without encoding any GPU work.
+    /// Returns whether any step references an [`EffectBinding::Image`].
     fn prepare_pipelines(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
@@ -556,7 +815,7 @@ impl Effects {
         textures: &[EffectTexture],
         steps: &[EffectStep],
         image_format: Option<EffectFormat>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         validate(textures, steps, image_format)?;
         if self.sampler.is_none() {
             let descriptor = MTLSamplerDescriptor::new();
@@ -567,10 +826,11 @@ impl Effects {
             descriptor.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
             self.sampler = device.newSamplerStateWithDescriptor(&descriptor);
         }
+        let mut has_images = false;
         for step in steps {
             match step {
                 EffectStep::Compute { shader, entry, .. } => {
-                    self.compute_pipeline(device, shader, entry)?;
+                    self.ensure_compute_pipeline(device, shader, entry)?;
                 }
                 EffectStep::Draw {
                     shader,
@@ -591,7 +851,9 @@ impl Effects {
                         EffectTarget::Image => image_format.map(pixel_format),
                     };
                     if let Some(format) = format {
-                        self.draw_pipeline(device, shader, vertex, fragment, *blend, format)?;
+                        self.ensure_draw_pipeline(
+                            device, shader, vertex, fragment, *blend, format,
+                        )?;
                     }
                 }
                 EffectStep::Program { .. } => {
@@ -600,11 +862,12 @@ impl Effects {
             }
             for binding in step.bindings() {
                 if let EffectBinding::Image(image) = binding {
+                    has_images = true;
                     self.prepare_image_pipelines(device, command_buffer, frame_format, image)?;
                 }
             }
         }
-        Ok(())
+        Ok(has_images)
     }
 
     fn prepare_image_pipelines(
@@ -770,7 +1033,7 @@ impl Effects {
         device: &ProtocolObject<dyn MTLDevice>,
         command_buffer: &CommandBuffer,
         step: &EffectStep,
-        textures: &[Texture],
+        textures: &[PooledTexture],
         image: &Texture,
     ) -> Result<()> {
         match step {
@@ -778,15 +1041,16 @@ impl Effects {
                 let encoder = command_buffer
                     .computeCommandEncoder()
                     .context("creating compute encoder")?;
-                let mut bound_threadgroup_slots = 0;
+                let mut state = ComputeEncoderState::default();
                 let result = self.encode_compute(
                     device,
+                    command_buffer,
                     &encoder,
                     step,
                     None,
                     textures,
                     Some(image),
-                    &mut bound_threadgroup_slots,
+                    &mut state,
                 );
                 encoder.endEncoding();
                 result
@@ -801,7 +1065,7 @@ impl Effects {
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         command_buffer: &CommandBuffer,
-        snapshot: Option<&Texture>,
+        snapshot: Option<&ProtocolObject<dyn MTLTexture>>,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         let is_ready = |run: &Run<'_>| {
@@ -816,19 +1080,20 @@ impl Effects {
         let encoder = command_buffer
             .computeCommandEncoder()
             .context("creating compute encoder")?;
-        let mut bound_threadgroup_slots = 0;
+        let mut state = ComputeEncoderState::default();
         let mut result = Ok(());
         'runs: for run in runs {
             while is_ready(run) {
                 let Some(step) = run.step() else { break };
                 result = self.encode_compute(
                     device,
+                    command_buffer,
                     &encoder,
                     step,
                     snapshot,
                     &run.textures,
                     None,
-                    &mut bound_threadgroup_slots,
+                    &mut state,
                 );
                 if result.is_err() {
                     break 'runs;
@@ -844,12 +1109,13 @@ impl Effects {
     fn encode_compute(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
         encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         step: &EffectStep,
-        snapshot: Option<&Texture>,
-        textures: &[Texture],
+        snapshot: Option<&ProtocolObject<dyn MTLTexture>>,
+        textures: &[PooledTexture],
         image: Option<&Texture>,
-        bound_threadgroup_slots: &mut usize,
+        state: &mut ComputeEncoderState,
     ) -> Result<()> {
         let EffectStep::Compute {
             shader,
@@ -861,46 +1127,64 @@ impl Effects {
         else {
             anyhow::bail!("not a compute step");
         };
-        let stage = self.compute_pipeline(device, shader, entry)?;
-        self.keep(&stage.pipeline);
-        encoder.setComputePipelineState(&stage.pipeline);
-        for slot in stage.workgroup_memory.len()..*bound_threadgroup_slots {
-            // SAFETY: Clearing trailing threadgroup slots from an earlier compute step on this
-            // shared encoder frees their budget before dispatching a pipeline with fewer slots.
-            unsafe {
-                encoder.setThreadgroupMemoryLength_atIndex(0, slot);
+        let key = self.ensure_compute_pipeline(device, shader, entry)?;
+        let stage = self.computes[&key]
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let pipeline_ptr: *const ProtocolObject<dyn MTLComputePipelineState> = &*stage.pipeline;
+        if state.pipeline != Some(pipeline_ptr) {
+            if let Some(used) = &mut self.used {
+                used.push(Box::new(stage.pipeline.clone()));
             }
-        }
-        for (slot, &length) in stage.workgroup_memory.iter().enumerate() {
-            // SAFETY: `validate_compute_stage` checked that `slot < MAX_BINDINGS`, `length` is a
-            // 16-byte-aligned multiple matching Naga's emitted `threadgroup` argument, and the
-            // combined dynamic and static threadgroup memory fits `device.maxThreadgroupMemoryLength()`.
-            unsafe {
-                encoder.setThreadgroupMemoryLength_atIndex(length, slot);
+            encoder.setComputePipelineState(&stage.pipeline);
+            #[cfg(test)]
+            {
+                self.stats.compute_pipeline_binds += 1;
             }
+            for slot in stage.workgroup_memory.len()..state.bound_threadgroup_slots {
+                // SAFETY: Clearing trailing threadgroup slots from an earlier compute step on this
+                // shared encoder frees their budget before dispatching a pipeline with fewer slots.
+                unsafe {
+                    encoder.setThreadgroupMemoryLength_atIndex(0, slot);
+                }
+            }
+            for (slot, &length) in stage.workgroup_memory.iter().enumerate() {
+                // SAFETY: `validate_compute_stage` checked that `slot < MAX_BINDINGS`, `length` is a
+                // 16-byte-aligned multiple matching Naga's emitted `threadgroup` argument, and the
+                // combined dynamic and static threadgroup memory fits `device.maxThreadgroupMemoryLength()`.
+                unsafe {
+                    encoder.setThreadgroupMemoryLength_atIndex(length, slot);
+                }
+            }
+            state.bound_threadgroup_slots = stage.workgroup_memory.len();
+            state.pipeline = Some(pipeline_ptr);
         }
-        *bound_threadgroup_slots = stage.workgroup_memory.len();
+        let workgroup_size = stage.workgroup_size;
+        let images = &self.images;
+        let sampler = self.sampler.as_ref();
+        let upload_buffers = &mut self.upload_buffers;
+        let used = &mut self.used;
+        #[cfg(test)]
+        let stats = &mut self.stats;
         for (slot, binding) in bindings.iter().enumerate() {
-            match self.resolve(device, binding, *target, snapshot, textures, image)? {
-                // SAFETY: Naga assigned each resource the slot of its binding number, and the shader's author
-                // declares the types that the step's bindings document.
-                Resource::Texture(texture) => unsafe {
-                    encoder.setTexture_atIndex(Some(&texture), slot)
-                },
-                Resource::Sampler(sampler) => unsafe {
-                    encoder.setSamplerState_atIndex(Some(&sampler), slot)
-                },
-                Resource::Bytes(values) => unsafe {
-                    encoder.setBytes_length_atIndex(
-                        ptr::NonNull::from(values).cast(),
-                        mem::size_of_val(values),
-                        slot,
-                    )
-                },
-                Resource::Buffer(buffer) => unsafe {
-                    encoder.setBuffer_offset_atIndex(Some(&buffer), 0, slot)
-                },
-            }
+            bind_compute_resource(
+                device,
+                command_buffer,
+                encoder,
+                slot,
+                binding,
+                *target,
+                snapshot,
+                textures,
+                image,
+                images,
+                sampler,
+                upload_buffers,
+                used,
+                &mut state.bound_samplers,
+                #[cfg(test)]
+                stats,
+            )?;
         }
         encoder.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
@@ -909,9 +1193,9 @@ impl Effects {
                 depth: 1,
             },
             MTLSize {
-                width: stage.workgroup_size[0] as usize,
-                height: stage.workgroup_size[1] as usize,
-                depth: stage.workgroup_size[2] as usize,
+                width: workgroup_size[0] as usize,
+                height: workgroup_size[1] as usize,
+                depth: workgroup_size[2] as usize,
             },
         );
         Ok(())
@@ -921,7 +1205,7 @@ impl Effects {
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         command_buffer: &CommandBuffer,
-        snapshot: Option<&Texture>,
+        snapshot: Option<&ProtocolObject<dyn MTLTexture>>,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         for run in runs {
@@ -942,8 +1226,8 @@ impl Effects {
         device: &ProtocolObject<dyn MTLDevice>,
         command_buffer: &CommandBuffer,
         step: &EffectStep,
-        snapshot: Option<&Texture>,
-        textures: &[Texture],
+        snapshot: Option<&ProtocolObject<dyn MTLTexture>>,
+        textures: &[PooledTexture],
         image: Option<&Texture>,
     ) -> Result<()> {
         let EffectStep::Draw { target, area, .. } = step else {
@@ -951,22 +1235,23 @@ impl Effects {
         };
         let (texture, mip, retain_target) = match target {
             EffectTarget::Texture { index, mip } => (
-                textures
+                &textures
                     .get(*index)
                     .context("no such effect texture")?
-                    .clone(),
+                    .texture,
                 *mip,
                 false,
             ),
             EffectTarget::Kept => (
-                step.kept_image()
+                &step
+                    .kept_image()
                     .and_then(|image| self.images.get(&Rc::as_ptr(image)))
-                    .map(|image| image.texture.clone())
-                    .context("no kept image to draw to")?,
+                    .context("no kept image to draw to")?
+                    .texture,
                 0,
                 true,
             ),
-            EffectTarget::Image => (image.context("no image to draw to")?.clone(), 0, true),
+            EffectTarget::Image => (image.context("no image to draw to")?, 0, true),
             EffectTarget::Frame => anyhow::bail!("not an offscreen draw"),
         };
         let size = [
@@ -980,22 +1265,27 @@ impl Effects {
         let Some(scissor) = scissor else {
             return Ok(());
         };
+        let owned_target = retain_target.then(|| texture.clone());
+        let format = texture.pixelFormat();
+        let encoder = effect_render_encoder(command_buffer, texture, mip, area.is_none())?;
         // Intermediate textures are already retained by `allocate`. Kept and image targets are
         // render attachments that `step.resources()` does not bind, so retain them here for
         // unretained command buffers.
-        if retain_target {
-            self.keep(&texture);
+        if let Some(target_texture) = &owned_target {
+            self.keep(target_texture);
         }
-        let encoder = effect_render_encoder(command_buffer, &texture, mip, area.is_none())?;
+        let mut state = DrawEncoderState::default();
         let result = self.encode_draw(
             device,
+            command_buffer,
             &encoder,
             step,
-            texture.pixelFormat(),
+            format,
             scissor,
             snapshot,
             textures,
-            Some(&texture),
+            image,
+            &mut state,
         );
         encoder.endEncoding();
         result
@@ -1006,7 +1296,7 @@ impl Effects {
         device: &ProtocolObject<dyn MTLDevice>,
         command_buffer: &CommandBuffer,
         frame: &ProtocolObject<dyn MTLTexture>,
-        snapshot: Option<&Texture>,
+        snapshot: Option<&ProtocolObject<dyn MTLTexture>>,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         let is_ready = |run: &Run<'_>| {
@@ -1018,6 +1308,7 @@ impl Effects {
             return Ok(());
         }
         let mut encoder = None;
+        let mut state = DrawEncoderState::default();
         let mut result = Ok(());
         'runs: for run in runs {
             while is_ready(run) {
@@ -1051,6 +1342,7 @@ impl Effects {
                     };
                     result = self.encode_draw(
                         device,
+                        command_buffer,
                         encoder,
                         step,
                         frame.pixelFormat(),
@@ -1058,6 +1350,7 @@ impl Effects {
                         snapshot,
                         &run.textures,
                         None,
+                        &mut state,
                     );
                     if result.is_err() {
                         break 'runs;
@@ -1079,13 +1372,15 @@ impl Effects {
     fn encode_draw(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
+        command_buffer: &CommandBuffer,
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         step: &EffectStep,
         format: MTLPixelFormat,
-        [x, y, width, height]: [u32; 4],
-        snapshot: Option<&Texture>,
-        textures: &[Texture],
+        scissor: [u32; 4],
+        snapshot: Option<&ProtocolObject<dyn MTLTexture>>,
+        textures: &[PooledTexture],
         image: Option<&Texture>,
+        state: &mut DrawEncoderState,
     ) -> Result<()> {
         let EffectStep::Draw {
             shader,
@@ -1099,35 +1394,61 @@ impl Effects {
         else {
             anyhow::bail!("not a draw");
         };
-        let pipeline = self.draw_pipeline(device, shader, vertex, fragment, *blend, format)?;
-        self.keep(&pipeline);
-        encoder.setRenderPipelineState(&pipeline);
-        encoder.setScissorRect(MTLScissorRect {
-            x: x as usize,
-            y: y as usize,
-            width: width as usize,
-            height: height as usize,
-        });
-        for (slot, binding) in step.resources().iter().enumerate() {
-            match self.resolve(device, binding, *target, snapshot, textures, image)? {
-                // SAFETY: As for compute steps. Both stages were given the same slots.
-                Resource::Texture(texture) => unsafe {
-                    encoder.setFragmentTexture_atIndex(Some(&texture), slot)
-                },
-                Resource::Sampler(sampler) => unsafe {
-                    encoder.setFragmentSamplerState_atIndex(Some(&sampler), slot)
-                },
-                Resource::Bytes(values) => unsafe {
-                    let (bytes, length) =
-                        (ptr::NonNull::from(values).cast(), mem::size_of_val(values));
-                    encoder.setVertexBytes_length_atIndex(bytes, length, slot);
-                    encoder.setFragmentBytes_length_atIndex(bytes, length, slot);
-                },
-                Resource::Buffer(buffer) => unsafe {
-                    encoder.setVertexBuffer_offset_atIndex(Some(&buffer), 0, slot);
-                    encoder.setFragmentBuffer_offset_atIndex(Some(&buffer), 0, slot);
-                },
+        let key = self.ensure_draw_pipeline(device, shader, vertex, fragment, *blend, format)?;
+        let stage = self.draws[&key]
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let pipeline_ptr: *const ProtocolObject<dyn MTLRenderPipelineState> = &*stage.pipeline;
+        if state.pipeline != Some(pipeline_ptr) {
+            if let Some(used) = &mut self.used {
+                used.push(Box::new(stage.pipeline.clone()));
             }
+            encoder.setRenderPipelineState(&stage.pipeline);
+            #[cfg(test)]
+            {
+                self.stats.draw_pipeline_binds += 1;
+            }
+            state.pipeline = Some(pipeline_ptr);
+        }
+        if state.scissor != Some(scissor) {
+            let [x, y, width, height] = scissor;
+            encoder.setScissorRect(MTLScissorRect {
+                x: x as usize,
+                y: y as usize,
+                width: width as usize,
+                height: height as usize,
+            });
+            state.scissor = Some(scissor);
+        }
+        let vertex_buffers = stage.vertex_buffers;
+        let fragment_buffers = stage.fragment_buffers;
+        let images = &self.images;
+        let sampler = self.sampler.as_ref();
+        let upload_buffers = &mut self.upload_buffers;
+        let used = &mut self.used;
+        #[cfg(test)]
+        let stats = &mut self.stats;
+        for (slot, binding) in step.resources().iter().enumerate() {
+            bind_draw_resource(
+                device,
+                command_buffer,
+                encoder,
+                slot,
+                binding,
+                *target,
+                snapshot,
+                textures,
+                image,
+                images,
+                sampler,
+                upload_buffers,
+                used,
+                &mut state.bound_samplers,
+                vertex_buffers,
+                fragment_buffers,
+                #[cfg(test)]
+                stats,
+            )?;
         }
         // SAFETY: The vertex shaders take no vertex buffers.
         unsafe {
@@ -1140,77 +1461,12 @@ impl Effects {
         Ok(())
     }
 
-    fn resolve<'a>(
-        &mut self,
-        device: &ProtocolObject<dyn MTLDevice>,
-        binding: &'a EffectBinding,
-        target: EffectTarget,
-        snapshot: Option<&Texture>,
-        textures: &[Texture],
-        image: Option<&Texture>,
-    ) -> Result<Resource<'a>> {
-        let texture = |index: usize| textures.get(index).context("no such effect texture");
-        let resource = match binding {
-            EffectBinding::Frame | EffectBinding::FramePixel => {
-                Resource::Texture(snapshot.context("the frame isn't available")?.clone())
-            }
-            EffectBinding::Texture(index) => Resource::Texture(texture(*index)?.clone()),
-            EffectBinding::TextureMip(index, mip) => {
-                Resource::Texture(mip_view(texture(*index)?, *mip)?)
-            }
-            EffectBinding::Image(image) => Resource::Texture(
-                self.images
-                    .get(&Rc::as_ptr(image))
-                    .context("effect image wasn't prepared")?
-                    .texture
-                    .clone(),
-            ),
-            EffectBinding::Target => match target {
-                EffectTarget::Texture { index, mip } => {
-                    Resource::Texture(mip_view(texture(index)?, mip)?)
-                }
-                EffectTarget::Image => {
-                    Resource::Texture(image.context("no image to draw to")?.clone())
-                }
-                EffectTarget::Frame | EffectTarget::Kept => {
-                    anyhow::bail!("only a compute step's target is a storage texture")
-                }
-            },
-            EffectBinding::LinearSampler => {
-                Resource::Sampler(self.sampler.clone().context("creating effect sampler")?)
-            }
-            EffectBinding::Uniform(values) | EffectBinding::Storage(values)
-                if mem::size_of_val(&**values) <= INLINE_BYTES =>
-            {
-                Resource::Bytes(values)
-            }
-            EffectBinding::Uniform(values) | EffectBinding::Storage(values) => {
-                // SAFETY: Metal copies the values before the call returns.
-                let buffer = unsafe {
-                    device.newBufferWithBytes_length_options(
-                        ptr::NonNull::from(&**values).cast(),
-                        mem::size_of_val(&**values),
-                        MTLResourceOptions::StorageModeShared,
-                    )
-                };
-                Resource::Buffer(buffer.context("allocating effect buffer")?)
-            }
-        };
-        match &resource {
-            Resource::Texture(texture) => self.keep(texture),
-            Resource::Sampler(sampler) => self.keep(sampler),
-            Resource::Buffer(buffer) => self.keep(buffer),
-            Resource::Bytes(_) => {}
-        }
-        Ok(resource)
-    }
-
-    fn compute_pipeline(
+    fn ensure_compute_pipeline(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         shader: &EffectShader,
         entry: &'static str,
-    ) -> Result<ComputeStage> {
+    ) -> Result<(ShaderKey, &'static str)> {
         let key = (shader_key(shader), entry);
         if !self.computes.contains_key(&key) {
             let pipeline = self
@@ -1234,10 +1490,13 @@ impl Effects {
                 .map_err(|error| format!("{}: {entry}: {error:#}", shader.label));
             self.computes.insert(key, pipeline);
         }
-        self.computes[&key].clone().map_err(anyhow::Error::msg)
+        self.computes[&key]
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok(key)
     }
 
-    fn draw_pipeline(
+    fn ensure_draw_pipeline(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         shader: &EffectShader,
@@ -1245,7 +1504,7 @@ impl Effects {
         fragment: &'static str,
         blend: EffectBlend,
         format: MTLPixelFormat,
-    ) -> Result<RenderPipeline> {
+    ) -> Result<DrawKey> {
         let key = (shader_key(shader), vertex, fragment, blend, format);
         if !self.draws.contains_key(&key) {
             let pipeline = self
@@ -1253,7 +1512,10 @@ impl Effects {
                 .map_err(|error| format!("{}: {fragment}: {error:#}", shader.label));
             self.draws.insert(key, pipeline);
         }
-        self.draws[&key].clone().map_err(anyhow::Error::msg)
+        self.draws[&key]
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok(key)
     }
 
     fn new_draw_pipeline(
@@ -1264,13 +1526,14 @@ impl Effects {
         fragment: &str,
         blend: EffectBlend,
         format: MTLPixelFormat,
-    ) -> Result<RenderPipeline> {
+    ) -> Result<DrawStage> {
         let descriptor = MTLRenderPipelineDescriptor::new();
         descriptor.setLabel(Some(&NSString::from_str(fragment)));
-        let (vertex, _) = self.function(device, shader, vertex, MTLFunctionType::Vertex)?;
-        let (fragment_function, _) =
+        let (vertex_function, vertex_info) =
+            self.function(device, shader, vertex, MTLFunctionType::Vertex)?;
+        let (fragment_function, fragment_info) =
             self.function(device, shader, fragment, MTLFunctionType::Fragment)?;
-        descriptor.setVertexFunction(Some(&vertex));
+        descriptor.setVertexFunction(Some(&vertex_function));
         descriptor.setFragmentFunction(Some(&fragment_function));
         // SAFETY: Index zero is within the color attachment array.
         let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
@@ -1282,9 +1545,14 @@ impl Effects {
             attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
             attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
         }
-        device
+        let pipeline = device
             .newRenderPipelineStateWithDescriptor_error(&descriptor)
-            .map_err(|error| anyhow::anyhow!("{error}"))
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok(DrawStage {
+            pipeline,
+            vertex_buffers: vertex_info.used_buffers,
+            fragment_buffers: fragment_info.used_buffers,
+        })
     }
 
     fn function(
@@ -1321,11 +1589,313 @@ impl Effects {
     }
 }
 
-enum Resource<'a> {
-    Texture(Texture),
-    Sampler(Retained<ProtocolObject<dyn MTLSamplerState>>),
-    Bytes(&'a [f32]),
-    Buffer(Buffer),
+fn keep_if_needed<T: Clone + 'static>(used: &mut Option<Vec<Box<dyn Any>>>, object: &T) {
+    if let Some(used) = used {
+        used.push(Box::new(object.clone()));
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn with_effect_texture(
+    binding: &EffectBinding,
+    target: EffectTarget,
+    snapshot: Option<&ProtocolObject<dyn MTLTexture>>,
+    textures: &[PooledTexture],
+    image: Option<&Texture>,
+    images: &HashMap<*const EffectImage, CachedImage>,
+    used: &mut Option<Vec<Box<dyn Any>>>,
+    #[cfg(test)] stats: &mut EffectEncodeStats,
+    bind: impl FnOnce(&ProtocolObject<dyn MTLTexture>),
+) -> Result<()> {
+    let texture = |index: usize| textures.get(index).context("no such effect texture");
+    match binding {
+        EffectBinding::Frame | EffectBinding::FramePixel => {
+            let tex = snapshot.context("the frame isn't available")?;
+            if used.is_some() {
+                keep_if_needed(used, &tex.retain());
+            }
+            bind(tex);
+        }
+        EffectBinding::Texture(index) => {
+            let tex = &texture(*index)?.texture;
+            keep_if_needed(used, tex);
+            bind(tex);
+        }
+        EffectBinding::TextureMip(index, mip) => {
+            texture(*index)?.with_mip_view(
+                *mip,
+                #[cfg(test)]
+                stats,
+                |view| {
+                    keep_if_needed(used, view);
+                    bind(view);
+                    Ok(())
+                },
+            )?;
+        }
+        EffectBinding::Image(image) => {
+            let tex = &images
+                .get(&Rc::as_ptr(image))
+                .context("effect image wasn't prepared")?
+                .texture;
+            keep_if_needed(used, tex);
+            bind(tex);
+        }
+        EffectBinding::Target => match target {
+            EffectTarget::Texture { index, mip } => {
+                texture(index)?.with_mip_view(
+                    mip,
+                    #[cfg(test)]
+                    stats,
+                    |view| {
+                        keep_if_needed(used, view);
+                        bind(view);
+                        Ok(())
+                    },
+                )?;
+            }
+            EffectTarget::Image => {
+                let tex = image.context("no image to draw to")?;
+                keep_if_needed(used, tex);
+                bind(tex);
+            }
+            EffectTarget::Frame | EffectTarget::Kept => {
+                anyhow::bail!("only a compute step's target is a storage texture")
+            }
+        },
+        EffectBinding::LinearSampler | EffectBinding::Uniform(_) | EffectBinding::Storage(_) => {
+            unreachable!("not a texture binding")
+        }
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn bind_compute_resource(
+    device: &ProtocolObject<dyn MTLDevice>,
+    command_buffer: &CommandBuffer,
+    encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    slot: usize,
+    binding: &EffectBinding,
+    target: EffectTarget,
+    snapshot: Option<&ProtocolObject<dyn MTLTexture>>,
+    textures: &[PooledTexture],
+    image: Option<&Texture>,
+    images: &HashMap<*const EffectImage, CachedImage>,
+    sampler: Option<&Retained<ProtocolObject<dyn MTLSamplerState>>>,
+    upload_buffers: &mut UploadBufferPool,
+    used: &mut Option<Vec<Box<dyn Any>>>,
+    bound_samplers: &mut u16,
+    #[cfg(test)] stats: &mut EffectEncodeStats,
+) -> Result<()> {
+    match binding {
+        EffectBinding::Frame
+        | EffectBinding::FramePixel
+        | EffectBinding::Texture(_)
+        | EffectBinding::TextureMip(_, _)
+        | EffectBinding::Image(_)
+        | EffectBinding::Target => {
+            with_effect_texture(
+                binding,
+                target,
+                snapshot,
+                textures,
+                image,
+                images,
+                used,
+                #[cfg(test)]
+                stats,
+                |texture| {
+                    // SAFETY: Naga assigned each resource the slot of its binding number, and the
+                    // shader's author declares the types that the step's bindings document.
+                    unsafe {
+                        encoder.setTexture_atIndex(Some(texture), slot);
+                    }
+                },
+            )?;
+        }
+        EffectBinding::LinearSampler => {
+            let bit = 1u16 << slot;
+            if (*bound_samplers & bit) == 0 {
+                let sampler = sampler.context("creating effect sampler")?;
+                keep_if_needed(used, sampler);
+                // SAFETY: Validated `slot < MAX_SAMPLERS` and matches Naga's sampler slot.
+                unsafe {
+                    encoder.setSamplerState_atIndex(Some(sampler), slot);
+                }
+                *bound_samplers |= bit;
+                #[cfg(test)]
+                {
+                    stats.sampler_binds += 1;
+                }
+            }
+        }
+        EffectBinding::Uniform(values) | EffectBinding::Storage(values)
+            if mem::size_of_val(&**values) <= INLINE_BYTES =>
+        {
+            // SAFETY: Metal copies the values before the call returns.
+            unsafe {
+                encoder.setBytes_length_atIndex(
+                    ptr::NonNull::from(&**values).cast(),
+                    mem::size_of_val(&**values),
+                    slot,
+                );
+            }
+            #[cfg(test)]
+            {
+                stats.stage_buffer_binds += 1;
+            }
+        }
+        EffectBinding::Uniform(values) | EffectBinding::Storage(values) => {
+            let (buffer, offset) = upload_buffers.upload(
+                device,
+                command_buffer,
+                values,
+                #[cfg(test)]
+                stats,
+            )?;
+            if used.is_some() {
+                keep_if_needed(used, &buffer.retain());
+            }
+            // SAFETY: `offset` is 256-byte aligned and points to the copied values in the pooled buffer.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(buffer), offset, slot);
+            }
+            #[cfg(test)]
+            {
+                stats.stage_buffer_binds += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn bind_draw_resource(
+    device: &ProtocolObject<dyn MTLDevice>,
+    command_buffer: &CommandBuffer,
+    encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    slot: usize,
+    binding: &EffectBinding,
+    target: EffectTarget,
+    snapshot: Option<&ProtocolObject<dyn MTLTexture>>,
+    textures: &[PooledTexture],
+    image: Option<&Texture>,
+    images: &HashMap<*const EffectImage, CachedImage>,
+    sampler: Option<&Retained<ProtocolObject<dyn MTLSamplerState>>>,
+    upload_buffers: &mut UploadBufferPool,
+    used: &mut Option<Vec<Box<dyn Any>>>,
+    bound_samplers: &mut u16,
+    vertex_buffers: u32,
+    fragment_buffers: u32,
+    #[cfg(test)] stats: &mut EffectEncodeStats,
+) -> Result<()> {
+    match binding {
+        EffectBinding::Frame
+        | EffectBinding::FramePixel
+        | EffectBinding::Texture(_)
+        | EffectBinding::TextureMip(_, _)
+        | EffectBinding::Image(_)
+        | EffectBinding::Target => {
+            with_effect_texture(
+                binding,
+                target,
+                snapshot,
+                textures,
+                image,
+                images,
+                used,
+                #[cfg(test)]
+                stats,
+                |texture| {
+                    // SAFETY: As for compute steps. Naga assigned each resource the slot of its binding number.
+                    unsafe {
+                        encoder.setFragmentTexture_atIndex(Some(texture), slot);
+                    }
+                },
+            )?;
+        }
+        EffectBinding::LinearSampler => {
+            let bit = 1u16 << slot;
+            if (*bound_samplers & bit) == 0 {
+                let sampler = sampler.context("creating effect sampler")?;
+                keep_if_needed(used, sampler);
+                // SAFETY: Validated `slot < MAX_SAMPLERS` and matches Naga's sampler slot.
+                unsafe {
+                    encoder.setFragmentSamplerState_atIndex(Some(sampler), slot);
+                }
+                *bound_samplers |= bit;
+                #[cfg(test)]
+                {
+                    stats.sampler_binds += 1;
+                }
+            }
+        }
+        EffectBinding::Uniform(values) | EffectBinding::Storage(values)
+            if mem::size_of_val(&**values) <= INLINE_BYTES =>
+        {
+            let bit = 1u32 << slot;
+            let need_vertex = (vertex_buffers & bit) != 0;
+            let need_fragment = (fragment_buffers & bit) != 0;
+            let (bytes, length) = (
+                ptr::NonNull::from(&**values).cast(),
+                mem::size_of_val(&**values),
+            );
+            // SAFETY: Metal copies the values before each call returns; bitmasks match Naga's entry points.
+            unsafe {
+                if need_vertex {
+                    encoder.setVertexBytes_length_atIndex(bytes, length, slot);
+                    #[cfg(test)]
+                    {
+                        stats.stage_buffer_binds += 1;
+                    }
+                }
+                if need_fragment {
+                    encoder.setFragmentBytes_length_atIndex(bytes, length, slot);
+                    #[cfg(test)]
+                    {
+                        stats.stage_buffer_binds += 1;
+                    }
+                }
+            }
+        }
+        EffectBinding::Uniform(values) | EffectBinding::Storage(values) => {
+            let bit = 1u32 << slot;
+            let need_vertex = (vertex_buffers & bit) != 0;
+            let need_fragment = (fragment_buffers & bit) != 0;
+            if !need_vertex && !need_fragment {
+                return Ok(());
+            }
+            let (buffer, offset) = upload_buffers.upload(
+                device,
+                command_buffer,
+                values,
+                #[cfg(test)]
+                stats,
+            )?;
+            if used.is_some() {
+                keep_if_needed(used, &buffer.retain());
+            }
+            // SAFETY: `offset` is 256-byte aligned and points to the copied values in the pooled buffer.
+            unsafe {
+                if need_vertex {
+                    encoder.setVertexBuffer_offset_atIndex(Some(buffer), offset, slot);
+                    #[cfg(test)]
+                    {
+                        stats.stage_buffer_binds += 1;
+                    }
+                }
+                if need_fragment {
+                    encoder.setFragmentBuffer_offset_atIndex(Some(buffer), offset, slot);
+                    #[cfg(test)]
+                    {
+                        stats.stage_buffer_binds += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates compute threadgroup dimensions and workgroup memory against the device and pipeline
@@ -1435,6 +2005,19 @@ fn translate(source: &str) -> Result<(String, HashMap<String, EntryPointInfo>)> 
         .enumerate()
         .map(|(entry_index, (entry, name))| {
             let entry_info = info.get_entry_point(entry_index);
+            let mut used_buffers = 0u32;
+            for (handle, var) in module.global_variables.iter() {
+                if let Some(binding) = var.binding
+                    && !entry_info[handle].is_empty()
+                    && !matches!(
+                        module.types[var.ty].inner,
+                        naga::TypeInner::Image { .. } | naga::TypeInner::Sampler { .. }
+                    )
+                    && binding.binding < 32
+                {
+                    used_buffers |= 1u32 << binding.binding;
+                }
+            }
             let workgroup_memory = if entry.stage == naga::ShaderStage::Compute {
                 module
                     .global_variables
@@ -1459,6 +2042,7 @@ fn translate(source: &str) -> Result<(String, HashMap<String, EntryPointInfo>)> 
                     name: name.map_err(|error| anyhow::anyhow!("{error}"))?,
                     workgroup_size: entry.workgroup_size,
                     workgroup_memory,
+                    used_buffers,
                 },
             ))
         })
@@ -1502,7 +2086,7 @@ fn can_sample_frame(frame: &ProtocolObject<dyn MTLTexture>) -> bool {
 fn copy_stale_areas(
     command_buffer: &CommandBuffer,
     frame: &ProtocolObject<dyn MTLTexture>,
-    snapshot: &Texture,
+    snapshot: &ProtocolObject<dyn MTLTexture>,
     runs: &mut [Run<'_>],
 ) -> Result<()> {
     let needs_copy = |run: &Run<'_>| {
@@ -2520,7 +3104,7 @@ mod tests {
             .effects
             .pool
             .iter()
-            .map(|p| Retained::as_ptr(&p.texture) as *const () as usize)
+            .map(|p| Retained::as_ptr(&p.texture.texture) as *const () as usize)
             .collect();
         ptrs_before.sort_unstable();
 
@@ -2534,7 +3118,7 @@ mod tests {
             .effects
             .pool
             .iter()
-            .map(|p| Retained::as_ptr(&p.texture) as *const () as usize)
+            .map(|p| Retained::as_ptr(&p.texture.texture) as *const () as usize)
             .collect();
         ptrs_after.sort_unstable();
         assert_eq!(ptrs_before, ptrs_after);
@@ -2572,7 +3156,7 @@ mod tests {
                     encode(&mut encoder, side)?;
                 }
                 let pool = encoder.effects.pool.iter();
-                let mut textures: Vec<_> = pool.map(|p| p.texture.clone()).collect();
+                let mut textures: Vec<_> = pool.map(|p| p.texture.texture.clone()).collect();
                 textures.sort_unstable_by_key(Retained::as_ptr);
                 rounds.push(textures);
             }
@@ -3136,9 +3720,13 @@ mod tests {
         assert!(error.to_string().contains("workgroup memory"), "{error:#}");
 
         // Directly verify threadgroup dimension, slot count, and memory overflow guards.
-        let stage = encoder
-            .effects
-            .compute_pipeline(&renderer.device, &FILL_TEXTURE, "fill")?;
+        let key =
+            encoder
+                .effects
+                .ensure_compute_pipeline(&renderer.device, &FILL_TEXTURE, "fill")?;
+        let stage = encoder.effects.computes[&key]
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
         let max_tg = renderer.device.maxThreadsPerThreadgroup();
         assert!(validate_compute_stage(&renderer.device, &stage.pipeline, [0, 1, 1], &[]).is_err());
         assert!(
@@ -3361,6 +3949,174 @@ mod tests {
             )
         })?;
         assert_eq!(bgra(&kept_pixels, 12, 12), [255, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn effect_upload_buffers_mip_views_and_encoder_state_are_reused() -> Result<()> {
+        const FILL_MIP_SHADER: EffectShader = EffectShader {
+            label: "mip_storage_fill_test",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var target_tex: texture_storage_2d<rgba8unorm, write>;
+                @group(0) @binding(1) var<storage, read> table: array<vec4<f32>, 1028>;
+
+                @compute @workgroup_size(4, 4)
+                fn fill_mip(@builtin(global_invocation_id) id: vec3<u32>) {
+                    let color = table[1024u];
+                    textureStore(target_tex, vec2<i32>(id.xy), color);
+                }
+            ",
+        };
+        const DRAW_MIP_SHADER: EffectShader = EffectShader {
+            label: "mip_storage_draw_test",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var mip_source: texture_2d<f32>;
+                @group(0) @binding(1) var linear_sampler: sampler;
+                @group(0) @binding(2) var<uniform> tint: vec4<f32>;
+
+                fn read_tint() -> vec4<f32> {
+                    return tint;
+                }
+
+                @vertex
+                fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+                    let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+                    return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
+                }
+
+                @fragment
+                fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+                    let sampled = textureSample(mip_source, linear_sampler, vec2<f32>(0.5, 0.5));
+                    return sampled * read_tint();
+                }
+            ",
+        };
+
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+
+        let make_group_scene = |color: [f32; 4], tint: [f32; 4]| {
+            let mut large_table = vec![0.0f32; 4 * 1028];
+            large_table[4 * 1024..4 * 1025].copy_from_slice(&color);
+            let mut scene = Scene::default();
+            for index in 0..4 {
+                let x = (index * 16) as f32;
+                let area = Bounds {
+                    origin: gpui::point(ScaledPixels(x), ScaledPixels(0.)),
+                    size: gpui::size(ScaledPixels(12.), ScaledPixels(12.)),
+                };
+                let effect = BackdropEffect {
+                    bounds: area,
+                    textures: vec![EffectTexture {
+                        size: [16, 16],
+                        format: EffectFormat::Rgba8Unorm,
+                        mip_levels: 3,
+                    }],
+                    steps: vec![
+                        EffectStep::Compute {
+                            shader: FILL_MIP_SHADER,
+                            entry: "fill_mip",
+                            bindings: vec![
+                                EffectBinding::Target,
+                                EffectBinding::Storage(large_table.clone().into()),
+                            ],
+                            target: EffectTarget::Texture { index: 0, mip: 1 },
+                            workgroups: [2, 2],
+                        },
+                        EffectStep::Draw {
+                            shader: DRAW_MIP_SHADER,
+                            vertex: "vs_main",
+                            fragment: "fs_main",
+                            bindings: vec![
+                                EffectBinding::TextureMip(0, 1),
+                                EffectBinding::LinearSampler,
+                                EffectBinding::Uniform(tint.into()),
+                            ],
+                            target: EffectTarget::Frame,
+                            blend: EffectBlend::Replace,
+                            vertices: 0..4,
+                            area: Some(area),
+                        },
+                    ],
+                };
+                scene.insert_primitive(effect_primitive(effect));
+            }
+            scene
+        };
+
+        // Warm frame: allocates pooled textures, mip views, and upload buffer(s).
+        let mut warm = make_group_scene([1.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        let warm_pixels = draw(&mut renderer, &mut warm, &frame, |_| Ok(()))?;
+        for index in 0..4 {
+            assert_eq!(bgra(&warm_pixels, index * 16 + 4, 4), [0, 0, 255, 255]);
+        }
+        assert!(renderer.effects.stats.upload_buffer_allocations >= 1);
+        assert_eq!(renderer.effects.stats.mip_view_creations, 4);
+
+        // Steady-state frame with updated values: reuses pooled upload buffers, mip views,
+        // shared compute/draw pipelines, sampler slot, and fragment-only uniform stage bind.
+        renderer.effects.stats = EffectEncodeStats::default();
+        let mut steady = make_group_scene([0.0, 1.0, 0.5, 1.0], [1.0, 0.5, 1.0, 1.0]);
+        let steady_pixels = draw(&mut renderer, &mut steady, &frame, |_| Ok(()))?;
+        let stats = renderer.effects.stats;
+        assert_eq!(stats.upload_buffer_allocations, 0);
+        assert_eq!(stats.mip_view_creations, 0);
+        assert_eq!(stats.compute_pipeline_binds, 1);
+        assert_eq!(stats.draw_pipeline_binds, 1);
+        assert_eq!(stats.sampler_binds, 1);
+        // 4 compute storage binds + 4 fragment-only draw uniform binds (not 8 vertex+fragment) = 8.
+        assert_eq!(stats.stage_buffer_binds, 8);
+        for index in 0..4 {
+            let px = bgra(&steady_pixels, index * 16 + 4, 4);
+            assert!(px[0].abs_diff(128) <= 1, "blue={}", px[0]);
+            assert!(px[1].abs_diff(128) <= 1, "green={}", px[1]);
+            assert_eq!(px[2], 0);
+            assert_eq!(px[3], 255);
+        }
+
+        // An uncommitted abandoned command buffer must not pin its upload buffer forever.
+        let mut standalone = EffectRenderer::new(&renderer.device);
+        let single_effect = BackdropEffect {
+            bounds: Bounds {
+                origin: gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+                size: gpui::size(ScaledPixels(12.), ScaledPixels(12.)),
+            },
+            textures: vec![EffectTexture {
+                size: [16, 16],
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            }],
+            steps: vec![EffectStep::Compute {
+                shader: FILL_MIP_SHADER,
+                entry: "fill_mip",
+                bindings: vec![
+                    EffectBinding::Target,
+                    EffectBinding::Storage(vec![1.0f32; 4 * 1028].into()),
+                ],
+                target: EffectTarget::Texture { index: 0, mip: 0 },
+                workgroups: [2, 2],
+            }],
+        };
+        objc2::rc::autoreleasepool(|_| -> Result<()> {
+            let abandoned = renderer
+                .command_queue
+                .commandBuffer()
+                .context("command buffer")?;
+            standalone.encode(&single_effect, &frame, &abandoned)?;
+            Ok(())
+        })?;
+        assert_eq!(standalone.stats().upload_buffer_allocations, 1);
+        standalone.reset_stats();
+        let next_cb = renderer
+            .command_queue
+            .commandBuffer()
+            .context("command buffer")?;
+        standalone.encode(&single_effect, &frame, &next_cb)?;
+        next_cb.commit();
+        next_cb.waitUntilCompleted();
+        assert_eq!(standalone.stats().upload_buffer_allocations, 0);
         Ok(())
     }
 }

@@ -1,0 +1,1 @@
+gpui_renderer_metal: Write glyph, SVG, and emoji atlas tiles directly into linear shared textures on Apple GPUs, deduplicate per-batch render-pass state across disjoint shader slots, and reuse pooled effect upload buffers, mip views, and shared encoder state.

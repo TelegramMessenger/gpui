@@ -102,6 +102,7 @@ impl MetalAtlas {
     /// has been removed. A scene can still reference such a texture when a
     /// cached view replays a paint from before the image was dropped, so
     /// callers must skip those sprites rather than assume the texture exists.
+    #[cfg(test)]
     pub(crate) fn metal_texture(
         &self,
         id: AtlasTextureId,
@@ -114,6 +115,17 @@ impl MetalAtlas {
                 .metal_texture
                 .clone(),
         )
+    }
+
+    /// Borrows the GPU texture and its dimensions for `id` without retaining the Metal object.
+    pub(crate) fn with_texture<R>(
+        &self,
+        id: AtlasTextureId,
+        f: impl FnOnce(&ProtocolObject<dyn MTLTexture>, Size<DevicePixels>) -> R,
+    ) -> Option<R> {
+        let state = self.state.borrow();
+        let texture = state.backend.texture(id)?;
+        Some(f(&texture.metal_texture, texture.page.size()))
     }
 
     /// Returns a texture for a scene that keeps it, so that no later image takes it over.
@@ -445,7 +457,7 @@ impl MetalAtlasTextures {
         let (metal_texture, linear_backing) = if let Some(texture) = shared_texture {
             (texture, None)
         } else {
-            let linear = if is_image && self.supports_shared_storage {
+            let linear = if self.supports_shared_storage {
                 let spare = if is_large_atlas_image(kind, is_image, min_size) {
                     self.spare_textures.record_large_image(size);
                     let oldest = self.in_flight_frames.lock().first().copied();
@@ -1919,6 +1931,143 @@ mod tests {
             atlas.remove(&make_image_key(4, 0));
             assert!(atlas.changed_since_frame());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn linear_backing_for_monochrome_and_emoji_atlas_pages_matches_gpu_readback() -> Result<()> {
+        use gpui::{
+            ContentMask, FontId, GlyphId, Hsla, MonochromeSprite, Pixels, RenderGlyphParams,
+            RenderSvgParams, ScaledPixels, Scene, TransformationMatrix,
+        };
+
+        let mut renderer = crate::metal_renderer::MetalRenderer::new_headless(Default::default())?;
+        let atlas = renderer.sprite_atlas().clone();
+        if !shares_storage(&atlas) {
+            return Ok(());
+        }
+
+        // Monochrome SVG/glyph pages use direct linear backing on Apple GPUs.
+        let glyph_size = size(DevicePixels(13), DevicePixels(17));
+        let glyph_bytes: Vec<u8> = (0..(13 * 17))
+            .map(|i| ((i * 37 + 19) % 256) as u8)
+            .collect();
+        let svg_key = AtlasKey::Svg(RenderSvgParams {
+            path: "linear-glyph-test".into(),
+            size: glyph_size,
+        });
+        let svg_tile = atlas
+            .get_or_insert_with(svg_key.clone(), &mut || {
+                Ok(Some((glyph_size, Cow::Borrowed(glyph_bytes.as_slice()))))
+            })?
+            .expect("svg tile allocated");
+        assert!(
+            atlas
+                .state
+                .borrow()
+                .backend
+                .texture(svg_tile.texture_id)
+                .unwrap()
+                .linear_backing
+                .is_some()
+        );
+        let with_size = atlas
+            .with_texture(svg_tile.texture_id, |tex, page_size| {
+                assert_eq!(page_size.width.0 as usize, tex.width());
+                assert_eq!(page_size.height.0 as usize, tex.height());
+                page_size
+            })
+            .expect("with_texture should resolve live tile");
+        assert!(with_size.width.0 >= glyph_size.width.0);
+
+        // Render the uploaded monochrome tile via Metal and verify exact pixels.
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(13.0), ScaledPixels(17.0)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: gpui::SpriteAnimationId::NONE,
+            tile: svg_tile,
+            bounds,
+            content_mask: ContentMask { bounds },
+            color: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 1.0,
+                a: 1.0,
+            },
+            transformation: TransformationMatrix::default(),
+        });
+        scene.finish();
+        let rendered = renderer.render_scene_to_image(&scene, glyph_size)?;
+        let expected: Vec<[u8; 4]> = glyph_bytes
+            .iter()
+            .map(|&alpha| [alpha, alpha, alpha, 255])
+            .collect();
+        assert_eq!(rendered.pixels(), expected.as_slice());
+
+        // Non-image polychrome (color emoji) pages also use direct linear backing.
+        let emoji_size = size(DevicePixels(24), DevicePixels(24));
+        let emoji_bytes: Vec<u8> = (0..(24 * 24))
+            .flat_map(|i| {
+                [
+                    ((i * 11) % 255) as u8,
+                    ((i * 23) % 255) as u8,
+                    ((i * 41) % 255) as u8,
+                    255,
+                ]
+            })
+            .collect();
+        let emoji_key = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(7),
+            font_size: Pixels::from(24.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let emoji_tile = atlas
+            .get_or_insert_with(emoji_key.clone(), &mut || {
+                Ok(Some((emoji_size, Cow::Borrowed(emoji_bytes.as_slice()))))
+            })?
+            .expect("emoji tile allocated");
+        assert!(
+            atlas
+                .state
+                .borrow()
+                .backend
+                .texture(emoji_tile.texture_id)
+                .unwrap()
+                .linear_backing
+                .is_some()
+        );
+
+        atlas.remove(&svg_key);
+        assert!(atlas.with_texture(svg_tile.texture_id, |_, _| ()).is_none());
+        atlas.remove(&emoji_key);
+
+        // Discrete GPUs keep managed non-linear storage for non-image pages too.
+        let device = MTLCreateSystemDefaultDevice().expect("no Metal device available");
+        let discrete = MetalAtlas::new(device, false);
+        let discrete_tile = discrete
+            .get_or_insert_with(svg_key, &mut || {
+                Ok(Some((glyph_size, Cow::Borrowed(glyph_bytes.as_slice()))))
+            })?
+            .expect("discrete svg tile allocated");
+        assert!(
+            discrete
+                .state
+                .borrow()
+                .backend
+                .texture(discrete_tile.texture_id)
+                .unwrap()
+                .linear_backing
+                .is_none()
+        );
         Ok(())
     }
 
