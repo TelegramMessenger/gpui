@@ -18,6 +18,14 @@ pub(super) struct HoverReaders {
     outdated: bool,
 }
 
+impl HoverReaders {
+    pub(super) fn clear_hidden(&mut self) {
+        *self.views.get_mut() = FxHashSet::default();
+        self.followed.set(false);
+        self.outdated = false;
+    }
+}
+
 impl Window {
     /// Remembers that the view being drawn depends on whether the keyboard is in use.
     pub(super) fn record_hover_reader(&self) {

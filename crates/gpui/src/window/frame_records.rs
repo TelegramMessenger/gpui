@@ -1398,14 +1398,36 @@ impl FrameRecords {
         );
     }
 
-    pub(super) fn release_paint_outputs(&mut self) {
+    pub(super) fn release_hidden_buffers(&mut self) {
         for record in self.records.values_mut() {
-            record.painted = false;
-            record.paint_operations = PaintOperations::default();
-            record.painted_lines = None;
+            let FrameRecord {
+                hitboxes,
+                mouse_listeners,
+                paint_operations,
+                dispatch_nodes,
+                element_states,
+                layout_scopes,
+                prepaint_children,
+                paint_children,
+                painted_lines,
+                last_used_frame: _,
+                painted,
+                has_outer_groups,
+                low_usage_frames,
+            } = record;
+            *hitboxes = Vec::new();
+            *mouse_listeners = Vec::new();
+            *paint_operations = PaintOperations::default();
+            dispatch_nodes.shrink_to_fit();
+            element_states.shrink_to_fit();
+            *layout_scopes = Vec::new();
+            prepaint_children.shrink_to_fit();
+            *paint_children = Vec::new();
+            *painted_lines = None;
+            *painted = false;
+            *has_outer_groups = false;
+            *low_usage_frames = [0; 11];
         }
-        self.painted_images = SparseMap::with_hasher(FxBuildHasher);
-        self.line_layouts = SparseMap::with_hasher(FxBuildHasher);
         self.root_pool = None;
         self.record_pool = Vec::new();
         self.sweep_stack = Vec::new();
@@ -1415,13 +1437,30 @@ impl FrameRecords {
         self.frame_peak_allocated_in_tx = 0;
         self.frame_peak_reused_in_tx = 0;
         self.frame_peak_touched_states_in_tx = 0;
+        self.root_retention = RootRecordRetention::default();
         self.record_pool_retention = BufferRetention::default();
         self.sweep_stack_retention = BufferRetention::default();
         self.allocated_in_tx_retention = BufferRetention::default();
         self.reused_in_tx_retention = BufferRetention::default();
         self.touched_states_in_tx_retention = BufferRetention::default();
-        self.sparse_retention.painted_images = BufferRetention::default();
-        self.sparse_retention.line_layouts = BufferRetention::default();
+        self.taken_input_handler = None;
+        self.line_layouts = SparseMap::with_hasher(FxBuildHasher);
+        self.tooltip_requests = SparseMap::with_hasher(FxBuildHasher);
+        self.deferred_draws = SparseMap::with_hasher(FxBuildHasher);
+        self.input_handlers = SparseMap::with_hasher(FxBuildHasher);
+        self.cursor_styles = SparseMap::with_hasher(FxBuildHasher);
+        self.tab_stops = SparseMap::with_hasher(FxBuildHasher);
+        self.painted_images = SparseMap::with_hasher(FxBuildHasher);
+        self.window_control_hitboxes = SparseMap::with_hasher(FxBuildHasher);
+        self.native_view_hitboxes = SparseMap::with_hasher(FxBuildHasher);
+        self.outer_groups = SparseMap::with_hasher(FxBuildHasher);
+        self.drag_over_hover = SparseMap::with_hasher(FxBuildHasher);
+        #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+        {
+            self.debug_bounds = SparseMap::with_hasher(FxBuildHasher);
+        }
+        self.sparse_retention = SparseMapRetention::default();
+        self.records.trim_excess_capacity();
     }
 
     pub(super) fn painted_image_keys(&self) -> impl Iterator<Item = &ImageTileKey> {
@@ -2132,6 +2171,67 @@ impl FrameRecords {
         out.reverse();
         out
     }
+
+    #[cfg(test)]
+    pub(crate) fn memory_stats(&self) -> FrameRecordsMemoryStats {
+        let mut hitboxes_capacity = 0;
+        let mut mouse_listeners_capacity = 0;
+        let mut layout_scopes_capacity = 0;
+        let mut paint_children_capacity = 0;
+        for record in self.records.values() {
+            hitboxes_capacity += record.hitboxes.capacity();
+            mouse_listeners_capacity += record.mouse_listeners.capacity();
+            layout_scopes_capacity += record.layout_scopes.capacity();
+            paint_children_capacity += record.paint_children.capacity();
+        }
+        FrameRecordsMemoryStats {
+            records_len: self.records.len(),
+            records_capacity: self.records.capacity(),
+            free_indices_capacity: self.records.free_indices_capacity(),
+            hitboxes_capacity,
+            mouse_listeners_capacity,
+            layout_scopes_capacity,
+            paint_children_capacity,
+            sparse_transient_entries: self.line_layouts.len()
+                + self.tooltip_requests.len()
+                + self.deferred_draws.len()
+                + self.input_handlers.len()
+                + self.cursor_styles.len()
+                + self.tab_stops.len()
+                + self.painted_images.len()
+                + self.window_control_hitboxes.len()
+                + self.native_view_hitboxes.len()
+                + self.outer_groups.len()
+                + self.drag_over_hover.len(),
+            sparse_transient_capacity: self.line_layouts.capacity()
+                + self.tooltip_requests.capacity()
+                + self.deferred_draws.capacity()
+                + self.input_handlers.capacity()
+                + self.cursor_styles.capacity()
+                + self.tab_stops.capacity()
+                + self.painted_images.capacity()
+                + self.window_control_hitboxes.capacity()
+                + self.native_view_hitboxes.capacity()
+                + self.outer_groups.capacity()
+                + self.drag_over_hover.capacity(),
+            pool_len: self.record_pool.len() + usize::from(self.root_pool.is_some()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameRecordsMemoryStats {
+    pub(crate) records_len: usize,
+    pub(crate) records_capacity: usize,
+    pub(crate) free_indices_capacity: usize,
+    pub(crate) hitboxes_capacity: usize,
+    pub(crate) mouse_listeners_capacity: usize,
+    pub(crate) layout_scopes_capacity: usize,
+    pub(crate) paint_children_capacity: usize,
+    pub(crate) sparse_transient_entries: usize,
+    pub(crate) sparse_transient_capacity: usize,
+    pub(crate) pool_len: usize,
 }
 
 #[cfg(test)]
@@ -3123,5 +3223,107 @@ mod tests {
         );
         assert_eq!(records.line_layouts.len(), 1);
         assert!(records.line_layouts.contains_key(&kept));
+    }
+
+    #[test]
+    fn release_hidden_buffers_drops_transient_lanes_while_preserving_sweep_graph() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+
+        // First build a large peak of records, then drop back to an empty frame so
+        // `records` has freed tail slots waiting for compaction.
+        let prev = records.begin_frame();
+        for _ in 0..512 {
+            let _ = records.begin_prepaint();
+            records.end_record();
+        }
+        records.finish_frame(prev, &mut freed);
+        freed.clear();
+        let prev = records.begin_frame();
+        records.finish_frame(prev, &mut freed);
+        freed.clear();
+
+        // Next frame has 1 child record with hitboxes, mouse listeners, layout scopes, sparse lanes,
+        // plus live dispatch_nodes and element_states that MUST be preserved for the unhide sweep.
+        let prev = records.begin_frame();
+        let child = records.begin_prepaint();
+        let state_id = ElementStateId {
+            index: 7,
+            generation: 1,
+        };
+        let mut dispatch_tree = crate::key_dispatch::DispatchTree::new(
+            std::rc::Rc::new(std::cell::RefCell::new(crate::Keymap::default())),
+            std::rc::Rc::new(crate::action::ActionRegistry::default()),
+        );
+        let root_dispatch = dispatch_tree.push_node();
+        let child_dispatch = dispatch_tree.push_node();
+        records.current().dispatch_nodes.push(child_dispatch);
+        records.push_element_state(state_id, FrameRecordId::default());
+        for index in 0..128 {
+            records.current().hitboxes.push(RecordedHitbox {
+                id: HitboxId::placeholder(),
+                bounds: Bounds::new(point(px(0.), px(0.)), size(px(10.), px(10.))),
+                clip: Bounds::new(point(px(0.), px(0.)), size(px(10.), px(10.))).into(),
+                behavior: crate::HitboxBehavior::Normal,
+            });
+            records.push_layout_scope(PathHash::EMPTY.mix_depth(index as usize));
+        }
+        records.push_deferred_draw(DeferredDrawId {
+            index: 1,
+            generation: 1,
+        });
+        records.end_record();
+        records.current().dispatch_nodes.push(root_dispatch);
+
+        records.begin_paint(child);
+        for _ in 0..64 {
+            records
+                .current()
+                .mouse_listeners
+                .push(AnyMouseListener::Window(Box::new(|_, _, _, _| {})));
+        }
+        records.push_cursor_style(CursorStyleRequest {
+            hitbox_id: None,
+            style: crate::CursorStyle::PointingHand,
+        });
+        records.push_window_control_hitbox(WindowControlArea::Drag, HitboxId::placeholder());
+        records.end_record();
+        records.finish_frame(prev, &mut freed);
+        freed.clear();
+
+        let before = records.memory_stats();
+        assert!(before.records_capacity >= 512);
+        assert!(before.hitboxes_capacity >= 128);
+        assert!(before.mouse_listeners_capacity >= 64);
+        assert!(before.layout_scopes_capacity >= 128);
+        assert!(before.paint_children_capacity > 0);
+        assert!(before.sparse_transient_entries > 0);
+
+        records.release_hidden_buffers();
+
+        let after = records.memory_stats();
+        assert_eq!(after.hitboxes_capacity, 0);
+        assert_eq!(after.mouse_listeners_capacity, 0);
+        assert_eq!(after.layout_scopes_capacity, 0);
+        assert_eq!(after.paint_children_capacity, 0);
+        assert_eq!(after.sparse_transient_entries, 0);
+        assert_eq!(after.sparse_transient_capacity, 0);
+        assert_eq!(after.pool_len, 0);
+        assert!(
+            after.records_capacity < before.records_capacity / 4,
+            "expected slot capacity to compact from {}, got {}",
+            before.records_capacity,
+            after.records_capacity
+        );
+        assert!(!records.is_reusable(child));
+
+        // On unhide, starting and finishing a fresh frame must sweep both root and child cleanly
+        // and return all preserved dispatch_nodes and element_states with zero leaks.
+        let prev = records.begin_frame();
+        records.finish_frame(prev, &mut freed);
+        assert_eq!(freed.element_states, vec![state_id]);
+        assert!(freed.dispatch_nodes.contains(&root_dispatch));
+        assert!(freed.dispatch_nodes.contains(&child_dispatch));
+        assert_eq!(records.records.len(), 1);
     }
 }

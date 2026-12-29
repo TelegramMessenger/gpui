@@ -1,8 +1,10 @@
+use super::HitTest;
 use super::frame_records::{FrameRecords, FreedRecords};
 use crate::{
     App, AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, BufferRelease, DevicePixels,
-    ImageId, ParsedSvg, PlatformAtlas, RenderImage, RenderImageParams, Scene, Size,
-    TextCacheTrimMode, TileId, Window, WindowVisibility,
+    ImageId, ParsedSvg, PlatformAtlas, RenderImage, RenderImageParams, Size, TextCacheTrimMode,
+    TileId, Window, WindowVisibility,
+    arena::ArenaTrimMode,
     buffer_retention::{BufferRetention, min_capacity_for, shrink_map},
 };
 use anyhow::Result;
@@ -1293,7 +1295,8 @@ impl Window {
         if self.idle_atlas_eviction.is_some()
             || (self.image_atlas_cache.resident_tiles.is_empty()
                 && !self.glyph_cache.has_evictable_sprites()
-                && !self.text_system.has_trimmable_caches())
+                && !self.text_system.has_trimmable_caches()
+                && !cx.has_trimmable_idle_arenas())
         {
             return;
         }
@@ -1337,6 +1340,14 @@ impl Window {
                             .text_system
                             .trim_shared_caches(TextCacheTrimMode::Idle);
                     }
+                    let any_other_visible_window_active = cx
+                        .windows
+                        .values()
+                        .flatten()
+                        .any(|other| other.is_visible() && other.idle_atlas_eviction.is_some());
+                    if !any_other_visible_window_active {
+                        cx.trim_arenas(ArenaTrimMode::Idle);
+                    }
                     false
                 });
                 if !matches!(again, Ok(true)) {
@@ -1366,25 +1377,38 @@ impl Window {
         self.hidden_release = BufferRelease::default();
         self.idle_atlas_eviction = None;
 
-        let composite_recording = self.rendered_frame.scene.composite_recording();
-        self.rendered_frame.scene = Scene::default();
-        self.rendered_frame
-            .scene
-            .set_composite_recording(composite_recording);
-        self.rendered_frame.records.release_paint_outputs();
-        self.rendered_frame.painted_images = Vec::new();
-        self.rendered_frame.painted_images_retention = BufferRetention::default();
+        self.rendered_frame.release_hidden_buffers();
         self.freed_records = FreedRecords::default();
+        self.mouse_hit_test = HitTest::default();
+        self.scroll_hit_test = None;
+        self.hover_readers.clear_hidden();
+        self.text_style_stack.clear_and_shrink();
+        self.element_id_stack.shrink_if_empty();
+        self.element_offset_stack.shrink_to_fit();
+        self.content_mask_stack.shrink_to_fit();
+        self.rendered_entity_stack.shrink_to_fit();
+        self.image_cache_stack.shrink_to_fit();
+        self.pending_drag_over_updates.shrink_to_fit();
+        self.dirty_views.shrink_to_fit();
+        self.dirty_views_retention.reset();
         if let Some(layout_engine) = self.layout_engine.as_mut() {
-            layout_engine.clear();
+            layout_engine.clear_layout_cache();
         }
         self.text_system.release_hidden_caches();
-        let any_other_visible_window = cx.windows.values().flatten().any(|other| {
+        let any_other_visible_window_sharing_text = cx.windows.values().flatten().any(|other| {
             other.is_visible() && other.text_system.shares_text_system(&self.text_system)
         });
-        if !any_other_visible_window {
+        if !any_other_visible_window_sharing_text {
             self.text_system
                 .trim_shared_caches(TextCacheTrimMode::Hidden);
+        }
+        let any_other_visible_window = cx
+            .windows
+            .values()
+            .flatten()
+            .any(|other| other.is_visible());
+        if !any_other_visible_window {
+            cx.trim_arenas(ArenaTrimMode::Hidden);
         }
 
         let protected_images = shared_atlas_painted_image_params(&self.sprite_atlas, cx);
@@ -5216,6 +5240,417 @@ mod tests {
         let a_restored = cx_a.update(|window, _| window.text_system().line_layout_cache_stats());
         assert!(a_restored.lines_len >= 4);
         assert!(a_restored.wrapped_len >= 4);
+
+        test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn hidden_and_idle_release_layout_frame_dispatch_and_arenas(cx: &mut TestAppContext) {
+        use crate::{
+            App, Element, ElementId, EventEmitter, FocusHandle, GlobalElementId,
+            InspectorElementId, InteractiveElement as _, LayoutId, StatefulInteractiveElement as _,
+            deferred,
+        };
+
+        crate::actions!(hidden_trim_test, [HiddenTrimPing]);
+
+        #[expect(dead_code)]
+        struct BigEvent([u8; 64 * 1024]);
+        struct StatefulCounterElement {
+            observed: Rc<Cell<usize>>,
+        }
+
+        impl Element for StatefulCounterElement {
+            type RequestLayoutState = ();
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<ElementId> {
+                Some(ElementId::Name("stateful-counter".into()))
+            }
+
+            fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> (LayoutId, ()) {
+                (window.request_layout(crate::Style::default(), [], cx), ())
+            }
+
+            fn prepaint(
+                &mut self,
+                global_id: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                window: &mut Window,
+                _: &mut App,
+            ) {
+                let value =
+                    window.with_element_state(global_id.unwrap(), |state: Option<usize>, _| {
+                        match state {
+                            Some(existing) => (existing, existing),
+                            None => (77, 77),
+                        }
+                    });
+                self.observed.set(value);
+            }
+
+            fn paint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                _: &mut (),
+                _: &mut Window,
+                _: &mut App,
+            ) {
+            }
+        }
+
+        struct CachedLeaf;
+        impl Render for CachedLeaf {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("cached-leaf")
+                    .size(px(24.))
+                    .cursor_pointer()
+                    .on_click(|_, _, _| {})
+            }
+        }
+
+        struct HeavyLayoutView {
+            item_count: usize,
+            focus_handle: FocusHandle,
+            action_hits: Rc<Cell<usize>>,
+            observed_state: Rc<Cell<usize>>,
+            cached_leaf: Entity<CachedLeaf>,
+        }
+
+        impl EventEmitter<BigEvent> for HeavyLayoutView {}
+
+        impl Render for HeavyLayoutView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let hits = self.action_hits.clone();
+                div()
+                    .id("heavy-root")
+                    .flex()
+                    .flex_wrap()
+                    .size_full()
+                    .track_focus(&self.focus_handle)
+                    .on_action(move |_: &HiddenTrimPing, _, _| {
+                        hits.set(hits.get() + 1);
+                    })
+                    .child(StatefulCounterElement {
+                        observed: self.observed_state.clone(),
+                    })
+                    .child(
+                        self.cached_leaf
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size(px(24.))),
+                    )
+                    .child(deferred(
+                        div()
+                            .id("deferred-overlay")
+                            .size(px(16.))
+                            .on_click(|_, _, _| {}),
+                    ))
+                    .children((0..self.item_count).map(|index| {
+                        div()
+                            .id(index)
+                            .size(px(4.))
+                            .cursor_pointer()
+                            .on_click(|_, _, _| {})
+                            .on_action(|_: &HiddenTrimPing, _, _| {})
+                    }))
+            }
+        }
+
+        let action_hits = Rc::new(Cell::new(0usize));
+        let observed_state = Rc::new(Cell::new(0usize));
+        let mut test_cx = cx.new_app_builder().build();
+        let handle = test_cx.add_window(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            window.focus(&focus_handle, cx);
+            let cached_leaf = cx.new(|_| CachedLeaf);
+            HeavyLayoutView {
+                item_count: 1_800,
+                focus_handle,
+                action_hits: action_hits.clone(),
+                observed_state: observed_state.clone(),
+                cached_leaf,
+            }
+        });
+        let view = handle.root(&mut test_cx).unwrap();
+        let focus_handle = view.read_with(&test_cx, |view, _| view.focus_handle.clone());
+        let mut cx = crate::VisualTestContext::from_window(handle.into(), &test_cx);
+
+        // Emit an oversized event and draw peak frame (no images/glyphs/text!).
+        let _event_sub = view.update(&mut cx, |_, cx| {
+            cx.emit(BigEvent([9u8; 64 * 1024]));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let (
+            peak_layout_nodes,
+            peak_layout_cap,
+            peak_layout_aux,
+            peak_records,
+            peak_dispatch,
+            peak_deferred_cap,
+            peak_elem_arena_bytes,
+            peak_elem_arena_chunks,
+            peak_event_arena_bytes,
+        ) = cx.update(|window, cx| {
+            (
+                window.layout_node_count(),
+                window.layout_node_capacity(),
+                window.layout_aux_allocated_bytes(),
+                window.rendered_frame.records.memory_stats(),
+                window.rendered_frame.dispatch_tree.memory_stats(),
+                window.rendered_frame.deferred_draws.capacity(),
+                cx.element_arena.borrow().capacity(),
+                cx.element_arena.borrow().chunk_count(),
+                cx.event_arena_capacity(),
+            )
+        });
+        assert_eq!(observed_state.get(), 77);
+        assert!(peak_layout_nodes >= 1_800);
+        assert!(peak_layout_cap >= 1_800);
+        assert!(peak_layout_aux > 0);
+        assert!(peak_records.hitboxes_capacity >= 1_800);
+        assert!(peak_records.mouse_listeners_capacity >= 1_800);
+        assert!(peak_records.layout_scopes_capacity >= 1_800);
+        assert!(peak_dispatch.nodes_capacity >= 1_800);
+        assert!(peak_deferred_cap > 0);
+        assert!(
+            peak_elem_arena_chunks >= 2,
+            "expected multi-chunk element arena burst, got {peak_elem_arena_chunks} chunks ({peak_elem_arena_bytes} B)"
+        );
+        assert!(peak_event_arena_bytes > 16 * 1024);
+
+        // Shrink the tree to 4 items and draw once so DispatchTree has freed tail slots,
+        // while still below the 64-frame hysteresis threshold.
+        view.update(&mut cx, |view, cx| {
+            view.item_count = 4;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Visible idle (4 s): shared App arenas trim surplus chunks while keeping 1 warm chunk.
+        cx.advance_clock(Duration::from_secs(4));
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.element_arena.borrow().chunk_count(),
+                1,
+                "idle trim should retain 1 warm element_arena chunk"
+            );
+            assert_eq!(cx.element_arena.borrow().capacity(), 1024 * 1024);
+            assert!(
+                cx.event_arena_capacity() <= 16 * 1024,
+                "idle trim should release oversized event_arena chunk, got {}",
+                cx.event_arena_capacity()
+            );
+        });
+
+        // Hide the window and advance 30 s so release_hidden_resources fires.
+        let platform_window = test_cx.platform().expect_window(handle.into());
+        platform_window.simulate_visibility_change(WindowVisibility::Hidden);
+        cx.advance_clock(Duration::from_secs(30));
+
+        cx.update(|window, cx| {
+            // 1. TaffyLayoutEngine fully released (no two-frame eviction / 64-frame retention).
+            assert_eq!(window.layout_node_count(), 0);
+            assert_eq!(window.layout_node_capacity(), 0);
+            assert_eq!(window.layout_aux_allocated_bytes(), 0);
+
+            // 2. FrameRecords transient buffers & Frame deferred/control buffers released.
+            let records = window.rendered_frame.records.memory_stats();
+            assert_eq!(records.hitboxes_capacity, 0);
+            assert_eq!(records.mouse_listeners_capacity, 0);
+            assert_eq!(records.layout_scopes_capacity, 0);
+            assert_eq!(records.paint_children_capacity, 0);
+            assert_eq!(records.sparse_transient_entries, 0);
+            assert_eq!(records.sparse_transient_capacity, 0);
+            assert_eq!(records.pool_len, 0);
+            assert_eq!(window.rendered_frame.deferred_draws.capacity(), 0);
+            assert_eq!(window.rendered_frame.active_deferred_draws.capacity(), 0);
+            assert_eq!(window.rendered_frame.window_control_hitboxes.capacity(), 0);
+
+            // 3. DispatchTree excess capacity compacted while preserving live focus & actions!
+            let dispatch = window.rendered_frame.dispatch_tree.memory_stats();
+            assert!(
+                dispatch.nodes_capacity < peak_dispatch.nodes_capacity / 4,
+                "expected hidden dispatch nodes_capacity to shrink from {}, got {}",
+                peak_dispatch.nodes_capacity,
+                dispatch.nodes_capacity
+            );
+            assert_eq!(dispatch.pending_updates_capacity, 0);
+            assert_eq!(dispatch.stacks_capacity, 0);
+            assert!(focus_handle.is_focused(window));
+            assert!(focus_handle.is_rendered(window));
+
+            // 4. element_states MUST be preserved while hidden.
+            assert!(window.rendered_frame.element_states.len() >= 1);
+
+            // 5. Shared App arenas dropped to 0 when no visible window remains.
+            assert_eq!(cx.element_arena.borrow().chunk_count(), 0);
+            assert_eq!(cx.element_arena.borrow().capacity(), 0);
+            assert_eq!(cx.element_arena.borrow().elements_capacity(), 0);
+            assert_eq!(cx.event_arena_chunk_count(), 0);
+            assert_eq!(cx.event_arena_capacity(), 0);
+
+            // Action dispatch through preserved FocusHandle still works while hidden.
+            focus_handle.dispatch_action(&HiddenTrimPing, window, cx);
+        });
+        assert_eq!(action_hits.get(), 1);
+
+        // Unhide and redraw: stateful element survives, layout/hitboxes/dispatch rebuild cleanly.
+        observed_state.set(0);
+        platform_window.simulate_visibility_change(WindowVisibility::Visible);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(observed_state.get(), 77);
+            assert!(window.layout_node_count() > 0);
+            let records = window.rendered_frame.records.memory_stats();
+            assert!(records.hitboxes_capacity > 0);
+            assert!(records.mouse_listeners_capacity > 0);
+            assert!(focus_handle.is_focused(window));
+            let _ = window.rendered_frame.oracle_snapshot();
+            focus_handle.dispatch_action(&HiddenTrimPing, window, cx);
+        });
+        assert_eq!(action_hits.get(), 2);
+
+        test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn multi_window_arena_and_hidden_layout_trim_isolation(cx: &mut TestAppContext) {
+        use crate::{InteractiveElement as _, StatefulInteractiveElement as _};
+
+        struct GridView {
+            count: usize,
+        }
+
+        impl Render for GridView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("grid-root")
+                    .flex()
+                    .flex_wrap()
+                    .size_full()
+                    .children((0..self.count).map(|index| {
+                        div()
+                            .id(index)
+                            .size(px(4.))
+                            .cursor_pointer()
+                            .on_click(|_, _, _| {})
+                    }))
+            }
+        }
+
+        let mut test_cx = cx.new_app_builder().build();
+        let window_a = test_cx.add_window(|_, _| GridView { count: 1_800 });
+        let window_b = test_cx.add_window(|_, _| GridView { count: 64 });
+        let mut cx_a = crate::VisualTestContext::from_window(window_a.into(), &test_cx);
+        let mut cx_b = crate::VisualTestContext::from_window(window_b.into(), &test_cx);
+
+        // Window A spikes element_arena past 1 chunk (no images/glyphs/text).
+        cx_a.update(|window, cx| window.draw(cx).clear(cx));
+        let peak_chunks = cx_a.update(|_, cx| cx.element_arena.borrow().chunk_count());
+        assert!(
+            peak_chunks >= 2,
+            "expected multi-chunk spike, got {peak_chunks}"
+        );
+
+        // First 2 s tick sees the explicit draw of window A and arms the quiet 2 s countdown
+        // (fires at t=4 s). Advance to t=3 s and draw window B so window B's 2 s idle timer
+        // remains active until t=5 s.
+        cx_a.advance_clock(Duration::from_secs(2));
+        cx_a.advance_clock(Duration::from_secs(1));
+        cx_b.update(|window, cx| window.draw(cx).clear(cx));
+
+        // At t=4.5 s, window A is idle (fired at t=4 s) while window B is still active until t=5 s:
+        // shared element_arena MUST NOT be trimmed prematurely.
+        cx_a.advance_clock(Duration::from_millis(1_500));
+        assert_eq!(
+            cx_a.update(|_, cx| cx.element_arena.borrow().chunk_count()),
+            peak_chunks,
+            "shared element_arena must not trim while another visible window is active"
+        );
+
+        // At t=5.5 s, window B settles idle too: shared element_arena trims down to 1 warm chunk.
+        cx_b.advance_clock(Duration::from_secs(1));
+        assert_eq!(
+            cx_b.update(|_, cx| cx.element_arena.borrow().chunk_count()),
+            1
+        );
+
+        // Hide window A for 30 s while window B remains visible:
+        // Window A releases its layout & transient frame buffers, Window B stays untouched,
+        // and shared element_arena keeps its 1 warm chunk.
+        let platform_a = test_cx.platform().expect_window(window_a.into());
+        let platform_b = test_cx.platform().expect_window(window_b.into());
+        platform_a.simulate_visibility_change(WindowVisibility::Hidden);
+        cx_a.advance_clock(Duration::from_secs(30));
+
+        cx_a.update(|window, cx| {
+            assert_eq!(window.layout_node_count(), 0);
+            assert_eq!(window.layout_node_capacity(), 0);
+            assert_eq!(window.layout_aux_allocated_bytes(), 0);
+            let records = window.rendered_frame.records.memory_stats();
+            assert_eq!(records.hitboxes_capacity, 0);
+            assert_eq!(records.mouse_listeners_capacity, 0);
+            assert_eq!(records.layout_scopes_capacity, 0);
+            assert_eq!(
+                cx.element_arena.borrow().chunk_count(),
+                1,
+                "hiding window A while window B is visible must keep warm shared arena chunk"
+            );
+        });
+        cx_b.update(|window, _| {
+            assert!(window.layout_node_count() >= 64);
+            let records = window.rendered_frame.records.memory_stats();
+            assert!(records.hitboxes_capacity >= 64);
+            assert!(records.mouse_listeners_capacity >= 64);
+        });
+
+        // Hide the last visible window (window B): both B's layout/frame buffers and the shared
+        // element_arena drop to 0.
+        platform_b.simulate_visibility_change(WindowVisibility::Hidden);
+        cx_b.advance_clock(Duration::from_secs(30));
+        cx_b.update(|window, cx| {
+            assert_eq!(window.layout_node_count(), 0);
+            assert_eq!(window.layout_node_capacity(), 0);
+            assert_eq!(window.layout_aux_allocated_bytes(), 0);
+            let records = window.rendered_frame.records.memory_stats();
+            assert_eq!(records.hitboxes_capacity, 0);
+            assert_eq!(records.mouse_listeners_capacity, 0);
+            assert_eq!(cx.element_arena.borrow().chunk_count(), 0);
+            assert_eq!(cx.element_arena.borrow().capacity(), 0);
+        });
+
+        // Unhide window A and draw again: cleanly rebuilds everything.
+        platform_a.simulate_visibility_change(WindowVisibility::Visible);
+        cx_a.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.layout_node_count() >= 1_800);
+            assert!(
+                window
+                    .rendered_frame
+                    .records
+                    .memory_stats()
+                    .hitboxes_capacity
+                    >= 1_800
+            );
+            assert!(cx.element_arena.borrow().chunk_count() >= 2);
+        });
 
         test_cx.quit();
     }

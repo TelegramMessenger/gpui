@@ -559,6 +559,25 @@ impl DispatchTree {
         }
     }
 
+    /// Compacts trailing freed dispatch nodes and shrinks excess buffer capacities while
+    /// preserving every live node, focus entry, view entry, and listener.
+    pub(crate) fn trim_excess_capacity(&mut self) {
+        self.clear_active_node();
+        self.node_stack.shrink_to_fit();
+        self.context_stack.shrink_to_fit();
+        self.view_stack.shrink_to_fit();
+        self.pending_updates.shrink_to_fit();
+        self.pending_updates_retention.reset();
+        self.focusable_node_ids.shrink_to_fit();
+        self.focusable_retention.reset();
+        self.view_node_ids.shrink_to_fit();
+        self.view_retention.reset();
+        self.compact_free_tail(0);
+        self.free_nodes.shrink_to_fit();
+        self.nodes_retention.reset();
+        self.free_nodes_retention.reset();
+    }
+
     /// Clears paint-phase listeners and key context on `ids` while preserving prepaint
     /// structure (`parent`, `focus_id`, `view_id`) for hidden cached records.
     pub(crate) fn clear_paint_state(&mut self, ids: impl IntoIterator<Item = DispatchNodeId>) {
@@ -949,6 +968,35 @@ impl DispatchTree {
     pub(crate) fn active_node_id(&self) -> Option<DispatchNodeId> {
         self.node_stack.last().copied()
     }
+
+    #[cfg(test)]
+    pub(crate) fn memory_stats(&self) -> DispatchTreeMemoryStats {
+        DispatchTreeMemoryStats {
+            nodes_len: self.nodes.len(),
+            nodes_capacity: self.nodes.capacity(),
+            free_nodes_len: self.free_nodes.len(),
+            free_nodes_capacity: self.free_nodes.capacity(),
+            focusable_capacity: self.focusable_node_ids.capacity(),
+            view_capacity: self.view_node_ids.capacity(),
+            pending_updates_capacity: self.pending_updates.capacity(),
+            stacks_capacity: self.node_stack.capacity()
+                + self.context_stack.capacity()
+                + self.view_stack.capacity(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DispatchTreeMemoryStats {
+    pub(crate) nodes_len: usize,
+    pub(crate) nodes_capacity: usize,
+    pub(crate) free_nodes_len: usize,
+    pub(crate) free_nodes_capacity: usize,
+    pub(crate) focusable_capacity: usize,
+    pub(crate) view_capacity: usize,
+    pub(crate) pending_updates_capacity: usize,
+    pub(crate) stacks_capacity: usize,
 }
 
 impl DispatchNode {
@@ -4384,5 +4432,74 @@ mod tests {
         let node = tree.node(child);
         assert_eq!(node.parent, Some(root));
         assert!(node.keyboard_listeners.is_none());
+    }
+
+    #[test]
+    fn dispatch_tree_trim_excess_capacity_compacts_tail_while_preserving_live_nodes() {
+        use crate::{EntityId, FocusId};
+        use slotmap::KeyData;
+
+        let mut tree = test_dispatch_tree(Vec::new());
+        let focus_id = FocusId::from(KeyData::from_ffi((1u64 << 32) | 1));
+        let view_id = EntityId::from(KeyData::from_ffi((1u64 << 32) | 2));
+
+        let root = tree.push_node();
+        tree.set_focus_id(focus_id);
+        tree.set_view_id(view_id);
+        tree.set_key_context(KeyContext::parse("RootPanel").unwrap());
+        tree.on_action(
+            std::any::TypeId::of::<TestAction>(),
+            Rc::new(|_, _, _, _| {}),
+        );
+
+        let mut to_free = Vec::new();
+        for index in 0..1_500usize {
+            let child = tree.push_node();
+            tree.set_focus_id(FocusId::from(KeyData::from_ffi(
+                (2u64 << 32) | (index as u64 + 10),
+            )));
+            tree.set_view_id(EntityId::from(KeyData::from_ffi(
+                (2u64 << 32) | (index as u64 + 10),
+            )));
+            to_free.push(child);
+            tree.pop_node();
+        }
+        tree.pop_node();
+        tree.publish(Some(root));
+
+        // Free all 1,500 children and publish once (far below SHRINK_FRAMES = 64).
+        tree.free_nodes(to_free);
+        tree.publish(Some(root));
+        let before = tree.memory_stats();
+        assert!(before.nodes_capacity >= 1_500);
+        assert!(before.free_nodes_capacity >= 1_500);
+        assert!(before.focusable_capacity >= 1_500);
+        assert!(before.view_capacity >= 1_500);
+        assert!(before.pending_updates_capacity >= 1_500);
+
+        tree.trim_excess_capacity();
+        let after = tree.memory_stats();
+        assert_eq!(after.nodes_len, 1);
+        assert_eq!(after.nodes_capacity, 1);
+        assert_eq!(after.free_nodes_len, 0);
+        assert_eq!(after.free_nodes_capacity, 0);
+        assert!(after.focusable_capacity < before.focusable_capacity / 4);
+        assert!(after.view_capacity < before.view_capacity / 4);
+        assert_eq!(after.pending_updates_capacity, 0);
+        assert_eq!(after.stacks_capacity, 0);
+
+        // Live root node, focus, view, context, and action listener remain intact.
+        assert_eq!(tree.root_node_id(), Some(root));
+        assert_eq!(tree.focusable_node_id(focus_id), Some(root));
+        assert_eq!(
+            tree.view_path_reversed(view_id).collect::<Vec<_>>(),
+            vec![view_id]
+        );
+        assert_eq!(
+            tree.node(root).context,
+            Some(KeyContext::parse("RootPanel").unwrap())
+        );
+        assert_eq!(tree.node(root).action_listeners.len(), 1);
+        let _ = tree.snapshot_live_nodes(&[root]);
     }
 }

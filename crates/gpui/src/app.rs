@@ -2693,6 +2693,32 @@ impl App {
         }
     }
 
+    pub(crate) fn has_trimmable_idle_arenas(&self) -> bool {
+        self.element_arena
+            .try_borrow()
+            .is_ok_and(|arena| arena.has_trimmable_capacity(crate::arena::ArenaTrimMode::Idle))
+            || self
+                .event_arena
+                .has_trimmable_capacity(crate::arena::ArenaTrimMode::Idle)
+    }
+
+    pub(crate) fn trim_arenas(&mut self, mode: crate::arena::ArenaTrimMode) {
+        if let Ok(mut arena) = self.element_arena.try_borrow_mut() {
+            arena.trim(mode);
+        }
+        self.event_arena.trim(mode);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn event_arena_capacity(&self) -> usize {
+        self.event_arena.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn event_arena_chunk_count(&self) -> usize {
+        self.event_arena.chunk_count()
+    }
+
     /// Repeatedly called during `flush_effects` to release any entities whose
     /// reference count has become zero. We invoke any release observers before dropping
     /// each entity.

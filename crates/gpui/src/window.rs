@@ -951,6 +951,13 @@ impl ElementIdStack {
         self.hashes.clear();
     }
 
+    pub(super) fn shrink_if_empty(&mut self) {
+        if self.ids.is_empty() {
+            self.ids.shrink_to_fit();
+            self.hashes.shrink_to_fit();
+        }
+    }
+
     /// The hash of the whole path on the stack.
     fn hash(&self) -> PathHash {
         self.hashes.last().copied().unwrap_or(PathHash::EMPTY)
@@ -1046,6 +1053,15 @@ impl TextStyleStack {
         let resolved = self.resolved.get_mut();
         resolved.styles.clear();
         resolved.valid_len = 0;
+    }
+
+    fn clear_and_shrink(&mut self) {
+        if self.refinements.is_empty() {
+            self.refinements = Vec::new();
+            let resolved = self.resolved.get_mut();
+            resolved.styles = Vec::new();
+            resolved.valid_len = 0;
+        }
     }
 
     fn clone(&self) -> Vec<TextStyleRefinement> {
@@ -1365,32 +1381,37 @@ impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
         })
     }
 
+    fn pop_free_tail(&mut self) -> Vec<Reverse<u32>> {
+        let mut free = mem::take(&mut self.free_indices).into_vec();
+        free.sort_unstable_by_key(|Reverse(index)| *index);
+        let mut popped_any = false;
+        while let Some(&Reverse(last)) = free.last() {
+            if last as usize + 1 == self.slots.len() {
+                free.pop();
+                let popped = self.slots.pop();
+                debug_assert!(popped.is_some_and(|slot| slot.value.is_none()));
+                popped_any = true;
+            } else {
+                break;
+            }
+        }
+        // Advance the base generation for newly pushed tail slots so stale keys
+        // referencing truncated slots can never match a future allocation at the
+        // same index.
+        if popped_any {
+            self.tail_base_generation = self.max_generation.wrapping_add(1).max(1);
+            self.max_generation = self.tail_base_generation;
+        }
+        free
+    }
+
     pub(crate) fn compact_after_frame(&mut self) {
         if let Some(target) = self.slots_retention.shrink_target(
             self.len,
             self.slots.capacity(),
             min_capacity_for::<CompactSlot<V>>(),
         ) {
-            let mut free = mem::take(&mut self.free_indices).into_vec();
-            free.sort_unstable_by_key(|Reverse(index)| *index);
-            let mut popped_any = false;
-            while let Some(&Reverse(last)) = free.last() {
-                if last as usize + 1 == self.slots.len() {
-                    free.pop();
-                    let popped = self.slots.pop();
-                    debug_assert!(popped.is_some_and(|slot| slot.value.is_none()));
-                    popped_any = true;
-                } else {
-                    break;
-                }
-            }
-            // Advance the base generation for newly pushed tail slots so stale keys
-            // referencing truncated slots can never match a future allocation at the
-            // same index.
-            if popped_any {
-                self.tail_base_generation = self.max_generation.wrapping_add(1).max(1);
-                self.max_generation = self.tail_base_generation;
-            }
+            let mut free = self.pop_free_tail();
             if free.capacity().saturating_mul(size_of::<Reverse<u32>>())
                 > COMPACT_SLOT_MIN_IDLE_BYTES
                 && free.len() <= free.capacity() / 4
@@ -1414,6 +1435,15 @@ impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
         ) {
             self.free_indices.shrink_to(free_target);
         }
+    }
+
+    pub(crate) fn trim_excess_capacity(&mut self) {
+        let mut free = self.pop_free_tail();
+        free.shrink_to_fit();
+        self.free_indices = BinaryHeap::from(free);
+        self.slots.shrink_to_fit();
+        self.slots_retention = BufferRetention::default();
+        self.free_indices_retention = BufferRetention::default();
     }
 }
 
@@ -1621,6 +1651,62 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+        }
+    }
+
+    pub(super) fn release_hidden_buffers(&mut self) {
+        let Self {
+            focus: _,
+            window_active: _,
+            element_states,
+            element_state_ids,
+            element_state_ids_retention,
+            records,
+            dispatch_tree,
+            scene,
+            window_control_hitboxes,
+            window_control_hitboxes_retention,
+            deferred_draws,
+            active_deferred_draws,
+            active_deferred_draws_retention,
+            painted_images,
+            painted_images_retention,
+            #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+            debug_bounds,
+            #[cfg(any(feature = "inspector", debug_assertions))]
+            next_inspector_instance_ids,
+            #[cfg(any(feature = "inspector", debug_assertions))]
+            inspector_hitboxes,
+            tab_stops,
+        } = self;
+
+        let composite_recording = scene.composite_recording();
+        *scene = Scene::default();
+        scene.set_composite_recording(composite_recording);
+
+        records.release_hidden_buffers();
+        element_states.trim_excess_capacity();
+        element_state_ids.shrink_to_fit();
+        element_state_ids_retention.reset();
+        dispatch_tree.trim_excess_capacity();
+        tab_stops.trim_excess_capacity();
+
+        *window_control_hitboxes = Vec::new();
+        window_control_hitboxes_retention.reset();
+        *deferred_draws = CompactSlotMap::new();
+        *active_deferred_draws = Vec::new();
+        active_deferred_draws_retention.reset();
+        *painted_images = Vec::new();
+        painted_images_retention.reset();
+
+        #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+        {
+            debug_bounds.shrink_to_fit();
+        }
+        #[cfg(any(feature = "inspector", debug_assertions))]
+        {
+            *next_inspector_instance_ids = FxHashMap::default();
+            *inspector_hitboxes = FxHashMap::default();
         }
     }
 

@@ -90,6 +90,15 @@ impl Chunk {
 const CLEARS_BEFORE_SHRINK: u8 = 64;
 const MAX_IDLE_ELEMENTS_BYTES: usize = 16 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArenaTrimMode {
+    /// Keep at most one standard-sized chunk for immediate reuse while visible,
+    /// releasing surplus/oversized chunks and excess element-drop metadata.
+    Idle,
+    /// Release all chunks and element-drop metadata while no window is visible.
+    Hidden,
+}
+
 pub(crate) struct Arena {
     chunks: Vec<Chunk>,
     elements: Vec<ArenaElement>,
@@ -132,9 +141,72 @@ impl Arena {
         self.chunks.iter().map(Chunk::capacity).sum()
     }
 
+    #[cfg(test)]
+    pub(crate) fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn elements_capacity(&self) -> usize {
+        self.elements.capacity()
+    }
+
     /// Returns whether nothing has been allocated since the arena was last cleared.
     pub(crate) fn is_empty(&self) -> bool {
         self.elements.is_empty()
+    }
+
+    /// Returns whether the arena holds excess chunk or element-drop capacity beyond `mode`.
+    ///
+    /// Intentionally ignores `is_empty()` / `is_scoped()` so callers inside a draw can detect
+    /// that an idle timer should be armed to trim once the draw scope finishes.
+    pub(crate) fn has_trimmable_capacity(&self, mode: ArenaTrimMode) -> bool {
+        match mode {
+            ArenaTrimMode::Idle => {
+                self.chunks.len() > 1
+                    || self
+                        .chunks
+                        .iter()
+                        .any(|chunk| chunk.capacity() > self.chunk_size.get())
+                    || self
+                        .elements
+                        .capacity()
+                        .saturating_mul(size_of::<ArenaElement>())
+                        > MAX_IDLE_ELEMENTS_BYTES
+            }
+            ArenaTrimMode::Hidden => !self.chunks.is_empty() || self.elements.capacity() > 0,
+        }
+    }
+
+    /// Releases excess or all chunk and element-drop capacity when the arena is idle or hidden.
+    ///
+    /// No-ops while any allocation is live or any scope is active.
+    pub(crate) fn trim(&mut self, mode: ArenaTrimMode) {
+        if !self.is_empty() || self.is_scoped() {
+            return;
+        }
+        match mode {
+            ArenaTrimMode::Idle => {
+                self.chunks
+                    .retain(|chunk| chunk.capacity() <= self.chunk_size.get());
+                self.chunks.truncate(1);
+                self.chunks.shrink_to_fit();
+                let max_idle_elements = MAX_IDLE_ELEMENTS_BYTES / size_of::<ArenaElement>();
+                if self.elements.capacity() > max_idle_elements {
+                    self.elements.shrink_to(max_idle_elements);
+                }
+            }
+            ArenaTrimMode::Hidden => {
+                self.chunks = Vec::new();
+                self.elements = Vec::new();
+            }
+        }
+        self.current_chunk_index = 0;
+        self.underused_clears = 0;
+        self.peak_low_chunks = 0;
+        self.peak_used_oversized = false;
+        self.underused_element_clears = 0;
+        self.peak_low_elements = 0;
     }
 
     /// Include worst-case padding because chunks are allocated with byte alignment.
@@ -750,5 +822,94 @@ mod tests {
 
         arena.alloc(|| [1u8; 16]);
         assert_eq!(arena.capacity(), 16);
+    }
+
+    #[test]
+    fn arena_trim_idle_and_hidden_release_surplus_chunks_and_elements_immediately() {
+        let chunk_size = 1024 * 1024;
+        let mut arena = Arena::new(chunk_size);
+        // Allocate a 4+ MiB spike across multiple 1 MiB chunks using modest stack frames,
+        // plus enough small elements to grow `elements` past MAX_IDLE_ELEMENTS_BYTES.
+        for _ in 0..64 {
+            arena.alloc(|| [0u8; 64 * 1024]);
+        }
+        arena.alloc(|| vec![0u8; 1]);
+        for _ in 0..4_096 {
+            arena.alloc(|| 1u8);
+        }
+        assert!(arena.chunk_count() >= 4);
+        assert!(arena.capacity() >= 4 * chunk_size);
+        assert!(arena.elements.capacity() * size_of::<ArenaElement>() > MAX_IDLE_ELEMENTS_BYTES);
+
+        // Single clear retains all chunks because of CLEARS_BEFORE_SHRINK hysteresis.
+        arena.clear();
+        assert!(arena.chunk_count() >= 4);
+        assert!(arena.has_trimmable_capacity(ArenaTrimMode::Idle));
+        assert!(arena.has_trimmable_capacity(ArenaTrimMode::Hidden));
+
+        // Idle trim keeps 1 warm standard chunk and drops surplus chunks + excess elements cap.
+        arena.trim(ArenaTrimMode::Idle);
+        assert_eq!(arena.chunk_count(), 1);
+        assert_eq!(arena.capacity(), chunk_size);
+        assert!(arena.elements.capacity() * size_of::<ArenaElement>() <= MAX_IDLE_ELEMENTS_BYTES);
+        assert!(!arena.has_trimmable_capacity(ArenaTrimMode::Idle));
+        assert!(arena.has_trimmable_capacity(ArenaTrimMode::Hidden));
+
+        // Subsequent allocation reuses the warm chunk without growing.
+        let value = arena.alloc(|| 123u64);
+        assert_eq!(*value, 123);
+        assert_eq!(arena.chunk_count(), 1);
+        arena.clear();
+
+        // Hidden trim releases even the last warm chunk and elements buffer down to 0.
+        arena.trim(ArenaTrimMode::Hidden);
+        assert_eq!(arena.chunk_count(), 0);
+        assert_eq!(arena.capacity(), 0);
+        assert_eq!(arena.elements.capacity(), 0);
+        assert!(!arena.has_trimmable_capacity(ArenaTrimMode::Idle));
+        assert!(!arena.has_trimmable_capacity(ArenaTrimMode::Hidden));
+
+        // Allocating after hidden trim works cleanly.
+        let fresh = arena.alloc(|| 456u64);
+        assert_eq!(*fresh, 456);
+        assert_eq!(arena.chunk_count(), 1);
+        assert_eq!(arena.capacity(), chunk_size);
+
+        // Oversized chunks are also dropped immediately by Idle trim.
+        let mut event_arena = Arena::new(16 * 1024);
+        event_arena.alloc(|| [7u8; 64 * 1024]);
+        event_arena.clear();
+        assert!(event_arena.capacity() >= 64 * 1024);
+        assert!(event_arena.has_trimmable_capacity(ArenaTrimMode::Idle));
+        event_arena.trim(ArenaTrimMode::Idle);
+        assert_eq!(event_arena.capacity(), 0);
+        assert_eq!(event_arena.chunk_count(), 0);
+    }
+
+    #[test]
+    fn arena_trim_is_noop_while_scoped_or_non_empty() {
+        let mut arena = Arena::new(64);
+        for _ in 0..4 {
+            arena.alloc(|| [0u8; 64]);
+        }
+        let live = arena.alloc(|| 99u64);
+        let peak = arena.capacity();
+
+        // Non-empty arena must not be trimmed.
+        arena.trim(ArenaTrimMode::Idle);
+        arena.trim(ArenaTrimMode::Hidden);
+        assert_eq!(arena.capacity(), peak);
+        assert_eq!(*live, 99);
+
+        // Empty arena inside an active scope must not be trimmed either.
+        arena.clear();
+        arena.begin_scope();
+        arena.trim(ArenaTrimMode::Idle);
+        arena.trim(ArenaTrimMode::Hidden);
+        assert_eq!(arena.capacity(), peak);
+
+        arena.end_scope();
+        arena.trim(ArenaTrimMode::Hidden);
+        assert_eq!(arena.capacity(), 0);
     }
 }

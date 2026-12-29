@@ -550,16 +550,18 @@ impl TaffyLayoutEngine {
     /// Drops every layout node kept from earlier frames, so the next frame builds its
     /// tree from scratch.
     pub(crate) fn clear_layout_cache(&mut self) {
-        self.taffy = new_taffy_tree(0);
-        self.contexts = SecondaryMap::new();
-        self.cache = LayoutCache::default();
-        self.absolute_layouts = Vec::new();
-        self.absolute_layout_generation = 1;
-        self.has_absolute_layouts = false;
-        self.layout_bounds_scratch_space = Vec::new();
-        self.frame_peak_scratch = 0;
-        self.node_retention.reset();
-        self.scratch_retention.reset();
+        *self = Self {
+            taffy: new_taffy_tree(0),
+            contexts: SecondaryMap::new(),
+            cache: LayoutCache::default(),
+            absolute_layouts: Vec::new(),
+            absolute_layout_generation: 1,
+            has_absolute_layouts: false,
+            layout_bounds_scratch_space: Vec::new(),
+            frame_peak_scratch: 0,
+            node_retention: BufferRetention::default(),
+            scratch_retention: BufferRetention::default(),
+        };
     }
 
     /// Clears the layout cache when the window's scale factor changes. Taffy stores styles
@@ -7125,5 +7127,90 @@ mod tests {
             engine.cached_absolute_layout(reused_node).is_none(),
             "reused slot must not return the evicted node's cached layout ({cached_before:?})"
         );
+    }
+
+    #[test]
+    fn taffy_clear_layout_cache_releases_large_tree_and_allows_fresh_layout() {
+        let mut engine = TaffyLayoutEngine::new();
+        let rem = px(16.);
+        let scale = 1.0;
+
+        let build_tree = |engine: &mut TaffyLayoutEngine, count: usize| {
+            let mut row_style = Style::default();
+            row_style.size = size(px(10.).into(), px(10.).into());
+            let mut children = Vec::with_capacity(count);
+            for index in 0..count {
+                let scope = PathHash::EMPTY.mix_depth(index);
+                let leaf = if index % 4 == 0 {
+                    engine.request_keyed_measure(
+                        scope,
+                        (&row_style).into(),
+                        rem,
+                        scale,
+                        index,
+                        |a, b| a == b,
+                        |_, _, _, _, _, _| LeafMeasurement {
+                            size: size(px(10.), px(10.)),
+                            first_baseline: None,
+                        },
+                    )
+                } else {
+                    engine.request_layout(scope, (&row_style).into(), rem, scale, &[])
+                };
+                children.push(leaf);
+            }
+            let mut container_style = Style::default();
+            container_style.display = crate::Display::Flex;
+            container_style.flex_direction = crate::FlexDirection::Column;
+            let root = engine.request_layout(
+                PathHash::EMPTY,
+                (&container_style).into(),
+                rem,
+                scale,
+                &children,
+            );
+            engine
+                .taffy
+                .compute_layout(
+                    root.0,
+                    taffy::geometry::Size {
+                        width: TaffyAvailableSpace::Definite(400.0),
+                        height: TaffyAvailableSpace::Definite(20_000.0),
+                    },
+                )
+                .unwrap();
+            let last_bounds = engine.layout_bounds(*children.last().unwrap(), scale);
+            (root, last_bounds)
+        };
+
+        let (_, expected_bounds) = build_tree(&mut engine, 1_000);
+        // End the layout frame, then simulate a single hidden `clear()` between frames:
+        // two-frame eviction moves all 1,001 nodes into `free_nodes` while leaving them
+        // allocated in `taffy` + `nodes`, and 64-frame retention holds all capacities.
+        engine.clear();
+        engine.clear();
+        assert_eq!(engine.node_count(), 1_001);
+        assert!(engine.node_capacity() >= 1_000);
+        assert!(engine.aux_allocated_bytes() > 0);
+        assert!(engine.contexts.capacity() > 0);
+        assert_eq!(engine.cache.free_nodes.len(), 1_001);
+
+        // `clear_layout_cache()` drops every node, context, scope, and scratch buffer to 0.
+        engine.clear_layout_cache();
+        assert_eq!(engine.node_count(), 0);
+        assert_eq!(engine.node_capacity(), 0);
+        assert_eq!(engine.aux_allocated_bytes(), 0);
+        assert_eq!(engine.contexts.capacity(), 0);
+        assert_eq!(engine.cache.nodes.capacity(), 0);
+        assert_eq!(engine.cache.free_nodes.capacity(), 0);
+        assert_eq!(engine.cache.scopes.capacity(), 0);
+        assert_eq!(engine.cache.requested_scopes.capacity(), 0);
+        assert_eq!(engine.cache.diverged_scopes.capacity(), 0);
+        assert_eq!(engine.absolute_layouts.capacity(), 0);
+        assert_eq!(engine.layout_bounds_scratch_space.capacity(), 0);
+
+        // Laying out a fresh frame afterwards produces identical bounds.
+        let (_, fresh_bounds) = build_tree(&mut engine, 1_000);
+        assert_eq!(fresh_bounds, expected_bounds);
     }
 }
