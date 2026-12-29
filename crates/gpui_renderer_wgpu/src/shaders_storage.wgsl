@@ -2,8 +2,8 @@
 // with storage buffer support; `shaders_webgl.wgsl` is the WebGL2 counterpart that
 // decodes the same records from a texture instead.
 //
-// All buffers share `@group(1) @binding(0)` because each pipeline binds only the
-// buffer its own entry points read.
+// All primitive pipelines bind the whole instance buffer at offset 0 and index
+// records via `first_instance` (and `path_curve_base` / `path_paint_base`).
 
 @group(1) @binding(0) var<storage, read> b_quads: array<Quad>;
 @group(1) @binding(0) var<storage, read> b_shadows: array<Shadow>;
@@ -28,11 +28,11 @@ fn load_path_tile(instance_id: u32) -> PathTile {
 }
 
 fn load_path_curve(index: u32) -> PathCurve {
-    return b_path_curves[index];
+    return b_path_curves[globals.path_curve_base + index];
 }
 
 fn load_path_paint(index: u32) -> PathPaint {
-    return b_path_paints[index];
+    return b_path_paints[globals.path_paint_base + index];
 }
 
 fn load_underline(instance_id: u32) -> Underline {
