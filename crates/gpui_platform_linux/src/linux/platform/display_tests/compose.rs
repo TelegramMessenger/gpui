@@ -26,6 +26,9 @@ pub(super) enum Edit {
     },
     Commit(Option<Range<usize>>, String),
     Unmark,
+    /// The application got an Escape. This is no edit, but its order among them matters.
+    Escape,
+    EscapeReleased,
 }
 
 #[derive(Clone)]
@@ -134,7 +137,13 @@ impl Render for TextField {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus.clone();
         let client = self.client.clone();
-        div().size_full().track_focus(&self.focus).child(
+        let edits = client.edits.clone();
+        let field = div().on_key_up(move |event, _, cx| {
+            if event.keystroke.key == "escape" && cx.compositor_name() == "Wayland" {
+                let _ = edits.unbounded_send(Edit::EscapeReleased);
+            }
+        });
+        field.size_full().track_focus(&self.focus).child(
             canvas(
                 |_, _, _| (),
                 move |_, _, window, cx| {
@@ -239,6 +248,48 @@ pub(super) async fn check(cx: &mut AsyncApp) {
         assert_eq!(text, "´");
     }
     assert_eq!(edits.next().await, Some(Edit::Commit(None, "é".into())));
+    if cx.update(|cx| cx.compositor_name() == "Wayland") {
+        let (field, mut edits) = field(cx).await;
+        let escapes = field
+            .update(cx, |field, _, _| field.client.edits.clone())
+            .unwrap();
+        let _subscription = cx.update(|cx| {
+            cx.observe_keystrokes(move |event, _, _| {
+                if event.keystroke.key == "escape" {
+                    let _ = escapes.unbounded_send(Edit::Escape);
+                }
+            })
+        });
+        let mark = |text: &str| Edit::Mark {
+            replacement: None,
+            text: text.into(),
+            selection: None,
+        };
+        // Escape takes the accent away and goes no further. The next Escape is the application's.
+        press_keys(field, &["dead_acute", "Escape", "e", "Escape", "x"], cx).await;
+        assert_eq!(
+            edits.by_ref().take(6).collect::<Vec<_>>().await,
+            [
+                mark("´"),
+                mark(""),
+                Edit::Commit(None, "e".into()),
+                Edit::Escape,
+                Edit::EscapeReleased,
+                Edit::Commit(None, "x".into()),
+            ]
+        );
+        field
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+
+        // Without a field there is no accent to take away, so the application gets the Escape.
+        let empty = open_window(cx, point(px(40.), px(40.)), |_| gpui::Empty).await;
+        press_keys(empty, &["dead_acute", "Escape"], cx).await;
+        assert_eq!(edits.next().await, Some(Edit::Escape));
+        empty
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
     assert!(
         handle
             .update(cx, |field, _, _| field.client.marked.borrow().is_none())

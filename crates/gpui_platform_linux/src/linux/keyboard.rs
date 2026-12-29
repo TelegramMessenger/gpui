@@ -14,6 +14,9 @@ pub(crate) enum ImeInput {
     InsertText(String),
     CommitOnPointerPress(String),
     SetMarkedText(String, Option<std::ops::Range<usize>>),
+    /// Empties the marked text, and tells whether there was any.
+    #[cfg(feature = "wayland")]
+    CancelMarkedText(std::rc::Rc<std::cell::Cell<bool>>),
     UnmarkText,
     DeleteText,
     #[cfg(feature = "wayland")]
@@ -37,6 +40,13 @@ impl ImeInput {
                 // Without marked text, it would replace the selection.
                 if !text.is_empty() || handler.marked_text_range().is_some() {
                     handler.replace_and_mark_text_in_range(None, &text, selection);
+                }
+            }
+            #[cfg(feature = "wayland")]
+            Self::CancelMarkedText(cancelled) => {
+                if handler.marked_text_range().is_some() {
+                    handler.replace_and_mark_text_in_range(None, "", None);
+                    cancelled.set(true);
                 }
             }
             Self::UnmarkText => handler.unmark_text(),

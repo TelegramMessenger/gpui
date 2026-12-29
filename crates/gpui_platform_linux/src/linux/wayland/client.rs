@@ -1,5 +1,5 @@
 use std::{
-    cell::{RefCell, RefMut},
+    cell::{Cell, RefCell, RefMut},
     fs::File,
     mem,
     ops::Range,
@@ -516,6 +516,9 @@ pub(crate) struct WaylandClientState {
     data_device: Option<wl_data_device::WlDataDevice>,
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    /// The key whose press cancelled the composition. Its repeats and its release are not for the
+    /// application either.
+    consumed_escape: Option<u32>,
     pre_edit_text: Option<String>,
     /// Where the compose sequence waits for its next key.
     compose_field: Option<ComposeField>,
@@ -1876,6 +1879,7 @@ impl WaylandConnection {
             data_device,
             primary_selection,
             text_input: None,
+            consumed_escape: None,
             pre_edit_text: None,
             compose_field: None,
             pressed_keys: Default::default(),
@@ -3373,6 +3377,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     );
                 }
 
+                if state.consumed_escape == Some(key) {
+                    if key_state != wl_keyboard::KeyState::Repeated {
+                        state.consumed_escape = None;
+                    }
+                    // Another press is a new one: the release went to another window.
+                    if key_state != wl_keyboard::KeyState::Pressed {
+                        return;
+                    }
+                }
+
                 let focused_window = state.keyboard_focused_window.clone();
                 let Some(focused_window) = focused_window else {
                     return;
@@ -3425,6 +3439,24 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                 xkb::Status::Composed => {
                                     state.pre_edit_text.take();
                                     apply_composed_text(&mut keystroke, &compose);
+                                }
+                                xkb::Status::Cancelled
+                                    if keysym == xkb::Keysym::Escape
+                                        && state.pre_edit_text.is_some() =>
+                                {
+                                    compose.reset();
+                                    state.pre_edit_text = None;
+                                    drop(state);
+                                    let cancelled = Rc::new(Cell::new(false));
+                                    focused_window
+                                        .handle_ime(ImeInput::CancelMarkedText(cancelled.clone()));
+                                    state = client.borrow_mut();
+                                    if cancelled.get() {
+                                        state.compose_state = Some(compose);
+                                        state.repeat.current_keycode = None;
+                                        state.consumed_escape = Some(key);
+                                        return;
+                                    }
                                 }
                                 xkb::Status::Cancelled => {
                                     let pre_edit = state.pre_edit_text.take();
