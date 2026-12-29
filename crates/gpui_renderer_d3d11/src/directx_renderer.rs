@@ -3,6 +3,7 @@ mod effect_shaders;
 mod shader_cache;
 
 use std::{
+    mem,
     ops::Range,
     path::PathBuf,
     rc::Rc,
@@ -261,11 +262,15 @@ struct FrameEdges {
     needs_commit: bool,
 }
 
+/// How far inside a frame the strips may repeat it. Placing them takes a commit, which would slow
+/// down every step of a drag if they followed each new size.
+const MOST_INSIDE: u32 = 128;
+
 struct EdgeStrips {
     group: IDCompositionVisual,
     /// The size of the newest frame.
     frame: [u32; 2],
-    /// The strips repeat what lies just inside this size.
+    /// The strips repeat what lies just inside this size, which isn't always that of the frame.
     size: [u32; 2],
     /// Past the right edge, past the bottom edge, and in the corner between them.
     visuals: [IDCompositionVisual; 3],
@@ -1548,12 +1553,12 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    /// Sets whether the last column and row of the frame are repeated past its right and bottom edges,
-    /// so that a window that grows faster than it is drawn doesn't show what lies behind it.
+    /// Sets whether a column and a row of the frame are repeated past its right and bottom edges, so
+    /// that a window that grows faster than it is drawn doesn't show what lies behind it.
     pub fn set_repeats_edges(&mut self, repeats_edges: bool) {
-        self.repeats_edges = repeats_edges;
         // If the window has no frame of its size yet, presenting that updates the edges.
-        if !self.is_blank() {
+        if mem::replace(&mut self.repeats_edges, repeats_edges) != repeats_edges && !self.is_blank()
+        {
             self.update_edges().log_err();
         }
     }
@@ -2106,18 +2111,28 @@ impl FrameEdges {
         Ok(())
     }
 
-    /// Places the strips for a new frame of `size`.
+    /// Places the strips for a new frame of `size`, if they aren't near its edges any more.
     fn follow(&mut self, size: [u32; 2]) -> Result<()> {
         let Some(strips) = &mut self.strips else {
             return Ok(());
         };
-        // The compositor shows the frame before until the GPU has finished the new one. What lies
-        // inside both can be repeated from either.
-        let inside_both = [0, 1].map(|axis| size[axis].min(strips.frame[axis]));
+        let placed = [0, 1].map(|axis| {
+            let kept = strips.size[axis];
+            // The compositor shows the frame before until the GPU has finished the new one. What
+            // lies inside both can be repeated from either.
+            let inside_both = size[axis].min(strips.frame[axis]);
+            if inside_both < kept {
+                inside_both.saturating_sub(MOST_INSIDE / 2).max(1)
+            } else if inside_both - kept > MOST_INSIDE {
+                inside_both
+            } else {
+                kept
+            }
+        });
         strips.frame = size;
-        if strips.size != inside_both {
+        if strips.size != placed {
             self.needs_commit = true;
-            strips.place(inside_both)?;
+            strips.place(placed)?;
         }
         Ok(())
     }
@@ -3141,21 +3156,28 @@ mod tests {
         // SAFETY: visuals without content need no rendering device.
         let device: IDCompositionDevice = unsafe { DCompositionCreateDevice(None)? };
         let mut edges = FrameEdges {
-            strips: Some(EdgeStrips::new(&device, None::<&IUnknown>, [40, 30])?),
+            strips: Some(EdgeStrips::new(&device, None::<&IUnknown>, [400, 300])?),
             needs_commit: false,
         };
-        let frames = [[52, 36], [64, 20], [64, 20], [64, 20], [50, 25]];
-        let placed = [[40, 30], [52, 20], [64, 20], [64, 20], [50, 20]];
-        let committed = [false, true, true, false, true];
-        for ((frame, placed), committed) in frames.into_iter().zip(placed).zip(committed) {
+        let mut expect = |frame, placed, commits| -> Result<()> {
             edges.follow(frame)?;
-            assert_eq!(
-                edges.strips.as_ref().map(|strips| strips.size),
-                Some(placed)
-            );
-            assert_eq!(edges.needs_commit, committed, "{frame:?}");
-            edges.commit(&device)?;
+            let size = edges.strips.as_ref().map(|strips| strips.size);
+            assert_eq!((size, edges.needs_commit), (Some(placed), commits));
+            edges.commit(&device)
+        };
+        // The compositor can still show the frame before.
+        expect([700, 300], [400, 300], false)?;
+        expect([700, 300], [700, 300], true)?;
+        // Growing and shrinking take one commit for many sizes.
+        for width in (712..=828).step_by(12) {
+            expect([width, 300], [700, 300], false)?;
         }
+        expect([840, 300], [700, 300], false)?;
+        expect([852, 290], [840, 226], true)?;
+        for height in (228..290).rev().step_by(2) {
+            expect([852, height], [840, 226], false)?;
+        }
+        expect([852, 40], [840, 1], true)?;
         Ok(())
     }
 

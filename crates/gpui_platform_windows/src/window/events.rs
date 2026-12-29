@@ -162,12 +162,12 @@ impl WindowsWindowInner {
                 }
                 None
             }
-            WM_ENTERSIZEMOVE => {
+            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
+            WM_SIZING => {
                 // Windows shows each new size before a frame of it can be drawn.
                 self.state.renderer.borrow_mut().set_repeats_edges(true);
-                self.handle_size_move_loop(handle)
+                None
             }
-            WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE => {
                 self.state.renderer.borrow_mut().set_repeats_edges(false);
                 self.handle_size_move_loop_exit(handle)

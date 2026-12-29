@@ -3676,23 +3676,30 @@ pub(crate) mod tests {
         }
     }
 
-    /// Makes the window larger, as dragging its bottom right corner does.
+    /// Announces a larger window with `message` and makes it larger. If that is `WM_SIZING`, it's
+    /// what dragging the bottom right corner does.
     #[cfg(feature = "d3d11")]
-    fn grow(hwnd: super::HWND) -> anyhow::Result<()> {
+    fn grow(hwnd: super::HWND, message: u32) -> anyhow::Result<()> {
         use windows::Win32::{
-            Foundation::RECT,
+            Foundation::{LPARAM, RECT, WPARAM},
             UI::WindowsAndMessaging::{
-                GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+                GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+                SetWindowPos, WMSZ_BOTTOMRIGHT,
             },
         };
 
-        // SAFETY: The test owns this live HWND, and the rectangle outlives the call.
+        // SAFETY: The test owns this live HWND, and the rectangle outlives the calls.
         unsafe {
             let mut rect = RECT::default();
             GetWindowRect(hwnd, &mut rect)?;
+            rect.right += 60;
+            rect.bottom += 40;
+            let edge = WPARAM(WMSZ_BOTTOMRIGHT as usize);
+            let place = LPARAM(&raw mut rect as isize);
+            SendMessageW(hwnd, message, Some(edge), Some(place));
             let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
             let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
-            SetWindowPos(hwnd, None, 0, 0, width + 60, height + 40, flags)?;
+            SetWindowPos(hwnd, None, 0, 0, width, height, flags)?;
         }
         Ok(())
     }
@@ -3707,7 +3714,8 @@ pub(crate) mod tests {
             Foundation::COLORREF,
             Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow},
             UI::WindowsAndMessaging::{
-                SW_SHOWNA, SendMessageW, ShowWindow, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+                SW_SHOWNA, SendMessageW, ShowWindow, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVING,
+                WM_SIZING,
             },
         };
 
@@ -3737,12 +3745,19 @@ pub(crate) mod tests {
                     let _ = ShowWindow(hwnd, SW_SHOWNA);
                     draw().ok()?;
                     SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None);
+                    grow(hwnd, WM_MOVING)?;
+                    let shown = edges()?;
+                    ensure!(
+                        !shown.contains(&WHITE),
+                        "moving repeats the edges: {shown:?}"
+                    );
+                    draw().ok()?;
                     for step in 0..3 {
                         ensure!(
                             edges()? == [WHITE; 3],
                             "step {step}: the window was not drawn"
                         );
-                        grow(hwnd)?;
+                        grow(hwnd, WM_SIZING)?;
                         let shown = edges()?;
                         ensure!(shown == [WHITE; 3], "step {step}: the edges show {shown:?}");
                         draw().ok()?;
@@ -3767,7 +3782,7 @@ pub(crate) mod tests {
         };
         use std::{mem::ManuallyDrop, rc::Rc};
         use windows::Win32::UI::WindowsAndMessaging::{
-            SW_SHOWNA, SendMessageW, ShowWindow, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+            SW_SHOWNA, SendMessageW, ShowWindow, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_SIZING,
         };
 
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(4000.), px(4000.))).scale(1.);
@@ -3812,14 +3827,14 @@ pub(crate) mod tests {
 
                 send(WM_ENTERSIZEMOVE);
                 for step in ["opaque and larger", "opaque and larger again"] {
-                    grow(hwnd)?;
+                    grow(hwnd, WM_SIZING)?;
                     ensure!(shown(step)? == opaque, "{step}");
                 }
                 window.set_background_appearance(Transparent);
                 for step in ["see-through", "larger", "larger again"] {
                     let colors = shown(step)?;
                     ensure!(colors == once, "{step}: {colors:?} instead of {once:?}");
-                    grow(hwnd)?;
+                    grow(hwnd, WM_SIZING)?;
                 }
                 send(WM_EXITSIZEMOVE);
                 Ok(())
