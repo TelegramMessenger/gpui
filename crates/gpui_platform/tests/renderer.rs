@@ -1228,6 +1228,63 @@ fn cover_keeps_the_filtered_edges_of_an_enlarged_bitmap() -> Result<()> {
 
 #[cfg(feature = "test-support")]
 #[test]
+fn cropping_a_downscaled_bitmap_keeps_its_pixels_in_place() -> Result<()> {
+    use gpui::{
+        Context, ImageFrame, IntoElement, Render, RenderImage, Styled as _, TestAppContext, Window,
+        canvas,
+    };
+
+    struct Page(Arc<RenderImage>);
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let image = self.0.clone();
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    for (y, radius) in [(0., 0.), (16., 0.), (32., 4.)] {
+                        let whole = Bounds::new(point(px(0.), px(y)), size(px(33.), px(16.)));
+                        let crop = Bounds::new(point(px(8.25), px(y)), size(px(16.5), px(16.)));
+                        let bounds = if y == 0. { whole } else { crop };
+                        window
+                            .paint_image(
+                                bounds,
+                                whole,
+                                Corners::all(px(radius)),
+                                image.clone(),
+                                0,
+                                false,
+                            )
+                            .unwrap();
+                    }
+                },
+            )
+            .size_full()
+        }
+    }
+
+    let pixels = [RED, BLUE, BLUE, RED].map(bgra).concat().repeat(33 * 64);
+    let frame = ImageFrame::from_bgra(132, 64, pixels, std::time::Duration::ZERO)?;
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_platform::current_text_system())
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
+    let window = cx.open_window(size(px(33.), px(48.)), |_, _| {
+        Page(Arc::new(RenderImage::from_frames([frame])))
+    });
+    let page = cx.capture_screenshot(window.into())?;
+    let width = usize::from(page.size().width);
+    let height = usize::from(page.size().height) / 3;
+    for x in width / 3..2 * width / 3 {
+        let expected = rgba_pixel(&page, x, height / 2);
+        assert_pixel(&page, x, height + height / 2, expected);
+        assert_pixel(&page, x, 2 * height + height / 2, expected);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+#[test]
 fn rounded_corners_leave_the_rest_of_a_cropped_image_in_place() -> Result<()> {
     use gpui::{
         App, Context, ImageFrame, IntoElement, Pixels, Render, RenderImage, Styled as _,

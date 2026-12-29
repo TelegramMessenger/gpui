@@ -8058,12 +8058,13 @@ impl Window {
                 ..tile
             }
         } else {
-            let x_offset_ratio =
-                (visible_bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width;
-            let y_offset_ratio =
-                (visible_bounds.origin.y - image_bounds.origin.y) / image_bounds.size.height;
-            let width_ratio = visible_bounds.size.width / image_bounds.size.width;
-            let height_ratio = visible_bounds.size.height / image_bounds.size.height;
+            // Sample the same pixels as the full image, even when snapping moves a crop edge.
+            let pixels = image_bounds_snapped.size;
+            let offset = visible_bounds_snapped.origin - image_bounds_snapped.origin;
+            let x_offset_ratio = offset.x / pixels.width;
+            let y_offset_ratio = offset.y / pixels.height;
+            let width_ratio = visible_bounds_snapped.size.width / pixels.width;
+            let height_ratio = visible_bounds_snapped.size.height / pixels.height;
 
             let tile_origin_x = tile.bounds.origin.x.0;
             let tile_origin_y = tile.bounds.origin.y.0;
@@ -8081,7 +8082,6 @@ impl Window {
             let crops_between_texels = data.svg.is_none()
                 && (is_between_texels(x_offset_ratio, width_ratio, tile_width)
                     || is_between_texels(y_offset_ratio, height_ratio, tile_height));
-            let pixels = image_bounds_snapped.size;
             let enlarged_crop = data.svg.is_none()
                 && ((width_ratio < 1. && pixels.width.0 > tile_width as f32)
                     || (height_ratio < 1. && pixels.height.0 > tile_height as f32));
@@ -8091,16 +8091,10 @@ impl Window {
                 tile
             } else if crops_between_texels || enlarged_crop {
                 // Keep the crop bounds and the neighboring texels needed for filtering.
-                let fraction = |position: Point<ScaledPixels>| {
-                    let offset = position - image_bounds_snapped.origin;
-                    point(
-                        offset.x / image_bounds_snapped.size.width,
-                        offset.y / image_bounds_snapped.size.height,
-                    )
-                };
+                let end = visible_bounds_snapped.bottom_right() - image_bounds_snapped.origin;
                 tile.part(
-                    fraction(visible_bounds_snapped.origin),
-                    fraction(visible_bounds_snapped.bottom_right()),
+                    point(x_offset_ratio, y_offset_ratio),
+                    point(end.x / pixels.width, end.y / pixels.height),
                 )
             } else {
                 let sub_origin_x =
