@@ -1443,15 +1443,24 @@ impl X11WindowState {
             xcb_flush(xcb);
 
             let size = render_extent(xcb.get_geometry(x_window))?;
-            let surface_window = SurfaceWindow::new(xcb, x_window, size, &visual, colormap)?;
+            let surface_window = RefCell::new(None::<SurfaceWindow>);
             let mut renderer = {
-                let raw_window = RawWindow {
-                    connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                        renderer_xcb,
-                    ) as *mut _,
-                    screen_id: x_screen_index,
-                    window_id: surface_window.id,
-                    visual_id: visual.id,
+                let gpu_window = || {
+                    let mut surface_window = surface_window.borrow_mut();
+                    let window_id = if let Some(surface_window) = &*surface_window {
+                        surface_window.id
+                    } else {
+                        let new = SurfaceWindow::new(xcb, x_window, size, &visual, colormap)?;
+                        surface_window.insert(new).id
+                    };
+                    Ok(RawWindow {
+                        connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
+                            renderer_xcb,
+                        ) as *mut _,
+                        screen_id: x_screen_index,
+                        window_id,
+                        visual_id: visual.id,
+                    })
                 };
                 let config = WgpuSurfaceConfig {
                     // Note: this has to be done after the GPU init, or otherwise
@@ -1466,22 +1475,23 @@ impl X11WindowState {
                 };
                 Renderer::new(
                     &renderer_context,
-                    &raw_window,
+                    gpu_window,
                     config,
                     compositor_gpu,
                     || X11CpuSurface::new(xcb, x_window, visual.id),
                 )?
             };
 
-            let surface_window = if renderer.cpu_surface().is_some() {
+            let mut surface_window = surface_window.into_inner();
+            // It would cover what the processor draws after WGPU found no GPU.
+            if renderer.cpu_surface().is_some()
+                && let Some(unused) = surface_window.take()
+            {
                 check_reply(
                     || "X11 DestroyWindow for the surface failed.",
-                    xcb.destroy_window(surface_window.id),
+                    xcb.destroy_window(unused.id),
                 )?;
-                None
-            } else {
-                Some(surface_window)
-            };
+            }
 
             renderer.set_subpixel_layout(is_bgr);
 

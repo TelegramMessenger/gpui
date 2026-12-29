@@ -1,6 +1,6 @@
 //! Only run by linux-window-tests.sh on a private Xvfb display.
 use super::X11Connection;
-use crate::linux::LinuxCommon;
+use crate::linux::{LinuxCommon, renderer::RendererKind};
 use gpui::{
     Bounds, Empty, GraphicalEnvironment, PlatformWindow, Point, WindowBounds, WindowHandle,
     WindowKind, WindowParams, px, size,
@@ -54,6 +54,11 @@ impl Display {
             manager: Rc::new(x11rb::connect(None).unwrap().0),
             _receivers: Box::new((main, power)),
         }
+    }
+
+    fn require(&self, kind: RendererKind) {
+        let mut state = self.client.0.borrow_mut();
+        state.renderer_context.require(kind);
     }
 
     fn open_window(&self, id: u64) -> (Box<dyn PlatformWindow>, Window) {
@@ -220,12 +225,7 @@ fn isolated_display_answers_resize_requests_after_the_frame() {
 #[ignore = "requires a private display"]
 fn isolated_display_keeps_the_surface_while_an_edge_is_dragged() {
     let mut display = Display::connect();
-    display
-        .client
-        .0
-        .borrow_mut()
-        .renderer_context
-        .require_wgpu();
+    display.require(RendererKind::Wgpu);
     let (mut window, id) = display.open_window(1);
     window.map_window().unwrap();
     let resized = Rc::new(Cell::new(false));
@@ -267,4 +267,14 @@ fn isolated_display_keeps_the_surface_while_an_edge_is_dragged() {
         surface_size.get() == (90, 100)
     });
     assert_eq!(surface_size.get(), (90, 100), "too large after the drag");
+}
+
+#[test]
+#[ignore = "requires a private display"]
+fn isolated_display_needs_no_other_window_to_draw_on_the_processor() {
+    let display = Display::connect();
+    display.require(RendererKind::Cpu);
+    let (_window, id) = display.open_window(1);
+    let tree = display.manager.query_tree(id).unwrap().reply().unwrap();
+    assert!(tree.children.is_empty(), "{:?}", tree.children);
 }
