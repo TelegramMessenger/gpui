@@ -1,0 +1,1 @@
+gpui_renderer_d3d11: Batch per-frame constant buffer offsets with VSSetConstantBuffers1, deduplicate redundant per-batch D3D11 state binds, and avoid per-step heap allocations when unbinding effect shader resources.

@@ -890,8 +890,9 @@ impl Effects {
             }
             context.Dispatch(*x, *y, 1);
             context.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
-            let unbound = vec![None; resources.len()];
-            context.CSSetShaderResources(0, Some(&unbound));
+            unbind_shader_resources(resources.len(), |slot, unbound| {
+                context.CSSetShaderResources(slot, Some(unbound));
+            });
         }
         #[cfg(test)]
         {
@@ -1060,9 +1061,10 @@ impl Effects {
                     instances.start,
                 );
             }
-            let unbound = vec![None; resources.len()];
-            context.VSSetShaderResources(0, Some(&unbound));
-            context.PSSetShaderResources(0, Some(&unbound));
+            unbind_shader_resources(resources.len(), |slot, unbound| {
+                context.VSSetShaderResources(slot, Some(unbound));
+                context.PSSetShaderResources(slot, Some(unbound));
+            });
         }
         Ok(())
     }
@@ -1404,6 +1406,19 @@ impl FixedState {
 }
 
 /// Says why a shader is skipped that was compiled, or that failed before.
+fn unbind_shader_resources(
+    count: usize,
+    mut set: impl FnMut(u32, &[Option<ID3D11ShaderResourceView>]),
+) {
+    const UNBOUND: [Option<ID3D11ShaderResourceView>; 16] = [const { None }; 16];
+    let mut slot = 0usize;
+    while slot < count {
+        let chunk = (count - slot).min(UNBOUND.len());
+        set(slot as u32, &UNBOUND[..chunk]);
+        slot += chunk;
+    }
+}
+
 fn cant_run(source: &EffectSource, entry_points: EffectEntryPoints) -> String {
     format!("{}: {entry_points:?} can't run", source.label())
 }
