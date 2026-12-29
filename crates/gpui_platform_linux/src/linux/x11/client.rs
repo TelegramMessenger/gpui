@@ -2685,7 +2685,7 @@ impl X11Client {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
                 // Scrolling arrives as a motion as well, on axes of its own.
-                if event.valuator_mask[0] & 3 != 0 {
+                if event.valuator_mask.first().is_some_and(|axes| axes & 3 != 0) {
                     state.restore_cursor_after_hide();
                 }
                 if window.is_blocked() {
@@ -2711,19 +2711,19 @@ impl X11Client {
                         state.xcb_connection.flush().log_err();
                     };
                 }
-                let pressed_button = pressed_button_from_mask(event.button_mask[0]);
+                let pressed_button = pressed_button_from_mask(event.button_mask.first().copied().unwrap_or(0));
                 let position =
                     xinput_event_position(event.event_x, event.event_y, state.scale_factor);
                 state.pointer = PointerState {
                     position,
                     root: (event.root_x, event.root_y),
-                    buttons: event.button_mask[0],
+                    buttons: event.button_mask.first().copied().unwrap_or(0),
                 };
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
 
-                if event.valuator_mask[0] & 3 != 0 {
+                if event.valuator_mask.first().is_some_and(|axes| axes & 3 != 0) {
                     window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
                         position,
                         pressed_button,
@@ -2760,7 +2760,7 @@ impl X11Client {
                     state.pointer = PointerState {
                         position,
                         root: (event.root_x, event.root_y),
-                        buttons: event.buttons[0],
+                        buttons: event.buttons.first().copied().unwrap_or(0),
                     };
                     state.pointer_grabbed.take()
                 };
@@ -2798,7 +2798,7 @@ impl X11Client {
                 }
                 window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
                     position,
-                    pressed_button: pressed_button_from_mask(event.buttons[0]),
+                    pressed_button: pressed_button_from_mask(event.buttons.first().copied().unwrap_or(0)),
                     modifiers,
                 }));
             }
@@ -3063,7 +3063,7 @@ impl X11Client {
             state.listen_for_releases_of(None);
             (None, state.click.clicks.cancel(modifiers))
         } else {
-            (pressed_button_from_mask(event.buttons[0]), SmallVec::new())
+            (pressed_button_from_mask(event.buttons.first().copied().unwrap_or(0)), SmallVec::new())
         };
         drop(state);
 
