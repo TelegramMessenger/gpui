@@ -50,7 +50,11 @@ impl From<SharedString> for ImageSource {
 impl ImageSource {
     fn from_string(s: impl AsRef<str> + Into<SharedString>) -> Self {
         let text = s.as_ref();
-        if text.contains(':') && url::Url::parse(text).is_ok() {
+        let is_windows_drive_path = matches!(
+            text.as_bytes(),
+            [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()
+        );
+        if !is_windows_drive_path && text.contains(':') && url::Url::parse(text).is_ok() {
             Self::from(SharedUri::from(s))
         } else {
             Self::Resource(Resource::Embedded(s.into()))
@@ -260,4 +264,21 @@ mod tests {
             assert!(std::ptr::eq(actual, name.as_str()));
         }
     }
+
+    #[test]
+    fn windows_drive_paths_stay_embedded_resources() {
+        assert!(matches!(
+            ImageSource::from(r"C:\images\foo.png"),
+            ImageSource::Resource(Resource::Embedded(_))
+        ));
+        assert!(matches!(
+            ImageSource::from("C:/images/foo.png"),
+            ImageSource::Resource(Resource::Embedded(_))
+        ));
+        assert!(matches!(
+            ImageSource::from("https://example.com/foo.png"),
+            ImageSource::Resource(Resource::Uri(_))
+        ));
+    }
+
 }
