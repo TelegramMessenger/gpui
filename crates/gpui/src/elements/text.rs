@@ -1965,7 +1965,7 @@ impl Element for InteractiveText {
             index.is_some_and(|index| link_ranges.iter().any(|range| range.contains(&index)))
         };
         let painted_on_link = !self.clickable_ranges.is_empty()
-            && is_link(text_layout.index_for_position(window.mouse_position()).ok());
+            && is_link(text_layout.source_index_for_position(window.mouse_position()));
         window.with_element_state_mut::<InteractiveTextState, _>(
             global_id.unwrap(),
             |interactive_state, window| {
