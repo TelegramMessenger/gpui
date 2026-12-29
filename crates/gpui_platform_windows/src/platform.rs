@@ -1289,6 +1289,27 @@ impl Platform for WindowsPlatform {
     }
 }
 
+fn peek_message(msg: &mut MSG, first: u32, last: u32, flags: PEEK_MESSAGE_REMOVE_TYPE) -> bool {
+    // SAFETY: PeekMessageW writes a message from this UI thread's queue.
+    unsafe { PeekMessageW(msg, None, first, last, flags) }.as_bool()
+}
+
+fn pump_messages(budget: Duration) -> impl FnMut(&mut MSG, PEEK_MESSAGE_REMOVE_TYPE) -> bool {
+    let mut started: Option<Instant> = None;
+    move |msg, kind| {
+        if kind != PM_QS_INPUT {
+            return peek_message(msg, 0, 0, PM_REMOVE | kind);
+        }
+        if started.is_some_and(|start| start.elapsed() >= budget) {
+            return false;
+        }
+        started.get_or_insert_with(Instant::now);
+        let posted = PM_REMOVE | PM_QS_POSTMESSAGE;
+        peek_message(msg, WM_KEYFIRST, WM_IME_KEYLAST, posted)
+            || peek_message(msg, 0, 0, PM_REMOVE | PM_QS_INPUT)
+    }
+}
+
 impl WindowsPlatformInner {
     pub(crate) fn window_appearance(&self) -> WindowAppearance {
         self.appearance_override
@@ -1672,10 +1693,7 @@ impl WindowsPlatformInner {
 
     fn pump_paint_and_input(&self) -> bool {
         let mut msg = MSG::default();
-        // SAFETY: PeekMessageW writes a message from this UI thread's queue.
-        let peek = |msg: &mut MSG, kind| unsafe {
-            PeekMessageW(msg, None, 0, 0, PM_REMOVE | kind).as_bool()
-        };
+        let mut peek = pump_messages(Duration::from_millis(10));
         // Posted wakes take priority over paint messages. Give one paint a turn
         // before draining input and returning to the main loop.
         if peek(&mut msg, PM_QS_PAINT) {
@@ -2422,6 +2440,76 @@ mod tests {
         assert!(format!("{error:#}").contains("can only be shown in this process's session"));
         accept.context("choosing headless mode after the fallback")?;
         chosen.context("opening a window in the chosen headless mode")
+    }
+
+    #[test]
+    fn typed_characters_come_before_the_next_input() -> anyhow::Result<()> {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                MSG, PM_QS_INPUT, PM_REMOVE, PostMessageW, PostQuitMessage, WM_APP, WM_CHAR,
+                WM_DEADCHAR, WM_IME_COMPOSITION, WM_QUIT,
+            },
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let typed = [WM_CHAR, WM_DEADCHAR, WM_IME_COMPOSITION];
+        let mut msg = MSG::default();
+        for message in [WM_APP].into_iter().chain(typed) {
+            // SAFETY: The messages go to this thread's live platform window.
+            unsafe { PostMessageW(Some(platform.handle), message, WPARAM(0), LPARAM(0)) }?;
+        }
+        let mut peek = super::pump_messages(std::time::Duration::MAX);
+        for message in typed {
+            assert!(peek(&mut msg, PM_QS_INPUT));
+            assert_eq!(msg.message, message);
+        }
+        assert!(!peek(&mut msg, PM_QS_INPUT));
+
+        let mut take = |first, last| {
+            super::peek_message(&mut msg, first, last, PM_REMOVE)
+                .then_some((msg.message, msg.wParam.0))
+        };
+        // SAFETY: This only sets the quit flag of this test thread, which is read below.
+        unsafe { PostQuitMessage(7) };
+        platform.inner.pump_paint_and_input();
+        assert_eq!(take(WM_APP, WM_APP), Some((WM_APP, 0)));
+        let quit = std::iter::from_fn(|| take(0, 0)).find(|(message, _)| *message == WM_QUIT);
+        assert_eq!(quit, Some((WM_QUIT, 7)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_run_of_characters_does_not_hold_the_pump() -> anyhow::Result<()> {
+        use std::time::Duration;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{MSG, PM_QS_INPUT, PM_REMOVE, PostMessageW, WM_CHAR},
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let post = || {
+            // SAFETY: The message goes to this thread's live platform window.
+            unsafe { PostMessageW(Some(platform.handle), WM_CHAR, WPARAM(0), LPARAM(0)) }
+        };
+        let mut msg = MSG::default();
+        let take = |msg: &mut MSG| {
+            super::peek_message(msg, WM_CHAR, WM_CHAR, PM_REMOVE).then_some(msg.message)
+        };
+        post()?;
+        platform.inner.pump_paint_and_input();
+        assert_eq!(take(&mut msg), None);
+        for (budget, expected) in [(Duration::ZERO, 2), (Duration::MAX, 0)] {
+            for _ in 0..3 {
+                post()?;
+            }
+            let mut peek = super::pump_messages(budget);
+            while peek(&mut msg, PM_QS_INPUT) {
+                platform.inner.dispatch_message(&msg);
+            }
+            assert_eq!(std::iter::from_fn(|| take(&mut msg)).count(), expected);
+        }
+        Ok(())
     }
 
     #[test]
