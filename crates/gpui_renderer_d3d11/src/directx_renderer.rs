@@ -76,7 +76,7 @@ use windows::{
             },
         },
     },
-    core::{HSTRING, Interface},
+    core::{HSTRING, IUnknown, Interface, Param},
 };
 use windows_numerics::Matrix3x2;
 
@@ -138,7 +138,7 @@ pub struct D3D11Renderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
-    /// Whether [`FrameEdges`] cover what the window has gained since its last frame.
+    /// Whether [`FrameEdges`] covers what the window has gained since its last frame.
     repeats_edges: bool,
     /// Whether nothing behind the window shows through its last frame.
     is_opaque: bool,
@@ -245,18 +245,28 @@ struct DirectComposition {
     comp_target: IDCompositionTarget,
     comp_root: IDCompositionVisual,
     comp_visual: IDCompositionVisual,
-    /// Below the frame, the newest last and on top. The compositor shows the frame before until the
-    /// GPU has finished the newest one, so the edges of both are kept.
-    edges: Vec<FrameEdges>,
+    edges: FrameEdges,
 }
 
-/// Visuals that repeat the last column and row of a frame past its right and bottom edges.
+/// Repeats a column and a row of the frame past its right and bottom edges.
 ///
 /// The compositor shows a window's new size before the app has presented a frame of it. Without
-/// these, the part that the window has gained would show what lies behind the window.
+/// this, the part that the window has gained would show what lies behind the window.
+#[derive(Default)]
 struct FrameEdges {
-    size: [u32; 2],
+    /// A child of the composition's root, below the frame. It's here for as long as it can be in the
+    /// tree, so an error can't leave behind visuals that nothing removes.
+    strips: Option<EdgeStrips>,
+    /// Whether the compositor doesn't know the latest change yet.
+    needs_commit: bool,
+}
+
+struct EdgeStrips {
     group: IDCompositionVisual,
+    /// The size of the newest frame.
+    frame: [u32; 2],
+    /// The strips repeat what lies just inside this size.
+    size: [u32; 2],
     /// Past the right edge, past the bottom edge, and in the corner between them.
     visuals: [IDCompositionVisual; 3],
 }
@@ -2022,8 +2032,7 @@ impl DirectComposition {
         self.remove_edges()?;
         // SAFETY: Both COM objects are live. Null content detaches the swap chain.
         unsafe {
-            self.comp_visual
-                .SetContent(None::<&windows::core::IUnknown>)?;
+            self.comp_visual.SetContent(None::<&IUnknown>)?;
             self.comp_device.Commit()?;
         }
         Ok(())
@@ -2042,7 +2051,7 @@ impl DirectComposition {
             comp_target,
             comp_root,
             comp_visual,
-            edges: Vec::new(),
+            edges: FrameEdges::default(),
         })
     }
 
@@ -2055,47 +2064,80 @@ impl DirectComposition {
         Ok(())
     }
 
-    /// Repeats the edges of the frame of `size` that `swap_chain` has presented.
+    /// Covers what the window gains past the frame of `size` that `swap_chain` has presented.
     fn repeat_edges(&mut self, swap_chain: &IDXGISwapChain1, size: [u32; 2]) -> Result<()> {
-        if self.edges.last().is_some_and(|edges| edges.size == size) {
-            return Ok(());
+        if self.edges.strips.is_none() {
+            let strips = EdgeStrips::new(&self.comp_device, swap_chain, size)?;
+            self.edges
+                .attach(strips, &self.comp_root, &self.comp_visual)?;
         }
-        let mut edges = if self.edges.len() < 2 {
-            FrameEdges::new(&self.comp_device, swap_chain)?
-        } else {
-            let oldest = self.edges.remove(0);
-            // SAFETY: the group is a child of the root.
-            unsafe { self.comp_root.RemoveVisual(&oldest.group)? };
-            oldest
-        };
-        edges.place(size)?;
-        // SAFETY: the visuals belong to this device, and the frame is a child of the root.
-        unsafe {
-            self.comp_root
-                .AddVisual(&edges.group, false, &self.comp_visual)?;
-            self.comp_device.Commit()?;
-        }
-        self.edges.push(edges);
-        Ok(())
+        self.edges.follow(size)?;
+        self.edges.commit(&self.comp_device)
     }
 
     fn remove_edges(&mut self) -> Result<()> {
-        if self.edges.is_empty() {
-            return Ok(());
+        self.edges.detach(&self.comp_root)?;
+        self.edges.commit(&self.comp_device)
+    }
+}
+
+impl FrameEdges {
+    /// Puts `strips` into `root`, below `frame`.
+    fn attach(
+        &mut self,
+        strips: EdgeStrips,
+        root: &IDCompositionVisual,
+        frame: &IDCompositionVisual,
+    ) -> Result<()> {
+        // SAFETY: all visuals belong to one device, and `frame` is a child of `root`.
+        unsafe { root.AddVisual(&strips.group, false, frame)? };
+        self.strips = Some(strips);
+        self.needs_commit = true;
+        Ok(())
+    }
+
+    fn detach(&mut self, root: &IDCompositionVisual) -> Result<()> {
+        if let Some(strips) = &self.strips {
+            // SAFETY: the group is a child of `root`.
+            unsafe { root.RemoveVisual(&strips.group)? };
+            self.strips = None;
+            self.needs_commit = true;
         }
-        // SAFETY: the groups are children of the root.
-        unsafe {
-            for edges in self.edges.drain(..) {
-                self.comp_root.RemoveVisual(&edges.group)?;
-            }
-            self.comp_device.Commit()?;
+        Ok(())
+    }
+
+    /// Places the strips for a new frame of `size`.
+    fn follow(&mut self, size: [u32; 2]) -> Result<()> {
+        let Some(strips) = &mut self.strips else {
+            return Ok(());
+        };
+        // The compositor shows the frame before until the GPU has finished the new one. What lies
+        // inside both can be repeated from either.
+        let inside_both = [0, 1].map(|axis| size[axis].min(strips.frame[axis]));
+        strips.frame = size;
+        if strips.size != inside_both {
+            self.needs_commit = true;
+            strips.place(inside_both)?;
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, device: &IDCompositionDevice) -> Result<()> {
+        if self.needs_commit {
+            // SAFETY: the device is live.
+            unsafe { device.Commit()? };
+            self.needs_commit = false;
         }
         Ok(())
     }
 }
 
-impl FrameEdges {
-    fn new(device: &IDCompositionDevice, swap_chain: &IDXGISwapChain1) -> Result<Self> {
+impl EdgeStrips {
+    fn new(
+        device: &IDCompositionDevice,
+        content: impl Param<IUnknown> + Copy,
+        size: [u32; 2],
+    ) -> Result<Self> {
         // SAFETY: all visuals belong to `device`.
         unsafe {
             let group = device.CreateVisual()?;
@@ -2105,23 +2147,25 @@ impl FrameEdges {
                 device.CreateVisual()?,
             ];
             for visual in &visuals {
-                visual.SetContent(swap_chain)?;
+                visual.SetContent(content)?;
                 visual.SetBitmapInterpolationMode(
                     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
                 )?;
                 visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
                 group.AddVisual(visual, false, None::<&IDCompositionVisual>)?;
             }
-            Ok(Self {
-                size: [0; 2],
+            let mut strips = Self {
                 group,
+                frame: size,
+                size,
                 visuals,
-            })
+            };
+            strips.place(size)?;
+            Ok(strips)
         }
     }
 
     fn place(&mut self, size: [u32; 2]) -> Result<()> {
-        self.size = size;
         let [width, height] = size.map(|length| length as f32);
         let repeats = [(true, false), (false, true), (true, true)];
         for (visual, (repeats_x, repeats_y)) in self.visuals.iter().zip(repeats) {
@@ -2146,6 +2190,7 @@ impl FrameEdges {
                 visual.SetTransform2(&transform)?;
             }
         }
+        self.size = size;
         Ok(())
     }
 }
@@ -3018,7 +3063,7 @@ mod tests {
         SHRINK_FRAMES, ScaledPixels,
     };
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
-    use windows::core::{GUID, IUnknown, Interface};
+    use windows::core::GUID;
 
     const TEST_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
@@ -3060,6 +3105,57 @@ mod tests {
         assert!(!session.invalidate_devices.load(Ordering::Acquire));
         renderer.render(&scene, TEST_CLEAR_COLOR)?;
         assert_eq!((renderer.width, renderer.height), (4, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn edges_that_were_never_committed_are_still_detached() -> Result<()> {
+        // SAFETY: visuals without content need no rendering device, and all belong to `device`.
+        unsafe {
+            let device: IDCompositionDevice = DCompositionCreateDevice(None)?;
+            let (root, frame, other) = (
+                device.CreateVisual()?,
+                device.CreateVisual()?,
+                device.CreateVisual()?,
+            );
+            root.AddVisual(&frame, false, None::<&IDCompositionVisual>)?;
+            let mut edges = FrameEdges::default();
+            let strips = EdgeStrips::new(&device, None::<&IUnknown>, [4, 4])?;
+            let group = strips.group.clone();
+            edges.attach(strips, &root, &frame)?;
+            // A visual can only be added where it has no parent yet.
+            let add = || other.AddVisual(&group, false, None::<&IDCompositionVisual>);
+            assert!(add().is_err() && edges.needs_commit);
+            // As after a failed commit, which `needs_commit` repeats.
+            edges.detach(&root)?;
+            assert!(edges.strips.is_none() && edges.needs_commit);
+            add()?;
+            edges.commit(&device)?;
+            assert!(!edges.needs_commit);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn edges_repeat_what_both_frames_show() -> Result<()> {
+        // SAFETY: visuals without content need no rendering device.
+        let device: IDCompositionDevice = unsafe { DCompositionCreateDevice(None)? };
+        let mut edges = FrameEdges {
+            strips: Some(EdgeStrips::new(&device, None::<&IUnknown>, [40, 30])?),
+            needs_commit: false,
+        };
+        let frames = [[52, 36], [64, 20], [64, 20], [64, 20], [50, 25]];
+        let placed = [[40, 30], [52, 20], [64, 20], [64, 20], [50, 20]];
+        let committed = [false, true, true, false, true];
+        for ((frame, placed), committed) in frames.into_iter().zip(placed).zip(committed) {
+            edges.follow(frame)?;
+            assert_eq!(
+                edges.strips.as_ref().map(|strips| strips.size),
+                Some(placed)
+            );
+            assert_eq!(edges.needs_commit, committed, "{frame:?}");
+            edges.commit(&device)?;
+        }
         Ok(())
     }
 
