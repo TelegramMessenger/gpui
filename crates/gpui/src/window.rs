@@ -1410,6 +1410,10 @@ impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
         self.slots.iter().filter_map(|slot| slot.value.as_ref())
     }
 
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.slots.iter_mut().filter_map(|slot| slot.value.as_mut())
+    }
+
     #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (K, &V)> {
         self.slots.iter().enumerate().filter_map(|(index, slot)| {
@@ -1940,6 +1944,8 @@ struct WindowGlyphCache {
     added_tile_bytes: usize,
     /// How many bytes may be added before unused tiles are evicted again.
     max_added_tile_bytes: usize,
+    /// Whether this window may have glyph or SVG tiles resident in `sprite_atlas`.
+    has_atlas_sprites: bool,
     /// Goes up when glyphs that were painted before can't be copied: their tiles may be gone, or
     /// they would look different now.
     generation: u32,
@@ -1956,18 +1962,25 @@ impl WindowGlyphCache {
             font_margins: FxHashMap::default(),
             added_tile_bytes: 0,
             max_added_tile_bytes: image_atlas::MIN_SPRITE_EVICTION_BYTES,
+            has_atlas_sprites: false,
             generation: 0,
             hides_glyphs: false,
         }
     }
 
-    fn clear(&mut self) {
+    pub(super) fn has_evictable_sprites(&self) -> bool {
+        self.has_atlas_sprites || self.added_tile_bytes > 0 || !self.entries.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.entries = FxHashMap::default();
         self.hot_entries = None;
         self.hot_generation = 1;
         self.font_margins = FxHashMap::default();
         self.added_tile_bytes = 0;
+        self.max_added_tile_bytes = image_atlas::MIN_SPRITE_EVICTION_BYTES;
+        self.has_atlas_sprites = false;
     }
 
     #[cold]
@@ -2213,6 +2226,7 @@ impl WindowGlyphCache {
             })?
             .context("missing atlas tile for glyph")?;
         entry.tile = Some(tile);
+        self.has_atlas_sprites = true;
         if params.scale_factor > 0.0
             && params.scale_factor.is_finite()
             && params.font_size.0.is_finite()
@@ -2272,7 +2286,8 @@ pub struct Window {
     is_minimizable: bool,
     sprite_atlas: Rc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
-    idle_image_eviction: Option<crate::Task<()>>,
+    idle_atlas_eviction: Option<crate::Task<()>>,
+    hidden_release: crate::BufferRelease,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
@@ -2369,6 +2384,7 @@ pub struct Window {
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    frame_released: Rc<Cell<bool>>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -2938,6 +2954,7 @@ impl Window {
         profiler::journal::record_window_visibility(handle.window_id(), visibility);
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
+        let frame_released = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::new(
@@ -3063,6 +3080,7 @@ impl Window {
             let invalidator = invalidator.clone();
             let active = active.clone();
             let needs_present = needs_present.clone();
+            let frame_released = frame_released.clone();
             let scene_animation_interval = scene_animation_interval.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
@@ -3234,11 +3252,13 @@ impl Window {
                         .log_err();
                 }
 
-                let should_draw = invalidator.is_dirty() || force_render;
                 let should_present = request_frame_options.require_presentation
                     || needs_present.get()
                     || scene_animation_interval.get().is_some()
                     || high_rate_input;
+                let should_draw = invalidator.is_dirty()
+                    || force_render
+                    || (should_present && frame_released.get());
                 let mut draw_outcome = None;
                 if should_draw {
                     measure("frame duration", || {
@@ -3603,7 +3623,8 @@ impl Window {
             is_minimizable,
             sprite_atlas,
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
-            idle_image_eviction: None,
+            idle_atlas_eviction: None,
+            hidden_release: crate::BufferRelease::default(),
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
@@ -3671,6 +3692,7 @@ impl Window {
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
             needs_present,
+            frame_released,
             scene_animation_interval,
             input_rate_tracker,
             hover_readers: hover_readers::HoverReaders::default(),
@@ -3772,6 +3794,17 @@ impl Window {
         let visibility = self.platform_window.visibility();
         if self.visibility != visibility {
             self.visibility = visibility;
+            match visibility {
+                WindowVisibility::Visible => {
+                    self.update_hidden_release(cx);
+                    if self.frame_released.get() {
+                        self.refresh();
+                    }
+                }
+                WindowVisibility::Hidden => {
+                    self.update_hidden_release(cx);
+                }
+            }
             #[cfg(feature = "profiler")]
             profiler::journal::record_window_visibility(self.handle.window_id(), visibility);
             self.visibility_observers
@@ -5427,6 +5460,7 @@ impl Window {
         // Set up the per-App arena for element allocation during this draw.
         // This ensures that multiple test Apps have isolated arenas.
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
+        self.frame_released.set(false);
 
         self.sprite_atlas.trim_tile_index();
         if self.platform_window.prepare_frame() {
@@ -5625,12 +5659,17 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::Focus);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
-        self.schedule_idle_image_eviction(cx);
-        self.image_atlas_cache.finish_frame(
-            self.sprite_atlas.as_ref(),
-            &self.rendered_frame.painted_images,
-        );
-        self.evict_unused_sprites();
+        self.schedule_idle_atlas_eviction(cx);
+        self.finish_image_atlas_frame(cx);
+        self.evict_unused_sprites(image_atlas::SpriteEvictionMode::OnBudgetExceeded, cx);
+        match self.visibility {
+            WindowVisibility::Visible => {}
+            WindowVisibility::Hidden => {
+                if !self.hidden_release.is_hidden() {
+                    self.update_hidden_release(cx);
+                }
+            }
+        }
         debug_assert!(self.rendered_entity_stack.is_empty());
         // Focus listeners may notify views that this frame drew for the first time.
         cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
@@ -7942,6 +7981,7 @@ impl Window {
         else {
             return Ok(());
         };
+        self.glyph_cache.has_atlas_sprites = true;
         let intrinsic = match entry.svg_size {
             Some(size) => size,
             None => {

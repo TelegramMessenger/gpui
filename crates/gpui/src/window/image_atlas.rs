@@ -1,7 +1,8 @@
-use super::frame_records::FrameRecords;
+use super::frame_records::{FrameRecords, FreedRecords};
 use crate::{
-    AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, DevicePixels, ImageId, ParsedSvg,
-    PlatformAtlas, RenderImage, RenderImageParams, Size, TileId, Window,
+    App, AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, BufferRelease, DevicePixels,
+    ImageId, ParsedSvg, PlatformAtlas, RenderImage, RenderImageParams, Scene, Size, TileId, Window,
+    WindowVisibility,
     buffer_retention::{BufferRetention, min_capacity_for, shrink_map},
 };
 use anyhow::Result;
@@ -12,6 +13,7 @@ use gpui_util::{
 use std::{
     borrow::Cow,
     collections::hash_map::Entry,
+    rc::Rc,
     sync::{Arc, Weak},
 };
 
@@ -19,6 +21,41 @@ pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 
 /// Unused glyphs and SVGs stay in the atlas until at least this many bytes are added.
 pub(super) const MIN_SPRITE_EVICTION_BYTES: usize = 2 * 1024 * 1024;
+
+/// Controls how aggressively [`Window::evict_unused_sprites`] reclaims glyph and SVG tiles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpriteEvictionMode {
+    /// Only evict once newly added glyph and SVG bytes exceed the active-frame threshold.
+    OnBudgetExceeded,
+    /// Evict every glyph and SVG not painted in the current visible frame after an idle interval.
+    Idle,
+    /// Evict every glyph and SVG owned by this hidden window after its frame outputs are released.
+    Hidden,
+}
+
+/// Collects the image parameters still painted by any other open window sharing `sprite_atlas`.
+fn shared_atlas_painted_image_params(
+    sprite_atlas: &Rc<dyn PlatformAtlas>,
+    cx: &App,
+) -> FxHashSet<RenderImageParams> {
+    let mut protected = FxHashSet::default();
+    for other in cx.windows.values().flatten() {
+        if !Rc::ptr_eq(&other.sprite_atlas, sprite_atlas) {
+            continue;
+        }
+        for key in other
+            .rendered_frame
+            .painted_images
+            .iter()
+            .chain(other.rendered_frame.records.painted_image_keys())
+        {
+            if let Some(tile) = other.image_atlas_cache.resident_tiles.get(key) {
+                protected.insert(tile.params);
+            }
+        }
+    }
+    protected
+}
 
 /// A few short-circuiting searches cost less than marking every paint in a frame.
 const SMALL_DROP_LIMIT: usize = 8;
@@ -402,8 +439,9 @@ impl WindowImageAtlasCache {
             }
         }
         if data.svg.is_some() {
+            let empty_protected = FxHashSet::default();
             let mut newly_requested = 0;
-            self.retain_tiles(sprite_atlas, |key, tile, _| {
+            self.retain_tiles(sprite_atlas, &empty_protected, |key, tile, _| {
                 if !matches!(key, ImageTileKey::Svg(key) if key.image_id == data.id) {
                     return true;
                 }
@@ -418,10 +456,20 @@ impl WindowImageAtlasCache {
         }
     }
 
-    pub(super) fn finish_frame(
+    #[cfg(test)]
+    fn finish_frame(
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
         rendered_painted: &[ImageTileKey],
+    ) {
+        self.finish_frame_with_protected(sprite_atlas, rendered_painted, &FxHashSet::default());
+    }
+
+    pub(super) fn finish_frame_with_protected(
+        &mut self,
+        sprite_atlas: &dyn PlatformAtlas,
+        rendered_painted: &[ImageTileKey],
+        protected_images: &FxHashSet<RenderImageParams>,
     ) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let used = self.resident_tiles.len();
@@ -468,7 +516,7 @@ impl WindowImageAtlasCache {
         }
 
         let mut texture_groups = FxHashMap::<ImageAllocation, InactiveTextureGroup>::default();
-        self.retain_tiles(sprite_atlas, |key, tile, owners| {
+        self.retain_tiles(sprite_atlas, protected_images, |key, tile, owners| {
             let active = tile.last_used_frame == current_frame;
             if !active
                 && (tile.drop_requested
@@ -530,10 +578,29 @@ impl WindowImageAtlasCache {
             }
         }
         for key in evictions.into_iter().flat_map(|(_, _, keys)| keys) {
-            if let Some(tile) = self.remove_tile(key) {
+            if let Some(tile) = self.remove_tile(key)
+                && !protected_images.contains(&tile.params)
+            {
                 sprite_atlas.remove(&AtlasKey::from(tile.params));
             }
         }
+    }
+
+    fn clear_all(
+        &mut self,
+        sprite_atlas: &dyn PlatformAtlas,
+        protected_images: &FxHashSet<RenderImageParams>,
+    ) {
+        self.svg_requests = FxHashMap::default();
+        for (_, tile) in self.resident_tiles.drain() {
+            if !protected_images.contains(&tile.params) {
+                sprite_atlas.remove(&AtlasKey::from(tile.params));
+            }
+        }
+        self.resident_tiles = FxHashMap::default();
+        self.totals = ResidentTotals::default();
+        self.tile_retention = BufferRetention::default();
+        self.owners = ImageOwners::default();
     }
 
     fn reap_dropped_images(
@@ -546,8 +613,9 @@ impl WindowImageAtlasCache {
         if dropped == 0 {
             return;
         }
+        let empty_protected = FxHashSet::default();
         if dropped <= SMALL_DROP_LIMIT {
-            self.retain_tiles(sprite_atlas, |key, _, owners| {
+            self.retain_tiles(sprite_atlas, &empty_protected, |key, _, owners| {
                 !owners.is_dropped(*key)
                     || rendered_painted.contains(key)
                     || records.contains_painted_image(*key)
@@ -561,7 +629,7 @@ impl WindowImageAtlasCache {
                 tile.pinned_for_reap = true;
             }
         }
-        self.retain_tiles(sprite_atlas, |key, tile, owners| {
+        self.retain_tiles(sprite_atlas, &empty_protected, |key, tile, owners| {
             std::mem::take(&mut tile.pinned_for_reap) || !owners.is_dropped(*key)
         });
     }
@@ -576,6 +644,7 @@ impl WindowImageAtlasCache {
     fn retain_tiles(
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
+        protected_images: &FxHashSet<RenderImageParams>,
         mut keep: impl FnMut(&ImageTileKey, &mut ResidentImageTile, &ImageOwners) -> bool,
     ) {
         self.resident_tiles.retain(|key, tile| {
@@ -584,7 +653,9 @@ impl WindowImageAtlasCache {
             }
             self.totals.remove(tile);
             self.owners.remove_tile(*key);
-            sprite_atlas.remove(&AtlasKey::from(tile.params));
+            if !protected_images.contains(&tile.params) {
+                sprite_atlas.remove(&AtlasKey::from(tile.params));
+            }
             false
         });
     }
@@ -867,15 +938,19 @@ impl Window {
         Some((ImageTileKey::Svg(key), params, tile))
     }
 
-    /// Evicts glyphs and SVGs that the current frame doesn't show, once enough were added since
-    /// the last time. Text and icons that change size add new tiles for every size.
-    pub(super) fn evict_unused_sprites(&mut self) {
-        if self.glyph_cache.added_tile_bytes <= self.glyph_cache.max_added_tile_bytes {
-            return;
-        }
+    pub(super) fn finish_image_atlas_frame(&mut self, cx: &App) {
+        let protected_images = shared_atlas_painted_image_params(&self.sprite_atlas, cx);
+        self.image_atlas_cache.finish_frame_with_protected(
+            self.sprite_atlas.as_ref(),
+            &self.rendered_frame.painted_images,
+            &protected_images,
+        );
+    }
+
+    fn collect_painted_tiles(&self, painted: &mut FxHashSet<(AtlasTextureId, TileId)>) {
         // Views that are reused in later frames keep the tiles they were painted with,
         // and uncached root views stream sprites directly into the scene without a record.
-        let mut painted = self.rendered_frame.records.painted_tiles();
+        self.rendered_frame.records.collect_painted_tiles(painted);
         painted.extend(
             self.rendered_frame
                 .scene
@@ -897,53 +972,152 @@ impl Window {
                 .iter()
                 .map(|sprite| (sprite.tile.texture_id, sprite.tile.tile_id)),
         );
-        let is_painted = |tile: AtlasTile| painted.contains(&(tile.texture_id, tile.tile_id));
+    }
+
+    /// Evicts glyphs and SVGs that the current frame doesn't show. Active frames only run once
+    /// enough bytes were added; idle and hidden passes reclaim everything not painted by this
+    /// window (or any other window sharing the same atlas).
+    pub(super) fn evict_unused_sprites(&mut self, mode: SpriteEvictionMode, cx: &mut App) {
+        match mode {
+            SpriteEvictionMode::OnBudgetExceeded => {
+                if self.glyph_cache.added_tile_bytes <= self.glyph_cache.max_added_tile_bytes {
+                    return;
+                }
+            }
+            SpriteEvictionMode::Idle => {
+                if !self.glyph_cache.has_evictable_sprites() {
+                    return;
+                }
+            }
+            SpriteEvictionMode::Hidden => {}
+        }
+
+        let mut own_painted = FxHashSet::default();
+        match mode {
+            SpriteEvictionMode::OnBudgetExceeded | SpriteEvictionMode::Idle => {
+                self.collect_painted_tiles(&mut own_painted);
+            }
+            SpriteEvictionMode::Hidden => {}
+        }
+
+        let mut has_shared_windows = false;
+        let mut other_painted = FxHashSet::default();
+        for other in cx.windows.values().flatten() {
+            if Rc::ptr_eq(&other.sprite_atlas, &self.sprite_atlas) {
+                has_shared_windows = true;
+                other.collect_painted_tiles(&mut other_painted);
+            }
+        }
+        let is_own_painted =
+            |tile: AtlasTile| own_painted.contains(&(tile.texture_id, tile.tile_id));
 
         let mut unused = FxHashSet::default();
         self.sprite_atlas.remove_where(&mut |key| {
-            if !matches!(key, AtlasKey::Image(_)) {
-                unused.insert(key.clone());
+            match key {
+                AtlasKey::Glyph(_) | AtlasKey::Svg(_) => {
+                    unused.insert(key.clone());
+                }
+                AtlasKey::Image(_) => {}
             }
             false
         });
-        let mut painted_bytes = 0;
+        let mut own_painted_bytes = 0usize;
+        let mut own_kept_sprites = 0usize;
+        let mut removed_glyph = false;
         unused.retain(|key| {
             let tile = self
                 .sprite_atlas
                 .get_or_insert_with(key.clone(), &mut || Ok(None))
                 .log_err()
                 .flatten();
-            let Some(tile) = tile.filter(|tile| is_painted(*tile)) else {
+            let Some(tile) = tile else {
                 return true;
             };
-            let bytes_per_pixel = match key.texture_kind() {
-                AtlasTextureKind::Monochrome => 1,
-                AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
-            };
-            let size = tile.bounds.size;
-            painted_bytes += size.width.0 as usize * size.height.0 as usize * bytes_per_pixel;
-            false
+            if is_own_painted(tile) {
+                let bytes_per_pixel = match key.texture_kind() {
+                    AtlasTextureKind::Monochrome => 1,
+                    AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
+                };
+                let size = tile.bounds.size;
+                own_painted_bytes +=
+                    size.width.0 as usize * size.height.0 as usize * bytes_per_pixel;
+                own_kept_sprites += 1;
+                return false;
+            }
+            if other_painted.contains(&(tile.texture_id, tile.tile_id)) {
+                return false;
+            }
+            match key {
+                AtlasKey::Glyph(_) => removed_glyph = true,
+                AtlasKey::Svg(_) | AtlasKey::Image(_) => {}
+            }
+            true
         });
 
-        // The flag also reports a cleared atlas, whose tiles the glyph cache must forget.
+        // The flag also reports a cleared atlas, whose tiles every sharing glyph cache must forget.
         if self.sprite_atlas.take_glyphs_invalidated() {
             self.glyph_cache.clear();
+            if has_shared_windows {
+                for other in cx.windows.values_mut().flatten() {
+                    if Rc::ptr_eq(&other.sprite_atlas, &self.sprite_atlas) {
+                        other.glyph_cache.clear();
+                    }
+                }
+            }
         }
-        self.sprite_atlas
-            .remove_where(&mut |key| unused.contains(key));
-        self.sprite_atlas.take_glyphs_invalidated();
-        self.glyph_cache
-            .entries
-            .retain(|_, glyph| glyph.tile.is_some_and(is_painted));
-        self.glyph_cache.invalidate_hot_cache();
-        if self.glyph_cache.entries.capacity()
-            > 1024.max(self.glyph_cache.entries.len().saturating_mul(4))
-        {
-            self.glyph_cache.entries.shrink_to_fit();
+        if !unused.is_empty() {
+            self.sprite_atlas
+                .remove_where(&mut |key| unused.contains(key));
+            self.sprite_atlas.take_glyphs_invalidated();
         }
-        self.glyph_cache.added_tile_bytes = 0;
-        // Allow for as much as is in use, so that a large frame doesn't evict every time.
-        self.glyph_cache.max_added_tile_bytes = painted_bytes.max(MIN_SPRITE_EVICTION_BYTES);
+        if has_shared_windows && removed_glyph {
+            for other in cx.windows.values_mut().flatten() {
+                if Rc::ptr_eq(&other.sprite_atlas, &self.sprite_atlas) {
+                    other.glyph_cache.entries.retain(|_, glyph| {
+                        glyph.tile.is_none_or(|tile| {
+                            other_painted.contains(&(tile.texture_id, tile.tile_id))
+                        })
+                    });
+                    other.glyph_cache.invalidate_hot_cache();
+                }
+            }
+        }
+
+        match mode {
+            SpriteEvictionMode::Hidden => {
+                self.glyph_cache.clear();
+            }
+            SpriteEvictionMode::OnBudgetExceeded | SpriteEvictionMode::Idle => {
+                self.glyph_cache
+                    .entries
+                    .retain(|_, glyph| glyph.tile.is_some_and(is_own_painted));
+                self.glyph_cache.invalidate_hot_cache();
+                if self.glyph_cache.entries.is_empty() {
+                    self.glyph_cache.entries.shrink_to_fit();
+                    self.glyph_cache.hot_entries = None;
+                    self.glyph_cache.hot_generation = 1;
+                    self.glyph_cache.font_margins = FxHashMap::default();
+                } else {
+                    let capacity_limit = match mode {
+                        SpriteEvictionMode::OnBudgetExceeded => {
+                            1024.max(self.glyph_cache.entries.len().saturating_mul(4))
+                        }
+                        SpriteEvictionMode::Idle => {
+                            64.max(self.glyph_cache.entries.len().saturating_mul(2))
+                        }
+                        SpriteEvictionMode::Hidden => unreachable!(),
+                    };
+                    if self.glyph_cache.entries.capacity() > capacity_limit {
+                        self.glyph_cache.entries.shrink_to_fit();
+                    }
+                }
+                self.glyph_cache.added_tile_bytes = 0;
+                self.glyph_cache.has_atlas_sprites = own_kept_sprites > 0;
+                // Allow for as much as is in use, so that a large frame doesn't evict every time.
+                self.glyph_cache.max_added_tile_bytes =
+                    own_painted_bytes.max(MIN_SPRITE_EVICTION_BYTES);
+            }
+        }
     }
 
     /// Removes an image from the sprite atlas.
@@ -959,35 +1133,43 @@ impl Window {
         Ok(())
     }
 
-    pub(super) fn schedule_idle_image_eviction(&mut self, cx: &crate::App) {
-        if self.idle_image_eviction.is_some() || self.image_atlas_cache.resident_tiles.is_empty() {
+    pub(super) fn schedule_idle_atlas_eviction(&mut self, cx: &App) {
+        if self.idle_atlas_eviction.is_some()
+            || (self.image_atlas_cache.resident_tiles.is_empty()
+                && !self.glyph_cache.has_evictable_sprites())
+        {
             return;
         }
 
         // finish_frame advances the counter immediately after this call.
         let mut frame = self.image_atlas_cache.frame_counter.wrapping_add(1);
-        self.idle_image_eviction = Some(self.spawn(cx, async move |cx| {
+        self.idle_atlas_eviction = Some(self.spawn(cx, async move |cx| {
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(2))
                     .await;
-                let again = cx.update(|window, _| {
-                    let cache = &mut window.image_atlas_cache;
-                    if frame != cache.frame_counter {
-                        frame = cache.frame_counter;
+                let again = cx.update(|window, cx| {
+                    if frame != window.image_atlas_cache.frame_counter {
+                        frame = window.image_atlas_cache.frame_counter;
                         return true;
                     }
-                    window.idle_image_eviction.take();
-                    let budget = cache.max_inactive_bytes;
-                    cache.max_inactive_bytes = 0;
-                    let sprite_atlas = window.sprite_atlas.as_ref();
+                    window.idle_atlas_eviction.take();
+                    let protected_images =
+                        shared_atlas_painted_image_params(&window.sprite_atlas, cx);
+                    let budget = window.image_atlas_cache.max_inactive_bytes;
+                    window.image_atlas_cache.max_inactive_bytes = 0;
                     // The first trim matches the last frame's new images, and the second one frees
                     // any spare storage left when no frame follows.
-                    sprite_atlas.trim_tile_index();
-                    cache.finish_frame(sprite_atlas, &window.rendered_frame.painted_images);
-                    sprite_atlas.trim_tile_index();
-                    sprite_atlas.release_spare_textures();
-                    cache.max_inactive_bytes = budget;
+                    window.sprite_atlas.trim_tile_index();
+                    window.image_atlas_cache.finish_frame_with_protected(
+                        window.sprite_atlas.as_ref(),
+                        &window.rendered_frame.painted_images,
+                        &protected_images,
+                    );
+                    window.image_atlas_cache.max_inactive_bytes = budget;
+                    window.evict_unused_sprites(SpriteEvictionMode::Idle, cx);
+                    window.sprite_atlas.trim_tile_index();
+                    window.sprite_atlas.release_spare_textures();
                     false
                 });
                 if !matches!(again, Ok(true)) {
@@ -995,6 +1177,57 @@ impl Window {
                 }
             }
         }));
+    }
+
+    pub(super) fn update_hidden_release(&mut self, cx: &App) {
+        let shown = match self.visibility {
+            WindowVisibility::Visible => true,
+            WindowVisibility::Hidden => false,
+        };
+        let handle = self.handle;
+        let mut async_cx = cx.to_async();
+        self.hidden_release
+            .keep_while(shown, cx.foreground_executor(), async move {
+                let _ = handle.update(&mut async_cx, |_, window, cx| {
+                    window.release_hidden_resources(cx);
+                });
+            });
+    }
+
+    fn release_hidden_resources(&mut self, cx: &mut App) {
+        match self.visibility {
+            WindowVisibility::Visible => return,
+            WindowVisibility::Hidden => {}
+        }
+        self.hidden_release = BufferRelease::default();
+        self.idle_atlas_eviction = None;
+
+        let composite_recording = self.rendered_frame.scene.composite_recording();
+        self.rendered_frame.scene = Scene::default();
+        self.rendered_frame
+            .scene
+            .set_composite_recording(composite_recording);
+        self.rendered_frame.records.release_paint_outputs();
+        self.rendered_frame.painted_images = Vec::new();
+        self.rendered_frame.painted_images_retention = BufferRetention::default();
+        self.freed_records = FreedRecords::default();
+        if let Some(layout_engine) = self.layout_engine.as_mut() {
+            layout_engine.clear();
+        }
+        self.text_system.finish_frame();
+
+        let protected_images = shared_atlas_painted_image_params(&self.sprite_atlas, cx);
+        self.sprite_atlas.trim_tile_index();
+        self.image_atlas_cache
+            .clear_all(self.sprite_atlas.as_ref(), &protected_images);
+        self.evict_unused_sprites(SpriteEvictionMode::Hidden, cx);
+        self.sprite_atlas.trim_tile_index();
+        self.sprite_atlas.release_spare_textures();
+
+        self.frame_released.set(true);
+        self.refreshing = true;
+        self.needs_present.set(false);
+        self.scene_animation_interval.set(None);
     }
 
     pub(crate) fn reap_dropped_images(&mut self) {
@@ -1794,7 +2027,7 @@ mod tests {
             assert_eq!(window.glyph_cache.entries.len(), 1);
 
             window.glyph_cache.added_tile_bytes = window.glyph_cache.max_added_tile_bytes + 1;
-            window.evict_unused_sprites();
+            window.evict_unused_sprites(super::SpriteEvictionMode::OnBudgetExceeded, cx);
             assert_eq!(window.glyph_cache.entries.len(), 1);
 
             let mut keys = Vec::new();
@@ -1870,7 +2103,7 @@ mod tests {
             let peak_capacity = fill_stale(window);
             assert!(peak_capacity >= 4_096);
             window.glyph_cache.added_tile_bytes = window.glyph_cache.max_added_tile_bytes + 1;
-            window.evict_unused_sprites();
+            window.evict_unused_sprites(super::SpriteEvictionMode::OnBudgetExceeded, cx);
             assert_eq!(window.glyph_cache.entries.len(), 1);
             assert!(
                 window.glyph_cache.entries.capacity() < peak_capacity / 4,
@@ -1884,7 +2117,7 @@ mod tests {
             let peak_capacity = fill_stale(window);
             assert!(peak_capacity >= 4_096);
             window.glyph_cache.added_tile_bytes = window.glyph_cache.max_added_tile_bytes + 1;
-            window.evict_unused_sprites();
+            window.evict_unused_sprites(super::SpriteEvictionMode::OnBudgetExceeded, cx);
             assert!(window.glyph_cache.entries.is_empty());
             assert_eq!(window.glyph_cache.entries.capacity(), 0);
         });
@@ -3417,7 +3650,7 @@ mod tests {
 
             // Evict the glyph because it is not present in the rendered scene.
             window.glyph_cache.added_tile_bytes = window.glyph_cache.max_added_tile_bytes + 1;
-            window.evict_unused_sprites();
+            window.evict_unused_sprites(super::SpriteEvictionMode::OnBudgetExceeded, cx);
             assert!(window.glyph_cache.entries.is_empty());
 
             // Resolve one new glyph via `resolve_glyph`, restoring `entries.len() == 1`.
@@ -3456,6 +3689,705 @@ mod tests {
             assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 3);
             assert_eq!(window.glyph_cache.entries.len(), 2);
         });
+        test_cx.quit();
+    }
+
+    #[derive(Default)]
+    struct MeasuringAtlas {
+        atlas: crate::HeadlessAtlas,
+        live_bytes_by_key: RefCell<gpui_util::collections::FxHashMap<AtlasKey, usize>>,
+        spare_textures: Cell<usize>,
+        release_spare_calls: Cell<usize>,
+        remove_where_calls: Cell<usize>,
+    }
+
+    impl MeasuringAtlas {
+        fn live_key_count(&self) -> usize {
+            self.live_bytes_by_key.borrow().len()
+        }
+
+        fn live_bytes(&self) -> usize {
+            self.live_bytes_by_key.borrow().values().sum()
+        }
+
+        fn live_counts_by_kind(&self) -> (usize, usize, usize) {
+            let mut glyphs = 0;
+            let mut svgs = 0;
+            let mut images = 0;
+            for key in self.live_bytes_by_key.borrow().keys() {
+                match key {
+                    AtlasKey::Glyph(_) => glyphs += 1,
+                    AtlasKey::Svg(_) => svgs += 1,
+                    AtlasKey::Image(_) => images += 1,
+                }
+            }
+            (glyphs, svgs, images)
+        }
+    }
+
+    impl crate::PlatformAtlas for MeasuringAtlas {
+        fn get_or_insert_with<'a>(
+            &self,
+            key: AtlasKey,
+            build: &mut dyn FnMut() -> anyhow::Result<
+                Option<(crate::Size<DevicePixels>, Cow<'a, [u8]>)>,
+            >,
+        ) -> anyhow::Result<Option<crate::AtlasTile>> {
+            let mut inserted_bytes = None;
+            let tile = self.atlas.get_or_insert_with(key.clone(), &mut || {
+                let Some((size, bytes)) = build()? else {
+                    return Ok(None);
+                };
+                inserted_bytes = Some(bytes.len());
+                Ok(Some((size, bytes)))
+            })?;
+            if let Some(bytes) = inserted_bytes {
+                self.live_bytes_by_key.borrow_mut().insert(key, bytes);
+            }
+            Ok(tile)
+        }
+
+        fn remove(&self, key: &AtlasKey) {
+            if self.live_bytes_by_key.borrow_mut().remove(key).is_some()
+                && matches!(key, AtlasKey::Image(_))
+            {
+                self.spare_textures.set(self.spare_textures.get() + 1);
+            }
+            self.atlas.remove(key);
+        }
+
+        fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+            self.remove_where_calls
+                .set(self.remove_where_calls.get() + 1);
+            let mut removed = Vec::new();
+            self.atlas.remove_where(&mut |key| {
+                let remove = predicate(key);
+                if remove {
+                    removed.push(key.clone());
+                }
+                remove
+            });
+            let mut live = self.live_bytes_by_key.borrow_mut();
+            for key in removed {
+                live.remove(&key);
+            }
+        }
+
+        fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {
+            self.atlas.texture_bytes(texture_id)
+        }
+
+        fn release_spare_textures(&self) {
+            self.release_spare_calls
+                .set(self.release_spare_calls.get() + 1);
+            self.spare_textures.set(0);
+        }
+
+        fn take_glyphs_invalidated(&self) -> bool {
+            self.atlas.take_glyphs_invalidated()
+        }
+
+        fn contains(&self, key: &AtlasKey) -> bool {
+            self.atlas.contains(key)
+        }
+    }
+
+    struct SpriteAndImageView {
+        image: Option<Arc<RenderImage>>,
+        glyph_id: Option<GlyphId>,
+        svg_name: Option<SharedString>,
+        glyph_size: f32,
+        cached_child: Option<Entity<SpriteAndImageView>>,
+        remembered_state: Rc<Cell<usize>>,
+    }
+
+    impl Render for SpriteAndImageView {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let image = self.image.clone();
+            let glyph_id = self.glyph_id;
+            let svg_name = self.svg_name.clone();
+            let glyph_size = self.glyph_size;
+            let remembered_state = self.remembered_state.clone();
+            let canvas_el = canvas(
+                move |_, window, _| {
+                    window.with_global_id(
+                        crate::ElementId::Name("persisted-state".into()),
+                        |id, window| {
+                            window.with_element_state::<usize, _>(id, |state, _| {
+                                let value = state.unwrap_or(42);
+                                remembered_state.set(value);
+                                ((), value)
+                            });
+                        },
+                    );
+                },
+                move |_, _, window, cx| {
+                    if let Some(image) = image {
+                        let bounds = Bounds::new(Point::default(), size(px(16.), px(16.)));
+                        window
+                            .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                            .unwrap();
+                    }
+                    if let Some(svg_name) = svg_name {
+                        let icon = format!(
+                            r#"<svg xmlns="http://www.w3.org/2000/svg" id="{svg_name}" viewBox="0 0 8 8"><path d="M0 0h8v8H0z"/></svg>"#
+                        );
+                        window
+                            .paint_svg(
+                                Bounds::new(
+                                    point(px(20.), px(0.)),
+                                    size(px(glyph_size), px(glyph_size)),
+                                ),
+                                svg_name,
+                                Some(icon.as_bytes()),
+                                crate::TransformationMatrix::unit(),
+                                crate::black(),
+                                cx,
+                            )
+                            .unwrap();
+                    }
+                    if let Some(glyph_id) = glyph_id {
+                        window
+                            .paint_glyph(
+                                point(px(40.), px(20.)),
+                                FontId(1),
+                                glyph_id,
+                                px(glyph_size),
+                                crate::black(),
+                            )
+                            .unwrap();
+                    }
+                },
+            )
+            .size_full();
+            let style = crate::StyleRefinement::default().absolute().size_full();
+            let _ = window;
+            div()
+                .size_full()
+                .child(canvas_el)
+                .children(self.cached_child.clone().map(|child| child.cached(style)))
+        }
+    }
+
+    #[gpui::test]
+    fn idle_eviction_reclaims_unused_glyphs_and_svgs_without_images_and_stays_asleep(
+        cx: &mut TestAppContext,
+    ) {
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut test_cx = cx
+            .new_app_builder()
+            .with_text_system(Arc::new(text_system))
+            .build();
+        let atlas = Rc::new(MeasuringAtlas::default());
+        let (view, mut cx) = test_cx.add_window_view(|window, _| {
+            window.sprite_atlas = atlas.clone();
+            SpriteAndImageView {
+                image: None,
+                glyph_id: Some(GlyphId(1)),
+                svg_name: Some("icon-a.svg".into()),
+                glyph_size: 16.,
+                cached_child: None,
+                remembered_state: Rc::new(Cell::new(0)),
+            }
+        });
+        let cx = &mut cx;
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.update(|window, _| window.image_atlas_cache.resident_tiles.is_empty()));
+        assert_eq!(atlas.live_counts_by_kind(), (1, 1, 0));
+
+        // Switch to a different glyph & SVG size while staying far below MIN_SPRITE_EVICTION_BYTES.
+        view.update(cx, |view, cx| {
+            view.glyph_id = Some(GlyphId(2));
+            view.svg_name = Some("icon-b.svg".into());
+            view.glyph_size = 20.;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.glyph_cache.added_tile_bytes < super::MIN_SPRITE_EVICTION_BYTES);
+            assert_eq!(window.glyph_cache.entries.len(), 2);
+        });
+        let before_keys = atlas.live_key_count();
+        let before_bytes = atlas.live_bytes();
+        assert_eq!(atlas.live_counts_by_kind(), (2, 2, 0));
+        assert!(before_bytes > 0);
+
+        // Draw #1 armed the 2s timer at frame 1; Draw #2 advanced the frame counter to 2, so the
+        // first 2s tick observes activity and waits one full quiet 2s interval before evicting.
+        cx.advance_clock(Duration::from_secs(2));
+        assert_eq!(atlas.live_counts_by_kind(), (2, 2, 0));
+        cx.advance_clock(Duration::from_secs(2));
+        let after_idle_keys = atlas.live_key_count();
+        let after_idle_bytes = atlas.live_bytes();
+        assert_eq!(atlas.live_counts_by_kind(), (1, 1, 0));
+        assert!(after_idle_keys < before_keys);
+        assert!(after_idle_bytes < before_bytes);
+        cx.update(|window, _| {
+            assert_eq!(window.glyph_cache.entries.len(), 1);
+            assert_eq!(window.glyph_cache.added_tile_bytes, 0);
+        });
+
+        // Staying idle must not wake again or run periodic eviction.
+        let remove_calls = atlas.remove_where_calls.get();
+        let spare_calls = atlas.release_spare_calls.get();
+        assert!(spare_calls >= 1);
+        cx.advance_clock(Duration::from_secs(60));
+        assert_eq!(atlas.remove_where_calls.get(), remove_calls);
+        assert_eq!(atlas.release_spare_calls.get(), spare_calls);
+
+        // Navigating to an empty view adds 0 new glyph/SVG bytes, yet idle eviction still reclaims
+        // the previously painted glyph & SVG and shrinks the glyph cache to 0.
+        view.update(cx, |view, cx| {
+            view.glyph_id = None;
+            view.svg_name = None;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.glyph_cache.added_tile_bytes, 0);
+        });
+        cx.advance_clock(Duration::from_secs(2));
+        assert_eq!(atlas.live_key_count(), 0);
+        assert_eq!(atlas.live_bytes(), 0);
+        cx.update(|window, _| {
+            assert!(window.glyph_cache.entries.is_empty());
+            assert_eq!(window.glyph_cache.entries.capacity(), 0);
+            assert!(window.glyph_cache.hot_entries.is_none());
+        });
+
+        let remove_calls = atlas.remove_where_calls.get();
+        let spare_calls = atlas.release_spare_calls.get();
+        cx.advance_clock(Duration::from_secs(60));
+        assert_eq!(atlas.remove_where_calls.get(), remove_calls);
+        assert_eq!(atlas.release_spare_calls.get(), spare_calls);
+
+        test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn hidden_window_releases_frame_and_atlas_after_delay_and_redraws_on_show(
+        cx: &mut TestAppContext,
+    ) {
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut test_cx = cx
+            .new_app_builder()
+            .with_text_system(Arc::new(text_system))
+            .build();
+        let atlas = Rc::new(MeasuringAtlas::default());
+        let root_image = make_test_render_image(1, 32, 32);
+        let child_image = make_test_render_image(1, 24, 24);
+        let remembered = Rc::new(Cell::new(0usize));
+        let (window_handle, mut cx) = {
+            let remembered = remembered.clone();
+            let atlas = atlas.clone();
+            let handle = test_cx.add_window(move |window, cx| {
+                window.sprite_atlas = atlas;
+                let child = cx.new(|_| SpriteAndImageView {
+                    image: Some(child_image),
+                    glyph_id: Some(GlyphId(11)),
+                    svg_name: Some("child.svg".into()),
+                    glyph_size: 16.,
+                    cached_child: None,
+                    remembered_state: Rc::new(Cell::new(0)),
+                });
+                SpriteAndImageView {
+                    image: Some(root_image),
+                    glyph_id: Some(GlyphId(10)),
+                    svg_name: Some("root.svg".into()),
+                    glyph_size: 18.,
+                    cached_child: Some(child),
+                    remembered_state: remembered,
+                }
+            });
+            let cx = crate::VisualTestContext::from_window(handle.into(), &test_cx);
+            (handle, cx)
+        };
+        let cx = &mut cx;
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(remembered.get(), 42);
+        assert_eq!(atlas.live_counts_by_kind(), (2, 2, 2));
+        let before_bytes = atlas.live_bytes();
+        assert!(before_bytes > 0);
+        cx.update(|window, _| {
+            assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 4);
+            assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 2);
+            assert!(!window.rendered_frame.painted_images.is_empty());
+            assert!(!window.rendered_frame.records.painted_tiles().is_empty());
+            assert_eq!(window.image_atlas_cache.resident_tiles.len(), 2);
+            assert_eq!(window.glyph_cache.entries.len(), 2);
+        });
+
+        let test_window = test_cx.platform().expect_window(window_handle.into());
+        test_window.simulate_visibility_change(crate::WindowVisibility::Hidden);
+
+        // Before the 30-second hidden grace period expires, last-frame resources stay intact.
+        cx.advance_clock(Duration::from_secs(29));
+        assert_eq!(atlas.live_counts_by_kind(), (2, 2, 2));
+        cx.update(|window, _| {
+            assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 4);
+            assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 2);
+        });
+
+        // At 30 seconds hidden, rendered_frame paint outputs, image/glyph caches, and atlas tiles
+        // are released without waking the platform.
+        cx.advance_clock(Duration::from_secs(1));
+        assert_eq!(atlas.live_key_count(), 0);
+        assert_eq!(atlas.live_bytes(), 0);
+        assert_eq!(atlas.spare_textures.get(), 0);
+        cx.update(|window, _| {
+            assert!(window.rendered_frame.scene.monochrome_sprites.is_empty());
+            assert!(window.rendered_frame.scene.polychrome_sprites.is_empty());
+            assert!(window.rendered_frame.painted_images.is_empty());
+            assert!(window.rendered_frame.records.painted_tiles().is_empty());
+            assert!(window.image_atlas_cache.resident_tiles.is_empty());
+            assert!(window.glyph_cache.entries.is_empty());
+            assert!(window.glyph_cache.hot_entries.is_none());
+            assert!(!window.invalidator.is_dirty());
+        });
+
+        // Staying hidden causes zero further wakeups.
+        let remove_calls = atlas.remove_where_calls.get();
+        let spare_calls = atlas.release_spare_calls.get();
+        cx.advance_clock(Duration::from_secs(120));
+        assert_eq!(atlas.remove_where_calls.get(), remove_calls);
+        assert_eq!(atlas.release_spare_calls.get(), spare_calls);
+
+        // Becoming visible again marks dirty and redraws cleanly with element state intact.
+        test_window.simulate_visibility_change(crate::WindowVisibility::Visible);
+        assert!(cx.update(|window, _| window.invalidator.is_dirty()));
+        remembered.set(0);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(remembered.get(), 42);
+        assert_eq!(atlas.live_counts_by_kind(), (2, 2, 2));
+        assert_eq!(atlas.live_bytes(), before_bytes);
+        cx.update(|window, _| {
+            assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 4);
+            assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 2);
+            assert_eq!(window.image_atlas_cache.resident_tiles.len(), 2);
+            assert_eq!(window.glyph_cache.entries.len(), 2);
+        });
+
+        test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn showing_window_before_hidden_delay_cancels_release(cx: &mut TestAppContext) {
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut test_cx = cx
+            .new_app_builder()
+            .with_text_system(Arc::new(text_system))
+            .build();
+        let atlas = Rc::new(MeasuringAtlas::default());
+        let image = make_test_render_image(1, 24, 24);
+        let handle = test_cx.add_window(|window, _| {
+            window.sprite_atlas = atlas.clone();
+            SpriteAndImageView {
+                image: Some(image.clone()),
+                glyph_id: Some(GlyphId(1)),
+                svg_name: Some("icon.svg".into()),
+                glyph_size: 16.,
+                cached_child: None,
+                remembered_state: Rc::new(Cell::new(0)),
+            }
+        });
+        let mut cx = crate::VisualTestContext::from_window(handle.into(), &test_cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(atlas.live_counts_by_kind(), (1, 1, 1));
+
+        let test_window = test_cx.platform().expect_window(handle.into());
+        test_window.simulate_visibility_change(crate::WindowVisibility::Hidden);
+        assert!(cx.update(|window, _| window.hidden_release.is_hidden()));
+        cx.advance_clock(Duration::from_secs(20));
+        test_window.simulate_visibility_change(crate::WindowVisibility::Visible);
+        assert!(cx.update(|window, _| !window.hidden_release.is_hidden()));
+        cx.advance_clock(Duration::from_secs(60));
+
+        assert_eq!(atlas.live_counts_by_kind(), (1, 1, 1));
+        cx.update(|window, _| {
+            assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 2);
+            assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
+            assert_eq!(window.image_atlas_cache.resident_tiles.len(), 1);
+            assert_eq!(window.glyph_cache.entries.len(), 1);
+        });
+
+        // Hiding, showing before 30s, then hiding again must restart the full 30s timer rather
+        // than letting the cancelled first timer fire early.
+        test_window.simulate_visibility_change(crate::WindowVisibility::Hidden);
+        cx.advance_clock(Duration::from_secs(20));
+        test_window.simulate_visibility_change(crate::WindowVisibility::Visible);
+        cx.advance_clock(Duration::from_secs(5));
+        test_window.simulate_visibility_change(crate::WindowVisibility::Hidden);
+        cx.advance_clock(Duration::from_secs(20));
+        assert_eq!(atlas.live_counts_by_kind(), (1, 1, 1));
+        cx.advance_clock(Duration::from_secs(10));
+        assert_eq!(atlas.live_key_count(), 0);
+        assert_eq!(atlas.live_bytes(), 0);
+
+        test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn hidden_release_redraws_if_presentation_requested_before_visibility_restore(
+        cx: &mut TestAppContext,
+    ) {
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut test_cx = cx
+            .new_app_builder()
+            .with_text_system(Arc::new(text_system))
+            .build();
+        let atlas = Rc::new(MeasuringAtlas::default());
+        let image = make_test_render_image(1, 24, 24);
+        let handle = test_cx.add_window(|window, _| {
+            window.sprite_atlas = atlas.clone();
+            SpriteAndImageView {
+                image: Some(image.clone()),
+                glyph_id: Some(GlyphId(1)),
+                svg_name: Some("icon.svg".into()),
+                glyph_size: 16.,
+                cached_child: None,
+                remembered_state: Rc::new(Cell::new(0)),
+            }
+        });
+        let mut cx = crate::VisualTestContext::from_window(handle.into(), &test_cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let test_window = test_cx.platform().expect_window(handle.into());
+        test_window.simulate_visibility_change(crate::WindowVisibility::Hidden);
+        cx.advance_clock(Duration::from_secs(30));
+        assert_eq!(atlas.live_key_count(), 0);
+        assert!(cx.update(|window, _| window.rendered_frame.scene.polychrome_sprites.is_empty()));
+
+        // Platform asks to present before reporting WindowVisibility::Visible: must redraw, not
+        // present an empty released scene.
+        test_window.simulate_frame_request(crate::RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        });
+        assert_eq!(atlas.live_counts_by_kind(), (1, 1, 1));
+        cx.update(|window, _| {
+            assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 2);
+            assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
+        });
+
+        test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn shared_atlas_protects_other_visible_window_during_idle_and_hidden_eviction(
+        cx: &mut TestAppContext,
+    ) {
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut test_cx = cx
+            .new_app_builder()
+            .with_text_system(Arc::new(text_system))
+            .build();
+        let shared_atlas = Rc::new(MeasuringAtlas::default());
+        let shared_image = make_test_render_image(1, 24, 24);
+        let only_a_image = make_test_render_image(1, 32, 32);
+
+        let window_a = test_cx.add_window(|window, _| {
+            window.sprite_atlas = shared_atlas.clone();
+            SpriteAndImageView {
+                image: Some(shared_image.clone()),
+                glyph_id: Some(GlyphId(1)),
+                svg_name: Some("shared.svg".into()),
+                glyph_size: 16.,
+                cached_child: None,
+                remembered_state: Rc::new(Cell::new(0)),
+            }
+        });
+        let window_b = test_cx.add_window(|window, _| {
+            window.sprite_atlas = shared_atlas.clone();
+            SpriteAndImageView {
+                image: Some(shared_image.clone()),
+                glyph_id: Some(GlyphId(3)),
+                svg_name: Some("shared.svg".into()),
+                glyph_size: 16.,
+                cached_child: None,
+                remembered_state: Rc::new(Cell::new(0)),
+            }
+        });
+
+        let view_a = window_a.root(&mut test_cx).unwrap();
+        let view_b = window_b.root(&mut test_cx).unwrap();
+        let mut cx_a = crate::VisualTestContext::from_window(window_a.into(), &test_cx);
+        let mut cx_b = crate::VisualTestContext::from_window(window_b.into(), &test_cx);
+
+        // Draw Window A with shared resources at t=0, then switch Window A to exclusive resources
+        // so shared resources look unused to Window A alone (timer ticks at t=2s -> sees activity
+        // -> fires at t=4s).
+        cx_a.update(|window, cx| window.draw(cx).clear(cx));
+        view_a.update(&mut cx_a, |view, cx| {
+            view.image = Some(only_a_image.clone());
+            view.glyph_id = Some(GlyphId(2));
+            view.svg_name = Some("only-a.svg".into());
+            cx.notify();
+        });
+        cx_a.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Advance to t=3s so Window B's draw at t=3s arms Window B's timer for t=5s (strictly
+        // after Window A's idle eviction fires at t=4s).
+        cx_a.advance_clock(Duration::from_secs(3));
+
+        // Draw Window B with GlyphId(3) first, then switch Window B to shared GlyphId(1) so
+        // GlyphId(3) remains in Window B's glyph_cache as an unpainted entry.
+        cx_b.update(|window, cx| window.draw(cx).clear(cx));
+        view_b.update(&mut cx_b, |view, cx| {
+            view.glyph_id = Some(GlyphId(1));
+            cx.notify();
+        });
+        cx_b.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(cx_b.update(|window, _| window.glyph_cache.entries.len()), 2);
+        assert_eq!(shared_atlas.live_counts_by_kind(), (3, 2, 2));
+
+        // Advance to t=4s: ONLY Window A's idle eviction runs. It must evict unused GlyphId(3)
+        // (and purge Window B's dangling glyph_cache entry) while keeping shared resources for B.
+        cx_a.advance_clock(Duration::from_secs(1));
+        assert!(cx_b.update(|window, _| window.has_image_atlas_entry(&shared_image)));
+        assert_eq!(shared_atlas.live_counts_by_kind(), (2, 2, 2));
+        assert_eq!(cx_b.update(|window, _| window.glyph_cache.entries.len()), 1);
+
+        // Now hide Window A for 30s while Window B stays visible.
+        let platform_a = test_cx.platform().expect_window(window_a.into());
+        let platform_b = test_cx.platform().expect_window(window_b.into());
+        platform_a.simulate_visibility_change(crate::WindowVisibility::Hidden);
+        cx_a.advance_clock(Duration::from_secs(30));
+
+        // Window A's exclusive image, glyph, and SVG are evicted, while Window B's shared image,
+        // glyph, and SVG remain intact in the shared atlas.
+        assert!(!cx_a.update(|window, _| window.has_image_atlas_entry(&only_a_image)));
+        assert!(cx_b.update(|window, _| window.has_image_atlas_entry(&shared_image)));
+        assert_eq!(shared_atlas.live_counts_by_kind(), (1, 1, 1));
+
+        // Once Window B also hides for 30s, the remaining shared resources are freed too.
+        platform_b.simulate_visibility_change(crate::WindowVisibility::Hidden);
+        cx_b.advance_clock(Duration::from_secs(30));
+        assert_eq!(shared_atlas.live_key_count(), 0);
+        assert_eq!(shared_atlas.live_bytes(), 0);
+
+        test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn idle_and_hidden_eviction_reclaim_scrolled_workload_footprint(cx: &mut TestAppContext) {
+        struct ScrollableChatView {
+            glyph_range: std::ops::Range<u32>,
+            svg_range: std::ops::Range<usize>,
+            images: Vec<Arc<RenderImage>>,
+        }
+
+        impl Render for ScrollableChatView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let glyph_range = self.glyph_range.clone();
+                let svg_range = self.svg_range.clone();
+                let images = self.images.clone();
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| {
+                        for glyph_id in glyph_range {
+                            window
+                                .paint_glyph(
+                                    point(px(4.), px(20.)),
+                                    FontId(1),
+                                    GlyphId(glyph_id),
+                                    px(16.),
+                                    crate::black(),
+                                )
+                                .unwrap();
+                        }
+                        for svg_ix in svg_range {
+                            let icon = format!(
+                                r#"<svg xmlns="http://www.w3.org/2000/svg" id="chat-icon-{svg_ix}" viewBox="0 0 8 8"><path d="M0 0h8v8H0z"/></svg>"#
+                            );
+                            window
+                                .paint_svg(
+                                    Bounds::new(point(px(24.), px(0.)), size(px(24.), px(24.))),
+                                    SharedString::from(format!("chat-icon-{svg_ix}.svg")),
+                                    Some(icon.as_bytes()),
+                                    crate::TransformationMatrix::unit(),
+                                    crate::black(),
+                                    cx,
+                                )
+                                .unwrap();
+                        }
+                        for image in images {
+                            let bounds = Bounds::new(point(px(60.), px(0.)), size(px(64.), px(64.)));
+                            window
+                                .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                                .unwrap();
+                        }
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut test_cx = cx
+            .new_app_builder()
+            .with_text_system(Arc::new(text_system))
+            .build();
+        let atlas = Rc::new(MeasuringAtlas::default());
+        let all_images: Vec<_> = (0..4)
+            .map(|_| make_test_render_image(1, 256, 256))
+            .collect();
+        let handle = test_cx.add_window(|window, _| {
+            window.sprite_atlas = atlas.clone();
+            ScrollableChatView {
+                glyph_range: 1..65,
+                svg_range: 0..12,
+                images: all_images.clone(),
+            }
+        });
+        let view = handle.root(&mut test_cx).unwrap();
+        let mut cx = crate::VisualTestContext::from_window(handle.into(), &test_cx);
+
+        // Frame 1: busy viewport with 64 glyphs, 12 SVGs, and 4 images (256x256 BGRA each).
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let peak_counts = atlas.live_counts_by_kind();
+        let peak_keys = atlas.live_key_count();
+        let peak_bytes = atlas.live_bytes();
+        assert_eq!(peak_counts, (64, 12, 4));
+        assert_eq!(peak_keys, 80);
+
+        // Frame 2: scroll to a smaller viewport (16 glyphs, 3 SVGs, 1 image) while staying under
+        // the 2 MiB active sprite eviction threshold and 64 MiB inactive image budget.
+        view.update(&mut cx, |view, cx| {
+            view.glyph_range = 1..17;
+            view.svg_range = 0..3;
+            view.images = vec![all_images[0].clone()];
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.glyph_cache.added_tile_bytes < super::MIN_SPRITE_EVICTION_BYTES);
+        });
+        assert_eq!(atlas.live_key_count(), peak_keys);
+        assert_eq!(atlas.live_bytes(), peak_bytes);
+
+        // Visible idle eviction after one quiet 2s interval drops 60 unused tiles (~75% bytes).
+        cx.advance_clock(Duration::from_secs(4));
+        let idle_counts = atlas.live_counts_by_kind();
+        let idle_keys = atlas.live_key_count();
+        let idle_bytes = atlas.live_bytes();
+        assert_eq!(idle_counts, (16, 3, 1));
+        assert_eq!(idle_keys, 20);
+        assert!(idle_bytes * 4 <= peak_bytes);
+        cx.update(|window, _| {
+            assert_eq!(window.glyph_cache.entries.len(), 16);
+            assert_eq!(window.image_atlas_cache.resident_tiles.len(), 1);
+        });
+
+        // Hiding the window for 30s releases the remaining 20 tiles and frame paint outputs.
+        let test_window = test_cx.platform().expect_window(handle.into());
+        test_window.simulate_visibility_change(crate::WindowVisibility::Hidden);
+        cx.advance_clock(Duration::from_secs(30));
+        assert_eq!(atlas.live_counts_by_kind(), (0, 0, 0));
+        assert_eq!(atlas.live_key_count(), 0);
+        assert_eq!(atlas.live_bytes(), 0);
+
         test_cx.quit();
     }
 }

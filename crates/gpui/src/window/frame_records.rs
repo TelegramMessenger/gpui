@@ -1382,12 +1382,50 @@ impl FrameRecords {
     }
 
     /// Returns the atlas tiles that the recorded sprites, including those of reused views, show.
+    #[cfg(test)]
     pub(super) fn painted_tiles(&self) -> FxHashSet<(AtlasTextureId, TileId)> {
-        self.records
-            .values()
-            .flat_map(|record| record.paint_operations.tiles())
-            .map(|tile| (tile.texture_id, tile.tile_id))
-            .collect()
+        let mut painted = FxHashSet::default();
+        self.collect_painted_tiles(&mut painted);
+        painted
+    }
+
+    /// Inserts the atlas tiles that the recorded sprites, including those of reused views, show.
+    pub(super) fn collect_painted_tiles(&self, painted: &mut FxHashSet<(AtlasTextureId, TileId)>) {
+        painted.extend(
+            self.records
+                .values()
+                .flat_map(|record| record.paint_operations.tiles())
+                .map(|tile| (tile.texture_id, tile.tile_id)),
+        );
+    }
+
+    /// Drops retained paint operations, cached text lines, pooled records, and painted image
+    /// references while preserving element-state ownership and dispatch structure until the next
+    /// full redraw.
+    pub(super) fn release_paint_outputs(&mut self) {
+        for record in self.records.values_mut() {
+            record.painted = false;
+            record.paint_operations = PaintOperations::default();
+            record.painted_lines = None;
+        }
+        self.painted_images = SparseMap::with_hasher(FxBuildHasher);
+        self.line_layouts = SparseMap::with_hasher(FxBuildHasher);
+        self.root_pool = None;
+        self.record_pool = Vec::new();
+        self.sweep_stack = Vec::new();
+        self.allocated_in_tx = Vec::new();
+        self.reused_in_tx = Vec::new();
+        self.touched_states_in_tx = Vec::new();
+        self.frame_peak_allocated_in_tx = 0;
+        self.frame_peak_reused_in_tx = 0;
+        self.frame_peak_touched_states_in_tx = 0;
+        self.record_pool_retention = BufferRetention::default();
+        self.sweep_stack_retention = BufferRetention::default();
+        self.allocated_in_tx_retention = BufferRetention::default();
+        self.reused_in_tx_retention = BufferRetention::default();
+        self.touched_states_in_tx_retention = BufferRetention::default();
+        self.sparse_retention.painted_images = BufferRetention::default();
+        self.sparse_retention.line_layouts = BufferRetention::default();
     }
 
     pub(super) fn painted_image_keys(&self) -> impl Iterator<Item = &ImageTileKey> {
