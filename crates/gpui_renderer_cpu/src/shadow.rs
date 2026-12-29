@@ -1,4 +1,4 @@
-use std::{cell::OnceCell, ops::Range, rc::Rc};
+use std::{ops::Range, rc::Rc};
 
 use crate::DamageRegion;
 use crate::corner::CornerCurve;
@@ -239,8 +239,6 @@ struct BlurredCorner {
     straight: Vec<u16>,
     /// The strengths in the bend, row by row.
     bent: Vec<u16>,
-    /// `straight` and `bent` from right to left, once a corner on the left needs them.
-    mirrored: OnceCell<[Vec<u16>; 2]>,
 }
 
 /// A bend with more columns than this keeps no strengths. They would take megabytes for each
@@ -631,39 +629,36 @@ impl PlacedCorner {
     }
 
     /// The strengths in some of the `columns` where they change. They are computed in `memory` if
-    /// the corner doesn't keep them.
+    /// the corner doesn't keep them, or mirrored there for a left corner.
     fn strengths<'a>(&'a self, row: i32, columns: &Range<i32>, memory: &'a mut [u16]) -> &'a [u16] {
         if columns.is_empty() {
             return &[];
         }
         let (corner, bend) = (&*self.corner, self.bend[0]);
+        let column = if self.is_right {
+            columns.start - bend
+        } else {
+            bend + 1 - columns.end
+        };
+        let strengths = &mut memory[..columns.len()];
         if corner.straight.is_empty() {
-            let strengths = &mut memory[..columns.len()];
-            if self.is_right {
-                corner
-                    .shape
-                    .compute_row(row, columns.start - bend, strengths);
+            corner.shape.compute_row(row, column, strengths);
+        } else {
+            let kept = if row >= 0 {
+                &corner.bent[(row * corner.outer + column) as usize..]
             } else {
-                corner
-                    .shape
-                    .compute_row(row, bend + 1 - columns.end, strengths);
-                strengths.reverse();
+                &corner.straight[(column + corner.inner) as usize..]
+            };
+            let kept = &kept[..columns.len()];
+            if self.is_right {
+                return kept;
             }
-            return strengths;
+            strengths.copy_from_slice(kept);
         }
-        let is_bent = row >= 0;
-        let inner = if is_bent { 0 } else { corner.inner };
-        let ([straight, bent], start) = if self.is_right {
-            ([&corner.straight, &corner.bent], bend - inner)
-        } else {
-            (corner.mirrored().each_ref(), bend + 1 - corner.outer)
-        };
-        let kept = if is_bent {
-            &bent[(row * corner.outer) as usize..]
-        } else {
-            &straight[..]
-        };
-        &kept[(columns.start - start) as usize..][..columns.len()]
+        if !self.is_right {
+            strengths.reverse();
+        }
+        strengths
     }
 }
 
@@ -681,7 +676,6 @@ impl BlurredCorner {
                 outer,
                 straight: Vec::new(),
                 bent: Vec::new(),
-                mirrored: OnceCell::new(),
             };
         }
         let BlurredCornerShape {
@@ -784,19 +778,7 @@ impl BlurredCorner {
             outer,
             straight,
             bent,
-            mirrored: OnceCell::new(),
         }
-    }
-
-    fn mirrored(&self) -> &[Vec<u16>; 2] {
-        self.mirrored.get_or_init(|| {
-            let widths = [self.straight.len(), self.outer as usize];
-            let mut mirrored = [self.straight.clone(), self.bent.clone()];
-            for (strengths, width) in mirrored.iter_mut().zip(widths) {
-                strengths.chunks_exact_mut(width).for_each(<[u16]>::reverse);
-            }
-            mirrored
-        })
     }
 
     fn straight_max_row(&self, column: i32) -> i32 {
@@ -1231,6 +1213,30 @@ mod tests {
     }
 
     #[test]
+    fn left_shadow_uses_only_the_visible_row_for_mirroring() {
+        let corner = PlacedCorner {
+            corner: Rc::new(BlurredCorner::new(BlurredCornerShape {
+                radius: 300.0,
+                exponent: 2.0,
+                peak: 0.5,
+                inverse_scale: 0.01,
+                min_edge: 600.0,
+                offset: [0.25, 0.75],
+            })),
+            bend: [400, 0],
+            is_right: false,
+        };
+        let mut memory = [0; 8];
+        let storage = memory.as_ptr();
+        let row = corner.strengths(180, &(156..164), &mut memory);
+        let mut expected = [0; 8];
+        corner.corner.shape.compute_row(180, 237, &mut expected);
+        expected.reverse();
+        assert_eq!(row, expected);
+        assert_eq!(row.as_ptr(), storage);
+    }
+
+    #[test]
     fn computed_strengths_match_the_kept_ones() {
         for exponent in [2.0, 2.7] {
             let corner = BlurredCorner::new(BlurredCornerShape {
@@ -1244,7 +1250,6 @@ mod tests {
             let computing = BlurredCorner {
                 straight: Vec::new(),
                 bent: Vec::new(),
-                mirrored: OnceCell::new(),
                 ..corner
             };
             let outer = corner.outer;
