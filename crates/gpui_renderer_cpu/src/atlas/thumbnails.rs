@@ -118,6 +118,14 @@ impl Thumbnails {
         }
     }
 
+    pub(super) fn clear_and_shrink(&mut self) {
+        let copies = self.copies.get_mut();
+        let copies = copies.unwrap_or_else(PoisonError::into_inner);
+        copies.of_tiles.clear();
+        copies.of_tiles.shrink_to_fit();
+        copies.pixels = 0;
+    }
+
     /// The memory of all copies, as if all of their rows were scaled.
     pub(super) fn bytes(&self) -> usize {
         self.lock().pixels * size_of::<u32>()
@@ -640,6 +648,53 @@ mod tests {
         assert!(has_copy(crop, [0.0, 0.0, 150.0, 200.0]));
         atlas.remove(&key(0));
         assert_eq!(scaled_pixels(&atlas), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn release_spare_textures_clears_and_shrinks_thumbnails() -> Result<()> {
+        let atlas = CpuAtlas::default();
+        let photos = photos(&atlas, 4)?;
+        let texture = photos[0].texture_id;
+        let sources = atlas.texture_bytes(texture);
+        let show = || {
+            atlas.with_tiles(1 << 20, |tiles| {
+                for &photo in &photos {
+                    ask(tiles, photo, [0.0, 0.0, 120.0, 90.0], 0..120, 90);
+                }
+            });
+        };
+
+        show();
+        show();
+        assert_eq!(scaled_pixels(&atlas), 4 * 120 * 90);
+        assert_eq!(atlas.texture_bytes(texture), sources + 4 * 120 * 90 * 4);
+
+        atlas.release_spare_textures();
+        assert_eq!(scaled_pixels(&atlas), 0);
+        assert_eq!(atlas.texture_bytes(texture), sources);
+        assert_eq!(
+            atlas
+                .state
+                .borrow()
+                .backend
+                .thumbnails
+                .lock()
+                .of_tiles
+                .capacity(),
+            0
+        );
+        for &photo in &photos {
+            assert_eq!(
+                atlas.independent_image_bytes(photo.tile_id),
+                Some(sources / photos.len())
+            );
+        }
+
+        show();
+        show();
+        assert_eq!(scaled_pixels(&atlas), 4 * 120 * 90);
+        assert_eq!(atlas.texture_bytes(texture), sources + 4 * 120 * 90 * 4);
         Ok(())
     }
 }

@@ -1637,4 +1637,61 @@ mod tests {
         renderer.draw(&scene, Canvas::new(&mut recovered, 640, 640), 1);
         assert_eq!(recovered, pixels);
     }
+
+    #[test]
+    fn release_memory_frees_scaled_thumbnails() -> Result<()> {
+        let mut renderer = CpuRenderer::default();
+        let source = size(DevicePixels(640), DevicePixels(480));
+        let source_pixels: Vec<u8> = (0..640usize * 480)
+            .flat_map(|i| [(i & 0xff) as u8, ((i >> 8) & 0xff) as u8, 0x80, 0xff])
+            .collect();
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(image_key(91), &mut || {
+                Ok(Some((source, std::borrow::Cow::Borrowed(&source_pixels))))
+            })?
+            .context("the atlas has no tile")?;
+        let source_bytes = renderer.sprite_atlas().texture_bytes(tile.texture_id);
+
+        let width = 800usize;
+        let height = 600usize;
+        let bounds = Bounds::new(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(width as f32), ScaledPixels(height as f32)),
+        );
+        let scene = scene([image(tile, bounds)]);
+
+        let mut pixels = vec![0u32; width * height];
+        renderer.draw(&scene, Canvas::new(&mut pixels, width, height), 1);
+        renderer.forget();
+        renderer.draw(&scene, Canvas::new(&mut pixels, width, height), 1);
+        let cached_bytes = width * height * size_of::<u32>();
+        assert_eq!(
+            renderer.sprite_atlas().texture_bytes(tile.texture_id),
+            source_bytes + cached_bytes
+        );
+
+        renderer.release_memory();
+        assert_eq!(
+            renderer.sprite_atlas().texture_bytes(tile.texture_id),
+            source_bytes
+        );
+        assert_eq!(
+            renderer
+                .sprite_atlas()
+                .independent_image_bytes(tile.tile_id),
+            Some(source_bytes)
+        );
+
+        let mut recovered = vec![0u32; width * height];
+        renderer.draw(&scene, Canvas::new(&mut recovered, width, height), 1);
+        assert_eq!(recovered, pixels);
+        renderer.forget();
+        renderer.draw(&scene, Canvas::new(&mut recovered, width, height), 1);
+        assert_eq!(
+            renderer.sprite_atlas().texture_bytes(tile.texture_id),
+            source_bytes + cached_bytes
+        );
+        Ok(())
+    }
 }

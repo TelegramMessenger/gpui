@@ -485,6 +485,7 @@ impl AtlasBackend for Textures {
 
     fn release_spare_textures(&mut self) {
         self.spare_polychrome.clear_and_shrink();
+        self.thumbnails.clear_and_shrink();
     }
 }
 
