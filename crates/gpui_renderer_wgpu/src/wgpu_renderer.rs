@@ -2601,15 +2601,20 @@ impl WgpuRendererCore {
             } else {
                 wgpu::LoadOp::Clear(clear_color)
             };
-            let keeps_depth = self.keeps_depth && is_partial;
+            // An effect ends the pass. The next one loads the depth instead of clearing it: all
+            // that is in it is from opaque quads below what is still to be drawn. Tile-based GPUs
+            // would have to store it in memory for that, so they clear it.
+            let loads_after_effects = !cfg!(target_os = "android")
+                && scene.customs.iter().any(|custom| runs_effect(custom));
+            let keeps_depth = self.keeps_depth && (is_partial || loads_after_effects);
             let mut depth = if keeps_depth {
                 DepthUse::Keep {
-                    zeroed: self.depth_zero,
+                    zeroed: is_partial && self.depth_zero,
                 }
             } else {
                 DepthUse::Discard
             };
-            self.depth_zero = keeps_depth;
+            self.depth_zero = keeps_depth && is_partial;
             let mut pass = begin_scene_pass(
                 encoder, frame_view, depth_view, size, color_load, depth, queries,
             );
@@ -2939,6 +2944,10 @@ impl WgpuRendererCore {
         let DepthUse::Keep { .. } = depth else {
             return;
         };
+        // A frame drawn whole leaves the depth for its next pass.
+        if parts.iter().any(Option::is_none) {
+            return;
+        }
         let pipeline = self
             .resources()
             .pipelines
@@ -4657,7 +4666,8 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
 enum DepthUse {
     /// Clears it, and throws it away afterwards.
     Discard,
-    /// Keeps it, and expects it to be all zero already when `zeroed`.
+    /// Keeps it, and loads it instead of clearing it when `zeroed`: it is all zero, or holds what
+    /// the passes before in the same frame drew.
     Keep { zeroed: bool },
 }
 

@@ -884,6 +884,30 @@ mod tests {
         Ok(())
     }
 
+    /// Passes after an effect load the depth of the passes before them. A renderer that has
+    /// kept no depth clears it instead, so it says what they should draw.
+    #[test]
+    fn loading_depth_after_effects_matches_clearing_it() -> Result<()> {
+        let mut renderer = renderer(128, 128)?;
+        let mut reference = renderer_for_reference()?;
+        let tiles = [&renderer, &reference]
+            .map(|renderer| insert_image(renderer, 1, [40, 90, 200, 255]));
+        let [tile, reference_tile] = tiles;
+        let (tile, reference_tile) = (tile?, reference_tile?);
+        assert_eq!(tile, reference_tile);
+        for seed in 1..=5 {
+            let mut scenes = ChangingScene::new(seed, tile).with_effects();
+            for frame in 0..100 {
+                let scene = scenes.next_frame();
+                let kept = redraw_changes(&mut renderer, &scene)?;
+                let cleared = reference.render_scene_to_image(&scene, device_size(128, 128))?;
+                assert!(!reference.core.keeps_depth);
+                assert!(kept == cleared, "seed {seed}, frame {frame} differs");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_removed_custom_pass_leaves_nothing_behind() -> Result<()> {
         const SOURCE: &str = "
