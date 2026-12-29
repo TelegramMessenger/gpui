@@ -5512,7 +5512,8 @@ impl UniformChildBounds {
         let bottom = PrecisePixels::from(self.viewport_height - MIN_IN_VIEW) - offset;
         let start = (top / height).floor() as usize;
         let end = (bottom / height).ceil() as usize;
-        start..end.min(self.count)
+        let end = end.min(self.count);
+        start.min(end)..end
     }
 
     fn flip_index(self, index: usize) -> usize {
@@ -15329,4 +15330,19 @@ mod tests {
         );
         assert_eq!(outside_clicks.get(), 1);
     }
+
+    #[test]
+    fn uniform_visible_rows_never_returns_inverted_range() {
+        let children = UniformChildBounds::new(
+            Bounds::new(point(px(0.), px(0.)), size(px(100.), px(0.02))),
+            5,
+            px(0.),
+            px(0.01),
+            false,
+            PrecisePixels::from(px(0.09)),
+        );
+        let range = children.visible_rows(PrecisePixels::from(px(-0.09)));
+        assert!(range.start <= range.end, "inverted range: {range:?}");
+    }
+
 }
