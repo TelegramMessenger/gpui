@@ -69,8 +69,8 @@ impl Animation {
 
     /// Limit how often this animation re-renders. Instead of re-rendering on
     /// every frame, the animation schedules its next render `1 / max_fps`
-    /// seconds after the current one. Values that are not finite and positive
-    /// are ignored.
+    /// seconds after the current one, or at the end of a one-shot animation
+    /// if that comes first. Values that are not finite and positive are ignored.
     pub fn with_max_fps(mut self, max_fps: f32) -> Self {
         self.max_fps = Some(max_fps);
         self
@@ -121,7 +121,11 @@ impl Animation {
             Some(fps) if fps.is_finite() && fps > 0.0 => {
                 // A tiny rate must not overflow `Duration` or the deadline.
                 let interval = (1.0 / f64::from(fps)).min(f64::from(u32::MAX));
-                NextFrame::At(now + Duration::from_secs_f64(interval))
+                let mut delay = Duration::from_secs_f64(interval);
+                if self.oneshot {
+                    delay = delay.min(self.duration - elapsed);
+                }
+                NextFrame::At(now + delay)
             }
             _ => NextFrame::Immediate,
         };
@@ -1430,6 +1434,23 @@ mod tests {
     }
 
     #[gpui::test]
+    fn capped_oneshot_finishes_between_ticks(cx: &mut TestAppContext) {
+        let first = Animation::new(Duration::from_millis(750)).with_max_fps(2.);
+        let (deltas, window) = open_test_window_with_animations(cx, vec![first, one_second()]);
+
+        cx.advance_clock(Duration::from_millis(500));
+        cx.run_frame();
+        assert_eq!(*deltas.borrow(), [0.0, 2.0 / 3.0]);
+
+        cx.advance_clock(Duration::from_millis(250));
+        cx.run_frame();
+        cx.run_until_parked();
+        assert_eq!(*deltas.borrow(), [0.0, 2.0 / 3.0, 1.0]);
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(deltas.borrow().last(), Some(&0.0));
+    }
+
+    #[gpui::test]
     fn capped_oneshot_hands_off_at_its_deadline(cx: &mut TestAppContext) {
         let chain = vec![one_second().with_max_fps(1.), one_second()];
         let (deltas, window) = open_test_window_with_animations(cx, chain);
@@ -1447,7 +1468,7 @@ mod tests {
         // One render every two seconds, then two a second.
         let chain = [0.5, 2.0].map(|max_fps| one_second().with_max_fps(max_fps));
         let (deltas, window) = open_test_window_with_animations(cx, chain.to_vec());
-        // The first animation finishes on a render that its cap didn't schedule.
+        // The first animation finishes on a late render.
         cx.advance_clock(Duration::from_millis(1750));
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         cx.run_frame();
