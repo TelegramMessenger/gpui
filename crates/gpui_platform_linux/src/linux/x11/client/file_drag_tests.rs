@@ -354,21 +354,29 @@ fn isolated_display_files_are_dragged_over_several_windows() {
     let window = display.open_window(1);
     let [first, second] = [200, 400].map(Target::open);
     drag_out(&mut display, &window);
-    for (x, target) in [("250", &first), ("450", &second), ("250", &first)] {
-        target.heard.borrow_mut().clear();
-        xdotool(&["mousemove", x, "50"]);
-        display.wait_until("the files are over the window", || {
-            first.heard();
-            second.heard();
-            target.heard() == ["enter", "position"]
-        });
-    }
-    assert_eq!(second.heard(), ["enter", "position", "leave"]);
+    xdotool(&["mousemove", "250", "50"]);
+    display.wait_until("the files are over the first window", || {
+        second.heard();
+        first.heard() == ["enter", "position"]
+    });
+    xdotool(&["mousemove", "450", "50"]);
+    display.wait_until("the files are over the second window", || {
+        first.heard();
+        second.heard() == ["enter", "position"]
+    });
+    xdotool(&["mousemove", "250", "50"]);
+    display.wait_until("the files return to the first window", || {
+        let first = first.heard();
+        let second = second.heard();
+        first == ["enter", "position", "leave", "enter", "position"]
+            && second == ["enter", "position", "leave"]
+    });
     xdotool(&["mousemove", "350", "50", "mouseup", "1"]);
     display.wait_until("the drag is over", || ended(&window) == 1);
     display.wait_until("the files leave the last window", || {
-        first.heard() == ["enter", "position", "leave"]
+        first.heard() == ["enter", "position", "leave", "enter", "position", "leave"]
     });
+    assert_eq!(second.heard(), ["enter", "position", "leave"]);
 }
 
 #[test]
