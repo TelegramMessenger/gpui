@@ -117,6 +117,9 @@ pub(crate) trait CpuSurface {
     /// Gives the memory back. The next frame allocates it again.
     fn release_memory(&mut self);
 
+    /// Drops excess buffers that are not needed while a visible window is idle.
+    fn release_idle_buffers(&mut self);
+
     /// Forgets what the memory shows, because the next frame has another size or transparency.
     fn configure(&mut self, size: Size<DevicePixels>, transparent: bool);
 
@@ -204,7 +207,8 @@ impl<S: CpuSurface> Renderer<S> {
         match self {
             Self::Wgpu(renderer) => renderer.release_idle_buffers(),
             Self::Cpu(window) => {
-                gpui::PlatformAtlas::release_spare_textures(&**window.renderer.sprite_atlas());
+                window.surface.release_idle_buffers();
+                window.renderer.release_idle_buffers();
             }
         }
     }
@@ -261,7 +265,7 @@ impl<S: CpuSurface> Renderer<S> {
         Ok(Self::Cpu(window))
     }
 
-    #[cfg(all(test, feature = "wayland"))]
+    #[cfg(test)]
     pub(crate) fn new_cpu(surface: S, size: Size<DevicePixels>, transparent: bool) -> Self {
         let mut window = CpuWindow {
             renderer: CpuRenderer::default(),
@@ -534,11 +538,16 @@ mod tests {
     struct TestSurface {
         width: usize,
         pixels: Vec<u32>,
+        idle_releases: usize,
     }
 
     impl CpuSurface for TestSurface {
         fn release_memory(&mut self) {
             self.pixels.clear();
+        }
+
+        fn release_idle_buffers(&mut self) {
+            self.idle_releases += 1;
         }
 
         fn configure(&mut self, size: Size<DevicePixels>, _transparent: bool) {
@@ -556,6 +565,28 @@ mod tests {
         fn is_intact(&self) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn cpu_renderer_release_idle_buffers_releases_both_surface_and_renderer() {
+        let mut window = Renderer::Cpu(CpuWindow {
+            renderer: CpuRenderer::default(),
+            surface: TestSurface::default(),
+            size: Size::default(),
+            transparent: false,
+        });
+        window.update_drawable_size(gpui::size(DevicePixels(16), DevicePixels(16)));
+        let mut empty = Scene::default();
+        empty.finish();
+        assert_eq!(window.draw(&empty), RenderOutcome::Presented);
+        assert!(window.shows(&empty));
+
+        window.release_idle_buffers();
+        assert_eq!(window.cpu_surface().unwrap().idle_releases, 1);
+        assert!(!window.shows(&empty));
+
+        assert_eq!(window.draw(&empty), RenderOutcome::Presented);
+        assert!(window.shows(&empty));
     }
 
     #[test]

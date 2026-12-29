@@ -166,6 +166,11 @@ impl CpuSurface for X11CpuSurface {
         self.frame_fits = false;
     }
 
+    fn release_idle_buffers(&mut self) {
+        // X11 keeps only a single backing frame for a visible window, so there are no excess
+        // swapchain buffers to drop while idle.
+    }
+
     // Whether a window can be transparent is up to its visual.
     fn configure(&mut self, size: Size<DevicePixels>, _transparent: bool) {
         self.size = size;

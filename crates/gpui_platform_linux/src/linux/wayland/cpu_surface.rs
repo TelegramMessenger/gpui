@@ -274,6 +274,27 @@ impl WaylandCpuSurface {
     }
 
     #[cfg(test)]
+    pub(super) fn buffer_count(&self) -> usize {
+        self.buffers.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_pixel_bytes(&self) -> usize {
+        self.buffers
+            .iter()
+            .map(|buffer| std::mem::size_of_val(buffer.memory.read_pixels()))
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(super) fn mapped_capacity_bytes(&self) -> usize {
+        self.buffers
+            .iter()
+            .map(|buffer| buffer.memory.capacity())
+            .sum()
+    }
+
+    #[cfg(test)]
     pub(super) fn buffer_ids(&self) -> Vec<(u32, u32)> {
         self.buffers
             .iter()
@@ -316,6 +337,25 @@ impl CpuSurface for WaylandCpuSurface {
     fn release_memory(&mut self) {
         self.buffers.clear();
         self.presented = None;
+    }
+
+    fn release_idle_buffers(&mut self) {
+        let mut presented = None;
+        let mut old_index = 0;
+        let mut new_index = 0;
+        self.buffers.retain(|buffer| {
+            let is_presented = self.presented == Some(old_index);
+            old_index += 1;
+            let keep = is_presented || !buffer.availability.available();
+            if keep {
+                if is_presented {
+                    presented = Some(new_index);
+                }
+                new_index += 1;
+            }
+            keep
+        });
+        self.presented = presented;
     }
 
     fn configure(&mut self, size: Size<DevicePixels>, transparent: bool) {
@@ -851,5 +891,144 @@ mod tests {
         let mut dest = vec![0; 400];
         copy_unpainted_rows(&source, &mut dest, 20, &pending, &[]);
         assert!(changed.iter().all(|&index| dest[index] == source[index]));
+    }
+
+    #[test]
+    fn release_idle_buffers_drops_excess_available_buffers_and_keeps_presented_buffer() {
+        let client = TestClient::connect();
+        let mut window = TestWindow::new(&client);
+        const WIDTH: i32 = 1920;
+        const HEIGHT: i32 = 1080;
+        const ONE_FRAME_BYTES: usize = (WIDTH as usize) * (HEIGHT as usize) * size_of::<u32>();
+        window.configure(WIDTH, HEIGHT, false);
+
+        // Draw 3 frames while the compositor holds each previous buffer so all MAX_BUFFERS (3)
+        // wl_shm buffers are allocated.
+        let frame1 = [(10, 10, gpui::red())];
+        let frame2 = [(30, 20, gpui::green())];
+        let frame3 = [(50, 30, gpui::blue())];
+        assert!(window.draw(&frame1));
+        assert!(window.draw(&frame2));
+        assert!(window.draw(&frame3));
+        assert_eq!(window.surface.buffer_count(), 3);
+        assert_eq!(window.surface.presented, Some(2));
+        assert_eq!(window.surface.active_pixel_bytes(), 3 * ONE_FRAME_BYTES);
+        assert_eq!(
+            window.surface.mapped_capacity_bytes(),
+            3 * (ONE_FRAME_BYTES + ONE_FRAME_BYTES / 2)
+        );
+
+        let ids = window.surface.buffer_ids();
+        // Compositor finishes reading the two older unpresented buffers while still holding the
+        // currently presented buffer (slot 2).
+        window.release(&client, 0);
+        window.release(&client, 1);
+
+        window.leaves_busy_buffers_alone(|this| {
+            this.surface.release_idle_buffers();
+            this.renderer.release_idle_buffers();
+        });
+
+        // Only the 1 presented buffer remains (saving 2 full 1920×1080 frames = 16,588,800 B active
+        // / 24,883,200 B mapped capacity).
+        assert_eq!(window.surface.buffer_count(), 1);
+        assert_eq!(window.surface.presented, Some(0));
+        assert!(window.surface.is_intact());
+        assert_eq!(window.surface.active_pixel_bytes(), ONE_FRAME_BYTES);
+        assert_eq!(
+            window.surface.mapped_capacity_bytes(),
+            ONE_FRAME_BYTES + ONE_FRAME_BYTES / 2
+        );
+        assert_eq!(window.surface.buffer_ids(), vec![ids[2]]);
+        assert!(!window.surface.buffers[0].availability.available());
+
+        for &(dropped_buffer, dropped_pool) in &ids[..2] {
+            assert_eq!(client.requests(dropped_buffer, REQ_DESTROY_OPCODE).len(), 1);
+            assert_eq!(
+                client
+                    .requests(dropped_pool, wl_shm_pool::REQ_DESTROY_OPCODE)
+                    .len(),
+                1
+            );
+        }
+        assert!(client.requests(ids[2].0, REQ_DESTROY_OPCODE).is_empty());
+        assert!(
+            client
+                .requests(ids[2].1, wl_shm_pool::REQ_DESTROY_OPCODE)
+                .is_empty()
+        );
+
+        // Drawing while the compositor still holds the kept presented buffer cleanly allocates a
+        // fresh buffer and produces pixel-identical output without stale partial-damage corruption.
+        let frame4 = [(70, 40, gpui::yellow())];
+        assert!(window.draw(&frame4));
+        assert_eq!(window.surface.buffer_count(), 2);
+        assert_eq!(window.surface.presented, Some(1));
+
+        // If the compositor releases both buffers and we go idle again, only the newly presented
+        // buffer is kept (even though it is already available) and the next draw reuses it without
+        // allocating a second buffer.
+        window.release(&client, 0);
+        window.release(&client, 1);
+        let kept_after_second_idle = window.surface.buffer_ids()[1];
+        window.surface.release_idle_buffers();
+        window.renderer.release_idle_buffers();
+        assert_eq!(window.surface.buffer_count(), 1);
+        assert_eq!(window.surface.presented, Some(0));
+        assert_eq!(window.surface.buffer_ids(), vec![kept_after_second_idle]);
+
+        let frame5 = [(90, 50, gpui::red())];
+        assert!(window.draw(&frame5));
+        assert_eq!(window.surface.buffer_count(), 1);
+        assert_eq!(window.surface.presented, Some(0));
+        assert_eq!(window.surface.buffer_ids(), vec![kept_after_second_idle]);
+
+        window.close(&client);
+    }
+
+    #[test]
+    fn release_idle_buffers_preserves_compositor_busy_unpresented_buffers_and_remaps_presented() {
+        let client = TestClient::connect();
+        let mut window = TestWindow::new(&client);
+        window.configure(120, 80, true);
+
+        assert!(window.draw(&[(2, 2, gpui::red())]));
+        assert!(window.draw(&[(20, 10, gpui::green())]));
+        assert!(window.draw(&[(40, 20, gpui::blue())]));
+        assert_eq!(window.surface.buffer_count(), 3);
+        assert_eq!(window.surface.presented, Some(2));
+        let ids = window.surface.buffer_ids();
+
+        // Only slot 0 is released; slot 1 (unpresented) and slot 2 (presented) are still held by
+        // the compositor.
+        window.release(&client, 0);
+
+        window.leaves_busy_buffers_alone(|this| {
+            this.surface.release_idle_buffers();
+            this.renderer.release_idle_buffers();
+        });
+
+        assert_eq!(window.surface.buffer_count(), 2);
+        assert_eq!(window.surface.presented, Some(1));
+        assert!(window.surface.is_intact());
+        assert_eq!(window.surface.buffer_ids(), vec![ids[1], ids[2]]);
+        assert_eq!(client.requests(ids[0].0, REQ_DESTROY_OPCODE).len(), 1);
+        assert_eq!(
+            client
+                .requests(ids[0].1, wl_shm_pool::REQ_DESTROY_OPCODE)
+                .len(),
+            1
+        );
+        assert!(client.requests(ids[1].0, REQ_DESTROY_OPCODE).is_empty());
+        assert!(client.requests(ids[2].0, REQ_DESTROY_OPCODE).is_empty());
+
+        // When the compositor releases the previously busy unpresented buffer (now at slot 0),
+        // the next draw reuses it and produces exact output.
+        window.release(&client, 0);
+        assert!(window.draw(&[(60, 30, gpui::yellow())]));
+        assert_eq!(window.surface.buffer_count(), 2);
+        assert_eq!(window.surface.presented, Some(0));
+
+        window.close(&client);
     }
 }

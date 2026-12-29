@@ -412,4 +412,93 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(releases.get(), 1);
     }
+
+    #[gpui::test]
+    fn idle_buffer_release_triggers_cpu_surface_and_renderer_release(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        #[derive(Default)]
+        struct IdleTrackingSurface {
+            width: usize,
+            pixels: Vec<u32>,
+            idle_releases: usize,
+        }
+
+        impl CpuSurface for IdleTrackingSurface {
+            fn release_memory(&mut self) {
+                self.pixels.clear();
+            }
+
+            fn release_idle_buffers(&mut self) {
+                self.idle_releases += 1;
+            }
+
+            fn configure(&mut self, size: gpui::Size<gpui::DevicePixels>, _transparent: bool) {
+                self.width = size.width.into();
+                self.pixels = vec![0; self.width * usize::from(size.height)];
+            }
+
+            fn draw(
+                &mut self,
+                renderer: &mut gpui_renderer_cpu::CpuRenderer,
+                scene: &gpui::Scene,
+            ) -> anyhow::Result<bool> {
+                let height = self.pixels.len() / self.width;
+                let canvas = gpui_renderer_cpu::Canvas::new(&mut self.pixels, self.width, height);
+                renderer.draw(scene, canvas, 1);
+                Ok(true)
+            }
+
+            fn is_intact(&self) -> bool {
+                true
+            }
+        }
+
+        let renderer = Renderer::new_cpu(
+            IdleTrackingSurface::default(),
+            gpui::size(gpui::DevicePixels(32), gpui::DevicePixels(32)),
+            false,
+        );
+        let state = Rc::new(std::cell::RefCell::new(WindowState::new(
+            Some(renderer),
+            WindowVisibility::Visible,
+        )));
+
+        let mut scene = gpui::Scene::default();
+        scene.finish();
+        state.borrow_mut().renderer.as_mut().unwrap().draw(&scene);
+        assert!(state.borrow().renderer.as_ref().unwrap().shows(&scene));
+
+        {
+            let weak_state = Rc::downgrade(&state);
+            state.borrow_mut().idle_buffer_release.note_presented(
+                cx.foreground_executor(),
+                async move {
+                    if let Some(state) = weak_state.upgrade() {
+                        let mut state = state.borrow_mut();
+                        if state.visibility.is_visible() {
+                            state.release_idle_buffers();
+                        }
+                    }
+                },
+            );
+        }
+
+        cx.advance_clock(IDLE_BUFFER_RELEASE_DELAY);
+        cx.run_until_parked();
+
+        let mut state = state.borrow_mut();
+        assert!(!state.idle_buffer_release.is_armed());
+        assert!(!state.renderer.as_ref().unwrap().shows(&scene));
+        assert_eq!(
+            state
+                .renderer
+                .as_mut()
+                .unwrap()
+                .cpu_surface()
+                .unwrap()
+                .idle_releases,
+            1
+        );
+    }
 }

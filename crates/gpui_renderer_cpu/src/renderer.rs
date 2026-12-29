@@ -75,7 +75,17 @@ impl CpuRenderer {
         }
     }
 
-    /// Releases scratch buffers, helper threads, and idle atlas spares until the next draw.
+    /// Releases scratch buffers, helper threads, and idle atlas spares until the next draw,
+    /// keeping live scaled thumbnails warm while the window stays visible.
+    pub fn release_idle_buffers(&mut self) {
+        self.forget();
+        self.damage = FrameDamage::default();
+        self.workers = Workers::default();
+        gpui::PlatformAtlas::release_spare_textures(&*self.atlas);
+    }
+
+    /// Releases scratch buffers, helper threads, idle atlas spares, and scaled thumbnails until
+    /// the next draw.
     pub fn release_memory(&mut self) {
         self.forget();
         self.damage = FrameDamage::default();
@@ -1691,6 +1701,101 @@ mod tests {
         assert_eq!(
             renderer.sprite_atlas().texture_bytes(tile.texture_id),
             source_bytes + cached_bytes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn release_idle_buffers_drops_workers_shown_and_spares_while_keeping_live_thumbnails()
+    -> Result<()> {
+        let mut renderer = CpuRenderer::default();
+        let source = size(DevicePixels(640), DevicePixels(480));
+        let source_pixels: Vec<u8> = (0..640usize * 480)
+            .flat_map(|i| [(i & 0xff) as u8, ((i >> 8) & 0xff) as u8, 0x80, 0xff])
+            .collect();
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(image_key(92), &mut || {
+                Ok(Some((source, std::borrow::Cow::Borrowed(&source_pixels))))
+            })?
+            .context("the atlas has no tile")?;
+        let source_bytes = renderer.sprite_atlas().texture_bytes(tile.texture_id);
+
+        // 800 × 600 = 480,000 pixels exceeds `LARGE` (300,000), spawning helper worker threads
+        // and caching a scaled thumbnail copy on the second draw.
+        let width = 800usize;
+        let height = 600usize;
+        let bounds = Bounds::new(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(width as f32), ScaledPixels(height as f32)),
+        );
+        let scene = scene([image(tile, bounds)]);
+
+        let large_key = image_key(93);
+        let large_size = size(DevicePixels(2048), DevicePixels(2048));
+        let spare_pixels = vec![0xffu8; 2048 * 2048 * 4];
+        gpui::PlatformAtlas::get_or_insert_with(
+            &*renderer.sprite_atlas().clone(),
+            large_key.clone(),
+            &mut || {
+                Ok(Some((
+                    large_size,
+                    std::borrow::Cow::Borrowed(&spare_pixels),
+                )))
+            },
+        )?;
+        gpui::PlatformAtlas::remove(&*renderer.sprite_atlas().clone(), &large_key);
+
+        let mut pixels = vec![0u32; width * height];
+        renderer.draw(&scene, Canvas::new(&mut pixels, width, height), 1);
+        renderer.forget();
+        renderer.draw(&scene, Canvas::new(&mut pixels, width, height), 1);
+
+        let expected_threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        assert_eq!(renderer.workers.len(), expected_threads);
+        assert!(renderer.shows(&scene));
+        #[cfg(gpui_frame_damage)]
+        assert!(renderer.shown.is_some());
+        let cached_bytes = width * height * size_of::<u32>();
+        assert_eq!(
+            renderer.sprite_atlas().texture_bytes(tile.texture_id),
+            source_bytes + cached_bytes
+        );
+        assert_eq!(renderer.sprite_atlas().spare_bytes(), 16 * 1024 * 1024);
+
+        renderer.release_idle_buffers();
+        assert!(!renderer.shows(&scene));
+        #[cfg(gpui_frame_damage)]
+        assert!(renderer.shown.is_none());
+        assert_eq!(renderer.workers.len(), 1);
+        assert_eq!(renderer.sprite_atlas().spare_bytes(), 0);
+        // Live scaled thumbnails remain warm while the window stays visible (#2811).
+        assert_eq!(
+            renderer.sprite_atlas().texture_bytes(tile.texture_id),
+            source_bytes + cached_bytes
+        );
+
+        // Next draw after idle repaints the full canvas cleanly and matches a fresh frame.
+        let mut recovered = vec![0xdead_beefu32; width * height];
+        let regions = renderer.draw(&scene, Canvas::new(&mut recovered, width, height), 1);
+        assert_eq!(
+            regions.as_slice(),
+            &[DamageRegion {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            }]
+        );
+        assert_eq!(recovered, pixels);
+        assert!(renderer.shows(&scene));
+        assert_eq!(renderer.workers.len(), expected_threads);
+
+        // Hidden-window release_memory still frees live scaled thumbnails as well.
+        renderer.release_memory();
+        assert_eq!(
+            renderer.sprite_atlas().texture_bytes(tile.texture_id),
+            source_bytes
         );
         Ok(())
     }

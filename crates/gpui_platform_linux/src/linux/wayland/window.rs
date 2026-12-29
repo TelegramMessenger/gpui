@@ -1730,6 +1730,10 @@ impl WaylandWindowStatePtr {
                 let mut state = state.borrow_mut();
                 if state.common.visibility.is_visible() {
                     state.common.release_idle_buffers();
+                    if let Some(backend) = state.surface.backend().upgrade() {
+                        let connection = wayland_client::Connection::from_backend(backend);
+                        connection.flush().ok();
+                    }
                 }
             }
         };
