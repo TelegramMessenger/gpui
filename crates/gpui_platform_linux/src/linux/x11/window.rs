@@ -512,6 +512,10 @@ pub(crate) struct X11WindowState {
     x_root_window: xproto::Window,
     x_screen_index: usize,
     visual_id: u32,
+    /// `None` if the processor draws the window.
+    surface_window: Option<SurfaceWindow>,
+    /// Runs from each new size of the window until [`RESIZE_PAUSE`] is over.
+    resize_pause: Option<RegistrationToken>,
     /// The colormap created for this window, unless it uses the screen's.
     colormap: Option<xproto::Colormap>,
     pub(crate) counter_id: sync::Counter,
@@ -566,6 +570,73 @@ pub(crate) struct X11WindowState {
     input_region: Option<(InputRegion, f32)>,
     /// What `_KDE_NET_WM_BLUR_BEHIND_REGION` holds, or `None` without the property.
     blur_region: Option<Vec<u32>>,
+}
+
+/// How long after its last new size a window counts as being resized. X11 doesn't tell when the user
+/// lets go of an edge.
+const RESIZE_PAUSE: Duration = Duration::from_millis(300);
+
+/// The window that the GPU draws into. It fills the window it belongs to.
+///
+/// A swapchain has to have the size of its window, and drivers take much longer to make one than to
+/// draw a frame. While the user drags an edge, this window stays larger than the visible one, which
+/// cuts off the rest, so most new sizes need no new swapchain.
+struct SurfaceWindow {
+    id: xproto::Window,
+    size: Size<DevicePixels>,
+}
+
+impl SurfaceWindow {
+    fn new(
+        xcb: &XCBConnection,
+        parent: xproto::Window,
+        size: Size<DevicePixels>,
+        visual: &Visual,
+        colormap: xproto::Colormap,
+    ) -> anyhow::Result<Self> {
+        let id = xcb.generate_id()?;
+        let aux = xproto::CreateWindowAux::new()
+            .border_pixel(0)
+            .colormap(colormap)
+            .bit_gravity(xproto::Gravity::NORTH_WEST)
+            .event_mask(xproto::EventMask::EXPOSURE);
+        check_reply(
+            || "X11 CreateWindow for the surface failed.",
+            xcb.create_window(
+                visual.depth,
+                id,
+                parent,
+                0,
+                0,
+                size.width.0 as u16,
+                size.height.0 as u16,
+                0,
+                xproto::WindowClass::INPUT_OUTPUT,
+                visual.id,
+                &aux,
+            ),
+        )?;
+        check_reply(
+            || "X11 MapWindow for the surface failed.",
+            xcb.map_window(id),
+        )?;
+        Ok(Self { id, size })
+    }
+
+    /// Waits until the server has the new size, as the driver reads it with a connection of its own.
+    fn resize(&mut self, xcb: &XCBConnection, size: Size<DevicePixels>) -> anyhow::Result<()> {
+        if size != self.size {
+            let size_only = xproto::ConfigureWindowAux::new()
+                .width(size.width.0 as u32)
+                .height(size.height.0 as u32);
+            check_reply(
+                || "X11 ConfigureWindow for the surface failed.",
+                xcb.configure_window(self.id, &size_only),
+            )?;
+            self.size = size;
+        }
+        Ok(())
+    }
 }
 
 const PRESENT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(16);
@@ -1371,19 +1442,30 @@ impl X11WindowState {
 
             xcb_flush(xcb);
 
+            let size = render_extent(xcb.get_geometry(x_window))?;
+            let surface_window = RefCell::new(None::<SurfaceWindow>);
             let mut renderer = {
-                let raw_window = RawWindow {
-                    connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                        renderer_xcb,
-                    ) as *mut _,
-                    screen_id: x_screen_index,
-                    window_id: x_window,
-                    visual_id: visual.id,
+                let gpu_window = || {
+                    let mut surface_window = surface_window.borrow_mut();
+                    let window_id = if let Some(surface_window) = &*surface_window {
+                        surface_window.id
+                    } else {
+                        let new = SurfaceWindow::new(xcb, x_window, size, &visual, colormap)?;
+                        surface_window.insert(new).id
+                    };
+                    Ok(RawWindow {
+                        connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
+                            renderer_xcb,
+                        ) as *mut _,
+                        screen_id: x_screen_index,
+                        window_id,
+                        visual_id: visual.id,
+                    })
                 };
                 let config = WgpuSurfaceConfig {
                     // Note: this has to be done after the GPU init, or otherwise
                     // the sizes are immediately invalidated.
-                    size: render_extent(xcb.get_geometry(x_window))?,
+                    size,
                     // We set it to transparent by default, even if we have client-side
                     // decorations, since an app requests those after it opened the window.
                     // If the window appearance changes, then the renderer will get updated
@@ -1393,12 +1475,23 @@ impl X11WindowState {
                 };
                 Renderer::new(
                     &renderer_context,
-                    &raw_window,
+                    gpu_window,
                     config,
                     compositor_gpu,
                     || X11CpuSurface::new(xcb, x_window, visual.id),
                 )?
             };
+
+            let mut surface_window = surface_window.into_inner();
+            // It would cover what the processor draws after WGPU found no GPU.
+            if renderer.cpu_surface().is_some()
+                && let Some(unused) = surface_window.take()
+            {
+                check_reply(
+                    || "X11 DestroyWindow for the surface failed.",
+                    xcb.destroy_window(unused.id),
+                )?;
+            }
 
             renderer.set_subpixel_layout(is_bgr);
 
@@ -1471,6 +1564,8 @@ impl X11WindowState {
                 x_root_window: visual_set.root,
                 x_screen_index,
                 visual_id: visual.id,
+                surface_window,
+                resize_pause: None,
                 colormap: owned_colormap,
                 bounds: bounds.to_pixels(scale_factor),
                 restore_bounds: bounds.to_pixels(scale_factor),
@@ -1568,6 +1663,9 @@ impl Drop for X11Window {
         // connection once no window is left in the client's window map, so both go now.
         self.0.reset_present_retry();
         state.common.drop_renderer();
+        if let Some(pause) = state.resize_pause.take() {
+            self.0.loop_handle.remove(pause);
+        }
         // The window can be dropped during the frame that its window manager waits for.
         state.sync_counter_after_frame.take();
         // A dialog that was opened from this window keeps the state alive.
@@ -2497,6 +2595,10 @@ impl X11WindowStatePtr {
             }
 
             let gpu_size = render_extent(geometry)?;
+            if is_resize {
+                self.note_resize(&mut state);
+            }
+            self.fit_surface_window(&mut state, gpu_size).log_err();
             if let Some(renderer) = &mut state.common.renderer {
                 renderer.update_drawable_size(gpu_size);
             }
@@ -2531,6 +2633,69 @@ impl X11WindowStatePtr {
         }
 
         Ok(())
+    }
+
+    /// Tells the renderer that the user drags an edge once a second size follows shortly after the
+    /// first. A single new size, for example of a maximized window, gets its textures at once.
+    fn note_resize(&self, state: &mut X11WindowState) {
+        if state.surface_window.is_none() {
+            return;
+        }
+        let window = self.clone();
+        let timer = calloop::timer::Timer::from_duration(RESIZE_PAUSE);
+        let pause = self.loop_handle.insert_source(timer, move |_, _, _| {
+            window.end_resize();
+            calloop::timer::TimeoutAction::Drop
+        });
+        let pause = pause
+            .map_err(|error| anyhow!("no timer for the end of a resize: {error}"))
+            .log_err();
+        let last_pause = std::mem::replace(&mut state.resize_pause, pause);
+        if let Some(last_pause) = last_pause {
+            self.loop_handle.remove(last_pause);
+        }
+        // Without a timer nothing would end the resize.
+        let is_resizing = last_pause.is_some() && pause.is_some();
+        if let Some(renderer) = &mut state.common.renderer {
+            renderer.set_resizing(is_resizing);
+        }
+    }
+
+    fn end_resize(&self) {
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        state.resize_pause = None;
+        let Some(renderer) = &mut state.common.renderer else {
+            return;
+        };
+        let has_spare_space = renderer.frame_crop().is_some();
+        renderer.set_resizing(false);
+        if has_spare_space {
+            // The next frame makes textures of the window's size.
+            state.common.redraw_requested = true;
+            self.schedule_frame();
+        }
+    }
+
+    /// Gives the surface's window the size of the textures for a window of `size`.
+    fn fit_surface_window(
+        &self,
+        state: &mut X11WindowState,
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<()> {
+        if let Some(surface_window) = &mut state.surface_window
+            && let Some(renderer) = &state.common.renderer
+        {
+            surface_window.resize(&self.xcb, renderer.texture_size_for(size))?;
+        }
+        Ok(())
+    }
+
+    /// Whether the GPU draws this window into `window`.
+    pub(super) fn is_drawn_into(&self, window: xproto::Window) -> bool {
+        let state = self.state.borrow();
+        let surface_window = state.surface_window.as_ref();
+        surface_window.is_some_and(|surface_window| surface_window.id == window)
     }
 
     /// Keeps the logical size, as GTK does, and the position on the screen.
@@ -3217,6 +3382,9 @@ impl PlatformWindow for X11Window {
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;
         self.0.update_opaque_region(inner);
+        if let Some(size) = inner.common.renderer.as_ref().map(Renderer::drawn_size) {
+            self.0.fit_surface_window(inner, size).log_err();
+        }
         let Some(renderer) = &mut inner.common.renderer else {
             self.0.reset_present_retry();
             return gpui::DrawOutcome::Presented;
@@ -3227,7 +3395,10 @@ impl PlatformWindow for X11Window {
                 &*self.0.renderer_xcb,
             ) as *mut _,
             screen_id: inner.x_screen_index,
-            window_id: self.0.x_window,
+            window_id: inner
+                .surface_window
+                .as_ref()
+                .map_or(self.0.x_window, |surface_window| surface_window.id),
             visual_id: inner.visual_id,
         };
 

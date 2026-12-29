@@ -1135,7 +1135,8 @@ impl X11Client {
                                         surface.expose(&expose_event);
                                     });
                                 }
-                                windows_to_refresh.insert(expose_event.window);
+                                windows_to_refresh
+                                    .insert(self.window_drawn_into(expose_event.window));
                             }
                             Event::ShmCompletion(completion_event) => {
                                 if let Some(window) = self.get_window(completion_event.drawable) {
@@ -1681,6 +1682,15 @@ impl X11Client {
             .windows
             .get(&win)
             .map(|window_reference| window_reference.window.clone())
+    }
+
+    /// The window whose content the GPU draws into `window`, or else `window` itself.
+    fn window_drawn_into(&self, window: xproto::Window) -> xproto::Window {
+        let state = self.0.borrow();
+        let mut windows = state.windows.iter();
+        windows
+            .find(|(_, reference)| reference.window.is_drawn_into(window))
+            .map_or(window, |(owner, _)| *owner)
     }
 
     fn is_root_window(&self, window: xproto::Window) -> bool {

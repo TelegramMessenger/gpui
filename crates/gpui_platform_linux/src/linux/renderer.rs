@@ -19,7 +19,7 @@ const RENDERER_ENV: &str = "GPUI_RENDERER";
 const MAX_CPU_WINDOW_SIZE: DevicePixels = DevicePixels(16384);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RendererKind {
+pub(super) enum RendererKind {
     Wgpu,
     Cpu,
 }
@@ -69,6 +69,11 @@ impl RendererContext {
             requested: RendererKind::from_env(),
             decided: Rc::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn require(&mut self, kind: RendererKind) {
+        self.requested = Some(kind);
     }
 
     /// Creates what draws a window. Only a window that this succeeds for decides for later ones.
@@ -220,11 +225,11 @@ impl<S: CpuSurface> Renderer<S> {
         }
     }
 
-    /// Creates the renderer of `window`. `create_surface` is only called if it draws on the
-    /// processor.
+    /// Creates the renderer of a window. `gpu_window` is only called when WGPU is tried, and
+    /// `create_surface` only if the processor draws the window.
     pub(crate) fn new<W>(
         context: &RendererContext,
-        window: &W,
+        gpu_window: impl Fn() -> anyhow::Result<W>,
         config: WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
         create_surface: impl FnOnce() -> anyhow::Result<S>,
@@ -247,7 +252,7 @@ impl<S: CpuSurface> Renderer<S> {
                 transparent,
                 preferred_present_mode,
             };
-            create(context.gpu.clone(), window, config, compositor_gpu)
+            create(context.gpu.clone(), &gpu_window()?, config, compositor_gpu)
         };
         let surface = match context.choose(create_wgpu, create_surface)? {
             Chosen::Wgpu(renderer) => return Ok(Self::Wgpu(renderer)),
@@ -318,6 +323,23 @@ impl<S: CpuSurface> Renderer<S> {
         match self {
             Self::Wgpu(renderer) => renderer.set_resizing(is_resizing),
             Self::Cpu(_) => {}
+        }
+    }
+
+    /// The size of the window that the next frame is drawn for.
+    pub(crate) fn drawn_size(&self) -> Size<DevicePixels> {
+        match self {
+            Self::Wgpu(renderer) => renderer.viewport_size(),
+            Self::Cpu(window) => window.size,
+        }
+    }
+
+    /// The size of the textures for a window of `size`. See
+    /// [`WgpuRenderer::texture_size_for`].
+    pub(crate) fn texture_size_for(&self, size: Size<DevicePixels>) -> Size<DevicePixels> {
+        match self {
+            Self::Wgpu(renderer) => renderer.texture_size_for(size),
+            Self::Cpu(_) => size,
         }
     }
 

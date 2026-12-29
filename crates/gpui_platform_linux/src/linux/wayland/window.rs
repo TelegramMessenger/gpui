@@ -808,7 +808,7 @@ impl WaylandWindowState {
             };
             Renderer::new(
                 &renderer_context,
-                &raw_window,
+                || Ok(raw_window),
                 config,
                 compositor_gpu,
                 || Ok(WaylandCpuSurface::new(surface.clone(), globals.clone())),

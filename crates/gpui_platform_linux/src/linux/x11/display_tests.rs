@@ -1,6 +1,6 @@
 //! Only run by linux-window-tests.sh on a private Xvfb display.
 use super::X11Connection;
-use crate::linux::LinuxCommon;
+use crate::linux::{LinuxCommon, renderer::RendererKind};
 use gpui::{
     Bounds, Empty, GraphicalEnvironment, PlatformWindow, Point, WindowBounds, WindowHandle,
     WindowKind, WindowParams, px, size,
@@ -54,6 +54,11 @@ impl Display {
             manager: Rc::new(x11rb::connect(None).unwrap().0),
             _receivers: Box::new((main, power)),
         }
+    }
+
+    fn require(&self, kind: RendererKind) {
+        let mut state = self.client.0.borrow_mut();
+        state.renderer_context.require(kind);
     }
 
     fn open_window(&self, id: u64) -> (Box<dyn PlatformWindow>, Window) {
@@ -212,4 +217,67 @@ fn isolated_display_answers_resize_requests_after_the_frame() {
     display.wait_until(|| resized.get());
     assert_eq!(answer(), 4, "a hidden window doesn't answer");
     assert_eq!(at_frame.get(), None);
+}
+
+// Drivers take much longer to make a swapchain than to draw a frame, and each new size of the window
+// that they draw into needs one.
+#[test]
+#[ignore = "requires a private display"]
+fn isolated_display_keeps_the_surface_while_an_edge_is_dragged() {
+    let mut display = Display::connect();
+    display.require(RendererKind::Wgpu);
+    let (mut window, id) = display.open_window(1);
+    let is_software = window.gpu_specs().unwrap().is_software_emulated;
+    window.map_window().unwrap();
+    let resized = Rc::new(Cell::new(false));
+    window.on_resize(Box::new({
+        let resized = resized.clone();
+        move |_, _| resized.set(true)
+    }));
+    display.wait_until(|| window.visibility().is_visible());
+
+    let manager = display.manager.clone();
+    let surface = move || {
+        let children = manager.query_tree(id).unwrap().reply().unwrap().children;
+        let [child] = children[..] else {
+            panic!("expected one window for the surface: {children:?}");
+        };
+        let geometry = manager.get_geometry(child).unwrap().reply().unwrap();
+        (geometry.width, geometry.height)
+    };
+    assert_eq!(surface(), (100, 100));
+
+    let resize = |display: &mut Display, width| {
+        let size = ConfigureWindowAux::new().width(width);
+        display.manager.configure_window(id, &size).unwrap();
+        display.wait_until(|| resized.get());
+        assert!(resized.take(), "no resize to {width}");
+        window.draw(&gpui::Scene::default());
+        surface()
+    };
+    // A window that gets one new size, for example a maximized one, has a surface of that size.
+    assert_eq!(resize(&mut display, 120), (120, 100));
+    for width in (121..=200).chain((90..200).rev()) {
+        // A software adapter copies the frame it kept, which is as large as its surface.
+        let kept = if is_software { width as u16 } else { 256 };
+        assert_eq!(resize(&mut display, width), (kept, 100));
+    }
+
+    let surface_size = Cell::new((0, 0));
+    display.wait_until(|| {
+        window.draw(&gpui::Scene::default());
+        surface_size.set(surface());
+        surface_size.get() == (90, 100)
+    });
+    assert_eq!(surface_size.get(), (90, 100), "too large after the drag");
+}
+
+#[test]
+#[ignore = "requires a private display"]
+fn isolated_display_needs_no_other_window_to_draw_on_the_processor() {
+    let display = Display::connect();
+    display.require(RendererKind::Cpu);
+    let (_window, id) = display.open_window(1);
+    let tree = display.manager.query_tree(id).unwrap().reply().unwrap();
+    assert!(tree.children.is_empty(), "{:?}", tree.children);
 }
