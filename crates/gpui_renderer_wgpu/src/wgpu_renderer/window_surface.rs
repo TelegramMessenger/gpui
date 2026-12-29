@@ -199,6 +199,7 @@ mod tests {
             (size(900, 600), size(1024, 600)),
             (size(1000, 300), size(1024, 600)),
         ] {
+            assert_eq!(renderer.texture_size_for(drawn), kept);
             renderer.update_drawable_size(drawn);
             renderer.drop_spare_texture_space();
             assert_eq!(textures(&renderer), kept);
@@ -209,6 +210,7 @@ mod tests {
         // The size stays the same when the resize ends, and the next frame needs exact textures.
         renderer.set_resizing(false);
         assert_eq!(renderer.frame_crop(), None);
+        assert_eq!(renderer.texture_size_for(size(1000, 300)), size(1000, 300));
         renderer.drop_spare_texture_space();
         assert_eq!(textures(&renderer), size(1000, 300));
 

@@ -71,6 +71,12 @@ impl RendererContext {
         }
     }
 
+    /// Draws with WGPU, if need be with a software adapter.
+    #[cfg(test)]
+    pub(super) fn require_wgpu(&mut self) {
+        self.requested = Some(RendererKind::Wgpu);
+    }
+
     /// Creates what draws a window. Only a window that this succeeds for decides for later ones.
     ///
     /// The processor can't draw every window, for example not with a palette of colors. WGPU draws
@@ -318,6 +324,23 @@ impl<S: CpuSurface> Renderer<S> {
         match self {
             Self::Wgpu(renderer) => renderer.set_resizing(is_resizing),
             Self::Cpu(_) => {}
+        }
+    }
+
+    /// The size of the window that the next frame is drawn for.
+    pub(crate) fn drawn_size(&self) -> Size<DevicePixels> {
+        match self {
+            Self::Wgpu(renderer) => renderer.viewport_size(),
+            Self::Cpu(window) => window.size,
+        }
+    }
+
+    /// The size of the textures for a window of `size`. See
+    /// [`WgpuRenderer::texture_size_for`].
+    pub(crate) fn texture_size_for(&self, size: Size<DevicePixels>) -> Size<DevicePixels> {
+        match self {
+            Self::Wgpu(renderer) => renderer.texture_size_for(size),
+            Self::Cpu(_) => size,
         }
     }
 

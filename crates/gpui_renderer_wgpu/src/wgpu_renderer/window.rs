@@ -306,6 +306,13 @@ impl WindowRenderer {
         }
     }
 
+    /// The size of the textures that a window of `size` is drawn into. It is larger than `size`
+    /// only while the window is being resized.
+    pub fn texture_size_for(&self, size: Size<DevicePixels>) -> Size<DevicePixels> {
+        self.ready()
+            .map_or(size, |renderer| renderer.texture_size_for(size))
+    }
+
     /// The part of the textures that the next frame covers, from their top left corner, unless it
     /// covers all of them.
     pub fn frame_crop(&self) -> Option<Size<DevicePixels>> {

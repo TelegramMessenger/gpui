@@ -1663,22 +1663,38 @@ impl SurfaceRenderer {
             width: DevicePixels(new_width as i32),
             height: DevicePixels(new_height as i32),
         };
+        let textures = self.texture_size_for(self.drawn_size);
+        if !self.keeps_spare_texture_space() || textures != config_size(&self.surface_config) {
+            self.configure_surface_size(textures.width.0 as u32, textures.height.0 as u32);
+        }
+    }
+
+    /// The size of the textures that a window of `size` is drawn into.
+    pub fn texture_size_for(&self, size: Size<DevicePixels>) -> Size<DevicePixels> {
+        let max = self.max_texture_size;
+        let side = |side: DevicePixels, current| {
+            let side = positive_surface_dim(side.0).min(max).max(1);
+            DevicePixels(if self.keeps_spare_texture_space() {
+                window_surface::side_while_resizing(side, current, max)
+            } else {
+                side
+            } as i32)
+        };
+        Size {
+            width: side(size.width, self.surface_config.width),
+            height: side(size.height, self.surface_config.height),
+        }
+    }
+
+    fn keeps_spare_texture_space(&self) -> bool {
         // A kept frame is copied to the whole surface.
         let keeps_frames = self
             .surface_config
             .usage
             .contains(wgpu::TextureUsages::COPY_DST);
-        if self.is_resizing && !(keeps_frames && self.draws_on_processor()) {
-            let max = self.max_texture_size;
-            let config = &self.surface_config;
-            let width = window_surface::side_while_resizing(new_width, config.width, max);
-            let height = window_surface::side_while_resizing(new_height, config.height, max);
-            if (width, height) != (config.width, config.height) {
-                self.configure_surface_size(width, height);
-            }
-        } else {
-            self.configure_surface_size(new_width, new_height);
-        }
+        self.is_resizing
+            && matches!(self.state, RendererState::Ready { .. })
+            && !(keeps_frames && self.draws_on_processor())
     }
 
     fn draws_on_processor(&self) -> bool {
