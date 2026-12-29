@@ -433,6 +433,8 @@ pub(crate) struct X11ClientState {
 
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
     pub(crate) clipboard: Clipboard,
+    /// The source and the target of a drag from another program, until it leaves or drops.
+    drag_from_outside: Option<[xproto::Window; 2]>,
     pub(crate) clipboard_item: Option<ClipboardItem>,
     primary_item: Option<ClipboardItem>,
     xdnd_state: Option<Xdnd>,
@@ -948,6 +950,7 @@ impl X11Connection {
                 touch_devices: BTreeMap::new(),
 
                 clipboard,
+                drag_from_outside: None,
                 clipboard_item: None,
                 primary_item: None,
                 xdnd_state: None,
@@ -2088,6 +2091,7 @@ impl X11Client {
                 self.get_window(event.window)?.answer_ping(event);
             }
             Event::ClientMessage(event) => {
+                self.follow_drag(&event);
                 let window = self.get_window(event.window)?;
                 let [source, _, arg2, arg3, _] = event.data.as_data32();
                 let delete_window_atom = self.0.borrow().atoms.WM_DELETE_WINDOW;
@@ -2645,6 +2649,7 @@ impl X11Client {
                             state.click.press(window_id, button, position, event.time);
 
                         drop(state);
+                        self.end_hung_drag();
                         window.handle_input(PlatformInput::MouseDown(gpui::MouseDownEvent {
                             button,
                             position,
@@ -3419,6 +3424,34 @@ impl X11Client {
             drop(state);
             callbacks.keyboard_layout_change.with(|callback| callback());
         }
+    }
+
+    fn follow_drag(&self, message: &ClientMessageEvent) {
+        let mut state = self.0.borrow_mut();
+        let atoms = state.atoms;
+        let source = message.data.as_data32()[0];
+        let drag = [source, message.window];
+        if message.type_ == atoms.XdndEnter {
+            // A press during a drag of our own comes to us as well.
+            let is_ours = state.windows.contains_key(&source);
+            state.drag_from_outside = (!is_ours).then_some(drag);
+        } else if [atoms.XdndLeave, atoms.XdndDrop].contains(&message.type_) {
+            state.drag_from_outside.take_if(|last| *last == drag);
+        }
+    }
+
+    /// Ends a drag whose program hangs. The program holds the pointer until the button is up, and
+    /// then its drag leaves or drops. A press that comes first is not part of the drag, and its
+    /// release must not drop the files.
+    fn end_hung_drag(&self) {
+        let mut state = self.0.borrow_mut();
+        let Some([source, target]) = state.drag_from_outside.take() else {
+            return;
+        };
+        let leave = state.atoms.XdndLeave;
+        drop(state);
+        let leave = ClientMessageEvent::new(32, target, leave, [source, 0, 0, 0, 0]);
+        self.handle_event(Event::ClientMessage(leave));
     }
 }
 

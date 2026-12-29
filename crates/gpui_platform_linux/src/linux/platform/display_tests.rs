@@ -560,6 +560,10 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         file_drop::check_source_gone(cx).await;
     }
+    #[cfg(feature = "x11")]
+    if compositor == "X11" {
+        hung_drag::check(cx).await;
+    }
     handle
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
@@ -599,6 +603,9 @@ fn needless_libraries() -> BTreeSet<String> {
         .map(str::to_owned)
         .collect()
 }
+
+#[cfg(feature = "x11")]
+mod hung_drag;
 
 #[cfg(feature = "x11")]
 fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
