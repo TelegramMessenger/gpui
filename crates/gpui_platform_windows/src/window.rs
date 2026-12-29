@@ -162,6 +162,57 @@ impl std::ops::Deref for WindowsWindow {
     }
 }
 
+const IDLE_BUFFER_RELEASE_DELAY: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct IdleBufferRelease {
+    generation: Rc<Cell<u64>>,
+    armed: Rc<Cell<bool>>,
+    task: Option<Task<()>>,
+}
+
+impl IdleBufferRelease {
+    fn note_presented(
+        &mut self,
+        executor: &ForegroundExecutor,
+        delay: Duration,
+        release: impl Future<Output = ()> + 'static,
+    ) {
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        if self.armed.get() {
+            return;
+        }
+        self.armed.set(true);
+        let background = executor.background_executor();
+        let shared_generation = self.generation.clone();
+        let armed = self.armed.clone();
+        let mut observed = generation;
+        self.task = Some(executor.spawn(async move {
+            loop {
+                background.timer(delay).await;
+                let current = shared_generation.get();
+                if current == observed {
+                    break;
+                }
+                observed = current;
+            }
+            armed.set(false);
+            release.await;
+        }));
+    }
+
+    fn cancel(&mut self) {
+        self.armed.set(false);
+        self.task = None;
+    }
+
+    #[cfg(all(test, feature = "d3d11", feature = "test-support"))]
+    fn is_armed(&self) -> bool {
+        self.armed.get()
+    }
+}
+
 struct WindowsWindowState {
     frame: Cell<Bounds<DevicePixels>>,
     client_size: Cell<Size<DevicePixels>>,
@@ -176,6 +227,9 @@ struct WindowsWindowState {
     scale_factor: Cell<f32>,
     restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
     buffer_release: RefCell<BufferRelease>,
+    idle_buffer_release: RefCell<IdleBufferRelease>,
+    #[cfg(test)]
+    idle_buffer_release_delay: Cell<Duration>,
 
     callbacks: Rc<WindowCallbacks>,
     frame_signal: Arc<PlatformFrameSignal>,
@@ -301,6 +355,9 @@ impl WindowsWindowState {
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
             buffer_release: RefCell::default(),
+            idle_buffer_release: RefCell::default(),
+            #[cfg(test)]
+            idle_buffer_release_delay: Cell::new(IDLE_BUFFER_RELEASE_DELAY),
             min_size: Cell::new(min_size),
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
@@ -627,6 +684,40 @@ impl WindowsWindowInner {
         self.state.drop_effect.set(DROPEFFECT_NONE);
         self.resources.registry.remove(self.hwnd);
         self.state.buffer_release.take();
+        self.state.idle_buffer_release.take();
+    }
+
+    fn schedule_idle_buffer_release(self: &Rc<Self>) {
+        let weak_window = Rc::downgrade(self);
+        let executor = &self.resources.executor;
+        let background = executor.background_executor();
+        let release = async move {
+            while let Some(window) = weak_window.upgrade() {
+                if window.destroyed.get()
+                    || !window.visibility().is_visible()
+                    || window.state.buffer_release.borrow().is_hidden()
+                {
+                    return;
+                }
+                if let Some(_draw) = window.resources.draw_coordinator.try_begin_draw()
+                    && let Ok(mut renderer) = window.state.renderer.try_borrow_mut()
+                {
+                    renderer.release_idle_buffers().log_err();
+                    return;
+                }
+                // Let a draw on the shared D3D11 context finish first.
+                drop(window);
+                background.timer(Duration::from_secs(1)).await;
+            }
+        };
+        #[cfg(test)]
+        let delay = self.state.idle_buffer_release_delay.get();
+        #[cfg(not(test))]
+        let delay = IDLE_BUFFER_RELEASE_DELAY;
+        self.state
+            .idle_buffer_release
+            .borrow_mut()
+            .note_presented(executor, delay, release);
     }
 
     /// Whether the window is being presented: shown and not minimized, on a
@@ -1734,6 +1825,9 @@ impl PlatformWindow for WindowsWindow {
         self.request_vsync_frame();
         if self.state.renderer.borrow().defers_frame() {
             return gpui::DrawOutcome::Deferred;
+        }
+        if !self.state.renderer.borrow().holds_frame() && self.inner.visibility().is_visible() {
+            self.inner.schedule_idle_buffer_release();
         }
         gpui::DrawOutcome::Presented
     }
@@ -3523,6 +3617,111 @@ pub(crate) mod tests {
                     ensure!(uncloaked.pixels()[0][2] > 200);
                 }
 
+                Ok(())
+            },
+        )?
+    }
+
+    #[cfg(all(feature = "d3d11", feature = "test-support"))]
+    #[test]
+    fn visible_window_releases_idle_buffers_without_losing_frame_and_cancels_on_hide()
+    -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::{
+            Bounds, DrawOutcome::Presented, PlatformWindow, Scene, WindowBounds, point, px, size,
+        };
+        use std::{mem::ManuallyDrop, rc::Rc, time::Duration};
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNA, ShowWindow};
+
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(64.), px(64.))).scale(1.);
+        let make_scene = move |color: gpui::Hsla| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(gpui::Quad {
+                bounds,
+                content_mask: gpui::ContentMask { bounds },
+                background: color.into(),
+                ..Default::default()
+            });
+            scene.finish();
+            scene
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).context("missing window")?;
+                inner.state.callbacks.request_frame.take();
+                inner.state.callbacks.resize.take();
+                inner
+                    .state
+                    .idle_buffer_release_delay
+                    .set(Duration::from_millis(30));
+
+                // SAFETY: The test owns this live HWND on its UI thread.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                }
+                // Let queued show/presentability messages settle before presenting.
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+
+                let window = ManuallyDrop::new(super::WindowsWindow {
+                    inner: inner.clone(),
+                });
+                let scene = make_scene(gpui::red());
+
+                ensure!(window.draw_if_changed(&scene) == Presented);
+                ensure!(
+                    inner
+                        .state
+                        .renderer
+                        .borrow()
+                        .shows(&scene, inner.state.background_appearance.get()),
+                    "presented scene should be tracked before idle release"
+                );
+                ensure!(
+                    inner.state.idle_buffer_release.borrow().is_armed(),
+                    "presenting on a visible window should arm idle buffer release"
+                );
+
+                // Wait for the idle release task to fire while the window stays visible.
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                ensure!(
+                    !inner.state.idle_buffer_release.borrow().is_armed(),
+                    "idle buffer release timer should disarm after firing"
+                );
+                ensure!(
+                    inner.state.renderer.borrow().holds_window_buffers(),
+                    "visible idle release must keep the swap chain intact"
+                );
+                ensure!(
+                    inner
+                        .state
+                        .renderer
+                        .borrow()
+                        .shows(&scene, inner.state.background_appearance.get()),
+                    "visible idle release must keep showing the presented scene"
+                );
+
+                // Presenting again re-arms the idle release timer, and hiding cancels it.
+                let next = make_scene(gpui::blue());
+                ensure!(window.draw_if_changed(&next) == Presented);
+                ensure!(inner.state.idle_buffer_release.borrow().is_armed());
+
+                // SAFETY: The test owns this live HWND on its UI thread.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                ensure!(
+                    !inner.state.idle_buffer_release.borrow().is_armed(),
+                    "hiding the window must cancel pending idle buffer release"
+                );
                 Ok(())
             },
         )?

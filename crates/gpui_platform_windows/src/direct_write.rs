@@ -328,11 +328,20 @@ impl PlatformTextSystem for DirectWriteTextSystem {
         *state.measured.lock() = None;
         for font in &state.fonts {
             *font.shaped_words.lock() = ShapedWords::default();
+            *font.known_emoji.lock() = KnownEmoji::default();
         }
+        if let Some(emoji_font) = state.emoji_font.get().and_then(Option::as_ref) {
+            *emoji_font.shaped_words.lock() = ShapedWords::default();
+            *emoji_font.known_emoji.lock() = KnownEmoji::default();
+        }
+        state.fallback_fonts.trim(mode);
         match mode {
-            TextCacheTrimMode::Idle => {}
+            TextCacheTrimMode::Idle => {
+                state.glyph_batches.lock().trim_idle();
+            }
             TextCacheTrimMode::Hidden => {
                 *state.glyph_batches.lock() = GlyphBatches::default();
+                self.components.font_files.lock().clear();
             }
         }
     }
@@ -5912,6 +5921,62 @@ mod tests {
                 len: 6,
             }],
         );
+        Ok(())
+    }
+
+    #[test]
+    fn trim_caches_clears_emoji_fallback_batches_and_hidden_font_files() -> Result<()> {
+        use gpui::TextCacheTrimMode;
+
+        let fonts = DirectWriteTextSystem::new()?;
+        let segoe = fonts.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        let text = "hello world 😀 今天天气 אבגד";
+        let runs = [FontRun {
+            len: text.len(),
+            font_id: segoe,
+        }];
+        let _ = fonts.layout_line(text, px(16.0), &runs);
+        let loaded = fonts.font_data(segoe).context("missing segoe font data")?;
+        let loaded_len = (*loaded.data).as_ref().len();
+        assert!(loaded_len > 0);
+
+        {
+            let state = fonts.state.read();
+            assert!(state.glyph_batches.lock().waiting_len() > 0);
+            assert!(state.glyph_batches.lock().seen_len() > 0);
+            let (_, _, chars, clusters) = state.fallback_fonts.cached_counts();
+            assert!(chars > 0 || clusters > 0);
+            assert!(fonts.components.font_files.lock().len() > 0);
+        }
+
+        fonts.trim_caches(TextCacheTrimMode::Idle);
+        {
+            let state = fonts.state.read();
+            assert_eq!(state.glyph_batches.lock().waiting_len(), 0);
+            assert_eq!(state.glyph_batches.lock().seen_len(), 0);
+            let (_, _, chars, clusters) = state.fallback_fonts.cached_counts();
+            assert_eq!((chars, clusters), (0, 0));
+            // Raw font bytes stay warm across idle trims while windows remain visible.
+            assert!(fonts.components.font_files.lock().len() > 0);
+        }
+
+        fonts.trim_caches(TextCacheTrimMode::Hidden);
+        {
+            let state = fonts.state.read();
+            assert_eq!(state.fallback_fonts.cached_counts(), (0, 0, 0, 0));
+            assert_eq!(fonts.components.font_files.lock().len(), 0);
+        }
+
+        // Laying out text and loading font data again after Hidden trim works cleanly.
+        let layout_after = fonts.layout_line(text, px(16.0), &runs);
+        assert!(!layout_after.runs.is_empty());
+        let reloaded = fonts
+            .font_data(segoe)
+            .context("reloading segoe font data after hidden trim")?;
+        assert_eq!((*reloaded.data).as_ref().len(), loaded_len);
         Ok(())
     }
 }

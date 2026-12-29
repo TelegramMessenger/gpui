@@ -129,8 +129,19 @@ impl DirectXAtlas {
             textures.max_size = max_texture_size(device);
             textures.changes = AtlasChanges::Everything;
             textures.image_strip = None;
+            textures.strip_bytes = Vec::new();
             textures.last_image = None;
         });
+    }
+
+    /// Flushes any staged tile writes and releases the CPU staging buffer used to batch uploads.
+    pub(crate) fn release_staging_buffers(&self) -> bool {
+        self.state.borrow_mut().backend.release_staging_buffers()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn staging_buffer_bytes(&self) -> usize {
+        self.state.borrow().backend.strip_bytes.capacity()
     }
 }
 
@@ -217,9 +228,21 @@ impl AtlasBackend for DirectXAtlasTextures {
         self.storage
             .sparse_packed_textures(|texture| &texture.page, can_evict)
     }
+
+    fn trim(&mut self) {
+        self.release_staging_buffers();
+    }
 }
 
 impl DirectXAtlasTextures {
+    fn release_staging_buffers(&mut self) -> bool {
+        let had_staged = self.image_strip.is_some();
+        self.flush_image_strip();
+        self.last_image = None;
+        let had_bytes = self.strip_bytes.capacity() > 0;
+        self.strip_bytes = Vec::new();
+        had_staged || had_bytes
+    }
     fn follows_image(&mut self, tile: AtlasTile) -> bool {
         let bounds = tile.bounds;
         let Some((id, last)) = self.last_image.replace((tile.texture_id, bounds)) else {
@@ -908,5 +931,37 @@ mod tests {
             },
         );
         assert_eq!(tiny_atlas.texture_bytes(tiny.texture_id), 1024 * 1024 * 4);
+    }
+
+    #[test]
+    fn trim_flushes_staged_image_strip_and_releases_cpu_capacity() -> anyhow::Result<()> {
+        let atlas = create_atlas();
+        let tile_size = Size::new(DevicePixels(64), DevicePixels(64));
+        let first = atlas
+            .get_or_insert_with(make_image_key(1), &mut || {
+                Ok(Some((tile_size, Cow::Owned(vec![10u8; 64 * 64 * 4]))))
+            })?
+            .expect("first tile");
+        let second = atlas
+            .get_or_insert_with(make_image_key(2), &mut || {
+                Ok(Some((tile_size, Cow::Owned(vec![20u8; 64 * 64 * 4]))))
+            })?
+            .expect("second tile");
+        assert_eq!(first.texture_id, second.texture_id);
+        assert!(
+            atlas.staging_buffer_bytes() > 0,
+            "adjacent small images should populate the CPU strip staging buffer"
+        );
+        assert!(atlas.state.borrow().backend.image_strip.is_some());
+
+        atlas.trim_tile_index();
+        assert_eq!(atlas.staging_buffer_bytes(), 0);
+        assert!(atlas.state.borrow().backend.image_strip.is_none());
+        assert!(
+            !atlas.release_staging_buffers(),
+            "repeating release_staging_buffers should be a no-op"
+        );
+        assert!(atlas.get_texture_view(second.texture_id).is_some());
+        Ok(())
     }
 }

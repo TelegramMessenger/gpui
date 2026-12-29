@@ -70,8 +70,8 @@ use windows::{
                 },
                 DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
-                IDXGISwapChain1,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3,
+                IDXGIFactory6, IDXGISwapChain1,
             },
         },
     },
@@ -191,7 +191,7 @@ struct DirectXResources {
     shows_frame: bool,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
-    depth_stencil_texture: ID3D11Texture2D,
+    depth_stencil_texture: Option<ID3D11Texture2D>,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
     depth_format: DXGI_FORMAT,
 
@@ -690,7 +690,7 @@ impl D3D11Renderer {
 
     fn use_depth_format(&mut self, depth_format: DXGI_FORMAT) -> Result<()> {
         let resources = self.resources.as_mut().context("resources missing")?;
-        if resources.depth_format == depth_format {
+        if resources.depth_stencil_view.is_some() && resources.depth_format == depth_format {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -700,7 +700,7 @@ impl D3D11Renderer {
             self.height,
             depth_format,
         )?;
-        resources.depth_stencil_texture = texture;
+        resources.depth_stencil_texture = Some(texture);
         resources.depth_stencil_view = view;
         resources.depth_format = depth_format;
         Ok(())
@@ -708,7 +708,11 @@ impl D3D11Renderer {
 
     #[cfg(test)]
     pub(crate) fn depth_format(&self) -> Option<DXGI_FORMAT> {
-        Some(self.resources.as_ref()?.depth_format)
+        let resources = self.resources.as_ref()?;
+        resources
+            .depth_stencil_view
+            .is_some()
+            .then_some(resources.depth_format)
     }
 
     fn discard_depth_buffer(&self) -> Option<()> {
@@ -1491,6 +1495,51 @@ impl D3D11Renderer {
         )
     }
 
+    /// Releases transient GPU and CPU buffers while keeping the swap chain configured and
+    /// displaying its last presented frame.
+    pub fn release_idle_buffers(&mut self) -> Result<()> {
+        if self.window_buffers_released || self.skip_draws || self.resources.is_none() {
+            return Ok(());
+        }
+        let mut released = self.effects.release_idle();
+        released |= self.atlas.release_staging_buffers();
+        let had_depth = self
+            .resources
+            .as_ref()
+            .is_some_and(|resources| resources.depth_stencil_view.is_some());
+        if let Some(devices) = &self.devices {
+            let shrunk_buffers = self.pipelines.shrink_buffers(&devices.device)?;
+            let needs_flush = had_depth || shrunk_buffers || released;
+            if needs_flush {
+                let unbound = [None, None, None];
+                // SAFETY: The immediate context is alive. Unbind render targets/depth and
+                // replaced instance SRV slots so released buffers flush immediately while idle.
+                unsafe {
+                    devices.device_context.OMSetRenderTargets(None, None);
+                    devices
+                        .device_context
+                        .VSSetShaderResources(1, Some(&unbound));
+                    devices
+                        .device_context
+                        .PSSetShaderResources(1, Some(&unbound));
+                }
+            }
+            if let Some(resources) = self.resources.as_mut() {
+                resources.depth_stencil_view = None;
+                resources.depth_stencil_texture = None;
+            }
+            if needs_flush {
+                // SAFETY: The context and device remain alive after releasing idle buffers.
+                unsafe { devices.device_context.Flush() };
+                trim_dxgi_device(&devices.device);
+            }
+        }
+        self.path_scratch.release();
+        self.instance_scratch.release();
+        self.redrawn = Vec::new();
+        Ok(())
+    }
+
     /// Returns the swap chain, depth buffer, and transient effect textures of a minimized window
     /// to the GPU while keeping compiled effect shaders cached.
     pub fn release_window_buffers(&mut self) -> Result<()> {
@@ -1501,6 +1550,7 @@ impl D3D11Renderer {
             composition.clear_swap_chain()?;
         }
         self.effects.release_transient();
+        self.atlas.release_staging_buffers();
         if let Some(devices) = &self.devices {
             self.pipelines.shrink_buffers(&devices.device).log_err();
             let unbound = [None, None, None];
@@ -1518,11 +1568,13 @@ impl D3D11Renderer {
             self.resources.take();
             // SAFETY: The context remains alive after releasing the window buffers.
             unsafe { devices.device_context.Flush() };
+            trim_dxgi_device(&devices.device);
         } else {
             self.resources.take();
         }
         self.path_scratch.release();
         self.instance_scratch.release();
+        self.redrawn = Vec::new();
         self.damage.reset();
         self.presented = None;
         self.window_buffers_released = true;
@@ -1901,7 +1953,7 @@ impl DirectXResources {
             shows_frame: false,
             render_target: Some(render_target),
             render_target_view,
-            depth_stencil_texture,
+            depth_stencil_texture: Some(depth_stencil_texture),
             depth_stencil_view,
             depth_format,
             viewport,
@@ -1930,7 +1982,7 @@ impl DirectXResources {
         )?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
-        self.depth_stencil_texture = depth_stencil_texture;
+        self.depth_stencil_texture = Some(depth_stencil_texture);
         self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
         Ok(())
@@ -2416,6 +2468,13 @@ fn create_direct_composition(
 }
 
 /// The color a window's frame starts from before the scene is drawn.
+fn trim_dxgi_device(device: &ID3D11Device) {
+    if let Ok(dxgi_device) = device.cast::<IDXGIDevice3>() {
+        // SAFETY: `dxgi_device` is a live DXGI 1.3 device interface backed by `device`.
+        unsafe { dxgi_device.Trim() };
+    }
+}
+
 fn clear_color(background_appearance: WindowBackgroundAppearance) -> [f32; 4] {
     match background_appearance {
         WindowBackgroundAppearance::Opaque => [1.0f32; 4],
@@ -3411,6 +3470,71 @@ mod tests {
                 && (dirty.bottom - dirty.top) < 64,
             "expected bounded partial Present1 dirty rect, got {dirty:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn release_idle_buffers_drops_depth_shrinks_instances_and_keeps_window_frame() -> Result<()> {
+        let mut renderer = test_renderer(128, 128)?;
+        let initial_quad_capacity = renderer.pipelines.quad_pipeline.instances.initial_capacity;
+        let path_mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(128.0), gpui::px(128.0)),
+            },
+        };
+
+        let mut spike = Scene::default();
+        for i in 0..(initial_quad_capacity * 2) {
+            let x = (i % 16) as f32 * 4.0;
+            let y = ((i / 16) % 16) as f32 * 4.0;
+            spike.insert_primitive(solid_quad(x, y, 4.0, 4.0, gpui::red()));
+        }
+        spike.insert_primitive(triangle_path(16.0, path_mask)?);
+        spike.finish();
+
+        renderer.render(&spike, TEST_CLEAR_COLOR)?;
+        assert!(renderer.depth_format().is_some());
+        assert!(renderer.pipelines.quad_pipeline.instances.capacity > initial_quad_capacity);
+
+        // Stage two adjacent small images in the atlas so CPU staging capacity is allocated.
+        let tile_size = gpui::size(DevicePixels(32), DevicePixels(32));
+        for id in 0..2 {
+            let key = gpui::AtlasKey::Image(gpui::RenderImageParams {
+                image_id: gpui::ImageId(id),
+                frame_index: 0,
+            });
+            renderer.atlas.get_or_insert_with(key, &mut || {
+                Ok(Some((
+                    tile_size,
+                    std::borrow::Cow::Owned(vec![255u8; 32 * 32 * 4]),
+                )))
+            })?;
+        }
+        assert!(renderer.atlas.staging_buffer_bytes() > 0);
+
+        renderer.release_idle_buffers()?;
+        assert!(renderer.depth_format().is_none());
+        assert!(renderer.holds_window_buffers());
+        assert_eq!(
+            renderer.pipelines.quad_pipeline.instances.capacity,
+            initial_quad_capacity
+        );
+        assert_eq!(renderer.atlas.staging_buffer_bytes(), 0);
+        assert_eq!(renderer.redrawn.capacity(), 0);
+
+        // Second idle release must be an idempotent no-op.
+        renderer.release_idle_buffers()?;
+        assert!(renderer.depth_format().is_none());
+
+        // Next draw lazily recreates the depth buffer and renders accurately.
+        let mut next = Scene::default();
+        next.insert_primitive(solid_quad(0.0, 0.0, 128.0, 128.0, gpui::blue()));
+        next.finish();
+        renderer.render(&next, TEST_CLEAR_COLOR)?;
+        assert!(renderer.depth_format().is_some());
+        let image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(image.pixels()[0][0] > 200 && image.pixels()[0][2] < 20);
         Ok(())
     }
 }

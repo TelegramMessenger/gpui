@@ -1,0 +1,1 @@
+gpui_renderer_d3d11, gpui_platform_windows: Release idle D3D11 depth, instance, effect, and atlas staging buffers, trim DXGI residency, and clear idle/hidden DirectWrite emoji, fallback, batch, and font-file caches.

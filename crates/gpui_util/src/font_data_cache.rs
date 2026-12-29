@@ -1,6 +1,8 @@
 use crate::collections::FxHashMap;
 use std::{hash::Hash, sync::Arc};
 
+const DEFAULT_FONT_DATA_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Bounded storage for native text backends that must copy font bytes.
 pub struct FontDataCache<K> {
     files: FxHashMap<K, Arc<Vec<u8>>>,
@@ -11,7 +13,7 @@ impl<K> Default for FontDataCache<K> {
     fn default() -> Self {
         Self {
             files: FxHashMap::default(),
-            remaining: 64 * 1024 * 1024,
+            remaining: DEFAULT_FONT_DATA_CACHE_BYTES,
         }
     }
 }
@@ -35,6 +37,22 @@ impl<K: Eq + Hash> FontDataCache<K> {
         }
         bytes
     }
+
+    /// Drops all cached font files and restores the full cache budget.
+    pub fn clear(&mut self) {
+        self.files = FxHashMap::default();
+        self.remaining = DEFAULT_FONT_DATA_CACHE_BYTES;
+    }
+
+    /// Number of currently cached font files.
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Whether no font files are currently cached.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -55,5 +73,25 @@ mod tests {
         let exact = cache.insert(3, vec![3; 2]);
         assert!(Arc::ptr_eq(&exact, &cache.get(&3).unwrap()));
         assert!(Arc::ptr_eq(&first, &cache.get(&1).unwrap()));
+    }
+
+    #[test]
+    fn clear_drops_cached_entries_and_restores_budget() {
+        let mut cache = FontDataCache {
+            remaining: 4,
+            ..Default::default()
+        };
+        let first = cache.insert(1, vec![1; 4]);
+        assert_eq!(cache.len(), 1);
+        assert!(Arc::ptr_eq(&first, &cache.get(&1).unwrap()));
+        assert!(cache.insert(2, vec![2; 1]).len() == 1);
+        assert!(cache.get(&2).is_none());
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.get(&1).is_none());
+        let after = cache.insert(2, vec![2; 16]);
+        assert_eq!(cache.len(), 1);
+        assert!(Arc::ptr_eq(&after, &cache.get(&2).unwrap()));
     }
 }

@@ -7,7 +7,7 @@
 use std::{cell::LazyCell, sync::OnceLock};
 
 use anyhow::Result;
-use gpui::{FontId, FontRun, GlyphId};
+use gpui::{FontId, FontRun, GlyphId, TextCacheTrimMode};
 use gpui_util::{ResultExt as _, collections::FxHashMap};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -45,6 +45,33 @@ pub(super) struct FallbackFonts {
     /// Leaves all fonts to DirectWrite, to compare both ways.
     #[cfg(test)]
     is_off: bool,
+}
+
+impl FallbackFonts {
+    pub(super) fn trim(&self, mode: TextCacheTrimMode) {
+        let mut served = self.served.lock();
+        match mode {
+            TextCacheTrimMode::Idle => {
+                served.characters = FxHashMap::default();
+                served.clusters = FxHashMap::default();
+                served.len = 0;
+            }
+            TextCacheTrimMode::Hidden => {
+                *served = ServedFonts::default();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_counts(&self) -> (usize, usize, usize, usize) {
+        let served = self.served.lock();
+        (
+            served.fonts.len(),
+            served.mapped.len(),
+            served.characters.len(),
+            served.len,
+        )
+    }
 }
 
 #[derive(Default)]

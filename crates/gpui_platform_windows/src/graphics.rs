@@ -123,6 +123,15 @@ impl GraphicsRenderer {
         }
     }
 
+    pub(crate) fn release_idle_buffers(&mut self) -> Result<()> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.release_idle_buffers(),
+            #[cfg(test)]
+            Self::Unrendered => Ok(()),
+        }
+    }
+
     pub(crate) fn release_window_buffers(&mut self) -> Result<()> {
         match *self {
             #[cfg(feature = "d3d11")]

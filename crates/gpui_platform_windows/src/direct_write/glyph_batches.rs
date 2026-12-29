@@ -117,6 +117,17 @@ impl GlyphBatches {
         self.waiting.len()
     }
 
+    #[cfg(test)]
+    pub(super) fn seen_len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Drops queued glyphs and per-font bitsets while keeping the known rasterized set warm.
+    pub(super) fn trim_idle(&mut self) {
+        self.waiting = VecDeque::new();
+        self.seen = FxHashMap::default();
+    }
+
     /// Returns the glyph of `params` and the new glyphs that follow it, or nothing if DirectWrite
     /// was already asked for its picture.
     pub(super) fn take(&mut self, params: &RenderGlyphParams) -> Vec<GlyphId> {

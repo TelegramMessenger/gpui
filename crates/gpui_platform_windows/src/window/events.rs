@@ -387,6 +387,9 @@ impl WindowsWindowInner {
     }
 
     fn keep_buffers_while(self: &Rc<Self>, shown: bool) {
+        if !shown {
+            self.state.idle_buffer_release.borrow_mut().cancel();
+        }
         // Another hidden notification does not mean the window used its buffers again.
         if !shown && self.state.buffer_release.borrow().is_hidden() {
             return;

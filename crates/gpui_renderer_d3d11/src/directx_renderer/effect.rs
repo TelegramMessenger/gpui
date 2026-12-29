@@ -224,10 +224,54 @@ impl Effects {
     /// Releases transient frame/effect GPU resources (snapshot, pooled textures, cached images,
     /// and dynamic uniform/storage buffers) while preserving compiled shaders and fixed states.
     pub(super) fn release_transient(&mut self) {
+        self.release_programs();
         self.snapshot = None;
         self.pool.clear();
         self.images.clear();
+        self.images.shrink_to_fit();
         self.buffers.clear();
+        self.buffers.shrink_to_fit();
+    }
+
+    /// Releases transient GPU resources held between frames while keeping live effect images and
+    /// compiled shaders cached.
+    pub(super) fn release_idle(&mut self) -> bool {
+        self.release_programs();
+        let mut released = self.snapshot.take().is_some();
+        if !self.pool.is_empty() {
+            self.pool.clear();
+            released = true;
+        }
+        if !self.buffers.is_empty() || self.buffers.capacity() > 0 {
+            self.buffers.clear();
+            self.buffers.shrink_to_fit();
+            released = true;
+        }
+        let before_images = self.images.len();
+        self.images
+            .retain(|_, image| image.owner.strong_count() > 0);
+        if self.images.len() < before_images {
+            released = true;
+        }
+        if self.images.is_empty() && self.images.capacity() > 0 {
+            self.images.shrink_to_fit();
+        }
+        released
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_snapshot(&self) -> bool {
+        self.snapshot.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffer_count(&self) -> usize {
+        self.buffers.len()
     }
 
     /// Starts over on a new device. Compiled shaders are kept, so nothing has to wait for them again.
@@ -2954,6 +2998,85 @@ mod tests {
                 .is_err()
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn release_idle_drops_snapshot_pool_buffers_and_expired_images_but_keeps_live_images()
+    -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let live_image = test_effects::green_image();
+        let dropped_image = Rc::new(EffectImage {
+            texture: EffectTexture {
+                size: [4, 4],
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            },
+            contents: EffectContents::Pixels(vec![255; 4 * 4 * 4]),
+        });
+        let draw_image = |image: &Rc<EffectImage>| {
+            let shader = EffectShader {
+                label: "idle_image_test",
+                half_source: None,
+                source: "
+                    @group(0) @binding(0) var image: texture_2d<f32>;
+                    @group(0) @binding(1) var linear: sampler;
+                    @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                        var corners = array(vec2f(-1., -1.), vec2f(1., -1.), vec2f(-1., 1.), vec2f(1., 1.));
+                        return vec4f(corners[i], 0., 1.);
+                    }
+                    @fragment fn fragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
+                        return textureSample(image, linear, at.xy / vec2f(64., 64.));
+                    }
+                ",
+            };
+            BackdropEffect {
+                bounds: bounds(0., 0., 64., 64.),
+                textures: Vec::new(),
+                steps: vec![EffectStep::Draw {
+                    shader,
+                    vertex: "vertex",
+                    fragment: "fragment",
+                    bindings: vec![
+                        EffectBinding::Image(image.clone()),
+                        EffectBinding::LinearSampler,
+                    ],
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    area: Some(bounds(0., 0., 64., 64.)),
+                    vertices: 0..4,
+                }],
+            }
+        };
+
+        let first_scene = scene([
+            test_effects::channel_rotation([0., 0., 64., 64.], SIZE),
+            draw_image(&live_image),
+            draw_image(&dropped_image),
+        ]);
+        render(&mut renderer, &first_scene)?;
+        assert!(renderer.effects.has_snapshot());
+        assert!(!renderer.effects.pool.is_empty());
+        assert!(renderer.effects.buffer_count() > 0);
+        assert_eq!(renderer.effects.cached_image_count(), 2);
+
+        drop(first_scene);
+        drop(dropped_image);
+        renderer.release_idle_buffers()?;
+        assert!(!renderer.effects.has_snapshot());
+        assert!(renderer.effects.pool.is_empty());
+        assert_eq!(renderer.effects.buffer_count(), 0);
+        assert_eq!(renderer.effects.cached_image_count(), 1);
+
+        // Rendering again after idle release recreates snapshot/pool and reuses the live image.
+        let second_scene = scene([
+            test_effects::channel_rotation([0., 0., 64., 64.], SIZE),
+            draw_image(&live_image),
+        ]);
+        let after_idle = render(&mut renderer, &second_scene)?;
+        let mut fresh = test_renderer(64, 64)?;
+        let reference = render(&mut fresh, &second_scene)?;
+        assert!(after_idle == reference);
         Ok(())
     }
 }
