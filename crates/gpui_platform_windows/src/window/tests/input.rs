@@ -38,7 +38,7 @@ use windows::{
         },
         UI::{
             Input::{
-                KeyboardAndMouse::{GetCapture, VK_F8, VK_RETURN},
+                KeyboardAndMouse::{GetCapture, VK_CLEAR, VK_F8, VK_PAUSE, VK_RETURN},
                 Pointer::POINTER_FLAGS,
             },
             Shell::SHCreateDataObject,
@@ -181,13 +181,14 @@ fn handled_keys_end_the_pending_dead_key() -> anyhow::Result<()> {
 }
 
 #[test]
-fn function_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
+fn non_text_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
     let platform = Rc::new(WindowsPlatform::for_window_tests()?);
-    let (down, up) = inspect_window_on(
+    let events = inspect_window_on(
         platform.clone(),
         WindowBounds::Windowed,
         None,
-        async move |_, hwnd, _| {
+        async move |cx, hwnd, _| {
+            use gpui::FutureExt as _;
             let (send, mut received) = mpsc::unbounded();
             let inner = platform.window_for_test(hwnd).unwrap();
             inner.state.callbacks.input.set(Box::new(move |event| {
@@ -200,20 +201,44 @@ fn function_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
                 }
             }));
             // Key down goes through the message loop's accelerator translation.
-            let key = WPARAM(VK_F8.0.into());
-            let down = 1 | (0x42 << 16);
-            // SAFETY: Both messages target a live test HWND and carry only values.
-            unsafe {
-                PostMessageW(Some(hwnd), WM_KEYDOWN, key, LPARAM(down)).unwrap();
-                PostMessageW(Some(hwnd), WM_KEYUP, key, LPARAM(down | (3 << 30))).unwrap();
+            for (key, scan) in [(VK_PAUSE, 0x45), (VK_CLEAR, 0x4c), (VK_F8, 0x42)] {
+                let key = WPARAM(key.0.into());
+                let down = 1 | (scan << 16);
+                // SAFETY: Both messages target a live test HWND and carry only values.
+                unsafe {
+                    PostMessageW(Some(hwnd), WM_KEYDOWN, key, LPARAM(down)).unwrap();
+                    PostMessageW(Some(hwnd), WM_KEYUP, key, LPARAM(down | (3 << 30))).unwrap();
+                }
             }
-            (received.next().await, received.next().await)
+            let mut events = Vec::new();
+            while let Some(event) = received
+                .next()
+                .with_timeout(Duration::from_secs(5), cx.background_executor())
+                .await?
+            {
+                match event {
+                    PlatformInput::KeyDown(event) if !event.is_held => {
+                        events.push((event.keystroke.key, true))
+                    }
+                    PlatformInput::KeyUp(event) => {
+                        let last = event.keystroke.key == "f8";
+                        events.push((event.keystroke.key, false));
+                        if last {
+                            break;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            anyhow::Ok(events)
         },
-    )?;
-    assert!(
-        matches!(down, Some(PlatformInput::KeyDown(event)) if event.keystroke.key == "f8" && !event.is_held)
+    )??;
+    assert_eq!(
+        events,
+        ["pause", "clear", "f8"]
+            .map(|key| [(key.to_string(), true), (key.to_string(), false)])
+            .concat()
     );
-    assert!(matches!(up, Some(PlatformInput::KeyUp(event)) if event.keystroke.key == "f8"));
     Ok(())
 }
 
