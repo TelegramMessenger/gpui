@@ -40,6 +40,10 @@ pub(super) fn saver_is_on(state: screensaver::State) -> bool {
     state == screensaver::State::ON || state == screensaver::State::CYCLE
 }
 
+pub(super) fn saver_state_is_on(state: u8) -> bool {
+    state == u8::from(screensaver::State::ON) || state == u8::from(screensaver::State::CYCLE)
+}
+
 /// Asks the server to say when its screen saver starts and ends. Returns whether it is on now.
 pub(super) fn watch_screen_saver(
     connection: &XCBConnection,
@@ -53,7 +57,7 @@ pub(super) fn watch_screen_saver(
         .screensaver_select_input(root, screensaver::Event::NOTIFY_MASK)?
         .check()?;
     let info = connection.screensaver_query_info(root)?.reply()?;
-    Ok(info.state == u8::from(screensaver::State::ON))
+    Ok(saver_state_is_on(info.state))
 }
 
 /// Sends `true` when a screen locker covers the desktop, and `false` when it ends.
@@ -174,4 +178,12 @@ mod tests {
             }
         })
     }
+
+    #[test]
+    fn query_info_state_cycle_is_on() {
+        assert!(saver_state_is_on(u8::from(screensaver::State::ON)));
+        assert!(saver_state_is_on(u8::from(screensaver::State::CYCLE)));
+        assert!(!saver_state_is_on(u8::from(screensaver::State::OFF)));
+    }
+
 }
