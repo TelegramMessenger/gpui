@@ -14,9 +14,10 @@ use anyhow::{Context, Result};
 use gpui::{
     BackdropEffect, Bounds, DamageRegion, EffectBinding, EffectBlend, EffectBuild, EffectContents,
     EffectEntryPoints, EffectFormat, EffectImage, EffectPrograms, EffectShader, EffectSource,
-    EffectState, EffectStep, EffectTarget, EffectTexture, EffectTexturePool, PaintCustom,
-    PlacedEffect, ScaledPixels, Scene, effect_scissor,
+    EffectState, EffectStep, EffectTarget, EffectTexture, EffectTexturePool, MAX_DAMAGE_REGIONS,
+    PaintCustom, PlacedEffect, ScaledPixels, Scene, effect_scissor,
 };
+use gpui_util::defer;
 use windows::Win32::Graphics::{
     Direct3D::{
         D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D11_SRV_DIMENSION_BUFFEREX,
@@ -31,7 +32,7 @@ use windows::Win32::Graphics::{
 };
 
 use super::effect_shaders::{Bytecode, COMPILER, CONSTANTS_SLOT, Program};
-use super::{SharedShaders, rect, update_buffer};
+use super::{SharedShaders, create_immutable_constant_buffer, rect};
 
 /// How many frames a temporary texture or buffer survives without being used.
 const IDLE_FRAMES: u64 = 2;
@@ -43,6 +44,10 @@ const MAX_SAMPLERS: u32 = D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
 const MAX_UNIFORM_BYTES: usize = 64 << 10;
 const MAX_STORAGE_BYTES: usize = 128 << 20;
 const MAX_EFFECT_IMAGE_DEPTH: usize = 16;
+/// Small dynamic buffers up to this size cache their uploaded bits so repeated steps skip `Map`.
+const MAX_CACHED_BUFFER_BYTES: usize = 256;
+/// Caps how many small cached buffers are retained across steps in a frame.
+const MAX_CACHED_BUFFERS: usize = 64;
 
 /// GPU objects for backdrop effects, reused across frames.
 pub(super) struct Effects {
@@ -68,9 +73,15 @@ pub(super) struct Effects {
     snapshot: Option<Rc<Texture>>,
     #[cfg(test)]
     pub(super) dispatches: usize,
+    #[cfg(test)]
+    pub(super) buffer_maps: usize,
+    #[cfg(test)]
+    pub(super) vs_srv_unbinds: usize,
     pub(super) pool: EffectTexturePool<EffectTexture, Rc<Texture>>,
     images: HashMap<*const EffectImage, CachedImage>,
     buffers: Vec<PooledBuffer>,
+    resolved: Vec<Resource>,
+    wanted: Vec<Wanted>,
 }
 
 /// What a step runs.
@@ -96,6 +107,16 @@ struct FixedState {
     sampler: Option<ID3D11SamplerState>,
     replace: ID3D11BlendState,
     source_over: ID3D11BlendState,
+    zero_constants: Option<ID3D11Buffer>,
+}
+
+/// Deduplicates fixed pipeline state across consecutive draw steps of a single effect run.
+#[derive(Default)]
+struct DrawPassState {
+    initialized: bool,
+    blend: Option<EffectBlend>,
+    viewport: Option<[u32; 2]>,
+    zero_constants_bound: bool,
 }
 
 /// A texture and a view of it for everything that its format allows.
@@ -117,14 +138,35 @@ struct CachedImage {
     texture: Rc<Texture>,
 }
 
-/// A buffer that gets new contents for every step that uses it.
+/// A buffer that gets new contents when its uploaded values change.
 struct PooledBuffer {
     kind: BufferKind,
     bytes: usize,
     buffer: ID3D11Buffer,
     view: Option<ID3D11ShaderResourceView>,
     in_use: bool,
+    used_this_frame: bool,
     last_frame: u64,
+    cached_values: Vec<u32>,
+}
+
+impl PooledBuffer {
+    fn matches(&self, values: &[f32]) -> bool {
+        self.cached_values.len() == values.len()
+            && self
+                .cached_values
+                .iter()
+                .zip(values)
+                .all(|(&cached, value)| cached == value.to_bits())
+    }
+
+    fn remember(&mut self, values: &[f32], cacheable: bool) {
+        self.cached_values.clear();
+        if cacheable {
+            self.cached_values
+                .extend(values.iter().map(|value| value.to_bits()));
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -208,9 +250,15 @@ impl Effects {
             snapshot: None,
             #[cfg(test)]
             dispatches: 0,
+            #[cfg(test)]
+            buffer_maps: 0,
+            #[cfg(test)]
+            vs_srv_unbinds: 0,
             pool: EffectTexturePool::default(),
             images: HashMap::new(),
             buffers: Vec::new(),
+            resolved: Vec::new(),
+            wanted: Vec::new(),
         }
     }
 
@@ -231,6 +279,10 @@ impl Effects {
         self.images.shrink_to_fit();
         self.buffers.clear();
         self.buffers.shrink_to_fit();
+        self.resolved.clear();
+        self.resolved.shrink_to_fit();
+        self.wanted.clear();
+        self.wanted.shrink_to_fit();
     }
 
     /// Releases transient GPU resources held between frames while keeping live effect images and
@@ -247,6 +299,10 @@ impl Effects {
             self.buffers.shrink_to_fit();
             released = true;
         }
+        self.resolved.clear();
+        self.resolved.shrink_to_fit();
+        self.wanted.clear();
+        self.wanted.shrink_to_fit();
         let before_images = self.images.len();
         self.images
             .retain(|_, image| image.owner.strong_count() > 0);
@@ -393,6 +449,7 @@ impl Effects {
         // has to do without effects.
         let (mut decides, mut lacks_shaders) = (false, false);
         let mut runs = Vec::with_capacity(scene.customs.len());
+        let mut wanted = std::mem::take(&mut self.wanted);
         for custom in &scene.customs {
             let Some(placed) = custom.effect() else {
                 runs.push(false);
@@ -404,7 +461,7 @@ impl Effects {
             }
             visible = true;
             let effect = &placed.effect;
-            let mut wanted = Vec::with_capacity(effect.steps.len());
+            wanted.clear();
             let checked =
                 self.collect_wanted(&effect.textures, &effect.steps, None, 0, &mut wanted);
             let is_generated = |(source, _): &Wanted| matches!(source, EffectSource::Program(_));
@@ -428,6 +485,8 @@ impl Effects {
             reads_frame |= runs_now && effect.steps.iter().any(EffectStep::reads_frame);
             runs.push(runs_now);
         }
+        wanted.clear();
+        self.wanted = wanted;
 
         if !visible {
             return Ok((runs, false));
@@ -493,6 +552,7 @@ impl Effects {
             .retain(|pooled| pooled.last_frame + IDLE_FRAMES >= frame);
         for pooled in &mut self.buffers {
             pooled.in_use = false;
+            pooled.used_this_frame = false;
         }
         self.images
             .retain(|_, image| image.owner.strong_count() > 0);
@@ -506,9 +566,31 @@ impl Effects {
     fn prepare(&mut self, device: &ID3D11Device, wanted: &[Wanted]) -> Result<bool> {
         let mut ready = true;
         for (source, entry_points) in wanted {
-            ready &= self.shaders(device, source, *entry_points)?.is_some();
+            ready &= self.shader_ready(device, source, *entry_points)?;
         }
         Ok(ready)
+    }
+
+    /// Checks whether a step's shaders are compiled and cached without cloning COM shader pointers
+    /// on the fast path.
+    fn shader_ready(
+        &mut self,
+        device: &ID3D11Device,
+        source: &EffectSource,
+        entry_points: EffectEntryPoints,
+    ) -> Result<bool> {
+        let program = Program::new(source, entry_points);
+        let is_fixed = matches!(source, EffectSource::Shader(_));
+        if let Some(known) = self.shaders.effects().programs.get(&program) {
+            return match known {
+                Some(_) => Ok(true),
+                None => {
+                    self.has_broken_shader |= is_fixed;
+                    anyhow::bail!(cant_run(source, entry_points))
+                }
+            };
+        }
+        Ok(self.shaders(device, source, entry_points)?.is_some())
     }
 
     /// Checks `steps` and adds what they run to `wanted`, also for the images that they need and that aren't drawn yet.
@@ -685,6 +767,7 @@ impl Effects {
         };
         // The part of the frame that changed since it was last copied to the snapshot.
         let mut stale = Some(effect.bounds);
+        let mut draw_state = DrawPassState::default();
         for step in &effect.steps[first..] {
             if step.reads_frame()
                 && let Some(area) = stale.take()
@@ -693,7 +776,10 @@ impl Effects {
                 copy_area(context, frame, &snapshot.texture, area);
             }
             match step {
-                EffectStep::Compute { .. } => self.compute(device, context, step, &sources)?,
+                EffectStep::Compute { .. } => {
+                    self.compute(device, context, step, &sources)?;
+                    draw_state = DrawPassState::default();
+                }
                 EffectStep::Draw {
                     target: EffectTarget::Frame,
                     area,
@@ -711,13 +797,20 @@ impl Effects {
                         .unwrap_or_default();
                     if !scissors.is_empty() {
                         self.draw(
-                            device, context, step, &sources, frame.view, frame.size, &scissors,
+                            device,
+                            context,
+                            step,
+                            &sources,
+                            frame.view,
+                            frame.size,
+                            scissors.as_slice(),
+                            &mut draw_state,
                         )?;
                         stale = Some(stale.map_or(area, |stale| stale.union(&area)));
                     }
                 }
                 EffectStep::Draw { .. } | EffectStep::Program { .. } => {
-                    self.draw_offscreen(device, context, step, &sources)?;
+                    self.draw_offscreen(device, context, step, &sources, &mut draw_state)?;
                 }
             }
         }
@@ -807,13 +900,21 @@ impl Effects {
                         snapshot: None,
                         image: Some(&texture),
                     };
+                    let mut draw_state = DrawPassState::default();
                     for step in steps {
                         match step {
                             EffectStep::Compute { .. } => {
                                 self.compute(device, context, step, &sources)?;
+                                draw_state = DrawPassState::default();
                             }
                             EffectStep::Draw { .. } | EffectStep::Program { .. } => {
-                                self.draw_offscreen(device, context, step, &sources)?;
+                                self.draw_offscreen(
+                                    device,
+                                    context,
+                                    step,
+                                    &sources,
+                                    &mut draw_state,
+                                )?;
                             }
                         }
                     }
@@ -863,36 +964,44 @@ impl Effects {
         let Some(Shaders::Compute(shader)) = self.shaders(device, &source, entry_points)? else {
             anyhow::bail!("the shader isn't ready");
         };
-        let resources = self.resolve_all(device, context, step, sources)?;
+        self.resolve_into(device, context, step, sources)?;
         let constants = self.constants(device, context, [*x, *y, 1])?;
+        let mut max_cs_srv = 0usize;
+        let mut bound_uav = false;
         // SAFETY: everything belongs to this device, and the slices outlive the calls. A resource can't be bound for
         // writing and reading at once, so the last target is unbound first and this one afterwards.
         unsafe {
             context.OMSetRenderTargets(None, None);
             context.CSSetShader(&shader, None);
             context.CSSetConstantBuffers(CONSTANTS_SLOT, Some(&[constants]));
-            for (slot, resource) in resources.iter().enumerate() {
-                let slot = slot as u32;
+            for (slot, resource) in self.resolved.iter().enumerate() {
+                let slot_u32 = slot as u32;
                 match resource {
                     Resource::Texture(view) | Resource::Storage(view) => {
-                        context.CSSetShaderResources(slot, Some(std::slice::from_ref(view)));
+                        context.CSSetShaderResources(slot_u32, Some(std::slice::from_ref(view)));
+                        max_cs_srv = slot + 1;
                     }
                     Resource::Target(view) => {
                         context.CSSetUnorderedAccessViews(0, 1, Some(view), None);
+                        bound_uav = true;
                     }
                     Resource::Sampler(sampler) => {
-                        context.CSSetSamplers(slot, Some(std::slice::from_ref(sampler)));
+                        context.CSSetSamplers(slot_u32, Some(std::slice::from_ref(sampler)));
                     }
                     Resource::Uniform(buffer) => {
-                        context.CSSetConstantBuffers(slot, Some(std::slice::from_ref(buffer)));
+                        context.CSSetConstantBuffers(slot_u32, Some(std::slice::from_ref(buffer)));
                     }
                 }
             }
             context.Dispatch(*x, *y, 1);
-            context.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
-            unbind_shader_resources(resources.len(), |slot, unbound| {
-                context.CSSetShaderResources(slot, Some(unbound));
-            });
+            if bound_uav {
+                context.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+            }
+            if max_cs_srv > 0 {
+                unbind_shader_resources(max_cs_srv, |slot, unbound| {
+                    context.CSSetShaderResources(slot, Some(unbound));
+                });
+            }
         }
         #[cfg(test)]
         {
@@ -907,6 +1016,7 @@ impl Effects {
         context: &ID3D11DeviceContext,
         step: &EffectStep,
         sources: &Sources<'_>,
+        draw_state: &mut DrawPassState,
     ) -> Result<()> {
         let (EffectStep::Draw { target, area, .. } | EffectStep::Program { target, area, .. }) =
             step
@@ -949,6 +1059,7 @@ impl Effects {
                 view,
                 size,
                 &[scissor.into()],
+                draw_state,
             ),
             None => Ok(()),
         }
@@ -964,8 +1075,11 @@ impl Effects {
         target: &Option<ID3D11RenderTargetView>,
         size: [u32; 2],
         scissors: &[DamageRegion],
+        draw_state: &mut DrawPassState,
     ) -> Result<()> {
-        let result = self.draw_inner(device, context, step, sources, target, size, scissors);
+        let result = self.draw_inner(
+            device, context, step, sources, target, size, scissors, draw_state,
+        );
         self.return_buffers();
         result
     }
@@ -980,17 +1094,18 @@ impl Effects {
         target: &Option<ID3D11RenderTargetView>,
         [width, height]: [u32; 2],
         scissors: &[DamageRegion],
+        draw_state: &mut DrawPassState,
     ) -> Result<()> {
         let (blend, vertices, instances) = match step {
             EffectStep::Draw {
                 blend, vertices, ..
-            } => (blend, vertices, 0..1),
+            } => (*blend, vertices, 0..1),
             EffectStep::Program {
                 blend,
                 vertices,
                 instances,
                 ..
-            } => (blend, vertices, instances.clone()),
+            } => (*blend, vertices, instances.clone()),
             EffectStep::Compute { .. } => anyhow::bail!("not a draw"),
         };
         let vertex_count = u32::try_from(vertices.len()).context("too many vertices in effect")?;
@@ -1005,49 +1120,71 @@ impl Effects {
         };
         anyhow::ensure!(target.is_some(), "can't draw to this format");
         let fixed = self.fixed(device)?;
-        let resources = self.resolve_all(device, context, step, sources)?;
-        let constants = self.constants(device, context, [vertices.start, instances.start, 0])?;
-        let blend = match blend {
+        self.resolve_into(device, context, step, sources)?;
+        let is_zero_constants = vertices.start == 0 && instances.start == 0;
+        let constants = if is_zero_constants && draw_state.zero_constants_bound {
+            None
+        } else {
+            Some(self.constants(device, context, [vertices.start, instances.start, 0])?)
+        };
+        let blend_state = match blend {
             EffectBlend::Replace => &fixed.replace,
             EffectBlend::SourceOver => &fixed.source_over,
         };
-        let viewport = D3D11_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: width as f32,
-            Height: height as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
+        let mut max_vs_srv = 0usize;
+        let mut max_ps_srv = 0usize;
         // SAFETY: everything belongs to this device, and the slices outlive the calls.
         unsafe {
             // Without a depth buffer the depth test passes everywhere.
             context.OMSetRenderTargets(Some(std::slice::from_ref(target)), None);
-            context.OMSetBlendState(blend, None, u32::MAX);
-            context.OMSetDepthStencilState(None, 0);
-            context.RSSetViewports(Some(&[viewport]));
-            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            if !draw_state.initialized {
+                context.OMSetDepthStencilState(None, 0);
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                draw_state.initialized = true;
+            }
+            if draw_state.blend != Some(blend) {
+                context.OMSetBlendState(blend_state, None, u32::MAX);
+                draw_state.blend = Some(blend);
+            }
+            if draw_state.viewport != Some([width, height]) {
+                let viewport = D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: width as f32,
+                    Height: height as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                context.RSSetViewports(Some(&[viewport]));
+                draw_state.viewport = Some([width, height]);
+            }
             context.VSSetShader(&vertex, None);
             context.PSSetShader(&fragment, None);
-            context.VSSetConstantBuffers(CONSTANTS_SLOT, Some(&[constants]));
-            for (slot, resource) in resources.iter().enumerate() {
-                let slot = slot as u32;
+            if let Some(constants) = constants {
+                context.VSSetConstantBuffers(CONSTANTS_SLOT, Some(&[constants]));
+                draw_state.zero_constants_bound = is_zero_constants;
+            }
+            for (slot, resource) in self.resolved.iter().enumerate() {
+                let slot_u32 = slot as u32;
                 match resource {
                     Resource::Texture(view) => {
-                        context.PSSetShaderResources(slot, Some(std::slice::from_ref(view)));
+                        context.PSSetShaderResources(slot_u32, Some(std::slice::from_ref(view)));
+                        max_ps_srv = slot + 1;
                     }
                     Resource::Sampler(sampler) => {
-                        context.PSSetSamplers(slot, Some(std::slice::from_ref(sampler)));
+                        context.PSSetSamplers(slot_u32, Some(std::slice::from_ref(sampler)));
                     }
                     Resource::Uniform(buffer) => {
                         let buffer = Some(std::slice::from_ref(buffer));
-                        context.VSSetConstantBuffers(slot, buffer);
-                        context.PSSetConstantBuffers(slot, buffer);
+                        context.VSSetConstantBuffers(slot_u32, buffer);
+                        context.PSSetConstantBuffers(slot_u32, buffer);
                     }
                     Resource::Storage(view) => {
                         let view = Some(std::slice::from_ref(view));
-                        context.VSSetShaderResources(slot, view);
-                        context.PSSetShaderResources(slot, view);
+                        context.VSSetShaderResources(slot_u32, view);
+                        context.PSSetShaderResources(slot_u32, view);
+                        max_vs_srv = slot + 1;
+                        max_ps_srv = slot + 1;
                     }
                     Resource::Target(_) => {}
                 }
@@ -1061,25 +1198,41 @@ impl Effects {
                     instances.start,
                 );
             }
-            unbind_shader_resources(resources.len(), |slot, unbound| {
-                context.VSSetShaderResources(slot, Some(unbound));
-                context.PSSetShaderResources(slot, Some(unbound));
-            });
+            if max_vs_srv > 0 {
+                #[cfg(test)]
+                {
+                    self.vs_srv_unbinds += 1;
+                }
+                unbind_shader_resources(max_vs_srv, |slot, unbound| {
+                    context.VSSetShaderResources(slot, Some(unbound));
+                });
+            }
+            if max_ps_srv > 0 {
+                unbind_shader_resources(max_ps_srv, |slot, unbound| {
+                    context.PSSetShaderResources(slot, Some(unbound));
+                });
+            }
         }
         Ok(())
     }
 
-    fn resolve_all(
+    fn resolve_into(
         &mut self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         step: &EffectStep,
         sources: &Sources<'_>,
-    ) -> Result<Vec<Resource>> {
-        step.resources()
-            .iter()
-            .map(|binding| self.resolve(device, context, binding, step.target(), sources))
-            .collect()
+    ) -> Result<()> {
+        let mut resolved = std::mem::take(&mut self.resolved);
+        resolved.clear();
+        let result = (|| -> Result<()> {
+            for binding in step.resources() {
+                resolved.push(self.resolve(device, context, binding, step.target(), sources)?);
+            }
+            Ok(())
+        })();
+        self.resolved = resolved;
+        result
     }
 
     fn resolve(
@@ -1141,13 +1294,17 @@ impl Effects {
         context: &ID3D11DeviceContext,
         [x, y, z]: [u32; 3],
     ) -> Result<Option<ID3D11Buffer>> {
+        if [x, y, z] == [0, 0, 0] {
+            return Ok(self.fixed(device)?.zero_constants);
+        }
         let values = [x, y, z, 0].map(f32::from_bits);
         let buffer = self.buffer(device, context, BufferKind::Uniform, 16, &values)?;
         Ok(Some(buffer.buffer.clone()))
     }
 
-    /// Returns a buffer of `bytes` that starts with `values` and that no other binding of the step has. The driver
-    /// keeps the contents apart that it had for earlier steps.
+    /// Returns a buffer of `bytes` that starts with `values`. Small repeated buffers reuse their
+    /// already-uploaded GPU contents without remapping; otherwise a pooled buffer is rewritten via
+    /// `D3D11_MAP_WRITE_DISCARD` so earlier steps keep their data.
     fn buffer(
         &mut self,
         device: &ID3D11Device,
@@ -1156,11 +1313,37 @@ impl Effects {
         bytes: usize,
         values: &[f32],
     ) -> Result<&PooledBuffer> {
-        let free = self
+        let frame = self.pool.frame();
+        let cacheable = bytes <= MAX_CACHED_BUFFER_BYTES;
+        if cacheable
+            && let Some(hit) = self.buffers.iter().position(|pooled| {
+                pooled.kind == kind && pooled.bytes == bytes && pooled.matches(values)
+            })
+        {
+            let pooled = &mut self.buffers[hit];
+            pooled.in_use = true;
+            pooled.used_this_frame = true;
+            pooled.last_frame = frame;
+            return Ok(pooled);
+        }
+
+        let reuse = self
             .buffers
             .iter()
-            .position(|pooled| !pooled.in_use && pooled.kind == kind && pooled.bytes == bytes);
-        let index = match free {
+            .position(|pooled| {
+                !pooled.in_use
+                    && !pooled.used_this_frame
+                    && pooled.kind == kind
+                    && pooled.bytes == bytes
+            })
+            .or_else(|| {
+                (!cacheable || self.buffers.len() >= MAX_CACHED_BUFFERS).then(|| {
+                    self.buffers.iter().position(|pooled| {
+                        !pooled.in_use && pooled.kind == kind && pooled.bytes == bytes
+                    })
+                })?
+            });
+        let index = match reuse {
             Some(index) => index,
             None => {
                 self.buffers.push(PooledBuffer::new(device, kind, bytes)?);
@@ -1169,18 +1352,19 @@ impl Effects {
         };
         let pooled = &mut self.buffers[index];
         pooled.in_use = true;
-        pooled.last_frame = self.pool.frame();
-        if size_of_val(values) == bytes {
-            update_buffer(context, &pooled.buffer, values)?;
-        } else {
-            let mut padded = values.to_vec();
-            padded.resize(bytes / size_of::<f32>(), 0.0);
-            update_buffer(context, &pooled.buffer, &padded)?;
+        pooled.used_this_frame = true;
+        pooled.last_frame = frame;
+        update_padded_f32_buffer(context, &pooled.buffer, bytes, values)?;
+        pooled.remember(values, cacheable);
+        #[cfg(test)]
+        {
+            self.buffer_maps += 1;
         }
         Ok(pooled)
     }
 
     fn return_buffers(&mut self) {
+        self.resolved.clear();
         for pooled in &mut self.buffers {
             pooled.in_use = false;
         }
@@ -1236,7 +1420,9 @@ impl PooledBuffer {
             buffer,
             view,
             in_use: false,
+            used_this_frame: false,
             last_frame: 0,
+            cached_values: Vec::new(),
         })
     }
 }
@@ -1401,8 +1587,46 @@ impl FixedState {
             sampler,
             replace: blend_state(false)?,
             source_over: blend_state(true)?,
+            zero_constants: create_immutable_constant_buffer(device, &[0u32; 4])?,
         })
     }
+}
+
+fn update_padded_f32_buffer(
+    device_context: &ID3D11DeviceContext,
+    buffer: &ID3D11Buffer,
+    bytes: usize,
+    values: &[f32],
+) -> Result<()> {
+    let src_bytes = size_of_val(values);
+    anyhow::ensure!(
+        src_bytes <= bytes,
+        "effect buffer upload ({src_bytes} bytes) exceeds buffer size ({bytes} bytes)"
+    );
+    let mut dest = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: `buffer` is a live dynamic buffer on `device_context`.
+    unsafe {
+        device_context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut dest))?;
+    }
+    let _unmap = defer(|| {
+        // SAFETY: `Map` succeeded above and `buffer` stays alive while `_unmap` is live.
+        unsafe { device_context.Unmap(buffer, 0) };
+    });
+    anyhow::ensure!(
+        !dest.pData.is_null(),
+        "dynamic effect buffer map returned null data pointer"
+    );
+    // SAFETY: `dest.pData` is non-null and mapped for write with capacity `>= bytes >= src_bytes`.
+    unsafe {
+        let dst = dest.pData.cast::<u8>();
+        if src_bytes > 0 {
+            std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), dst, src_bytes);
+        }
+        if bytes > src_bytes {
+            std::ptr::write_bytes(dst.add(src_bytes), 0, bytes - src_bytes);
+        }
+    }
+    Ok(())
 }
 
 fn unbind_shader_resources(
@@ -1558,10 +1782,69 @@ fn check_step(
     Ok(())
 }
 
+/// Stack-backed damage parts for the common case (`<= MAX_DAMAGE_REGIONS`), falling back to heap
+/// storage only if more regions are supplied.
+enum DamageParts {
+    Inline {
+        rects: [DamageRegion; MAX_DAMAGE_REGIONS],
+        len: usize,
+    },
+    Overflow(Vec<DamageRegion>),
+}
+
+impl Default for DamageParts {
+    fn default() -> Self {
+        Self::Inline {
+            rects: [DamageRegion {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            }; MAX_DAMAGE_REGIONS],
+            len: 0,
+        }
+    }
+}
+
+impl DamageParts {
+    fn push(&mut self, region: DamageRegion) {
+        match self {
+            Self::Inline { rects, len } if *len < MAX_DAMAGE_REGIONS => {
+                rects[*len] = region;
+                *len += 1;
+            }
+            Self::Inline { rects, len } => {
+                let mut overflow = Vec::with_capacity(*len + 1);
+                overflow.extend_from_slice(&rects[..*len]);
+                overflow.push(region);
+                *self = Self::Overflow(overflow);
+            }
+            Self::Overflow(overflow) => overflow.push(region),
+        }
+    }
+
+    fn as_slice(&self) -> &[DamageRegion] {
+        match self {
+            Self::Inline { rects, len } => &rects[..*len],
+            Self::Overflow(overflow) => overflow.as_slice(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
 /// The parts of `regions` inside `area`.
-fn parts(regions: &[DamageRegion], area: DamageRegion) -> Vec<DamageRegion> {
-    let parts = regions.iter().map(|region| region.intersect(area));
-    parts.filter(|part| !part.is_empty()).collect()
+fn parts(regions: &[DamageRegion], area: DamageRegion) -> DamageParts {
+    let mut result = DamageParts::default();
+    for region in regions {
+        let part = region.intersect(area);
+        if !part.is_empty() {
+            result.push(part);
+        }
+    }
+    result
 }
 
 /// Copies what is redrawn of `area`. No other part of the snapshot is read.
@@ -1575,7 +1858,7 @@ fn copy_area(
     let Some(area) = effect_scissor(area, None, width, height) else {
         return;
     };
-    for part in parts(frame.regions, area.into()) {
+    for &part in parts(frame.regions, area.into()).as_slice() {
         let [left, top, right, bottom] =
             [part.left, part.top, part.right, part.bottom].map(|edge| edge as u32);
         let source = D3D11_BOX {
@@ -2918,6 +3201,7 @@ mod tests {
                         right: 64,
                         bottom: 64,
                     }],
+                    &mut DrawPassState::default(),
                 )
                 .is_err()
         );
@@ -3092,6 +3376,162 @@ mod tests {
         let mut fresh = test_renderer(64, 64)?;
         let reference = render(&mut fresh, &second_scene)?;
         assert!(after_idle == reference);
+        Ok(())
+    }
+
+    #[test]
+    fn steady_effect_reuses_cached_buffers_and_skips_vs_srv_unbinds() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let shader_cs = EffectShader {
+            label: "cached_uniform_cs",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var src: texture_2d<f32>;
+                @group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
+                @group(0) @binding(2) var<uniform> params: vec3f;
+                @compute @workgroup_size(8, 8)
+                fn main(@builtin(global_invocation_id) id: vec3u) {
+                    let dims = textureDimensions(dst);
+                    if (id.x >= dims.x || id.y >= dims.y) { return; }
+                    let c = textureLoad(src, vec2i(id.xy), 0);
+                    textureStore(dst, vec2i(id.xy), vec4f(params.x, params.y, params.z, c.a));
+                }
+            ",
+        };
+        let shader_draw = EffectShader {
+            label: "cached_uniform_draw",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var src: texture_2d<f32>;
+                @group(0) @binding(1) var samp: sampler;
+                @group(0) @binding(2) var<uniform> gain: vec3f;
+                @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    var corners = array(vec2f(-1., -1.), vec2f(1., -1.), vec2f(-1., 1.), vec2f(1., 1.));
+                    return vec4f(corners[i], 0., 1.);
+                }
+                @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+                    let c = textureSample(src, samp, pos.xy / vec2f(64., 64.));
+                    return vec4f(c.rgb * gain, 1.0);
+                }
+            ",
+        };
+        let make_scene = |color: [f32; 3], gain: [f32; 3]| {
+            let effect = BackdropEffect {
+                bounds: bounds(0., 0., 64., 64.),
+                textures: vec![EffectTexture {
+                    size: SIZE,
+                    format: EffectFormat::Rgba8Unorm,
+                    mip_levels: 1,
+                }],
+                steps: vec![
+                    EffectStep::Compute {
+                        shader: shader_cs,
+                        entry: "main",
+                        bindings: vec![
+                            EffectBinding::Frame,
+                            EffectBinding::Target,
+                            EffectBinding::Uniform(Rc::from(color)),
+                        ],
+                        target: EffectTarget::Texture { index: 0, mip: 0 },
+                        workgroups: [8, 8],
+                    },
+                    EffectStep::Draw {
+                        shader: shader_draw,
+                        vertex: "vs",
+                        fragment: "fs",
+                        bindings: vec![
+                            EffectBinding::Texture(0),
+                            EffectBinding::LinearSampler,
+                            EffectBinding::Uniform(Rc::from(gain)),
+                        ],
+                        target: EffectTarget::Frame,
+                        blend: EffectBlend::Replace,
+                        vertices: 0..4,
+                        area: Some(bounds(0., 0., 64., 64.)),
+                    },
+                ],
+            };
+            scene([effect])
+        };
+
+        let first_scene = make_scene([0.0, 1.0, 0.0], [1.0, 1.0, 1.0]);
+        let first_image = render(&mut renderer, &first_scene)?;
+        assert_eq!(pixel(&first_image, 32, 32), GREEN);
+        assert_eq!(
+            renderer.effects.vs_srv_unbinds, 0,
+            "draw step without Storage bindings should not unbind VS SRVs"
+        );
+
+        let maps_after_first = renderer.effects.buffer_maps;
+        assert!(
+            maps_after_first > 0,
+            "first frame should upload compute workgroups and uniform buffers"
+        );
+        let second_image = render(&mut renderer, &first_scene)?;
+        assert!(second_image == first_image);
+        assert_eq!(
+            renderer.effects.buffer_maps, maps_after_first,
+            "steady-state frame should reuse cached uniform and workgroup buffers without remapping"
+        );
+
+        // Animated uniforms update pixels accurately and stay bounded by `MAX_CACHED_BUFFERS`.
+        for step in 0..(MAX_CACHED_BUFFERS + 8) {
+            let blue = if step % 2 == 0 { 1.0 } else { 0.0 };
+            let animated = make_scene([0.0, 1.0 - blue, blue], [1.0, 1.0, 1.0]);
+            let image = render(&mut renderer, &animated)?;
+            let expected = if step % 2 == 0 { BLUE } else { GREEN };
+            assert_eq!(pixel(&image, 32, 32), expected);
+            assert!(renderer.effects.buffer_count() <= MAX_CACHED_BUFFERS);
+        }
+
+        renderer.release_idle_buffers()?;
+        assert_eq!(renderer.effects.buffer_count(), 0);
+        let after_idle = render(&mut renderer, &first_scene)?;
+        assert!(after_idle == first_image);
+        Ok(())
+    }
+
+    #[test]
+    fn nonzero_vertex_start_and_storage_bindings_render_accurately() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let shader = EffectShader {
+            label: "offset_storage_draw",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var<storage, read> palette: array<vec4f>;
+                @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    var corners = array(
+                        vec2f(0., 0.), vec2f(0., 0.), vec2f(0., 0.), vec2f(0., 0.),
+                        vec2f(-1., -1.), vec2f(1., -1.), vec2f(-1., 1.), vec2f(1., 1.)
+                    );
+                    return vec4f(corners[i], 0., 1.);
+                }
+                @fragment fn fs() -> @location(0) vec4f {
+                    return palette[0];
+                }
+            ",
+        };
+        let effect = BackdropEffect {
+            bounds: bounds(0., 0., 64., 64.),
+            textures: Vec::new(),
+            steps: vec![EffectStep::Draw {
+                shader,
+                vertex: "vs",
+                fragment: "fs",
+                bindings: vec![EffectBinding::Storage(Rc::from([0.0f32, 1.0, 1.0, 1.0]))],
+                target: EffectTarget::Frame,
+                blend: EffectBlend::Replace,
+                vertices: 4..8,
+                area: Some(bounds(0., 0., 64., 64.)),
+            }],
+        };
+        let test_scene = scene([effect]);
+        let image = render(&mut renderer, &test_scene)?;
+        assert_eq!(pixel(&image, 32, 32), CYAN);
+        assert!(
+            renderer.effects.vs_srv_unbinds > 0,
+            "draw step with Storage binding must unbind VS SRV after drawing"
+        );
         Ok(())
     }
 }

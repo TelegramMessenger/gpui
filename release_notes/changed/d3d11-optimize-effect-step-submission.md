@@ -1,0 +1,1 @@
+gpui_renderer_d3d11: Reuse immutable zero constants and cached small effect uniform/workgroup buffers without remapping, zero-pad dynamic uploads in place, and remove per-step scratch allocations and redundant state/SRV unbinds in backdrop effects.
