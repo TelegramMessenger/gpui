@@ -2506,7 +2506,7 @@ pub(crate) fn keystroke_underlying_dead_key(keysym: Keysym) -> Option<String> {
         Keysym::dead_breve => Some("˘".to_owned()),
         Keysym::dead_abovedot => Some("˙".to_owned()),
         Keysym::dead_diaeresis => Some("¨".to_owned()),
-        Keysym::dead_abovering => Some("˚".to_owned()),
+        Keysym::dead_abovering => Some("°".to_owned()),
         Keysym::dead_doubleacute => Some("˝".to_owned()),
         Keysym::dead_caron => Some("ˇ".to_owned()),
         Keysym::dead_cedilla => Some("¸".to_owned()),
@@ -2859,6 +2859,32 @@ mod tests {
             state.update_mask(1 << shift, 0, 0, 0, 0, 0);
         }
         state
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn cancelled_ring_above_keeps_the_spacing_symbol_from_compose() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let table = xkb::compose::Table::new_from_locale(
+            &context,
+            std::ffi::OsStr::new("en_US.UTF-8"),
+            xkb::compose::COMPILE_NO_FLAGS,
+        )
+        .unwrap();
+        let mut compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+        let ring = Keysym::dead_abovering;
+        compose.feed(ring);
+        let pending = compose
+            .utf8()
+            .or_else(|| keystroke_underlying_dead_key(ring));
+        compose.feed(Keysym::C);
+        assert_eq!(compose.status(), xkb::compose::Status::Cancelled);
+
+        compose.reset();
+        compose.feed(ring);
+        compose.feed(Keysym::space);
+        assert_eq!(compose.utf8().as_deref(), Some("°"));
+        assert_eq!(pending, compose.utf8());
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
