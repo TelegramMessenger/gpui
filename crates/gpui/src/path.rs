@@ -258,53 +258,45 @@ impl InlinePathBuilder {
         output.into_curves()
     }
 
-    fn skia_path(
+    fn build_stroke(
         mut self,
         transform: Option<Transform>,
-    ) -> Result<Option<tiny_skia_path::Path>, Error> {
+        options: &StrokeOptions,
+        dash_array: Option<&[Pixels]>,
+    ) -> Result<Path, Error> {
         self.end_if_needed();
-        let mut builder = tiny_skia_path::PathBuilder::new();
         let mut pts = self.points.iter();
-        let map_point = |p: Point<f32>| -> Result<(f32, f32), Error> {
-            let p = match transform {
-                Some(t) => {
-                    let tp = t.transform_point(lyon_path::math::point(p.x, p.y));
-                    point(tp.x, tp.y)
+        let verb_count = self.verbs.len();
+        let point_count = self.points.len();
+        build_stroke_from_segments(verb_count, point_count, options, dash_array, |sink| {
+            for verb in self.verbs {
+                match verb {
+                    PathVerb::Begin => {
+                        let p = transform_f32_point(*pts.next().expect("Begin point"), transform)?;
+                        sink.move_to(p.x, p.y);
+                    }
+                    PathVerb::Line => {
+                        let p = transform_f32_point(*pts.next().expect("Line point"), transform)?;
+                        sink.line_to(p.x, p.y);
+                    }
+                    PathVerb::Quadratic => {
+                        let c =
+                            transform_f32_point(*pts.next().expect("Quadratic ctrl"), transform)?;
+                        let p = transform_f32_point(*pts.next().expect("Quadratic to"), transform)?;
+                        sink.quad_to(c.x, c.y, p.x, p.y);
+                    }
+                    PathVerb::Cubic => {
+                        let c1 = transform_f32_point(*pts.next().expect("Cubic ctrl1"), transform)?;
+                        let c2 = transform_f32_point(*pts.next().expect("Cubic ctrl2"), transform)?;
+                        let p = transform_f32_point(*pts.next().expect("Cubic to"), transform)?;
+                        sink.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
+                    }
+                    PathVerb::EndClose => sink.close(),
+                    PathVerb::EndOpen => {}
                 }
-                None => p,
-            };
-            if p.x.is_finite() && p.y.is_finite() {
-                Ok((p.x, p.y))
-            } else {
-                bail!("path has a non-finite point");
             }
-        };
-        for verb in self.verbs {
-            match verb {
-                PathVerb::Begin => {
-                    let (x, y) = map_point(*pts.next().expect("Begin point"))?;
-                    builder.move_to(x, y);
-                }
-                PathVerb::Line => {
-                    let (x, y) = map_point(*pts.next().expect("Line point"))?;
-                    builder.line_to(x, y);
-                }
-                PathVerb::Quadratic => {
-                    let (cx, cy) = map_point(*pts.next().expect("Quadratic ctrl"))?;
-                    let (x, y) = map_point(*pts.next().expect("Quadratic to"))?;
-                    builder.quad_to(cx, cy, x, y);
-                }
-                PathVerb::Cubic => {
-                    let (c1x, c1y) = map_point(*pts.next().expect("Cubic ctrl1"))?;
-                    let (c2x, c2y) = map_point(*pts.next().expect("Cubic ctrl2"))?;
-                    let (x, y) = map_point(*pts.next().expect("Cubic to"))?;
-                    builder.cubic_to(c1x, c1y, c2x, c2y, x, y);
-                }
-                PathVerb::EndClose => builder.close(),
-                PathVerb::EndOpen => {}
-            }
-        }
-        Ok(builder.finish())
+            Ok(())
+        })
     }
 }
 
@@ -603,44 +595,44 @@ impl PathBuilder {
 
     /// Builds into a [`Path`].
     pub fn build(self) -> Result<Path, Error> {
-        let (curves, fill_rule) = self.outline()?;
-        Ok(Path::from_curves(curves, fill_rule))
+        match self.raw {
+            BuilderStorage::Inline(raw) => match self.style {
+                PathStyle::Stroke(options) => {
+                    raw.build_stroke(self.transform, &options, self.dash_array.as_deref())
+                }
+                PathStyle::Fill(options) => Ok(Path::from_curves(
+                    raw.fill_outline(self.transform)?,
+                    options.fill_rule,
+                )),
+            },
+            BuilderStorage::Lyon(raw) => {
+                let path = raw.build();
+                match self.style {
+                    PathStyle::Stroke(options) => build_stroke_from_lyon(
+                        &path,
+                        self.transform,
+                        &options,
+                        self.dash_array.as_deref(),
+                    ),
+                    PathStyle::Fill(options) => Ok(Path::from_curves(
+                        Self::fill_outline(&path, self.transform)?,
+                        options.fill_rule,
+                    )),
+                }
+            }
+        }
     }
 
     /// The closed contours to fill, and the rule to fill them by.
+    #[cfg(test)]
     fn outline(self) -> Result<(Vec<PathCurve>, FillRule), Error> {
-        match self.raw {
-            BuilderStorage::Inline(raw) => Ok(match self.style {
-                PathStyle::Stroke(options) => (
-                    Self::stroke_skia_path(
-                        raw.skia_path(self.transform)?,
-                        &options,
-                        self.dash_array.as_deref(),
-                    )?,
-                    FillRule::NonZero,
-                ),
-                PathStyle::Fill(options) => (raw.fill_outline(self.transform)?, options.fill_rule),
-            }),
-            BuilderStorage::Lyon(raw) => {
-                let path = if let Some(transform) = self.transform {
-                    raw.build().transformed(&transform)
-                } else {
-                    raw.build()
-                };
-
-                Ok(match self.style {
-                    PathStyle::Stroke(options) => (
-                        Self::stroke_skia_path(
-                            skia_path(&path)?,
-                            &options,
-                            self.dash_array.as_deref(),
-                        )?,
-                        FillRule::NonZero,
-                    ),
-                    PathStyle::Fill(options) => (Self::fill_outline(&path)?, options.fill_rule),
-                })
-            }
-        }
+        let path = self.build()?;
+        let fill_rule = if path.data.even_odd {
+            FillRule::EvenOdd
+        } else {
+            FillRule::NonZero
+        };
+        Ok((path.data.curves.to_vec(), fill_rule))
     }
 
     fn stroke_skia_path(
@@ -685,7 +677,7 @@ impl PathBuilder {
             return Ok(Vec::new());
         };
 
-        let mut output = Outline::default();
+        let mut output = Outline::with_capacity(outline.verbs().len().saturating_mul(2));
         let at = |p: tiny_skia_path::Point| point(p.x, p.y);
         for segment in outline.segments() {
             match segment {
@@ -702,9 +694,18 @@ impl PathBuilder {
     }
 
     /// Convert a lyon path into a fill, closing every subpath.
-    fn fill_outline(path: &lyon_path::Path) -> Result<Vec<PathCurve>, Error> {
-        let mut output = Outline::default();
-        let at = |p: lyon_path::math::Point| point(p.x, p.y);
+    fn fill_outline(
+        path: &lyon_path::Path,
+        transform: Option<Transform>,
+    ) -> Result<Vec<PathCurve>, Error> {
+        let mut output = Outline::with_capacity(path.iter().size_hint().0);
+        let at = |p: lyon_path::math::Point| {
+            let p = match transform {
+                Some(t) => t.transform_point(p),
+                None => p,
+            };
+            point(p.x, p.y)
+        };
         for event in path.iter() {
             match event {
                 Event::Begin { at: p } => output.move_to(at(p)),
@@ -899,9 +900,9 @@ impl LastTiles {
 }
 
 impl Path {
-    fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
+    fn curves_corners(curves: &[PathCurve]) -> [Point<f32>; 2] {
         // The extents of a monotone curve are those of its endpoints, and p0.y <= p1.y.
-        let corners = if let Some(first) = curves.first() {
+        if let Some(first) = curves.first() {
             let mut min_x = if first.p0.x < first.p1.x {
                 first.p0.x
             } else {
@@ -936,16 +937,28 @@ impl Path {
             [point(min_x, min_y), point(max_x, max_y)]
         } else {
             [Point::default(); 2]
-        };
+        }
+    }
+
+    fn from_boxed_curves(
+        curves: Box<[PathCurve]>,
+        corners: [Point<f32>; 2],
+        fill_rule: FillRule,
+    ) -> Self {
         Self {
             data: Arc::new(PathData {
                 corners,
-                curves: curves.into_boxed_slice(),
+                curves,
                 even_odd: matches!(fill_rule, FillRule::EvenOdd),
                 has_cached_tiles: AtomicBool::new(false),
                 last_tiles: Mutex::default(),
             }),
         }
+    }
+
+    fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
+        let corners = Self::curves_corners(&curves);
+        Self::from_boxed_curves(curves.into_boxed_slice(), corners, fill_rule)
     }
 
     pub(crate) fn even_odd(&self) -> bool {
@@ -1150,6 +1163,18 @@ impl PathCurve {
 
     /// Split a quadratic segment at its extrema into xy-monotone curves.
     fn push_monotone(curves: &mut Vec<Self>, p0: Point<f32>, ctrl: Point<f32>, p1: Point<f32>) {
+        let min_x = p0.x.min(p1.x);
+        let max_x = p0.x.max(p1.x);
+        let min_y = p0.y.min(p1.y);
+        let max_y = p0.y.max(p1.y);
+        if ctrl.x >= min_x && ctrl.x <= max_x && ctrl.y >= min_y && ctrl.y <= max_y {
+            if p0 == p1 {
+                return;
+            }
+            let (p0, p1, sign) = downward(p0, p1);
+            curves.push(Self::new(p0, ctrl, p1, sign));
+            return;
+        }
         let curve = QuadraticBezierSegment {
             from: lyon_path::math::point(p0.x, p0.y),
             ctrl: lyon_path::math::point(ctrl.x, ctrl.y),
@@ -1209,48 +1234,530 @@ fn arc_pieces(radius: f32, sweep: f32) -> usize {
     ((sweep.abs() / angle).ceil() as usize).max(1)
 }
 
-fn finite_point(point: lyon_path::math::Point) -> Result<(f32, f32), Error> {
-    if point.x.is_finite() && point.y.is_finite() {
-        Ok((point.x, point.y))
+const STROKE_CACHE_SETS: usize = 32;
+const STROKE_CACHE_WAYS: usize = 2;
+const STROKE_CACHE_MAX_VERBS: usize = 64;
+const STROKE_CACHE_MAX_CURVES: usize = 256;
+const STROKE_CACHE_MAX_DASH: usize = 16;
+const STROKE_CACHE_MAX_COORD: f32 = 16_384.0;
+const STROKE_CACHE_REL_TOLERANCE: f32 = 1e-4;
+const STROKE_CACHE_MAX_BYTES: usize = 128 * 1024;
+
+const VERB_MOVE: u8 = 0;
+const VERB_LINE: u8 = 1;
+const VERB_QUAD: u8 = 2;
+const VERB_CUBIC: u8 = 3;
+const VERB_CLOSE: u8 = 4;
+
+struct StrokeKeySink {
+    origin: Option<(f32, f32)>,
+    verbs: Vec<u8>,
+    rel_coords: Vec<f32>,
+    abs_coords: Vec<f32>,
+    cacheable: bool,
+}
+
+impl StrokeKeySink {
+    fn new() -> Self {
+        Self {
+            origin: None,
+            verbs: Vec::new(),
+            rel_coords: Vec::new(),
+            abs_coords: Vec::new(),
+            cacheable: true,
+        }
+    }
+
+    fn reset(&mut self, verb_cap: usize, point_cap: usize) {
+        self.origin = None;
+        self.verbs.clear();
+        self.rel_coords.clear();
+        self.abs_coords.clear();
+        self.verbs.reserve(verb_cap);
+        self.rel_coords.reserve(point_cap.saturating_mul(2));
+        self.cacheable = true;
+    }
+
+    #[cold]
+    fn spill_to_abs(&mut self) {
+        if !self.cacheable {
+            return;
+        }
+        self.cacheable = false;
+        if let Some((ox, oy)) = self.origin {
+            self.abs_coords.reserve(self.rel_coords.len());
+            for pair in self.rel_coords.chunks_exact(2) {
+                self.abs_coords.push(pair[0] + ox);
+                self.abs_coords.push(pair[1] + oy);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn push_point(&mut self, x: f32, y: f32) {
+        if !self.cacheable {
+            self.abs_coords.push(x);
+            self.abs_coords.push(y);
+            return;
+        }
+        let (ox, oy) = *self.origin.get_or_insert((x, y));
+        let rx = x - ox;
+        let ry = y - oy;
+        if ox.abs() > STROKE_CACHE_MAX_COORD
+            || oy.abs() > STROKE_CACHE_MAX_COORD
+            || rx.abs() > STROKE_CACHE_MAX_COORD
+            || ry.abs() > STROKE_CACHE_MAX_COORD
+        {
+            self.spill_to_abs();
+            self.abs_coords.push(x);
+            self.abs_coords.push(y);
+            return;
+        }
+        self.rel_coords.push(rx);
+        self.rel_coords.push(ry);
+    }
+
+    #[inline(always)]
+    fn push_verb(&mut self, verb: u8) {
+        self.verbs.push(verb);
+        if self.cacheable && self.verbs.len() > STROKE_CACHE_MAX_VERBS {
+            self.spill_to_abs();
+        }
+    }
+
+    #[inline(always)]
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.push_verb(VERB_MOVE);
+        self.push_point(x, y);
+    }
+
+    #[inline(always)]
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.push_verb(VERB_LINE);
+        self.push_point(x, y);
+    }
+
+    #[inline(always)]
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.push_verb(VERB_QUAD);
+        self.push_point(cx, cy);
+        self.push_point(x, y);
+    }
+
+    #[inline(always)]
+    fn cubic_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        self.push_verb(VERB_CUBIC);
+        self.push_point(c1x, c1y);
+        self.push_point(c2x, c2y);
+        self.push_point(x, y);
+    }
+
+    #[inline(always)]
+    fn close(&mut self) {
+        self.push_verb(VERB_CLOSE);
+    }
+
+    fn build_skia_path(&self, normalized: bool) -> Option<tiny_skia_path::Path> {
+        let coords = if normalized {
+            &self.rel_coords
+        } else {
+            &self.abs_coords
+        };
+        let mut builder =
+            tiny_skia_path::PathBuilder::with_capacity(self.verbs.len(), coords.len() / 2);
+        let mut ci = 0usize;
+        for &verb in &self.verbs {
+            match verb {
+                VERB_MOVE => {
+                    builder.move_to(coords[ci], coords[ci + 1]);
+                    ci += 2;
+                }
+                VERB_LINE => {
+                    builder.line_to(coords[ci], coords[ci + 1]);
+                    ci += 2;
+                }
+                VERB_QUAD => {
+                    builder.quad_to(coords[ci], coords[ci + 1], coords[ci + 2], coords[ci + 3]);
+                    ci += 4;
+                }
+                VERB_CUBIC => {
+                    builder.cubic_to(
+                        coords[ci],
+                        coords[ci + 1],
+                        coords[ci + 2],
+                        coords[ci + 3],
+                        coords[ci + 4],
+                        coords[ci + 5],
+                    );
+                    ci += 6;
+                }
+                VERB_CLOSE => builder.close(),
+                _ => {}
+            }
+        }
+        builder.finish()
+    }
+}
+
+struct StrokeCacheEntry {
+    hash: u64,
+    line_width_bits: u32,
+    miter_limit_bits: u32,
+    cap_join: u16,
+    last_used: u64,
+    approx_bytes: usize,
+    dash_bits: Box<[u32]>,
+    verbs: Box<[u8]>,
+    rel_coords: Box<[f32]>,
+    curves: Box<[PathCurve]>,
+    corners: [Point<f32>; 2],
+}
+
+impl StrokeCacheEntry {
+    fn matches(
+        &self,
+        hash: u64,
+        line_width_bits: u32,
+        miter_limit_bits: u32,
+        cap_join: u16,
+        dash_bits: &[u32],
+        verbs: &[u8],
+        rel_coords: &[f32],
+    ) -> bool {
+        if self.hash != hash
+            || self.line_width_bits != line_width_bits
+            || self.miter_limit_bits != miter_limit_bits
+            || self.cap_join != cap_join
+            || self.dash_bits.as_ref() != dash_bits
+            || self.verbs.as_ref() != verbs
+            || self.rel_coords.len() != rel_coords.len()
+        {
+            return false;
+        }
+        self.rel_coords
+            .iter()
+            .zip(rel_coords)
+            .all(|(&a, &b)| (a - b).abs() <= STROKE_CACHE_REL_TOLERANCE)
+    }
+
+    fn instantiate(&self, ox: f32, oy: f32) -> Path {
+        let mut curves = Vec::with_capacity(self.curves.len());
+        curves.extend(self.curves.iter().map(|curve| PathCurve {
+            p0: point(curve.p0.x + ox, curve.p0.y + oy),
+            p1: point(curve.p1.x + ox, curve.p1.y + oy),
+            ..*curve
+        }));
+        let corners = if self.curves.is_empty() {
+            [Point::default(); 2]
+        } else {
+            [
+                point(self.corners[0].x + ox, self.corners[0].y + oy),
+                point(self.corners[1].x + ox, self.corners[1].y + oy),
+            ]
+        };
+        Path::from_boxed_curves(curves.into_boxed_slice(), corners, FillRule::NonZero)
+    }
+}
+
+struct StrokeCache {
+    sets: [[Option<StrokeCacheEntry>; STROKE_CACHE_WAYS]; STROKE_CACHE_SETS],
+    total_bytes: usize,
+    seq: u64,
+    sink: StrokeKeySink,
+    dash_scratch: Vec<u32>,
+}
+
+impl StrokeCache {
+    fn new() -> Self {
+        Self {
+            sets: std::array::from_fn(|_| [None, None]),
+            total_bytes: 0,
+            seq: 0,
+            sink: StrokeKeySink::new(),
+            dash_scratch: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        for set in &mut self.sets {
+            for slot in set {
+                *slot = None;
+            }
+        }
+        self.total_bytes = 0;
+        self.sink.verbs = Vec::new();
+        self.sink.rel_coords = Vec::new();
+        self.sink.abs_coords = Vec::new();
+        self.dash_scratch = Vec::new();
+    }
+
+    fn insert(&mut self, set_ix: usize, entry: StrokeCacheEntry) {
+        if entry.approx_bytes > STROKE_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        let set = &mut self.sets[set_ix];
+        let victim = if set[0].is_none() {
+            0
+        } else if set[1].is_none() {
+            1
+        } else if set[0].as_ref().unwrap().last_used <= set[1].as_ref().unwrap().last_used {
+            0
+        } else {
+            1
+        };
+        if let Some(old) = set[victim].take() {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+        }
+        self.total_bytes += entry.approx_bytes;
+        set[victim] = Some(entry);
+        while self.total_bytes > STROKE_CACHE_MAX_BYTES {
+            let mut oldest: Option<(usize, usize, u64)> = None;
+            for (si, set) in self.sets.iter().enumerate() {
+                for (wi, slot) in set.iter().enumerate() {
+                    if let Some(item) = slot
+                        && oldest.is_none_or(|(_, _, seq)| item.last_used < seq)
+                    {
+                        oldest = Some((si, wi, item.last_used));
+                    }
+                }
+            }
+            let Some((si, wi, _)) = oldest else {
+                break;
+            };
+            if let Some(evicted) = self.sets[si][wi].take() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static STROKE_CACHE: RefCell<StrokeCache> = RefCell::new(StrokeCache::new());
+}
+
+/// Releases cached stroked path outlines held on the current thread.
+pub(crate) fn clear_stroke_cache() {
+    STROKE_CACHE.with_borrow_mut(StrokeCache::clear);
+}
+
+#[inline(always)]
+fn stroke_cap_join_key(options: &StrokeOptions) -> u16 {
+    let cap = match options.line_cap {
+        LineCap::Butt => 0u16,
+        LineCap::Square => 1u16,
+        LineCap::Round => 2u16,
+    };
+    let join = match options.line_join {
+        LineJoin::Miter => 0u16,
+        LineJoin::MiterClip => 1u16,
+        LineJoin::Round => 2u16,
+        LineJoin::Bevel => 3u16,
+    };
+    cap | (join << 8)
+}
+
+fn hash_stroke_key(
+    line_width_bits: u32,
+    miter_limit_bits: u32,
+    cap_join: u16,
+    dash_bits: &[u32],
+    verbs: &[u8],
+    rel_coords: &[f32],
+) -> u64 {
+    let mut hasher = gpui_util::collections::FxHasher::default();
+    line_width_bits.hash(&mut hasher);
+    miter_limit_bits.hash(&mut hasher);
+    cap_join.hash(&mut hasher);
+    dash_bits.hash(&mut hasher);
+    verbs.hash(&mut hasher);
+    for &coord in rel_coords {
+        // Quantize to 1/64 px for bucket hashing; `StrokeCacheEntry::matches` checks 1e-4 px.
+        ((coord * 64.0).round() as i32).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+#[inline(always)]
+fn transform_f32_point(p: Point<f32>, transform: Option<Transform>) -> Result<Point<f32>, Error> {
+    let p = match transform {
+        Some(t) => {
+            let tp = t.transform_point(lyon_path::math::point(p.x, p.y));
+            point(tp.x, tp.y)
+        }
+        None => p,
+    };
+    if p.x.is_finite() && p.y.is_finite() {
+        Ok(p)
     } else {
         bail!("path has a non-finite point");
     }
 }
 
-/// Returns [`None`] for empty or overflowing geometry.
-fn skia_path(path: &lyon_path::Path) -> Result<Option<tiny_skia_path::Path>, Error> {
-    let mut builder = tiny_skia_path::PathBuilder::new();
-    for event in path.iter() {
-        match event {
-            Event::Begin { at } => {
-                let (x, y) = finite_point(at)?;
-                builder.move_to(x, y);
-            }
-            Event::Line { to, .. } => {
-                let (x, y) = finite_point(to)?;
-                builder.line_to(x, y);
-            }
-            Event::Quadratic { ctrl, to, .. } => {
-                let (cx, cy) = finite_point(ctrl)?;
-                let (x, y) = finite_point(to)?;
-                builder.quad_to(cx, cy, x, y);
-            }
-            Event::Cubic {
-                ctrl1, ctrl2, to, ..
-            } => {
-                let (c1x, c1y) = finite_point(ctrl1)?;
-                let (c2x, c2y) = finite_point(ctrl2)?;
-                let (x, y) = finite_point(to)?;
-                builder.cubic_to(c1x, c1y, c2x, c2y, x, y);
-            }
-            Event::End { close, .. } => {
-                if close {
-                    builder.close();
+#[inline(always)]
+fn transform_lyon_point(
+    p: lyon_path::math::Point,
+    transform: Option<Transform>,
+) -> Result<(f32, f32), Error> {
+    let p = match transform {
+        Some(t) => t.transform_point(p),
+        None => p,
+    };
+    if p.x.is_finite() && p.y.is_finite() {
+        Ok((p.x, p.y))
+    } else {
+        bail!("path has a non-finite point");
+    }
+}
+
+fn build_stroke_from_lyon(
+    path: &lyon_path::Path,
+    transform: Option<Transform>,
+    options: &StrokeOptions,
+    dash_array: Option<&[Pixels]>,
+) -> Result<Path, Error> {
+    let point_count = path.iter().size_hint().0;
+    build_stroke_from_segments(point_count, point_count, options, dash_array, |sink| {
+        for event in path.iter() {
+            match event {
+                Event::Begin { at } => {
+                    let (x, y) = transform_lyon_point(at, transform)?;
+                    sink.move_to(x, y);
+                }
+                Event::Line { to, .. } => {
+                    let (x, y) = transform_lyon_point(to, transform)?;
+                    sink.line_to(x, y);
+                }
+                Event::Quadratic { ctrl, to, .. } => {
+                    let (cx, cy) = transform_lyon_point(ctrl, transform)?;
+                    let (x, y) = transform_lyon_point(to, transform)?;
+                    sink.quad_to(cx, cy, x, y);
+                }
+                Event::Cubic {
+                    ctrl1, ctrl2, to, ..
+                } => {
+                    let (c1x, c1y) = transform_lyon_point(ctrl1, transform)?;
+                    let (c2x, c2y) = transform_lyon_point(ctrl2, transform)?;
+                    let (x, y) = transform_lyon_point(to, transform)?;
+                    sink.cubic_to(c1x, c1y, c2x, c2y, x, y);
+                }
+                Event::End { close, .. } => {
+                    if close {
+                        sink.close();
+                    }
                 }
             }
         }
-    }
-    Ok(builder.finish())
+        Ok(())
+    })
+}
+
+fn build_stroke_from_segments(
+    verb_cap: usize,
+    point_cap: usize,
+    options: &StrokeOptions,
+    dash_array: Option<&[Pixels]>,
+    fill: impl FnOnce(&mut StrokeKeySink) -> Result<(), Error>,
+) -> Result<Path, Error> {
+    STROKE_CACHE.with_borrow_mut(|cache| {
+        cache.sink.reset(verb_cap, point_cap);
+        fill(&mut cache.sink)?;
+        let cacheable = cache.sink.cacheable
+            && cache.sink.origin.is_some()
+            && dash_array.is_none_or(|d| d.len() <= STROKE_CACHE_MAX_DASH)
+            && options.line_width.is_finite()
+            && options.miter_limit.is_finite();
+        if !cacheable {
+            cache.sink.spill_to_abs();
+            let skia = cache.sink.build_skia_path(false);
+            let curves = PathBuilder::stroke_skia_path(skia, options, dash_array)?;
+            return Ok(Path::from_curves(curves, FillRule::NonZero));
+        }
+
+        let (ox, oy) = cache.sink.origin.unwrap();
+        let line_width_bits = canonical_float_bits(options.line_width);
+        let miter_limit_bits = canonical_float_bits(options.miter_limit);
+        let cap_join = stroke_cap_join_key(options);
+        cache.dash_scratch.clear();
+        if let Some(dash) = dash_array {
+            cache
+                .dash_scratch
+                .extend(dash.iter().map(|length| canonical_float_bits(length.0)));
+        }
+        let hash = hash_stroke_key(
+            line_width_bits,
+            miter_limit_bits,
+            cap_join,
+            &cache.dash_scratch,
+            &cache.sink.verbs,
+            &cache.sink.rel_coords,
+        );
+        let set_ix = (hash as usize) & (STROKE_CACHE_SETS - 1);
+        cache.seq = cache.seq.wrapping_add(1);
+        let seq = cache.seq;
+        for slot in &mut cache.sets[set_ix] {
+            if let Some(entry) = slot
+                && entry.matches(
+                    hash,
+                    line_width_bits,
+                    miter_limit_bits,
+                    cap_join,
+                    &cache.dash_scratch,
+                    &cache.sink.verbs,
+                    &cache.sink.rel_coords,
+                )
+            {
+                entry.last_used = seq;
+                return Ok(entry.instantiate(ox, oy));
+            }
+        }
+
+        let skia = cache.sink.build_skia_path(true);
+        let curves = PathBuilder::stroke_skia_path(skia, options, dash_array)?;
+        let corners = Path::curves_corners(&curves);
+        if curves.len() <= STROKE_CACHE_MAX_CURVES {
+            let curves_box = curves.into_boxed_slice();
+            let dash_bits = cache.dash_scratch.as_slice().into();
+            let verbs = cache.sink.verbs.as_slice().into();
+            let rel_coords = cache.sink.rel_coords.as_slice().into();
+            let approx_bytes = std::mem::size_of::<StrokeCacheEntry>()
+                + curves_box.len() * std::mem::size_of::<PathCurve>()
+                + cache.sink.verbs.len()
+                + cache.sink.rel_coords.len() * 4
+                + cache.dash_scratch.len() * 4;
+            let entry = StrokeCacheEntry {
+                hash,
+                line_width_bits,
+                miter_limit_bits,
+                cap_join,
+                last_used: seq,
+                approx_bytes,
+                dash_bits,
+                verbs,
+                rel_coords,
+                curves: curves_box,
+                corners,
+            };
+            let result = entry.instantiate(ox, oy);
+            cache.insert(set_ix, entry);
+            return Ok(result);
+        }
+
+        let mut translated = Vec::with_capacity(curves.len());
+        translated.extend(curves.into_iter().map(|curve| PathCurve {
+            p0: point(curve.p0.x + ox, curve.p0.y + oy),
+            p1: point(curve.p1.x + ox, curve.p1.y + oy),
+            ..curve
+        }));
+        let translated_corners = [
+            point(corners[0].x + ox, corners[0].y + oy),
+            point(corners[1].x + ox, corners[1].y + oy),
+        ];
+        Ok(Path::from_boxed_curves(
+            translated.into_boxed_slice(),
+            translated_corners,
+            FillRule::NonZero,
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -1790,5 +2297,217 @@ mod tests {
         let rebuilt = path.visible_tiles(1.0, mask);
         assert_eq!(BINNED_PATHS.get(), 3);
         assert_eq!(*rebuilt, path.bin(1.0));
+    }
+
+    fn stroke_cache_stats() -> (usize, usize) {
+        STROKE_CACHE.with_borrow(|cache| {
+            let count = cache
+                .sets
+                .iter()
+                .flat_map(|set| set.iter())
+                .filter(|slot| slot.is_some())
+                .count();
+            (count, cache.total_bytes)
+        })
+    }
+
+    #[test]
+    fn stroke_cache_reuses_translated_outlines_and_respects_style() {
+        clear_stroke_cache();
+        assert_eq!(stroke_cache_stats(), (0, 0));
+
+        let build_icon = |ox: f32, oy: f32, options: StrokeOptions, dash: Option<&[Pixels]>| {
+            let mut b = PathBuilder::default().with_style(PathStyle::Stroke(options));
+            if let Some(dash) = dash {
+                b = b.dash_array(dash);
+            }
+            b.move_to(point(px(ox), px(oy)));
+            b.line_to(point(px(ox + 12.0), px(oy + 4.0)));
+            b.curve_to(
+                point(px(ox + 20.0), px(oy + 16.0)),
+                point(px(ox + 18.0), px(oy + 6.0)),
+            );
+            b.close();
+            b.build().unwrap()
+        };
+
+        let base_opts = StrokeOptions {
+            line_width: 2.0,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            miter_limit: 4.0,
+        };
+        let first = build_icon(10.0, 20.0, base_opts, None);
+        assert_eq!(stroke_cache_stats().0, 1);
+
+        let dx = 137.5;
+        let dy = -42.25;
+        let shifted = build_icon(10.0 + dx, 20.0 + dy, base_opts, None);
+        assert_eq!(stroke_cache_stats().0, 1);
+        assert_eq!(first.data.curves.len(), shifted.data.curves.len());
+        for (a, b) in first.data.curves.iter().zip(shifted.data.curves.iter()) {
+            assert!((a.p0.x + dx - b.p0.x).abs() < 1e-4);
+            assert!((a.p0.y + dy - b.p0.y).abs() < 1e-4);
+            assert!((a.p1.x + dx - b.p1.x).abs() < 1e-4);
+            assert!((a.p1.y + dy - b.p1.y).abs() < 1e-4);
+            assert_eq!(a.a, b.a);
+            assert_eq!(a.b, b.b);
+            assert_eq!(a.sign, b.sign);
+        }
+        assert!((first.data.corners[0].x + dx - shifted.data.corners[0].x).abs() < 1e-4);
+        assert!((first.data.corners[0].y + dy - shifted.data.corners[0].y).abs() < 1e-4);
+        assert!((first.data.corners[1].x + dx - shifted.data.corners[1].x).abs() < 1e-4);
+        assert!((first.data.corners[1].y + dy - shifted.data.corners[1].y).abs() < 1e-4);
+
+        // Style changes must not collide with the cached entry.
+        let thicker = build_icon(
+            10.0,
+            20.0,
+            StrokeOptions {
+                line_width: 4.0,
+                ..base_opts
+            },
+            None,
+        );
+        assert_ne!(first.data.corners, thicker.data.corners);
+        let butt_cap = build_icon(
+            10.0,
+            20.0,
+            StrokeOptions {
+                line_cap: LineCap::Butt,
+                ..base_opts
+            },
+            None,
+        );
+        let bevel_join = build_icon(
+            10.0,
+            20.0,
+            StrokeOptions {
+                line_join: LineJoin::Bevel,
+                ..base_opts
+            },
+            None,
+        );
+        let dashed = build_icon(10.0, 20.0, base_opts, Some(&[px(4.0), px(2.0)]));
+        assert_ne!(first.data.curves.len(), dashed.data.curves.len());
+        let _ = (butt_cap, bevel_join);
+        assert_eq!(stroke_cache_stats().0, 5);
+
+        clear_stroke_cache();
+        assert_eq!(stroke_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn stroke_cache_handles_empty_uncacheable_and_budget_eviction() {
+        clear_stroke_cache();
+
+        // Single move_to produces empty curves; corners must stay at origin rather than (ox, oy).
+        let mut single_move = PathBuilder::stroke(px(2.0));
+        single_move.move_to(point(px(120.0), px(240.0)));
+        let empty = single_move.build().unwrap();
+        assert!(empty.data.curves.is_empty());
+        assert_eq!(empty.data.corners, [Point::default(); 2]);
+
+        // Exceeding STROKE_CACHE_MAX_VERBS spills to abs_coords cleanly and skips caching.
+        clear_stroke_cache();
+        let mut long_inline = PathBuilder::stroke(px(2.0));
+        let mut long_lyon = PathBuilder::from(lyon_path::Path::builder()).with_style(
+            PathStyle::Stroke(StrokeOptions {
+                line_width: 2.0,
+                ..Default::default()
+            }),
+        );
+        long_inline.move_to(point(px(10.0), px(10.0)));
+        long_lyon.move_to(point(px(10.0), px(10.0)));
+        for i in 1..=(STROKE_CACHE_MAX_VERBS + 10) {
+            let p = point(px(10.0 + i as f32 * 3.0), px(10.0 + (i % 5) as f32 * 4.0));
+            long_inline.line_to(p);
+            long_lyon.line_to(p);
+        }
+        let inline_path = long_inline.build().unwrap();
+        let lyon_path = long_lyon.build().unwrap();
+        assert_eq!(inline_path.data.curves, lyon_path.data.curves);
+        assert_eq!(inline_path.data.corners, lyon_path.data.corners);
+        assert_eq!(stroke_cache_stats().0, 0);
+
+        // Exceeding STROKE_CACHE_MAX_COORD spills to abs_coords cleanly.
+        let mut far = PathBuilder::stroke(px(2.0));
+        far.move_to(point(px(20_000.0), px(10.0)));
+        far.line_to(point(px(20_040.0), px(30.0)));
+        let far_path = far.build().unwrap();
+        assert!(!far_path.data.curves.is_empty());
+        assert!(far_path.data.corners[0].x >= 19_990.0);
+        assert_eq!(stroke_cache_stats().0, 0);
+
+        // Exceeding STROKE_CACHE_MAX_DASH bypasses caching without error.
+        let long_dash = vec![px(2.0); STROKE_CACHE_MAX_DASH + 2];
+        let mut dashed = PathBuilder::stroke(px(2.0)).dash_array(&long_dash);
+        dashed.move_to(point(px(0.0), px(0.0)));
+        dashed.line_to(point(px(50.0), px(0.0)));
+        assert!(!dashed.build().unwrap().data.curves.is_empty());
+        assert_eq!(stroke_cache_stats().0, 0);
+
+        // Filling many distinct stroked polygons stays within STROKE_CACHE_MAX_BYTES.
+        for i in 0..200u32 {
+            let mut b = PathBuilder::stroke(px(2.0));
+            let sides = 8 + (i % 12);
+            let r = 10.0 + (i as f32) * 0.5;
+            for s in 0..sides {
+                let a = std::f32::consts::TAU * s as f32 / sides as f32;
+                let p = point(px(r * a.cos()), px(r * a.sin()));
+                if s == 0 {
+                    b.move_to(p);
+                } else {
+                    b.line_to(p);
+                }
+            }
+            b.close();
+            let _ = b.build().unwrap();
+            assert!(stroke_cache_stats().1 <= STROKE_CACHE_MAX_BYTES);
+        }
+        clear_stroke_cache();
+        assert_eq!(stroke_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn push_monotone_matches_lyon_across_monotone_and_non_monotone_quads() {
+        let cases = [
+            // Monotone upward & downward
+            (point(0.0, 0.0), point(3.0, 2.0), point(8.0, 6.0)),
+            (point(8.0, 6.0), point(3.0, 2.0), point(0.0, 0.0)),
+            // Boundary-clamped monotone (ctrl on endpoint box edges)
+            (point(1.0, 2.0), point(1.0, 9.0), point(7.0, 9.0)),
+            // Horizontal & vertical
+            (point(0.0, 5.0), point(4.0, 5.0), point(8.0, 5.0)),
+            (point(5.0, 0.0), point(5.0, 4.0), point(5.0, 8.0)),
+            // Non-monotone in y, x, and both
+            (point(0.0, 0.0), point(4.0, 6.0), point(8.0, 1.0)),
+            (point(0.0, 0.0), point(-3.0, 4.0), point(2.0, 8.0)),
+            (point(0.0, 0.0), point(-4.0, 10.0), point(6.0, 2.0)),
+            // Degenerate p0 == p1 with ctrl == p0 vs ctrl != p0
+            (point(2.0, 3.0), point(2.0, 3.0), point(2.0, 3.0)),
+            (point(2.0, 3.0), point(5.0, 7.0), point(2.0, 3.0)),
+        ];
+        for (p0, ctrl, p1) in cases {
+            let mut fast = Vec::new();
+            PathCurve::push_monotone(&mut fast, p0, ctrl, p1);
+
+            let mut expected = Vec::new();
+            let seg = QuadraticBezierSegment {
+                from: lyon_path::math::point(p0.x, p0.y),
+                ctrl: lyon_path::math::point(ctrl.x, ctrl.y),
+                to: lyon_path::math::point(p1.x, p1.y),
+            };
+            seg.for_each_monotonic(&mut |m| {
+                let from = point(m.from.x, m.from.y);
+                let to = point(m.to.x, m.to.y);
+                if from == to {
+                    return;
+                }
+                let (p0, p1, sign) = downward(from, to);
+                expected.push(PathCurve::new(p0, point(m.ctrl.x, m.ctrl.y), p1, sign));
+            });
+            assert_eq!(fast, expected, "quad ({p0:?}, {ctrl:?}, {p1:?})");
+        }
     }
 }

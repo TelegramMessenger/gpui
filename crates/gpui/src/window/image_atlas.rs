@@ -1224,12 +1224,14 @@ impl Window {
             }
             SpriteEvictionMode::Idle => {
                 self.image_atlas_cache.release_hot_cache();
+                crate::path::clear_stroke_cache();
                 if !self.glyph_cache.has_evictable_sprites() {
                     return;
                 }
             }
             SpriteEvictionMode::Hidden => {
                 self.image_atlas_cache.release_hot_cache();
+                crate::path::clear_stroke_cache();
             }
         }
 
