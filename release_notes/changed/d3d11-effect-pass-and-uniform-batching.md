@@ -1,0 +1,1 @@
+gpui_renderer_d3d11, gpui: Cache effect shaders locally per window, batch frame effect uniforms via D3D11.1 constant buffer offsetting, deduplicate pipeline state across consecutive effects, and track `EffectTexturePool` bytes incrementally.

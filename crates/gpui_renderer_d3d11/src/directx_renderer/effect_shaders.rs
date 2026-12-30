@@ -8,7 +8,10 @@ use std::{
     ffi::{CStr, CString, c_void},
     panic::AssertUnwindSafe,
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -57,6 +60,7 @@ type Compiled = Arc<Result<Bytecode, String>>;
 pub(super) struct Compiler {
     state: Mutex<State>,
     finished: Condvar,
+    has_generated: AtomicBool,
     cache_directory: OnceLock<PathBuf>,
     /// `None` if the directory can't be used.
     cache: OnceLock<Option<ShaderCache>>,
@@ -92,6 +96,7 @@ impl Compiler {
                 waiting: Vec::new(),
             }),
             finished: Condvar::new(),
+            has_generated: AtomicBool::new(false),
             cache_directory: OnceLock::new(),
             cache: OnceLock::new(),
         }
@@ -129,7 +134,10 @@ impl Compiler {
             return;
         }
         programs.insert(program, None);
-        state.generated.get_or_insert_default().watch(source);
+        if matches!(source, EffectSource::Program(_)) {
+            self.has_generated.store(true, Ordering::Release);
+            state.generated.get_or_insert_default().watch(source);
+        }
         state.queue.push_back((program, source.clone()));
         self.start_worker(state);
     }
@@ -189,6 +197,9 @@ impl Compiler {
 
     /// Forgets what was compiled from generated shaders that are gone.
     pub(super) fn release_programs(&self) {
+        if !self.has_generated.load(Ordering::Acquire) {
+            return;
+        }
         let State {
             programs: Some(programs),
             generated: Some(generated),
@@ -226,7 +237,10 @@ impl Compiler {
             }
             None => _ = programs.insert(program, None),
         }
-        state.generated.get_or_insert_default().watch(source);
+        if matches!(source, EffectSource::Program(_)) {
+            self.has_generated.store(true, Ordering::Release);
+            state.generated.get_or_insert_default().watch(source);
+        }
         state.needed.get_or_insert_default().insert(program);
         state.queue.push_front((program, source.clone()));
         self.start_worker(state);

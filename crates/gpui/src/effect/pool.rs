@@ -70,6 +70,8 @@ pub struct EffectTexturePool<K, T> {
     /// Base memory budget in bytes before idle textures are evicted.
     pub bytes_limit: u64,
     entries: Vec<PooledEffectTexture<K, T>>,
+    total_bytes: u64,
+    active_leases: u32,
     dropped: VecDeque<(K, u64)>,
     crowded_until: u64,
     frame: u64,
@@ -85,6 +87,8 @@ impl<K, T> Default for EffectTexturePool<K, T> {
         Self {
             bytes_limit: EFFECT_POOL_BYTES,
             entries: Vec::new(),
+            total_bytes: 0,
+            active_leases: 0,
             dropped: VecDeque::new(),
             crowded_until: 0,
             frame: 0,
@@ -122,6 +126,9 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
     }
 
     fn filter(&self, placed: &PlacedEffect) -> Option<(u64, usize)> {
+        if self.filters.is_empty() {
+            return None;
+        }
         let id = std::ptr::from_ref(placed).addr();
         self.filters.iter().find(|f| f.0 == id).map(|f| (f.1, f.2))
     }
@@ -188,13 +195,22 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
     }
 
     pub fn bytes(&self) -> u64 {
-        self.entries.iter().map(|entry| entry.key.byte_size()).sum()
+        debug_assert_eq!(
+            self.total_bytes,
+            self.entries
+                .iter()
+                .map(|entry| entry.key.byte_size())
+                .sum::<u64>()
+        );
+        self.total_bytes
     }
 
     pub fn clear(&mut self) {
         self.filters.clear();
         self.entries.clear();
         self.entries.shrink_to_fit();
+        self.total_bytes = 0;
+        self.active_leases = 0;
         self.dropped.clear();
         self.crowded_until = 0;
         self.scope = 1;
@@ -236,10 +252,16 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
     }
 
     pub fn pop_scope(&mut self, scope: EffectPoolScope) {
-        for entry in &mut self.entries {
-            if entry.in_use_scope >= scope.0 {
-                entry.in_use_scope = 0;
+        if self.active_leases > 0 {
+            let mut remaining = 0u32;
+            for entry in &mut self.entries {
+                if entry.in_use_scope >= scope.0 {
+                    entry.in_use_scope = 0;
+                } else if entry.in_use_scope != 0 {
+                    remaining += 1;
+                }
             }
+            self.active_leases = remaining;
         }
         self.scope = scope.0.saturating_sub(1).max(1);
     }
@@ -252,12 +274,26 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
     /// Releases active leases and trims idle textures down to the active budget.
     pub fn end_run(&mut self) -> bool {
         self.release_in_use();
+        if self.total_bytes <= self.bytes_limit {
+            return false;
+        }
         self.trim_for(0, TrimMode::ProtectRecent)
     }
 
-    fn retain_entries(&mut self, f: impl FnMut(&PooledEffectTexture<K, T>) -> bool) -> bool {
+    fn retain_entries(&mut self, mut f: impl FnMut(&PooledEffectTexture<K, T>) -> bool) -> bool {
         let before = self.entries.len();
-        self.entries.retain(f);
+        let total_bytes = &mut self.total_bytes;
+        let active_leases = &mut self.active_leases;
+        self.entries.retain(|entry| {
+            let keep = f(entry);
+            if !keep {
+                *total_bytes -= entry.key.byte_size();
+                if entry.in_use_scope != 0 {
+                    *active_leases = active_leases.saturating_sub(1);
+                }
+            }
+            keep
+        });
         if self.entries.is_empty() {
             self.entries.shrink_to_fit();
         }
@@ -295,7 +331,9 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
                 break;
             };
             let key = self.entries.swap_remove(index).key;
-            bytes -= key.byte_size();
+            let key_bytes = key.byte_size();
+            self.total_bytes -= key_bytes;
+            bytes -= key_bytes;
             if protect_recent {
                 self.dropped.push_back((key, self.frame));
             }
@@ -328,6 +366,7 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
                     on_evict();
                 }
                 let texture = create()?;
+                self.total_bytes += key.byte_size();
                 self.entries.push(PooledEffectTexture {
                     key,
                     texture,
@@ -336,11 +375,14 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
                     last_frame: 0,
                     last_run: 0,
                 });
-                self.peak_bytes = self.peak_bytes.max(self.bytes());
+                self.peak_bytes = self.peak_bytes.max(self.total_bytes);
                 self.entries.len() - 1
             }
         };
         let entry = &mut self.entries[index];
+        if entry.in_use_scope == 0 {
+            self.active_leases += 1;
+        }
         entry.in_use_scope = self.scope;
         entry.last_frame = self.frame;
         entry.last_run = self.run;
@@ -358,6 +400,14 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
     where
         K: From<EffectTexture>,
     {
+        if descriptions.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let &[description] = descriptions {
+            let texture =
+                self.acquire(description.into(), &mut on_evict, || create(description))?;
+            return Ok(vec![texture]);
+        }
         let aliases = effect_texture_aliases(descriptions, steps);
         let mut textures: Vec<T> = Vec::with_capacity(descriptions.len());
         for (&description, alias) in descriptions.iter().zip(aliases) {

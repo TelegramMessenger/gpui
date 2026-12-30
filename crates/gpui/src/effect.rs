@@ -1520,4 +1520,59 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn effect_pool_tracks_bytes_and_fast_paths_empty_or_single_slots() {
+        let mut pool = EffectTexturePool::<EffectTexture, u32>::default();
+        let tex = EffectTexture {
+            size: [16, 16],
+            format: EffectFormat::Rgba8Unorm,
+            mip_levels: 1,
+        };
+        let mut next = 1u32;
+        let empty = pool
+            .allocate_slots(
+                &[],
+                &[],
+                || {},
+                |_| -> Result<u32, ()> { unreachable!("empty slot request must not allocate") },
+            )
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(pool.bytes(), 0);
+
+        pool.begin_frame(2);
+        pool.begin_run();
+        let single = pool
+            .allocate_slots(
+                &[tex],
+                &[],
+                || {},
+                |_| -> Result<u32, ()> {
+                    let id = next;
+                    next += 1;
+                    Ok(id)
+                },
+            )
+            .unwrap();
+        assert_eq!(single, vec![1]);
+        assert_eq!(pool.bytes(), tex.byte_size());
+        assert!(!pool.end_run());
+
+        pool.begin_run();
+        let reused = pool
+            .allocate_slots(
+                &[tex],
+                &[],
+                || {},
+                |_| -> Result<u32, ()> { unreachable!("released single slot should be reused") },
+            )
+            .unwrap();
+        assert_eq!(reused, vec![1]);
+        assert_eq!(pool.bytes(), tex.byte_size());
+        pool.end_run();
+
+        pool.clear();
+        assert_eq!(pool.bytes(), 0);
+    }
 }

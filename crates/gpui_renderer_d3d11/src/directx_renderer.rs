@@ -1389,6 +1389,10 @@ impl D3D11Renderer {
         };
         let devices = self.devices.as_ref().context("devices missing")?;
         let (device, context) = (devices.device.clone(), devices.device_context.clone());
+        let effect_context1 = devices
+            .cbuffer_offsetting
+            .then(|| devices.device_context1.clone())
+            .flatten();
         // Clearing part of a target takes Direct3D 11.1.
         let damage = damage.filter(|_| devices.device_context1.is_some());
         let resources = self.resources.as_ref().context("resources missing")?;
@@ -1420,7 +1424,13 @@ impl D3D11Renderer {
             size,
             regions,
         };
-        let (runs_effect, holds_frame) = self.effects.begin_frame(&device, scene, &frame)?;
+        let (runs_effect, holds_frame) = self.effects.begin_frame(
+            &device,
+            &context,
+            effect_context1.is_some(),
+            scene,
+            &frame,
+        )?;
         self.holds_frame = holds_frame;
         if holds_frame {
             return Ok(());
@@ -1645,10 +1655,20 @@ impl D3D11Renderer {
                     // Custom passes other than effects have no D3D11 renderer yet.
                     PrimitiveBatch::Customs(range) => {
                         let mut frame_is_bound = true;
+                        let mut effect_pass = effect::EffectPassState::new();
                         for index in range.filter(|index| runs_effect(*index)) {
                             if let Some(placed) = scene.customs[index].effect() {
-                                pass.unbind_sprite_texture(&context);
-                                self.effects.run(&device, &context, &frame, placed);
+                                if frame_is_bound {
+                                    pass.unbind_sprite_texture(&context);
+                                }
+                                self.effects.run(
+                                    &device,
+                                    &context,
+                                    effect_context1.as_ref(),
+                                    &frame,
+                                    placed,
+                                    &mut effect_pass,
+                                );
                                 frame_is_bound = false;
                             }
                             let start = painted;
@@ -1656,6 +1676,7 @@ impl D3D11Renderer {
                                 self.instance_scratch.compact_quad_range(0..original).end
                             });
                             if start < painted {
+                                self.effects.finish_pass(&context, &mut effect_pass);
                                 self.bind_frame(&rect(bounds))?;
                                 self.bind_paths(has_uploaded_paths)?;
                                 pass.reset_after_bind_frame();
@@ -1671,6 +1692,7 @@ impl D3D11Renderer {
                             }
                         }
                         if !frame_is_bound {
+                            self.effects.finish_pass(&context, &mut effect_pass);
                             self.bind_frame(&rect(bounds))?;
                             self.bind_paths(has_uploaded_paths)?;
                             pass.reset_after_bind_frame();
