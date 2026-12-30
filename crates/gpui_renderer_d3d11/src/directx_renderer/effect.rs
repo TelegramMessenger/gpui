@@ -453,10 +453,12 @@ pub(super) struct EffectPassState {
     dirty_vs_cbv0: bool,
     dirty_vs_cbv1: bool,
     dirty_ps_cbv0: bool,
+    dirty_path_srvs: bool,
     blend: Option<EffectBlend>,
     viewport: Option<[u32; 2]>,
     scissor: Option<DamageRegion>,
     target: TargetBinding,
+    target_res_ptr: usize,
     vs_ptr: usize,
     ps_ptr: usize,
     cs_ptr: usize,
@@ -498,10 +500,12 @@ impl EffectPassState {
             dirty_vs_cbv0: false,
             dirty_vs_cbv1: false,
             dirty_ps_cbv0: false,
+            dirty_path_srvs: false,
             blend: None,
             viewport: None,
             scissor: None,
             target: TargetBinding::Unknown,
+            target_res_ptr: 0,
             vs_ptr: 0,
             ps_ptr: 0,
             cs_ptr: 0,
@@ -532,6 +536,36 @@ impl EffectPassState {
     fn clear_cs_srv_cache(&mut self) {
         self.cs_srv_ptrs = [0; TRACKED_CS_SRVS];
         self.cs_srv_res_ptrs = [0; TRACKED_CS_SRVS];
+    }
+
+    fn record_cs_srv(&mut self, slot: usize, view_ptr: usize, res_ptr: usize) {
+        if slot < TRACKED_CS_SRVS {
+            let overlaps_uav = res_ptr != 0 && self.cs_uav_res_ptr == res_ptr;
+            // D3D11 forces a CS SRV slot to NULL when it overlaps a currently bound UAV, so keep
+            // the cached view invalidated while retaining the resource pointer for hazard unbinds.
+            self.cs_srv_ptrs[slot] = if overlaps_uav { 0 } else { view_ptr };
+            self.cs_srv_res_ptrs[slot] = res_ptr;
+        }
+        self.max_cs_srv = self.max_cs_srv.max(slot + 1);
+    }
+
+    fn record_ps_srv(&mut self, slot: usize, view_ptr: usize, res_ptr: usize) {
+        if slot < TRACKED_PS_SRVS {
+            let overlaps_rtv = res_ptr != 0 && self.target_res_ptr == res_ptr;
+            self.ps_srv_ptrs[slot] = if overlaps_rtv { 0 } else { view_ptr };
+            self.ps_srv_res_ptrs[slot] = res_ptr;
+        }
+        self.max_ps_srv = self.max_ps_srv.max(slot + 1);
+        if slot >= 2 {
+            self.dirty_path_srvs = true;
+        }
+    }
+
+    fn record_vs_srv(&mut self, slot: usize) {
+        self.max_vs_srv = self.max_vs_srv.max(slot + 1);
+        if slot >= 2 {
+            self.dirty_path_srvs = true;
+        }
     }
 
     fn unbind_cs_uav(&mut self, context: &ID3D11DeviceContext) {
@@ -573,6 +607,7 @@ impl EffectPassState {
             while self.max_cs_srv > 0
                 && self.max_cs_srv <= TRACKED_CS_SRVS
                 && self.cs_srv_ptrs[self.max_cs_srv - 1] == 0
+                && self.cs_srv_res_ptrs[self.max_cs_srv - 1] == 0
             {
                 self.max_cs_srv -= 1;
             }
@@ -586,7 +621,10 @@ impl EffectPassState {
                 });
             }
             self.max_cs_srv = tracked;
-            while self.max_cs_srv > 0 && self.cs_srv_ptrs[self.max_cs_srv - 1] == 0 {
+            while self.max_cs_srv > 0
+                && self.cs_srv_ptrs[self.max_cs_srv - 1] == 0
+                && self.cs_srv_res_ptrs[self.max_cs_srv - 1] == 0
+            {
                 self.max_cs_srv -= 1;
             }
         }
@@ -609,6 +647,9 @@ impl EffectPassState {
     fn unbind_vs_srvs(&mut self, context: &ID3D11DeviceContext) -> bool {
         if self.max_vs_srv == 0 {
             return false;
+        }
+        if self.max_vs_srv > 2 {
+            self.dirty_path_srvs = true;
         }
         // SAFETY: the immediate context is live and slot ranges are within D3D11 limits.
         unsafe {
@@ -648,6 +689,7 @@ impl EffectPassState {
             while self.max_ps_srv > 0
                 && self.max_ps_srv <= TRACKED_PS_SRVS
                 && self.ps_srv_ptrs[self.max_ps_srv - 1] == 0
+                && self.ps_srv_res_ptrs[self.max_ps_srv - 1] == 0
             {
                 self.max_ps_srv -= 1;
             }
@@ -661,7 +703,10 @@ impl EffectPassState {
                 });
             }
             self.max_ps_srv = tracked;
-            while self.max_ps_srv > 0 && self.ps_srv_ptrs[self.max_ps_srv - 1] == 0 {
+            while self.max_ps_srv > 0
+                && self.ps_srv_ptrs[self.max_ps_srv - 1] == 0
+                && self.ps_srv_res_ptrs[self.max_ps_srv - 1] == 0
+            {
                 self.max_ps_srv -= 1;
             }
         }
@@ -670,6 +715,9 @@ impl EffectPassState {
     fn unbind_draw_srvs(&mut self, context: &ID3D11DeviceContext) -> bool {
         let unbound_vs = self.unbind_vs_srvs(context);
         if self.max_ps_srv > 0 {
+            if self.max_ps_srv > 2 {
+                self.dirty_path_srvs = true;
+            }
             // SAFETY: the immediate context is live and slot ranges are within D3D11 limits.
             unsafe {
                 unbind_shader_resources(self.max_ps_srv, |slot, unbound| {
@@ -2143,6 +2191,7 @@ impl Effects {
             let frame_rtv_ptr = frame.view.as_ref().map_or(0, |view| view.as_raw() as usize);
             if pass.target != TargetBinding::View(frame_rtv_ptr) {
                 pass.target = TargetBinding::Unknown;
+                pass.target_res_ptr = 0;
             }
             let unbound_vs = pass.unbind_draw_srvs(gpu.context);
             #[cfg(test)]
@@ -2205,7 +2254,7 @@ impl Effects {
         frame_size: [u32; 2],
         frame_bounds: DamageRegion,
     ) -> EffectDirtyState {
-        let path_srvs_dirty = pass.max_vs_srv > 2 || pass.max_ps_srv > 2;
+        let path_srvs_dirty = pass.dirty_path_srvs || pass.max_vs_srv > 2 || pass.max_ps_srv > 2;
         let unbound_vs = pass.unbind_draw_srvs(context);
         #[cfg(test)]
         if unbound_vs {
@@ -2231,6 +2280,7 @@ impl Effects {
         };
 
         pass.target = TargetBinding::Unknown;
+        pass.target_res_ptr = 0;
         pass.depth_disabled = false;
         pass.draw_ran = false;
         pass.blend = None;
@@ -2244,6 +2294,7 @@ impl Effects {
         pass.dirty_vs_cbv0 = false;
         pass.dirty_vs_cbv1 = false;
         pass.dirty_ps_cbv0 = false;
+        pass.dirty_path_srvs = false;
         pass.snapshot_valid = None;
         dirty
     }
@@ -2473,6 +2524,7 @@ impl Effects {
         if evicted {
             if pass.target != TargetBinding::View(frame_rtv_ptr) {
                 pass.target = TargetBinding::Unknown;
+                pass.target_res_ptr = 0;
             }
             let unbound_vs = pass.unbind_draw_srvs(gpu.context);
             #[cfg(test)]
@@ -2877,6 +2929,7 @@ impl Effects {
             if pass.target != TargetBinding::Unbound {
                 context.OMSetRenderTargets(None, None);
                 pass.target = TargetBinding::Unbound;
+                pass.target_res_ptr = 0;
             }
             if let Some((uav_res_ptr, uav_view)) = target_uav {
                 pass.unbind_ps_srv_for_resource(context, uav_res_ptr);
@@ -2938,11 +2991,7 @@ impl Effects {
                             if slot >= TRACKED_CS_SRVS || pass.cs_srv_ptrs[slot] != ptr || ptr == 0
                             {
                                 cs_srv_batch.push(slot, view, &mut flush_cs_srv);
-                                if slot < TRACKED_CS_SRVS {
-                                    pass.cs_srv_ptrs[slot] = ptr;
-                                    pass.cs_srv_res_ptrs[slot] = snapshot.texture.as_raw() as usize;
-                                }
-                                pass.max_cs_srv = pass.max_cs_srv.max(slot + 1);
+                                pass.record_cs_srv(slot, ptr, snapshot.texture.as_raw() as usize);
                             }
                         }
                     }
@@ -2957,11 +3006,7 @@ impl Effects {
                             if slot >= TRACKED_CS_SRVS || pass.cs_srv_ptrs[slot] != ptr || ptr == 0
                             {
                                 cs_srv_batch.push(slot, view, &mut flush_cs_srv);
-                                if slot < TRACKED_CS_SRVS {
-                                    pass.cs_srv_ptrs[slot] = ptr;
-                                    pass.cs_srv_res_ptrs[slot] = texture.texture.as_raw() as usize;
-                                }
-                                pass.max_cs_srv = pass.max_cs_srv.max(slot + 1);
+                                pass.record_cs_srv(slot, ptr, texture.texture.as_raw() as usize);
                             }
                         }
                     }
@@ -2976,11 +3021,7 @@ impl Effects {
                             if slot >= TRACKED_CS_SRVS || pass.cs_srv_ptrs[slot] != ptr || ptr == 0
                             {
                                 cs_srv_batch.push(slot, view, &mut flush_cs_srv);
-                                if slot < TRACKED_CS_SRVS {
-                                    pass.cs_srv_ptrs[slot] = ptr;
-                                    pass.cs_srv_res_ptrs[slot] = texture.texture.as_raw() as usize;
-                                }
-                                pass.max_cs_srv = pass.max_cs_srv.max(slot + 1);
+                                pass.record_cs_srv(slot, ptr, texture.texture.as_raw() as usize);
                             }
                         }
                     }
@@ -2995,12 +3036,11 @@ impl Effects {
                             if slot >= TRACKED_CS_SRVS || pass.cs_srv_ptrs[slot] != ptr || ptr == 0
                             {
                                 cs_srv_batch.push(slot, view, &mut flush_cs_srv);
-                                if slot < TRACKED_CS_SRVS {
-                                    pass.cs_srv_ptrs[slot] = ptr;
-                                    pass.cs_srv_res_ptrs[slot] =
-                                        image.texture.texture.as_raw() as usize;
-                                }
-                                pass.max_cs_srv = pass.max_cs_srv.max(slot + 1);
+                                pass.record_cs_srv(
+                                    slot,
+                                    ptr,
+                                    image.texture.texture.as_raw() as usize,
+                                );
                             }
                         }
                     }
@@ -3058,11 +3098,7 @@ impl Effects {
                             if slot >= TRACKED_CS_SRVS || pass.cs_srv_ptrs[slot] != ptr || ptr == 0
                             {
                                 cs_srv_batch.push(slot, view, &mut flush_cs_srv);
-                                if slot < TRACKED_CS_SRVS {
-                                    pass.cs_srv_ptrs[slot] = ptr;
-                                    pass.cs_srv_res_ptrs[slot] = 0;
-                                }
-                                pass.max_cs_srv = pass.max_cs_srv.max(slot + 1);
+                                pass.record_cs_srv(slot, ptr, 0);
                             }
                         }
                     }
@@ -3446,6 +3482,7 @@ impl Effects {
                 // Without a depth buffer the depth test passes everywhere.
                 context.OMSetRenderTargets(Some(slice::from_ref(target)), None);
                 pass.target = TargetBinding::View(target_ptr);
+                pass.target_res_ptr = if is_frame_target { 0 } else { target_res_ptr };
             }
             if !pass.depth_disabled {
                 context.OMSetDepthStencilState(None, 0);
@@ -3540,11 +3577,7 @@ impl Effects {
                             if slot >= TRACKED_PS_SRVS || pass.ps_srv_ptrs[slot] != ptr || ptr == 0
                             {
                                 ps_srv_batch.push(slot, view, &mut flush_ps_srv);
-                                if slot < TRACKED_PS_SRVS {
-                                    pass.ps_srv_ptrs[slot] = ptr;
-                                    pass.ps_srv_res_ptrs[slot] = snapshot.texture.as_raw() as usize;
-                                }
-                                pass.max_ps_srv = pass.max_ps_srv.max(slot + 1);
+                                pass.record_ps_srv(slot, ptr, snapshot.texture.as_raw() as usize);
                             }
                         }
                     }
@@ -3559,11 +3592,7 @@ impl Effects {
                             if slot >= TRACKED_PS_SRVS || pass.ps_srv_ptrs[slot] != ptr || ptr == 0
                             {
                                 ps_srv_batch.push(slot, view, &mut flush_ps_srv);
-                                if slot < TRACKED_PS_SRVS {
-                                    pass.ps_srv_ptrs[slot] = ptr;
-                                    pass.ps_srv_res_ptrs[slot] = texture.texture.as_raw() as usize;
-                                }
-                                pass.max_ps_srv = pass.max_ps_srv.max(slot + 1);
+                                pass.record_ps_srv(slot, ptr, texture.texture.as_raw() as usize);
                             }
                         }
                     }
@@ -3578,11 +3607,7 @@ impl Effects {
                             if slot >= TRACKED_PS_SRVS || pass.ps_srv_ptrs[slot] != ptr || ptr == 0
                             {
                                 ps_srv_batch.push(slot, view, &mut flush_ps_srv);
-                                if slot < TRACKED_PS_SRVS {
-                                    pass.ps_srv_ptrs[slot] = ptr;
-                                    pass.ps_srv_res_ptrs[slot] = texture.texture.as_raw() as usize;
-                                }
-                                pass.max_ps_srv = pass.max_ps_srv.max(slot + 1);
+                                pass.record_ps_srv(slot, ptr, texture.texture.as_raw() as usize);
                             }
                         }
                     }
@@ -3597,12 +3622,11 @@ impl Effects {
                             if slot >= TRACKED_PS_SRVS || pass.ps_srv_ptrs[slot] != ptr || ptr == 0
                             {
                                 ps_srv_batch.push(slot, view, &mut flush_ps_srv);
-                                if slot < TRACKED_PS_SRVS {
-                                    pass.ps_srv_ptrs[slot] = ptr;
-                                    pass.ps_srv_res_ptrs[slot] =
-                                        image.texture.texture.as_raw() as usize;
-                                }
-                                pass.max_ps_srv = pass.max_ps_srv.max(slot + 1);
+                                pass.record_ps_srv(
+                                    slot,
+                                    ptr,
+                                    image.texture.texture.as_raw() as usize,
+                                );
                             }
                         }
                     }
@@ -3696,7 +3720,7 @@ impl Effects {
                             let view = &self.buffers[idx].view;
                             if vs_bindings.uses_srv(slot) {
                                 context.VSSetShaderResources(slot_u32, Some(slice::from_ref(view)));
-                                pass.max_vs_srv = pass.max_vs_srv.max(slot + 1);
+                                pass.record_vs_srv(slot);
                             }
                             if ps_bindings.uses_srv(slot) {
                                 let ptr = view.as_ref().map_or(0, |v| v.as_raw() as usize);
@@ -3705,11 +3729,7 @@ impl Effects {
                                     || ptr == 0
                                 {
                                     ps_srv_batch.push(slot, view, &mut flush_ps_srv);
-                                    if slot < TRACKED_PS_SRVS {
-                                        pass.ps_srv_ptrs[slot] = ptr;
-                                        pass.ps_srv_res_ptrs[slot] = 0;
-                                    }
-                                    pass.max_ps_srv = pass.max_ps_srv.max(slot + 1);
+                                    pass.record_ps_srv(slot, ptr, 0);
                                 }
                             }
                         }
@@ -6849,6 +6869,292 @@ mod tests {
         assert_eq!(pixel(&img2, 32, 32), BLUE);
         let img2_cached = render(&mut renderer, &program_scene(&second))?;
         assert_eq!(pixel(&img2_cached, 32, 32), BLUE);
+        Ok(())
+    }
+
+    #[test]
+    fn path_srvs_rebind_after_effect_compute_transition_and_pool_eviction() -> Result<()> {
+        use gpui::{ContentMask, PaintedPath, PathBuilder};
+
+        const SLOT2_STORAGE_DRAW: EffectShader = EffectShader {
+            label: "slot2_storage_draw",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var<storage, read> pad0: array<vec4f>;
+                @group(0) @binding(1) var<storage, read> pad1: array<vec4f>;
+                @group(0) @binding(2) var<storage, read> color_buf: array<vec4f>;
+                @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    var corners = array(vec2f(-1., -1.), vec2f(1., -1.), vec2f(-1., 1.), vec2f(1., 1.));
+                    let offset = pad0[0].xy + pad1[0].xy + vec2f(color_buf[0].x - 1.0, 0.0);
+                    return vec4f(corners[i] + offset, 0., 1.);
+                }
+                @fragment fn fs() -> @location(0) vec4f {
+                    return pad0[0] + pad1[0] + color_buf[0];
+                }
+            ",
+        };
+        const SLOT2_TEX_DRAW: EffectShader = EffectShader {
+            label: "slot2_tex_draw",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var tex0: texture_2d<f32>;
+                @group(0) @binding(1) var tex1: texture_2d<f32>;
+                @group(0) @binding(2) var tex2: texture_2d<f32>;
+                @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    var corners = array(vec2f(-1., -1.), vec2f(1., -1.), vec2f(-1., 1.), vec2f(1., 1.));
+                    return vec4f(corners[i], 0., 1.);
+                }
+                @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+                    let p = vec2i(pos.xy);
+                    return textureLoad(tex0, p, 0)
+                        + textureLoad(tex1, p, 0)
+                        + textureLoad(tex2, p, 0);
+                }
+            ",
+        };
+        const CLEAR_CS: EffectShader = EffectShader {
+            label: "slot2_clear_cs",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var dst: texture_storage_2d<rgba8unorm, write>;
+                @compute @workgroup_size(8, 8)
+                fn main(@builtin(global_invocation_id) id: vec3u) {
+                    textureStore(dst, vec2i(id.xy), vec4f(0.0, 0.0, 1.0, 1.0));
+                }
+            ",
+        };
+
+        let rect_path = |x: f32, w: f32, color: gpui::Rgba| -> Result<PaintedPath> {
+            let mut builder = PathBuilder::fill();
+            builder.move_to(gpui::point(gpui::px(x), gpui::px(0.0)));
+            builder.line_to(gpui::point(gpui::px(x + w), gpui::px(0.0)));
+            builder.line_to(gpui::point(gpui::px(x + w), gpui::px(64.0)));
+            builder.line_to(gpui::point(gpui::px(x), gpui::px(64.0)));
+            builder.close();
+            let mask = ContentMask {
+                bounds: Bounds {
+                    origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                    size: gpui::size(gpui::px(64.0), gpui::px(64.0)),
+                },
+            };
+            Ok(PaintedPath::new(builder.build()?, 1.0, mask, color.into()))
+        };
+
+        let mut renderer = test_renderer(64, 64)?;
+        let clip = ContentMask {
+            bounds: bounds(0., 0., 64., 64.),
+        };
+        let storage_zero: Rc<[f32]> = Rc::from([0.0, 0.0, 0.0, 0.0]);
+        let storage_color: Rc<[f32]> = Rc::from([1.0, 1.0, 0.0, 1.0]);
+        let tex_desc = EffectTexture {
+            size: SIZE,
+            format: EffectFormat::Rgba8Unorm,
+            mip_levels: 1,
+        };
+
+        // Case 1: Draw step clobbers VS/PS SRV slot 2, then a compute step unbinds VS/PS SRVs
+        // before `pause_pass`. The path batch after the effect must still rebind path buffers.
+        let effect_band = bounds(0., 16., 64., 32.);
+        let compute_transition_effect = BackdropEffect {
+            bounds: effect_band,
+            textures: vec![tex_desc],
+            steps: vec![
+                EffectStep::Draw {
+                    shader: SLOT2_STORAGE_DRAW,
+                    vertex: "vs",
+                    fragment: "fs",
+                    bindings: vec![
+                        EffectBinding::Storage(storage_zero.clone()),
+                        EffectBinding::Storage(storage_zero.clone()),
+                        EffectBinding::Storage(storage_color.clone()),
+                    ],
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..4,
+                    area: Some(effect_band),
+                },
+                EffectStep::Draw {
+                    shader: SLOT2_TEX_DRAW,
+                    vertex: "vs",
+                    fragment: "fs",
+                    bindings: vec![
+                        EffectBinding::Texture(0),
+                        EffectBinding::Texture(0),
+                        EffectBinding::Texture(0),
+                    ],
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..4,
+                    area: Some(effect_band),
+                },
+                EffectStep::Compute {
+                    shader: CLEAR_CS,
+                    entry: "main",
+                    bindings: vec![EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 0, mip: 0 },
+                    workgroups: [8, 8],
+                },
+            ],
+        };
+        let mut s1 = Scene::default();
+        s1.insert_primitive(rect_path(0., 16., gpui::rgb(0xff0000))?);
+        s1.insert_primitive(PaintCustom::backdrop_effect(
+            Rc::new(compute_transition_effect),
+            clip,
+        ));
+        s1.insert_primitive(rect_path(40., 20., gpui::rgb(0x00ff00))?);
+        s1.finish();
+        assert_eq!(
+            s1.batches()
+                .filter(|b| matches!(b, gpui::PrimitiveBatch::Paths(_)))
+                .count(),
+            2
+        );
+
+        let img1 = render(&mut renderer, &s1)?;
+        assert_eq!(pixel(&img1, 8, 8), RED);
+        assert_eq!(pixel(&img1, 50, 32), GREEN);
+        assert_eq!(renderer.last_pass_stats.path_binds, 2);
+
+        // Case 2: Draw step clobbers VS/PS SRV slot 2, then pool eviction in `end_run` unbinds
+        // draw SRVs before `pause_pass`. The path batch after the effect must still rebind.
+        renderer.effects.pool.bytes_limit = 64 * 64 * 4;
+        let eviction_effect = BackdropEffect {
+            bounds: effect_band,
+            textures: vec![tex_desc, tex_desc],
+            steps: vec![
+                EffectStep::Compute {
+                    shader: CLEAR_CS,
+                    entry: "main",
+                    bindings: vec![EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 0, mip: 0 },
+                    workgroups: [8, 8],
+                },
+                EffectStep::Compute {
+                    shader: CLEAR_CS,
+                    entry: "main",
+                    bindings: vec![EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 1, mip: 0 },
+                    workgroups: [8, 8],
+                },
+                EffectStep::Draw {
+                    shader: SLOT2_STORAGE_DRAW,
+                    vertex: "vs",
+                    fragment: "fs",
+                    bindings: vec![
+                        EffectBinding::Storage(storage_zero.clone()),
+                        EffectBinding::Storage(storage_zero),
+                        EffectBinding::Storage(storage_color),
+                    ],
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..4,
+                    area: Some(effect_band),
+                },
+            ],
+        };
+        let mut s2 = Scene::default();
+        s2.insert_primitive(rect_path(0., 16., gpui::rgb(0xff0000))?);
+        s2.insert_primitive(PaintCustom::backdrop_effect(Rc::new(eviction_effect), clip));
+        s2.insert_primitive(rect_path(40., 20., gpui::rgb(0x0000ff))?);
+        s2.finish();
+        assert_eq!(
+            s2.batches()
+                .filter(|b| matches!(b, gpui::PrimitiveBatch::Paths(_)))
+                .count(),
+            2
+        );
+
+        let img2 = render(&mut renderer, &s2)?;
+        assert_eq!(pixel(&img2, 8, 8), RED);
+        assert_eq!(pixel(&img2, 50, 32), BLUE);
+        assert_eq!(renderer.last_pass_stats.path_binds, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn cs_srv_rebinds_after_overlapping_uav_hazard() -> Result<()> {
+        const OVERLAP_WRITE_CS: EffectShader = EffectShader {
+            label: "overlap_write_cs",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var src: texture_2d<f32>;
+                @group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
+                @compute @workgroup_size(8, 8)
+                fn main(@builtin(global_invocation_id) id: vec3u) {
+                    let hazard = textureLoad(src, vec2i(id.xy), 0).r;
+                    textureStore(dst, vec2i(id.xy), vec4f(hazard, 1.0, 0.0, 1.0));
+                }
+            ",
+        };
+        const COPY_CS: EffectShader = EffectShader {
+            label: "overlap_copy_cs",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var src: texture_2d<f32>;
+                @group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
+                @compute @workgroup_size(8, 8)
+                fn main(@builtin(global_invocation_id) id: vec3u) {
+                    textureStore(dst, vec2i(id.xy), textureLoad(src, vec2i(id.xy), 0));
+                }
+            ",
+        };
+        const BLIT_DRAW: EffectShader = EffectShader {
+            label: "overlap_blit_draw",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var src: texture_2d<f32>;
+                @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    var corners = array(vec2f(-1., -1.), vec2f(1., -1.), vec2f(-1., 1.), vec2f(1., 1.));
+                    return vec4f(corners[i], 0., 1.);
+                }
+                @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+                    return textureLoad(src, vec2i(pos.xy), 0);
+                }
+            ",
+        };
+
+        let mut renderer = test_renderer(64, 64)?;
+        let tex_desc = EffectTexture {
+            size: SIZE,
+            format: EffectFormat::Rgba8Unorm,
+            mip_levels: 1,
+        };
+        let effect = BackdropEffect {
+            bounds: bounds(0., 0., 64., 64.),
+            textures: vec![tex_desc, tex_desc],
+            steps: vec![
+                // Step 0 binds tex0 as both UAV and CS SRV slot 0: D3D11 forces slot 0 to NULL.
+                EffectStep::Compute {
+                    shader: OVERLAP_WRITE_CS,
+                    entry: "main",
+                    bindings: vec![EffectBinding::Texture(0), EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 0, mip: 0 },
+                    workgroups: [8, 8],
+                },
+                // Step 1 switches UAV to tex1 and reads tex0 at the same CS SRV slot 0; the slot
+                // must be rebound instead of hitting a stale cache entry from step 0.
+                EffectStep::Compute {
+                    shader: COPY_CS,
+                    entry: "main",
+                    bindings: vec![EffectBinding::Texture(0), EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 1, mip: 0 },
+                    workgroups: [8, 8],
+                },
+                EffectStep::Draw {
+                    shader: BLIT_DRAW,
+                    vertex: "vs",
+                    fragment: "fs",
+                    bindings: vec![EffectBinding::Texture(1)],
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..4,
+                    area: Some(bounds(0., 0., 64., 64.)),
+                },
+            ],
+        };
+        let image = render(&mut renderer, &scene([effect]))?;
+        assert_eq!(pixel(&image, 32, 32), GREEN);
         Ok(())
     }
 }
