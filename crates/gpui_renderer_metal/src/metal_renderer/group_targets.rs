@@ -22,6 +22,12 @@ impl GroupTargetPool {
         device: &ProtocolObject<dyn MTLDevice>,
         groups: &[CompositeGroup],
     ) -> anyhow::Result<()> {
+        if groups.is_empty()
+            && self.pool.cached_target_count() == 0
+            && self.pool.last_frame().is_empty()
+        {
+            return Ok(());
+        }
         if !self.pool.is_retirement_held() {
             self.reclaim(false);
         }

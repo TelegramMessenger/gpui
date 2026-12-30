@@ -1,21 +1,25 @@
 use super::*;
 use gpui::{AtlasTile, CustomPass, PaintCustom, effect_groups};
 use objc2_metal::{MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect};
-use std::{
-    collections::{BTreeMap, HashMap},
-    rc::Rc,
-};
+use std::{collections::HashMap, rc::Rc};
 
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 type Sampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Source = &'static str;
+type ShaderKey = (*const u8, usize);
+
+#[inline]
+fn source_key(source: Source) -> ShaderKey {
+    (source.as_ptr(), source.len())
+}
 
 #[derive(Default)]
 pub(super) struct Cache {
-    libraries: HashMap<Source, Retained<ProtocolObject<dyn MTLLibrary>>>,
-    pipelines: BTreeMap<(Source, Source, Source), Pipeline>,
+    libraries: HashMap<ShaderKey, Retained<ProtocolObject<dyn MTLLibrary>>>,
+    pipelines: HashMap<(ShaderKey, &'static str, &'static str), Pipeline>,
     sampler: Option<Sampler>,
+    render_pass_descriptor: Option<Retained<MTLRenderPassDescriptor>>,
     blur: [Option<BlurPipelines>; 2],
     pub(super) blur_targets: Vec<BlurTarget>,
     frame: u64,
@@ -189,21 +193,27 @@ impl MetalRenderer {
             "custom pass input texture cannot be sampled"
         );
         let cache = &mut self.custom;
-        // Compare the short entry point names first instead of hashing the entire shader on every draw.
-        let key = (pass.vertex, pass.fragment, pass.source);
+        let source_id = source_key(pass.source);
+        let key = (source_id, pass.vertex, pass.fragment);
         let pipeline = match cache.pipelines.get(&key) {
             Some(pipeline) => pipeline.clone(),
             None => {
-                if !cache.libraries.contains_key(pass.source) {
-                    let library = self
-                        .device
-                        .newLibraryWithSource_options_error(&NSString::from_str(pass.source), None)
-                        .context("compiling custom shader")?;
-                    cache.libraries.insert(pass.source, library);
-                }
+                let library = match cache.libraries.entry(source_id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let library = self
+                            .device
+                            .newLibraryWithSource_options_error(
+                                &NSString::from_str(pass.source),
+                                None,
+                            )
+                            .context("compiling custom shader")?;
+                        entry.insert(library)
+                    }
+                };
                 let pipeline = pipeline_with_blend(
                     &self.device,
-                    &cache.libraries[pass.source],
+                    library,
                     pass.fragment,
                     pass.vertex,
                     pass.fragment,
@@ -356,6 +366,9 @@ impl MetalRenderer {
     /// backdrop follows them.
     pub(super) fn begin_blur_frame(&mut self) {
         let cache = &mut self.custom;
+        if cache.blur_targets.is_empty() {
+            return;
+        }
         cache.frame += 1;
         let frame = cache.frame;
         cache
@@ -534,17 +547,31 @@ impl MetalRenderer {
         } else {
             None
         };
-        let pipelines = self.custom.blur[linear as usize]
-            .as_ref()
-            .context("missing blur pipelines")?;
         let [x, y, w, h] = area;
         let cell = [w / width as f32, h / height as f32];
         let reduce = [x, y, w, h, cell[0], cell[1], linear as u32 as f32, 0.];
-        let across = [sigma * width as f32 / area[2], 0., 0., 0., 0., 1., 0., 0.];
-        let down = [sigma * height as f32 / area[3], 0., 0., 0., 0., 0., 1., 0.];
+        let gauss_uniforms = |axis_sigma: f32, dx: f32, dy: f32| {
+            let (step_mul, step2_mul) = if axis_sigma > 0.0 {
+                let scale = -0.5 / (axis_sigma * axis_sigma);
+                (scale.exp(), (2.0 * scale).exp())
+            } else {
+                (0.0, 0.0)
+            };
+            [axis_sigma, step_mul, step2_mul, 0., 0., dx, dy, 0.]
+        };
+        let across = gauss_uniforms(sigma * width as f32 / area[2], 1., 0.);
+        let down = gauss_uniforms(sigma * height as f32 / area[3], 0., 1.);
+        let descriptor = self
+            .custom
+            .render_pass_descriptor
+            .get_or_insert_with(MTLRenderPassDescriptor::new);
+        let pipelines = self.custom.blur[linear as usize]
+            .as_ref()
+            .context("missing blur pipelines")?;
         let gauss = &pipelines.gauss;
         if !in_place {
             fill(
+                descriptor,
                 command_buffer,
                 &pipelines.reduce,
                 &sampler,
@@ -554,8 +581,24 @@ impl MetalRenderer {
             )?;
         }
         if let Some(second) = second {
-            fill(command_buffer, gauss, &sampler, &first, &second, &across)?;
-            fill(command_buffer, gauss, &sampler, &second, &first, &down)?;
+            fill(
+                descriptor,
+                command_buffer,
+                gauss,
+                &sampler,
+                &first,
+                &second,
+                &across,
+            )?;
+            fill(
+                descriptor,
+                command_buffer,
+                gauss,
+                &sampler,
+                &second,
+                &first,
+                &down,
+            )?;
             for target in &mut self.custom.blur_targets {
                 if std::ptr::eq(&*target.texture, &*second) {
                     target.busy = false;
@@ -567,6 +610,7 @@ impl MetalRenderer {
 }
 
 fn fill(
+    descriptor: &MTLRenderPassDescriptor,
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     pipeline: &Pipeline,
     sampler: &Sampler,
@@ -574,15 +618,15 @@ fn fill(
     target: &Texture,
     uniforms: &[f32; 8],
 ) -> Result<()> {
-    let descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
     let color = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
     color.setTexture(Some(target));
     color.setLoadAction(MTLLoadAction::DontCare);
     color.setStoreAction(MTLStoreAction::Store);
     let encoder = command_buffer
-        .renderCommandEncoderWithDescriptor(&descriptor)
+        .renderCommandEncoderWithDescriptor(descriptor)
         .context("creating blur encoder")?;
+    color.setTexture(None);
     encoder.setRenderPipelineState(pipeline);
     // SAFETY: Metal copies the uniforms, which match the shader's two float4, and
     // retains the textures. The three vertices need no buffer.
@@ -610,6 +654,12 @@ pub(super) fn draw(
 ) {
     let (width, height) = (size.width.0 as u32, size.height.0 as u32);
     encoder.setFrontFacingWinding(objc2_metal::MTLWinding::CounterClockwise);
+    let mut bound_pipeline: Option<*const ProtocolObject<dyn MTLRenderPipelineState>> = None;
+    let mut bound_sampler: Option<*const ProtocolObject<dyn MTLSamplerState>> = None;
+    let mut bound_scissor: Option<[u32; 4]> = None;
+    let mut bound_viewport: Option<([u64; 4], u64)> = None;
+    let mut bound_textures: [Option<usize>; 2] = [None, None];
+    let depth_bits = depth.to_bits();
     for (index, item) in batch.iter().enumerate() {
         let blurred = blurred.get(index).and_then(Option::as_ref);
         let Some(draw) = item.data.downcast_ref::<Draw>() else {
@@ -634,21 +684,47 @@ pub(super) fn draw(
         } else {
             (x, y, w, h)
         };
-        encoder.setScissorRect(MTLScissorRect {
-            x: x as _,
-            y: y as _,
-            width: w as _,
-            height: h as _,
-        });
-        encoder.setViewport(MTLViewport {
-            originX: bounds.origin.x.into(),
-            originY: bounds.origin.y.into(),
-            width: bounds.size.width.into(),
-            height: bounds.size.height.into(),
-            znear: depth,
-            zfar: depth,
-        });
-        encoder.setRenderPipelineState(&draw.pipeline);
+        let scissor_rect = [x, y, w, h];
+        if bound_scissor != Some(scissor_rect) {
+            encoder.setScissorRect(MTLScissorRect {
+                x: x as _,
+                y: y as _,
+                width: w as _,
+                height: h as _,
+            });
+            bound_scissor = Some(scissor_rect);
+        }
+        let vx: f64 = bounds.origin.x.into();
+        let vy: f64 = bounds.origin.y.into();
+        let vw: f64 = bounds.size.width.into();
+        let vh: f64 = bounds.size.height.into();
+        let viewport_key = (
+            [vx.to_bits(), vy.to_bits(), vw.to_bits(), vh.to_bits()],
+            depth_bits,
+        );
+        if bound_viewport != Some(viewport_key) {
+            encoder.setViewport(MTLViewport {
+                originX: vx,
+                originY: vy,
+                width: vw,
+                height: vh,
+                znear: depth,
+                zfar: depth,
+            });
+            bound_viewport = Some(viewport_key);
+        }
+        let pipeline_ptr: *const ProtocolObject<dyn MTLRenderPipelineState> = &*draw.pipeline;
+        if bound_pipeline != Some(pipeline_ptr) {
+            encoder.setRenderPipelineState(&draw.pipeline);
+            bound_pipeline = Some(pipeline_ptr);
+        }
+        let tex0 = if draw.backdrop.is_some() {
+            blurred.map(|blurred| &*blurred.texture)
+        } else {
+            draw.inputs[0].as_deref()
+        };
+        let tex1 = draw.inputs[1].as_deref();
+        let sampler_ptr: *const ProtocolObject<dyn MTLSamplerState> = &*draw.sampler;
         unsafe {
             let ptr = ptr::NonNull::from(&*draw.uniforms).cast();
             let length = mem::size_of_val(&*draw.uniforms);
@@ -661,8 +737,12 @@ pub(super) fn draw(
                     5,
                 );
             }
-            for (index, input) in draw.inputs.iter().enumerate() {
-                encoder.setFragmentTexture_atIndex(input.as_deref(), index);
+            for (slot, input) in [tex0, tex1].into_iter().enumerate() {
+                let tex_ptr = input.map_or(0, |tex| ptr::from_ref(tex).cast::<()>() as usize);
+                if bound_textures[slot] != Some(tex_ptr) {
+                    encoder.setFragmentTexture_atIndex(input, slot);
+                    bound_textures[slot] = Some(tex_ptr);
+                }
             }
             if draw.backdrop.is_some() {
                 let area = blurred.map_or([0.; 4], |blurred| blurred.area);
@@ -671,9 +751,11 @@ pub(super) fn draw(
                     mem::size_of_val(&area),
                     6,
                 );
-                encoder.setFragmentTexture_atIndex(blurred.map(|blurred| &*blurred.texture), 0);
             }
-            encoder.setFragmentSamplerState_atIndex(Some(&draw.sampler), 0);
+            if bound_sampler != Some(sampler_ptr) {
+                encoder.setFragmentSamplerState_atIndex(Some(&draw.sampler), 0);
+                bound_sampler = Some(sampler_ptr);
+            }
             encoder.drawPrimitives_vertexStart_vertexCount(
                 MTLPrimitiveType::Triangle,
                 0,

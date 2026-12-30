@@ -91,6 +91,7 @@ impl Default for InstanceBufferPool {
 
 struct InstanceBuffer {
     metal_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    contents: ptr::NonNull<u8>,
     size: usize,
     /// How many bytes its last frame wrote, including those in smaller buffers.
     used: usize,
@@ -125,8 +126,10 @@ impl InstanceBufferPool {
         let buffer = device
             .newBufferWithLength_options(self.buffer_size, options)
             .with_context(|| format!("allocating {}-byte instance buffer", self.buffer_size))?;
+        let contents = buffer.contents().cast::<u8>();
         Ok(InstanceBuffer {
             metal_buffer: buffer,
+            contents,
             size: self.buffer_size,
             used: 0,
         })
@@ -231,6 +234,48 @@ struct ShownFrame {
     painted: PaintedFrame,
 }
 
+struct RenderPassDescriptorCache {
+    descriptor: Retained<MTLRenderPassDescriptor>,
+    bound_depth_texture: usize,
+    last_clear: Option<(bool, u64)>,
+}
+
+impl RenderPassDescriptorCache {
+    fn new() -> Self {
+        let descriptor = MTLRenderPassDescriptor::new();
+        let depth_attachment = descriptor.depthAttachment();
+        depth_attachment.setLoadAction(MTLLoadAction::Clear);
+        depth_attachment.setClearDepth(0.0);
+        // The depth buffer is only needed within this pass.
+        depth_attachment.setStoreAction(MTLStoreAction::DontCare);
+        Self {
+            descriptor,
+            bound_depth_texture: 0,
+            last_clear: None,
+        }
+    }
+
+    fn clear_depth_attachment(&mut self) {
+        if self.bound_depth_texture != 0 {
+            self.descriptor.depthAttachment().setTexture(None);
+            self.bound_depth_texture = 0;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RenderTarget<'a> {
+    texture: &'a ProtocolObject<dyn MTLTexture>,
+    viewport_size: Size<DevicePixels>,
+    damage: Option<Bounds<DevicePixels>>,
+}
+
+#[derive(Clone, Copy)]
+struct EncodeSceneOptions {
+    commit_on_error: bool,
+    defer_retire: bool,
+}
+
 pub struct MetalRenderer {
     pub observer: Option<FrameObserver>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -250,6 +295,7 @@ pub struct MetalRenderer {
     pipelines: Rc<MetalPipelines>,
     /// The last used comes first.
     depth_textures: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
+    render_pass_cache: RenderPassDescriptorCache,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     offscreen_instance_pool: Option<Context>,
     offscreen_instances: Option<InstanceBatch>,
@@ -389,6 +435,7 @@ impl MetalRenderer {
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
         let sprite_atlas = Rc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
         let core_video_texture_cache = new_core_video_texture_cache(&device)?;
+        let render_pass_cache = RenderPassDescriptorCache::new();
 
         Ok(Self {
             observer: None,
@@ -405,6 +452,7 @@ impl MetalRenderer {
             offscreen: None,
             pipelines,
             depth_textures: Vec::new(),
+            render_pass_cache,
             instance_buffer_pool,
             offscreen_instance_pool: None,
             offscreen_instances: None,
@@ -615,6 +663,7 @@ impl MetalRenderer {
     /// showing its last frame, and the next one makes new buffers of the same size.
     pub fn release_buffers(&mut self) {
         self.depth_textures.clear();
+        self.render_pass_cache.clear_depth_attachment();
         // A new drawable can have the address of an old one, but not its contents.
         self.drawable_damage.clear();
         self.shown = None;
@@ -816,21 +865,50 @@ impl MetalRenderer {
 
         let effective_damage =
             self.take_drawable_damage(Retained::as_ptr(&texture) as usize, viewport_size, damage);
-        let command_buffer =
-            match self.render_frame_damaged(scene, &texture, viewport_size, effective_damage) {
-                Ok(command_buffer) => command_buffer,
-                Err(error) => {
-                    self.invalidate_drawable_damage();
-                    log::error!("failed to render: {error:#}");
-                    return;
-                }
-            };
+        let (command_buffer, retired_batch) = match self.render_frame_damaged_inner(
+            scene,
+            &texture,
+            viewport_size,
+            effective_damage,
+            true,
+        ) {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                self.invalidate_drawable_damage();
+                log::error!("failed to render: {error:#}");
+                return;
+            }
+        };
 
         self.frame_failed.store(false, Ordering::Release);
         let failed = self.frame_failed.clone();
         let completed = observer.clone();
+        let frame_resources = Cell::new(retired_batch.map(|batch| {
+            let InstanceBatch {
+                writer,
+                surface_textures,
+                atlas_frame,
+            } = batch;
+            let (instance_buffer, instance_buffer_pool) = writer.finish();
+            (
+                instance_buffer,
+                instance_buffer_pool,
+                surface_textures,
+                atlas_frame,
+            )
+        }));
         let block = RcBlock::new(
             move |buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                if let Some((
+                    instance_buffer,
+                    instance_buffer_pool,
+                    _surface_textures,
+                    atlas_frame,
+                )) = frame_resources.take()
+                {
+                    drop(atlas_frame);
+                    instance_buffer_pool.lock().release(instance_buffer);
+                }
                 // SAFETY: Metal passes the live command buffer to its completion handler.
                 let buffer = unsafe { buffer.as_ref() };
                 if buffer.status() == MTLCommandBufferStatus::Error {
@@ -897,6 +975,7 @@ impl MetalRenderer {
         self.render_frame_damaged(scene, texture, viewport_size, None)
     }
 
+    #[cfg(any(test, feature = "headless-renderer"))]
     fn render_frame_damaged(
         &mut self,
         scene: &Scene,
@@ -904,6 +983,21 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         damage: Option<Bounds<DevicePixels>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        self.render_frame_damaged_inner(scene, texture, viewport_size, damage, false)
+            .map(|(command_buffer, _)| command_buffer)
+    }
+
+    fn render_frame_damaged_inner(
+        &mut self,
+        scene: &Scene,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        damage: Option<Bounds<DevicePixels>>,
+        defer_retire: bool,
+    ) -> Result<(
+        Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        Option<InstanceBatch>,
+    )> {
         self.begin_blur_frame();
         self.effects.begin_frame();
         if self.has_cached_surfaces && scene.surfaces.is_empty() {
@@ -925,17 +1019,22 @@ impl MetalRenderer {
         }
         let encoded = self.encode_scene_damaged_inner(
             scene,
-            texture,
-            viewport_size,
+            RenderTarget {
+                texture,
+                viewport_size,
+                damage,
+            },
             &command_buffer,
-            damage,
-            has_offscreen,
+            EncodeSceneOptions {
+                commit_on_error: has_offscreen,
+                defer_retire,
+            },
         );
         if encoded.is_err() && has_offscreen {
             // Later frames may sample the offscreen textures without drawing them again.
             command_buffer.commit();
         }
-        encoded.map(|()| command_buffer)
+        encoded.map(|retired| (command_buffer, retired))
     }
 
     pub fn encode_scene(
@@ -958,23 +1057,27 @@ impl MetalRenderer {
     ) -> Result<()> {
         self.encode_scene_damaged_inner(
             scene,
-            texture,
-            viewport_size,
+            RenderTarget {
+                texture,
+                viewport_size,
+                damage,
+            },
             command_buffer,
-            damage,
-            false,
+            EncodeSceneOptions {
+                commit_on_error: false,
+                defer_retire: false,
+            },
         )
+        .map(|_| ())
     }
 
     fn encode_scene_damaged_inner(
         &mut self,
         scene: &Scene,
-        texture: &ProtocolObject<dyn MTLTexture>,
-        viewport_size: Size<DevicePixels>,
+        target: RenderTarget<'_>,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-        damage: Option<Bounds<DevicePixels>>,
-        commit_on_error: bool,
-    ) -> Result<()> {
+        options: EncodeSceneOptions,
+    ) -> Result<Option<InstanceBatch>> {
         let offscreen = self
             .offscreen
             .as_deref()
@@ -983,22 +1086,23 @@ impl MetalRenderer {
             .prepare(&self.device, scene.composite_groups())?;
         let encoded = self.encode_prepared_scene_damaged(
             scene,
-            texture,
-            viewport_size,
+            target.texture,
+            target.viewport_size,
             command_buffer,
-            damage,
+            target.damage,
             offscreen,
-            commit_on_error,
+            options.commit_on_error,
+            options.defer_retire,
         );
         match encoded {
-            Ok(()) => {
+            Ok(retired) => {
                 self.group_targets.retire_encoded(command_buffer);
-                Ok(())
+                Ok(retired)
             }
             Err(error) => {
                 // Keep targets out of the free list whenever this command buffer will still be
                 // committed (pending offscreen work or caller committing after an error).
-                if offscreen || commit_on_error {
+                if offscreen || options.commit_on_error {
                     self.group_targets.retire_encoded(command_buffer);
                 } else {
                     self.group_targets.pool.release_unsubmitted();
@@ -1018,7 +1122,8 @@ impl MetalRenderer {
         damage: Option<Bounds<DevicePixels>>,
         offscreen: bool,
         commit_on_error: bool,
-    ) -> Result<()> {
+        defer_retire: bool,
+    ) -> Result<Option<InstanceBatch>> {
         let mut pending = if offscreen {
             self.offscreen_instances.take()
         } else {
@@ -1027,6 +1132,11 @@ impl MetalRenderer {
         if let Some(full) = pending.take_if(|batch| !batch.writer.can_append(scene)) {
             Self::retire_instance_batch(full, command_buffer);
         }
+        let needs_atlas_guard = offscreen
+            || commit_on_error
+            || !scene.monochrome_sprites.is_empty()
+            || !scene.polychrome_sprites.is_empty()
+            || !scene.customs.is_empty();
         let mut batch = if let Some(batch) = pending {
             batch
         } else {
@@ -1035,27 +1145,44 @@ impl MetalRenderer {
             } else {
                 &self.instance_buffer_pool
             };
+            let atlas_frame = if needs_atlas_guard {
+                Some(self.sprite_atlas.begin_frame())
+            } else {
+                self.sprite_atlas.reclaim_completed();
+                None
+            };
             InstanceBatch {
                 writer: InstanceBufferWriter::new(&self.device, pool, self.is_unified_memory)?,
                 surface_textures: Vec::new(),
-                atlas_frame: self.sprite_atlas.begin_frame(),
+                atlas_frame,
             }
         };
         let result = self.draw_primitives_to_texture(
             command_buffer,
             scene,
-            &mut batch.writer,
-            texture,
-            viewport_size,
-            &mut batch.surface_textures,
-            damage,
+            &mut batch,
+            RenderTarget {
+                texture,
+                viewport_size,
+                damage,
+            },
         );
         if offscreen {
             self.offscreen_instances = Some(batch);
-        } else if result.is_ok() || commit_on_error {
-            Self::retire_instance_batch(batch, command_buffer);
+            result.map(|()| None)
+        } else if result.is_ok() {
+            if defer_retire {
+                Ok(Some(batch))
+            } else {
+                Self::retire_instance_batch(batch, command_buffer);
+                Ok(None)
+            }
+        } else {
+            if commit_on_error {
+                Self::retire_instance_batch(batch, command_buffer);
+            }
+            Err(result.unwrap_err())
         }
-        result
     }
 
     fn retire_instance_batch(
@@ -1067,8 +1194,8 @@ impl MetalRenderer {
             surface_textures,
             atlas_frame,
         } = batch;
-        let instance_buffer_pool = writer.pool.clone();
-        let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
+        let (instance_buffer, instance_buffer_pool) = writer.finish();
+        let frame_resources = Cell::new(Some((instance_buffer, surface_textures, atlas_frame)));
         let block = RcBlock::new(
             move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 if let Some((instance_buffer, _surface_textures, atlas_frame)) =
@@ -1223,11 +1350,13 @@ impl MetalRenderer {
             let effective_damage = if needs_new_target { None } else { damage };
             let target_texture = self
                 .headless_render_target
-                .clone()
+                .take()
                 .context("retrieving headless render target")?;
 
-            let command_buffer =
-                self.render_frame_damaged(scene, &target_texture, size, effective_damage)?;
+            let rendered =
+                self.render_frame_damaged(scene, &target_texture, size, effective_damage);
+            self.headless_render_target = Some(target_texture);
+            let command_buffer = rendered?;
 
             // Commit without waiting, mirroring presentation to a real window where
             // the CPU doesn't block on the GPU.
@@ -1265,21 +1394,15 @@ impl MetalRenderer {
         &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         scene: &Scene,
-        writer: &mut InstanceBufferWriter,
-        texture: &ProtocolObject<dyn MTLTexture>,
-        viewport_size: Size<DevicePixels>,
-        surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-        damage: Option<Bounds<DevicePixels>>,
+        batch: &mut InstanceBatch,
+        target: RenderTarget<'_>,
     ) -> Result<()> {
         let mut scratch = mem::take(&mut self.partial_instance_scratch);
         let result = self.draw_primitives_to_texture_inner(
             command_buffer,
             scene,
-            writer,
-            texture,
-            viewport_size,
-            surface_textures,
-            damage,
+            batch,
+            target,
             &mut scratch,
         );
         self.partial_instance_scratch = scratch;
@@ -1290,13 +1413,20 @@ impl MetalRenderer {
         &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         scene: &Scene,
-        writer: &mut InstanceBufferWriter,
-        texture: &ProtocolObject<dyn MTLTexture>,
-        viewport_size: Size<DevicePixels>,
-        surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-        damage: Option<Bounds<DevicePixels>>,
+        batch: &mut InstanceBatch,
+        target: RenderTarget<'_>,
         scratch: &mut InstanceScratch,
     ) -> Result<()> {
+        let InstanceBatch {
+            writer,
+            surface_textures,
+            ..
+        } = batch;
+        let RenderTarget {
+            texture,
+            viewport_size,
+            damage,
+        } = target;
         let alpha = if self.opaque { 1. } else { 0. };
         let clear_color = MTLClearColor {
             red: 0.,
@@ -1325,15 +1455,22 @@ impl MetalRenderer {
         });
         let damage_rect = scissor_bounds.map(DamageRect::from_device_bounds);
         self.pipelines.prepare(scene, scissor.is_some())?;
-        let (instance_bindings, quad_count) =
-            write_instances(scene, writer, scratch, &mut self.path_scratch, damage_rect)
-                .with_context(|| format!("writing instance data: {}", scene.summary()))?;
-        let depth_texture = self.depth_texture_matching(texture)?;
+        let (instance_bindings, quad_count) = write_instances(
+            &self.device,
+            scene,
+            writer,
+            scratch,
+            &mut self.path_scratch,
+            damage_rect,
+        )
+        .with_context(|| format!("writing instance data: {}", scene.summary()))?;
+        self.ensure_depth_texture_matching(texture)?;
 
         let mut command_encoder = new_command_encoder_for_texture(
+            &mut self.render_pass_cache,
             command_buffer,
             texture,
-            &depth_texture,
+            &self.depth_textures[0],
             viewport_size,
             clear_color,
             scissor.is_none(),
@@ -1362,8 +1499,9 @@ impl MetalRenderer {
             }
         }
         let compacted = scratch.active;
+        let has_quads = quad_count > 0;
         let depth_scale = quad_depth_scale(quad_count);
-        set_global_inputs(&command_encoder, &viewport_size, &depth_scale);
+        set_global_inputs(&command_encoder, &viewport_size, &depth_scale, has_quads);
 
         let mut backdrops = scene
             .customs
@@ -1375,25 +1513,37 @@ impl MetalRenderer {
                     .partition_point(|quad| quad.order <= custom.order);
                 scratch.compact_quad_range(0..original).end
             });
-        let mut painted = backdrops.next().unwrap_or(quad_count);
-        self.draw_opaque_quads(
-            0..painted,
-            quad_count,
-            writer,
-            &instance_bindings,
-            &command_encoder,
-            &mut pass_state,
-        );
-        command_encoder.setDepthStencilState(Some(&self.pipelines.depth_test_state));
+        let mut painted = if reads_target {
+            backdrops.next().unwrap_or(quad_count)
+        } else {
+            quad_count
+        };
+        if painted > 0 {
+            self.draw_opaque_quads(
+                0..painted,
+                quad_count,
+                writer,
+                &instance_bindings,
+                &command_encoder,
+                &mut pass_state,
+            );
+            command_encoder.setDepthStencilState(Some(&self.pipelines.depth_test_state));
+        }
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
         for batch in scene.batches() {
+            let depth = if has_quads {
+                quad_depth(quad_cursor, depth_scale) as f64
+            } else {
+                0.0
+            };
             let batch_context = BatchContext {
                 writer,
                 instance_bindings: &instance_bindings,
                 viewport_size,
-                depth: quad_depth(quad_cursor, depth_scale) as f64,
+                depth,
+                has_depth: has_quads,
                 command_encoder: &command_encoder,
                 pass_state: &mut pass_state,
             };
@@ -1423,14 +1573,15 @@ impl MetalRenderer {
                     }
                 }
                 PrimitiveBatch::Paths(range) => {
-                    let depth = quad_depth(quad_cursor, depth_scale) as f64;
                     path_tile_cursor = for_each_visible_path_tile_run(
                         &scene.paths[range],
                         path_tile_cursor,
                         damage_rect,
                         None,
                         |tiles| {
-                            pass_state.set_depth(&command_encoder, viewport_size, depth, depth);
+                            if has_quads {
+                                pass_state.set_depth(&command_encoder, viewport_size, depth, depth);
+                            }
                             self.draw_path_tiles(
                                 tiles,
                                 writer,
@@ -1503,9 +1654,10 @@ impl MetalRenderer {
                                 )?;
                             }
                             command_encoder = match new_command_encoder_for_texture(
+                                &mut self.render_pass_cache,
                                 command_buffer,
                                 texture,
-                                &depth_texture,
+                                &self.depth_textures[0],
                                 viewport_size,
                                 clear_color,
                                 false,
@@ -1517,17 +1669,24 @@ impl MetalRenderer {
                                 }
                             };
                             pass_state.reset_for_new_encoder();
-                            set_global_inputs(&command_encoder, &viewport_size, &depth_scale);
-                            self.draw_opaque_quads(
-                                start..painted,
-                                quad_count,
-                                writer,
-                                &instance_bindings,
+                            set_global_inputs(
                                 &command_encoder,
-                                &mut pass_state,
+                                &viewport_size,
+                                &depth_scale,
+                                has_quads,
                             );
-                            command_encoder
-                                .setDepthStencilState(Some(&self.pipelines.depth_test_state));
+                            if start < painted {
+                                self.draw_opaque_quads(
+                                    start..painted,
+                                    quad_count,
+                                    writer,
+                                    &instance_bindings,
+                                    &command_encoder,
+                                    &mut pass_state,
+                                );
+                                command_encoder
+                                    .setDepthStencilState(Some(&self.pipelines.depth_test_state));
+                            }
                         }
                         custom::draw(
                             run,
@@ -1574,15 +1733,17 @@ impl MetalRenderer {
         Ok(())
     }
 
-    fn depth_texture_matching(
+    fn ensure_depth_texture_matching(
         &mut self,
         target: &ProtocolObject<dyn MTLTexture>,
-    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    ) -> Result<()> {
         if let Some(index) = self.depth_textures.iter().position(|depth_texture| {
             depth_texture.width() == target.width() && depth_texture.height() == target.height()
         }) {
-            self.depth_textures[..=index].rotate_right(1);
-            return Ok(self.depth_textures[0].clone());
+            if index > 0 {
+                self.depth_textures[..=index].rotate_right(1);
+            }
+            return Ok(());
         }
         let descriptor = MTLTextureDescriptor::new();
         // SAFETY: The size is the size of an existing render target, which the device supports.
@@ -1606,8 +1767,8 @@ impl MetalRenderer {
         // Memoryless textures cost nothing to keep for a frame's offscreen passes.
         let kept = if self.is_apple_gpu { 4 } else { 1 };
         self.depth_textures.truncate(kept - 1);
-        self.depth_textures.insert(0, depth_texture.clone());
-        Ok(depth_texture)
+        self.depth_textures.insert(0, depth_texture);
+        Ok(())
     }
 
     fn draw_opaque_quads(
@@ -1715,6 +1876,7 @@ impl MetalRenderer {
             instance_bindings,
             viewport_size,
             depth,
+            has_depth,
             command_encoder,
             pass_state,
         } = context;
@@ -1728,7 +1890,9 @@ impl MetalRenderer {
             damage,
             |view| damage_intersects_clipped(damage, view.bounds, &view.content_mask),
             |run| {
-                pass_state.set_depth(command_encoder, viewport_size, depth, depth);
+                if has_depth {
+                    pass_state.set_depth(command_encoder, viewport_size, depth, depth);
+                }
                 pass_state.set_pipeline(
                     command_encoder,
                     BoundPipeline::NativeViews,
@@ -1835,6 +1999,7 @@ impl MetalRenderer {
             instance_bindings: _,
             viewport_size,
             depth,
+            has_depth,
             command_encoder,
             pass_state,
         } = context;
@@ -1854,7 +2019,9 @@ impl MetalRenderer {
                 UnderlineInputIndex::Underlines as usize,
             ),
         };
-        pass_state.set_depth(command_encoder, viewport_size, depth, depth);
+        if has_depth {
+            pass_state.set_depth(command_encoder, viewport_size, depth, depth);
+        }
         pass_state.set_pipeline(command_encoder, pipeline_kind, pipeline);
         // SAFETY: The scene's instance range matches the uploaded shader layouts and slots.
         // Metal retains the buffer, and writer.finish publishes its writes.
@@ -1886,6 +2053,7 @@ impl MetalRenderer {
             instance_bindings: _,
             viewport_size,
             depth,
+            has_depth,
             command_encoder,
             pass_state,
         } = context;
@@ -1919,7 +2087,9 @@ impl MetalRenderer {
             }
             pass_state.monochrome_texture = Some(texture_id);
         }
-        pass_state.set_depth(command_encoder, viewport_size, depth, depth);
+        if has_depth {
+            pass_state.set_depth(command_encoder, viewport_size, depth, depth);
+        }
         pass_state.set_pipeline(
             command_encoder,
             BoundPipeline::MonochromeSprites,
@@ -1958,6 +2128,7 @@ impl MetalRenderer {
             instance_bindings: _,
             viewport_size,
             depth,
+            has_depth,
             command_encoder,
             pass_state,
         } = context;
@@ -1991,7 +2162,9 @@ impl MetalRenderer {
             }
             pass_state.polychrome_texture = Some(texture_id);
         }
-        pass_state.set_depth(command_encoder, viewport_size, depth, depth);
+        if has_depth {
+            pass_state.set_depth(command_encoder, viewport_size, depth, depth);
+        }
         pass_state.set_pipeline(
             command_encoder,
             BoundPipeline::PolychromeSprites,
@@ -2036,6 +2209,7 @@ impl MetalRenderer {
             instance_bindings,
             viewport_size,
             depth,
+            has_depth,
             command_encoder,
             pass_state,
         } = context;
@@ -2101,7 +2275,9 @@ impl MetalRenderer {
             let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_texture)
                 .context("retrieving chroma Metal texture")?;
 
-            pass_state.set_depth(command_encoder, viewport_size, depth, depth);
+            if has_depth {
+                pass_state.set_depth(command_encoder, viewport_size, depth, depth);
+            }
             pass_state.set_pipeline(
                 command_encoder,
                 BoundPipeline::Surfaces,
@@ -2213,6 +2389,7 @@ fn set_global_inputs(
     command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     viewport_size: &Size<DevicePixels>,
     depth_scale: &f32,
+    bind_depth_scale: bool,
 ) {
     // SAFETY: Metal copies both values, which match every vertex shader's
     // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
@@ -2222,15 +2399,18 @@ fn set_global_inputs(
             mem::size_of_val(viewport_size),
             GlobalInputIndex::ViewportSize as usize,
         );
-        command_encoder.setVertexBytes_length_atIndex(
-            ptr::NonNull::from(depth_scale).cast(),
-            mem::size_of_val(depth_scale),
-            GlobalInputIndex::DepthScale as usize,
-        );
+        if bind_depth_scale {
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(depth_scale).cast(),
+                mem::size_of_val(depth_scale),
+                GlobalInputIndex::DepthScale as usize,
+            );
+        }
     }
 }
 
 fn new_command_encoder_for_texture(
+    render_pass: &mut RenderPassDescriptorCache,
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     texture: &ProtocolObject<dyn MTLTexture>,
     depth_texture: &ProtocolObject<dyn MTLTexture>,
@@ -2238,7 +2418,7 @@ fn new_command_encoder_for_texture(
     clear_color: MTLClearColor,
     clear_target: bool,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
-    let render_pass_descriptor = MTLRenderPassDescriptor::new();
+    let render_pass_descriptor = &render_pass.descriptor;
     // SAFETY: Index zero is within the render pass's color attachment array.
     let color_attachment = unsafe {
         render_pass_descriptor
@@ -2246,32 +2426,44 @@ fn new_command_encoder_for_texture(
             .objectAtIndexedSubscript(0)
     };
     color_attachment.setTexture(Some(texture));
-    color_attachment.setStoreAction(MTLStoreAction::Store);
-    if clear_target {
-        color_attachment.setLoadAction(MTLLoadAction::Clear);
-        color_attachment.setClearColor(clear_color);
-    } else {
-        color_attachment.setLoadAction(MTLLoadAction::Load);
+    let clear_key = (clear_target, clear_color.alpha.to_bits());
+    if render_pass.last_clear != Some(clear_key) {
+        if render_pass.last_clear.is_none() {
+            color_attachment.setStoreAction(MTLStoreAction::Store);
+        }
+        if clear_target {
+            color_attachment.setLoadAction(MTLLoadAction::Clear);
+            color_attachment.setClearColor(clear_color);
+        } else {
+            color_attachment.setLoadAction(MTLLoadAction::Load);
+        }
+        render_pass.last_clear = Some(clear_key);
     }
 
-    let depth_attachment = render_pass_descriptor.depthAttachment();
-    depth_attachment.setTexture(Some(depth_texture));
-    depth_attachment.setLoadAction(MTLLoadAction::Clear);
-    depth_attachment.setClearDepth(0.0);
-    // The depth buffer is only needed within this pass.
-    depth_attachment.setStoreAction(MTLStoreAction::DontCare);
+    let depth_ptr = ptr::from_ref(depth_texture).cast::<()>() as usize;
+    if render_pass.bound_depth_texture != depth_ptr {
+        render_pass_descriptor
+            .depthAttachment()
+            .setTexture(Some(depth_texture));
+        render_pass.bound_depth_texture = depth_ptr;
+    }
 
     let command_encoder = command_buffer
-        .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
+        .renderCommandEncoderWithDescriptor(render_pass_descriptor)
         .context("creating render command encoder")?;
-    command_encoder.setViewport(MTLViewport {
-        originX: 0.0,
-        originY: 0.0,
-        width: i32::from(viewport_size.width) as f64,
-        height: i32::from(viewport_size.height) as f64,
-        znear: 0.0,
-        zfar: 1.0,
-    });
+    color_attachment.setTexture(None);
+    let width = i32::from(viewport_size.width);
+    let height = i32::from(viewport_size.height);
+    if width as usize != texture.width() || height as usize != texture.height() {
+        command_encoder.setViewport(MTLViewport {
+            originX: 0.0,
+            originY: 0.0,
+            width: width as f64,
+            height: height as f64,
+            znear: 0.0,
+            zfar: 1.0,
+        });
+    }
     Ok(command_encoder)
 }
 
@@ -2550,6 +2742,7 @@ struct BatchContext<'a> {
     instance_bindings: &'a InstanceBindings,
     viewport_size: Size<DevicePixels>,
     depth: f64,
+    has_depth: bool,
     command_encoder: &'a ProtocolObject<dyn MTLRenderCommandEncoder>,
     pass_state: &'a mut RenderPassState,
 }
@@ -2590,6 +2783,7 @@ fn new_core_video_texture_cache(
 }
 
 fn write_instances(
+    device: &ProtocolObject<dyn MTLDevice>,
     scene: &Scene,
     writer: &mut InstanceBufferWriter,
     scratch: &mut InstanceScratch,
@@ -2603,28 +2797,42 @@ fn write_instances(
     }
     let slices = scratch.slices(scene);
     let quad_count = slices.quads.len();
-    paths.prepare(&scene.paths, damage.as_slice());
+    let (path_tiles, path_curves, path_paints) = if scene.paths.is_empty() {
+        (None, None, None)
+    } else {
+        paths.prepare(&scene.paths, damage.as_slice());
+        let bindings = (
+            writer.write(device, &paths.tiles)?,
+            writer.write(device, &paths.curves)?,
+            writer.write(device, &paths.paints)?,
+        );
+        paths.finish_frame();
+        bindings
+    };
     let bindings = InstanceBindings {
-        quads: writer.write(slices.quads)?,
-        path_tiles: writer.write(&paths.tiles)?,
-        path_curves: writer.write(&paths.curves)?,
-        path_paints: writer.write(&paths.paints)?,
-        shadows: writer.write(slices.shadows)?,
-        underlines: writer.write(slices.underlines)?,
-        monochrome_sprites: writer.write(slices.monochrome_sprites)?,
-        polychrome_sprites: writer.write(slices.polychrome_sprites)?,
-        surfaces: writer.write_iter(scene.surfaces.iter().map(|surface| SurfaceBounds {
-            bounds: surface.bounds,
-            content_mask: surface.content_mask,
-        }))?,
-        native_views: writer.write_iter(scene.native_views.iter().map(|native_view| {
-            SurfaceBounds {
+        quads: writer.write(device, slices.quads)?,
+        path_tiles,
+        path_curves,
+        path_paints,
+        shadows: writer.write(device, slices.shadows)?,
+        underlines: writer.write(device, slices.underlines)?,
+        monochrome_sprites: writer.write(device, slices.monochrome_sprites)?,
+        polychrome_sprites: writer.write(device, slices.polychrome_sprites)?,
+        surfaces: writer.write_iter(
+            device,
+            scene.surfaces.iter().map(|surface| SurfaceBounds {
+                bounds: surface.bounds,
+                content_mask: surface.content_mask,
+            }),
+        )?,
+        native_views: writer.write_iter(
+            device,
+            scene.native_views.iter().map(|native_view| SurfaceBounds {
                 bounds: native_view.bounds,
                 content_mask: native_view.content_mask,
-            }
-        }))?,
+            }),
+        )?,
     };
-    paths.finish_frame();
     scratch.finish_frame();
     Ok((bindings, quad_count))
 }
@@ -2632,11 +2840,10 @@ fn write_instances(
 struct InstanceBatch {
     writer: InstanceBufferWriter,
     surface_textures: Vec<CFRetained<CVMetalTexture>>,
-    atlas_frame: MetalAtlasFrameGuard,
+    atlas_frame: Option<MetalAtlasFrameGuard>,
 }
 
 struct InstanceBufferWriter {
-    device: Retained<ProtocolObject<dyn MTLDevice>>,
     pool: Arc<Mutex<InstanceBufferPool>>,
     unified_memory: bool,
     filled: Vec<(InstanceBuffer, usize)>,
@@ -2652,7 +2859,6 @@ impl InstanceBufferWriter {
     ) -> Result<Self> {
         let current = pool.lock().acquire(device, unified_memory)?;
         Ok(Self {
-            device: device.retain(),
             pool: pool.clone(),
             unified_memory,
             filled: Vec::new(),
@@ -2679,11 +2885,15 @@ impl InstanceBufferWriter {
         }
     }
 
-    fn allocate<T>(&mut self, count: usize) -> Result<(InstanceBinding, &mut [MaybeUninit<T>])> {
+    fn allocate<T>(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        count: usize,
+    ) -> Result<(InstanceBinding, &mut [MaybeUninit<T>])> {
         let size = mem::size_of::<T>() * count;
         let mut offset = self.offset.next_multiple_of(INSTANCE_BUFFER_ALIGNMENT);
         if offset + size > self.current.size {
-            self.grow(size)?;
+            self.grow(device, size)?;
             offset = 0;
         }
         self.offset = offset + size;
@@ -2694,23 +2904,21 @@ impl InstanceBufferWriter {
         };
         // SAFETY: The aligned reservation lies within this frame's exclusively owned buffer and does not overlap prior writes.
         let values = unsafe {
-            let start = self
-                .current
-                .metal_buffer
-                .contents()
-                .as_ptr()
-                .cast::<u8>()
-                .add(offset);
+            let start = self.current.contents.as_ptr().add(offset);
             slice::from_raw_parts_mut(start.cast::<MaybeUninit<T>>(), count)
         };
         Ok((binding, values))
     }
 
-    fn write<T>(&mut self, values: &[T]) -> Result<Option<InstanceBinding>> {
+    fn write<T>(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        values: &[T],
+    ) -> Result<Option<InstanceBinding>> {
         if values.is_empty() {
             return Ok(None);
         }
-        let (binding, destination) = self.allocate::<T>(values.len())?;
+        let (binding, destination) = self.allocate::<T>(device, values.len())?;
         // SAFETY: The disjoint source and destination hold the same number of T values, and the destination stays MaybeUninit.
         unsafe {
             ptr::copy_nonoverlapping(
@@ -2724,19 +2932,20 @@ impl InstanceBufferWriter {
 
     fn write_iter<T>(
         &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
         values: impl ExactSizeIterator<Item = T>,
     ) -> Result<Option<InstanceBinding>> {
         if values.len() == 0 {
             return Ok(None);
         }
-        let (binding, destination) = self.allocate::<T>(values.len())?;
+        let (binding, destination) = self.allocate::<T>(device, values.len())?;
         for (slot, value) in destination.iter_mut().zip(values) {
             slot.write(value);
         }
         Ok(Some(binding))
     }
 
-    fn grow(&mut self, required: usize) -> Result<()> {
+    fn grow(&mut self, device: &ProtocolObject<dyn MTLDevice>, required: usize) -> Result<()> {
         let mut pool = self.pool.lock();
         let buffer_size = pool.retention.grow_power_of_two(
             pool.buffer_size as u64,
@@ -2747,7 +2956,7 @@ impl InstanceBufferWriter {
             log::info!("increased instance buffer size to {buffer_size}");
             pool.reset(buffer_size);
         }
-        let buffer = pool.acquire(&self.device, self.unified_memory)?;
+        let buffer = pool.acquire(device, self.unified_memory)?;
         drop(pool);
 
         let filled = mem::replace(&mut self.current, buffer);
@@ -2756,13 +2965,13 @@ impl InstanceBufferWriter {
         Ok(())
     }
 
-    fn finish(self) -> InstanceBuffer {
+    fn finish(self) -> (InstanceBuffer, Arc<Mutex<InstanceBufferPool>>) {
         let Self {
+            pool,
             unified_memory,
             filled,
             mut current,
             offset,
-            ..
         } = self;
         current.used = offset + filled.iter().map(|(_, written)| written).sum::<usize>();
 
@@ -2787,7 +2996,7 @@ impl InstanceBufferWriter {
         // Metal retains encoded resources until the command buffer completes.
         // Only the final, largest buffer is worth keeping in the pool.
         drop(filled);
-        current
+        (current, pool)
     }
 }
 
@@ -3150,9 +3359,9 @@ mod tests {
         let pool = Context::default();
         let mut writer = InstanceBufferWriter::new(&device, &pool, device.hasUnifiedMemory())?;
         assert_eq!(writer.current.size, 64 * 1024);
-        writer.write(&[1_u32])?;
-        writer.write(&vec![2_u8; 64 * 1024])?;
-        let grown = writer.finish();
+        writer.write(&device, &[1_u32])?;
+        writer.write(&device, &vec![2_u8; 64 * 1024])?;
+        let (grown, _) = writer.finish();
         assert_eq!(grown.size, 128 * 1024);
         let buffer = grown.metal_buffer.clone();
         pool.lock().release(grown);
@@ -5858,18 +6067,24 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         let pool = Context::default();
         let mut writer = InstanceBufferWriter::new(&device, &pool, device.hasUnifiedMemory())?;
 
-        assert!(writer.write(&[] as &[u32])?.is_none());
-        assert!(writer.write_iter(std::iter::empty::<u32>())?.is_none());
+        assert!(writer.write(&device, &[] as &[u32])?.is_none());
+        assert!(
+            writer
+                .write_iter(&device, std::iter::empty::<u32>())?
+                .is_none()
+        );
         assert_eq!(writer.offset, 0);
 
-        let first = writer.write(&[42_u32; 4])?.expect("first slice bound");
+        let first = writer
+            .write(&device, &[42_u32; 4])?
+            .expect("first slice bound");
         let first_ptr = ptr::from_ref(writer.buffer(first.buffer_index));
         assert_eq!(first.buffer_index, 0);
         assert_eq!(first.offset, 0);
 
         // Force a grow so the initial buffer moves into `filled[0]`.
         let second = writer
-            .write(&vec![7_u8; INITIAL_INSTANCE_BUFFER_SIZE])?
+            .write(&device, &vec![7_u8; INITIAL_INSTANCE_BUFFER_SIZE])?
             .expect("grown slice bound");
         assert_eq!(second.buffer_index, 1);
         assert_eq!(second.offset, 0);
@@ -6071,6 +6286,340 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         assert_eq!(pixel(28, 56), [255, 0, 0, 255]);
         // Custom pass cyan (BGRA = [255, 255, 0, 255])
         assert_eq!(pixel(44, 52), [255, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn shader_fast_paths_preserve_exact_pixels_across_primitives() -> Result<()> {
+        use gpui::{
+            AtlasKey, Corners, Edges, MonochromeSprite, PathBuilder, RenderSvgParams, Shadow,
+            TransformationMatrix, point, px,
+        };
+        use std::borrow::Cow;
+
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let atlas = renderer.sprite_atlas().clone();
+        let viewport = size(DevicePixels(96), DevicePixels(96));
+        let full_mask = ContentMask {
+            bounds: Bounds::new(Point::default(), size(ScaledPixels(96.), ScaledPixels(96.))),
+        };
+
+        let tile_size = size(DevicePixels(16), DevicePixels(16));
+        let solid_alpha = vec![255u8; 16 * 16];
+        let tile = atlas
+            .get_or_insert_with(
+                AtlasKey::Svg(RenderSvgParams {
+                    path: "wave2-shader-parity".into(),
+                    size: tile_size,
+                }),
+                &mut || Ok(Some((tile_size, Cow::Borrowed(solid_alpha.as_slice())))),
+            )?
+            .expect("mono tile");
+
+        let mut scene = Scene::default();
+
+        // 1. Identity monochrome sprite clipped to the right half [8..16, 0..16], plus one fully
+        // clipped outside its mask.
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: gpui::SpriteAnimationId::NONE,
+            tile,
+            bounds: Bounds::new(
+                point(ScaledPixels(0.), ScaledPixels(0.)),
+                size(ScaledPixels(16.), ScaledPixels(16.)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(8.), ScaledPixels(0.)),
+                    size(ScaledPixels(8.), ScaledPixels(16.)),
+                ),
+            },
+            color: gpui::red(),
+            transformation: TransformationMatrix::default(),
+        });
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: gpui::SpriteAnimationId::NONE,
+            tile,
+            bounds: Bounds::new(
+                point(ScaledPixels(0.), ScaledPixels(20.)),
+                size(ScaledPixels(16.), ScaledPixels(16.)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(40.), ScaledPixels(20.)),
+                    size(ScaledPixels(8.), ScaledPixels(16.)),
+                ),
+            },
+            color: gpui::green(),
+            transformation: TransformationMatrix::default(),
+        });
+
+        // 2. Non-identity (translated) monochrome sprite clipped by content_mask.
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: gpui::SpriteAnimationId::NONE,
+            tile,
+            bounds: Bounds::new(
+                point(ScaledPixels(0.), ScaledPixels(0.)),
+                size(ScaledPixels(16.), ScaledPixels(16.)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(28.), ScaledPixels(0.)),
+                    size(ScaledPixels(8.), ScaledPixels(16.)),
+                ),
+            },
+            color: gpui::blue(),
+            transformation: TransformationMatrix {
+                rotation_scale: [[1.0, 0.0], [0.0, 1.0]],
+                translation: [20.0, 0.0],
+            },
+        });
+
+        // 3. Borderless rounded quad, transparent borderless quad (culled), and bordered quad.
+        scene.insert_primitive(gpui::Quad {
+            bounds: Bounds::new(
+                point(ScaledPixels(48.), ScaledPixels(4.)),
+                size(ScaledPixels(20.), ScaledPixels(20.)),
+            ),
+            content_mask: full_mask,
+            background: gpui::green().into(),
+            corner_radii: Corners::all(ScaledPixels(6.)),
+            ..Default::default()
+        });
+        scene.insert_primitive(gpui::Quad {
+            bounds: Bounds::new(
+                point(ScaledPixels(48.), ScaledPixels(4.)),
+                size(ScaledPixels(20.), ScaledPixels(20.)),
+            ),
+            content_mask: full_mask,
+            background: gpui::red().opacity(0.0).into(),
+            ..Default::default()
+        });
+        scene.insert_primitive(gpui::Quad {
+            bounds: Bounds::new(
+                point(ScaledPixels(72.), ScaledPixels(4.)),
+                size(ScaledPixels(20.), ScaledPixels(20.)),
+            ),
+            content_mask: full_mask,
+            background: gpui::blue().into(),
+            border_color: gpui::red(),
+            border_widths: Edges::all(ScaledPixels(3.)),
+            corner_radii: Corners::all(ScaledPixels(4.)),
+            ..Default::default()
+        });
+
+        // 4. Unblurred shadow (`blur_radius == 0.0` skips `prepare_blurred_rounded_rect`).
+        let shadow_bounds = Bounds::new(
+            point(ScaledPixels(4.), ScaledPixels(40.)),
+            size(ScaledPixels(20.), ScaledPixels(20.)),
+        );
+        scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(0.),
+            bounds: shadow_bounds,
+            corner_radii: Corners::default(),
+            content_mask: full_mask,
+            color: gpui::white(),
+            shape_bounds: shadow_bounds,
+            shape_corner_radii: Corners::all(ScaledPixels(4.)),
+            inset: Default::default(),
+            corner_curve: Default::default(),
+            pad: 0,
+        });
+
+        // 5. Straight-edge polygon path with even-odd hole (exercises linear `a == 0` root fast
+        // path, `PATH_EVEN_ODD_FLAG` packed in `tile_id`, and skipped `paints[]` load for solid).
+        let mut even_odd_builder =
+            PathBuilder::fill().with_style(gpui::PathStyle::Fill(gpui::FillOptions {
+                fill_rule: gpui::FillRule::EvenOdd,
+            }));
+        even_odd_builder.add_polygon(
+            &[
+                point(px(40.), px(40.)),
+                point(px(88.), px(40.)),
+                point(px(88.), px(88.)),
+                point(px(40.), px(88.)),
+            ],
+            true,
+        );
+        even_odd_builder.add_polygon(
+            &[
+                point(px(56.), px(56.)),
+                point(px(72.), px(56.)),
+                point(px(72.), px(72.)),
+                point(px(56.), px(72.)),
+            ],
+            true,
+        );
+        scene.insert_primitive(PaintedPath::new(
+            even_odd_builder.build()?,
+            1.,
+            ContentMask {
+                bounds: Bounds::new(point(px(0.), px(0.)), size(px(96.), px(96.))),
+            },
+            gpui::red().into(),
+        ));
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        let pixel = |x: usize, y: usize| image.pixels()[y * 96 + x];
+
+        // Identity clipped sprite: left half [0..8) untouched, right half [8..16) red.
+        assert_eq!(pixel(4, 8), [0, 0, 0, 255]);
+        assert_eq!(pixel(12, 8), [0, 0, 255, 255]);
+        // Fully clipped sprite drew nothing.
+        assert_eq!(pixel(4, 24), [0, 0, 0, 255]);
+        assert_eq!(pixel(44, 24), [0, 0, 0, 255]);
+        // Translated clipped sprite: [20..28) clipped out, [28..36) blue.
+        assert_eq!(pixel(24, 8), [0, 0, 0, 255]);
+        assert_eq!(pixel(32, 8), [255, 0, 0, 255]);
+        // Borderless rounded quad: interior CSS green (`#008000`), outer corner cut off to black.
+        assert_eq!(pixel(58, 14), [0, 128, 0, 255]);
+        assert_eq!(pixel(48, 4), [0, 0, 0, 255]);
+        // Bordered quad: border pixel red, interior blue.
+        assert_eq!(pixel(73, 14), [0, 0, 255, 255]);
+        assert_eq!(pixel(82, 14), [255, 0, 0, 255]);
+        // Unblurred shadow: interior white, outer corner cut off to black.
+        assert_eq!(pixel(14, 50), [255, 255, 255, 255]);
+        assert_eq!(pixel(4, 40), [0, 0, 0, 255]);
+        // Even-odd polygon path: ring pixel red, center hole black.
+        assert_eq!(pixel(46, 64), [0, 0, 255, 255]);
+        assert_eq!(pixel(64, 64), [0, 0, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_render_pass_descriptor_releases_targets_and_handles_quadless_frames() -> Result<()> {
+        use gpui::{AtlasKey, MonochromeSprite, RenderSvgParams, TransformationMatrix, point};
+        use std::borrow::Cow;
+
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let atlas = renderer.sprite_atlas().clone();
+        let viewport = size(DevicePixels(32), DevicePixels(32));
+        let full_mask = ContentMask {
+            bounds: Bounds::new(Point::default(), size(ScaledPixels(32.), ScaledPixels(32.))),
+        };
+        let tile_size = size(DevicePixels(16), DevicePixels(16));
+        let tile = atlas
+            .get_or_insert_with(
+                AtlasKey::Svg(RenderSvgParams {
+                    path: "quadless-frame-sprite".into(),
+                    size: tile_size,
+                }),
+                &mut || Ok(Some((tile_size, Cow::Borrowed(&[255u8; 256])))),
+            )?
+            .expect("tile");
+
+        // Quadless frame exercises skipping `DepthScale`, `depth_test_state`, and viewport reset.
+        let mut quadless = Scene::default();
+        quadless.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: gpui::SpriteAnimationId::NONE,
+            tile,
+            bounds: Bounds::new(
+                point(ScaledPixels(8.), ScaledPixels(8.)),
+                size(ScaledPixels(16.), ScaledPixels(16.)),
+            ),
+            content_mask: full_mask,
+            color: gpui::green(),
+            transformation: TransformationMatrix::default(),
+        });
+        quadless.finish();
+        let image = renderer.render_scene_to_image(&quadless, viewport)?;
+        assert_eq!(image.pixels()[16 * 32 + 16], [0, 128, 0, 255]);
+        assert_eq!(image.pixels()[0], [0, 0, 0, 255]);
+
+        // Verify the cached descriptor does not hold onto temporary offscreen render targets.
+        let weak_target = objc2::rc::autoreleasepool(|_| -> Result<_> {
+            let target = renderer.new_scene_texture(viewport)?;
+            let weak = objc2::rc::Weak::from_retained(&target);
+            let cb = renderer
+                .command_queue
+                .commandBuffer()
+                .context("command buffer")?;
+            renderer.encode_scene(&quadless, &target, viewport, &cb)?;
+            cb.commit();
+            cb.waitUntilCompleted();
+            Ok(weak)
+        })?;
+        assert!(
+            weak_target.load().is_none(),
+            "cached render pass descriptor must not retain color targets"
+        );
+
+        // Verify `release_buffers()` also detaches the depth texture from the cached descriptor.
+        let weak_depth = objc2::rc::autoreleasepool(|_| -> Result<_> {
+            let weak = objc2::rc::Weak::from_retained(&renderer.depth_textures[0]);
+            renderer.release_buffers();
+            Ok(weak)
+        })?;
+        assert!(
+            weak_depth.load().is_none(),
+            "release_buffers must clear cached depth attachment"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn custom_pass_batch_deduplicates_state_and_distinguishes_shader_slices() -> Result<()> {
+        const COMBINED_SHADER: &str = "#include <metal_stdlib>
+            using namespace metal;
+            struct Out { float4 position [[position]]; };
+            vertex Out vs_main(uint id [[vertex_id]]) {
+                float2 c = float2((id << 1) & 2, id & 2);
+                return {float4(c * 2.0 - 1.0, 0.0, 1.0)};
+            }
+            fragment float4 fs_main(Out in [[stage_in]], constant float4 &u [[buffer(4)]]) {
+                return u;
+            }
+            fragment float4 fs_alt(Out in [[stage_in]], constant float4 &u [[buffer(4)]]) {
+                return float4(u.b, u.g, u.r, u.a);
+            }";
+        let prefix_end = COMBINED_SHADER
+            .find("fragment float4 fs_alt")
+            .expect("prefix split");
+        let prefix_shader = &COMBINED_SHADER[..prefix_end];
+        assert_eq!(prefix_shader.as_ptr(), COMBINED_SHADER.as_ptr());
+
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let viewport = size(DevicePixels(64), DevicePixels(32));
+        let full_mask = ContentMask {
+            bounds: Bounds::new(Point::default(), size(ScaledPixels(64.), ScaledPixels(32.))),
+        };
+        let mut scene = Scene::default();
+        // Two custom passes sharing identical pipeline/sampler/bounds + one using the full slice.
+        for (x, shader, fragment, color) in [
+            (0., prefix_shader, "fs_main", [1.0, 0.0, 0.0, 1.0]),
+            (20., prefix_shader, "fs_main", [0.0, 1.0, 0.0, 1.0]),
+            (40., COMBINED_SHADER, "fs_alt", [1.0, 0.0, 0.0, 1.0]),
+        ] {
+            renderer.paint_custom(
+                &mut scene,
+                gpui::CustomPass {
+                    source: shader,
+                    vertex: "vs_main",
+                    fragment,
+                    bounds: Bounds::new(
+                        gpui::point(ScaledPixels(x), ScaledPixels(0.)),
+                        size(ScaledPixels(16.), ScaledPixels(16.)),
+                    ),
+                    content_mask: full_mask,
+                    uniforms: &color,
+                    vertices: &[],
+                    vertex_count: 3,
+                },
+                None,
+            )?;
+        }
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        let pixel = |x: usize, y: usize| image.pixels()[y * 64 + x];
+        // Red (BGRA [0, 0, 255, 255]), Green ([0, 255, 0, 255]), Blue via swapped channels ([255, 0, 0, 255]).
+        assert_eq!(pixel(8, 8), [0, 0, 255, 255]);
+        assert_eq!(pixel(28, 8), [0, 255, 0, 255]);
+        assert_eq!(pixel(48, 8), [255, 0, 0, 255]);
         Ok(())
     }
 }

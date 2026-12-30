@@ -4,6 +4,8 @@
 using namespace metal;
 
 constant uint SIMPLE_PRIMITIVE_FLAG = 1u << 31;
+constant uint BORDERLESS_QUAD_FLAG = 1u << 30;
+constant uint PATH_EVEN_ODD_FLAG = 1u << 31;
 constant float CONTINUOUS_CORNER_REACH = 1.528665;
 
 float4 hsla_to_rgba(Hsla hsla);
@@ -95,18 +97,28 @@ vertex QuadFragmentInput quad_vertex(
     return culled;
   }
 
+  bool bordered = has_border(quad.border_widths);
+  if (!bordered && quad.background.tag == 0u && quad.background.solid.a == 0.0) {
+    QuadFragmentInput culled = {};
+    culled.position = CULLED_POSITION;
+    return culled;
+  }
+
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   ClippedVertex clipped =
       clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
   device_position.z = quad_depth(quad_id, *depth_scale);
-  float4 border_color = hsla_to_rgba(quad.border_color);
-  bool simple = !is_shaped(quad) && quad.background.tag == 0u;
+  float4 border_color = bordered ? hsla_to_rgba(quad.border_color) : float4(0.0);
+  bool rounded = has_rounded_corners(quad.corner_radii);
+  bool simple = !rounded && !bordered && quad.background.tag == 0u;
   PreparedBackground background = prepare_background(quad.background);
+  uint flags = (simple ? SIMPLE_PRIMITIVE_FLAG : 0u) |
+               (!bordered ? BORDERLESS_QUAD_FLAG : 0u);
 
   return QuadFragmentInput{
-      quad_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u),
+      quad_id | flags,
       device_position,
       border_color,
       background};
@@ -119,7 +131,8 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
     return input.background.color0;
   }
 
-  Quad quad = quads[input.quad_id];
+  uint quad_index = input.quad_id & ~(SIMPLE_PRIMITIVE_FLAG | BORDERLESS_QUAD_FLAG);
+  Quad quad = quads[quad_index];
   float4 background = background_color(input.background, quad.background,
                                        quad.bounds, input.position.xy);
   bool unrounded = !has_rounded_corners(quad.corner_radii);
@@ -195,6 +208,10 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   float outer_sdf = continuous
       ? continuous_corner_sdf(corner_to_point, half_size, float2(corner_radius))
       : quad_sdf_impl(corner_center_to_point, corner_radius);
+  float edge = continuous ? 1.0 : edge_width(corner_center_to_point, corner_radius);
+  if ((input.quad_id & BORDERLESS_QUAD_FLAG) != 0u) {
+    return background * float4(1.0, 1.0, 1.0, saturate(0.5 - outer_sdf / edge));
+  }
 
   // Approximate signed distance of the point to the inside edge of the quad's
   // border. It is negative outside this edge (within the border), and
@@ -227,7 +244,6 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
 
   // Negative when inside the border
   float border_sdf = max(inner_sdf, outer_sdf);
-  float edge = continuous ? 1.0 : edge_width(corner_center_to_point, corner_radius);
 
   float4 color = background;
   if (border_sdf < antialias_threshold * edge) {
@@ -588,9 +604,12 @@ vertex ShadowFragmentInput shadow_vertex(
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
   float4 color = hsla_to_rgba(shadow.color);
-  PreparedBlurredRoundedRect blur = prepare_blurred_rounded_rect(
-      float2(shadow.shape_bounds.size.width, shadow.shape_bounds.size.height),
-      shadow.shape_corner_radii, shadow.corner_curve, shadow.blur_radius);
+  PreparedBlurredRoundedRect blur = {};
+  if (shadow.blur_radius != 0.0) {
+    blur = prepare_blurred_rounded_rect(
+        float2(shadow.shape_bounds.size.width, shadow.shape_bounds.size.height),
+        shadow.shape_corner_radii, shadow.corner_curve, shadow.blur_radius);
+  }
 
   return ShadowFragmentInput{
       device_position,
@@ -705,17 +724,30 @@ vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
     [[buffer(SpriteInputIndex_MonochromeAtlasTextureSize)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   MonochromeSprite sprite = sprites[sprite_id];
-  float4 device_position =
-      to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation, viewport_size);
-  float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,
-                                                 sprite.content_mask.bounds, sprite.transformation);
+  float2 position =
+      unit_vertex * float2(sprite.bounds.size.width, sprite.bounds.size.height) +
+      float2(sprite.bounds.origin.x, sprite.bounds.origin.y);
+  float2 transformed_position = float2(
+      position.x * sprite.transformation.rotation_scale[0][0] +
+          position.y * sprite.transformation.rotation_scale[0][1] +
+          sprite.transformation.translation[0],
+      position.x * sprite.transformation.rotation_scale[1][0] +
+          position.y * sprite.transformation.rotation_scale[1][1] +
+          sprite.transformation.translation[1]);
+  float4 device_position = to_device_position_impl(transformed_position, viewport_size);
+  Bounds_ScaledPixels clip_bounds = sprite.content_mask.bounds;
+  float4 clip_distance = float4(
+      transformed_position.x - clip_bounds.origin.x,
+      clip_bounds.origin.x + clip_bounds.size.width - transformed_position.x,
+      transformed_position.y - clip_bounds.origin.y,
+      clip_bounds.origin.y + clip_bounds.size.height - transformed_position.y);
   float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
   float4 color = hsla_to_rgba(sprite.color);
   return MonochromeSpriteFragmentInput{
       device_position,
       tile_position,
       color,
-      {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w},
+      clip_distance,
       tile_texel_centers(sprite.tile, atlas_size)};
 }
 
@@ -836,7 +868,7 @@ vertex PathTileFragmentInput path_tile_vertex(
 
   return PathTileFragmentInput{
       to_device_position_impl(position, viewport_size),
-      tile_id,
+      tile_id | (paint.even_odd != 0u ? PATH_EVEN_ODD_FLAG : 0u),
       float4(tile.curves_top_left.x, tile.curves_top_left.y,
              tile.curves_bottom_right.x, tile.curves_bottom_right.y),
       prepare_background(paint.color)};
@@ -844,6 +876,9 @@ vertex PathTileFragmentInput path_tile_vertex(
 
 // Solves a*t^2 + b*t + c = 0 for the root in [0, 1] on a monotone piece.
 float monotone_quadratic_root(float a, float b, float c, float direction) {
+  if (a == 0.0) {
+    return b == 0.0 ? 0.0 : saturate(-c / b);
+  }
   float discriminant = max(b * b - 4.0 * a * c, 0.0);
   float denominator = b + direction * sqrt(discriminant);
   if (denominator == 0.0) {
@@ -858,13 +893,11 @@ float monotone_quadratic_root(float a, float b, float c, float direction) {
 
 // Accumulates the curve's winding along the pixel's leftward and upward rays.
 // Like Slug, a crossing within half a pixel of the center counts fractionally.
-void add_curve_winding(PathCurve curve, float2 center, thread float2 &winding,
+void add_curve_winding(PathCurve curve, float2 p0, float2 p1, float min_x,
+                       float2 center, thread float2 &winding,
                        thread float2 &weight) {
-  float2 p0 = float2(curve.p0.x, curve.p0.y);
-  float2 p1 = float2(curve.p1.x, curve.p1.y);
   float2 a = float2(curve.a.x, curve.a.y);
   float2 b = float2(curve.b.x, curve.b.y);
-  float min_x = min(p0.x, p1.x);
   float max_x = max(p0.x, p1.x);
 
   if (p0.y <= center.y && center.y < p1.y) {
@@ -920,8 +953,8 @@ fragment float4 path_tile_fragment(
       (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
     return input.background.color0;
   }
-  PathTile tile = tiles[input.tile_id];
-  PathPaint paint = paints[tile.paint];
+  bool even_odd = (input.tile_id & PATH_EVEN_ODD_FLAG) != 0u;
+  PathTile tile = tiles[input.tile_id & ~PATH_EVEN_ODD_FLAG];
   float2 reference = float2(tile.reference.x, tile.reference.y);
 
   float2 winding = float2(float(tile.backdrop));
@@ -930,11 +963,12 @@ fragment float4 path_tile_fragment(
     PathCurve curve = curves[tile.curve_start + i];
     float2 p0 = float2(curve.p0.x, curve.p0.y);
     float2 p1 = float2(curve.p1.x, curve.p1.y);
-    if (min(p0.x, p1.x) >= center.x + 0.5) {
+    float min_x = min(p0.x, p1.x);
+    if (min_x >= center.x + 0.5) {
       break;
     }
     if (p0.y < center.y + 0.5) {
-      add_curve_winding(curve, center, winding, weight);
+      add_curve_winding(curve, p0, p1, min_x, center, winding, weight);
       correct_for_endpoint(p0, curve.sign, reference, center, winding);
       correct_for_endpoint(p1, -curve.sign, reference, center, winding);
     }
@@ -945,7 +979,7 @@ fragment float4 path_tile_fragment(
   float coverage =
       max(abs(dot(winding, weight)) / max(weight.x + weight.y, 1.0 / 65536.0),
           min(abs(winding.x), abs(winding.y)));
-  coverage = paint.even_odd != 0u
+  coverage = even_odd
                  ? 1.0 - abs(1.0 - fract(coverage * 0.5) * 2.0)
                  : saturate(coverage);
 
@@ -953,8 +987,12 @@ fragment float4 path_tile_fragment(
     return float4(0.0);
   }
 
-  float4 color = background_color(input.background, paint.color,
-                                  paint.bounds, input.position.xy);
+  float4 color = input.background.color0;
+  if (input.background.tag != 0u) {
+    PathPaint paint = paints[tile.paint];
+    color = background_color(input.background, paint.color,
+                             paint.bounds, input.position.xy);
+  }
   return float4(color.rgb, color.a * coverage);
 }
 
@@ -1416,9 +1454,8 @@ float4 background_color(PreparedBackground prepared, Background background,
       float pattern_height = pattern_width + pattern_interval;
       // Only the rotated x coordinate is used, and multiplying by the
       // rotation reduces it to dot(v, float2(cos a, sin a)).
-      float stripe_angle = M_PI_F / 4.0;
-      float2 stripe_direction = float2(cos(stripe_angle), sin(stripe_angle));
-      float pattern_period = pattern_height * sin(stripe_angle);
+      float2 stripe_direction = float2(M_SQRT1_2_F, M_SQRT1_2_F);
+      float pattern_period = pattern_height * M_SQRT1_2_F;
       float threshold = pattern_period * (pattern_width / pattern_height) / 2.0;
       float pattern = fmod(dot(position - origin, stripe_direction), pattern_period);
       float distance = min(pattern, pattern_period - pattern) - threshold;
@@ -1528,9 +1565,16 @@ fragment float4 blur_gauss_fragment(BlurVertex in [[stage_in]],
   float weight = 1.0;
   float scale = -0.5 / (sigma * sigma);
   int reach = int(ceil(sigma * 3.0));
+  float step_mul = uniforms.area.y > 0.0 ? uniforms.area.y : exp(scale);
+  float step2_mul = uniforms.area.z > 0.0 ? uniforms.area.z : exp(2.0 * scale);
+  float step4_mul = step2_mul * step2_mul;
+  float w = step_mul;
+  float ratio = step_mul * step2_mul;
   for (int step = 1; step <= reach; step += 2) {
-    float near = exp(float(step * step) * scale);
-    float far = exp(float((step + 1) * (step + 1)) * scale);
+    float near = w;
+    float far = w * ratio;
+    w = far * ratio * step2_mul;
+    ratio *= step4_mul;
     float both = near + far;
     float2 offset = direction * (float(step) + far / both);
     total += (source.sample(source_sampler, in.uv + offset) +
