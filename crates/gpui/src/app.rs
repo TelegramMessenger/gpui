@@ -77,15 +77,16 @@ use crate::inspector::InspectorElementRegistry;
 use crate::subscription::{SingleSubscriberSet, SubscriberSet};
 use crate::{
     Action, ActionBuildError, ActivityGuard, AnyView, AnyWindowHandle, AppContext,
-    AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
-    ClipboardKind, ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId,
-    EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap,
-    Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
-    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
-    Reservation, SharedString, Subscription, SvgRenderer, SystemNotification,
-    SystemNotificationResponse, Task, TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle,
-    Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
+    AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardFormats,
+    ClipboardItem, ClipboardKind, ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent,
+    DisplayId, EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding,
+    KeyContext, Keymap, Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions,
+    Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point,
+    PowerMode, Priority, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
+    RenderablePromptHandle, Reservation, SharedString, Subscription, SvgRenderer,
+    SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
+    ThermalState, WeakFocusHandle, Window, WindowAppearance, WindowButtonLayout, WindowHandle,
+    WindowId, WindowingRequest,
     action::ActionRegistry,
     arena::{Arena, ArenaBox},
     colors::{Colors, GlobalColors},
@@ -2194,6 +2195,15 @@ impl App {
     /// Writes data to the given clipboard.
     pub fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
         self.platform.write_clipboard(kind, item)
+    }
+
+    /// Returns the clipboard with all its formats where an app can only use it through its windows.
+    /// That is so on Wayland. Elsewhere this returns `None`, and an app can open the clipboard of the
+    /// system by itself.
+    ///
+    /// The result can be kept, and used where there is no [`App`].
+    pub fn clipboard_formats(&self) -> Option<Rc<dyn ClipboardFormats>> {
+        self.platform.clipboard_formats()
     }
 
     /// Reads data from the platform clipboard.

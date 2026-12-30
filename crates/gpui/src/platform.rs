@@ -717,6 +717,11 @@ pub trait Platform: 'static {
         Task::ready(Ok(self.read_clipboard(kind)))
     }
 
+    /// See [`App::clipboard_formats`].
+    fn clipboard_formats(&self) -> Option<Rc<dyn ClipboardFormats>> {
+        None
+    }
+
     /// Stores credentials under an application-supplied key.
     fn write_credentials(&self, key: &str, username: &str, password: &[u8]) -> Task<Result<()>>;
 
@@ -4650,6 +4655,25 @@ pub enum ClipboardKind {
     /// [find pasteboard]: https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find
     #[cfg(target_os = "macos")]
     Find,
+}
+
+/// The clipboard with all its formats, for an app that copies and pastes more of them than fit into a
+/// [`ClipboardItem`]. See [`App::clipboard_formats`].
+pub trait ClipboardFormats {
+    /// The formats that can be pasted now, by their MIME types.
+    fn offered(&self) -> Vec<String>;
+
+    /// Reads one of the offered formats without blocking the caller. The task gives `None` if the
+    /// format has more than `limit` bytes, or if the program that copied it pauses for longer than
+    /// `patience`. Dropping the task doesn't stop a read that has started, only its data is lost.
+    fn read(&self, format: &str, limit: usize, patience: Duration) -> Task<Option<Vec<u8>>>;
+
+    /// Copies one thing in several formats, the best first. Returns `false` and leaves the clipboard
+    /// alone if the system doesn't let the app copy now, for example without the focus.
+    fn write(&self, formats: Vec<(String, Arc<[u8]>)>) -> bool;
+
+    /// Calls `changed` whenever something else can be pasted, also after the app copied it.
+    fn on_change(&self, changed: Box<dyn FnMut()>);
 }
 
 /// A clipboard item that should be copied to the clipboard

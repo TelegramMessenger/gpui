@@ -1239,6 +1239,14 @@ impl Platform for LinuxPlatform {
             .map(normalize_clipboard_text)
     }
 
+    #[cfg(feature = "wayland")]
+    fn clipboard_formats(&self) -> Option<Rc<dyn gpui::ClipboardFormats>> {
+        match &*self.connection.borrow() {
+            DisplayConnection::Wayland(connection) => Some(connection.clipboard_formats()),
+            _ => None,
+        }
+    }
+
     fn add_recent_document(&self, path: &Path) {
         let path = path.to_owned();
         let (executor, app_name) = self.with_common(|common| {

@@ -3,6 +3,7 @@ use std::{
     fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    time::{Duration, Instant},
 };
 
 use calloop::{LoopHandle, PostAction};
@@ -11,11 +12,15 @@ use uuid::Uuid;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
-use crate::linux::platform::{PIPE_READ_TIMEOUT, is_utf8_plain_text, read_fd_with_timeout};
+use crate::linux::copied_files::{copied_files, paths_from_uri_list};
+use crate::linux::platform::{
+    DragOffer, PIPE_READ_TIMEOUT, TRANSFER_TIME, clipboard_files, is_utf8_plain_text,
+    read_fd_with_limit, read_fd_with_timeout,
+};
 use gpui::{
-    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, Image, ImageFormat,
-    clipboard_text_or_image, first_clipboard_image, normalize_clipboard_line_endings,
-    read_preferred_clipboard_image,
+    BackgroundExecutor, ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString,
+    Image, ImageFormat, Task, clipboard_text_or_image, first_clipboard_image,
+    normalize_clipboard_line_endings, read_preferred_clipboard_image,
 };
 use gpui_util::ResultExt as _;
 
@@ -42,11 +47,11 @@ pub(crate) struct Clipboard {
     self_mime: String,
 
     // Internal clipboard
-    contents: Option<ClipboardItem>,
+    contents: Option<Contents>,
     source: Option<SourceId>,
     generation: u64,
     confirmed_source: Option<SourceId>,
-    superseded_sources: gpui_util::collections::FxHashMap<u32, (SourceId, u64, ClipboardItem)>,
+    superseded_sources: gpui_util::collections::FxHashMap<u32, (SourceId, u64, Contents)>,
     primary_contents: Option<ClipboardItem>,
     primary_source: Option<SourceId>,
     /// Whether `contents` is newer than `current_offer`: the compositor has not yet
@@ -63,6 +68,71 @@ pub(crate) struct Clipboard {
 
 mod copied_files;
 mod encoded_text;
+
+/// What the app copied.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Contents {
+    Item(ClipboardItem),
+    /// See [`gpui::ClipboardFormats`].
+    Formats(DragOffer),
+}
+
+impl Contents {
+    /// The MIME types to offer, for files before those of their text.
+    pub(super) fn mime_types(&self) -> Vec<String> {
+        match self {
+            Self::Item(item) => {
+                let files = clipboard_files(item).into_iter().flatten();
+                let files = files.map(|(mime_type, _)| mime_type.to_owned());
+                files.chain(Clipboard::mime_types(item)).collect()
+            }
+            Self::Formats(formats) => formats.iter().map(|(name, _)| name.clone()).collect(),
+        }
+    }
+
+    fn data(&self, mime_type: &str) -> Option<Vec<u8>> {
+        let item = match self {
+            Self::Item(item) => item,
+            Self::Formats(formats) => {
+                let (_, data) = formats.iter().find(|(name, _)| name == mime_type)?;
+                return Some(data.to_vec());
+            }
+        };
+        if let Some(image) = first_clipboard_image(item)
+            && image.format.mime_type() == mime_type
+        {
+            return Some(image.bytes.clone());
+        }
+        if TEXT_MIME_TYPES.contains(&mime_type)
+            && let Some(text) = item.text()
+        {
+            return Some(text.into_bytes());
+        }
+        let mut files = clipboard_files(item).into_iter().flatten();
+        let (_, files) = files.find(|&(files_type, _)| files_type == mime_type)?;
+        Some(files.into_bytes())
+    }
+
+    /// The item that the app pastes, as if another program had copied the contents.
+    fn item(&self, preferences: &ClipboardImagePreferences) -> Option<ClipboardItem> {
+        let formats = match self {
+            Self::Item(item) => return Some(item.clone()),
+            Self::Formats(formats) => formats,
+        };
+        let text = TEXT_MIME_TYPES.iter().find_map(|name| self.data(name));
+        let text = text.and_then(|text| Some(text_entry(String::from_utf8(text).ok()?)));
+        let files = self.data(FILE_LIST_MIME_TYPE);
+        if let Some(paths) = files.and_then(|files| paths_from_uri_list(&files)) {
+            return Some(copied_files(paths, text.map(ClipboardItem::from)));
+        }
+        let images = formats
+            .iter()
+            .filter_map(|(name, _)| Some((ImageFormat::from_mime_type(name)?, name.as_str())));
+        clipboard_text_or_image(text, || {
+            read_preferred_clipboard_image(images, preferences, |name| self.data(name))
+        })
+    }
+}
 
 pub(crate) trait ReceiveData {
     fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>);
@@ -125,19 +195,22 @@ impl<T: ReceiveData> DataOffer<T> {
         self.mime_types.iter().any(|t| t == mime_type)
     }
 
-    fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
-        if self.stalled.get() {
-            return None;
-        }
+    /// Asks the source for a type, and returns the pipe that it arrives in.
+    fn request(&self, connection: &Connection, mime_type: &str) -> Option<FileDescriptor> {
         let pipe = Pipe::new().ok()?;
         self.inner.receive_data(mime_type.to_string(), unsafe {
             // SAFETY: The write end stays open through the receive request.
             BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
         });
-        let fd = pipe.read;
-        drop(pipe.write);
-
         connection.flush().ok()?;
+        Some(pipe.read)
+    }
+
+    fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
+        if self.stalled.get() {
+            return None;
+        }
+        let fd = self.request(connection, mime_type)?;
 
         match read_fd_with_timeout(fd, PIPE_READ_TIMEOUT) {
             Ok(bytes) => Some(bytes),
@@ -300,7 +373,7 @@ impl Clipboard {
         }
     }
 
-    pub(super) fn set(&mut self, item: ClipboardItem) {
+    pub(super) fn set(&mut self, contents: Contents) {
         // A request to the previous source can arrive before the compositor cancels it.
         if let Some(source) = self.source.as_ref()
             && let Some(previous) = self.contents.take()
@@ -312,7 +385,7 @@ impl Clipboard {
         // Wayland can reuse an object ID before a clipboard manager forgets the
         // MIME marker that it saved.
         self.generation = self.generation.wrapping_add(1);
-        self.contents = Some(item);
+        self.contents = Some(contents);
         self.contents_unannounced = true;
     }
 
@@ -358,16 +431,14 @@ impl Clipboard {
 
     /// The app's own item, for as long as it is kept in memory.
     #[cfg(test)]
-    pub(super) fn own_item(&self, kind: gpui::ClipboardKind) -> Option<&ClipboardItem> {
+    pub(super) fn own_item(&self, kind: gpui::ClipboardKind) -> Option<ClipboardItem> {
         match kind {
-            gpui::ClipboardKind::Standard => self.contents.as_ref(),
-            gpui::ClipboardKind::Primary => self.primary_contents.as_ref(),
+            gpui::ClipboardKind::Standard => {
+                let preferences = ClipboardImagePreferences::new(&[]);
+                self.contents.as_ref()?.item(&preferences)
+            }
+            gpui::ClipboardKind::Primary => self.primary_contents.clone(),
         }
-    }
-
-    /// The files of the contents: the mime types to offer for them, each with its text.
-    pub(super) fn files(&self) -> Option<[(&'static str, String); 2]> {
-        crate::linux::platform::clipboard_files(self.contents.as_ref()?)
     }
 
     pub(super) fn self_mime(&self) -> String {
@@ -476,7 +547,7 @@ impl Clipboard {
         }
     }
 
-    fn source_contents(&self, source: &SourceId) -> Option<&ClipboardItem> {
+    fn source_contents(&self, source: &SourceId) -> Option<&Contents> {
         if let Some((id, _, item)) = self.superseded_sources.get(&source.protocol_id())
             && id == source
         {
@@ -488,23 +559,9 @@ impl Clipboard {
     }
 
     pub(super) fn send(&self, source: &SourceId, mime_type: String, fd: OwnedFd) {
-        let Some(contents) = self.source_contents(source) else {
-            return;
-        };
-        if let Some(image) = first_clipboard_image(contents)
-            && image.format.mime_type() == mime_type
-        {
-            self.send_bytes(fd, image.bytes.clone());
-        } else if TEXT_MIME_TYPES.contains(&mime_type.as_str())
-            && let Some(text) = contents.text()
-        {
-            self.send_bytes(fd, text.into_bytes());
-        } else if let Some((_, files)) = crate::linux::platform::clipboard_files(contents)
-            .into_iter()
-            .flatten()
-            .find(|&(files_type, _)| files_type == mime_type)
-        {
-            self.send_bytes(fd, files.into_bytes());
+        let contents = self.source_contents(source);
+        if let Some(data) = contents.and_then(|contents| contents.data(&mime_type)) {
+            self.send_bytes(fd, data);
         }
     }
 
@@ -526,20 +583,14 @@ impl Clipboard {
         &mut self,
         preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
-        if self.contents_unannounced {
-            return self.contents.clone();
+        if let Some(contents) = self.own_contents() {
+            return contents.item(preferences);
         }
         let offer = self.current_offer.as_ref()?;
         if let Some(cached) = self.cached_read.clone() {
             return Some(cached);
         }
         offer.stalled.set(false);
-
-        if let Some(source) = self.offered_source(offer)
-            && let Some(item) = self.source_contents(source)
-        {
-            return Some(item.clone());
-        }
 
         let item = offer
             .read_copied_files(&self.connection)
@@ -548,6 +599,46 @@ impl Clipboard {
 
         self.cached_read = Some(item.clone());
         Some(item)
+    }
+
+    /// What the app copied itself, if that is what can be pasted now.
+    fn own_contents(&self) -> Option<&Contents> {
+        if self.contents_unannounced {
+            return self.contents.as_ref();
+        }
+        self.source_contents(self.offered_source(self.current_offer.as_ref()?)?)
+    }
+
+    /// Whether other programs paste what the app copied, as far as the compositor has told.
+    pub(super) fn owns_selection(&self) -> bool {
+        self.source.is_some()
+    }
+
+    pub(super) fn offered(&self) -> Vec<String> {
+        let offer = || Some(self.current_offer.as_ref()?.mime_types.clone());
+        let own = self.own_contents().map(Contents::mime_types);
+        own.or_else(offer).unwrap_or_default()
+    }
+
+    pub(super) fn read_format(
+        &self,
+        mime_type: &str,
+        limit: usize,
+        patience: Duration,
+        executor: &BackgroundExecutor,
+    ) -> Task<Option<Vec<u8>>> {
+        if let Some(contents) = self.own_contents() {
+            let data = contents.data(mime_type);
+            return Task::ready(data.filter(|data| data.len() <= limit));
+        }
+        let offer = self.current_offer.as_ref();
+        let offer = offer.filter(|offer| offer.has_mime_type(mime_type));
+        let Some(pipe) = offer.and_then(|offer| offer.request(&self.connection, mime_type)) else {
+            return Task::ready(None);
+        };
+        let deadline = Instant::now() + TRANSFER_TIME;
+        executor
+            .spawn_blocking(move || read_fd_with_limit(pipe, patience, limit, deadline).log_err())
     }
 
     pub(super) fn read_primary(
@@ -743,7 +834,7 @@ mod tests {
         let preferences = ClipboardImagePreferences::new(&[]);
         let item = ClipboardItem::new_string("new".into());
 
-        clipboard.set(item.clone());
+        clipboard.set(Contents::Item(item.clone()));
         assert_eq!(clipboard.read(&preferences), Some(item.clone()));
         clipboard.set_primary(item.clone());
         assert_eq!(clipboard.read_primary(&preferences), Some(item));
@@ -985,7 +1076,7 @@ mod tests {
         let mut clipboard = Clipboard::new(connection, event_loop.handle());
         let files = |path: &str| {
             let paths = gpui::ExternalPaths([path.into()].into_iter().collect());
-            ClipboardItem::from(gpui::ClipboardEntry::ExternalPaths(paths))
+            Contents::Item(gpui::ClipboardEntry::ExternalPaths(paths).into())
         };
         clipboard.set(files("/one"));
         clipboard.bind_source(first_source.clone(), &queue.handle());
@@ -1031,7 +1122,7 @@ mod tests {
 
         // Wayland can hand out the same object ID again after delete_id.
         // The clipboard manager saved the marker of the first message with its text.
-        clipboard.set(ClipboardItem::new_string("three".into()));
+        clipboard.set(Contents::Item(ClipboardItem::new_string("three".into())));
         clipboard.bind_source(first_source.clone(), &queue.handle());
         assert_eq!(clipboard.offered_source(&accepted), None);
         clipboard.set_offer(Some(accepted));

@@ -1,20 +1,25 @@
 //! Tests with a small compositor that speaks the wire protocol, without a display server.
 use super::WaylandConnection;
 use crate::linux::{LinuxCommon, wayland::clipboard::TEXT_MIME_TYPES};
+use futures::executor::block_on;
 use gpui::{
-    Bounds, ClipboardEntry, ClipboardItem, ClipboardKind, Empty, ExternalContentKinds,
-    ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, GraphicalEnvironment, Pixels,
-    PlatformInput, PlatformWindow, Point, Size, TextDrag, WindowBounds, WindowHandle, WindowKind,
-    WindowParams, point, popup::PopupOptions, px, size,
+    Bounds, ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardKind, Empty,
+    ExternalContentKinds, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent,
+    GraphicalEnvironment, Pixels, PlatformInput, PlatformWindow, Point, Size, TextDrag,
+    WindowBounds, WindowHandle, WindowKind, WindowParams, point, popup::PopupOptions, px, size,
 };
 use std::{
     any::Any,
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    fs::File,
     io::{Read as _, Write as _},
-    os::{fd::AsRawFd as _, unix::net::UnixStream},
+    os::{
+        fd::{AsRawFd as _, FromRawFd as _},
+        unix::net::UnixStream,
+    },
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     time::Duration,
 };
 use url::Url;
@@ -57,6 +62,7 @@ struct Session {
     socket: UnixStream,
     globals: Vec<(&'static str, u32)>,
     requests: Arc<Mutex<Vec<Request>>>,
+    files: Arc<Mutex<Option<mpsc::Sender<File>>>>,
     _receivers: Box<dyn Any>,
     _only_session: MutexGuard<'static, ()>,
 }
@@ -83,10 +89,11 @@ impl Session {
         globals.extend(more_globals);
         let (client, socket) = UnixStream::pair().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let files = Arc::new(Mutex::new(None));
         std::thread::spawn({
             let (socket, globals) = (socket.try_clone().unwrap(), globals.clone());
-            let requests = requests.clone();
-            move || serve(socket, &globals, &requests)
+            let (requests, files) = (requests.clone(), files.clone());
+            move || serve(socket, &globals, &requests, &files)
         });
 
         let event_loop = calloop::EventLoop::try_new().unwrap();
@@ -105,6 +112,7 @@ impl Session {
             socket,
             globals,
             requests,
+            files,
             _receivers: Box::new((main, power)),
             _only_session: only_session,
         }
@@ -183,8 +191,8 @@ impl Session {
         self.event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
     }
 
-    /// Clicks the last window. Only then may the app copy something.
-    fn click(&mut self) {
+    /// Moves the pointer to the last window, and returns the pointer.
+    fn enter(&mut self) -> u32 {
         let wm_base = self.bound("xdg_wm_base");
         let surface = self.last_request(wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[1];
         let seat = self.bound("wl_seat");
@@ -193,8 +201,21 @@ impl Session {
         let pointer = self.last_request(seat, wl_seat::REQ_GET_POINTER_OPCODE)[0];
         let enter = [1, surface, 0, 0];
         self.emit(pointer, wl_pointer::EVT_ENTER_OPCODE, &enter);
+        pointer
+    }
+
+    /// Clicks the last window. Only then may the app copy something.
+    fn click(&mut self) {
+        let pointer = self.enter();
         let press = [2, 0, 0x110, wl_pointer::ButtonState::Pressed.into()];
         self.emit(pointer, wl_pointer::EVT_BUTTON_OPCODE, &press);
+    }
+
+    /// Hands the files that the client sends from now on to the test. Without this they are closed.
+    fn keep_files(&self) -> mpsc::Receiver<File> {
+        let (sender, files) = mpsc::channel();
+        *self.files.lock().unwrap() = Some(sender);
+        files
     }
 
     /// What another program gets when it asks a data source for this type.
@@ -221,11 +242,16 @@ fn serve(
     mut socket: UnixStream,
     globals: &[(&str, u32)],
     requests: &Mutex<Vec<Request>>,
+    files: &Mutex<Option<mpsc::Sender<File>>>,
 ) -> std::io::Result<()> {
     let mut registries = Vec::new();
     loop {
         let mut header = [0; 8];
-        socket.read_exact(&mut header)?;
+        let (size, file) = receive_with_file(&socket, &mut header)?;
+        socket.read_exact(&mut header[size..])?;
+        if let (Some(file), Some(files)) = (file, &*files.lock().unwrap()) {
+            let _ = files.send(file);
+        }
         let [object, size_and_opcode] = [&header[..4], &header[4..]].map(word);
         let mut arguments = vec![0; (size_and_opcode >> 16) as usize - header.len()];
         socket.read_exact(&mut arguments)?;
@@ -328,6 +354,35 @@ fn send_with_file(socket: &UnixStream, message: &[u8], file: &UnixStream) {
         libc::sendmsg(socket.as_raw_fd(), &header, 0)
     };
     assert_eq!(sent, message.len() as isize);
+}
+
+/// The opposite of `send_with_file`. Returns how many bytes arrived.
+fn receive_with_file(
+    socket: &UnixStream,
+    message: &mut [u8],
+) -> std::io::Result<(usize, Option<File>)> {
+    let mut data = libc::iovec {
+        iov_base: message.as_mut_ptr().cast(),
+        iov_len: message.len(),
+    };
+    // Room for one file, aligned like a `cmsghdr`.
+    let mut control = [0_usize; 8];
+    // SAFETY: The pointers in `header` stay valid until `recvmsg` returns, and it writes no more
+    // than the lengths beside them. A first header exists only if a file arrived, and nothing else
+    // owns that file.
+    unsafe {
+        let mut header: libc::msghdr = std::mem::zeroed();
+        header.msg_iov = &mut data;
+        header.msg_iovlen = 1;
+        header.msg_control = control.as_mut_ptr().cast();
+        header.msg_controllen = libc::CMSG_LEN(size_of::<i32>() as u32) as _;
+        let size = libc::recvmsg(socket.as_raw_fd(), &mut header, libc::MSG_CMSG_CLOEXEC);
+        let size = usize::try_from(size).map_err(|_| std::io::Error::last_os_error())?;
+        let files = libc::CMSG_FIRSTHDR(&header);
+        let file = (!files.is_null())
+            .then(|| File::from_raw_fd(libc::CMSG_DATA(files).cast::<i32>().read_unaligned()));
+        Ok((size, file))
+    }
 }
 
 // A file manager may choose a move within a disk, which takes the file away from the app.
@@ -588,6 +643,115 @@ fn copied_files_can_be_pasted_in_file_managers() {
     assert_eq!(offers[..3], TEXT_MIME_TYPES);
 }
 
+// An app can copy more formats than GPUI knows, and GPUI pastes the ones that it does know.
+#[test]
+fn formats_of_the_app_go_to_other_programs_and_come_from_them() {
+    let mut session = Session::connect(&[("wl_data_device_manager", 3)]);
+    let _window = session.open_window(1, WindowKind::Normal);
+    let clipboard = session.client.clipboard_formats();
+    let changes = Rc::new(Cell::new(0));
+    let count = changes.clone();
+    clipboard.on_change(Box::new(move || count.set(count.get() + 1)));
+    let html = || vec![("text/html".to_owned(), b"<b>cat</b>"[..].into())];
+    assert!(!clipboard.write(html()));
+    session.enter();
+    assert!(!clipboard.write(html()));
+    assert_eq!(clipboard.offered(), [""; 0]);
+
+    session.click();
+    let text = ("UTF8_STRING".to_owned(), b"cat"[..].into());
+    assert!(clipboard.write([html(), vec![text]].concat()));
+    let manager = session.bound("wl_data_device_manager");
+    let new_source = wl_data_device_manager::REQ_CREATE_DATA_SOURCE_OPCODE;
+    let source = session.last_request(manager, new_source)[0];
+    let offers = session.requests(source, wl_data_source::REQ_OFFER_OPCODE);
+    assert_eq!(string(&offers[0]), "text/html");
+    assert_eq!(session.paste(source, "text/html"), "<b>cat</b>");
+    assert_eq!(clipboard.offered(), ["text/html", "UTF8_STRING"]);
+    let read = |limit| block_on(clipboard.read("text/html", limit, Duration::from_secs(9)));
+    assert_eq!(read(10).as_deref(), Some(&b"<b>cat</b>"[..]));
+    assert_eq!(read(9), None);
+    let preferences = ClipboardImagePreferences::new(&[]);
+    let pasted = |session: &Session| {
+        let client = &session.client;
+        client.read_clipboard(ClipboardKind::Standard, &preferences)
+    };
+    assert_eq!(
+        pasted(&session),
+        Some(ClipboardItem::new_string("cat".into()))
+    );
+
+    // The focus takes the offer along, but others still paste what the app copied.
+    let get_device = wl_data_device_manager::REQ_GET_DATA_DEVICE_OPCODE;
+    let device = session.last_request(manager, get_device)[0];
+    let selection = wl_data_device::EVT_SELECTION_OPCODE;
+    session.emit(device, selection, &[0]);
+    assert_eq!(changes.get(), 0);
+
+    // Another program copies. The compositor of the test closes the pipe without any data.
+    session.emit(source, wl_data_source::EVT_CANCELLED_OPCODE, &[]);
+    let offer = 0xff00_0000;
+    session.emit(device, wl_data_device::EVT_DATA_OFFER_OPCODE, &[offer]);
+    let mime_type = string_arguments("text/html");
+    session.emit(offer, wl_data_offer::EVT_OFFER_OPCODE, &mime_type);
+    session.emit(device, selection, &[offer]);
+    assert_eq!(
+        (changes.get(), clipboard.offered()),
+        (1, vec!["text/html".to_owned()])
+    );
+    assert_eq!(read(1024), Some(Vec::new()));
+    let image = clipboard.read("image/png", 1024, Duration::from_secs(9));
+    assert_eq!(block_on(image), None);
+    assert_eq!(
+        session
+            .requests(offer, wl_data_offer::REQ_RECEIVE_OPCODE)
+            .len(),
+        1
+    );
+
+    session.emit(device, selection, &[0]);
+    assert_eq!((changes.get(), clipboard.offered().len()), (2, 0));
+}
+
+// The window has to answer while another program takes its time.
+#[test]
+fn a_window_handles_events_while_another_program_pauses_in_its_data() {
+    let mut session = Session::connect(&[("wl_data_device_manager", 3)]);
+    let _window = session.open_window(1, WindowKind::Normal);
+    let clipboard = session.client.clipboard_formats();
+    let changes = Rc::new(Cell::new(0));
+    let count = changes.clone();
+    clipboard.on_change(Box::new(move || count.set(count.get() + 1)));
+    let manager = session.bound("wl_data_device_manager");
+    let get_device = wl_data_device_manager::REQ_GET_DATA_DEVICE_OPCODE;
+    let device = session.last_request(manager, get_device)[0];
+    let selection = wl_data_device::EVT_SELECTION_OPCODE;
+    let offer = 0xff00_0000;
+    session.emit(device, wl_data_device::EVT_DATA_OFFER_OPCODE, &[offer]);
+    let mime_type = string_arguments("text/html");
+    session.emit(offer, wl_data_offer::EVT_OFFER_OPCODE, &mime_type);
+    session.emit(device, selection, &[offer]);
+    assert_eq!(changes.get(), 1);
+
+    let files = session.keep_files();
+    let read = |patience| {
+        let task = clipboard.read("text/html", 1024, patience);
+        (task, files.recv_timeout(Duration::from_secs(5)).unwrap())
+    };
+    let (silent, _pipe) = read(Duration::from_millis(50));
+    assert_eq!(block_on(silent), None);
+
+    // This event takes the offer away, but what the app has asked for still arrives.
+    let (paused, mut pipe) = read(Duration::from_secs(9));
+    pipe.write_all(b"<b>").unwrap();
+    session.emit(device, selection, &[0]);
+    assert_eq!((changes.get(), clipboard.offered().len()), (2, 0));
+    assert!(!paused.is_ready());
+    pipe.write_all(b"cat</b>").unwrap();
+    drop(pipe);
+    assert_eq!(block_on(paused).as_deref(), Some(&b"<b>cat</b>"[..]));
+}
+
 // An item can be long, and nobody can ask for it once another program has copied something.
 #[test]
 fn an_item_is_freed_when_another_program_replaces_it() {
@@ -630,7 +794,8 @@ fn an_item_is_freed_when_another_program_replaces_it() {
         };
         let kept = |session: &Session| {
             let state = session.client.0.borrow();
-            state.clipboard.own_item(kind).and_then(ClipboardItem::text)
+            let item = state.clipboard.own_item(kind);
+            item.and_then(|item| item.text())
         };
 
         // The app replaces its own item, and then its window loses the focus.

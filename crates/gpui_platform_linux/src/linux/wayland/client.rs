@@ -9,6 +9,7 @@ use std::{
     },
     path::PathBuf,
     rc::{Rc, Weak},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -101,7 +102,8 @@ use crate::linux::{
     take_compose_state, usable_extent, usable_whole_scale,
     wayland::{
         clipboard::{
-            Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer, remove_offer,
+            Clipboard, Contents, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer,
+            remove_offer,
         },
         cursor::Cursor,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
@@ -111,7 +113,7 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DevicePixels,
+    AnyWindowHandle, BackgroundExecutor, Bounds, CallbackSlot, Capslock, CursorStyle, DevicePixels,
     ExternalContent, ExternalDragPayload, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
@@ -583,6 +585,7 @@ pub(crate) struct WaylandClientState {
     // A cursor shown again can be the default arrow even without a cursor_style.
     raster_cursor: Option<(CursorStyle, i32)>,
     clipboard: Clipboard,
+    clipboard_change: Rc<CallbackSlot<Box<dyn FnMut()>>>,
     data_offers: Vec<DataOffer<WlDataOffer>>,
     primary_data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
     cursor: Cursor,
@@ -1979,6 +1982,7 @@ impl WaylandConnection {
             cursor_hidden_window: None,
             raster_cursor: None,
             clipboard: Clipboard::new(conn.clone(), handle.clone()),
+            clipboard_change: Rc::default(),
             data_offers: Vec::new(),
             primary_data_offer: None,
             cursor,
@@ -2451,35 +2455,11 @@ impl WaylandConnection {
     }
 
     fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
-        let mut state = self.0.borrow_mut();
-        let (Some(data_device_manager), Some(data_device)) = (
-            state.globals.data_device_manager.clone(),
-            state.data_device.clone(),
-        ) else {
-            return;
-        };
-        if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            let mime_types = Clipboard::mime_types(&item);
-            let Some(serial) = state.serial_tracker.selection_serial() else {
-                log::warn!(
-                    "Skipping Wayland clipboard ownership request because no keyboard or pointer press serial has been received"
-                );
-                return;
-            };
-            state.clipboard.set(item);
-            let data_source = data_device_manager
-                .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
-            for (mime_type, _) in state.clipboard.files().into_iter().flatten() {
-                data_source.offer(mime_type.to_string());
-            }
-            for mime_type in mime_types {
-                data_source.offer(mime_type);
-            }
-            data_source.offer(state.clipboard.source_mime(&data_source.id()));
-            data_device.set_selection(Some(&data_source), serial.as_raw());
-            let queue = state.globals.qh.clone();
-            state.clipboard.bind_source(data_source.id(), &queue);
-        }
+        copy(&self.0, Contents::Item(item));
+    }
+
+    pub(crate) fn clipboard_formats(&self) -> Rc<dyn gpui::ClipboardFormats> {
+        Rc::new(WaylandClientStatePtr(Rc::downgrade(&self.0)))
     }
 
     pub(crate) fn invalidate_clipboard_reads(&self) {
@@ -4579,7 +4559,13 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     state.clipboard.set_offer(offer);
                 } else {
                     state.clipboard.set_offer(None);
+                    if state.clipboard.owns_selection() {
+                        return;
+                    }
                 }
+                let changed = state.clipboard_change.clone();
+                drop(state);
+                changed.with(|changed| changed());
             }
 
             // Drag and drop
@@ -4937,6 +4923,70 @@ fn dispatch_drop_input(
         }
     });
     window.handle_input(input);
+}
+
+/// Copies `contents`. Returns `false` if the app may not copy now.
+fn copy(client: &RefCell<WaylandClientState>, contents: Contents) -> bool {
+    let mut state = client.borrow_mut();
+    let (Some(data_device_manager), Some(data_device)) = (
+        state.globals.data_device_manager.clone(),
+        state.data_device.clone(),
+    ) else {
+        return false;
+    };
+    if state.mouse_focused_window.is_none() && state.keyboard_focused_window.is_none() {
+        return false;
+    }
+    let Some(serial) = state.serial_tracker.selection_serial() else {
+        log::warn!(
+            "Skipping Wayland clipboard ownership request because no keyboard or pointer press serial has been received"
+        );
+        return false;
+    };
+    let mime_types = contents.mime_types();
+    state.clipboard.set(contents);
+    let data_source =
+        data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
+    for mime_type in mime_types {
+        data_source.offer(mime_type);
+    }
+    data_source.offer(state.clipboard.source_mime(&data_source.id()));
+    data_device.set_selection(Some(&data_source), serial.as_raw());
+    let queue = state.globals.qh.clone();
+    state.clipboard.bind_source(data_source.id(), &queue);
+    true
+}
+
+impl gpui::ClipboardFormats for WaylandClientStatePtr {
+    fn offered(&self) -> Vec<String> {
+        let client = self.0.upgrade();
+        client.map_or_else(Vec::new, |client| client.borrow().clipboard.offered())
+    }
+
+    fn read(&self, format: &str, limit: usize, patience: Duration) -> Task<Option<Vec<u8>>> {
+        let Some(client) = self.0.upgrade() else {
+            return Task::ready(None);
+        };
+        let state = client.borrow();
+        let executor = state
+            .common
+            .borrow()
+            .foreground_executor
+            .background_executor();
+        let clipboard = &state.clipboard;
+        clipboard.read_format(format, limit, patience, &executor)
+    }
+
+    fn write(&self, formats: Vec<(String, Arc<[u8]>)>) -> bool {
+        let client = self.0.upgrade();
+        client.is_some_and(|client| copy(&client, Contents::Formats(formats.into())))
+    }
+
+    fn on_change(&self, changed: Box<dyn FnMut()>) {
+        if let Some(client) = self.0.upgrade() {
+            client.borrow().clipboard_change.set(changed);
+        }
+    }
 }
 
 impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
