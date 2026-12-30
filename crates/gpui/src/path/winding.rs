@@ -31,7 +31,14 @@ use crate::{
     point,
 };
 use gpui_util::collections::FxBuildHasher;
-use std::{cell::RefCell, hash::BuildHasher, sync::OnceLock};
+use std::{
+    cell::RefCell,
+    hash::BuildHasher,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 /// A tile lists every curve within this distance of its bounds. Any other curve
 /// is more than half a pixel away from the tile, so it cannot contribute partial winding.
@@ -71,16 +78,146 @@ pub(crate) struct PathTiles {
     /// Every tile's curve list, concatenated.
     curves: Vec<PathCurve>,
     geometry_key: OnceLock<u64>,
+    /// Cached `NaN` scan: `0` = unchecked, `1` = no `NaN`, `2` = contains `NaN`.
+    no_nan: AtomicU8,
+}
+
+#[inline(always)]
+fn f32_nan_bits(value: f32) -> u32 {
+    (value.to_bits() & 0x7fff_ffff).saturating_sub(0x7f80_0000)
 }
 
 impl PartialEq for PathTiles {
     fn eq(&self, other: &Self) -> bool {
-        // Сравнение кадров может уже вычислить ключ только у одного из двух контуров.
-        self.bounds == other.bounds && self.tiles == other.tiles && self.curves == other.curves
+        if std::ptr::eq(self, other) && self.has_no_nan() {
+            return true;
+        }
+        if self.tiles.len() != other.tiles.len() || self.curves.len() != other.curves.len() {
+            return false;
+        }
+        let bounds_eq = (self.bounds.origin.x.0 == other.bounds.origin.x.0)
+            & (self.bounds.origin.y.0 == other.bounds.origin.y.0)
+            & (self.bounds.size.width.0 == other.bounds.size.width.0)
+            & (self.bounds.size.height.0 == other.bounds.size.height.0);
+        if !bounds_eq {
+            return false;
+        }
+        for (a, b) in self.tiles.iter().zip(&other.tiles) {
+            let PathTile {
+                paint,
+                curve_start,
+                curve_count,
+                backdrop,
+                top_left,
+                bottom_right,
+                reference,
+                curves_top_left,
+                curves_bottom_right,
+            } = a;
+            let same = ((*paint ^ b.paint)
+                | (*curve_start ^ b.curve_start)
+                | (*curve_count ^ b.curve_count)
+                | ((*backdrop as u32) ^ (b.backdrop as u32))
+                == 0)
+                & (top_left.x == b.top_left.x)
+                & (top_left.y == b.top_left.y)
+                & (bottom_right.x == b.bottom_right.x)
+                & (bottom_right.y == b.bottom_right.y)
+                & (reference.x == b.reference.x)
+                & (reference.y == b.reference.y)
+                & (curves_top_left.x == b.curves_top_left.x)
+                & (curves_top_left.y == b.curves_top_left.y)
+                & (curves_bottom_right.x == b.curves_bottom_right.x)
+                & (curves_bottom_right.y == b.curves_bottom_right.y);
+            if !same {
+                return false;
+            }
+        }
+        for (a, b) in self.curves.iter().zip(&other.curves) {
+            let PathCurve {
+                p0,
+                p1,
+                a: coeff_a,
+                b: coeff_b,
+                sign,
+                pad,
+            } = a;
+            let same = (*pad == b.pad)
+                & (p0.x == b.p0.x)
+                & (p0.y == b.p0.y)
+                & (p1.x == b.p1.x)
+                & (p1.y == b.p1.y)
+                & (coeff_a.x == b.a.x)
+                & (coeff_a.y == b.a.y)
+                & (coeff_b.x == b.b.x)
+                & (coeff_b.y == b.b.y)
+                & (*sign == b.sign);
+            if !same {
+                return false;
+            }
+        }
+        true
     }
 }
 
 impl PathTiles {
+    fn has_no_nan(&self) -> bool {
+        match self.no_nan.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        let mut nan = f32_nan_bits(self.bounds.origin.x.0)
+            | f32_nan_bits(self.bounds.origin.y.0)
+            | f32_nan_bits(self.bounds.size.width.0)
+            | f32_nan_bits(self.bounds.size.height.0);
+        for tile in &self.tiles {
+            let PathTile {
+                paint: _,
+                curve_start: _,
+                curve_count: _,
+                backdrop: _,
+                top_left,
+                bottom_right,
+                reference,
+                curves_top_left,
+                curves_bottom_right,
+            } = tile;
+            nan |= f32_nan_bits(top_left.x)
+                | f32_nan_bits(top_left.y)
+                | f32_nan_bits(bottom_right.x)
+                | f32_nan_bits(bottom_right.y)
+                | f32_nan_bits(reference.x)
+                | f32_nan_bits(reference.y)
+                | f32_nan_bits(curves_top_left.x)
+                | f32_nan_bits(curves_top_left.y)
+                | f32_nan_bits(curves_bottom_right.x)
+                | f32_nan_bits(curves_bottom_right.y);
+        }
+        for curve in &self.curves {
+            let PathCurve {
+                p0,
+                p1,
+                a,
+                b,
+                sign,
+                pad: _,
+            } = curve;
+            nan |= f32_nan_bits(p0.x)
+                | f32_nan_bits(p0.y)
+                | f32_nan_bits(p1.x)
+                | f32_nan_bits(p1.y)
+                | f32_nan_bits(a.x)
+                | f32_nan_bits(a.y)
+                | f32_nan_bits(b.x)
+                | f32_nan_bits(b.y)
+                | f32_nan_bits(*sign);
+        }
+        let clean = nan == 0;
+        self.no_nan
+            .store(if clean { 1 } else { 2 }, Ordering::Relaxed);
+        clean
+    }
     /// What is left of a path with these bounds, if all of it is outside `mask`.
     pub(super) fn outside(
         bounds: Bounds<ScaledPixels>,
@@ -139,12 +276,14 @@ impl PathTiles {
             tiles,
             curves,
             geometry_key: OnceLock::new(),
+            no_nan: AtomicU8::new(0),
         }
     }
 
     /// Drops the tiles that lie entirely outside `mask`, along with their curves.
     pub(crate) fn retain_visible(&mut self, mask: Bounds<ScaledPixels>) {
         self.geometry_key.take();
+        *self.no_nan.get_mut() = 0;
         let curves = &mut self.curves;
         let mut kept = 0;
         // Tiles are in the order of their curve lists, so the lists only move down.
@@ -212,6 +351,7 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
                 tiles,
                 curves,
                 geometry_key: OnceLock::new(),
+                no_nan: AtomicU8::new(0),
             };
         }
         let presort = grid.should_presort(curves.len(), length);
@@ -243,6 +383,7 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
             tiles,
             curves,
             geometry_key: OnceLock::new(),
+            no_nan: AtomicU8::new(0),
         }
     })
 }
@@ -2065,6 +2206,7 @@ mod tests {
             tiles,
             curves: out_curves,
             geometry_key: OnceLock::new(),
+            no_nan: AtomicU8::new(0),
         }
     }
 
@@ -2234,5 +2376,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn path_tiles_eq_handles_ptr_eq_nan_and_signed_zero() {
+        let normal = bin(&square(1.0, 2.0, 10.0, 11.0).data.curves, false, 1.0);
+        assert_eq!(normal, normal);
+        assert_eq!(normal.no_nan.load(Ordering::Relaxed), 1);
+        assert_eq!(normal, normal);
+
+        let mut neg_zero = bin(&square(0.0, 0.0, 10.0, 10.0).data.curves, false, 1.0);
+        let pos_zero = bin(&square(0.0, 0.0, 10.0, 10.0).data.curves, false, 1.0);
+        neg_zero.bounds.origin.x = ScaledPixels(-0.0);
+        assert_eq!(neg_zero, pos_zero);
+
+        let mut nan_bounds = bin(&square(1.0, 2.0, 10.0, 11.0).data.curves, false, 1.0);
+        nan_bounds.bounds.origin.x = ScaledPixels(f32::NAN);
+        assert_ne!(nan_bounds, nan_bounds);
+        assert_eq!(nan_bounds.no_nan.load(Ordering::Relaxed), 2);
+
+        let mut nan_curve = bin(&square(1.0, 2.0, 10.0, 11.0).data.curves, false, 1.0);
+        nan_curve.curves[0].sign = f32::NAN;
+        assert_ne!(nan_curve, nan_curve);
+        assert_eq!(nan_curve.no_nan.load(Ordering::Relaxed), 2);
     }
 }

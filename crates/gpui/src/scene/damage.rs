@@ -1211,9 +1211,9 @@ fn painted_in_order(
                 painted.extend(sprites.map(|sprite| unmeasured(polychrome_sprite_key(sprite))));
             }
             PrimitiveBatch::Customs(range) => {
-                for custom in &scene.customs[range.clone()] {
+                for (offset, custom) in scene.customs[range.clone()].iter().enumerate() {
                     if let Some(placed) = custom.effect() {
-                        let content_key = kept.content_key_for(placed);
+                        let content_key = kept.content_key_for_index(range.start + offset, placed);
                         recorded_effects.push(RecordedEffect {
                             data: Rc::downgrade(&custom.data),
                             content_key,

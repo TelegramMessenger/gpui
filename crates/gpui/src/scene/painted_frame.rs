@@ -1,10 +1,55 @@
-use std::cell::RefCell;
+use std::{
+    cell::{Cell, RefCell},
+    rc::{Rc, Weak},
+};
 
 use super::{
-    BatchIterator, CompositeGroup, DrawOrder, MonochromeSprite, PaintCustom, PaintedPath,
-    PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow, SubpixelSprite, Underline,
+    BatchIterator, CompositeGroup, ContentMask, DrawOrder, MonochromeSprite, PaintCustom,
+    PaintedPath, PathPaint, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow, SubpixelSprite,
+    Underline,
 };
-use crate::effect::{CanonicalKeptImages, EffectImages};
+use crate::{
+    AtlasTile, BackdropEffect, Bounds, Corners, Edges, Hsla, ScaledPixels, TransformationMatrix,
+    effect::{CanonicalKeptImages, EffectImages},
+};
+
+struct SavedEffect {
+    order: DrawOrder,
+    content_key: u64,
+    effect: Weak<BackdropEffect>,
+    clip: ContentMask<ScaledPixels>,
+    uses_kept: Cell<Option<bool>>,
+}
+
+impl SavedEffect {
+    fn from_custom(order: DrawOrder, content_key: u64, custom: &PaintCustom) -> Option<Self> {
+        let placed = custom.effect()?;
+        Some(Self {
+            order,
+            content_key,
+            effect: Rc::downgrade(&placed.effect),
+            clip: placed.clip,
+            uses_kept: Cell::new(None),
+        })
+    }
+
+    #[inline(always)]
+    fn matches_placed_ptr(&self, placed: &crate::PlacedEffect) -> bool {
+        self.effect.strong_count() > 0
+            && std::ptr::addr_eq(self.effect.as_ptr(), Rc::as_ptr(&placed.effect))
+            && self.clip == placed.clip
+    }
+
+    #[inline(always)]
+    fn uses_kept_for(&self, placed: &crate::PlacedEffect) -> bool {
+        if let Some(uses_kept) = self.uses_kept.get() {
+            return uses_kept;
+        }
+        let uses_kept = placed.effect.uses_kept_images();
+        self.uses_kept.set(Some(uses_kept));
+        uses_kept
+    }
+}
 
 /// What a scene painted, kept to tell whether a later scene looks the same.
 #[derive(Default)]
@@ -16,7 +61,7 @@ pub struct PaintedFrame {
     monochrome_sprites: Vec<MonochromeSprite>,
     subpixel_sprites: Vec<SubpixelSprite>,
     polychrome_sprites: Vec<PolychromeSprite>,
-    effects: Vec<(DrawOrder, u64)>,
+    effects: Vec<SavedEffect>,
     kept_images: RefCell<CanonicalKeptImages>,
     effect_images: EffectImages,
     groups: Vec<CompositeGroup>,
@@ -50,14 +95,35 @@ impl PaintedFrame {
         record_slice(&mut self.monochrome_sprites, &scene.monochrome_sprites);
         record_slice(&mut self.subpixel_sprites, &scene.subpixel_sprites);
         record_slice(&mut self.polychrome_sprites, &scene.polychrome_sprites);
+        let prev_effects = self.effects.len();
         self.effects.clear();
         if let Some(precomputed) = damage.and_then(|damage| damage.recorded_effects(scene)) {
-            self.effects.extend(precomputed);
+            self.effects.extend(
+                precomputed
+                    .zip(&scene.customs)
+                    .filter_map(|((order, key), custom)| {
+                        SavedEffect::from_custom(order, key, custom)
+                    }),
+            );
         } else {
             let kept = self.kept_images.get_mut();
             kept.populate(scene);
-            self.effects.extend(effects(scene, kept));
+            self.effects.extend(
+                scene
+                    .customs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, custom)| {
+                        let placed = custom.effect()?;
+                        let key = kept.content_key_for_index(index, placed);
+                        SavedEffect::from_custom(custom.order, key, custom)
+                    }),
+            );
             kept.clear_and_trim();
+        }
+        let recent_effects = prev_effects.max(self.effects.len());
+        if self.effects.capacity() > 256.max(recent_effects * 4) {
+            self.effects.shrink_to(recent_effects * 2);
         }
         self.effect_images.keep(scene);
         record_slice(&mut self.groups, &scene.composite.groups);
@@ -144,33 +210,282 @@ impl PaintedFrame {
             && self.polychrome_sprites.len() == scene.polychrome_sprites.len()
             && self.effects.len() == scene.customs.len()
             && self.groups == scene.composite.groups
-            && self.quads == scene.quads
+            && quads_eq(&self.quads, &scene.quads)
             // A spinner or a progress ring changes only paths, and there are far fewer of
             // them than glyphs.
-            && self.paths == scene.paths
-            && self.monochrome_sprites == scene.monochrome_sprites
-            && self.subpixel_sprites == scene.subpixel_sprites
-            && self.polychrome_sprites == scene.polychrome_sprites
-            && self.shadows == scene.shadows
-            && self.underlines == scene.underlines
-            && {
-                let mut kept = self.kept_images.borrow_mut();
-                kept.populate(scene);
-                let matched = self.effects.iter().copied().eq(effects(scene, &kept));
-                kept.clear_and_trim();
-                matched
+            && paths_eq(&self.paths, &scene.paths)
+            && monochrome_sprites_eq(&self.monochrome_sprites, &scene.monochrome_sprites)
+            && subpixel_sprites_eq(&self.subpixel_sprites, &scene.subpixel_sprites)
+            && polychrome_sprites_eq(&self.polychrome_sprites, &scene.polychrome_sprites)
+            && shadows_eq(&self.shadows, &scene.shadows)
+            && underlines_eq(&self.underlines, &scene.underlines)
+            && self.effects_match(scene)
+    }
+
+    fn effects_match(&self, scene: &Scene) -> bool {
+        if self.effects.is_empty() {
+            return true;
+        }
+        let mut all_ptr_match = true;
+        for (saved, custom) in self.effects.iter().zip(&scene.customs) {
+            if saved.order != custom.order {
+                return false;
             }
+            let Some(placed) = custom.effect() else {
+                return false;
+            };
+            all_ptr_match &= saved.matches_placed_ptr(placed);
+        }
+        if all_ptr_match {
+            return true;
+        }
+
+        let mut kept = self.kept_images.borrow_mut();
+        kept.populate(scene);
+        let mut matched = true;
+        for (index, (saved, custom)) in self.effects.iter().zip(&scene.customs).enumerate() {
+            let Some(placed) = custom.effect() else {
+                matched = false;
+                break;
+            };
+            if saved.matches_placed_ptr(placed) && !saved.uses_kept_for(placed) {
+                continue;
+            }
+            if saved.content_key != kept.content_key_for_index(index, placed) {
+                matched = false;
+                break;
+            }
+        }
+        kept.clear_and_trim();
+        matched
     }
 }
 
-fn effects<'a>(
-    scene: &'a Scene,
-    kept: &'a CanonicalKeptImages,
-) -> impl Iterator<Item = (DrawOrder, u64)> + 'a {
-    scene
-        .customs
-        .iter()
-        .filter_map(|custom| Some((custom.order, kept.content_key_for(custom.effect()?))))
+#[inline(always)]
+fn bounds_eq(a: Bounds<ScaledPixels>, b: Bounds<ScaledPixels>) -> bool {
+    (a.origin.x.0 == b.origin.x.0)
+        & (a.origin.y.0 == b.origin.y.0)
+        & (a.size.width.0 == b.size.width.0)
+        & (a.size.height.0 == b.size.height.0)
+}
+
+#[inline(always)]
+fn corners_eq(a: Corners<ScaledPixels>, b: Corners<ScaledPixels>) -> bool {
+    (a.top_left.0 == b.top_left.0)
+        & (a.top_right.0 == b.top_right.0)
+        & (a.bottom_right.0 == b.bottom_right.0)
+        & (a.bottom_left.0 == b.bottom_left.0)
+}
+
+#[inline(always)]
+fn edges_eq(a: Edges<ScaledPixels>, b: Edges<ScaledPixels>) -> bool {
+    (a.top.0 == b.top.0)
+        & (a.right.0 == b.right.0)
+        & (a.bottom.0 == b.bottom.0)
+        & (a.left.0 == b.left.0)
+}
+
+#[inline(always)]
+fn hsla_eq(a: Hsla, b: Hsla) -> bool {
+    let Hsla { h, s, l, a: alpha } = a;
+    (h == b.h) & (s == b.s) & (l == b.l) & (alpha == b.a)
+}
+
+#[inline(always)]
+fn transform_eq(a: TransformationMatrix, b: TransformationMatrix) -> bool {
+    let TransformationMatrix {
+        rotation_scale,
+        translation,
+    } = a;
+    (rotation_scale[0][0] == b.rotation_scale[0][0])
+        & (rotation_scale[0][1] == b.rotation_scale[0][1])
+        & (rotation_scale[1][0] == b.rotation_scale[1][0])
+        & (rotation_scale[1][1] == b.rotation_scale[1][1])
+        & (translation[0] == b.translation[0])
+        & (translation[1] == b.translation[1])
+}
+
+#[inline(always)]
+fn atlas_tile_diff(a: AtlasTile, b: AtlasTile) -> u32 {
+    let AtlasTile {
+        texture_id,
+        tile_id,
+        padding,
+        bounds,
+    } = a;
+    (texture_id.index ^ b.texture_id.index)
+        | ((texture_id.kind as u32) ^ (b.texture_id.kind as u32))
+        | (tile_id.0 ^ b.tile_id.0)
+        | (padding ^ b.padding)
+        | ((bounds.origin.x.0 as u32) ^ (b.bounds.origin.x.0 as u32))
+        | ((bounds.origin.y.0 as u32) ^ (b.bounds.origin.y.0 as u32))
+        | ((bounds.size.width.0 as u32) ^ (b.bounds.size.width.0 as u32))
+        | ((bounds.size.height.0 as u32) ^ (b.bounds.size.height.0 as u32))
+}
+
+fn quads_eq(a: &[Quad], b: &[Quad]) -> bool {
+    a.iter().zip(b).all(|(x, y)| {
+        let Quad {
+            order,
+            border_style,
+            corner_curve,
+            bounds,
+            content_mask,
+            background,
+            border_color,
+            corner_radii,
+            border_widths,
+        } = x;
+        (((*order ^ y.order)
+            | ((*border_style as u32) ^ (y.border_style as u32))
+            | ((*corner_curve as u32) ^ (y.corner_curve as u32)))
+            == 0)
+            & bounds_eq(*bounds, y.bounds)
+            & bounds_eq(content_mask.bounds, y.content_mask.bounds)
+            & background.branchless_eq(&y.background)
+            & hsla_eq(*border_color, y.border_color)
+            & corners_eq(*corner_radii, y.corner_radii)
+            & edges_eq(*border_widths, y.border_widths)
+    })
+}
+
+fn monochrome_sprites_eq(a: &[MonochromeSprite], b: &[MonochromeSprite]) -> bool {
+    a.iter().zip(b).all(|(x, y)| {
+        let MonochromeSprite {
+            order,
+            animation,
+            tile,
+            bounds,
+            content_mask,
+            color,
+            transformation,
+        } = x;
+        (((*order ^ y.order) | (animation.0 ^ y.animation.0) | atlas_tile_diff(*tile, y.tile)) == 0)
+            & bounds_eq(*bounds, y.bounds)
+            & bounds_eq(content_mask.bounds, y.content_mask.bounds)
+            & hsla_eq(*color, y.color)
+            & transform_eq(*transformation, y.transformation)
+    })
+}
+
+fn subpixel_sprites_eq(a: &[SubpixelSprite], b: &[SubpixelSprite]) -> bool {
+    a.iter().zip(b).all(|(x, y)| {
+        let SubpixelSprite {
+            order,
+            pad,
+            tile,
+            bounds,
+            content_mask,
+            color,
+            transformation,
+        } = x;
+        (((*order ^ y.order) | (*pad ^ y.pad) | atlas_tile_diff(*tile, y.tile)) == 0)
+            & bounds_eq(*bounds, y.bounds)
+            & bounds_eq(content_mask.bounds, y.content_mask.bounds)
+            & hsla_eq(*color, y.color)
+            & transform_eq(*transformation, y.transformation)
+    })
+}
+
+fn polychrome_sprites_eq(a: &[PolychromeSprite], b: &[PolychromeSprite]) -> bool {
+    a.iter().zip(b).all(|(x, y)| {
+        let PolychromeSprite {
+            order,
+            corner_curve,
+            pad,
+            tile,
+            grayscale,
+            opacity,
+            bounds,
+            content_mask,
+            corner_radii,
+        } = x;
+        (((*order ^ y.order)
+            | ((*corner_curve as u32) ^ (y.corner_curve as u32))
+            | (u32::from(*pad) ^ u32::from(y.pad))
+            | atlas_tile_diff(*tile, y.tile)
+            | (grayscale.0 ^ y.grayscale.0))
+            == 0)
+            & (*opacity == y.opacity)
+            & bounds_eq(*bounds, y.bounds)
+            & bounds_eq(content_mask.bounds, y.content_mask.bounds)
+            & corners_eq(*corner_radii, y.corner_radii)
+    })
+}
+
+fn shadows_eq(a: &[Shadow], b: &[Shadow]) -> bool {
+    a.iter().zip(b).all(|(x, y)| {
+        let Shadow {
+            order,
+            blur_radius,
+            bounds,
+            corner_radii,
+            content_mask,
+            color,
+            shape_bounds,
+            shape_corner_radii,
+            inset,
+            corner_curve,
+            pad,
+        } = x;
+        (((*order ^ y.order)
+            | (inset.0 ^ y.inset.0)
+            | ((*corner_curve as u32) ^ (y.corner_curve as u32))
+            | (u32::from(*pad) ^ u32::from(y.pad)))
+            == 0)
+            & (blur_radius.0 == y.blur_radius.0)
+            & bounds_eq(*bounds, y.bounds)
+            & corners_eq(*corner_radii, y.corner_radii)
+            & bounds_eq(content_mask.bounds, y.content_mask.bounds)
+            & hsla_eq(*color, y.color)
+            & bounds_eq(*shape_bounds, y.shape_bounds)
+            & corners_eq(*shape_corner_radii, y.shape_corner_radii)
+    })
+}
+
+fn underlines_eq(a: &[Underline], b: &[Underline]) -> bool {
+    a.iter().zip(b).all(|(x, y)| {
+        let Underline {
+            order,
+            wave_thickness,
+            bounds,
+            content_mask,
+            color,
+            thickness,
+            wavy,
+        } = x;
+        (((*order ^ y.order) | (wavy.0 ^ y.wavy.0)) == 0)
+            & (wave_thickness.0 == y.wave_thickness.0)
+            & bounds_eq(*bounds, y.bounds)
+            & bounds_eq(content_mask.bounds, y.content_mask.bounds)
+            & hsla_eq(*color, y.color)
+            & (thickness.0 == y.thickness.0)
+    })
+}
+
+fn paths_eq(a: &[PaintedPath], b: &[PaintedPath]) -> bool {
+    a.iter().zip(b).all(|(x, y)| {
+        let PaintedPath {
+            order,
+            bounds,
+            tiles,
+            paint,
+        } = x;
+        let PathPaint {
+            bounds: paint_bounds,
+            content_mask,
+            color,
+            even_odd,
+            pad,
+        } = paint;
+        let header_eq =
+            (((*order ^ y.order) | (even_odd.0 ^ y.paint.even_odd.0) | (*pad ^ y.paint.pad)) == 0)
+                & bounds_eq(*bounds, y.bounds)
+                & bounds_eq(*paint_bounds, y.paint.bounds)
+                & bounds_eq(content_mask.bounds, y.paint.content_mask.bounds)
+                & color.branchless_eq(&y.paint.color);
+        header_eq && *tiles == y.tiles
+    })
 }
 
 fn record_slice<T: Clone>(previous: &mut Vec<T>, current: &[T]) {
@@ -810,5 +1125,282 @@ mod tests {
         damage.reset();
         assert!(via_damage.record_with_damage(&first, &damage));
         assert!(via_damage.matches(&equivalent));
+    }
+
+    #[test]
+    fn branchless_primitive_equality_matches_partial_eq_for_nan_signed_zero_and_infinity() {
+        let mut neg_zero_scene = Scene::default();
+        let neg_zero_bounds = Bounds {
+            origin: point(ScaledPixels(-0.0), ScaledPixels(1.0)),
+            size: size(ScaledPixels(10.0), ScaledPixels(10.0)),
+        };
+        let pos_zero_bounds = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(1.0)),
+            size: size(ScaledPixels(10.0), ScaledPixels(10.0)),
+        };
+        let mask = ContentMask {
+            bounds: Bounds {
+                origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size: size(ScaledPixels(100.0), ScaledPixels(100.0)),
+            },
+        };
+        neg_zero_scene.quads.push(Quad {
+            bounds: neg_zero_bounds,
+            content_mask: mask,
+            background: crate::Background::from(crate::Hsla {
+                h: -0.0,
+                s: 0.5,
+                l: 0.5,
+                a: 1.0,
+            }),
+            ..Quad::default()
+        });
+        neg_zero_scene.subpixel_sprites.push(SubpixelSprite {
+            order: 1,
+            pad: 0,
+            tile: AtlasTile {
+                texture_id: crate::AtlasTextureId {
+                    index: 0,
+                    kind: crate::AtlasTextureKind::Subpixel,
+                },
+                tile_id: crate::TileId(1),
+                padding: 0,
+                bounds: Bounds::new(
+                    point(crate::DevicePixels(0), crate::DevicePixels(0)),
+                    size(crate::DevicePixels(4), crate::DevicePixels(4)),
+                ),
+            },
+            bounds: neg_zero_bounds,
+            content_mask: mask,
+            color: crate::Hsla {
+                h: -0.0,
+                s: 0.0,
+                l: 0.0,
+                a: 1.0,
+            },
+            transformation: TransformationMatrix::unit(),
+        });
+
+        let make_pos_zero = || {
+            let mut s = Scene::default();
+            s.quads.push(Quad {
+                bounds: pos_zero_bounds,
+                content_mask: mask,
+                background: crate::Background::from(crate::Hsla {
+                    h: 0.0,
+                    s: 0.5,
+                    l: 0.5,
+                    a: 1.0,
+                }),
+                ..Quad::default()
+            });
+            s.subpixel_sprites.push(SubpixelSprite {
+                bounds: pos_zero_bounds,
+                color: crate::Hsla {
+                    h: 0.0,
+                    s: 0.0,
+                    l: 0.0,
+                    a: 1.0,
+                },
+                ..neg_zero_scene.subpixel_sprites[0]
+            });
+            s
+        };
+        let pos_zero_scene = make_pos_zero();
+
+        let mut pf = PaintedFrame::default();
+        assert!(pf.record(&neg_zero_scene));
+        assert!(pf.matches(&pos_zero_scene));
+
+        // NaN in an IEEE-compared float field must never match, even against itself.
+        let mut nan_scene = make_pos_zero();
+        nan_scene.quads[0].bounds.origin.x = ScaledPixels(f32::NAN);
+        assert!(pf.record(&nan_scene));
+        assert!(!pf.matches(&nan_scene));
+
+        let mut nan_sprite_scene = make_pos_zero();
+        nan_sprite_scene.subpixel_sprites[0].color.a = f32::NAN;
+        assert!(pf.record(&nan_sprite_scene));
+        assert!(!pf.matches(&nan_sprite_scene));
+
+        // +Inf == +Inf must match, while +Inf != -Inf must not.
+        let mut inf_scene = make_pos_zero();
+        inf_scene.quads[0].corner_radii.top_left = ScaledPixels(f32::INFINITY);
+        let mut neg_inf_scene = make_pos_zero();
+        neg_inf_scene.quads[0].corner_radii.top_left = ScaledPixels(f32::NEG_INFINITY);
+        assert!(pf.record(&inf_scene));
+        assert!(pf.matches(&inf_scene));
+        assert!(!pf.matches(&neg_inf_scene));
+
+        // Background::gradient_angle uses canonical_float_bits, so NaN matches NaN.
+        let mut grad_nan_scene = Scene::default();
+        grad_nan_scene.quads.push(Quad {
+            bounds: pos_zero_bounds,
+            content_mask: mask,
+            background: crate::linear_gradient(
+                f32::NAN,
+                crate::linear_color_stop(crate::black(), 0.0),
+                crate::linear_color_stop(crate::white(), 1.0),
+            ),
+            ..Quad::default()
+        });
+        assert!(pf.record(&grad_nan_scene));
+        assert!(pf.matches(&grad_nan_scene));
+    }
+
+    #[test]
+    fn reused_effects_fast_paths_match_and_detect_clip_order_and_rebuilt_changes() {
+        use crate::{
+            BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
+            EffectShader, EffectStep, EffectTarget, EffectTexture,
+        };
+        let shader = EffectShader {
+            label: "reused_effects",
+            source: "",
+            half_source: None,
+        };
+        let area = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: size(ScaledPixels(64.), ScaledPixels(64.)),
+        };
+        let clip_a = ContentMask { bounds: area };
+        let clip_b = ContentMask {
+            bounds: Bounds {
+                origin: point(ScaledPixels(4.), ScaledPixels(4.)),
+                size: size(ScaledPixels(40.), ScaledPixels(40.)),
+            },
+        };
+        let glass = Rc::new(BackdropEffect {
+            bounds: area,
+            textures: Vec::new(),
+            steps: vec![EffectStep::Draw {
+                shader,
+                vertex: "v",
+                fragment: "glass",
+                bindings: vec![EffectBinding::Frame],
+                target: EffectTarget::Frame,
+                blend: EffectBlend::SourceOver,
+                vertices: 0..3,
+                area: None,
+            }],
+        });
+
+        // 1. All-reused effects hit the pointer fast path and detect clip / order changes.
+        let mut s1 = Scene::default();
+        s1.insert_primitive(PaintCustom::backdrop_effect(glass.clone(), clip_a));
+        s1.finish();
+
+        let mut s1_same = Scene::default();
+        s1_same.insert_primitive(PaintCustom::backdrop_effect(glass.clone(), clip_a));
+        s1_same.finish();
+
+        let mut s1_clip = Scene::default();
+        s1_clip.insert_primitive(PaintCustom::backdrop_effect(glass.clone(), clip_b));
+        s1_clip.finish();
+
+        let mut s1_order = Scene::default();
+        s1_order.insert_primitive(PaintCustom::backdrop_effect(glass.clone(), clip_a));
+        s1_order.finish();
+        s1_order.customs[0].order += 1;
+
+        let mut pf = PaintedFrame::default();
+        assert!(pf.record(&s1));
+        assert!(pf.matches(&s1_same));
+        assert!(!pf.matches(&s1_clip));
+        assert!(!pf.matches(&s1_order));
+
+        // 2. Mixed scene: reused non-kept effect + rebuilt 2-step kept writer + rebuilt reader.
+        let kept_tex = EffectTexture {
+            size: [64, 64],
+            format: EffectFormat::Rgba8Unorm,
+            mip_levels: 1,
+        };
+        let build_mixed = |clip: ContentMask<ScaledPixels>, x: f32| {
+            let img = Rc::new(EffectImage {
+                texture: kept_tex,
+                contents: EffectContents::Kept,
+            });
+            let group_area = Bounds {
+                origin: point(ScaledPixels(x), ScaledPixels(0.)),
+                size: size(ScaledPixels(64.), ScaledPixels(64.)),
+            };
+            let mut s = Scene::default();
+            s.insert_primitive(PaintCustom::backdrop_effect(glass.clone(), clip));
+            s.insert_primitive(PaintCustom::backdrop_effect(
+                Rc::new(BackdropEffect {
+                    bounds: group_area,
+                    textures: Vec::new(),
+                    steps: vec![
+                        EffectStep::Draw {
+                            shader,
+                            vertex: "v",
+                            fragment: "keep",
+                            bindings: vec![
+                                EffectBinding::FramePixel,
+                                EffectBinding::Image(img.clone()),
+                            ],
+                            target: EffectTarget::Kept,
+                            blend: EffectBlend::Replace,
+                            vertices: 0..3,
+                            area: None,
+                        },
+                        EffectStep::Draw {
+                            shader,
+                            vertex: "v",
+                            fragment: "clear",
+                            bindings: Vec::new(),
+                            target: EffectTarget::Frame,
+                            blend: EffectBlend::Replace,
+                            vertices: 0..3,
+                            area: None,
+                        },
+                    ],
+                }),
+                ContentMask { bounds: group_area },
+            ));
+            s.insert_primitive(PaintCustom::backdrop_effect(
+                Rc::new(BackdropEffect {
+                    bounds: group_area,
+                    textures: Vec::new(),
+                    steps: vec![EffectStep::Draw {
+                        shader,
+                        vertex: "v",
+                        fragment: "over",
+                        bindings: vec![EffectBinding::Image(img)],
+                        target: EffectTarget::Frame,
+                        blend: EffectBlend::SourceOver,
+                        vertices: 0..3,
+                        area: None,
+                    }],
+                }),
+                ContentMask { bounds: group_area },
+            ));
+            s.finish();
+            s
+        };
+
+        let mixed_a = build_mixed(clip_a, 0.);
+        let mixed_same = build_mixed(clip_a, 0.);
+        let mixed_glass_clip = build_mixed(clip_b, 0.);
+        let mixed_group_moved = build_mixed(clip_a, 8.);
+
+        assert!(pf.record(&mixed_a));
+        assert!(pf.matches(&mixed_same));
+        // Second call exercises cached `uses_kept` on the reused non-kept effect.
+        assert!(pf.matches(&mixed_same));
+        assert!(!pf.matches(&mixed_glass_clip));
+        assert!(!pf.matches(&mixed_group_moved));
+
+        // 3. Large effect list capacity shrinks after recording small frames.
+        let mut big = Scene::default();
+        for _ in 0..300 {
+            big.insert_primitive(PaintCustom::backdrop_effect(glass.clone(), clip_a));
+        }
+        big.finish();
+        assert!(pf.record(&big));
+        assert!(pf.effects.capacity() >= 300);
+        assert!(pf.record(&s1));
+        assert!(pf.record(&s1));
+        assert!(pf.effects.capacity() <= 256);
     }
 }

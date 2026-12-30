@@ -66,6 +66,15 @@ impl BackdropEffect {
             })
     }
 
+    /// Whether any step binds an [`EffectContents::Kept`] image.
+    pub(crate) fn uses_kept_images(&self) -> bool {
+        self.steps.iter().any(|step| {
+            step.bindings().iter().any(|binding| {
+                matches!(binding, EffectBinding::Image(image) if matches!(image.contents, EffectContents::Kept))
+            })
+        })
+    }
+
     /// Whether `self` and `other` touch the same [`EffectContents::Kept`] image with at least one write.
     pub fn shares_kept_image(&self, other: &Self) -> bool {
         let writes = |effect: &Self, target: &Rc<EffectImage>| {
@@ -523,7 +532,10 @@ struct KeptWriter {
     bounds: Bounds<ScaledPixels>,
     clip: Bounds<ScaledPixels>,
     writer_key: u64,
-    placed_addr: Option<(usize, EffectHasher)>,
+    /// `(custom_index, writer_step_index, prefix_hasher)` when this effect touches a single kept
+    /// image — as the kept write target of one step — letting `content_key` finish without
+    /// re-hashing the prefix before the kept binding.
+    prefix: Option<(usize, usize, EffectHasher)>,
 }
 
 enum KeptState {
@@ -531,33 +543,60 @@ enum KeptState {
     Uncanonicalizable,
 }
 
+struct KeptEntry {
+    state: KeptState,
+    id: Option<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct CanonicalKeptImages {
-    ids: FxHashMap<usize, u64>,
-    states: FxHashMap<usize, KeptState>,
-    order: Vec<usize>,
+    slot_by_ptr: FxHashMap<usize, u32>,
+    entries: Vec<KeptEntry>,
     seen_counts: FxHashMap<(EffectTexture, u64), u32>,
-    writer_content_keys: FxHashMap<usize, u64>,
+    writer_content_keys: Vec<Option<u64>>,
 }
 
 impl CanonicalKeptImages {
     pub(crate) fn populate(&mut self, scene: &Scene) {
-        self.ids.clear();
+        self.slot_by_ptr.clear();
+        self.entries.clear();
         self.writer_content_keys.clear();
         if scene.customs.is_empty() {
             return;
         }
-        self.states.clear();
-        self.order.clear();
-        self.seen_counts.clear();
+        self.writer_content_keys.resize(scene.customs.len(), None);
 
-        for placed in scene.customs.iter().filter_map(crate::PaintCustom::effect) {
+        for (custom_index, custom) in scene.customs.iter().enumerate() {
+            let Some(placed) = custom.effect() else {
+                continue;
+            };
             let bounds = placed.effect.bounds;
             let clip = placed.clip.bounds;
             let mut writer_key = None;
-            let single_step = placed.effect.steps.len() == 1;
+
+            // Check whether this effect touches exactly one kept image — as the kept write target
+            // of a single step — which lets us reuse the prefix hasher across both `writer_key`
+            // and `content_key` (including multi-step effects such as `keep_frag` + `clear_frag`).
+            let mut kept_binding_count = 0usize;
+            let mut kept_write_count = 0usize;
             for step in &placed.effect.steps {
-                let mut reads_kept = false;
+                if step.kept_image().is_some() {
+                    kept_write_count += 1;
+                }
+                for binding in step.bindings() {
+                    if let EffectBinding::Image(image) = binding
+                        && matches!(image.contents, EffectContents::Kept)
+                    {
+                        kept_binding_count += 1;
+                    }
+                }
+            }
+            if kept_binding_count == 0 {
+                continue;
+            }
+            let can_use_prefix = kept_write_count == 1 && kept_binding_count == 1;
+
+            for (step_index, step) in placed.effect.steps.iter().enumerate() {
                 for binding in step.resources() {
                     let EffectBinding::Image(image) = binding else {
                         continue;
@@ -565,22 +604,24 @@ impl CanonicalKeptImages {
                     if !matches!(image.contents, EffectContents::Kept) {
                         continue;
                     }
-                    reads_kept = true;
                     let ptr = Rc::as_ptr(image).addr();
-                    match self.states.get_mut(&ptr) {
-                        Some(state @ KeptState::Canonical(_)) => {
-                            let KeptState::Canonical(writer) = state else {
-                                unreachable!()
-                            };
-                            if !bounds_contains(writer.bounds, bounds)
-                                || !bounds_contains(writer.clip, clip)
+                    match self.slot_by_ptr.get(&ptr).copied() {
+                        Some(slot) => {
+                            let state = &mut self.entries[slot as usize].state;
+                            if let KeptState::Canonical(writer) = state
+                                && (!bounds_contains(writer.bounds, bounds)
+                                    || !bounds_contains(writer.clip, clip))
                             {
                                 *state = KeptState::Uncanonicalizable;
                             }
                         }
-                        Some(KeptState::Uncanonicalizable) => {}
                         None => {
-                            self.states.insert(ptr, KeptState::Uncanonicalizable);
+                            let slot = self.entries.len() as u32;
+                            self.entries.push(KeptEntry {
+                                state: KeptState::Uncanonicalizable,
+                                id: None,
+                            });
+                            self.slot_by_ptr.insert(ptr, slot);
                         }
                     }
                 }
@@ -600,16 +641,22 @@ impl CanonicalKeptImages {
                             ..
                         }
                     );
-                    match self.states.get_mut(&ptr) {
+                    match self.slot_by_ptr.get(&ptr).copied() {
                         None => {
-                            if full_replace {
-                                let (key, placed_addr) = if single_step && !reads_kept {
-                                    let prefix = placed.single_step_kept_writer_prefix_hasher(step);
+                            let state = if full_replace {
+                                let (key, prefix) = if can_use_prefix {
+                                    let prefix = placed.kept_writer_prefix_hasher(step_index, step);
                                     let mut writer_hasher = prefix.clone();
                                     (2u8, image.texture).hash(&mut writer_hasher);
+                                    for tail in &placed.effect.steps[step_index + 1..] {
+                                        tail.hash_content(
+                                            &mut writer_hasher,
+                                            KeptHashMode::IgnoreKeptPointer,
+                                        );
+                                    }
                                     (
                                         writer_hasher.finish(),
-                                        Some((std::ptr::from_ref(placed).addr(), prefix)),
+                                        Some((custom_index, step_index, prefix)),
                                     )
                                 } else {
                                     let key = *writer_key.get_or_insert_with(|| {
@@ -620,88 +667,131 @@ impl CanonicalKeptImages {
                                     });
                                     (key, None)
                                 };
-                                self.order.push(ptr);
-                                self.states.insert(
-                                    ptr,
-                                    KeptState::Canonical(KeptWriter {
-                                        texture: image.texture,
-                                        bounds,
-                                        clip,
-                                        writer_key: key,
-                                        placed_addr,
-                                    }),
-                                );
+                                KeptState::Canonical(KeptWriter {
+                                    texture: image.texture,
+                                    bounds,
+                                    clip,
+                                    writer_key: key,
+                                    prefix,
+                                })
                             } else {
-                                self.states.insert(ptr, KeptState::Uncanonicalizable);
-                            }
-                        }
-                        Some(state @ KeptState::Canonical(_)) => {
-                            let KeptState::Canonical(writer) = state else {
-                                unreachable!()
+                                KeptState::Uncanonicalizable
                             };
-                            if bounds != writer.bounds || clip != writer.clip {
+                            let slot = self.entries.len() as u32;
+                            self.entries.push(KeptEntry { state, id: None });
+                            self.slot_by_ptr.insert(ptr, slot);
+                        }
+                        Some(slot) => {
+                            let state = &mut self.entries[slot as usize].state;
+                            if let KeptState::Canonical(writer) = state
+                                && (bounds != writer.bounds || clip != writer.clip)
+                            {
                                 *state = KeptState::Uncanonicalizable;
                             }
                         }
-                        Some(KeptState::Uncanonicalizable) => {}
                     }
                 }
             }
         }
 
-        for &ptr in &self.order {
-            if let Some(KeptState::Canonical(writer)) = self.states.get(&ptr) {
-                let occurrence = self
-                    .seen_counts
-                    .entry((writer.texture, writer.writer_key))
-                    .or_insert(0);
+        if self.entries.is_empty() {
+            return;
+        }
+        const LINEAR_SEEN_LIMIT: usize = 8;
+        if self.entries.len() <= LINEAR_SEEN_LIMIT {
+            for index in 0..self.entries.len() {
+                let Some((texture, writer_key)) = (match &self.entries[index].state {
+                    KeptState::Canonical(writer) => Some((writer.texture, writer.writer_key)),
+                    KeptState::Uncanonicalizable => None,
+                }) else {
+                    continue;
+                };
+                let mut occurrence = 0u32;
+                for prior in &self.entries[..index] {
+                    if let KeptState::Canonical(other) = &prior.state
+                        && other.texture == texture
+                        && other.writer_key == writer_key
+                    {
+                        occurrence += 1;
+                    }
+                }
                 let mut hasher = EffectHasher::default();
-                (writer.texture, writer.writer_key, *occurrence).hash(&mut hasher);
-                *occurrence += 1;
+                (texture, writer_key, occurrence).hash(&mut hasher);
                 let id = hasher.finish();
-                self.ids.insert(ptr, id);
-                if let Some((addr, mut content_hasher)) = writer.placed_addr.clone() {
+                let entry = &mut self.entries[index];
+                entry.id = Some(id);
+                if let KeptState::Canonical(writer) = &mut entry.state
+                    && let Some((custom_index, step_index, mut content_hasher)) =
+                        writer.prefix.take()
+                {
                     (1u8, id).hash(&mut content_hasher);
-                    self.writer_content_keys
-                        .insert(addr, content_hasher.finish());
+                    if let Some(placed) = scene.customs[custom_index].effect() {
+                        for tail in &placed.effect.steps[step_index + 1..] {
+                            tail.hash_content(&mut content_hasher, KeptHashMode::IgnoreKeptPointer);
+                        }
+                        self.writer_content_keys[custom_index] = Some(content_hasher.finish());
+                    }
+                }
+            }
+        } else {
+            self.seen_counts.clear();
+            for entry in &mut self.entries {
+                if let KeptState::Canonical(writer) = &mut entry.state {
+                    let occurrence = self
+                        .seen_counts
+                        .entry((writer.texture, writer.writer_key))
+                        .or_insert(0);
+                    let mut hasher = EffectHasher::default();
+                    (writer.texture, writer.writer_key, *occurrence).hash(&mut hasher);
+                    *occurrence += 1;
+                    let id = hasher.finish();
+                    entry.id = Some(id);
+                    if let Some((custom_index, step_index, mut content_hasher)) =
+                        writer.prefix.take()
+                    {
+                        (1u8, id).hash(&mut content_hasher);
+                        if let Some(placed) = scene.customs[custom_index].effect() {
+                            for tail in &placed.effect.steps[step_index + 1..] {
+                                tail.hash_content(
+                                    &mut content_hasher,
+                                    KeptHashMode::IgnoreKeptPointer,
+                                );
+                            }
+                            self.writer_content_keys[custom_index] = Some(content_hasher.finish());
+                        }
+                    }
                 }
             }
         }
     }
 
-    pub(crate) fn content_key_for(&self, placed: &PlacedEffect) -> u64 {
-        if let Some(&cached) = self
-            .writer_content_keys
-            .get(&std::ptr::from_ref(placed).addr())
-        {
-            debug_assert_eq!(cached, placed.content_key_with(self));
-            return cached;
+    pub(crate) fn content_key_for_index(&self, custom_index: usize, placed: &PlacedEffect) -> u64 {
+        if let Some(Some(cached)) = self.writer_content_keys.get(custom_index) {
+            debug_assert_eq!(*cached, placed.content_key_with(self));
+            return *cached;
         }
         placed.content_key_with(self)
     }
 
     pub(crate) fn get(&self, image: &Rc<EffectImage>) -> Option<u64> {
-        if self.ids.is_empty() {
+        if self.slot_by_ptr.is_empty() {
             return None;
         }
-        self.ids.get(&Rc::as_ptr(image).addr()).copied()
+        let &slot = self.slot_by_ptr.get(&Rc::as_ptr(image).addr())?;
+        self.entries[slot as usize].id
     }
 
     pub(crate) fn clear_and_trim(&mut self) {
-        self.ids.clear();
-        self.states.clear();
-        self.order.clear();
+        self.slot_by_ptr.clear();
+        self.entries.clear();
         self.seen_counts.clear();
         self.writer_content_keys.clear();
         const MAX_RETAINED_ENTRIES: usize = 256;
-        if self.ids.capacity() > MAX_RETAINED_ENTRIES {
-            self.ids.shrink_to(MAX_RETAINED_ENTRIES);
+        if self.slot_by_ptr.capacity() > MAX_RETAINED_ENTRIES {
+            self.slot_by_ptr.shrink_to(MAX_RETAINED_ENTRIES);
         }
-        if self.states.capacity() > MAX_RETAINED_ENTRIES {
-            self.states.shrink_to(MAX_RETAINED_ENTRIES);
-        }
-        if self.order.capacity() > MAX_RETAINED_ENTRIES {
-            self.order.shrink_to(MAX_RETAINED_ENTRIES);
+        if self.entries.capacity() > MAX_RETAINED_ENTRIES {
+            self.entries.shrink_to(MAX_RETAINED_ENTRIES);
         }
         if self.seen_counts.capacity() > MAX_RETAINED_ENTRIES {
             self.seen_counts.shrink_to(MAX_RETAINED_ENTRIES);
@@ -727,16 +817,19 @@ impl PlacedEffect {
         self.steps_key_with(count, KeptHashMode::Canonical(kept))
     }
 
-    fn single_step_kept_writer_prefix_hasher(&self, step: &EffectStep) -> EffectHasher {
+    fn kept_writer_prefix_hasher(&self, step_index: usize, step: &EffectStep) -> EffectHasher {
         let Self { effect, clip } = self;
         let BackdropEffect {
             bounds,
             textures,
-            steps: _,
+            steps,
         } = &**effect;
         let mut hasher = EffectHasher::default();
-        (bounds, textures, 1usize).hash(&mut hasher);
+        (bounds, textures, steps.len()).hash(&mut hasher);
         clip.hash(&mut hasher);
+        for prior in &steps[..step_index] {
+            prior.hash_content(&mut hasher, KeptHashMode::IgnoreKeptPointer);
+        }
         step.hash_content_prefix_before_kept_binding(&mut hasher);
         hasher
     }
@@ -1791,8 +1884,100 @@ mod tests {
         assert!(kept.get(&img_reader_writer).is_some());
         assert!(kept.get(&img_multi_step).is_some());
         assert!(kept.get(&img_uncanonical).is_none());
-        for placed in scene.customs.iter().filter_map(crate::PaintCustom::effect) {
-            assert_eq!(kept.content_key_for(placed), placed.content_key_with(&kept));
+        for (index, custom) in scene.customs.iter().enumerate() {
+            if let Some(placed) = custom.effect() {
+                assert_eq!(
+                    kept.content_key_for_index(index, placed),
+                    placed.content_key_with(&kept)
+                );
+            }
         }
+    }
+
+    #[test]
+    fn canonical_kept_multi_step_prefix_and_large_duplicate_set_match_full_hash() {
+        let shader = EffectShader {
+            label: "kept_multi_step",
+            source: "",
+            half_source: None,
+        };
+        let tex = EffectTexture {
+            size: [32, 32],
+            format: EffectFormat::Rgba8Unorm,
+            mip_levels: 1,
+        };
+        let rect = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: crate::point(ScaledPixels(x), ScaledPixels(y)),
+            size: crate::size(ScaledPixels(w), ScaledPixels(h)),
+        };
+
+        let mut scene = Scene::default();
+        let mut images = Vec::new();
+        // 12 identical 2-step writers cross `LINEAR_SEEN_LIMIT` (8) into the `seen_counts` map
+        // path and exercise the multi-step `[keep -> Kept, clear -> Frame]` prefix hasher.
+        for _ in 0..12 {
+            let img = Rc::new(EffectImage {
+                texture: tex,
+                contents: EffectContents::Kept,
+            });
+            scene.insert_primitive(crate::PaintCustom::backdrop_effect(
+                Rc::new(BackdropEffect {
+                    bounds: rect(0., 0., 32., 32.),
+                    textures: Vec::new(),
+                    steps: vec![
+                        EffectStep::Draw {
+                            shader,
+                            vertex: "vs",
+                            fragment: "keep",
+                            bindings: vec![
+                                EffectBinding::FramePixel,
+                                EffectBinding::Image(img.clone()),
+                            ],
+                            target: EffectTarget::Kept,
+                            blend: EffectBlend::Replace,
+                            vertices: 0..4,
+                            area: None,
+                        },
+                        EffectStep::Draw {
+                            shader,
+                            vertex: "vs",
+                            fragment: "clear",
+                            bindings: Vec::new(),
+                            target: EffectTarget::Frame,
+                            blend: EffectBlend::Replace,
+                            vertices: 0..4,
+                            area: None,
+                        },
+                    ],
+                }),
+                ContentMask {
+                    bounds: rect(0., 0., 32., 32.),
+                },
+            ));
+            images.push(img);
+        }
+        scene.finish();
+
+        let mut kept = CanonicalKeptImages::default();
+        kept.populate(&scene);
+        let mut ids = Vec::with_capacity(images.len());
+        for (index, img) in images.iter().enumerate() {
+            let id = kept.get(img).expect("canonical kept image id");
+            assert!(
+                !ids.contains(&id),
+                "duplicate occurrence must get distinct id"
+            );
+            ids.push(id);
+            assert!(
+                kept.writer_content_keys[index].is_some(),
+                "2-step kept writer should populate cached content key"
+            );
+            let placed = scene.customs[index].effect().unwrap();
+            assert_eq!(
+                kept.content_key_for_index(index, placed),
+                placed.content_key_with(&kept)
+            );
+        }
+        kept.clear_and_trim();
     }
 }

@@ -1,0 +1,1 @@
+gpui: Speed up unchanged-frame detection in `PaintedFrame::matches` with branchless primitive comparison, pointer-equal `PathTiles` and reused-effect fast paths, and unified `CanonicalKeptImages` hashing.
