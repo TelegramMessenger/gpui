@@ -85,6 +85,12 @@ impl DamageRegion {
         }
     }
 
+    #[inline(always)]
+    fn intersects(self, other: Self) -> bool {
+        self.left.max(other.left) < self.right.min(other.right)
+            && self.top.max(other.top) < self.bottom.min(other.bottom)
+    }
+
     /// The pixels in both regions, which is an empty region if there are none.
     pub fn intersect(self, other: Self) -> Self {
         Self {
@@ -175,6 +181,32 @@ impl Damage {
     /// Grows the damage to what [`cover_effects`] adds. Its sparse regions don't overlap, and the bounds alone are
     /// left if `sparse` is false or drawing the regions saves too little.
     pub fn over_effects(&self, scene: &Scene, size: [u32; 2], sparse: bool) -> Self {
+        if self.bounds.is_empty() {
+            return Self::default();
+        }
+        let whole_target = DamageRegion {
+            left: 0,
+            top: 0,
+            right: i32::try_from(size[0]).unwrap_or(i32::MAX),
+            bottom: i32::try_from(size[1]).unwrap_or(i32::MAX),
+        };
+        if !sparse || self.count <= 1 {
+            if self.bounds.left <= whole_target.left
+                && self.bounds.top <= whole_target.top
+                && self.bounds.right >= whole_target.right
+                && self.bounds.bottom >= whole_target.bottom
+            {
+                return Self {
+                    bounds: self.bounds,
+                    ..Self::default()
+                };
+            }
+            let whole = cover_reads(scene, [self.bounds], size, &self.filtered);
+            return Self {
+                bounds: whole.first().copied().unwrap_or_default(),
+                ..Self::default()
+            };
+        }
         let mut covered = Self::default();
         let regions = self.regions_over_effects(scene, size);
         for (slot, region) in covered.regions.iter_mut().zip(&regions) {
@@ -182,10 +214,14 @@ impl Damage {
             covered.bounds = covered.bounds.union(*region);
         }
         covered.count = regions.len();
-        if !sparse || covered.sparse_regions().is_none() {
-            let whole = cover_reads(scene, [self.bounds], size, &self.filtered);
-            covered.count = 0;
-            covered.bounds = whole.first().copied().unwrap_or_default();
+        if covered.sparse_regions().is_none() {
+            if covered.count == 1 && covered.bounds.intersect(self.bounds) == self.bounds {
+                covered.count = 0;
+            } else {
+                let whole = cover_reads(scene, [self.bounds], size, &self.filtered);
+                covered.count = 0;
+                covered.bounds = whole.first().copied().unwrap_or_default();
+            }
         }
         covered
     }
@@ -520,7 +556,7 @@ struct Painted {
 struct DamageScratch {
     next_painted: Vec<Painted>,
     kept_images: CanonicalKeptImages,
-    table_slots: Vec<u32>,
+    table_slots: Vec<u64>,
     next_chain: Vec<u32>,
     pairs: Vec<(usize, usize)>,
     tails: Vec<usize>,
@@ -579,7 +615,7 @@ impl DamageScratch {
     #[cfg(test)]
     fn allocated_bytes(&self) -> usize {
         self.next_painted.capacity() * size_of::<Painted>()
-            + self.table_slots.capacity() * size_of::<u32>()
+            + self.table_slots.capacity() * size_of::<u64>()
             + self.next_chain.capacity() * size_of::<u32>()
             + self.pairs.capacity() * size_of::<(usize, usize)>()
             + self.tails.capacity() * size_of::<usize>()
@@ -675,6 +711,7 @@ impl FrameDamage {
         } else {
             Vec::new()
         };
+        self.finish_batches();
         self.scratch.kept_images.clear_and_trim();
         damage.filtered = pool.plan(filters, reset);
         if buffer_count > 1
@@ -687,12 +724,23 @@ impl FrameDamage {
         damage
     }
 
+    fn finish_batches(&mut self) {
+        if !self.batches.is_empty() {
+            let batches_used = self.batches.len();
+            self.batches.clear();
+            shrink_vec(&mut self.batches, &mut self.batches_retention, batches_used);
+        }
+    }
+
     fn plan_filters(&self, scene: &Scene, target: FrameTarget) -> Vec<(usize, u64, usize)> {
         let mut nodes = SmallVec::<[FilterNode<'_>; 32]>::new();
         let mut start = 0usize;
-        for batch in scene.batches() {
+        for batch in &self.batches {
             if let PrimitiveBatch::Customs(range) = batch {
-                for placed in scene.customs[range].iter().filter_map(PaintCustom::effect) {
+                for placed in scene.customs[range.clone()]
+                    .iter()
+                    .filter_map(PaintCustom::effect)
+                {
                     let area = DamageRegion::from(
                         effect_scissor(placed.effect.bounds, None, target.width, target.height)
                             .unwrap_or_default(),
@@ -708,7 +756,7 @@ impl FrameDamage {
                     start += 1;
                 }
             } else {
-                start += batch_len(&batch);
+                start += batch_len(batch);
             }
         }
 
@@ -720,7 +768,7 @@ impl FrameDamage {
             let effect = &nodes[i].placed.effect;
             if nodes[i + 1..].iter().any(|later| {
                 later.needed
-                    && (!area.intersect(later.area).is_empty()
+                    && (area.intersects(later.area)
                         || later.placed.effect.shares_kept_image(effect))
             }) {
                 nodes[i].needed = true;
@@ -731,27 +779,40 @@ impl FrameDamage {
             return Vec::new();
         }
 
+        let areas: SmallVec<[DamageRegion; 16]> = nodes.iter().map(|node| node.area).collect();
         let mut union_area = DamageRegion::default();
-        for node in &nodes {
-            union_area = union_area.union(node.area);
+        for &area in &areas {
+            union_area = union_area.union(area);
         }
         let limit = nodes.last().map_or(0, |node| node.painted_index);
         let mut hashers: SmallVec<[FxHasher; 16]> =
             smallvec::smallvec![FxHasher::default(); nodes.len()];
         let mut first_active = 0usize;
         for (idx, item) in self.painted[..limit].iter().enumerate() {
+            let mut advanced = false;
             while first_active < nodes.len() && nodes[first_active].painted_index <= idx {
                 first_active += 1;
+                advanced = true;
             }
-            if item.region.intersect(union_area).is_empty() {
+            if advanced {
+                union_area = DamageRegion::default();
+                for &area in &areas[first_active..] {
+                    union_area = union_area.union(area);
+                }
+            }
+            if !item.region.intersects(union_area) {
                 continue;
             }
-            for (node, hasher) in nodes[first_active..]
-                .iter()
-                .zip(&mut hashers[first_active..])
-            {
-                if !node.area.intersect(item.region).is_empty() {
-                    hasher.write_u64(item.key);
+            if first_active + 1 == areas.len() {
+                hashers[first_active].write_u64(item.key);
+            } else {
+                for (&area, hasher) in areas[first_active..]
+                    .iter()
+                    .zip(&mut hashers[first_active..])
+                {
+                    if area.intersects(item.region) {
+                        hasher.write_u64(item.key);
+                    }
                 }
             }
         }
@@ -759,12 +820,10 @@ impl FrameDamage {
         let mut below_hashes: SmallVec<[u64; 16]> = smallvec::smallvec![0; nodes.len()];
         let mut filters = Vec::new();
         for k in 0..nodes.len() {
-            let area = nodes[k].area;
+            let area = areas[k];
             let effect = &nodes[k].placed.effect;
             for j in 0..k {
-                if !area.intersect(nodes[j].area).is_empty()
-                    || effect.shares_kept_image(&nodes[j].placed.effect)
-                {
+                if area.intersects(areas[j]) || effect.shares_kept_image(&nodes[j].placed.effect) {
                     hashers[k].write_u64(below_hashes[j]);
                 }
             }
@@ -811,6 +870,7 @@ impl FrameDamage {
         buffer_count: usize,
     ) -> Damage {
         let damage = self.advance_frame(scene, atlas, target, buffer_count);
+        self.finish_batches();
         self.scratch.kept_images.clear_and_trim();
         damage
     }
@@ -890,9 +950,6 @@ impl FrameDamage {
         }
         std::mem::swap(&mut self.painted, &mut self.scratch.next_painted);
         if !has_outside_content {
-            let batches_used = self.batches.len();
-            self.batches.clear();
-            shrink_vec(&mut self.batches, &mut self.batches_retention, batches_used);
             let painted_len = self.painted.len();
             shrink_vec(&mut self.painted, &mut self.painted_retention, painted_len);
             self.scratch.finish_frame(painted_len);
@@ -947,12 +1004,58 @@ fn painted_in_order(
                 painted.extend(underlines.map(|underline| unmeasured(underline_key(underline))));
             }
             PrimitiveBatch::MonochromeSprites { range, .. } => {
-                let sprites = scene.monochrome_sprites[range.clone()].iter();
-                painted.extend(sprites.map(|sprite| unmeasured(monochrome_sprite_key(sprite))));
+                let mut cached: Option<([u32; 4], [u32; 4], u32, PrimitiveKey)> = None;
+                for sprite in &scene.monochrome_sprites[range.clone()] {
+                    let sprite_key = if sprite.transformation.is_unit() {
+                        let mask_bits = bounds_bits(&sprite.content_mask.bounds);
+                        let color_bits = color_bits(&sprite.color);
+                        let animation = sprite.animation.0;
+                        let prefix = match cached {
+                            Some((m, c, a, prefix))
+                                if m == mask_bits && c == color_bits && a == animation =>
+                            {
+                                prefix
+                            }
+                            _ => {
+                                let prefix = monochrome_sprite_prefix(sprite);
+                                cached = Some((mask_bits, color_bits, animation, prefix));
+                                prefix
+                            }
+                        };
+                        prefix.tile(&sprite.tile).bounds(&sprite.bounds).finish()
+                    } else {
+                        monochrome_sprite_key(sprite)
+                    };
+                    debug_assert_eq!(sprite_key, monochrome_sprite_key(sprite));
+                    painted.push(unmeasured(sprite_key));
+                }
             }
             PrimitiveBatch::SubpixelSprites { range, .. } => {
-                let sprites = scene.subpixel_sprites[range.clone()].iter();
-                painted.extend(sprites.map(|sprite| unmeasured(subpixel_sprite_key(sprite))));
+                let mut cached: Option<([u32; 4], [u32; 4], u32, PrimitiveKey)> = None;
+                for sprite in &scene.subpixel_sprites[range.clone()] {
+                    let sprite_key = if sprite.transformation.is_unit() {
+                        let mask_bits = bounds_bits(&sprite.content_mask.bounds);
+                        let color_bits = color_bits(&sprite.color);
+                        let pad = sprite.pad;
+                        let prefix = match cached {
+                            Some((m, c, p, prefix))
+                                if m == mask_bits && c == color_bits && p == pad =>
+                            {
+                                prefix
+                            }
+                            _ => {
+                                let prefix = subpixel_sprite_prefix(sprite);
+                                cached = Some((mask_bits, color_bits, pad, prefix));
+                                prefix
+                            }
+                        };
+                        prefix.tile(&sprite.tile).bounds(&sprite.bounds).finish()
+                    } else {
+                        subpixel_sprite_key(sprite)
+                    };
+                    debug_assert_eq!(sprite_key, subpixel_sprite_key(sprite));
+                    painted.push(unmeasured(sprite_key));
+                }
             }
             PrimitiveBatch::PolychromeSprites { range, .. } => {
                 let sprites = scene.polychrome_sprites[range.clone()].iter();
@@ -961,7 +1064,7 @@ fn painted_in_order(
             PrimitiveBatch::Customs(range) => {
                 for custom in &scene.customs[range.clone()] {
                     if let Some(placed) = custom.effect() {
-                        let content_key = placed.content_key_with(kept);
+                        let content_key = kept.content_key_for(placed);
                         recorded_effects.push(RecordedEffect {
                             data: Rc::downgrade(&custom.data),
                             content_key,
@@ -1181,41 +1284,69 @@ fn quad_key(quad: &Quad) -> u64 {
         .finish()
 }
 
-fn monochrome_sprite_key(sprite: &MonochromeSprite) -> u64 {
+#[inline(always)]
+fn bounds_bits(bounds: &Bounds<ScaledPixels>) -> [u32; 4] {
+    [
+        bounds.origin.x.0.to_bits(),
+        bounds.origin.y.0.to_bits(),
+        bounds.size.width.0.to_bits(),
+        bounds.size.height.0.to_bits(),
+    ]
+}
+
+#[inline(always)]
+fn color_bits(color: &Hsla) -> [u32; 4] {
+    [
+        color.h.to_bits(),
+        color.s.to_bits(),
+        color.l.to_bits(),
+        color.a.to_bits(),
+    ]
+}
+
+fn monochrome_sprite_prefix(sprite: &MonochromeSprite) -> PrimitiveKey {
     let MonochromeSprite {
         order: _,
         animation,
-        tile,
-        bounds,
+        tile: _,
+        bounds: _,
         content_mask,
         color,
         transformation,
     } = sprite;
     PrimitiveKey::new(4)
-        .tile(tile)
-        .bounds(bounds)
         .bounds(&content_mask.bounds)
         .color(color)
         .transformation(transformation, animation.0)
+}
+
+fn monochrome_sprite_key(sprite: &MonochromeSprite) -> u64 {
+    monochrome_sprite_prefix(sprite)
+        .tile(&sprite.tile)
+        .bounds(&sprite.bounds)
         .finish()
 }
 
-fn subpixel_sprite_key(sprite: &SubpixelSprite) -> u64 {
+fn subpixel_sprite_prefix(sprite: &SubpixelSprite) -> PrimitiveKey {
     let SubpixelSprite {
         order: _,
         pad,
-        tile,
-        bounds,
+        tile: _,
+        bounds: _,
         content_mask,
         color,
         transformation,
     } = sprite;
     PrimitiveKey::new(5)
-        .tile(tile)
-        .bounds(bounds)
         .bounds(&content_mask.bounds)
         .color(color)
         .transformation(transformation, *pad)
+}
+
+fn subpixel_sprite_key(sprite: &SubpixelSprite) -> u64 {
+    subpixel_sprite_prefix(sprite)
+        .tile(&sprite.tile)
+        .bounds(&sprite.bounds)
         .finish()
 }
 
@@ -1314,6 +1445,9 @@ impl PrimitiveKey {
 
     #[inline(always)]
     pub fn transformation(self, transformation: &TransformationMatrix, extra: u32) -> Self {
+        if transformation.is_unit() {
+            return self.fields([0, 0, extra, 1]);
+        }
         let TransformationMatrix {
             rotation_scale: [[xx, xy], [yx, yy]],
             translation: [x, y],
@@ -1482,6 +1616,9 @@ fn few_edits(before: &[Painted], after: &mut [Painted]) -> Option<(Edits, Edits)
     let mut budget = removed
         .inline_size()
         .min(before.len().min(after.len()) / 16);
+    if before.len().abs_diff(after.len()) > budget {
+        return None;
+    }
     let (mut old, mut new) = (0, 0);
     while old < before.len() || new < after.len() {
         if let (Some(last), Some(item)) = (before.get(old), after.get_mut(new))
@@ -1542,7 +1679,7 @@ fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
 fn matches_into(
     before: &[Painted],
     after: &[Painted],
-    table_slots: &mut Vec<u32>,
+    table_slots: &mut Vec<u64>,
     next: &mut Vec<u32>,
     pairs: &mut Vec<(usize, usize)>,
 ) {
@@ -1552,7 +1689,10 @@ fn matches_into(
     next.clear();
     for (index, item) in before.iter().enumerate().rev() {
         let slot = first.slot(item.key);
-        let later = std::mem::replace(&mut first.slots[slot], index as u32);
+        let later = std::mem::replace(
+            &mut first.slots[slot],
+            KeyTable::pack(item.key, index as u32),
+        ) as u32;
         if later != KeyTable::FREE {
             // Ссылки нужны только для повторов. Все следующие индексы меньше.
             if next.is_empty() {
@@ -1566,13 +1706,15 @@ fn matches_into(
     pairs.reserve(before.len().min(after.len()));
     for (new_index, item) in after.iter().enumerate() {
         let slot = first.slot(item.key);
-        let old_index = first.slots[slot];
+        let packed = first.slots[slot];
+        let old_index = packed as u32;
         if old_index & KeyTable::PAIRED == 0 {
             pairs.push((old_index as usize, new_index));
-            first.slots[slot] = match next.get(old_index as usize) {
+            let next_entry = match next.get(old_index as usize) {
                 Some(&later) if later != KeyTable::FREE => later,
                 _ => old_index | KeyTable::PAIRED,
             };
+            first.slots[slot] = (packed & KeyTable::TAG_MASK) | u64::from(next_entry);
         }
     }
 }
@@ -1583,32 +1725,49 @@ fn matches_into(
 /// slot is tried. At least half of the slots stay free.
 struct KeyTable<'a> {
     items: &'a [Painted],
-    /// Indices of `items`.
-    slots: &'a mut Vec<u32>,
+    /// High 32 bits store the upper half of the item's key as a fingerprint; low 32 bits store the
+    /// index in `items` (with `PAIRED` set once exhausted) or `FREE`.
+    slots: &'a mut Vec<u64>,
 }
 
 impl<'a> KeyTable<'a> {
     /// Set in the slot of a key whose primitives all have a pair.
     const PAIRED: u32 = 1 << 31;
     const FREE: u32 = u32::MAX;
+    const FREE_SLOT: u64 = Self::FREE as u64;
+    const TAG_MASK: u64 = !0xffff_ffff;
 
-    fn new(items: &'a [Painted], slots: &'a mut Vec<u32>) -> Self {
+    #[inline(always)]
+    const fn pack(key: u64, entry: u32) -> u64 {
+        (key & Self::TAG_MASK) | entry as u64
+    }
+
+    fn new(items: &'a [Painted], slots: &'a mut Vec<u64>) -> Self {
         let needed = (items.len() * 2).next_power_of_two();
         slots.clear();
-        slots.resize(needed, Self::FREE);
+        slots.resize(needed, Self::FREE_SLOT);
         Self { items, slots }
     }
 
     /// The slot with `key`, or the free one where it belongs.
+    #[inline]
     fn slot(&self, key: u64) -> usize {
         let mask = self.slots.len() - 1;
+        let tag = key & Self::TAG_MASK;
         let mut slot = key as usize & mask;
-        while let Some(item) = self.items.get((self.slots[slot] & !Self::PAIRED) as usize)
-            && item.key != key
-        {
+        loop {
+            let packed = self.slots[slot];
+            let entry = packed as u32;
+            if entry == Self::FREE {
+                return slot;
+            }
+            if (packed & Self::TAG_MASK) == tag
+                && self.items[(entry & !Self::PAIRED) as usize].key == key
+            {
+                return slot;
+            }
             slot = (slot + 1) & mask;
         }
-        slot
     }
 }
 
@@ -3725,6 +3884,148 @@ mod tests {
                 wavy: true.into(),
                 ..underline
             })
+        );
+    }
+
+    #[test]
+    fn damage_region_intersects_rejects_empty_and_touching_regions() {
+        let outer = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 20,
+            bottom: 20,
+        };
+        let empty_inside = DamageRegion {
+            left: 10,
+            top: 10,
+            right: 10,
+            bottom: 10,
+        };
+        let inverted_inside = DamageRegion {
+            left: 12,
+            top: 4,
+            right: 8,
+            bottom: 16,
+        };
+        let touching = DamageRegion {
+            left: 20,
+            top: 0,
+            right: 30,
+            bottom: 20,
+        };
+        let overlapping = DamageRegion {
+            left: 19,
+            top: 19,
+            right: 30,
+            bottom: 30,
+        };
+        assert!(!empty_inside.intersects(outer));
+        assert!(!outer.intersects(empty_inside));
+        assert!(!inverted_inside.intersects(outer));
+        assert!(!touching.intersects(outer));
+        assert!(overlapping.intersects(outer));
+        assert!(outer.intersects(overlapping));
+    }
+
+    #[test]
+    fn over_effects_fast_paths_match_cover_reads() {
+        let rect = |x: f32, y: f32, w: f32, h: f32| {
+            Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                crate::size(ScaledPixels(w), ScaledPixels(h)),
+            )
+        };
+        let size = [200, 200];
+        let mut scene = Scene::default();
+        let bridge = test_effects::channel_rotation([0., 0., 120., 120.], size);
+        scene.insert_primitive(PaintCustom::backdrop_effect(
+            std::rc::Rc::new(bridge),
+            ContentMask {
+                bounds: rect(0., 0., 120., 120.),
+            },
+        ));
+        let gap_expander = test_effects::channel_rotation([40., 40., 140., 140.], size);
+        scene.insert_primitive(PaintCustom::backdrop_effect(
+            std::rc::Rc::new(gap_expander),
+            ContentMask {
+                bounds: rect(40., 40., 140., 140.),
+            },
+        ));
+        scene.finish();
+
+        // Empty damage returns empty.
+        assert!(
+            Damage::default()
+                .over_effects(&scene, size, true)
+                .bounds
+                .is_empty()
+        );
+
+        // Full-target damage stays unchanged without scanning effects.
+        let mut full = Damage::default();
+        full.add(DamageRegion {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 200,
+        });
+        assert_eq!(full.over_effects(&scene, size, false).bounds, full.bounds);
+        assert_eq!(full.over_effects(&scene, size, true).bounds, full.bounds);
+
+        // Single region expands through chained backdrop effects.
+        let mut single = Damage::default();
+        single.add(DamageRegion {
+            left: 5,
+            top: 5,
+            right: 15,
+            bottom: 15,
+        });
+        let single_sparse = single.over_effects(&scene, size, true);
+        let single_dense = single.over_effects(&scene, size, false);
+        let expected = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 180,
+            bottom: 180,
+        };
+        assert_eq!(single_sparse.bounds, expected);
+        assert_eq!(single_dense.bounds, expected);
+        assert!(single_sparse.sparse_regions().is_none());
+
+        // Dense multi-region damage with an effect only in the gap expands bounds via cover_reads.
+        let mut gap_scene = Scene::default();
+        let gap_only = test_effects::channel_rotation([50., 50., 130., 130.], size);
+        gap_scene.insert_primitive(PaintCustom::backdrop_effect(
+            std::rc::Rc::new(gap_only),
+            ContentMask {
+                bounds: rect(50., 50., 130., 130.),
+            },
+        ));
+        gap_scene.finish();
+
+        let mut two_dense = Damage::default();
+        two_dense.add(DamageRegion {
+            left: 0,
+            top: 0,
+            right: 45,
+            bottom: 90,
+        });
+        two_dense.add(DamageRegion {
+            left: 55,
+            top: 0,
+            right: 100,
+            bottom: 45,
+        });
+        let covered = two_dense.over_effects(&gap_scene, size, true);
+        assert!(covered.sparse_regions().is_none());
+        assert_eq!(
+            covered.bounds,
+            DamageRegion {
+                left: 0,
+                top: 0,
+                right: 180,
+                bottom: 180,
+            }
         );
     }
 }

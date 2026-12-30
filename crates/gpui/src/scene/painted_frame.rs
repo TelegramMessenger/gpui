@@ -170,7 +170,7 @@ fn effects<'a>(
     scene
         .customs
         .iter()
-        .filter_map(|custom| Some((custom.order, custom.effect()?.content_key_with(kept))))
+        .filter_map(|custom| Some((custom.order, kept.content_key_for(custom.effect()?))))
 }
 
 fn record_slice<T: Clone>(previous: &mut Vec<T>, current: &[T]) {
