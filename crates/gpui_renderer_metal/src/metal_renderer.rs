@@ -1701,6 +1701,9 @@ impl MetalRenderer {
                             self.end_backdrops();
                         }
                     }
+                    if !has_quads {
+                        pass_state.set_depth(&command_encoder, viewport_size, 0.0, 1.0);
+                    }
                     if let Some(scissor) = scissor {
                         command_encoder.setScissorRect(scissor);
                     }
@@ -2801,14 +2804,13 @@ fn write_instances(
         (None, None, None)
     } else {
         paths.prepare(&scene.paths, damage.as_slice());
-        let bindings = (
+        (
             writer.write(device, &paths.tiles)?,
             writer.write(device, &paths.curves)?,
             writer.write(device, &paths.paints)?,
-        );
-        paths.finish_frame();
-        bindings
+        )
     };
+    paths.finish_frame();
     let bindings = InstanceBindings {
         quads: writer.write(device, slices.quads)?,
         path_tiles,
@@ -6620,6 +6622,130 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         assert_eq!(pixel(8, 8), [0, 0, 255, 255]);
         assert_eq!(pixel(28, 8), [0, 255, 0, 255]);
         assert_eq!(pixel(48, 8), [255, 0, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_pass_without_quads_restores_viewport_for_following_sprite() -> Result<()> {
+        const SOLID_SHADER: &str = "#include <metal_stdlib>
+            using namespace metal;
+            struct Out { float4 position [[position]]; };
+            vertex Out vs_main(uint id [[vertex_id]]) {
+                float2 c = float2((id << 1) & 2, id & 2);
+                return {float4(c * 2.0 - 1.0, 0.0, 1.0)};
+            }
+            fragment float4 fs_main(Out in [[stage_in]], constant float4 &u [[buffer(4)]]) {
+                return u;
+            }";
+
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let atlas = renderer.sprite_atlas().clone();
+        let tile_dims = size(DevicePixels(16), DevicePixels(16));
+        let tile = atlas
+            .get_or_insert_with(
+                gpui::AtlasKey::Svg(gpui::RenderSvgParams {
+                    path: "custom-pass-viewport-restore".into(),
+                    size: tile_dims,
+                }),
+                &mut || {
+                    Ok(Some((
+                        tile_dims,
+                        std::borrow::Cow::Owned(vec![255u8; 16 * 16]),
+                    )))
+                },
+            )?
+            .expect("monochrome sprite tile");
+
+        let viewport = size(DevicePixels(64), DevicePixels(32));
+        let full_mask = ContentMask {
+            bounds: Bounds::new(Point::default(), size(ScaledPixels(64.), ScaledPixels(32.))),
+        };
+        let mut scene = Scene::default();
+        let red = [1.0f32, 0.0, 0.0, 1.0];
+        renderer.paint_custom(
+            &mut scene,
+            gpui::CustomPass {
+                source: SOLID_SHADER,
+                vertex: "vs_main",
+                fragment: "fs_main",
+                bounds: Bounds::new(
+                    gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(16.), ScaledPixels(16.)),
+                ),
+                content_mask: full_mask,
+                uniforms: &red,
+                vertices: &[],
+                vertex_count: 3,
+            },
+            None,
+        )?;
+        scene.insert_primitive(gpui::MonochromeSprite {
+            order: 1,
+            animation: gpui::SpriteAnimationId::NONE,
+            tile,
+            bounds: Bounds::new(
+                gpui::point(ScaledPixels(32.), ScaledPixels(0.)),
+                size(ScaledPixels(16.), ScaledPixels(16.)),
+            ),
+            content_mask: full_mask,
+            color: gpui::green(),
+            transformation: gpui::TransformationMatrix::default(),
+        });
+        scene.finish();
+        assert!(scene.quads.is_empty());
+
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        let pixel = |x: usize, y: usize| image.pixels()[y * 64 + x];
+        assert_eq!(pixel(8, 8), [0, 0, 255, 255]);
+        assert_eq!(pixel(40, 8), [0, 128, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn path_scratch_shrinks_after_empty_frames_following_paths() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let viewport = size(DevicePixels(64), DevicePixels(64));
+        let mask = ContentMask {
+            bounds: Bounds::new(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                size(gpui::px(64.), gpui::px(64.)),
+            ),
+        };
+        let mut scene = Scene::default();
+        for i in 0..1024 {
+            let x = ((i % 32) * 2) as f32;
+            let y = ((i / 32) * 2) as f32;
+            let mut builder = gpui::PathBuilder::fill();
+            builder.move_to(gpui::point(gpui::px(x), gpui::px(y)));
+            builder.line_to(gpui::point(gpui::px(x + 2.0), gpui::px(y)));
+            builder.line_to(gpui::point(gpui::px(x + 1.0), gpui::px(y + 2.0)));
+            builder.close();
+            scene.insert_primitive(gpui::PaintedPath::new(
+                builder.build()?,
+                1.0,
+                mask,
+                gpui::blue().into(),
+            ));
+        }
+        scene.finish();
+
+        renderer.render_scene_to_image(&scene, viewport)?;
+        let peak_bytes = renderer.path_scratch.allocated_bytes();
+        assert!(
+            peak_bytes > 0,
+            "expected path_scratch allocation for 1024 triangles"
+        );
+
+        let empty = Scene::default();
+        for _ in 0..64 {
+            renderer.render_scene_to_image(&empty, viewport)?;
+        }
+        assert!(
+            renderer.path_scratch.allocated_bytes() < peak_bytes,
+            "expected path_scratch to shrink after 64 path-free frames (peak={peak_bytes}, current={})",
+            renderer.path_scratch.allocated_bytes()
+        );
+        assert_eq!(renderer.path_scratch.allocated_bytes(), 0);
         Ok(())
     }
 }
