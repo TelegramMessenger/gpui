@@ -1291,6 +1291,8 @@ impl StrokeKeySink {
             || oy.abs() > STROKE_CACHE_MAX_COORD
             || rx.abs() > STROKE_CACHE_MAX_COORD
             || ry.abs() > STROKE_CACHE_MAX_COORD
+            || rx + ox != x
+            || ry + oy != y
         {
             self.cacheable = false;
         }
@@ -1406,23 +1408,72 @@ impl StrokeCacheEntry {
             && self.rel_coords_bits.as_ref() == rel_coords_bits
     }
 
-    fn instantiate(&self, ox: f32, oy: f32) -> Path {
-        let mut curves = Vec::with_capacity(self.curves.len());
-        curves.extend(self.curves.iter().map(|curve| PathCurve {
-            p0: point(curve.p0.x + ox, curve.p0.y + oy),
-            p1: point(curve.p1.x + ox, curve.p1.y + oy),
-            ..*curve
-        }));
-        let corners = if self.curves.is_empty() {
-            [Point::default(); 2]
-        } else {
-            [
-                point(self.corners[0].x + ox, self.corners[0].y + oy),
-                point(self.corners[1].x + ox, self.corners[1].y + oy),
-            ]
-        };
-        Path::from_boxed_curves(curves.into_boxed_slice(), corners, FillRule::NonZero)
+    fn instantiate(&self, ox: f32, oy: f32) -> Option<Path> {
+        translate_stroke_curves(&self.curves, self.corners, ox, oy)
     }
+}
+
+fn translate_stroke_curves(
+    curves: &[PathCurve],
+    corners: [Point<f32>; 2],
+    ox: f32,
+    oy: f32,
+) -> Option<Path> {
+    if curves.is_empty() {
+        return Some(Path::from_boxed_curves(
+            Box::new([]),
+            [Point::default(); 2],
+            FillRule::NonZero,
+        ));
+    }
+    if ox == 0.0 && oy == 0.0 {
+        return Some(Path::from_boxed_curves(
+            curves.into(),
+            corners,
+            FillRule::NonZero,
+        ));
+    }
+    let translated_corners = [
+        point(corners[0].x + ox, corners[0].y + oy),
+        point(corners[1].x + ox, corners[1].y + oy),
+    ];
+    if !translated_corners[0].x.is_finite()
+        || !translated_corners[0].y.is_finite()
+        || !translated_corners[1].x.is_finite()
+        || !translated_corners[1].y.is_finite()
+        || (corners[0].x != corners[1].x && translated_corners[0].x == translated_corners[1].x)
+        || (corners[0].y != corners[1].y && translated_corners[0].y == translated_corners[1].y)
+    {
+        return None;
+    }
+    let mut translated = Vec::with_capacity(curves.len());
+    for curve in curves {
+        let p0 = point(curve.p0.x + ox, curve.p0.y + oy);
+        let p1 = point(curve.p1.x + ox, curve.p1.y + oy);
+        if !p0.x.is_finite() || !p0.y.is_finite() || !p1.x.is_finite() || !p1.y.is_finite() {
+            return None;
+        }
+        let dx = (curve.p1.x - curve.p0.x).abs();
+        let dy = (curve.p1.y - curve.p0.y).abs();
+        if p0 == p1 {
+            if dx > 1e-5 || dy > 1e-5 {
+                return None;
+            }
+            continue;
+        }
+        if p0.y > p1.y || (p0.x == p1.x && dx > 1e-5) || (p0.y == p1.y && dy > 1e-5) {
+            return None;
+        }
+        translated.push(PathCurve { p0, p1, ..*curve });
+    }
+    if translated.is_empty() {
+        return None;
+    }
+    Some(Path::from_boxed_curves(
+        translated.into_boxed_slice(),
+        translated_corners,
+        FillRule::NonZero,
+    ))
 }
 
 struct StrokeCache {
@@ -1718,13 +1769,25 @@ fn build_stroke_from_segments(
                     )
                 {
                     entry.last_used = seq;
-                    return Ok(entry.instantiate(ox, oy));
+                    if let Some(path) = entry.instantiate(ox, oy) {
+                        return Ok(path);
+                    }
+                    let skia =
+                        StrokeKeySink::build_skia_path(&cache.sink.verbs, &cache.sink.abs_coords);
+                    let curves = PathBuilder::stroke_skia_path(skia, options, dash_array)?;
+                    return Ok(Path::from_curves(curves, FillRule::NonZero));
                 }
             }
 
             let skia = StrokeKeySink::build_skia_path(&cache.sink.verbs, &cache.rel_coords_scratch);
             let curves = PathBuilder::stroke_skia_path(skia, options, dash_array)?;
             let corners = Path::curves_corners(&curves);
+            let Some(result) = translate_stroke_curves(&curves, corners, ox, oy) else {
+                let skia =
+                    StrokeKeySink::build_skia_path(&cache.sink.verbs, &cache.sink.abs_coords);
+                let curves = PathBuilder::stroke_skia_path(skia, options, dash_array)?;
+                return Ok(Path::from_curves(curves, FillRule::NonZero));
+            };
             if curves.len() <= STROKE_CACHE_MAX_CURVES {
                 let curves_box = curves.into_boxed_slice();
                 let dash_bits = cache.dash_scratch.as_slice().into();
@@ -1748,26 +1811,9 @@ fn build_stroke_from_segments(
                     curves: curves_box,
                     corners,
                 };
-                let result = entry.instantiate(ox, oy);
                 cache.insert(set_ix, entry);
-                return Ok(result);
             }
-
-            let mut translated = Vec::with_capacity(curves.len());
-            translated.extend(curves.into_iter().map(|curve| PathCurve {
-                p0: point(curve.p0.x + ox, curve.p0.y + oy),
-                p1: point(curve.p1.x + ox, curve.p1.y + oy),
-                ..curve
-            }));
-            let translated_corners = [
-                point(corners[0].x + ox, corners[0].y + oy),
-                point(corners[1].x + ox, corners[1].y + oy),
-            ];
-            Ok(Path::from_boxed_curves(
-                translated.into_boxed_slice(),
-                translated_corners,
-                FillRule::NonZero,
-            ))
+            Ok(result)
         })();
         cache.trim_scratch();
         result
@@ -2579,6 +2625,82 @@ mod tests {
         failing.line_to(point(px(f32::NAN), px(0.0)));
         assert!(failing.build().is_err());
         assert_scratch_bounded();
+
+        clear_stroke_cache();
+    }
+
+    #[test]
+    fn stroke_cache_falls_back_when_normalization_rounds_input_points() {
+        clear_stroke_cache();
+
+        let options = StrokeOptions {
+            line_width: 2.0,
+            ..Default::default()
+        };
+        let direct = |end_x: f32| {
+            let mut raw = tiny_skia_path::PathBuilder::new();
+            raw.move_to(10_000.0, 0.0);
+            raw.line_to(end_x, 0.0);
+            let curves = PathBuilder::stroke_skia_path(raw.finish(), &options, None).unwrap();
+            Path::from_curves(curves, FillRule::NonZero)
+        };
+        let build = |end_x: f32| {
+            let mut b = PathBuilder::default().with_style(PathStyle::Stroke(options));
+            b.move_to(point(px(10_000.0), px(0.0)));
+            b.line_to(point(px(end_x), px(0.0)));
+            b.build().unwrap()
+        };
+
+        let p1 = build(0.0001);
+        let p2 = build(0.0002);
+        let expected1 = direct(0.0001);
+        let expected2 = direct(0.0002);
+
+        assert_eq!(stroke_cache_stats().0, 0);
+        assert_eq!(p1.data.curves, expected1.data.curves);
+        assert_eq!(p1.data.corners, expected1.data.corners);
+        assert_eq!(p2.data.curves, expected2.data.curves);
+        assert_eq!(p2.data.corners, expected2.data.corners);
+        assert_ne!(p1.data.corners[0].x, 0.0);
+        assert_ne!(p2.data.corners[0].x, 0.0);
+        assert_ne!(p1.data.curves, p2.data.curves);
+    }
+
+    #[test]
+    fn stroke_cache_falls_back_when_outline_translation_collapses_edges() {
+        clear_stroke_cache();
+
+        let options = StrokeOptions {
+            line_width: 0.0005,
+            line_cap: LineCap::Butt,
+            ..Default::default()
+        };
+        let build_at = |y: f32| {
+            let mut b = PathBuilder::default().with_style(PathStyle::Stroke(options));
+            b.move_to(point(px(0.0), px(y)));
+            b.line_to(point(px(10.0), px(y)));
+            b.build().unwrap()
+        };
+        let mut raw = tiny_skia_path::PathBuilder::new();
+        raw.move_to(0.0, 10_000.0);
+        raw.line_to(10.0, 10_000.0);
+        let expected_curves = PathBuilder::stroke_skia_path(raw.finish(), &options, None).unwrap();
+        let expected = Path::from_curves(expected_curves, FillRule::NonZero);
+
+        // Cold miss at y = 10_000 must fall back to direct stroking and not keep collapsed caps.
+        let cold = build_at(10_000.0);
+        assert_eq!(stroke_cache_stats().0, 0);
+        assert_eq!(cold.data.curves, expected.data.curves);
+        assert_eq!(cold.data.corners, expected.data.corners);
+
+        // Prime the cache at y = 10.0, then verify a cache lookup at y = 10_000 still falls back.
+        let small_y = build_at(10.0);
+        assert_eq!(stroke_cache_stats().0, 1);
+        assert!(small_y.data.curves.len() > expected.data.curves.len());
+
+        let warm = build_at(10_000.0);
+        assert_eq!(warm.data.curves, expected.data.curves);
+        assert_eq!(warm.data.corners, expected.data.corners);
 
         clear_stroke_cache();
     }
