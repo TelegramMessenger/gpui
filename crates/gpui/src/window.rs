@@ -1793,6 +1793,33 @@ impl Frame {
     }
 
     #[inline]
+    pub(crate) fn insert_quad(&mut self, quad: Quad) {
+        if self.records.is_at_root() {
+            self.scene.insert_quad(quad);
+        } else if !self.records.insert_primitive(quad) {
+            self.scene.record_culled_primitive();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_polychrome_sprite(&mut self, sprite: PolychromeSprite) {
+        if self.records.is_at_root() {
+            self.scene.insert_polychrome_sprite(sprite);
+        } else if !self.records.insert_primitive(sprite) {
+            self.scene.record_culled_primitive();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_custom(&mut self, custom: PaintCustom) {
+        if self.records.is_at_root() {
+            self.scene.insert_custom(custom);
+        } else if !self.records.insert_primitive(custom) {
+            self.scene.record_culled_primitive();
+        }
+    }
+
+    #[inline]
     pub(crate) fn insert_animated_sprite(
         &mut self,
         sprite: MonochromeSprite,
@@ -2362,6 +2389,7 @@ impl WindowGlyphCache {
         let run_key = run.params.key();
         let run_hash = run_key.run_hash();
         let scale_factor = run.params.scale_factor;
+        let hot_generation = self.hot_generation;
         let mut last_raw_y = f32::NAN;
         let mut last_origin_y = ScaledPixels(0.0);
         for (origin, glyph_id) in glyphs {
@@ -2380,7 +2408,7 @@ impl WindowGlyphCache {
                 & HOT_GLYPH_MASK;
             if let Some(hot_entries) = self.hot_entries.as_deref() {
                 let hot = &hot_entries[slot_ix];
-                if hot.generation == self.hot_generation && hot.key == key {
+                if hot.generation == hot_generation && hot.key == key {
                     if let Some((tile_size, tile)) = hot.tile {
                         let bounds = Bounds::new(origin + hot.raster_origin, tile_size);
                         if is_visible(&bounds, &mask) {
@@ -7703,7 +7731,7 @@ impl Window {
             return;
         }
         self.rendered_frame
-            .insert_primitive(PaintCustom::backdrop_effect(effect, clip));
+            .insert_custom(PaintCustom::backdrop_effect(effect, clip));
     }
 
     /// The opacity to give an effect painted with [`Self::paint_backdrop_effect`].
@@ -7903,11 +7931,7 @@ impl Window {
         // The scene drops a hidden quad, so its border and corners aren't snapped and split first.
         let content_mask = self.snapped_content_mask();
         if snapped_bounds.intersect(&content_mask.bounds).is_empty() {
-            self.rendered_frame.insert_primitive(Quad {
-                bounds: snapped_bounds,
-                content_mask,
-                ..Quad::default()
-            });
+            self.rendered_frame.scene.record_culled_primitive();
             return;
         }
         let snapped_border_widths = self.snap_border_widths(quad.border_widths);
@@ -7939,7 +7963,7 @@ impl Window {
         // culls nothing behind one that is smaller than this.
         let is_small = quad.bounds.size.width.0 < 65.5 || quad.bounds.size.height.0 < 65.5;
         if !has_border && (quad.corner_radii == Corners::default() || is_small) {
-            self.rendered_frame.insert_primitive(Quad {
+            self.rendered_frame.insert_quad(Quad {
                 border_widths: Edges::default(),
                 ..quad
             });
@@ -7973,12 +7997,12 @@ impl Window {
         };
 
         if inner_bounds.is_empty() {
-            self.rendered_frame.insert_primitive(strip_quad);
+            self.rendered_frame.insert_quad(strip_quad);
             return;
         }
 
         if has_background {
-            self.rendered_frame.insert_primitive(Quad {
+            self.rendered_frame.insert_quad(Quad {
                 content_mask: ContentMask {
                     bounds: quad.content_mask.bounds.intersect(&inner_bounds),
                 },
@@ -8012,7 +8036,7 @@ impl Window {
         ];
 
         for strip in strips {
-            self.rendered_frame.insert_primitive(Quad {
+            self.rendered_frame.insert_quad(Quad {
                 content_mask: ContentMask {
                     bounds: quad.content_mask.bounds.intersect(&strip),
                 },
@@ -8414,7 +8438,7 @@ impl Window {
                     glyphs,
                     &self.text_system,
                     self.sprite_atlas.as_ref(),
-                    |bounds, tile| direct.push(sprite(bounds, tile), bounds),
+                    |bounds, tile| direct.push_visible(sprite(bounds, tile), bounds),
                 );
             }
             return self.glyph_cache.resolve_run(
@@ -8768,7 +8792,7 @@ impl Window {
             opacity,
         };
         self.rendered_frame
-            .insert_primitive(sprite.with_premultiplied_alpha());
+            .insert_polychrome_sprite(sprite.with_premultiplied_alpha());
         Ok(())
     }
 

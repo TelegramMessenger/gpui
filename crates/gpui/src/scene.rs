@@ -904,6 +904,113 @@ impl Scene {
         self.try_insert_primitive_owned(primitive.into(), None);
     }
 
+    #[inline]
+    pub(crate) fn insert_quad(&mut self, mut quad: Quad) {
+        self.has_activity = true;
+        if self.composite.recording {
+            self.try_insert_recorded_primitive(Cow::Owned(Primitive::Quad(quad)), None);
+            return;
+        }
+        let (left, top, right, bottom) = clip_edges(&quad.bounds, &quad.content_mask.bounds);
+        if !(right > left && bottom > top) {
+            self.record_culled_primitive();
+            return;
+        }
+        if let Some(layer) = &mut self.direct_layer {
+            layer.record_edges(PrimitiveKind::Quad, left, top, right, bottom);
+            quad.order = 0;
+            self.quads.push(quad);
+        } else if !self.layer_stack.is_empty() {
+            self.stage_primitive(
+                Primitive::Quad(quad),
+                bounds_from_edges(left, top, right, bottom),
+                PrimitiveKind::Quad,
+            );
+        } else {
+            quad.order = self.primitive_bounds.insert(
+                bounds_from_edges(left, top, right, bottom),
+                PrimitiveKind::Quad,
+                PrimitiveKind::Quad.max_shared_kind(),
+            );
+            self.quads.push(quad);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_polychrome_sprite(&mut self, mut sprite: PolychromeSprite) {
+        self.has_activity = true;
+        if self.composite.recording {
+            self.try_insert_recorded_primitive(
+                Cow::Owned(Primitive::PolychromeSprite(sprite)),
+                None,
+            );
+            return;
+        }
+        let (left, top, right, bottom) = clip_edges(&sprite.bounds, &sprite.content_mask.bounds);
+        if !(right > left && bottom > top) {
+            self.record_culled_primitive();
+            return;
+        }
+        if let Some(layer) = &mut self.direct_layer {
+            layer.record_edges(PrimitiveKind::PolychromeSprite, left, top, right, bottom);
+            sprite.order = 0;
+            self.polychrome_sprites.push(sprite);
+        } else if !self.layer_stack.is_empty() {
+            self.stage_primitive(
+                Primitive::PolychromeSprite(sprite),
+                bounds_from_edges(left, top, right, bottom),
+                PrimitiveKind::PolychromeSprite,
+            );
+        } else {
+            sprite.order = self.primitive_bounds.insert(
+                bounds_from_edges(left, top, right, bottom),
+                PrimitiveKind::PolychromeSprite,
+                PrimitiveKind::PolychromeSprite.max_shared_kind(),
+            );
+            self.polychrome_sprites.push(sprite);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_custom(&mut self, mut custom: PaintCustom) {
+        self.has_activity = true;
+        if self.composite.recording {
+            self.try_insert_recorded_primitive(Cow::Owned(Primitive::Custom(custom)), None);
+            return;
+        }
+        let (left, top, right, bottom) = clip_edges(&custom.bounds, &custom.content_mask.bounds);
+        if !(right > left && bottom > top) {
+            self.record_culled_primitive();
+            return;
+        }
+        if let Some(layer) = &mut self.direct_layer {
+            if custom.reads_target {
+                self.spill_and_stage_primitive(
+                    Primitive::Custom(custom),
+                    bounds_from_edges(left, top, right, bottom),
+                    PrimitiveKind::Custom,
+                );
+            } else {
+                layer.record_edges(PrimitiveKind::Custom, left, top, right, bottom);
+                custom.order = 0;
+                self.customs.push(custom);
+            }
+        } else if !self.layer_stack.is_empty() {
+            self.stage_primitive(
+                Primitive::Custom(custom),
+                bounds_from_edges(left, top, right, bottom),
+                PrimitiveKind::Custom,
+            );
+        } else {
+            custom.order = self.primitive_bounds.insert(
+                bounds_from_edges(left, top, right, bottom),
+                PrimitiveKind::Custom,
+                PrimitiveKind::Custom.max_shared_kind(),
+            );
+            self.customs.push(custom);
+        }
+    }
+
     pub(crate) fn record_culled_primitive(&mut self) {
         self.has_activity = true;
         self.culled_primitives = self.culled_primitives.saturating_add(1);
@@ -2365,6 +2472,7 @@ pub(crate) struct DirectSpriteInserter<'a, S: GlyphSprite> {
 }
 
 impl<S: GlyphSprite> DirectSpriteInserter<'_, S> {
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn push(&mut self, sprite: S, bounds: Bounds<ScaledPixels>) {
         let left = bounds.origin.x.0.max(self.mask_left);
@@ -2374,6 +2482,16 @@ impl<S: GlyphSprite> DirectSpriteInserter<'_, S> {
         if !(right > left && bottom > top) {
             return;
         }
+        self.push_visible(sprite, bounds);
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_visible(&mut self, sprite: S, bounds: Bounds<ScaledPixels>) {
+        let left = bounds.origin.x.0.max(self.mask_left);
+        let top = bounds.origin.y.0.max(self.mask_top);
+        let right = (bounds.origin.x.0 + bounds.size.width.0).min(self.mask_right);
+        let bottom = (bounds.origin.y.0 + bounds.size.height.0).min(self.mask_bottom);
+        debug_assert!(right > left && bottom > top);
         self.min_x = self.min_x.min(left);
         self.min_y = self.min_y.min(top);
         self.max_x = self.max_x.max(right);
@@ -6337,5 +6455,89 @@ mod tests {
         );
         assert_eq!(via_direct.monochrome_sprites.len(), 3);
         assert_eq!(via_direct.quads, via_primitive.quads);
+    }
+
+    #[test]
+    fn typed_scene_inserters_match_insert_primitive_parity() {
+        let mask = ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(200.0), ScaledPixels(100.0)),
+            ),
+        };
+        let visible_quad = test_quad(10.0, 10.0, 40.0, 30.0, 0.5);
+        let culled_quad = Quad {
+            content_mask: mask,
+            ..test_quad(300.0, 10.0, 40.0, 30.0, 0.5)
+        };
+        let sprite = PolychromeSprite {
+            order: 0,
+            corner_curve: CornerCurve::Circular,
+            pad: 0,
+            grayscale: false.into(),
+            bounds: Bounds::new(
+                point(ScaledPixels(15.0), ScaledPixels(15.0)),
+                size(ScaledPixels(24.0), ScaledPixels(24.0)),
+            ),
+            content_mask: mask,
+            corner_radii: Corners::default(),
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: crate::AtlasTextureKind::Polychrome,
+                },
+                tile_id: crate::TileId(1),
+                padding: 0,
+                bounds: Bounds::new(
+                    point(crate::DevicePixels(0), crate::DevicePixels(0)),
+                    size(crate::DevicePixels(24), crate::DevicePixels(24)),
+                ),
+            },
+            opacity: 1.0,
+        };
+        let backdrop_bounds = Bounds::new(
+            point(ScaledPixels(5.0), ScaledPixels(5.0)),
+            size(ScaledPixels(60.0), ScaledPixels(40.0)),
+        );
+        let build = |use_typed: bool| {
+            let mut scene = Scene::default();
+            let make_custom = || {
+                PaintCustom::backdrop_effect(
+                    Rc::new(BackdropEffect {
+                        bounds: backdrop_bounds,
+                        textures: Vec::new(),
+                        steps: Vec::new(),
+                    }),
+                    mask,
+                )
+            };
+            if use_typed {
+                scene.insert_quad(visible_quad);
+                scene.insert_quad(culled_quad);
+                scene.push_layer();
+                scene.insert_polychrome_sprite(sprite);
+                scene.insert_custom(make_custom());
+                scene.insert_quad(visible_quad);
+                scene.pop_layer();
+            } else {
+                scene.insert_primitive(visible_quad);
+                scene.insert_primitive(culled_quad);
+                scene.push_layer();
+                scene.insert_primitive(sprite);
+                scene.insert_primitive(make_custom());
+                scene.insert_primitive(visible_quad);
+                scene.pop_layer();
+            }
+            scene.finish();
+            scene
+        };
+
+        let typed = build(true);
+        let generic = build(false);
+        assert_eq!(typed.quads, generic.quads);
+        assert_eq!(typed.polychrome_sprites, generic.polychrome_sprites);
+        assert_eq!(typed.customs.len(), generic.customs.len());
+        assert_eq!(typed.customs[0].order, generic.customs[0].order);
+        assert_eq!(typed.culled_primitives(), generic.culled_primitives());
     }
 }

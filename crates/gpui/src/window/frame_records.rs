@@ -599,6 +599,9 @@ pub(crate) struct FrameRecords {
     cursor_styles: SparseMap<SmallVec<[(u32, CursorStyleRequest); 1]>>,
     tab_stops: SparseMap<SmallVec<[(u32, TabStopOperation); 2]>>,
     painted_images: SparseMap<SmallVec<[ImageTileKey; 2]>>,
+    root_painted_images: Vec<ImageTileKey>,
+    prev_root_painted_images: Vec<ImageTileKey>,
+    root_painted_images_retention: BufferRetention,
     window_control_hitboxes: SparseMap<SmallVec<[(u32, (WindowControlArea, HitboxId)); 1]>>,
     native_view_hitboxes: SparseMap<SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
     outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
@@ -643,6 +646,9 @@ impl Default for FrameRecords {
             cursor_styles: SparseMap::with_hasher(FxBuildHasher),
             tab_stops: SparseMap::with_hasher(FxBuildHasher),
             painted_images: SparseMap::with_hasher(FxBuildHasher),
+            root_painted_images: Vec::new(),
+            prev_root_painted_images: Vec::new(),
+            root_painted_images_retention: BufferRetention::default(),
             window_control_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             native_view_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             outer_groups: SparseMap::with_hasher(FxBuildHasher),
@@ -967,6 +973,11 @@ impl FrameRecords {
         let new_root = self.records.insert(root_record);
         self.root = new_root;
         self.current = new_root;
+        mem::swap(
+            &mut self.prev_root_painted_images,
+            &mut self.root_painted_images,
+        );
+        self.root_painted_images.clear();
         self.open.clear();
         self.open_layers.clear();
         self.tx_depth = 0;
@@ -1041,6 +1052,13 @@ impl FrameRecords {
             );
         }
         self.records.compact_after_frame();
+        let prev_root_images_used = self.prev_root_painted_images.len();
+        self.prev_root_painted_images.clear();
+        shrink_vec(
+            &mut self.prev_root_painted_images,
+            &mut self.root_painted_images_retention,
+            prev_root_images_used,
+        );
         self.shrink_sparse_maps();
     }
 
@@ -1102,6 +1120,9 @@ impl FrameRecords {
         }
         if !self.tab_stops.is_empty() {
             self.tab_stops.remove(&id);
+        }
+        if id == self.root {
+            self.root_painted_images.clear();
         }
         if !self.painted_images.is_empty() {
             self.painted_images.remove(&id);
@@ -1362,8 +1383,18 @@ impl FrameRecords {
         Self::sparse_entry(&mut self.tab_stops, self.current).push((after, op));
     }
 
+    #[inline]
     pub(super) fn push_painted_image(&mut self, key: ImageTileKey) {
-        Self::sparse_entry(&mut self.painted_images, self.current).push(key);
+        if self.current == self.root {
+            if self.root_painted_images.last() != Some(&key) {
+                self.root_painted_images.push(key);
+            }
+            return;
+        }
+        let images = Self::sparse_entry(&mut self.painted_images, self.current);
+        if images.last() != Some(&key) {
+            images.push(key);
+        }
     }
 
     pub(crate) fn push_window_control_hitbox(&mut self, area: WindowControlArea, hitbox: HitboxId) {
@@ -1451,6 +1482,9 @@ impl FrameRecords {
         self.cursor_styles = SparseMap::with_hasher(FxBuildHasher);
         self.tab_stops = SparseMap::with_hasher(FxBuildHasher);
         self.painted_images = SparseMap::with_hasher(FxBuildHasher);
+        self.root_painted_images = Vec::new();
+        self.prev_root_painted_images = Vec::new();
+        self.root_painted_images_retention.reset();
         self.window_control_hitboxes = SparseMap::with_hasher(FxBuildHasher);
         self.native_view_hitboxes = SparseMap::with_hasher(FxBuildHasher);
         self.outer_groups = SparseMap::with_hasher(FxBuildHasher);
@@ -1464,13 +1498,19 @@ impl FrameRecords {
     }
 
     pub(super) fn painted_image_keys(&self) -> impl Iterator<Item = &ImageTileKey> {
-        self.painted_images.values().flatten()
+        self.root_painted_images
+            .iter()
+            .chain(self.prev_root_painted_images.iter())
+            .chain(self.painted_images.values().flatten())
     }
 
     pub(super) fn contains_painted_image(&self, key: ImageTileKey) -> bool {
-        self.painted_images
-            .values()
-            .any(|images| images.contains(&key))
+        self.root_painted_images.contains(&key)
+            || self.prev_root_painted_images.contains(&key)
+            || self
+                .painted_images
+                .values()
+                .any(|images| images.contains(&key))
     }
 
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
@@ -1933,6 +1973,7 @@ impl FrameRecords {
 
     pub(super) fn collect_painted_images(&self, out: &mut Vec<ImageTileKey>) {
         out.clear();
+        out.extend_from_slice(&self.root_painted_images);
         if !self.painted_images.is_empty() {
             self.walk_paint_sparse(self.root, &self.painted_images, &mut |images| {
                 out.extend_from_slice(images);
@@ -3319,5 +3360,56 @@ mod tests {
         assert!(freed.dispatch_nodes.contains(&root_dispatch));
         assert!(freed.dispatch_nodes.contains(&child_dispatch));
         assert_eq!(records.records.len(), 1);
+    }
+
+    #[test]
+    fn root_painted_images_track_collect_dedup_and_release() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+
+        let key_a = ImageTileKey::Frame(crate::RenderImageParams {
+            image_id: crate::ImageId(1),
+            frame_index: 0,
+        });
+        let key_b = ImageTileKey::Frame(crate::RenderImageParams {
+            image_id: crate::ImageId(2),
+            frame_index: 0,
+        });
+        let key_child = ImageTileKey::Frame(crate::RenderImageParams {
+            image_id: crate::ImageId(3),
+            frame_index: 0,
+        });
+
+        let prev = records.begin_frame();
+        records.push_painted_image(key_a);
+        records.push_painted_image(key_a);
+        records.push_painted_image(key_b);
+        let child = records.begin_prepaint();
+        records.end_record();
+        records.begin_paint(child);
+        records.push_painted_image(key_child);
+        records.push_painted_image(key_child);
+        records.end_record();
+        records.finish_frame(prev, &mut freed);
+        freed.clear();
+
+        let mut collected = Vec::new();
+        records.collect_painted_images(&mut collected);
+        assert!(collected == [key_a, key_b, key_child]);
+        assert!(records.contains_painted_image(key_a));
+        assert!(records.contains_painted_image(key_b));
+        assert!(records.contains_painted_image(key_child));
+
+        let prev = records.begin_frame();
+        assert!(records.contains_painted_image(key_a));
+        assert!(records.contains_painted_image(key_child));
+        records.finish_frame(prev, &mut freed);
+        freed.clear();
+        assert!(!records.contains_painted_image(key_a));
+        assert!(!records.contains_painted_image(key_child));
+
+        records.push_painted_image(key_a);
+        records.release_hidden_buffers();
+        assert!(!records.contains_painted_image(key_a));
     }
 }

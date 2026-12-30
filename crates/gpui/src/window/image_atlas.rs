@@ -297,12 +297,83 @@ enum IdleCompaction {
     Redrawn,
 }
 
+const HOT_IMAGE_SLOTS: usize = 256;
+const HOT_IMAGE_MASK: usize = HOT_IMAGE_SLOTS - 1;
+
+#[derive(Clone, Copy)]
+struct HotImageTile {
+    key: ImageTileKey,
+    tile: AtlasTile,
+    atlas_generation: u64,
+    root_painted_frame: Option<u64>,
+    hot_generation: u32,
+}
+
+impl HotImageTile {
+    const EMPTY: Self = Self {
+        key: ImageTileKey::Frame(RenderImageParams {
+            image_id: ImageId(0),
+            frame_index: 0,
+        }),
+        tile: AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: crate::AtlasTextureKind::Polychrome,
+            },
+            tile_id: TileId(0),
+            padding: 0,
+            bounds: crate::Bounds {
+                origin: crate::Point {
+                    x: DevicePixels(0),
+                    y: DevicePixels(0),
+                },
+                size: Size {
+                    width: DevicePixels(0),
+                    height: DevicePixels(0),
+                },
+            },
+        },
+        atlas_generation: 0,
+        root_painted_frame: None,
+        hot_generation: 0,
+    };
+}
+
+#[cold]
+fn alloc_hot_image_tiles() -> Box<[HotImageTile; HOT_IMAGE_SLOTS]> {
+    vec![HotImageTile::EMPTY; HOT_IMAGE_SLOTS]
+        .into_boxed_slice()
+        .try_into()
+        .ok()
+        .expect("hot image table length matches HOT_IMAGE_SLOTS")
+}
+
+#[inline(always)]
+fn hot_image_slot(key: ImageTileKey) -> usize {
+    let raw = match key {
+        ImageTileKey::Frame(params) => {
+            (params.image_id.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ (params.frame_index as u64)
+        }
+        ImageTileKey::Svg(svg) => {
+            (svg.image_id.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ ((svg.size.width.0 as u64) << 16)
+                ^ (svg.size.height.0 as u64)
+                ^ 1
+        }
+    };
+    ((raw >> 12) ^ raw) as usize & HOT_IMAGE_MASK
+}
+
 pub(super) struct WindowImageAtlasCache {
     compaction: IdleCompaction,
     frame_counter: u64,
     svg_requests: FxHashMap<ImageId, SvgRasterRequest>,
     max_inactive_bytes: usize,
     resident_tiles: FxHashMap<ImageTileKey, ResidentImageTile>,
+    hot_tiles: Option<Box<[HotImageTile; HOT_IMAGE_SLOTS]>>,
+    hot_generation: u32,
+    cached_max_dimension: Option<(u64, DevicePixels)>,
     /// Changes with each tile that `resident_tiles` gets or loses.
     totals: ResidentTotals,
     tile_retention: BufferRetention,
@@ -317,6 +388,9 @@ impl WindowImageAtlasCache {
             svg_requests: FxHashMap::default(),
             max_inactive_bytes,
             resident_tiles: FxHashMap::default(),
+            hot_tiles: None,
+            hot_generation: 1,
+            cached_max_dimension: None,
             totals: ResidentTotals::default(),
             tile_retention: BufferRetention::default(),
             owners: ImageOwners::default(),
@@ -324,14 +398,79 @@ impl WindowImageAtlasCache {
     }
 
     #[inline]
-    fn cached_frame_tile(&mut self, key: ImageTileKey, atlas_generation: u64) -> Option<AtlasTile> {
+    fn invalidate_hot_tiles(&mut self) {
+        self.hot_generation = self.hot_generation.wrapping_add(1);
+        if self.hot_generation == 0 {
+            self.hot_tiles = None;
+            self.hot_generation = 1;
+        }
+    }
+
+    #[inline]
+    fn max_texture_dimension(
+        &mut self,
+        atlas_generation: u64,
+        sprite_atlas: &dyn PlatformAtlas,
+    ) -> DevicePixels {
+        if let Some((generation, dimension)) = self.cached_max_dimension
+            && generation == atlas_generation
+        {
+            return dimension;
+        }
+        let dimension = sprite_atlas.max_texture_dimension();
+        self.cached_max_dimension = Some((atlas_generation, dimension));
+        dimension
+    }
+
+    #[inline]
+    fn release_hot_cache(&mut self) {
+        self.hot_tiles = None;
+        self.hot_generation = 1;
+        self.cached_max_dimension = None;
+    }
+
+    #[inline]
+    fn cached_tile(
+        &mut self,
+        key: ImageTileKey,
+        atlas_generation: u64,
+        at_root: bool,
+    ) -> Option<(AtlasTile, bool)> {
+        let slot = hot_image_slot(key);
+        let frame_counter = self.frame_counter;
+        let hot_generation = self.hot_generation;
+        if let Some(hot_tiles) = self.hot_tiles.as_deref_mut() {
+            let hot = &mut hot_tiles[slot];
+            if hot.hot_generation == hot_generation
+                && hot.atlas_generation == atlas_generation
+                && hot.key == key
+            {
+                let already_at_root = if at_root {
+                    let already = hot.root_painted_frame == Some(frame_counter);
+                    hot.root_painted_frame = Some(frame_counter);
+                    already
+                } else {
+                    false
+                };
+                return Some((hot.tile, already_at_root));
+            }
+        }
         let resident = self.resident_tiles.get_mut(&key)?;
         if resident.atlas_generation != atlas_generation {
             return None;
         }
-        resident.last_used_frame = self.frame_counter;
+        resident.last_used_frame = frame_counter;
         resident.pinned_for_reap = false;
-        Some(resident.tile)
+        let tile = resident.tile;
+        let hot_tiles = self.hot_tiles.get_or_insert_with(alloc_hot_image_tiles);
+        hot_tiles[slot] = HotImageTile {
+            key,
+            tile,
+            atlas_generation,
+            root_painted_frame: at_root.then_some(frame_counter),
+            hot_generation,
+        };
+        Some((tile, false))
     }
 
     fn record_tile(
@@ -368,6 +507,7 @@ impl WindowImageAtlasCache {
             resident.atlas_generation = atlas_generation;
             resident.last_used_frame = self.frame_counter;
             resident.pinned_for_reap = false;
+            self.invalidate_hot_tiles();
             return;
         }
         let frame_count = data.frame_count();
@@ -390,6 +530,7 @@ impl WindowImageAtlasCache {
         };
         self.totals.add(&resident, sprite_atlas);
         self.resident_tiles.insert(key, resident);
+        self.invalidate_hot_tiles();
     }
 
     fn svg_tile(
@@ -629,6 +770,7 @@ impl WindowImageAtlasCache {
             }
         }
         self.resident_tiles = FxHashMap::default();
+        self.release_hot_cache();
         self.totals = ResidentTotals::default();
         self.tile_retention = BufferRetention::default();
         self.owners = ImageOwners::default();
@@ -669,6 +811,7 @@ impl WindowImageAtlasCache {
         let tile = self.resident_tiles.remove(&key)?;
         self.totals.remove(&tile);
         self.owners.remove_tile(key);
+        self.invalidate_hot_tiles();
         Some(tile)
     }
 
@@ -706,6 +849,9 @@ impl WindowImageAtlasCache {
             removed = true;
             false
         });
+        if removed {
+            self.invalidate_hot_tiles();
+        }
         removed
     }
 
@@ -726,6 +872,7 @@ impl WindowImageAtlasCache {
             }
             false
         });
+        self.invalidate_hot_tiles();
     }
 }
 
@@ -826,15 +973,29 @@ impl Window {
         svg_size: Option<Size<DevicePixels>>,
     ) -> Result<Option<AtlasTile>> {
         let atlas_generation = self.sprite_atlas.images_generation();
-        if svg_size.is_none()
-            && let Some(generation) = atlas_generation
-        {
-            let key = ImageTileKey::Frame(RenderImageParams {
-                image_id: image.id,
-                frame_index,
-            });
-            if let Some(tile) = self.image_atlas_cache.cached_frame_tile(key, generation) {
-                self.rendered_frame.records.push_painted_image(key);
+        if let Some(generation) = atlas_generation {
+            let key = match svg_size {
+                Some(size) => {
+                    let max_dimension = self
+                        .image_atlas_cache
+                        .max_texture_dimension(generation, self.sprite_atlas.as_ref());
+                    ImageTileKey::Svg(SvgRasterKey {
+                        image_id: image.id,
+                        size: ParsedSvg::paint_raster_size(size, max_dimension),
+                    })
+                }
+                None => ImageTileKey::Frame(RenderImageParams {
+                    image_id: image.id,
+                    frame_index,
+                }),
+            };
+            let at_root = self.rendered_frame.records.is_at_root();
+            if let Some((tile, already_at_root)) =
+                self.image_atlas_cache.cached_tile(key, generation, at_root)
+            {
+                if !already_at_root {
+                    self.rendered_frame.records.push_painted_image(key);
+                }
                 return Ok(Some(tile));
             }
         }
@@ -1062,11 +1223,14 @@ impl Window {
                 }
             }
             SpriteEvictionMode::Idle => {
+                self.image_atlas_cache.release_hot_cache();
                 if !self.glyph_cache.has_evictable_sprites() {
                     return;
                 }
             }
-            SpriteEvictionMode::Hidden => {}
+            SpriteEvictionMode::Hidden => {
+                self.image_atlas_cache.release_hot_cache();
+            }
         }
 
         let mut own_painted = FxHashSet::default();
@@ -3604,7 +3768,7 @@ mod tests {
                 },
                 tile_id: crate::TileId(params.image_id.0 as u32),
                 padding: 0,
-                bounds: Bounds {
+                bounds: crate::Bounds {
                     origin: Point::default(),
                     size: size(DevicePixels(8), DevicePixels(8)),
                 },
@@ -5700,12 +5864,61 @@ mod tests {
                 let gen0 = atlas
                     .images_generation()
                     .expect("test atlas backed by SharedAtlas exposes images_generation");
-                assert_eq!(cache.cached_frame_tile(key, gen0), Some(tile));
+                assert_eq!(cache.cached_tile(key, gen0, true), Some((tile, false)));
+                assert_eq!(cache.cached_tile(key, gen0, true), Some((tile, true)));
 
                 atlas.remove(&params.into());
                 let gen1 = atlas.images_generation().expect("generation after remove");
                 assert_ne!(gen1, gen0);
-                assert_eq!(cache.cached_frame_tile(key, gen1), None);
+                assert_eq!(cache.cached_tile(key, gen1, true), None);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn resident_image_cache_hits_across_frames_and_invalidates_on_svg_removal(
+        cx: &mut TestAppContext,
+    ) {
+        let image = make_test_render_image(1, 16, 16);
+        let params = crate::RenderImageParams {
+            image_id: crate::ImageId::next(),
+            frame_index: 0,
+        };
+        let svg_key = super::ImageTileKey::Svg(super::SvgRasterKey {
+            image_id: image.id,
+            size: size(DevicePixels(16), DevicePixels(16)),
+        });
+        let window = cx.add_window(|_, _| crate::Empty);
+
+        window
+            .update(cx, |_, window, _| {
+                let atlas = window.sprite_atlas.clone();
+                let tile = atlas
+                    .get_or_insert_with(params.into(), &mut || {
+                        Ok(Some((
+                            size(DevicePixels(16), DevicePixels(16)),
+                            Cow::Owned(vec![255u8; 16 * 16 * 4]),
+                        )))
+                    })
+                    .unwrap()
+                    .unwrap();
+                let mut cache =
+                    super::WindowImageAtlasCache::new(super::MAX_INACTIVE_IMAGE_ATLAS_BYTES);
+                cache.record_tile(&image, svg_key, params, atlas.as_ref(), tile);
+
+                let gen0 = atlas
+                    .images_generation()
+                    .expect("test atlas exposes images_generation");
+                assert_eq!(cache.cached_tile(svg_key, gen0, true), Some((tile, false)));
+                assert_eq!(cache.cached_tile(svg_key, gen0, true), Some((tile, true)));
+                assert_eq!(cache.cached_tile(svg_key, gen0, false), Some((tile, false)));
+
+                cache.finish_frame(atlas.as_ref(), &[svg_key]);
+                assert_eq!(cache.cached_tile(svg_key, gen0, true), Some((tile, false)));
+                assert_eq!(cache.cached_tile(svg_key, gen0, true), Some((tile, true)));
+
+                cache.remove_tile(svg_key);
+                assert_eq!(cache.cached_tile(svg_key, gen0, true), None);
             })
             .unwrap();
     }
