@@ -133,6 +133,14 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
         self.filters.iter().find(|f| f.0 == id).map(|f| (f.1, f.2))
     }
 
+    pub fn filtered_first(&self, placed: &PlacedEffect) -> Option<usize> {
+        let (key, first) = self.filter(placed)?;
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry.filter, Some((owner, _)) if owner == key))
+            .then_some(first)
+    }
+
     pub fn filtered_into(&self, placed: &PlacedEffect, out: &mut Vec<T>) -> Option<usize> {
         out.clear();
         let (key, first) = self.filter(placed)?;

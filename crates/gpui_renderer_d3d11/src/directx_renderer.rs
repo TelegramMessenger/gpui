@@ -423,16 +423,6 @@ impl RenderPassState {
         }
     }
 
-    fn reset_after_bind_frame(&mut self) {
-        self.viewport_depth = (0.0f32.to_bits(), 1.0f32.to_bits());
-        self.pipeline = None;
-        self.blend = None;
-        self.depth_write = None;
-        self.sprite_texture = None;
-        self.batch_buffer = Some(BoundBatchBuffer::Zero);
-        self.paths_bound = false;
-    }
-
     fn invalidate_pipeline(&mut self) {
         self.pipeline = None;
         self.blend = None;
@@ -839,6 +829,7 @@ impl D3D11Renderer {
             effects: effect::Effects::new(
                 &devices.device,
                 devices.shaders.clone(),
+                globals.sampler.clone(),
                 waits_for_shaders,
             ),
             holds_frame: false,
@@ -1119,6 +1110,67 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    /// Restores only the main-pass D3D11 bindings that backdrop effects actually modified.
+    fn rebind_frame_after_effects(
+        &self,
+        scissor: &RECT,
+        dirty: effect::EffectDirtyState,
+        pass: &mut RenderPassState,
+    ) -> Result<()> {
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let device_context = &devices.device_context;
+        // SAFETY: everything belongs to this device and outlives the calls.
+        unsafe {
+            device_context.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
+            if dirty.scissor_changed {
+                device_context.RSSetScissorRects(Some(slice::from_ref(scissor)));
+            }
+            match dirty.viewport {
+                effect::ViewportAfterEffects::Unchanged => {}
+                effect::ViewportAfterEffects::FrameDefault => {
+                    pass.viewport_depth = (0.0f32.to_bits(), 1.0f32.to_bits());
+                }
+                effect::ViewportAfterEffects::NeedsRestore => {
+                    device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+                    pass.viewport_depth = (0.0f32.to_bits(), 1.0f32.to_bits());
+                }
+            }
+            if dirty.vs_cbv0_dirty {
+                device_context.VSSetConstantBuffers(
+                    0,
+                    Some(slice::from_ref(&self.globals.global_params_buffer)),
+                );
+            }
+            if dirty.vs_cbv1_dirty {
+                device_context.VSSetConstantBuffers(
+                    1,
+                    Some(slice::from_ref(&self.globals.zero_batch_params_buffer)),
+                );
+                pass.batch_buffer = Some(BoundBatchBuffer::Zero);
+            }
+            if dirty.ps_cbv0_dirty {
+                device_context.PSSetConstantBuffers(
+                    0,
+                    Some(slice::from_ref(&self.globals.global_params_buffer)),
+                );
+            }
+        }
+        if dirty.draw_ran {
+            pass.pipeline = None;
+            pass.blend = None;
+            pass.depth_write = None;
+        }
+        pass.sprite_texture = None;
+        if dirty.path_srvs_dirty {
+            pass.paths_bound = false;
+        }
+        Ok(())
+    }
+
     fn use_depth_format(&mut self, depth_format: DXGI_FORMAT) -> Result<()> {
         let resources = self.resources.as_mut().context("resources missing")?;
         if resources.depth_stencil_view.is_some() && resources.depth_format == depth_format {
@@ -1262,8 +1314,11 @@ impl D3D11Renderer {
                 );
             }
         }
-        self.effects
-            .recreate(&devices.device, devices.shaders.clone());
+        self.effects.recreate(
+            &devices.device,
+            devices.shaders.clone(),
+            globals.sampler.clone(),
+        );
         self.devices = Some(devices);
         self.resources = resources;
         self.globals = globals;
@@ -1605,6 +1660,7 @@ impl D3D11Renderer {
 
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
+            let mut effect_pass = effect::EffectPassState::with_frame_defaults();
             let batch_result = (|| -> Result<()> {
                 for batch in &batches {
                     let _annotation = annotation.as_ref().map(|annotation| {
@@ -1765,7 +1821,6 @@ impl D3D11Renderer {
                         // Custom passes other than effects have no D3D11 renderer yet.
                         PrimitiveBatch::Customs(range) => {
                             let mut frame_is_bound = true;
-                            let mut effect_pass = effect::EffectPassState::new();
                             let gpu = effect::GpuContext {
                                 device: &device,
                                 context: &context,
@@ -1790,9 +1845,17 @@ impl D3D11Renderer {
                                     self.instance_scratch.compact_quad_range(0..original).end
                                 });
                                 if start < painted {
-                                    self.effects.finish_pass(&context, &mut effect_pass);
-                                    self.bind_frame(&rect(bounds))?;
-                                    pass.reset_after_bind_frame();
+                                    let dirty = self.effects.pause_pass(
+                                        &context,
+                                        &mut effect_pass,
+                                        frame.size,
+                                        bounds,
+                                    );
+                                    self.rebind_frame_after_effects(
+                                        &rect(bounds),
+                                        dirty,
+                                        &mut pass,
+                                    )?;
                                     frame_is_bound = true;
                                     let quads = self.instance_scratch.slices(scene).quads;
                                     self.paint_opaque_quads(
@@ -1805,9 +1868,13 @@ impl D3D11Renderer {
                                 }
                             }
                             if !frame_is_bound {
-                                self.effects.finish_pass(&context, &mut effect_pass);
-                                self.bind_frame(&rect(bounds))?;
-                                pass.reset_after_bind_frame();
+                                let dirty = self.effects.pause_pass(
+                                    &context,
+                                    &mut effect_pass,
+                                    frame.size,
+                                    bounds,
+                                );
+                                self.rebind_frame_after_effects(&rect(bounds), dirty, &mut pass)?;
                             }
                             Ok(())
                         }
@@ -3097,23 +3164,7 @@ impl DirectXGlobalElements {
         let zero_batch_params_buffer =
             create_immutable_constant_buffer(device, &BatchParams::default())?;
 
-        let sampler = unsafe {
-            let desc = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                MipLODBias: 0.0,
-                MaxAnisotropy: 1,
-                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
-                BorderColor: [0.0; 4],
-                MinLOD: 0.0,
-                MaxLOD: D3D11_FLOAT32_MAX,
-            };
-            let mut output = None;
-            device.CreateSamplerState(&desc, Some(&mut output))?;
-            output
-        };
+        let sampler = create_linear_clamp_sampler(device)?;
 
         Ok(Self {
             rasterizer: create_rasterizer_state(device)?,
@@ -3125,6 +3176,26 @@ impl DirectXGlobalElements {
             sampler,
         })
     }
+}
+
+fn create_linear_clamp_sampler(device: &ID3D11Device) -> Result<Option<ID3D11SamplerState>> {
+    let desc = D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+        BorderColor: [0.0; 4],
+        MinLOD: 0.0,
+        MaxLOD: D3D11_FLOAT32_MAX,
+    };
+    let mut output = None;
+    // SAFETY: `device` is live and `desc` and `output` live through the call.
+    unsafe { device.CreateSamplerState(&desc, Some(&mut output)) }
+        .context("creating linear clamp sampler")?;
+    Ok(output)
 }
 
 fn shrink_retained_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention) {

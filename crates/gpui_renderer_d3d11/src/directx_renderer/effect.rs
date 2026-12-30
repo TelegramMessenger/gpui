@@ -35,7 +35,7 @@ use windows::{
 };
 
 use super::effect_shaders::{Bytecode, COMPILER, CONSTANTS_SLOT, Program};
-use super::{SharedShaders, create_immutable_constant_buffer, rect};
+use super::{SharedShaders, create_immutable_constant_buffer, create_linear_clamp_sampler, rect};
 
 /// How many frames a temporary texture or buffer survives without being used.
 const IDLE_FRAMES: u64 = 2;
@@ -61,6 +61,9 @@ const FRAME_UNIFORM_INDEX_LEN: usize = 512;
 const KEPT_POOL_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const NO_SHADER_INDEX: u32 = u32::MAX;
 const TRACKED_PS_SRVS: usize = 16;
+const TRACKED_CS_SRVS: usize = 8;
+const SHADER_FAST_CACHE_LEN: usize = 64;
+const PREPARED_FALLBACK_BIT: u32 = 1 << 31;
 
 /// Packed `(chunk_offset << 8) | chunk_count` inside [`FrameUniformTable`], or `u32::MAX` for none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +145,114 @@ struct PreparedStep {
     shader_index: u32,
     const_range: UniformRange,
     uniform_start: u32,
-    uniform_len: u32,
+    uniform_len_and_flags: u32,
+}
+
+impl PreparedStep {
+    const SKIPPED: Self = Self {
+        shader_index: NO_SHADER_INDEX,
+        const_range: UniformRange::NONE,
+        uniform_start: 0,
+        uniform_len_and_flags: PREPARED_FALLBACK_BIT,
+    };
+
+    #[inline]
+    fn new(
+        shader_index: u32,
+        const_range: UniformRange,
+        uniform_start: u32,
+        uniform_len: u32,
+        needs_fallback: bool,
+    ) -> Self {
+        debug_assert!(uniform_len & PREPARED_FALLBACK_BIT == 0);
+        Self {
+            shader_index,
+            const_range,
+            uniform_start,
+            uniform_len_and_flags: uniform_len
+                | if needs_fallback {
+                    PREPARED_FALLBACK_BIT
+                } else {
+                    0
+                },
+        }
+    }
+
+    #[inline]
+    fn uniform_len(self) -> usize {
+        (self.uniform_len_and_flags & !PREPARED_FALLBACK_BIT) as usize
+    }
+
+    #[inline]
+    fn needs_fallback(self) -> bool {
+        (self.uniform_len_and_flags & PREPARED_FALLBACK_BIT) != 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ShaderCacheSlot {
+    source: usize,
+    entry_a_ptr: usize,
+    entry_b_ptr: usize,
+    entry_a_len: usize,
+    entry_b_len: usize,
+    shader_index: u32,
+}
+
+impl ShaderCacheSlot {
+    const EMPTY: Self = Self {
+        source: 0,
+        entry_a_ptr: 0,
+        entry_b_ptr: 0,
+        entry_a_len: 0,
+        entry_b_len: 0,
+        shader_index: NO_SHADER_INDEX,
+    };
+}
+
+#[inline]
+fn shader_fast_key(
+    source: &EffectSource,
+    entry_points: EffectEntryPoints,
+) -> (usize, usize, usize, usize, usize, usize) {
+    let source_key = source.key();
+    let (entry_a_ptr, entry_b_ptr, entry_a_len, entry_b_len) = match entry_points {
+        EffectEntryPoints::Draw { vertex, fragment } => (
+            vertex.as_ptr() as usize,
+            fragment.as_ptr() as usize,
+            vertex.len(),
+            fragment.len(),
+        ),
+        EffectEntryPoints::Compute(entry) => (entry.as_ptr() as usize, 0, entry.len(), 0),
+    };
+    let slot = ((source_key ^ entry_a_ptr.rotate_left(17) ^ entry_b_ptr.rotate_left(31)) >> 3)
+        & (SHADER_FAST_CACHE_LEN - 1);
+    (
+        source_key,
+        entry_a_ptr,
+        entry_b_ptr,
+        entry_a_len,
+        entry_b_len,
+        slot,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ViewportAfterEffects {
+    Unchanged,
+    FrameDefault,
+    NeedsRestore,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EffectDirtyState {
+    pub(super) draw_ran: bool,
+    pub(super) viewport: ViewportAfterEffects,
+    pub(super) scissor_changed: bool,
+    pub(super) vs_cbv0_dirty: bool,
+    pub(super) vs_cbv1_dirty: bool,
+    pub(super) ps_cbv0_dirty: bool,
+    pub(super) path_srvs_dirty: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -181,9 +291,11 @@ pub(super) struct Effects {
     reported: Vec<String>,
     shaders: Arc<SharedShaders>,
     local_shaders: FxHashMap<Program, Option<u32>>,
+    shader_fast_cache: [ShaderCacheSlot; SHADER_FAST_CACHE_LEN],
     shader_table: Vec<Option<Shaders>>,
     free_shader_slots: Vec<u32>,
     local_generated: EffectPrograms,
+    shared_sampler: Option<ID3D11SamplerState>,
     fixed: Option<FixedState>,
     snapshot: Option<Rc<Texture>>,
     #[cfg(test)]
@@ -223,6 +335,82 @@ struct EffectScan {
     has_unprepared_images: bool,
 }
 
+struct StepScan<'a> {
+    textures: &'a [EffectTexture],
+    steps: &'a [EffectStep],
+    image: Option<EffectTexture>,
+    depth: usize,
+}
+
+struct StepPrep<'a> {
+    table: Option<&'a mut FrameUniformTable>,
+    record: Option<(&'a mut Vec<PreparedStep>, &'a mut Vec<UniformRange>)>,
+    skip_before: usize,
+}
+
+fn pack_step_const(
+    step: &EffectStep,
+    uses_const_slot: bool,
+    table: Option<&mut FrameUniformTable>,
+) -> (UniformRange, bool) {
+    if !uses_const_slot {
+        return (UniformRange::NONE, false);
+    }
+    let values = match step {
+        EffectStep::Compute {
+            workgroups: [x, y], ..
+        } => [*x, *y, 1, 0],
+        EffectStep::Draw { vertices, .. } => {
+            if vertices.start == 0 {
+                return (UniformRange::NONE, false);
+            }
+            [vertices.start, 0, 0, 0]
+        }
+        EffectStep::Program {
+            vertices,
+            instances,
+            ..
+        } => {
+            if vertices.start == 0 && instances.start == 0 {
+                return (UniformRange::NONE, false);
+            }
+            [vertices.start, instances.start, 0, 0]
+        }
+    };
+    match table.and_then(|table| table.pack(&values.map(f32::from_bits))) {
+        Some(range) => (range, false),
+        None => (UniformRange::NONE, true),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResolvedUniforms<'a> {
+    Prepared(&'a [UniformRange]),
+    Fallback {
+        inline: &'a [ResolvedBinding; 16],
+        overflow: Option<&'a [(usize, ResolvedBinding)]>,
+    },
+}
+
+struct ComputeStepState<'a> {
+    step: &'a EffectStep,
+    sources: &'a Sources<'a>,
+    shader_index: usize,
+    workgroups: [u32; 2],
+    const_binding: ResolvedBinding,
+    uniforms: ResolvedUniforms<'a>,
+}
+
+struct DrawStepState<'a> {
+    step: &'a EffectStep,
+    sources: &'a Sources<'a>,
+    shader_index: usize,
+    const_binding: ResolvedBinding,
+    is_zero_constants: bool,
+    uniforms: ResolvedUniforms<'a>,
+    target: DrawTarget<'a>,
+}
+
 #[derive(Clone)]
 enum Shaders {
     Draw(
@@ -257,9 +445,14 @@ enum TargetBinding {
     View(usize),
 }
 
-/// Deduplicates pipeline state across consecutive steps and effects within a `Customs` batch.
+/// Deduplicates pipeline state across consecutive steps and effects across a frame.
 pub(super) struct EffectPassState {
-    draw_initialized: bool,
+    topology_set: bool,
+    depth_disabled: bool,
+    draw_ran: bool,
+    dirty_vs_cbv0: bool,
+    dirty_vs_cbv1: bool,
+    dirty_ps_cbv0: bool,
     blend: Option<EffectBlend>,
     viewport: Option<[u32; 2]>,
     scissor: Option<DamageRegion>,
@@ -275,14 +468,36 @@ pub(super) struct EffectPassState {
     cs_cbv_slots: [u32; CONSTANTS_SLOT as usize + 1],
     ps_srv_ptrs: [usize; TRACKED_PS_SRVS],
     ps_srv_res_ptrs: [usize; TRACKED_PS_SRVS],
+    cs_srv_ptrs: [usize; TRACKED_CS_SRVS],
+    cs_srv_res_ptrs: [usize; TRACKED_CS_SRVS],
+    cs_uav_res_ptr: usize,
+    cs_uav_view_ptr: usize,
     max_vs_srv: usize,
     max_ps_srv: usize,
+    max_cs_srv: usize,
+    snapshot_valid: Option<DamageRegion>,
 }
 
 impl EffectPassState {
+    #[cfg(test)]
     pub(super) fn new() -> Self {
         Self {
-            draw_initialized: false,
+            topology_set: false,
+            ps_samplers_mask: 0,
+            ..Self::with_frame_defaults()
+        }
+    }
+
+    /// Starts with the triangle-strip topology and linear-clamp PS sampler slot 0 already bound
+    /// by `bind_frame`.
+    pub(super) fn with_frame_defaults() -> Self {
+        Self {
+            topology_set: true,
+            depth_disabled: false,
+            draw_ran: false,
+            dirty_vs_cbv0: false,
+            dirty_vs_cbv1: false,
+            dirty_ps_cbv0: false,
             blend: None,
             viewport: None,
             scissor: None,
@@ -291,21 +506,118 @@ impl EffectPassState {
             ps_ptr: 0,
             cs_ptr: 0,
             vs_zero_constants_bound: false,
-            ps_samplers_mask: 0,
+            ps_samplers_mask: 1,
             cs_samplers_mask: 0,
             vs_cbv_slots: [u32::MAX; CONSTANTS_SLOT as usize + 1],
             ps_cbv_slots: [u32::MAX; CONSTANTS_SLOT as usize],
             cs_cbv_slots: [u32::MAX; CONSTANTS_SLOT as usize + 1],
             ps_srv_ptrs: [0; TRACKED_PS_SRVS],
             ps_srv_res_ptrs: [0; TRACKED_PS_SRVS],
+            cs_srv_ptrs: [0; TRACKED_CS_SRVS],
+            cs_srv_res_ptrs: [0; TRACKED_CS_SRVS],
+            cs_uav_res_ptr: 0,
+            cs_uav_view_ptr: 0,
             max_vs_srv: 0,
             max_ps_srv: 0,
+            max_cs_srv: 0,
+            snapshot_valid: None,
         }
     }
 
     fn clear_ps_srv_cache(&mut self) {
         self.ps_srv_ptrs = [0; TRACKED_PS_SRVS];
         self.ps_srv_res_ptrs = [0; TRACKED_PS_SRVS];
+    }
+
+    fn clear_cs_srv_cache(&mut self) {
+        self.cs_srv_ptrs = [0; TRACKED_CS_SRVS];
+        self.cs_srv_res_ptrs = [0; TRACKED_CS_SRVS];
+    }
+
+    fn unbind_cs_uav(&mut self, context: &ID3D11DeviceContext) {
+        if self.cs_uav_res_ptr != 0 {
+            // SAFETY: the immediate context is live and slot 0 accepts a null UAV.
+            unsafe {
+                context.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+            }
+            self.cs_uav_res_ptr = 0;
+            self.cs_uav_view_ptr = 0;
+        }
+    }
+
+    fn unbind_cs_srv_for_resource(&mut self, context: &ID3D11DeviceContext, res_ptr: usize) {
+        if self.max_cs_srv == 0 || res_ptr == 0 {
+            return;
+        }
+        let tracked = self.max_cs_srv.min(TRACKED_CS_SRVS);
+        let mut first = usize::MAX;
+        let mut last = 0usize;
+        for slot in 0..tracked {
+            if self.cs_srv_res_ptrs[slot] == res_ptr {
+                first = first.min(slot);
+                last = slot;
+            }
+        }
+        if first != usize::MAX {
+            const UNBOUND: [Option<ID3D11ShaderResourceView>; TRACKED_CS_SRVS] =
+                [const { None }; TRACKED_CS_SRVS];
+            let count = last - first + 1;
+            // SAFETY: `context` is live and `first..=last` lies within D3D11 SRV slots.
+            unsafe {
+                context.CSSetShaderResources(first as u32, Some(&UNBOUND[..count]));
+            }
+            for slot in first..=last {
+                self.cs_srv_ptrs[slot] = 0;
+                self.cs_srv_res_ptrs[slot] = 0;
+            }
+            while self.max_cs_srv > 0
+                && self.max_cs_srv <= TRACKED_CS_SRVS
+                && self.cs_srv_ptrs[self.max_cs_srv - 1] == 0
+            {
+                self.max_cs_srv -= 1;
+            }
+        }
+        if self.max_cs_srv > TRACKED_CS_SRVS {
+            let overflow = self.max_cs_srv - TRACKED_CS_SRVS;
+            // SAFETY: `context` is live and slot ranges are within D3D11 limits.
+            unsafe {
+                unbind_shader_resources_from(TRACKED_CS_SRVS, overflow, |slot, unbound| {
+                    context.CSSetShaderResources(slot, Some(unbound));
+                });
+            }
+            self.max_cs_srv = tracked;
+            while self.max_cs_srv > 0 && self.cs_srv_ptrs[self.max_cs_srv - 1] == 0 {
+                self.max_cs_srv -= 1;
+            }
+        }
+    }
+
+    fn unbind_compute_resources(&mut self, context: &ID3D11DeviceContext) {
+        self.unbind_cs_uav(context);
+        if self.max_cs_srv > 0 {
+            // SAFETY: the immediate context is live and slot ranges are within D3D11 limits.
+            unsafe {
+                unbind_shader_resources(self.max_cs_srv, |slot, unbound| {
+                    context.CSSetShaderResources(slot, Some(unbound));
+                });
+            }
+            self.max_cs_srv = 0;
+            self.clear_cs_srv_cache();
+        }
+    }
+
+    fn unbind_vs_srvs(&mut self, context: &ID3D11DeviceContext) -> bool {
+        if self.max_vs_srv == 0 {
+            return false;
+        }
+        // SAFETY: the immediate context is live and slot ranges are within D3D11 limits.
+        unsafe {
+            unbind_shader_resources(self.max_vs_srv, |slot, unbound| {
+                context.VSSetShaderResources(slot, Some(unbound));
+            });
+        }
+        self.max_vs_srv = 0;
+        true
     }
 
     fn unbind_ps_srv_for_resource(&mut self, context: &ID3D11DeviceContext, res_ptr: usize) {
@@ -356,23 +668,16 @@ impl EffectPassState {
     }
 
     fn unbind_draw_srvs(&mut self, context: &ID3D11DeviceContext) -> bool {
-        let mut unbound_vs = false;
-        // SAFETY: the immediate context is live and slot ranges are within D3D11 limits.
-        unsafe {
-            if self.max_vs_srv > 0 {
-                unbind_shader_resources(self.max_vs_srv, |slot, unbound| {
-                    context.VSSetShaderResources(slot, Some(unbound));
-                });
-                self.max_vs_srv = 0;
-                unbound_vs = true;
-            }
-            if self.max_ps_srv > 0 {
+        let unbound_vs = self.unbind_vs_srvs(context);
+        if self.max_ps_srv > 0 {
+            // SAFETY: the immediate context is live and slot ranges are within D3D11 limits.
+            unsafe {
                 unbind_shader_resources(self.max_ps_srv, |slot, unbound| {
                     context.PSSetShaderResources(slot, Some(unbound));
                 });
-                self.max_ps_srv = 0;
-                self.clear_ps_srv_cache();
             }
+            self.max_ps_srv = 0;
+            self.clear_ps_srv_cache();
         }
         unbound_vs
     }
@@ -537,14 +842,10 @@ impl FrameUniformTable {
                 self.entries
                     .push((chunk_offset as u16, values.len() as u16));
                 let start = self.staging.len();
-                self.staging
-                    .resize(start + chunk_count * FRAME_UNIFORM_CHUNK_WORDS, 0);
-                for (dst, value) in self.staging[start..start + values.len()]
-                    .iter_mut()
-                    .zip(values)
-                {
-                    *dst = value.to_bits();
-                }
+                let end = start + chunk_count * FRAME_UNIFORM_CHUNK_WORDS;
+                self.staging.reserve(end - start);
+                self.staging.extend(values.iter().map(|v| v.to_bits()));
+                self.staging.resize(end, 0);
                 self.index[probe] = UniformIndexEntry {
                     hash,
                     generation,
@@ -768,6 +1069,7 @@ impl Effects {
     pub(super) fn new(
         device: &ID3D11Device,
         shaders: Arc<SharedShaders>,
+        shared_sampler: Option<ID3D11SamplerState>,
         waits_for_shaders: bool,
     ) -> Self {
         Self {
@@ -784,9 +1086,11 @@ impl Effects {
             reported: Vec::new(),
             shaders,
             local_shaders: FxHashMap::default(),
+            shader_fast_cache: [ShaderCacheSlot::EMPTY; SHADER_FAST_CACHE_LEN],
             shader_table: Vec::new(),
             free_shader_slots: Vec::new(),
             local_generated: EffectPrograms::default(),
+            shared_sampler,
             fixed: None,
             snapshot: None,
             #[cfg(test)]
@@ -815,10 +1119,12 @@ impl Effects {
         self.shaders = Arc::default();
         self.local_shaders.clear();
         self.local_shaders.shrink_to_fit();
+        self.shader_fast_cache.fill(ShaderCacheSlot::EMPTY);
         self.shader_table.clear();
         self.shader_table.shrink_to_fit();
         self.free_shader_slots = Vec::new();
         self.local_generated = EffectPrograms::default();
+        self.shared_sampler = None;
         self.fixed = None;
         self.release_transient();
     }
@@ -906,11 +1212,16 @@ impl Effects {
     }
 
     /// Starts over on a new device. Compiled shaders are kept, so nothing has to wait for them again.
-    pub(super) fn recreate(&mut self, device: &ID3D11Device, shaders: Arc<SharedShaders>) {
+    pub(super) fn recreate(
+        &mut self,
+        device: &ID3D11Device,
+        shaders: Arc<SharedShaders>,
+        shared_sampler: Option<ID3D11SamplerState>,
+    ) {
         let bytes_limit = self.pool.bytes_limit;
         *self = Self {
             on_ready: self.on_ready.take(),
-            ..Self::new(device, shaders, self.waits_for_shaders)
+            ..Self::new(device, shaders, shared_sampler, self.waits_for_shaders)
         };
         self.pool.bytes_limit = bytes_limit;
     }
@@ -1061,27 +1372,55 @@ impl Effects {
             };
             visible = true;
             let effect = &placed.effect;
+            let runs_if_ready = frame
+                .regions
+                .iter()
+                .any(|region| !drawn.intersect(*region).is_empty());
+            let skip_before = if runs_if_ready && !effect.textures.is_empty() {
+                self.pool.filtered_first(placed).unwrap_or(0)
+            } else {
+                0
+            };
             wanted.clear();
             let mut scan = EffectScan::default();
-            let checked = self.scan_and_collect_wanted(
-                &effect.textures,
-                &effect.steps,
-                None,
-                0,
+            let step_start = prepared_steps.len();
+            let uniform_start = prepared_uniforms.len();
+            let mut prep = runs_if_ready.then(|| StepPrep {
+                table: cbuffer_offsetting.then_some(&mut table),
+                record: Some((&mut prepared_steps, &mut prepared_uniforms)),
+                skip_before,
+            });
+            let checked = self.scan_and_prepare_steps(
+                StepScan {
+                    textures: &effect.textures,
+                    steps: &effect.steps,
+                    image: None,
+                    depth: 0,
+                },
                 &mut wanted,
                 &mut scan,
+                prep.as_mut(),
             );
             let is_fixed = !scan.has_generated;
             decides |= is_fixed;
-            let ready = match checked.and_then(|all_cached| {
-                if all_cached {
-                    Ok(true)
-                } else {
-                    self.prepare(device, &wanted)
+            let (ready, already_prepared) = match checked {
+                Ok(true) => (true, true),
+                Ok(false) => {
+                    prepared_steps.truncate(step_start);
+                    prepared_uniforms.truncate(uniform_start);
+                    match self.prepare(device, &wanted) {
+                        Ok(ready) => (ready, false),
+                        Err(error) => {
+                            self.report(format!("{error:#}"));
+                            runs.push(false);
+                            prepared_effects.push(PreparedEffect::EMPTY);
+                            continue;
+                        }
+                    }
                 }
-            }) {
-                Ok(ready) => ready,
                 Err(error) => {
+                    prepared_steps.truncate(step_start);
+                    prepared_uniforms.truncate(uniform_start);
                     self.report(format!("{error:#}"));
                     runs.push(false);
                     prepared_effects.push(PreparedEffect::EMPTY);
@@ -1094,27 +1433,27 @@ impl Effects {
             // A kept image joins the effects around a group. A frame with only some of them shows a hole, or the
             // group without its mask or opacity.
             lacks_part_of_group |= !ready && scan.uses_kept;
-            let runs_now = ready
-                && frame
-                    .regions
-                    .iter()
-                    .any(|region| !drawn.intersect(*region).is_empty());
+            let runs_now = ready && runs_if_ready;
             reads_frame |= runs_now && scan.reads_frame;
             runs.push(runs_now);
             if runs_now {
-                let step_start = prepared_steps.len();
-                self.prepare_effect_steps(
-                    &effect.steps,
-                    0,
-                    cbuffer_offsetting.then_some(&mut table),
-                    Some((&mut prepared_steps, &mut prepared_uniforms)),
-                );
+                if !already_prepared {
+                    self.prepare_effect_steps(
+                        &effect.steps,
+                        0,
+                        skip_before,
+                        cbuffer_offsetting.then_some(&mut table),
+                        Some((&mut prepared_steps, &mut prepared_uniforms)),
+                    );
+                }
                 prepared_effects.push(PreparedEffect {
                     step_start: step_start as u32,
                     step_len: (prepared_steps.len() - step_start) as u32,
                     has_unprepared_images: scan.has_unprepared_images,
                 });
             } else {
+                prepared_steps.truncate(step_start);
+                prepared_uniforms.truncate(uniform_start);
                 prepared_effects.push(PreparedEffect::EMPTY);
             }
         }
@@ -1182,7 +1521,7 @@ impl Effects {
             }
         }
         if reads_frame {
-            self.ensure_snapshot(device, frame.texture)?;
+            self.ensure_snapshot(device, frame.size)?;
         } else if !scene
             .customs
             .iter()
@@ -1194,81 +1533,93 @@ impl Effects {
         Ok(holds_frame)
     }
 
+    fn lookup_cached_shader_index(
+        &mut self,
+        source: &EffectSource,
+        entry_points: EffectEntryPoints,
+    ) -> Option<u32> {
+        let (source_key, entry_a_ptr, entry_b_ptr, entry_a_len, entry_b_len, slot) =
+            shader_fast_key(source, entry_points);
+        let cached = self.shader_fast_cache[slot];
+        if cached.shader_index != NO_SHADER_INDEX
+            && cached.source == source_key
+            && cached.entry_a_ptr == entry_a_ptr
+            && cached.entry_b_ptr == entry_b_ptr
+            && cached.entry_a_len == entry_a_len
+            && cached.entry_b_len == entry_b_len
+        {
+            return Some(cached.shader_index);
+        }
+        let program = Program::new(source, entry_points);
+        let idx = (*self.local_shaders.get(&program)?)?;
+        self.shader_fast_cache[slot] = ShaderCacheSlot {
+            source: source_key,
+            entry_a_ptr,
+            entry_b_ptr,
+            entry_a_len,
+            entry_b_len,
+            shader_index: idx,
+        };
+        Some(idx)
+    }
+
+    fn step_stage_masks(&self, shader_index: u32) -> (bool, u16, u16) {
+        let shader = (shader_index != NO_SHADER_INDEX)
+            .then(|| self.shader_table.get(shader_index as usize)?.as_ref())
+            .flatten();
+        match shader {
+            Some(Shaders::Draw(_, _, vs, ps)) => (
+                vs.uses_cbv(CONSTANTS_SLOT as usize),
+                vs.cbv_mask | ps.cbv_mask,
+                vs.srv_mask | ps.srv_mask,
+            ),
+            Some(Shaders::Compute(_, cs)) => (
+                cs.uses_cbv(CONSTANTS_SLOT as usize),
+                cs.cbv_mask,
+                cs.srv_mask,
+            ),
+            None => (true, u16::MAX, u16::MAX),
+        }
+    }
+
     fn prepare_effect_steps(
-        &self,
+        &mut self,
         steps: &[EffectStep],
         depth: usize,
+        skip_before: usize,
         mut table: Option<&mut FrameUniformTable>,
         mut record: Option<(&mut Vec<PreparedStep>, &mut Vec<UniformRange>)>,
     ) {
         if depth > MAX_EFFECT_IMAGE_DEPTH {
             return;
         }
-        for step in steps {
+        for (step_index, step) in steps.iter().enumerate() {
+            if depth == 0 && step_index < skip_before {
+                if let Some((steps_out, _)) = &mut record {
+                    steps_out.push(PreparedStep::SKIPPED);
+                }
+                continue;
+            }
             let (source, entry_points) = step.shader();
-            let program = Program::new(&source, entry_points);
             let shader_index = self
-                .local_shaders
-                .get(&program)
-                .and_then(|entry| *entry)
+                .lookup_cached_shader_index(&source, entry_points)
                 .unwrap_or(NO_SHADER_INDEX);
-            let shader = (shader_index != NO_SHADER_INDEX)
-                .then(|| self.shader_table.get(shader_index as usize)?.as_ref())
-                .flatten();
-            let (uses_const_slot, cbv_mask) = match shader {
-                Some(Shaders::Draw(_, _, vs, ps)) => (
-                    vs.uses_cbv(CONSTANTS_SLOT as usize),
-                    vs.cbv_mask | ps.cbv_mask,
-                ),
-                Some(Shaders::Compute(_, cs)) => {
-                    (cs.uses_cbv(CONSTANTS_SLOT as usize), cs.cbv_mask)
-                }
-                None => (true, u16::MAX),
-            };
-            let const_range = if let Some(table) = table.as_deref_mut()
-                && uses_const_slot
-            {
-                match step {
-                    EffectStep::Compute {
-                        workgroups: [x, y], ..
-                    } => table
-                        .pack(&[*x, *y, 1, 0].map(f32::from_bits))
-                        .unwrap_or(UniformRange::NONE),
-                    EffectStep::Draw { vertices, .. } => {
-                        if vertices.start != 0 {
-                            table
-                                .pack(&[vertices.start, 0, 0, 0].map(f32::from_bits))
-                                .unwrap_or(UniformRange::NONE)
-                        } else {
-                            UniformRange::NONE
-                        }
-                    }
-                    EffectStep::Program {
-                        vertices,
-                        instances,
-                        ..
-                    } => {
-                        if vertices.start != 0 || instances.start != 0 {
-                            table
-                                .pack(&[vertices.start, instances.start, 0, 0].map(f32::from_bits))
-                                .unwrap_or(UniformRange::NONE)
-                        } else {
-                            UniformRange::NONE
-                        }
-                    }
-                }
-            } else {
-                UniformRange::NONE
-            };
+            let (uses_const_slot, cbv_mask, srv_mask) = self.step_stage_masks(shader_index);
+            let (const_range, mut needs_fallback) =
+                pack_step_const(step, uses_const_slot, table.as_deref_mut());
             let uniform_start = record.as_ref().map_or(0, |(_, uniforms)| uniforms.len());
             for (slot, binding) in step.bindings().iter().enumerate() {
                 match binding {
                     EffectBinding::Uniform(values) => {
-                        let range = if let Some(table) = table.as_deref_mut()
-                            && slot < 16
-                            && (cbv_mask & (1u16 << slot)) != 0
-                        {
-                            table.pack(values).unwrap_or(UniformRange::NONE)
+                        let used = slot < 16 && (cbv_mask & (1u16 << slot)) != 0;
+                        let range = if used {
+                            match table.as_deref_mut().and_then(|t| t.pack(values)) {
+                                Some(range) => range,
+                                None => {
+                                    needs_fallback = true;
+                                    UniformRange::NONE
+                                }
+                            }
                         } else {
                             UniformRange::NONE
                         };
@@ -1276,26 +1627,195 @@ impl Effects {
                             uniforms.push(range);
                         }
                     }
+                    EffectBinding::Storage(_) => {
+                        if slot >= 16 || (srv_mask & (1u16 << slot)) != 0 {
+                            needs_fallback = true;
+                        }
+                    }
                     EffectBinding::Image(image) => {
                         if !self.images.contains_key(&Rc::as_ptr(image))
                             && let EffectContents::Steps { steps, .. } = &image.contents
                         {
-                            self.prepare_effect_steps(steps, depth + 1, table.as_deref_mut(), None);
+                            self.prepare_effect_steps(
+                                steps,
+                                depth + 1,
+                                0,
+                                table.as_deref_mut(),
+                                None,
+                            );
                         }
                     }
                     _ => {}
                 }
             }
             if let Some((steps_out, uniforms)) = &mut record {
-                let uniform_len = uniforms.len() - uniform_start;
-                steps_out.push(PreparedStep {
+                let uniform_len = (uniforms.len() - uniform_start) as u32;
+                steps_out.push(PreparedStep::new(
                     shader_index,
                     const_range,
-                    uniform_start: uniform_start as u32,
-                    uniform_len: uniform_len as u32,
-                });
+                    uniform_start as u32,
+                    uniform_len,
+                    needs_fallback || shader_index == NO_SHADER_INDEX,
+                ));
             }
         }
+    }
+
+    fn scan_and_prepare_steps(
+        &mut self,
+        ctx: StepScan<'_>,
+        wanted: &mut Vec<Wanted>,
+        scan: &mut EffectScan,
+        mut prep: Option<&mut StepPrep<'_>>,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            ctx.depth <= MAX_EFFECT_IMAGE_DEPTH,
+            "nested effect images exceed maximum depth of {MAX_EFFECT_IMAGE_DEPTH}"
+        );
+        for texture in ctx.textures {
+            texture.validate(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)?;
+        }
+        let mut all_cached = true;
+        for (step_index, step) in ctx.steps.iter().enumerate() {
+            check_step(step, ctx.textures, ctx.image)?;
+            if ctx.depth == 0 && step.reads_frame() {
+                scan.reads_frame = true;
+            }
+            let (source, entry_points) = step.shader();
+            if matches!(source, EffectSource::Program(_)) {
+                scan.has_generated = true;
+            }
+            let shader_index = match self.lookup_cached_shader_index(&source, entry_points) {
+                Some(idx) => idx,
+                None => {
+                    all_cached = false;
+                    wanted.push((source, entry_points));
+                    NO_SHADER_INDEX
+                }
+            };
+            let skip_pack = ctx.depth == 0
+                && prep
+                    .as_ref()
+                    .is_some_and(|prep| step_index < prep.skip_before);
+            let do_pack = all_cached && prep.is_some() && !skip_pack;
+            if all_cached
+                && skip_pack
+                && let Some(prep) = prep.as_deref_mut()
+                && let Some((steps_out, _)) = &mut prep.record
+            {
+                steps_out.push(PreparedStep::SKIPPED);
+            }
+            let (uses_const_slot, cbv_mask, srv_mask) = if do_pack {
+                self.step_stage_masks(shader_index)
+            } else {
+                (false, 0, 0)
+            };
+            let (const_range, mut needs_fallback) = if do_pack {
+                pack_step_const(
+                    step,
+                    uses_const_slot,
+                    prep.as_deref_mut().and_then(|p| p.table.as_deref_mut()),
+                )
+            } else {
+                (UniformRange::NONE, false)
+            };
+            let uniform_start = if do_pack {
+                prep.as_ref()
+                    .and_then(|p| p.record.as_ref())
+                    .map_or(0, |(_, uniforms)| uniforms.len())
+            } else {
+                0
+            };
+            for (slot, binding) in step.bindings().iter().enumerate() {
+                match binding {
+                    EffectBinding::Uniform(values) if do_pack => {
+                        let used = slot < 16 && (cbv_mask & (1u16 << slot)) != 0;
+                        let range = if used {
+                            match prep
+                                .as_deref_mut()
+                                .and_then(|p| p.table.as_deref_mut())
+                                .and_then(|t| t.pack(values))
+                            {
+                                Some(range) => range,
+                                None => {
+                                    needs_fallback = true;
+                                    UniformRange::NONE
+                                }
+                            }
+                        } else {
+                            UniformRange::NONE
+                        };
+                        if let Some(prep) = prep.as_deref_mut()
+                            && let Some((_, uniforms)) = &mut prep.record
+                        {
+                            uniforms.push(range);
+                        }
+                    }
+                    EffectBinding::Storage(_) if do_pack => {
+                        if slot >= 16 || (srv_mask & (1u16 << slot)) != 0 {
+                            needs_fallback = true;
+                        }
+                    }
+                    EffectBinding::Image(image) => {
+                        if ctx.depth == 0 && matches!(image.contents, EffectContents::Kept) {
+                            scan.uses_kept = true;
+                        }
+                        if self.images.contains_key(&Rc::as_ptr(image)) {
+                            continue;
+                        }
+                        scan.has_unprepared_images = true;
+                        image
+                            .texture
+                            .validate(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)?;
+                        if let EffectContents::Steps { textures, steps } = &image.contents {
+                            anyhow::ensure!(
+                                steps.iter().all(|step| !step.reads_frame()
+                                    && !matches!(
+                                        step.target(),
+                                        EffectTarget::Frame | EffectTarget::Kept
+                                    )),
+                                "an effect image can't use the frame"
+                            );
+                            let mut nested_prep = if do_pack {
+                                prep.as_deref_mut().map(|p| StepPrep {
+                                    table: p.table.as_deref_mut(),
+                                    record: None,
+                                    skip_before: 0,
+                                })
+                            } else {
+                                None
+                            };
+                            all_cached &= self.scan_and_prepare_steps(
+                                StepScan {
+                                    textures,
+                                    steps,
+                                    image: Some(image.texture),
+                                    depth: ctx.depth + 1,
+                                },
+                                wanted,
+                                scan,
+                                nested_prep.as_mut(),
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if do_pack
+                && let Some(prep) = prep.as_deref_mut()
+                && let Some((steps_out, uniforms)) = &mut prep.record
+            {
+                let uniform_len = (uniforms.len() - uniform_start) as u32;
+                steps_out.push(PreparedStep::new(
+                    shader_index,
+                    const_range,
+                    uniform_start as u32,
+                    uniform_len,
+                    needs_fallback,
+                ));
+            }
+        }
+        Ok(all_cached)
     }
 
     fn insert_local_shader(&mut self, program: Program, shaders: Option<Shaders>) -> Option<u32> {
@@ -1321,9 +1841,11 @@ impl Effects {
         let shader_table = &mut self.shader_table;
         let free_shader_slots = &mut self.free_shader_slots;
         let local_shaders = &mut self.local_shaders;
+        let mut released_any = false;
         self.local_generated.release(|source| {
             local_shaders.retain(|program, idx| {
                 if program.source == source {
+                    released_any = true;
                     if let Some(idx) = *idx {
                         shader_table[idx as usize] = None;
                         free_shader_slots.push(idx);
@@ -1334,6 +1856,9 @@ impl Effects {
                 }
             });
         });
+        if released_any {
+            self.shader_fast_cache.fill(ShaderCacheSlot::EMPTY);
+        }
         if local_shaders.is_empty() {
             shader_table.clear();
             free_shader_slots.clear();
@@ -1567,16 +2092,12 @@ impl Effects {
 
     fn ensure_fixed(&mut self, device: &ID3D11Device) -> Result<()> {
         if self.fixed.is_none() {
-            self.fixed = Some(FixedState::new(device)?);
+            self.fixed = Some(FixedState::new(device, self.shared_sampler.clone())?);
         }
         Ok(())
     }
 
-    fn ensure_snapshot(&mut self, device: &ID3D11Device, frame: &ID3D11Texture2D) -> Result<()> {
-        let mut description = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: the texture is live and the description is written before the call returns.
-        unsafe { frame.GetDesc(&mut description) };
-        let size = [description.Width, description.Height];
+    fn ensure_snapshot(&mut self, device: &ID3D11Device, size: [u32; 2]) -> Result<()> {
         if self
             .snapshot
             .as_ref()
@@ -1604,7 +2125,7 @@ impl Effects {
 
     /// Runs an effect that [`Self::begin_frame`] accepted, and logs why if it can't.
     ///
-    /// Leaves its own state bound to `context` inside `pass`. Call [`Self::finish_pass`] before
+    /// Leaves its own state bound to `context` inside `pass`. Call [`Self::pause_pass`] before
     /// returning control to the main scene pipelines.
     pub(super) fn run(
         &mut self,
@@ -1623,7 +2144,14 @@ impl Effects {
             if pass.target != TargetBinding::View(frame_rtv_ptr) {
                 pass.target = TargetBinding::Unknown;
             }
-            pass.unbind_draw_srvs(gpu.context);
+            let unbound_vs = pass.unbind_draw_srvs(gpu.context);
+            #[cfg(test)]
+            if unbound_vs {
+                self.vs_srv_unbinds += 1;
+            }
+            #[cfg(not(test))]
+            let _ = unbound_vs;
+            pass.unbind_compute_resources(gpu.context);
         }
     }
 
@@ -1641,6 +2169,21 @@ impl Effects {
             .copied()
     }
 
+    #[inline]
+    fn can_use_prepared(
+        &self,
+        gpu: GpuContext<'_>,
+        prepared: Option<PreparedStep>,
+    ) -> Option<PreparedStep> {
+        let ps = prepared?;
+        (ps.shader_index != NO_SHADER_INDEX
+            && !ps.needs_fallback()
+            && gpu.context1.is_some()
+            && self.frame_uniforms.active
+            && self.fixed.is_some())
+        .then_some(ps)
+    }
+
     fn take_texture_scratch(&mut self) -> Vec<Rc<Texture>> {
         self.run_texture_scratch.pop().unwrap_or_default()
     }
@@ -1652,11 +2195,17 @@ impl Effects {
         }
     }
 
-    pub(super) fn finish_pass(
+    /// Unbinds effect SRVs/UAVs before handing control back to the main scene pipelines, preserving
+    /// effect pipeline state that main scene batches never touch (compute state, VS `CONSTANTS_SLOT`,
+    /// higher CBV/sampler slots, and primitive topology).
+    pub(super) fn pause_pass(
         &mut self,
         context: &ID3D11DeviceContext,
         pass: &mut EffectPassState,
-    ) {
+        frame_size: [u32; 2],
+        frame_bounds: DamageRegion,
+    ) -> EffectDirtyState {
+        let path_srvs_dirty = pass.max_vs_srv > 2 || pass.max_ps_srv > 2;
         let unbound_vs = pass.unbind_draw_srvs(context);
         #[cfg(test)]
         if unbound_vs {
@@ -1664,7 +2213,39 @@ impl Effects {
         }
         #[cfg(not(test))]
         let _ = unbound_vs;
-        *pass = EffectPassState::new();
+        pass.unbind_compute_resources(context);
+
+        let viewport = match pass.viewport {
+            None => ViewportAfterEffects::Unchanged,
+            Some(size) if size == frame_size => ViewportAfterEffects::FrameDefault,
+            Some(_) => ViewportAfterEffects::NeedsRestore,
+        };
+        let dirty = EffectDirtyState {
+            draw_ran: pass.draw_ran,
+            viewport,
+            scissor_changed: pass.scissor.is_some_and(|scissor| scissor != frame_bounds),
+            vs_cbv0_dirty: pass.dirty_vs_cbv0,
+            vs_cbv1_dirty: pass.dirty_vs_cbv1,
+            ps_cbv0_dirty: pass.dirty_ps_cbv0,
+            path_srvs_dirty,
+        };
+
+        pass.target = TargetBinding::Unknown;
+        pass.depth_disabled = false;
+        pass.draw_ran = false;
+        pass.blend = None;
+        pass.viewport = None;
+        pass.scissor = None;
+        pass.vs_ptr = 0;
+        pass.ps_ptr = 0;
+        pass.vs_cbv_slots[0] = u32::MAX;
+        pass.vs_cbv_slots[1] = u32::MAX;
+        pass.ps_cbv_slots[0] = u32::MAX;
+        pass.dirty_vs_cbv0 = false;
+        pass.dirty_vs_cbv1 = false;
+        pass.dirty_ps_cbv0 = false;
+        pass.snapshot_valid = None;
+        dirty
     }
 
     fn run_steps(
@@ -1691,89 +2272,187 @@ impl Effects {
             }
         }
         let frame_rtv_ptr = frame.view.as_ref().map_or(0, |view| view.as_raw() as usize);
-        let mut textures = self.take_texture_scratch();
-        let first = match self.pool.filtered_into(placed, &mut textures) {
-            Some(first) => first,
-            None => {
-                if let Err(error) = self.allocate_into(
-                    gpu,
-                    &effect.textures,
-                    &effect.steps,
-                    &mut textures,
-                    pass,
-                    frame_rtv_ptr,
-                ) {
-                    self.return_texture_scratch(textures);
-                    return Err(error);
+        let (mut textures_buf, first) = if effect.textures.is_empty() {
+            (None, 0)
+        } else {
+            let mut textures = self.take_texture_scratch();
+            let first = match self.pool.filtered_into(placed, &mut textures) {
+                Some(first) => first,
+                None => {
+                    if let Err(error) = self.allocate_into(
+                        gpu,
+                        &effect.textures,
+                        &effect.steps,
+                        &mut textures,
+                        pass,
+                        frame_rtv_ptr,
+                    ) {
+                        self.return_texture_scratch(textures);
+                        return Err(error);
+                    }
+                    0
                 }
-                0
-            }
+            };
+            (Some(textures), first)
         };
-        let reads_frame = effect.steps[first..].iter().any(EffectStep::reads_frame);
-        let snapshot = reads_frame.then(|| self.snapshot.clone()).flatten();
-        let result = (|| -> Result<()> {
+        let steps = &effect.steps[first..];
+        let all_prepared = steps.iter().enumerate().all(|(offset, _)| {
+            self.can_use_prepared(gpu, self.prepared_step(custom_index, first + offset))
+                .is_some()
+        });
+        let result = if all_prepared {
+            let textures_slice = textures_buf.as_deref().unwrap_or(&[]);
             let sources = Sources {
-                textures: &textures,
+                textures: textures_slice,
+                snapshot: self.snapshot.as_ref(),
+                image: None,
+            };
+            let mut dispatches = 0usize;
+            let mut unbound_vs_count = 0usize;
+            let mut stale = Some(effect.bounds);
+            let run_res = (|| -> Result<()> {
+                for (step_offset, step) in steps.iter().enumerate() {
+                    let step_index = first + step_offset;
+                    if step.reads_frame()
+                        && let Some(area) = stale.take()
+                    {
+                        let snapshot = sources.snapshot.context("the frame isn't available")?;
+                        copy_area_cached(gpu.context, frame, &snapshot.texture, area, pass);
+                    }
+                    let ps = self
+                        .prepared_step(custom_index, step_index)
+                        .context("prepared step missing")?;
+                    match step {
+                        EffectStep::Compute { .. } => {
+                            let unbound_vs =
+                                self.compute_prepared(gpu, step, &sources, ps, pass)?;
+                            if unbound_vs {
+                                unbound_vs_count += 1;
+                            }
+                            dispatches += 1;
+                        }
+                        EffectStep::Draw {
+                            target: EffectTarget::Frame,
+                            area,
+                            ..
+                        }
+                        | EffectStep::Program {
+                            target: EffectTarget::Frame,
+                            area,
+                            ..
+                        } => {
+                            let area = area.context("a draw to the frame needs an area")?;
+                            let [width, height] = frame.size;
+                            let scissors = effect_scissor(area, Some(&placed.clip), width, height)
+                                .map(|drawn| parts(frame.regions, drawn.into()))
+                                .unwrap_or_default();
+                            if !scissors.is_empty() {
+                                self.draw_prepared(
+                                    gpu,
+                                    step,
+                                    &sources,
+                                    ps,
+                                    DrawTarget {
+                                        view: frame.view,
+                                        target_res_ptr: 0,
+                                        is_frame_target: true,
+                                        size: frame.size,
+                                        scissors: scissors.as_slice(),
+                                    },
+                                    pass,
+                                )?;
+                                invalidate_snapshot_for_scissors(pass, scissors.as_slice());
+                                stale = Some(stale.map_or(area, |stale| stale.union(&area)));
+                            }
+                        }
+                        EffectStep::Draw { .. } | EffectStep::Program { .. } => {
+                            self.draw_offscreen_prepared(gpu, step, &sources, ps, pass)?;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            #[cfg(test)]
+            {
+                self.dispatches += dispatches;
+                self.vs_srv_unbinds += unbound_vs_count;
+            }
+            #[cfg(not(test))]
+            let _ = (dispatches, unbound_vs_count);
+            run_res
+        } else {
+            let reads_frame = steps.iter().any(EffectStep::reads_frame);
+            let snapshot = reads_frame.then(|| self.snapshot.clone()).flatten();
+            let textures_slice = textures_buf.as_deref().unwrap_or(&[]);
+            let sources = Sources {
+                textures: textures_slice,
                 snapshot: snapshot.as_ref(),
                 image: None,
             };
             // The part of the frame that changed since it was last copied to the snapshot.
             let mut stale = Some(effect.bounds);
-            for (step_offset, step) in effect.steps[first..].iter().enumerate() {
-                let step_index = first + step_offset;
-                if step.reads_frame()
-                    && let Some(area) = stale.take()
-                {
-                    let snapshot = snapshot.as_ref().context("the frame isn't available")?;
-                    copy_area(gpu.context, frame, &snapshot.texture, area);
-                }
-                let prepared = self.prepared_step(custom_index, step_index);
-                match step {
-                    EffectStep::Compute { .. } => {
-                        self.compute(gpu, step, &sources, prepared, pass)?;
+            (|| -> Result<()> {
+                for (step_offset, step) in steps.iter().enumerate() {
+                    let step_index = first + step_offset;
+                    if step.reads_frame()
+                        && let Some(area) = stale.take()
+                    {
+                        let snapshot = snapshot.as_ref().context("the frame isn't available")?;
+                        copy_area_cached(gpu.context, frame, &snapshot.texture, area, pass);
                     }
-                    EffectStep::Draw {
-                        target: EffectTarget::Frame,
-                        area,
-                        ..
-                    }
-                    | EffectStep::Program {
-                        target: EffectTarget::Frame,
-                        area,
-                        ..
-                    } => {
-                        let area = area.context("a draw to the frame needs an area")?;
-                        let [width, height] = frame.size;
-                        let scissors = effect_scissor(area, Some(&placed.clip), width, height)
-                            .map(|drawn| parts(frame.regions, drawn.into()))
-                            .unwrap_or_default();
-                        if !scissors.is_empty() {
-                            self.draw(
-                                gpu,
-                                step,
-                                &sources,
-                                prepared,
-                                DrawTarget {
-                                    view: frame.view,
-                                    target_res_ptr: 0,
-                                    is_frame_target: true,
-                                    size: frame.size,
-                                    scissors: scissors.as_slice(),
-                                },
-                                pass,
-                            )?;
-                            stale = Some(stale.map_or(area, |stale| stale.union(&area)));
+                    let prepared = self.prepared_step(custom_index, step_index);
+                    match step {
+                        EffectStep::Compute { .. } => {
+                            self.compute(gpu, step, &sources, prepared, pass)?;
+                        }
+                        EffectStep::Draw {
+                            target: EffectTarget::Frame,
+                            area,
+                            ..
+                        }
+                        | EffectStep::Program {
+                            target: EffectTarget::Frame,
+                            area,
+                            ..
+                        } => {
+                            let area = area.context("a draw to the frame needs an area")?;
+                            let [width, height] = frame.size;
+                            let scissors = effect_scissor(area, Some(&placed.clip), width, height)
+                                .map(|drawn| parts(frame.regions, drawn.into()))
+                                .unwrap_or_default();
+                            if !scissors.is_empty() {
+                                self.draw(
+                                    gpu,
+                                    step,
+                                    &sources,
+                                    prepared,
+                                    DrawTarget {
+                                        view: frame.view,
+                                        target_res_ptr: 0,
+                                        is_frame_target: true,
+                                        size: frame.size,
+                                        scissors: scissors.as_slice(),
+                                    },
+                                    pass,
+                                )?;
+                                invalidate_snapshot_for_scissors(pass, scissors.as_slice());
+                                stale = Some(stale.map_or(area, |stale| stale.union(&area)));
+                            }
+                        }
+                        EffectStep::Draw { .. } | EffectStep::Program { .. } => {
+                            self.draw_offscreen(gpu, step, &sources, prepared, pass)?;
                         }
                     }
-                    EffectStep::Draw { .. } | EffectStep::Program { .. } => {
-                        self.draw_offscreen(gpu, step, &sources, prepared, pass)?;
-                    }
                 }
+                Ok(())
+            })()
+        };
+        if let Some(textures) = textures_buf.take() {
+            if result.is_ok() {
+                self.pool.save_filter(placed, &textures, Rc::ptr_eq);
             }
-            self.pool.save_filter(placed, &textures, Rc::ptr_eq);
-            Ok(())
-        })();
-        self.return_texture_scratch(textures);
+            self.return_texture_scratch(textures);
+        }
         result
     }
 
@@ -1795,7 +2474,14 @@ impl Effects {
             if pass.target != TargetBinding::View(frame_rtv_ptr) {
                 pass.target = TargetBinding::Unknown;
             }
-            pass.unbind_draw_srvs(gpu.context);
+            let unbound_vs = pass.unbind_draw_srvs(gpu.context);
+            #[cfg(test)]
+            if unbound_vs {
+                self.vs_srv_unbinds += 1;
+            }
+            #[cfg(not(test))]
+            let _ = unbound_vs;
+            pass.unbind_compute_resources(gpu.context);
         }
         result
     }
@@ -1924,6 +2610,38 @@ impl Effects {
         result
     }
 
+    fn compute_prepared(
+        &self,
+        gpu: GpuContext<'_>,
+        step: &EffectStep,
+        sources: &Sources<'_>,
+        ps: PreparedStep,
+        pass: &mut EffectPassState,
+    ) -> Result<bool> {
+        let EffectStep::Compute { workgroups, .. } = *step else {
+            anyhow::bail!("not a compute step");
+        };
+        let ranges = &self.prepared_uniforms
+            [ps.uniform_start as usize..ps.uniform_start as usize + ps.uniform_len()];
+        let const_binding = if ps.const_range.is_some() {
+            ResolvedBinding::Table(ps.const_range)
+        } else {
+            ResolvedBinding::None
+        };
+        self.compute_with_resolved(
+            gpu,
+            ComputeStepState {
+                step,
+                sources,
+                shader_index: ps.shader_index as usize,
+                workgroups,
+                const_binding,
+                uniforms: ResolvedUniforms::Prepared(ranges),
+            },
+            pass,
+        )
+    }
+
     fn resolve_shader_index(
         &mut self,
         device: &ID3D11Device,
@@ -1936,6 +2654,9 @@ impl Effects {
             return Ok(ps.shader_index as usize);
         }
         let (source, entry_points) = step.shader();
+        if let Some(idx) = self.lookup_cached_shader_index(&source, entry_points) {
+            return Ok(idx as usize);
+        }
         let program = Program::new(&source, entry_points);
         if !self.local_shaders.contains_key(&program)
             && !self.ensure_shader(device, &source, entry_points)?
@@ -1957,9 +2678,22 @@ impl Effects {
         prepared: Option<PreparedStep>,
         pass: &mut EffectPassState,
     ) -> Result<()> {
+        if let Some(ps) = self.can_use_prepared(gpu, prepared) {
+            let unbound_vs = self.compute_prepared(gpu, step, sources, ps, pass)?;
+            #[cfg(test)]
+            {
+                if unbound_vs {
+                    self.vs_srv_unbinds += 1;
+                }
+                self.dispatches += 1;
+            }
+            #[cfg(not(test))]
+            let _ = unbound_vs;
+            return Ok(());
+        }
         let EffectStep::Compute {
             workgroups: [x, y], ..
-        } = step
+        } = *step
         else {
             anyhow::bail!("not a compute step");
         };
@@ -1970,28 +2704,28 @@ impl Effects {
         };
         self.ensure_fixed(gpu.device)?;
 
-        // Pre-resolve uniform/storage bindings once before taking immutable borrows for zero-clone binding.
         let use_prepared = gpu.context1.is_some() && self.frame_uniforms.active;
         let uses_const_slot = cs_bindings.uses_cbv(CONSTANTS_SLOT as usize);
-        let const_values = [*x, *y, 1, 0].map(f32::from_bits);
-        let const_table_range = if uses_const_slot && use_prepared {
+        let const_values = [x, y, 1, 0].map(f32::from_bits);
+        let const_binding = if !uses_const_slot {
+            ResolvedBinding::None
+        } else if let Some(table_range) = if use_prepared {
             match prepared {
                 Some(ps) => ps.const_range.is_some().then_some(ps.const_range),
                 None => self.frame_uniforms.slot_for(&const_values),
             }
         } else {
             None
-        };
-        let const_fallback = if uses_const_slot && const_table_range.is_none() {
-            Some(self.buffer_index(
+        } {
+            ResolvedBinding::Table(table_range)
+        } else {
+            ResolvedBinding::Fallback(self.buffer_index(
                 gpu.device,
                 gpu.context,
                 BufferKind::Uniform,
                 16,
                 &const_values,
             )?)
-        } else {
-            None
         };
         let mut resolved_slots = [ResolvedBinding::None; 16];
         let mut overflow_resolved: Option<Vec<(usize, ResolvedBinding)>> = None;
@@ -2006,7 +2740,7 @@ impl Effects {
                     } else {
                         let table_range = if use_prepared {
                             match prepared {
-                                Some(ps) if current_uniform_idx < ps.uniform_len as usize => {
+                                Some(ps) if current_uniform_idx < ps.uniform_len() => {
                                     let r = self.prepared_uniforms
                                         [ps.uniform_start as usize + current_uniform_idx];
                                     r.is_some().then_some(r)
@@ -2056,50 +2790,117 @@ impl Effects {
                 }
             }
         }
-        let resolved_for = |slot: usize| -> ResolvedBinding {
-            if slot < resolved_slots.len() {
-                resolved_slots[slot]
-            } else {
-                overflow_resolved
-                    .as_ref()
-                    .and_then(|list| list.iter().find(|&&(s, _)| s == slot).map(|&(_, r)| r))
-                    .unwrap_or(ResolvedBinding::None)
+        let unbound_vs = self.compute_with_resolved(
+            gpu,
+            ComputeStepState {
+                step,
+                sources,
+                shader_index,
+                workgroups: [x, y],
+                const_binding,
+                uniforms: ResolvedUniforms::Fallback {
+                    inline: &resolved_slots,
+                    overflow: overflow_resolved.as_deref(),
+                },
+            },
+            pass,
+        )?;
+        #[cfg(test)]
+        {
+            if unbound_vs {
+                self.vs_srv_unbinds += 1;
             }
-        };
+            self.dispatches += 1;
+        }
+        #[cfg(not(test))]
+        let _ = unbound_vs;
+        Ok(())
+    }
 
-        let Some(Shaders::Compute(shader, _)) =
+    fn compute_with_resolved(
+        &self,
+        gpu: GpuContext<'_>,
+        state: ComputeStepState<'_>,
+        pass: &mut EffectPassState,
+    ) -> Result<bool> {
+        let ComputeStepState {
+            step,
+            sources,
+            shader_index,
+            workgroups: [x, y],
+            const_binding,
+            uniforms,
+        } = state;
+        let Some(Shaders::Compute(shader, cs_bindings)) =
             self.shader_table.get(shader_index).and_then(Option::as_ref)
         else {
             anyhow::bail!("the shader isn't ready");
         };
+        let cs_bindings = *cs_bindings;
         let context = gpu.context;
         let context1 = gpu.context1;
         let fixed = self.fixed.as_ref().context("effect fixed state missing")?;
-        let mut max_cs_srv = 0usize;
-        let mut bound_uav = false;
-        let unbound_vs = pass.unbind_draw_srvs(context);
-        #[cfg(test)]
-        if unbound_vs {
-            self.vs_srv_unbinds += 1;
-        }
-        #[cfg(not(test))]
-        let _ = unbound_vs;
 
-        // SAFETY: everything belongs to this device, and the slices outlive the calls. Any active
-        // render target and draw SRVs are unbound before attaching compute UAVs/SRVs.
+        let target_uav = if step
+            .resources()
+            .iter()
+            .any(|binding| matches!(binding, EffectBinding::Target))
+        {
+            let (texture, mip) = match step.target() {
+                EffectTarget::Texture { index, mip } => (
+                    sources
+                        .textures
+                        .get(index)
+                        .context("no such effect texture")?,
+                    mip,
+                ),
+                EffectTarget::Image => (sources.image.context("no image to write")?, 0),
+                EffectTarget::Frame | EffectTarget::Kept => {
+                    anyhow::bail!("only a compute step's target is a storage texture")
+                }
+            };
+            let mip_views = texture.mip(mip)?;
+            anyhow::ensure!(
+                mip_views.storage.is_some(),
+                "a step can't write this format"
+            );
+            Some((texture.texture.as_raw() as usize, &mip_views.storage))
+        } else {
+            None
+        };
+
+        let mut unbound_vs = false;
+        // SAFETY: everything belongs to this device, and the slices outlive the calls. Conflicting
+        // RTVs and SRVs for the target UAV are unbound before attaching the UAV, and the new UAV is
+        // bound before CS SRVs so any prior UAV is released before being read.
         unsafe {
             if pass.target != TargetBinding::Unbound {
                 context.OMSetRenderTargets(None, None);
                 pass.target = TargetBinding::Unbound;
+            }
+            if let Some((uav_res_ptr, uav_view)) = target_uav {
+                pass.unbind_ps_srv_for_resource(context, uav_res_ptr);
+                pass.unbind_cs_srv_for_resource(context, uav_res_ptr);
+                unbound_vs = pass.unbind_vs_srvs(context);
+                let uav_view_ptr = uav_view.as_ref().map_or(0, |v| v.as_raw() as usize);
+                if pass.cs_uav_view_ptr != uav_view_ptr || uav_view_ptr == 0 {
+                    context.CSSetUnorderedAccessViews(0, 1, Some(uav_view), None);
+                    pass.cs_uav_res_ptr = uav_res_ptr;
+                    pass.cs_uav_view_ptr = uav_view_ptr;
+                }
+            } else {
+                pass.unbind_cs_uav(context);
             }
             let cs_ptr = shader.as_raw() as usize;
             if pass.cs_ptr != cs_ptr {
                 context.CSSetShader(shader, None);
                 pass.cs_ptr = cs_ptr;
             }
-            if uses_const_slot {
-                if let (Some(context1), Some(table_range)) = (context1, const_table_range) {
-                    if pass.cs_cbv_slots[CONSTANTS_SLOT as usize] != table_range.0 {
+            match const_binding {
+                ResolvedBinding::Table(table_range) => {
+                    if let Some(context1) = context1
+                        && pass.cs_cbv_slots[CONSTANTS_SLOT as usize] != table_range.0
+                    {
                         let first = table_range.first_constant();
                         let num = table_range.num_constants();
                         context1.CSSetConstantBuffers1(
@@ -2111,26 +2912,38 @@ impl Effects {
                         );
                         pass.cs_cbv_slots[CONSTANTS_SLOT as usize] = table_range.0;
                     }
-                } else if let Some(idx) = const_fallback {
+                }
+                ResolvedBinding::Fallback(idx) => {
                     context.CSSetConstantBuffers(
                         CONSTANTS_SLOT,
                         Some(slice::from_ref(&self.buffers[idx].buffer)),
                     );
                     pass.cs_cbv_slots[CONSTANTS_SLOT as usize] = u32::MAX;
                 }
+                ResolvedBinding::None => {}
             }
             let mut cs_srv_batch = SrvBatch::new();
             let mut flush_cs_srv = |slot: u32, views: &[Option<ID3D11ShaderResourceView>]| {
                 context.CSSetShaderResources(slot, Some(views));
             };
+            let mut uniform_idx = 0usize;
             for (slot, binding) in step.resources().iter().enumerate() {
                 let slot_u32 = slot as u32;
                 match binding {
                     EffectBinding::Frame | EffectBinding::FramePixel => {
                         if cs_bindings.uses_srv(slot) {
                             let snapshot = sources.snapshot.context("the frame isn't available")?;
-                            cs_srv_batch.push(slot, &snapshot.whole, &mut flush_cs_srv);
-                            max_cs_srv = slot + 1;
+                            let view = &snapshot.whole;
+                            let ptr = view.as_ref().map_or(0, |v| v.as_raw() as usize);
+                            if slot >= TRACKED_CS_SRVS || pass.cs_srv_ptrs[slot] != ptr || ptr == 0
+                            {
+                                cs_srv_batch.push(slot, view, &mut flush_cs_srv);
+                                if slot < TRACKED_CS_SRVS {
+                                    pass.cs_srv_ptrs[slot] = ptr;
+                                    pass.cs_srv_res_ptrs[slot] = snapshot.texture.as_raw() as usize;
+                                }
+                                pass.max_cs_srv = pass.max_cs_srv.max(slot + 1);
+                            }
                         }
                     }
                     EffectBinding::Texture(index) => {
@@ -2139,8 +2952,17 @@ impl Effects {
                                 .textures
                                 .get(*index)
                                 .context("no such effect texture")?;
-                            cs_srv_batch.push(slot, &texture.whole, &mut flush_cs_srv);
-                            max_cs_srv = slot + 1;
+                            let view = &texture.whole;
+                            let ptr = view.as_ref().map_or(0, |v| v.as_raw() as usize);
+                            if slot >= TRACKED_CS_SRVS || pass.cs_srv_ptrs[slot] != ptr || ptr == 0
+                            {
+                                cs_srv_batch.push(slot, view, &mut flush_cs_srv);
+                                if slot < TRACKED_CS_SRVS {
+                                    pass.cs_srv_ptrs[slot] = ptr;
+                                    pass.cs_srv_res_ptrs[slot] = texture.texture.as_raw() as usize;
+                                }
+                                pass.max_cs_srv = pass.max_cs_srv.max(slot + 1);
+                            }
                         }
                     }
                     EffectBinding::TextureMip(index, mip) => {
@@ -2150,8 +2972,16 @@ impl Effects {
                                 .get(*index)
                                 .context("no such effect texture")?;
                             let view = &texture.mip(*mip)?.source;
-                            cs_srv_batch.push(slot, view, &mut flush_cs_srv);
-                            max_cs_srv = slot + 1;
+                            let ptr = view.as_ref().map_or(0, |v| v.as_raw() as usize);
+                            if slot >= TRACKED_CS_SRVS || pass.cs_srv_ptrs[slot] != ptr || ptr == 0
+                            {
+                                cs_srv_batch.push(slot, view, &mut flush_cs_srv);
+                                if slot < TRACKED_CS_SRVS {
+                                    pass.cs_srv_ptrs[slot] = ptr;
+                                    pass.cs_srv_res_ptrs[slot] = texture.texture.as_raw() as usize;
+                                }
+                                pass.max_cs_srv = pass.max_cs_srv.max(slot + 1);
+                            }
                         }
                     }
                     EffectBinding::Image(image) => {
@@ -2160,28 +2990,21 @@ impl Effects {
                                 .images
                                 .get(&Rc::as_ptr(image))
                                 .context("effect image wasn't prepared")?;
-                            cs_srv_batch.push(slot, &image.texture.whole, &mut flush_cs_srv);
-                            max_cs_srv = slot + 1;
+                            let view = &image.texture.whole;
+                            let ptr = view.as_ref().map_or(0, |v| v.as_raw() as usize);
+                            if slot >= TRACKED_CS_SRVS || pass.cs_srv_ptrs[slot] != ptr || ptr == 0
+                            {
+                                cs_srv_batch.push(slot, view, &mut flush_cs_srv);
+                                if slot < TRACKED_CS_SRVS {
+                                    pass.cs_srv_ptrs[slot] = ptr;
+                                    pass.cs_srv_res_ptrs[slot] =
+                                        image.texture.texture.as_raw() as usize;
+                                }
+                                pass.max_cs_srv = pass.max_cs_srv.max(slot + 1);
+                            }
                         }
                     }
-                    EffectBinding::Target => {
-                        let mip = match step.target() {
-                            EffectTarget::Texture { index, mip } => sources
-                                .textures
-                                .get(index)
-                                .context("no such effect texture")?
-                                .mip(mip)?,
-                            EffectTarget::Image => {
-                                sources.image.context("no image to write")?.mip(0)?
-                            }
-                            EffectTarget::Frame | EffectTarget::Kept => {
-                                anyhow::bail!("only a compute step's target is a storage texture")
-                            }
-                        };
-                        anyhow::ensure!(mip.storage.is_some(), "a step can't write this format");
-                        context.CSSetUnorderedAccessViews(0, 1, Some(&mip.storage), None);
-                        bound_uav = true;
-                    }
+                    EffectBinding::Target => {}
                     EffectBinding::LinearSampler => {
                         if cs_bindings.uses_sampler(slot) {
                             let bit = 1u16.checked_shl(slot_u32).unwrap_or(0);
@@ -2192,61 +3015,119 @@ impl Effects {
                             }
                         }
                     }
-                    EffectBinding::Uniform(_) => match resolved_for(slot) {
-                        ResolvedBinding::Table(table_range) => {
-                            if let Some(context1) = context1 {
-                                let bound = pass.cs_cbv_slots.get_mut(slot);
-                                if bound.as_deref() != Some(&table_range.0) {
-                                    let first = table_range.first_constant();
-                                    let num = table_range.num_constants();
-                                    context1.CSSetConstantBuffers1(
-                                        slot_u32,
-                                        1,
-                                        Some(&self.frame_uniforms.buffer),
-                                        Some(&first),
-                                        Some(&num),
-                                    );
-                                    if let Some(bound) = bound {
-                                        *bound = table_range.0;
+                    EffectBinding::Uniform(_) => {
+                        let resolved = resolve_uniform_slot(uniforms, slot, uniform_idx);
+                        uniform_idx += 1;
+                        match resolved {
+                            ResolvedBinding::Table(table_range) => {
+                                if let Some(context1) = context1 {
+                                    let bound = pass.cs_cbv_slots.get_mut(slot);
+                                    if bound.as_deref() != Some(&table_range.0) {
+                                        let first = table_range.first_constant();
+                                        let num = table_range.num_constants();
+                                        context1.CSSetConstantBuffers1(
+                                            slot_u32,
+                                            1,
+                                            Some(&self.frame_uniforms.buffer),
+                                            Some(&first),
+                                            Some(&num),
+                                        );
+                                        if let Some(bound) = bound {
+                                            *bound = table_range.0;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        ResolvedBinding::Fallback(idx) => {
-                            context.CSSetConstantBuffers(
-                                slot_u32,
-                                Some(slice::from_ref(&self.buffers[idx].buffer)),
-                            );
-                            if let Some(bound) = pass.cs_cbv_slots.get_mut(slot) {
-                                *bound = u32::MAX;
+                            ResolvedBinding::Fallback(idx) => {
+                                context.CSSetConstantBuffers(
+                                    slot_u32,
+                                    Some(slice::from_ref(&self.buffers[idx].buffer)),
+                                );
+                                if let Some(bound) = pass.cs_cbv_slots.get_mut(slot) {
+                                    *bound = u32::MAX;
+                                }
                             }
+                            ResolvedBinding::None => {}
                         }
-                        ResolvedBinding::None => {}
-                    },
+                    }
                     EffectBinding::Storage(_) => {
-                        if let ResolvedBinding::Fallback(idx) = resolved_for(slot) {
-                            cs_srv_batch.push(slot, &self.buffers[idx].view, &mut flush_cs_srv);
-                            max_cs_srv = slot + 1;
+                        if let ResolvedBinding::Fallback(idx) = resolve_storage_slot(uniforms, slot)
+                        {
+                            let view = &self.buffers[idx].view;
+                            let ptr = view.as_ref().map_or(0, |v| v.as_raw() as usize);
+                            if slot >= TRACKED_CS_SRVS || pass.cs_srv_ptrs[slot] != ptr || ptr == 0
+                            {
+                                cs_srv_batch.push(slot, view, &mut flush_cs_srv);
+                                if slot < TRACKED_CS_SRVS {
+                                    pass.cs_srv_ptrs[slot] = ptr;
+                                    pass.cs_srv_res_ptrs[slot] = 0;
+                                }
+                                pass.max_cs_srv = pass.max_cs_srv.max(slot + 1);
+                            }
                         }
                     }
                 }
             }
             cs_srv_batch.flush(&mut flush_cs_srv);
-            context.Dispatch(*x, *y, 1);
-            if bound_uav {
-                context.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
-            }
-            if max_cs_srv > 0 {
-                unbind_shader_resources(max_cs_srv, |slot, unbound| {
-                    context.CSSetShaderResources(slot, Some(unbound));
-                });
-            }
+            context.Dispatch(x, y, 1);
         }
-        #[cfg(test)]
-        {
-            self.dispatches += 1;
+        Ok(unbound_vs)
+    }
+
+    fn draw_offscreen_prepared(
+        &self,
+        gpu: GpuContext<'_>,
+        step: &EffectStep,
+        sources: &Sources<'_>,
+        ps: PreparedStep,
+        pass: &mut EffectPassState,
+    ) -> Result<()> {
+        let (EffectStep::Draw { target, area, .. } | EffectStep::Program { target, area, .. }) =
+            step
+        else {
+            anyhow::bail!("not a draw");
+        };
+        let (texture, mip): (&Texture, u32) = match *target {
+            EffectTarget::Kept => {
+                let image = step.kept_image().context("no kept image to draw to")?;
+                let image = self.images.get(&Rc::as_ptr(image));
+                (&image.context("no kept image to draw to")?.texture, 0)
+            }
+            EffectTarget::Texture { index, mip } => {
+                let texture = sources.textures.get(index);
+                (texture.context("no such effect texture")?, mip)
+            }
+            EffectTarget::Image => (sources.image.context("no image to draw to")?, 0),
+            EffectTarget::Frame => anyhow::bail!("not an offscreen draw"),
+        };
+        let size = texture.description.size.map(|side| (side >> mip).max(1));
+        let view = &texture.mip(mip)?.target;
+        let whole = match area {
+            Some(area) => effect_scissor(*area, None, size[0], size[1]),
+            None => {
+                let view = view.as_ref().context("can't draw to this format")?;
+                // SAFETY: the view belongs to this device.
+                unsafe { gpu.context.ClearRenderTargetView(view, &[0.0; 4]) };
+                Some([0, 0, size[0], size[1]])
+            }
+        };
+        match whole {
+            Some(scissor) => self.draw_prepared(
+                gpu,
+                step,
+                sources,
+                ps,
+                DrawTarget {
+                    view,
+                    target_res_ptr: texture.texture.as_raw() as usize,
+                    is_frame_target: false,
+                    size,
+                    scissors: &[scissor.into()],
+                },
+                pass,
+            ),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn draw_offscreen(
@@ -2257,6 +3138,9 @@ impl Effects {
         prepared: Option<PreparedStep>,
         pass: &mut EffectPassState,
     ) -> Result<()> {
+        if let Some(ps) = self.can_use_prepared(gpu, prepared) {
+            return self.draw_offscreen_prepared(gpu, step, sources, ps, pass);
+        }
         let (EffectStep::Draw { target, area, .. } | EffectStep::Program { target, area, .. }) =
             step
         else {
@@ -2322,6 +3206,46 @@ impl Effects {
         result
     }
 
+    fn draw_prepared(
+        &self,
+        gpu: GpuContext<'_>,
+        step: &EffectStep,
+        sources: &Sources<'_>,
+        ps: PreparedStep,
+        target: DrawTarget<'_>,
+        pass: &mut EffectPassState,
+    ) -> Result<()> {
+        let is_zero_constants = match step {
+            EffectStep::Draw { vertices, .. } => vertices.start == 0,
+            EffectStep::Program {
+                vertices,
+                instances,
+                ..
+            } => vertices.start == 0 && instances.start == 0,
+            EffectStep::Compute { .. } => anyhow::bail!("not a draw"),
+        };
+        let ranges = &self.prepared_uniforms
+            [ps.uniform_start as usize..ps.uniform_start as usize + ps.uniform_len()];
+        let const_binding = if ps.const_range.is_some() {
+            ResolvedBinding::Table(ps.const_range)
+        } else {
+            ResolvedBinding::None
+        };
+        self.draw_with_resolved(
+            gpu,
+            DrawStepState {
+                step,
+                sources,
+                shader_index: ps.shader_index as usize,
+                const_binding,
+                is_zero_constants,
+                uniforms: ResolvedUniforms::Prepared(ranges),
+                target,
+            },
+            pass,
+        )
+    }
+
     fn draw_inner(
         &mut self,
         gpu: GpuContext<'_>,
@@ -2331,31 +3255,18 @@ impl Effects {
         draw_target: DrawTarget<'_>,
         pass: &mut EffectPassState,
     ) -> Result<()> {
-        let DrawTarget {
-            view: target,
-            target_res_ptr,
-            is_frame_target,
-            size: [width, height],
-            scissors,
-        } = draw_target;
-        let (blend, vertices, instances) = match step {
-            EffectStep::Draw {
-                blend, vertices, ..
-            } => (*blend, vertices, 0..1),
+        if let Some(ps) = self.can_use_prepared(gpu, prepared) {
+            return self.draw_prepared(gpu, step, sources, ps, draw_target, pass);
+        }
+        let (vertices, instances) = match step {
+            EffectStep::Draw { vertices, .. } => (vertices, 0..1),
             EffectStep::Program {
-                blend,
                 vertices,
                 instances,
                 ..
-            } => (*blend, vertices, instances.clone()),
+            } => (vertices, instances.clone()),
             EffectStep::Compute { .. } => anyhow::bail!("not a draw"),
         };
-        let vertex_count = u32::try_from(vertices.len()).context("too many vertices in effect")?;
-        vertices
-            .start
-            .checked_add(vertex_count)
-            .context("effect vertex range overflows u32")?;
-        anyhow::ensure!(target.is_some(), "can't draw to this format");
         let shader_index = self.resolve_shader_index(gpu.device, step, prepared)?;
         let (vs_bindings, ps_bindings) =
             match self.shader_table.get(shader_index).and_then(Option::as_ref) {
@@ -2368,25 +3279,25 @@ impl Effects {
         let uses_const_slot = vs_bindings.uses_cbv(CONSTANTS_SLOT as usize);
         let is_zero_constants = vertices.start == 0 && instances.start == 0;
         let const_values = [vertices.start, instances.start, 0, 0].map(f32::from_bits);
-        let const_table_range = if uses_const_slot && !is_zero_constants && use_prepared {
+        let const_binding = if !uses_const_slot || is_zero_constants {
+            ResolvedBinding::None
+        } else if let Some(table_range) = if use_prepared {
             match prepared {
                 Some(ps) => ps.const_range.is_some().then_some(ps.const_range),
                 None => self.frame_uniforms.slot_for(&const_values),
             }
         } else {
             None
-        };
-        let const_fallback = if uses_const_slot && !is_zero_constants && const_table_range.is_none()
-        {
-            Some(self.buffer_index(
+        } {
+            ResolvedBinding::Table(table_range)
+        } else {
+            ResolvedBinding::Fallback(self.buffer_index(
                 gpu.device,
                 gpu.context,
                 BufferKind::Uniform,
                 16,
                 &const_values,
             )?)
-        } else {
-            None
         };
         let mut resolved_slots = [ResolvedBinding::None; 16];
         let mut overflow_resolved: Option<Vec<(usize, ResolvedBinding)>> = None;
@@ -2401,7 +3312,7 @@ impl Effects {
                     } else {
                         let table_range = if use_prepared {
                             match prepared {
-                                Some(ps) if current_uniform_idx < ps.uniform_len as usize => {
+                                Some(ps) if current_uniform_idx < ps.uniform_len() => {
                                     let r = self.prepared_uniforms
                                         [ps.uniform_start as usize + current_uniform_idx];
                                     r.is_some().then_some(r)
@@ -2451,22 +3362,70 @@ impl Effects {
                 }
             }
         }
-        let resolved_for = |slot: usize| -> ResolvedBinding {
-            if slot < resolved_slots.len() {
-                resolved_slots[slot]
-            } else {
-                overflow_resolved
-                    .as_ref()
-                    .and_then(|list| list.iter().find(|&&(s, _)| s == slot).map(|&(_, r)| r))
-                    .unwrap_or(ResolvedBinding::None)
-            }
-        };
+        self.draw_with_resolved(
+            gpu,
+            DrawStepState {
+                step,
+                sources,
+                shader_index,
+                const_binding,
+                is_zero_constants,
+                uniforms: ResolvedUniforms::Fallback {
+                    inline: &resolved_slots,
+                    overflow: overflow_resolved.as_deref(),
+                },
+                target: draw_target,
+            },
+            pass,
+        )
+    }
 
-        let Some(Shaders::Draw(vertex, fragment, _, _)) =
+    fn draw_with_resolved(
+        &self,
+        gpu: GpuContext<'_>,
+        state: DrawStepState<'_>,
+        pass: &mut EffectPassState,
+    ) -> Result<()> {
+        let DrawStepState {
+            step,
+            sources,
+            shader_index,
+            const_binding,
+            is_zero_constants,
+            uniforms,
+            target:
+                DrawTarget {
+                    view: target,
+                    target_res_ptr,
+                    is_frame_target,
+                    size: [width, height],
+                    scissors,
+                },
+        } = state;
+        let (blend, vertices, instances) = match step {
+            EffectStep::Draw {
+                blend, vertices, ..
+            } => (*blend, vertices, 0..1),
+            EffectStep::Program {
+                blend,
+                vertices,
+                instances,
+                ..
+            } => (*blend, vertices, instances.clone()),
+            EffectStep::Compute { .. } => anyhow::bail!("not a draw"),
+        };
+        let vertex_count = u32::try_from(vertices.len()).context("too many vertices in effect")?;
+        vertices
+            .start
+            .checked_add(vertex_count)
+            .context("effect vertex range overflows u32")?;
+        anyhow::ensure!(target.is_some(), "can't draw to this format");
+        let Some(Shaders::Draw(vertex, fragment, vs_bindings, ps_bindings)) =
             self.shader_table.get(shader_index).and_then(Option::as_ref)
         else {
             anyhow::bail!("the shader isn't ready");
         };
+        let (vs_bindings, ps_bindings) = (*vs_bindings, *ps_bindings);
         let context = gpu.context;
         let context1 = gpu.context1;
         let fixed = self.fixed.as_ref().context("effect fixed state missing")?;
@@ -2475,8 +3434,10 @@ impl Effects {
             EffectBlend::SourceOver => &fixed.source_over,
         };
         let target_ptr = target.as_ref().map_or(0, |view| view.as_raw() as usize);
+        pass.unbind_cs_uav(context);
         if pass.target != TargetBinding::View(target_ptr) && !is_frame_target {
             pass.unbind_ps_srv_for_resource(context, target_res_ptr);
+            pass.unbind_cs_srv_for_resource(context, target_res_ptr);
         }
 
         // SAFETY: everything belongs to this device, and the slices outlive the calls.
@@ -2486,11 +3447,15 @@ impl Effects {
                 context.OMSetRenderTargets(Some(slice::from_ref(target)), None);
                 pass.target = TargetBinding::View(target_ptr);
             }
-            if !pass.draw_initialized {
+            if !pass.depth_disabled {
                 context.OMSetDepthStencilState(None, 0);
-                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                pass.draw_initialized = true;
+                pass.depth_disabled = true;
             }
+            if !pass.topology_set {
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                pass.topology_set = true;
+            }
+            pass.draw_ran = true;
             if pass.blend != Some(blend) {
                 context.OMSetBlendState(blend_state, None, u32::MAX);
                 pass.blend = Some(blend);
@@ -2517,7 +3482,7 @@ impl Effects {
                 context.PSSetShader(fragment, None);
                 pass.ps_ptr = ps_ptr;
             }
-            if uses_const_slot {
+            if vs_bindings.uses_cbv(CONSTANTS_SLOT as usize) {
                 if is_zero_constants {
                     if !pass.vs_zero_constants_bound {
                         context.VSSetConstantBuffers(
@@ -2527,35 +3492,43 @@ impl Effects {
                         pass.vs_zero_constants_bound = true;
                         pass.vs_cbv_slots[CONSTANTS_SLOT as usize] = u32::MAX;
                     }
-                } else if let (Some(context1), Some(table_range)) = (context1, const_table_range) {
-                    if pass.vs_zero_constants_bound
-                        || pass.vs_cbv_slots[CONSTANTS_SLOT as usize] != table_range.0
-                    {
-                        let first = table_range.first_constant();
-                        let num = table_range.num_constants();
-                        context1.VSSetConstantBuffers1(
-                            CONSTANTS_SLOT,
-                            1,
-                            Some(&self.frame_uniforms.buffer),
-                            Some(&first),
-                            Some(&num),
-                        );
-                        pass.vs_zero_constants_bound = false;
-                        pass.vs_cbv_slots[CONSTANTS_SLOT as usize] = table_range.0;
+                } else {
+                    match const_binding {
+                        ResolvedBinding::Table(table_range) => {
+                            if let Some(context1) = context1
+                                && (pass.vs_zero_constants_bound
+                                    || pass.vs_cbv_slots[CONSTANTS_SLOT as usize] != table_range.0)
+                            {
+                                let first = table_range.first_constant();
+                                let num = table_range.num_constants();
+                                context1.VSSetConstantBuffers1(
+                                    CONSTANTS_SLOT,
+                                    1,
+                                    Some(&self.frame_uniforms.buffer),
+                                    Some(&first),
+                                    Some(&num),
+                                );
+                                pass.vs_zero_constants_bound = false;
+                                pass.vs_cbv_slots[CONSTANTS_SLOT as usize] = table_range.0;
+                            }
+                        }
+                        ResolvedBinding::Fallback(idx) => {
+                            context.VSSetConstantBuffers(
+                                CONSTANTS_SLOT,
+                                Some(slice::from_ref(&self.buffers[idx].buffer)),
+                            );
+                            pass.vs_zero_constants_bound = false;
+                            pass.vs_cbv_slots[CONSTANTS_SLOT as usize] = u32::MAX;
+                        }
+                        ResolvedBinding::None => {}
                     }
-                } else if let Some(idx) = const_fallback {
-                    context.VSSetConstantBuffers(
-                        CONSTANTS_SLOT,
-                        Some(slice::from_ref(&self.buffers[idx].buffer)),
-                    );
-                    pass.vs_zero_constants_bound = false;
-                    pass.vs_cbv_slots[CONSTANTS_SLOT as usize] = u32::MAX;
                 }
             }
             let mut ps_srv_batch = SrvBatch::new();
             let mut flush_ps_srv = |slot: u32, views: &[Option<ID3D11ShaderResourceView>]| {
                 context.PSSetShaderResources(slot, Some(views));
             };
+            let mut uniform_idx = 0usize;
             for (slot, binding) in step.resources().iter().enumerate() {
                 let slot_u32 = slot as u32;
                 match binding {
@@ -2643,62 +3616,83 @@ impl Effects {
                             }
                         }
                     }
-                    EffectBinding::Uniform(_) => match resolved_for(slot) {
-                        ResolvedBinding::Table(table_range) => {
-                            if let Some(context1) = context1 {
-                                let first = table_range.first_constant();
-                                let num = table_range.num_constants();
-                                if vs_bindings.uses_cbv(slot) {
-                                    let bound = pass.vs_cbv_slots.get_mut(slot);
-                                    if bound.as_deref() != Some(&table_range.0) {
-                                        context1.VSSetConstantBuffers1(
-                                            slot_u32,
-                                            1,
-                                            Some(&self.frame_uniforms.buffer),
-                                            Some(&first),
-                                            Some(&num),
-                                        );
-                                        if let Some(bound) = bound {
-                                            *bound = table_range.0;
+                    EffectBinding::Uniform(_) => {
+                        let resolved = resolve_uniform_slot(uniforms, slot, uniform_idx);
+                        uniform_idx += 1;
+                        match resolved {
+                            ResolvedBinding::Table(table_range) => {
+                                if let Some(context1) = context1 {
+                                    let first = table_range.first_constant();
+                                    let num = table_range.num_constants();
+                                    if vs_bindings.uses_cbv(slot) {
+                                        let bound = pass.vs_cbv_slots.get_mut(slot);
+                                        if bound.as_deref() != Some(&table_range.0) {
+                                            context1.VSSetConstantBuffers1(
+                                                slot_u32,
+                                                1,
+                                                Some(&self.frame_uniforms.buffer),
+                                                Some(&first),
+                                                Some(&num),
+                                            );
+                                            if let Some(bound) = bound {
+                                                *bound = table_range.0;
+                                            }
+                                            if slot == 0 {
+                                                pass.dirty_vs_cbv0 = true;
+                                            } else if slot == 1 {
+                                                pass.dirty_vs_cbv1 = true;
+                                            }
                                         }
+                                    }
+                                    if ps_bindings.uses_cbv(slot) {
+                                        let bound = pass.ps_cbv_slots.get_mut(slot);
+                                        if bound.as_deref() != Some(&table_range.0) {
+                                            context1.PSSetConstantBuffers1(
+                                                slot_u32,
+                                                1,
+                                                Some(&self.frame_uniforms.buffer),
+                                                Some(&first),
+                                                Some(&num),
+                                            );
+                                            if let Some(bound) = bound {
+                                                *bound = table_range.0;
+                                            }
+                                            if slot == 0 {
+                                                pass.dirty_ps_cbv0 = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ResolvedBinding::Fallback(idx) => {
+                                let buffer = Some(slice::from_ref(&self.buffers[idx].buffer));
+                                if vs_bindings.uses_cbv(slot) {
+                                    context.VSSetConstantBuffers(slot_u32, buffer);
+                                    if let Some(bound) = pass.vs_cbv_slots.get_mut(slot) {
+                                        *bound = u32::MAX;
+                                    }
+                                    if slot == 0 {
+                                        pass.dirty_vs_cbv0 = true;
+                                    } else if slot == 1 {
+                                        pass.dirty_vs_cbv1 = true;
                                     }
                                 }
                                 if ps_bindings.uses_cbv(slot) {
-                                    let bound = pass.ps_cbv_slots.get_mut(slot);
-                                    if bound.as_deref() != Some(&table_range.0) {
-                                        context1.PSSetConstantBuffers1(
-                                            slot_u32,
-                                            1,
-                                            Some(&self.frame_uniforms.buffer),
-                                            Some(&first),
-                                            Some(&num),
-                                        );
-                                        if let Some(bound) = bound {
-                                            *bound = table_range.0;
-                                        }
+                                    context.PSSetConstantBuffers(slot_u32, buffer);
+                                    if let Some(bound) = pass.ps_cbv_slots.get_mut(slot) {
+                                        *bound = u32::MAX;
+                                    }
+                                    if slot == 0 {
+                                        pass.dirty_ps_cbv0 = true;
                                     }
                                 }
                             }
+                            ResolvedBinding::None => {}
                         }
-                        ResolvedBinding::Fallback(idx) => {
-                            let buffer = Some(slice::from_ref(&self.buffers[idx].buffer));
-                            if vs_bindings.uses_cbv(slot) {
-                                context.VSSetConstantBuffers(slot_u32, buffer);
-                                if let Some(bound) = pass.vs_cbv_slots.get_mut(slot) {
-                                    *bound = u32::MAX;
-                                }
-                            }
-                            if ps_bindings.uses_cbv(slot) {
-                                context.PSSetConstantBuffers(slot_u32, buffer);
-                                if let Some(bound) = pass.ps_cbv_slots.get_mut(slot) {
-                                    *bound = u32::MAX;
-                                }
-                            }
-                        }
-                        ResolvedBinding::None => {}
-                    },
+                    }
                     EffectBinding::Storage(_) => {
-                        if let ResolvedBinding::Fallback(idx) = resolved_for(slot) {
+                        if let ResolvedBinding::Fallback(idx) = resolve_storage_slot(uniforms, slot)
+                        {
                             let view = &self.buffers[idx].view;
                             if vs_bindings.uses_srv(slot) {
                                 context.VSSetShaderResources(slot_u32, Some(slice::from_ref(view)));
@@ -2998,23 +3992,11 @@ impl Texture {
 }
 
 impl FixedState {
-    fn new(device: &ID3D11Device) -> Result<Self> {
-        let sampler_description = D3D11_SAMPLER_DESC {
-            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-            MipLODBias: 0.0,
-            MaxAnisotropy: 1,
-            ComparisonFunc: D3D11_COMPARISON_ALWAYS,
-            BorderColor: [0.0; 4],
-            MinLOD: 0.0,
-            MaxLOD: D3D11_FLOAT32_MAX,
+    fn new(device: &ID3D11Device, shared_sampler: Option<ID3D11SamplerState>) -> Result<Self> {
+        let sampler = match shared_sampler {
+            Some(sampler) => Some(sampler),
+            None => create_linear_clamp_sampler(device)?,
         };
-        let mut sampler = None;
-        // SAFETY: the description and the output slot outlive the call.
-        unsafe { device.CreateSamplerState(&sampler_description, Some(&mut sampler)) }
-            .context("creating the effect sampler")?;
         let blend_state = |source_over: bool| -> Result<ID3D11BlendState> {
             let (enable, below) = match source_over {
                 true => (true, D3D11_BLEND_INV_SRC_ALPHA),
@@ -3416,18 +4398,85 @@ fn parts(regions: &[DamageRegion], area: DamageRegion) -> DamageParts {
     result
 }
 
-/// Copies what is redrawn of `area`. No other part of the snapshot is read.
-fn copy_area(
+#[inline]
+fn resolve_uniform_slot(
+    uniforms: ResolvedUniforms<'_>,
+    slot: usize,
+    uniform_idx: usize,
+) -> ResolvedBinding {
+    match uniforms {
+        ResolvedUniforms::Prepared(ranges) => ranges
+            .get(uniform_idx)
+            .copied()
+            .filter(|range| range.is_some())
+            .map_or(ResolvedBinding::None, ResolvedBinding::Table),
+        ResolvedUniforms::Fallback { inline, overflow } => {
+            if slot < inline.len() {
+                inline[slot]
+            } else {
+                overflow
+                    .and_then(|list| list.iter().find(|&&(s, _)| s == slot).map(|&(_, r)| r))
+                    .unwrap_or(ResolvedBinding::None)
+            }
+        }
+    }
+}
+
+#[inline]
+fn resolve_storage_slot(uniforms: ResolvedUniforms<'_>, slot: usize) -> ResolvedBinding {
+    match uniforms {
+        ResolvedUniforms::Prepared(_) => ResolvedBinding::None,
+        ResolvedUniforms::Fallback { inline, overflow } => {
+            if slot < inline.len() {
+                inline[slot]
+            } else {
+                overflow
+                    .and_then(|list| list.iter().find(|&&(s, _)| s == slot).map(|&(_, r)| r))
+                    .unwrap_or(ResolvedBinding::None)
+            }
+        }
+    }
+}
+
+#[inline]
+fn region_contains(outer: DamageRegion, inner: DamageRegion) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
+}
+
+#[inline]
+fn invalidate_snapshot_for_scissors(pass: &mut EffectPassState, scissors: &[DamageRegion]) {
+    if let Some(valid) = pass.snapshot_valid
+        && scissors
+            .iter()
+            .any(|scissor| !valid.intersect(*scissor).is_empty())
+    {
+        pass.snapshot_valid = None;
+    }
+}
+
+/// Copies what is redrawn of `area`, skipping the copy if `pass.snapshot_valid` already covers it.
+fn copy_area_cached(
     context: &ID3D11DeviceContext,
     frame: &Frame<'_>,
     snapshot: &ID3D11Texture2D,
     area: Bounds<ScaledPixels>,
+    pass: &mut EffectPassState,
 ) {
     let [width, height] = frame.size;
     let Some(area) = effect_scissor(area, None, width, height) else {
         return;
     };
-    for &part in parts(frame.regions, area.into()).as_slice() {
+    let needed = DamageRegion::from(area);
+    if pass
+        .snapshot_valid
+        .is_some_and(|valid| region_contains(valid, needed))
+    {
+        return;
+    }
+    for &part in parts(frame.regions, needed).as_slice() {
         let [left, top, right, bottom] =
             [part.left, part.top, part.right, part.bottom].map(|edge| edge as u32);
         let source = D3D11_BOX {
@@ -3452,6 +4501,7 @@ fn copy_area(
             );
         }
     }
+    pass.snapshot_valid = Some(needed);
 }
 
 fn texture_usage(format: EffectFormat) -> D3D11_BIND_FLAG {
@@ -5596,6 +6646,209 @@ mod tests {
         assert!(renderer.effects.release_idle());
         assert!(renderer.effects.kept_pool.is_empty());
         assert_eq!(renderer.effects.kept_pool_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn interleaved_effects_and_scene_batches_preserve_pass_state_and_pixels() -> Result<()> {
+        use gpui::{ContentMask, Quad};
+        let mut renderer = test_renderer(64, 64)?;
+        let full = bounds(0., 0., 64., 64.);
+        let clip = ContentMask { bounds: full };
+        let mut s = Scene::default();
+        // Base red quad across the frame.
+        s.insert_primitive(Quad {
+            bounds: full,
+            content_mask: clip,
+            background: gpui::rgb(0xff0000).into(),
+            ..Default::default()
+        });
+        // First Customs batch: channel rotation turns red -> blue on the left half.
+        s.insert_primitive(PaintCustom::backdrop_effect(
+            Rc::new(test_effects::channel_rotation([0., 0., 32., 64.], SIZE)),
+            ContentMask {
+                bounds: bounds(0., 0., 32., 64.),
+            },
+        ));
+        // Intervening regular quad batch: green strip in the middle.
+        s.insert_primitive(Quad {
+            bounds: bounds(16., 0., 32., 64.),
+            content_mask: clip,
+            background: gpui::rgb(0x00ff00).into(),
+            ..Default::default()
+        });
+        // Second Customs batch in the same frame: invert right half (red -> cyan, green -> magenta).
+        s.insert_primitive(PaintCustom::backdrop_effect(
+            Rc::new(test_effects::inversion([32., 0., 32., 64.], SIZE)),
+            ContentMask {
+                bounds: bounds(32., 0., 32., 64.),
+            },
+        ));
+        // Final regular quad after the second Customs batch: blue square at bottom-right.
+        s.insert_primitive(Quad {
+            bounds: bounds(48., 48., 16., 16.),
+            content_mask: clip,
+            background: gpui::rgb(0x0000ff).into(),
+            ..Default::default()
+        });
+        s.finish();
+
+        let image = render(&mut renderer, &s)?;
+        assert_eq!(pixel(&image, 8, 32), BLUE);
+        assert_eq!(pixel(&image, 24, 32), GREEN);
+        assert_eq!(pixel(&image, 40, 32), MAGENTA);
+        assert_eq!(pixel(&image, 56, 16), CYAN);
+        assert_eq!(pixel(&image, 56, 56), BLUE);
+        Ok(())
+    }
+
+    #[test]
+    fn ping_pong_compute_chain_and_snapshot_reuse_render_accurately() -> Result<()> {
+        const ROTATE_CS: EffectShader = EffectShader {
+            label: "ping_pong_rotate_cs",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var src: texture_2d<f32>;
+                @group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
+                @compute @workgroup_size(8, 8)
+                fn main(@builtin(global_invocation_id) id: vec3u) {
+                    let c = textureLoad(src, vec2i(id.xy), 0);
+                    textureStore(dst, vec2i(id.xy), vec4f(c.g, c.b, c.r, c.a));
+                }
+            ",
+        };
+        const BLIT_DRAW: EffectShader = EffectShader {
+            label: "ping_pong_blit_draw",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var src: texture_2d<f32>;
+                @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    var corners = array(vec2f(-1., -1.), vec2f(1., -1.), vec2f(-1., 1.), vec2f(1., 1.));
+                    return vec4f(corners[i], 0., 1.);
+                }
+                @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+                    return textureLoad(src, vec2i(pos.xy), 0);
+                }
+            ",
+        };
+
+        let mut renderer = test_renderer(64, 64)?;
+        let kept = test_effects::kept_image(SIZE);
+        // Three compute steps ping-ponging tex0 -> tex1 -> tex0 (3 channel rotations = identity),
+        // preceded by a Kept write (which does not modify Frame, exercising snapshot reuse) and
+        // followed by a Frame inversion (which must observe the updated Frame after the draw).
+        let ping_pong = BackdropEffect {
+            bounds: bounds(0., 0., 64., 64.),
+            textures: vec![
+                EffectTexture {
+                    size: SIZE,
+                    format: EffectFormat::Rgba8Unorm,
+                    mip_levels: 1,
+                },
+                EffectTexture {
+                    size: SIZE,
+                    format: EffectFormat::Rgba8Unorm,
+                    mip_levels: 1,
+                },
+            ],
+            steps: vec![
+                EffectStep::Compute {
+                    shader: ROTATE_CS,
+                    entry: "main",
+                    bindings: vec![EffectBinding::Frame, EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 0, mip: 0 },
+                    workgroups: [8, 8],
+                },
+                EffectStep::Compute {
+                    shader: ROTATE_CS,
+                    entry: "main",
+                    bindings: vec![EffectBinding::Texture(0), EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 1, mip: 0 },
+                    workgroups: [8, 8],
+                },
+                EffectStep::Compute {
+                    shader: ROTATE_CS,
+                    entry: "main",
+                    bindings: vec![EffectBinding::Texture(1), EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 0, mip: 0 },
+                    workgroups: [8, 8],
+                },
+                EffectStep::Draw {
+                    shader: BLIT_DRAW,
+                    vertex: "vs",
+                    fragment: "fs",
+                    bindings: vec![EffectBinding::Texture(0)],
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..4,
+                    area: Some(bounds(0., 0., 64., 64.)),
+                },
+            ],
+        };
+        let frame_scene = scene([
+            test_effects::keep(kept),
+            ping_pong,
+            test_effects::inversion([0., 0., 32., 64.], SIZE),
+        ]);
+        // `scene(...)` paints a red quad underneath. After keep + 3x rotate (still red):
+        // left half inverted -> cyan, right half remains red.
+        let image = render(&mut renderer, &frame_scene)?;
+        assert_eq!(pixel(&image, 16, 32), CYAN);
+        assert_eq!(pixel(&image, 48, 32), RED);
+        Ok(())
+    }
+
+    #[test]
+    fn shader_fast_cache_invalidates_when_generated_program_is_released() -> Result<()> {
+        let make_program = |r: f32, g: f32, b: f32| {
+            Arc::new(gpui::EffectProgram {
+                label: "fast_cache_program".into(),
+                source: format!(
+                    "
+                    @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {{
+                        var corners = array(vec2f(-1., -1.), vec2f(1., -1.), vec2f(-1., 1.), vec2f(1., 1.));
+                        return vec4f(corners[i], 0., 1.);
+                    }}
+                    @fragment fn fs() -> @location(0) vec4f {{
+                        return vec4f({r}, {g}, {b}, 1.0);
+                    }}
+                    "
+                ),
+            })
+        };
+        let program_scene = |program: &Arc<gpui::EffectProgram>| {
+            scene([BackdropEffect {
+                bounds: bounds(0., 0., 64., 64.),
+                textures: Vec::new(),
+                steps: vec![EffectStep::Program {
+                    program: program.clone(),
+                    vertex: "vs",
+                    fragment: "fs",
+                    bindings: Vec::new(),
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..4,
+                    instances: 0..1,
+                    area: Some(bounds(0., 0., 64., 64.)),
+                }],
+            }])
+        };
+
+        let mut renderer = test_renderer(64, 64)?;
+        let first = make_program(0.0, 1.0, 0.0);
+        // Render twice so the second frame populates and hits `shader_fast_cache`.
+        let img1 = render(&mut renderer, &program_scene(&first))?;
+        assert_eq!(pixel(&img1, 32, 32), GREEN);
+        let img1_cached = render(&mut renderer, &program_scene(&first))?;
+        assert_eq!(pixel(&img1_cached, 32, 32), GREEN);
+        drop(first);
+
+        // Trigger `release_programs` with a new generated program that reuses the freed slot.
+        let second = make_program(0.0, 0.0, 1.0);
+        let img2 = render(&mut renderer, &program_scene(&second))?;
+        assert_eq!(pixel(&img2, 32, 32), BLUE);
+        let img2_cached = render(&mut renderer, &program_scene(&second))?;
+        assert_eq!(pixel(&img2_cached, 32, 32), BLUE);
         Ok(())
     }
 }
