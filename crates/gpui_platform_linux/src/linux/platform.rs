@@ -2192,6 +2192,33 @@ fn latin_name_of_symbol_key(state: &State, keycode: Keycode) -> Option<char> {
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
+fn us_symbol_beside_digits(state: &State, keycode: Keycode, shift: bool) -> Option<char> {
+    let symbol = match (keycode.raw(), shift) {
+        (20, false) => '-',
+        (20, true) => '_',
+        (21, false) => '=',
+        (21, true) => '+',
+        _ => return None,
+    };
+    let keymap = state.get_keymap();
+    let layout = state.key_get_layout(keycode);
+    if layout == xkb::LAYOUT_INVALID {
+        return None;
+    }
+    let types_latin_letter = |keycode| {
+        let keysyms = keymap.key_get_syms_by_level(Keycode::new(keycode), layout, 0);
+        matches!(keysyms, [keysym] if keysym.key_char().is_some_and(|character| {
+            character.is_ascii_alphabetic()
+        }))
+    };
+    let has_letters = (24..=33)
+        .chain(38..=46)
+        .chain(52..=58)
+        .any(types_latin_letter);
+    (!has_letters).then_some(symbol)
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn keystroke_from_xkb(
     state: &State,
     mut modifiers: gpui::Modifiers,
@@ -2319,7 +2346,9 @@ pub(super) fn keystroke_from_xkb(
                 } else {
                     name
                 }
-            } else if let Some(key_en) = guess_ascii(keycode, modifiers.shift) {
+            } else if let Some(key_en) = guess_ascii(keycode, modifiers.shift)
+                .or_else(|| us_symbol_beside_digits(state, keycode, modifiers.shift))
+            {
                 String::from(key_en)
             } else {
                 // A key without a US symbol is named after the character it types, such as `ü`.
@@ -3638,6 +3667,47 @@ mod tests {
                 (binding.key, binding.modifiers),
                 "{layout} {key_name}"
             );
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn minus_and_equal_shortcuts_use_ascii_symbols_on_layouts_without_latin_letters() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        for (layouts, active, typed) in [
+            ("kz", 0, ["ө", "һ"]),
+            ("us,kz", 1, ["ө", "һ"]),
+            ("am", 0, ["է", "ղ"]),
+            ("th", 0, ["ข", "ช"]),
+            ("mn", 0, ["е", "щ"]),
+            ("tj", 0, ["ғ", "ӯ"]),
+        ] {
+            let keymap = xkb::Keymap::new_from_names(
+                &context,
+                "",
+                "pc105",
+                layouts,
+                "",
+                None,
+                xkb::COMPILE_NO_FLAGS,
+            )
+            .expect("test keymap should compile");
+            let control = 1 << keymap.mod_get_index(xkb::MOD_NAME_CTRL);
+            let shift = 1 << keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
+            let press = |held| {
+                let mut state = State::new(&keymap);
+                state.update_mask(held, 0, 0, 0, 0, active);
+                ["AE11", "AE12"].map(|name| {
+                    let keycode = keymap.key_by_name(name).expect("the key exists");
+                    keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode)
+                })
+            };
+            let keys = |held| press(held).map(|keystroke| keystroke.key);
+            assert_eq!(keys(control), ["-", "="], "{layouts}");
+            assert_eq!(keys(control | shift), ["_", "+"], "{layouts}");
+            assert_eq!(keys(0), ["-", "="], "{layouts}");
+            let text = press(0).map(|keystroke| keystroke.key_char);
+            assert_eq!(text, typed.map(|text| Some(text.to_owned())), "{layouts}");
         }
     }
 
