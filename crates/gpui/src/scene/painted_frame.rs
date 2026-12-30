@@ -1,8 +1,10 @@
+use std::cell::RefCell;
+
 use super::{
     BatchIterator, CompositeGroup, DrawOrder, MonochromeSprite, PaintCustom, PaintedPath,
     PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow, SubpixelSprite, Underline,
 };
-use crate::effect::EffectImages;
+use crate::effect::{CanonicalKeptImages, EffectImages};
 
 /// What a scene painted, kept to tell whether a later scene looks the same.
 #[derive(Default)]
@@ -15,6 +17,7 @@ pub struct PaintedFrame {
     subpixel_sprites: Vec<SubpixelSprite>,
     polychrome_sprites: Vec<PolychromeSprite>,
     effects: Vec<(DrawOrder, u64)>,
+    kept_images: RefCell<CanonicalKeptImages>,
     effect_images: EffectImages,
     groups: Vec<CompositeGroup>,
     root_opacity: f32,
@@ -39,7 +42,10 @@ impl PaintedFrame {
         record_slice(&mut self.subpixel_sprites, &scene.subpixel_sprites);
         record_slice(&mut self.polychrome_sprites, &scene.polychrome_sprites);
         self.effects.clear();
-        self.effects.extend(effects(scene));
+        let kept = self.kept_images.get_mut();
+        kept.populate(scene);
+        self.effects.extend(effects(scene, kept));
+        kept.clear_and_trim();
         self.effect_images.keep(scene);
         record_slice(&mut self.groups, &scene.composite.groups);
         self.root_opacity = scene.composite.root_opacity;
@@ -124,8 +130,6 @@ impl PaintedFrame {
             && self.subpixel_sprites.len() == scene.subpixel_sprites.len()
             && self.polychrome_sprites.len() == scene.polychrome_sprites.len()
             && self.effects.len() == scene.customs.len()
-            // An animated effect is often the only difference.
-            && self.effects.iter().copied().eq(effects(scene))
             && self.groups == scene.composite.groups
             && self.quads == scene.quads
             // A spinner or a progress ring changes only paths, and there are far fewer of
@@ -136,14 +140,24 @@ impl PaintedFrame {
             && self.polychrome_sprites == scene.polychrome_sprites
             && self.shadows == scene.shadows
             && self.underlines == scene.underlines
+            && {
+                let mut kept = self.kept_images.borrow_mut();
+                kept.populate(scene);
+                let matched = self.effects.iter().copied().eq(effects(scene, &kept));
+                kept.clear_and_trim();
+                matched
+            }
     }
 }
 
-fn effects(scene: &Scene) -> impl Iterator<Item = (DrawOrder, u64)> {
+fn effects<'a>(
+    scene: &'a Scene,
+    kept: &'a CanonicalKeptImages,
+) -> impl Iterator<Item = (DrawOrder, u64)> + 'a {
     scene
         .customs
         .iter()
-        .filter_map(|custom| Some((custom.order, custom.effect()?.content_key())))
+        .filter_map(|custom| Some((custom.order, custom.effect()?.content_key_with(kept))))
 }
 
 fn record_slice<T: Clone>(previous: &mut Vec<T>, current: &[T]) {
@@ -486,5 +500,192 @@ mod tests {
         assert!(!painted.matches(&plain));
         assert!(painted.record(&plain));
         assert!(painted.matches(&plain));
+    }
+
+    #[test]
+    fn recycled_kept_images_match_across_pointer_swaps_and_reject_unsafe_cases() {
+        use crate::{EffectContents, EffectFormat, EffectShader, EffectTexture, ScaledPixels};
+        const KEPT_SHADER: EffectShader = EffectShader {
+            label: "kept_test",
+            source: "@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0.); }
+                     @fragment fn fs() -> @location(0) vec4f { return vec4f(1.); }",
+            half_source: None,
+        };
+        let make_kept = |size: [u32; 2]| {
+            Rc::new(EffectImage {
+                texture: EffectTexture {
+                    size,
+                    format: EffectFormat::Rgba8Unorm,
+                    mip_levels: 1,
+                },
+                contents: EffectContents::Kept,
+            })
+        };
+        let rect = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(w), ScaledPixels(h)),
+        };
+        let write_step = |image: &Rc<EffectImage>, blend, area| EffectStep::Draw {
+            shader: KEPT_SHADER,
+            vertex: "vs",
+            fragment: "fs",
+            bindings: vec![EffectBinding::Frame, EffectBinding::Image(image.clone())],
+            target: EffectTarget::Kept,
+            blend,
+            vertices: 0..3,
+            area,
+        };
+        let read_step = |image: &Rc<EffectImage>, area| EffectStep::Draw {
+            shader: KEPT_SHADER,
+            vertex: "vs",
+            fragment: "fs",
+            bindings: vec![EffectBinding::Frame, EffectBinding::Image(image.clone())],
+            target: EffectTarget::Frame,
+            blend: EffectBlend::Replace,
+            vertices: 0..3,
+            area: Some(area),
+        };
+        let group_scene = |img_a: &Rc<EffectImage>, img_b: &Rc<EffectImage>, swap_readers: bool| {
+            let mut s = scene(&[]);
+            let a = rect(0., 0., 20., 20.);
+            let b = rect(30., 0., 20., 20.);
+            for (area, img) in [(a, img_a), (b, img_b)] {
+                s.insert_primitive(PaintCustom::backdrop_effect(
+                    Rc::new(BackdropEffect {
+                        bounds: area,
+                        textures: Vec::new(),
+                        steps: vec![write_step(img, EffectBlend::Replace, None)],
+                    }),
+                    ContentMask { bounds: area },
+                ));
+            }
+            let (read_a, read_b) = if swap_readers {
+                (img_b, img_a)
+            } else {
+                (img_a, img_b)
+            };
+            for (area, img) in [(a, read_a), (b, read_b)] {
+                s.insert_primitive(PaintCustom::backdrop_effect(
+                    Rc::new(BackdropEffect {
+                        bounds: area,
+                        textures: Vec::new(),
+                        steps: vec![read_step(img, area)],
+                    }),
+                    ContentMask { bounds: area },
+                ));
+            }
+            s.finish();
+            s
+        };
+
+        let img1 = make_kept([64, 64]);
+        let img2 = make_kept([64, 64]);
+        let mut painted = PaintedFrame::default();
+        assert!(painted.record(&group_scene(&img1, &img2, false)));
+        // Swapping recycled Rc<EffectImage> allocations across unchanged groups still matches.
+        assert!(painted.matches(&group_scene(&img2, &img1, false)));
+        assert!(painted.matches(&group_scene(
+            &make_kept([64, 64]),
+            &make_kept([64, 64]),
+            false
+        )));
+        // Different texture size does not match.
+        assert!(!painted.matches(&group_scene(&make_kept([128, 64]), &img2, false)));
+        // Swapping which kept image each reader binds does not match.
+        assert!(!painted.matches(&group_scene(&img1, &img2, true)));
+
+        // Uncanonicalizable kept images (read-before-write, blended first write, partial first
+        // write, or reader extending outside writer bounds) stay keyed by pointer identity.
+        let unsafe_cases: [(&str, Box<dyn Fn(&Rc<EffectImage>) -> Scene>); 4] = [
+            (
+                "read_before_write",
+                Box::new(|img| {
+                    let area = rect(0., 0., 20., 20.);
+                    let mut s = scene(&[]);
+                    s.insert_primitive(PaintCustom::backdrop_effect(
+                        Rc::new(BackdropEffect {
+                            bounds: area,
+                            textures: Vec::new(),
+                            steps: vec![read_step(img, area)],
+                        }),
+                        ContentMask { bounds: area },
+                    ));
+                    s.finish();
+                    s
+                }),
+            ),
+            (
+                "blended_first_write",
+                Box::new(|img| {
+                    let area = rect(0., 0., 20., 20.);
+                    let mut s = scene(&[]);
+                    s.insert_primitive(PaintCustom::backdrop_effect(
+                        Rc::new(BackdropEffect {
+                            bounds: area,
+                            textures: Vec::new(),
+                            steps: vec![write_step(img, EffectBlend::SourceOver, None)],
+                        }),
+                        ContentMask { bounds: area },
+                    ));
+                    s.finish();
+                    s
+                }),
+            ),
+            (
+                "partial_first_write",
+                Box::new(|img| {
+                    let area = rect(0., 0., 20., 20.);
+                    let mut s = scene(&[]);
+                    s.insert_primitive(PaintCustom::backdrop_effect(
+                        Rc::new(BackdropEffect {
+                            bounds: area,
+                            textures: Vec::new(),
+                            steps: vec![write_step(img, EffectBlend::Replace, Some(area))],
+                        }),
+                        ContentMask { bounds: area },
+                    ));
+                    s.finish();
+                    s
+                }),
+            ),
+            (
+                "reader_outside_writer",
+                Box::new(|img| {
+                    let writer = rect(0., 0., 20., 20.);
+                    let reader = rect(0., 0., 30., 20.);
+                    let mut s = scene(&[]);
+                    s.insert_primitive(PaintCustom::backdrop_effect(
+                        Rc::new(BackdropEffect {
+                            bounds: writer,
+                            textures: Vec::new(),
+                            steps: vec![write_step(img, EffectBlend::Replace, None)],
+                        }),
+                        ContentMask { bounds: writer },
+                    ));
+                    s.insert_primitive(PaintCustom::backdrop_effect(
+                        Rc::new(BackdropEffect {
+                            bounds: reader,
+                            textures: Vec::new(),
+                            steps: vec![read_step(img, reader)],
+                        }),
+                        ContentMask { bounds: reader },
+                    ));
+                    s.finish();
+                    s
+                }),
+            ),
+        ];
+
+        for (name, build) in unsafe_cases {
+            let a = make_kept([64, 64]);
+            let b = make_kept([64, 64]);
+            let mut pf = PaintedFrame::default();
+            assert!(pf.record(&build(&a)), "{name} record");
+            assert!(pf.matches(&build(&a)), "{name} same pointer");
+            assert!(
+                !pf.matches(&build(&b)),
+                "{name} fresh pointer must not match"
+            );
+        }
     }
 }

@@ -1,0 +1,1 @@
+gpui: Canonicalize intra-frame `EffectContents::Kept` scratch image identities in `PaintedFrame` and `FrameDamage` so recycled kept-image pools do not defeat unchanged-frame skipping and partial damage, keep backdrop filter caching active when scenes combine many kept-image groups with cacheable filters, and switch effect content hashing to `FxHasher`.

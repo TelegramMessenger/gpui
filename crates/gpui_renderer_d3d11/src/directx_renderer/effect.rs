@@ -3539,4 +3539,138 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn kept_groups_and_cached_filters_match_full_redraw_across_recycled_images() -> Result<()> {
+        use gpui::{ContentMask, Quad};
+        const KEPT_SHADER: EffectShader = EffectShader {
+            label: "d3d11_kept_group_test",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var src: texture_2d<f32>;
+                @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    var corners = array(vec2f(-1., -1.), vec2f(1., -1.), vec2f(-1., 1.), vec2f(1., 1.));
+                    return vec4f(corners[i], 0., 1.);
+                }
+                @fragment fn copy_frag(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+                    return textureLoad(src, vec2i(pos.xy), 0);
+                }
+            ",
+        };
+        let make_kept = || {
+            Rc::new(EffectImage {
+                texture: EffectTexture {
+                    size: [64, 64],
+                    format: EffectFormat::Rgba8Unorm,
+                    mip_levels: 1,
+                },
+                contents: EffectContents::Kept,
+            })
+        };
+        let build_scene = |images: &[Rc<EffectImage>], caret: bool| {
+            let mut s = Scene::default();
+            let full = bounds(0., 0., 64., 64.);
+            let clip = ContentMask { bounds: full };
+            s.insert_primitive(Quad {
+                bounds: full,
+                content_mask: clip,
+                background: gpui::red().into(),
+                ..Default::default()
+            });
+            // 10 groups = 20 kept-image customs (> old 16-custom cap), each copying a tile.
+            for (i, img) in images.iter().enumerate() {
+                let x = (i % 5) as f32 * 8.;
+                let y = (i / 5) as f32 * 8.;
+                let area = bounds(x, y, 6., 6.);
+                let gclip = ContentMask { bounds: area };
+                s.insert_primitive(PaintCustom::backdrop_effect(
+                    Rc::new(BackdropEffect {
+                        bounds: area,
+                        textures: Vec::new(),
+                        steps: vec![EffectStep::Draw {
+                            shader: KEPT_SHADER,
+                            vertex: "vs",
+                            fragment: "copy_frag",
+                            bindings: vec![EffectBinding::Frame, EffectBinding::Image(img.clone())],
+                            target: EffectTarget::Kept,
+                            blend: EffectBlend::Replace,
+                            vertices: 0..4,
+                            area: None,
+                        }],
+                    }),
+                    gclip,
+                ));
+                s.insert_primitive(PaintCustom::backdrop_effect(
+                    Rc::new(BackdropEffect {
+                        bounds: area,
+                        textures: Vec::new(),
+                        steps: vec![EffectStep::Draw {
+                            shader: KEPT_SHADER,
+                            vertex: "vs",
+                            fragment: "copy_frag",
+                            bindings: vec![EffectBinding::Image(img.clone())],
+                            target: EffectTarget::Frame,
+                            blend: EffectBlend::Replace,
+                            vertices: 0..4,
+                            area: Some(area),
+                        }],
+                    }),
+                    gclip,
+                ));
+            }
+            // Backdrop filter on the lower half (y=32..64).
+            let mut filter = test_effects::channel_rotation([0., 32., 64., 32.], [64, 64]);
+            filter.bounds = bounds(0., 32., 64., 32.);
+            s.insert_primitive(PaintCustom::backdrop_effect(
+                Rc::new(filter),
+                ContentMask {
+                    bounds: bounds(0., 32., 64., 32.),
+                },
+            ));
+            // Small blinking caret drawn ABOVE the filter.
+            if caret {
+                s.insert_primitive(Quad {
+                    bounds: bounds(20., 40., 4., 12.),
+                    content_mask: clip,
+                    background: gpui::white().into(),
+                    ..Default::default()
+                });
+            }
+            s.finish();
+            s
+        };
+
+        let images_a: Vec<_> = (0..10).map(|_| make_kept()).collect();
+        let mut images_swapped = images_a.clone();
+        images_swapped.reverse();
+
+        let mut partial = test_renderer(64, 64)?;
+        let mut full = test_renderer(64, 64)?;
+
+        let frame1 = build_scene(&images_a, false);
+        partial.render_changes(&frame1, CLEAR, 1)?;
+        let got1 = partial.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(got1 == render(&mut full, &frame1)?);
+        let dispatches_after_1 = partial.effects.dispatches;
+        assert_eq!(dispatches_after_1, 1);
+
+        // Frame 2: same visuals with swapped kept Rc handles -> zero GPU runs, zero dispatches.
+        let frame2 = build_scene(&images_swapped, false);
+        let runs_before_2 = partial.effects.runs();
+        partial.render_changes(&frame2, CLEAR, 1)?;
+        assert_eq!(partial.effects.runs(), runs_before_2);
+        assert_eq!(partial.effects.dispatches, dispatches_after_1);
+
+        // Frame 3: caret appears above the filter while kept Rc handles swap again ->
+        // pixel-identical to full redraw AND filter compute dispatch is skipped via cache!
+        let frame3 = build_scene(&images_a, true);
+        partial.render_changes(&frame3, CLEAR, 1)?;
+        let got3 = partial.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(got3 == render(&mut full, &frame3)?);
+        assert_eq!(
+            partial.effects.dispatches, dispatches_after_1,
+            "unchanged filter below caret should hit the retained filter cache despite 20 kept customs"
+        );
+        Ok(())
+    }
 }

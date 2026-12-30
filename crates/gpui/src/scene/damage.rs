@@ -14,7 +14,7 @@ use crate::{
     PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite, TileId,
     TransformationMatrix, Underline,
     buffer_retention::{BufferRetention, shrink_vec},
-    effect::{EffectImages, effect_scissor},
+    effect::{CanonicalKeptImages, EffectImages, effect_scissor},
     point, size,
 };
 
@@ -518,6 +518,7 @@ struct Painted {
 #[derive(Default)]
 struct DamageScratch {
     next_painted: Vec<Painted>,
+    kept_images: CanonicalKeptImages,
     table_slots: Vec<u32>,
     next_chain: Vec<u32>,
     pairs: Vec<(usize, usize)>,
@@ -604,17 +605,33 @@ pub struct FrameDamage {
     recent: VecDeque<Damage>,
 }
 
+const MAX_FILTERS_TO_SCAN: usize = 16;
+const MAX_CUSTOMS_FOR_FILTERS: usize = 256;
+
 impl Scene {
     pub(crate) fn has_cacheable_filters(&self) -> bool {
-        const MAX_EFFECTS_TO_SCAN: usize = 16;
-        self.customs.len() <= MAX_EFFECTS_TO_SCAN
-            && self.composite_groups().is_empty()
-            && self
-                .customs
-                .iter()
-                .filter_map(PaintCustom::effect)
-                .any(|placed| placed.effect.filter_end().is_some())
+        if self.customs.len() > MAX_CUSTOMS_FOR_FILTERS || !self.composite_groups().is_empty() {
+            return false;
+        }
+        let mut filters = 0usize;
+        for placed in self.customs.iter().filter_map(PaintCustom::effect) {
+            if placed.effect.filter_end().is_some() {
+                filters += 1;
+                if filters > MAX_FILTERS_TO_SCAN {
+                    return false;
+                }
+            }
+        }
+        filters > 0
     }
+}
+
+struct FilterNode<'a> {
+    placed: &'a crate::PlacedEffect,
+    painted_index: usize,
+    area: DamageRegion,
+    filter_end: Option<usize>,
+    needed: bool,
 }
 
 impl FrameDamage {
@@ -631,44 +648,13 @@ impl FrameDamage {
             || !atlas.is_empty()
             || self.effect_environment != scene.effect_environment;
         self.effect_environment = scene.effect_environment;
-        let mut damage = self.advance(scene, atlas, target, buffer_count);
-        let mut filters = Vec::new();
-        if self.target.is_some() && scene.has_cacheable_filters() {
-            let mut start = 0;
-            let mut below: Vec<(DamageRegion, u64, &crate::BackdropEffect)> = Vec::new();
-            for batch in scene.batches() {
-                let offset = start;
-                start += batch_len(&batch);
-                let PrimitiveBatch::Customs(range) = batch else {
-                    continue;
-                };
-                let effects = scene.customs[range].iter().filter_map(PaintCustom::effect);
-                for (i, placed) in effects.enumerate() {
-                    let effect = &placed.effect;
-                    let area = DamageRegion::from(
-                        effect_scissor(effect.bounds, None, target.width, target.height)
-                            .unwrap_or_default(),
-                    );
-                    let mut inputs = FxHasher::default();
-                    for item in &self.painted[..offset + i] {
-                        if !area.intersect(item.region).is_empty() {
-                            inputs.write_u64(item.key);
-                        }
-                    }
-                    for &(region, hash, earlier) in &below {
-                        if !area.intersect(region).is_empty() || effect.shares_kept_image(earlier) {
-                            inputs.write_u64(hash);
-                        }
-                    }
-                    let inputs = inputs.finish();
-                    below.push((area, key(inputs, &self.painted[offset + i].key), effect));
-                    if let Some(first) = effect.filter_end() {
-                        let filter = key(inputs, &placed.steps_key(first));
-                        filters.push((std::ptr::from_ref(placed).addr(), filter, first));
-                    }
-                }
-            }
-        }
+        let mut damage = self.advance_frame(scene, atlas, target, buffer_count);
+        let filters = if self.target.is_some() && scene.has_cacheable_filters() {
+            self.plan_filters(scene, target)
+        } else {
+            Vec::new()
+        };
+        self.scratch.kept_images.clear_and_trim();
         damage.filtered = pool.plan(filters, reset);
         if buffer_count > 1
             && scene.has_effects()
@@ -678,6 +664,103 @@ impl FrameDamage {
             *last = last.over_effects(scene, [target.width, target.height], true);
         }
         damage
+    }
+
+    fn plan_filters(&self, scene: &Scene, target: FrameTarget) -> Vec<(usize, u64, usize)> {
+        let mut nodes = SmallVec::<[FilterNode<'_>; 32]>::new();
+        let mut start = 0usize;
+        for batch in scene.batches() {
+            if let PrimitiveBatch::Customs(range) = batch {
+                for placed in scene.customs[range].iter().filter_map(PaintCustom::effect) {
+                    let area = DamageRegion::from(
+                        effect_scissor(placed.effect.bounds, None, target.width, target.height)
+                            .unwrap_or_default(),
+                    );
+                    let filter_end = placed.effect.filter_end();
+                    nodes.push(FilterNode {
+                        placed,
+                        painted_index: start,
+                        area,
+                        filter_end,
+                        needed: filter_end.is_some(),
+                    });
+                    start += 1;
+                }
+            } else {
+                start += batch_len(&batch);
+            }
+        }
+
+        // Only filter effects and the earlier effects they transitively depend on need input hashes.
+        for i in (0..nodes.len()).rev() {
+            if nodes[i].needed {
+                continue;
+            }
+            let area = nodes[i].area;
+            let effect = &nodes[i].placed.effect;
+            if nodes[i + 1..].iter().any(|later| {
+                later.needed
+                    && (!area.intersect(later.area).is_empty()
+                        || later.placed.effect.shares_kept_image(effect))
+            }) {
+                nodes[i].needed = true;
+            }
+        }
+        nodes.retain(|node| node.needed);
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+
+        let mut union_area = DamageRegion::default();
+        for node in &nodes {
+            union_area = union_area.union(node.area);
+        }
+        let limit = nodes.last().map_or(0, |node| node.painted_index);
+        let mut hashers: SmallVec<[FxHasher; 16]> =
+            smallvec::smallvec![FxHasher::default(); nodes.len()];
+        let mut first_active = 0usize;
+        for (idx, item) in self.painted[..limit].iter().enumerate() {
+            while first_active < nodes.len() && nodes[first_active].painted_index <= idx {
+                first_active += 1;
+            }
+            if item.region.intersect(union_area).is_empty() {
+                continue;
+            }
+            for (node, hasher) in nodes[first_active..]
+                .iter()
+                .zip(&mut hashers[first_active..])
+            {
+                if !node.area.intersect(item.region).is_empty() {
+                    hasher.write_u64(item.key);
+                }
+            }
+        }
+
+        let mut below_hashes: SmallVec<[u64; 16]> = smallvec::smallvec![0; nodes.len()];
+        let mut filters = Vec::new();
+        for k in 0..nodes.len() {
+            let area = nodes[k].area;
+            let effect = &nodes[k].placed.effect;
+            for j in 0..k {
+                if !area.intersect(nodes[j].area).is_empty()
+                    || effect.shares_kept_image(&nodes[j].placed.effect)
+                {
+                    hashers[k].write_u64(below_hashes[j]);
+                }
+            }
+            let inputs = hashers[k].finish();
+            below_hashes[k] = key(inputs, &self.painted[nodes[k].painted_index].key);
+            if let Some(first) = nodes[k].filter_end {
+                let filter = key(
+                    inputs,
+                    &nodes[k]
+                        .placed
+                        .steps_key_with_kept(first, &self.scratch.kept_images),
+                );
+                filters.push((std::ptr::from_ref(nodes[k].placed).addr(), filter, first));
+            }
+        }
+        filters
     }
 
     /// Makes the next frames redraw everything, because the buffers' contents are unknown.
@@ -706,6 +789,18 @@ impl FrameDamage {
         target: FrameTarget,
         buffer_count: usize,
     ) -> Damage {
+        let damage = self.advance_frame(scene, atlas, target, buffer_count);
+        self.scratch.kept_images.clear_and_trim();
+        damage
+    }
+
+    fn advance_frame(
+        &mut self,
+        scene: &Scene,
+        atlas: &AtlasChanges,
+        target: FrameTarget,
+        buffer_count: usize,
+    ) -> Damage {
         let whole = DamageRegion {
             left: 0,
             top: 0,
@@ -722,7 +817,13 @@ impl FrameDamage {
         } else {
             self.batches.clear();
             self.batches.extend(scene.batches());
-            painted_in_order(scene, &self.batches, &mut self.scratch.next_painted);
+            self.scratch.kept_images.populate(scene);
+            painted_in_order(
+                scene,
+                &self.batches,
+                &self.scratch.kept_images,
+                &mut self.scratch.next_painted,
+            );
         }
         let measure = regions_in_order(scene, &self.batches);
         if buffer_count == 0
@@ -786,7 +887,12 @@ impl FrameDamage {
 }
 
 /// Identifies the primitives of `batches`, whose regions are still empty.
-fn painted_in_order(scene: &Scene, batches: &[PrimitiveBatch], painted: &mut Vec<Painted>) {
+fn painted_in_order(
+    scene: &Scene,
+    batches: &[PrimitiveBatch],
+    kept: &CanonicalKeptImages,
+    painted: &mut Vec<Painted>,
+) {
     painted.clear();
     painted.reserve(scene.len());
     let unmeasured = |key| Painted {
@@ -854,7 +960,9 @@ fn painted_in_order(scene: &Scene, batches: &[PrimitiveBatch], painted: &mut Vec
                 let effects = scene.customs[range.clone()]
                     .iter()
                     .filter_map(PaintCustom::effect);
-                painted.extend(effects.map(|placed| unmeasured(key(7, &placed.content_key()))));
+                painted.extend(
+                    effects.map(|placed| unmeasured(key(7, &placed.content_key_with(kept)))),
+                );
             }
             // Their content can change while the scene stays the same.
             PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => {}
@@ -3233,5 +3341,197 @@ mod tests {
         ] {
             assert_eq!(clamp_scissor_bounds(input, viewport), expected, "{input:?}");
         }
+    }
+
+    #[test]
+    fn recycled_kept_groups_avoid_damage_and_keep_filter_caching_above_16_customs() {
+        const GROUP_SHADER: crate::EffectShader = crate::EffectShader {
+            label: "damage_kept_group",
+            source: "@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0.); }
+                     @fragment fn fs() -> @location(0) vec4f { return vec4f(1.); }",
+            half_source: None,
+        };
+        let rect = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(w), ScaledPixels(h)),
+        };
+        let make_kept = || {
+            std::rc::Rc::new(crate::EffectImage {
+                texture: crate::EffectTexture {
+                    size: [64, 64],
+                    format: crate::EffectFormat::Rgba8Unorm,
+                    mip_levels: 1,
+                },
+                contents: crate::EffectContents::Kept,
+            })
+        };
+        let push_group = |scene: &mut Scene,
+                          area: Bounds<ScaledPixels>,
+                          img: &std::rc::Rc<crate::EffectImage>,
+                          alpha: f32| {
+            let clip = ContentMask { bounds: area };
+            let params: std::rc::Rc<[f32]> = std::rc::Rc::from([alpha, 0., 0., 0.]);
+            scene.insert_primitive(PaintCustom::backdrop_effect(
+                std::rc::Rc::new(crate::BackdropEffect {
+                    bounds: area,
+                    textures: Vec::new(),
+                    steps: vec![EffectStep::Draw {
+                        shader: GROUP_SHADER,
+                        vertex: "vs",
+                        fragment: "fs",
+                        bindings: vec![
+                            crate::EffectBinding::Frame,
+                            crate::EffectBinding::Uniform(params.clone()),
+                            crate::EffectBinding::Image(img.clone()),
+                        ],
+                        target: EffectTarget::Kept,
+                        blend: crate::EffectBlend::Replace,
+                        vertices: 0..3,
+                        area: None,
+                    }],
+                }),
+                clip,
+            ));
+            scene.insert_primitive(PaintCustom::backdrop_effect(
+                std::rc::Rc::new(crate::BackdropEffect {
+                    bounds: area,
+                    textures: Vec::new(),
+                    steps: vec![EffectStep::Draw {
+                        shader: GROUP_SHADER,
+                        vertex: "vs",
+                        fragment: "fs",
+                        bindings: vec![
+                            crate::EffectBinding::Frame,
+                            crate::EffectBinding::Uniform(params),
+                            crate::EffectBinding::Image(img.clone()),
+                        ],
+                        target: EffectTarget::Frame,
+                        blend: crate::EffectBlend::Replace,
+                        vertices: 0..3,
+                        area: Some(area),
+                    }],
+                }),
+                clip,
+            ));
+        };
+
+        // 12 groups (24 kept-image custom effects, exceeding the old 16-custom cap) + 2 filters.
+        let target = FrameTarget {
+            width: 300,
+            height: 200,
+            clear_color: [0.; 4],
+        };
+        let build_scene =
+            |images: &[std::rc::Rc<crate::EffectImage>], group0_alpha: f32, bg_shift: f32| {
+                let mut scene = Scene::default();
+                scene.insert_primitive(Quad {
+                    bounds: rect(0., 0., 300., 200.),
+                    content_mask: ContentMask {
+                        bounds: rect(0., 0., 300., 200.),
+                    },
+                    ..Default::default()
+                });
+                // Quad below filter 1 (x=200..264, y=0..64) only.
+                scene.insert_primitive(Quad {
+                    bounds: rect(200. + bg_shift, 10., 20., 20.),
+                    content_mask: ContentMask {
+                        bounds: rect(0., 0., 300., 200.),
+                    },
+                    ..Default::default()
+                });
+                for (i, img) in images.iter().enumerate() {
+                    let x = (i % 4) as f32 * 40. + 4.;
+                    let y = (i / 4) as f32 * 40. + 4.;
+                    let alpha = if i == 0 { group0_alpha } else { 1.0 };
+                    push_group(&mut scene, rect(x, y, 30., 30.), img, alpha);
+                }
+                // Filter 0 covers group 0 at (0..64, 0..64); filter 1 is disjoint at (200..264, 0..64).
+                for x in [0., 200.] {
+                    let filter = test_effects::channel_rotation([x, 0., 64., 64.], [300, 200]);
+                    scene.insert_primitive(PaintCustom::backdrop_effect(
+                        std::rc::Rc::new(filter),
+                        ContentMask {
+                            bounds: rect(x, 0., 64., 64.),
+                        },
+                    ));
+                }
+                scene.finish();
+                scene
+            };
+
+        let images_a: Vec<_> = (0..12).map(|_| make_kept()).collect();
+        let mut images_swapped = images_a.clone();
+        images_swapped.reverse();
+
+        let mut history = FrameDamage::default();
+        let mut pool = crate::EffectTexturePool::<crate::EffectTexture, u32>::default();
+        let mut run_frame = |scene: &Scene| {
+            let damage =
+                history.advance_with_effects(scene, &AtlasChanges::default(), target, 1, &mut pool);
+            pool.begin_frame(8);
+            let mut hits = Vec::new();
+            let mut next_tex = 1u32;
+            for placed in scene.customs.iter().filter_map(PaintCustom::effect) {
+                if placed.effect.filter_end().is_none() {
+                    continue;
+                }
+                if pool.filtered(placed).is_some() {
+                    hits.push(true);
+                } else {
+                    hits.push(false);
+                    let tex = placed.effect.textures[0];
+                    let id = pool.acquire(tex, || {}, || Ok::<_, ()>(next_tex)).unwrap();
+                    next_tex += 1;
+                    pool.save_filter(placed, &[id], PartialEq::eq);
+                    pool.end_run();
+                }
+            }
+            (damage, hits)
+        };
+
+        let first = build_scene(&images_a, 1.0, 0.0);
+        assert!(first.has_cacheable_filters());
+        let (_, hits_first) = run_frame(&first);
+        assert_eq!(hits_first, vec![false, false]);
+
+        // Frame 2: identical visuals, reversed recycled Rc<EffectImage> handles -> empty damage
+        // and BOTH filters hit the cache despite 26 total customs.
+        let second = build_scene(&images_swapped, 1.0, 0.0);
+        let (dmg_second, hits_second) = run_frame(&second);
+        assert!(
+            dmg_second.bounds.is_empty(),
+            "swapped kept pointers must not cause damage"
+        );
+        assert_eq!(hits_second, vec![true, true]);
+
+        // Frame 3: only group 0 (under filter 0) changes -> localized damage around group 0,
+        // filter 0 misses, filter 1 stays cached!
+        let third = build_scene(&images_a, 0.5, 0.0);
+        let (dmg_third, hits_third) = run_frame(&third);
+        assert!(!dmg_third.bounds.is_empty());
+        assert!(dmg_third.bounds.right < 100 && dmg_third.bounds.bottom < 100);
+        assert_eq!(hits_third, vec![false, true]);
+
+        // Frame 4: only the quad under filter 1 moves -> filter 0 hits, filter 1 misses!
+        let fourth = build_scene(&images_swapped, 0.5, 8.0);
+        let (dmg_fourth, hits_fourth) = run_frame(&fourth);
+        assert!(!dmg_fourth.bounds.is_empty());
+        assert!(dmg_fourth.bounds.left >= 190);
+        assert_eq!(hits_fourth, vec![true, false]);
+
+        // Scenes with > MAX_FILTERS_TO_SCAN actual filter effects skip filter caching.
+        let mut too_many_filters = Scene::default();
+        for i in 0..=MAX_FILTERS_TO_SCAN {
+            let x = (i as f32) * 8.;
+            let filter = test_effects::channel_rotation([x, 0., 8., 8.], [300, 200]);
+            too_many_filters.insert_primitive(PaintCustom::backdrop_effect(
+                std::rc::Rc::new(filter),
+                ContentMask {
+                    bounds: rect(x, 0., 8., 8.),
+                },
+            ));
+        }
+        too_many_filters.finish();
+        assert!(!too_many_filters.has_cacheable_filters());
     }
 }

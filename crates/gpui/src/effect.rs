@@ -9,14 +9,14 @@ pub use pool::{
 };
 
 use std::{
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::{Hash, Hasher},
     ops::Range,
     rc::{Rc, Weak},
     sync::{self, Arc},
 };
 
 use crate::{Bounds, ContentMask, ScaledPixels, Scene, SharedString};
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::{FxHashMap, FxHasher};
 use smallvec::{SmallVec, smallvec};
 
 /// A GPU program that reads the pixels already drawn below it and draws over them, such as frosted or refracting glass.
@@ -507,29 +507,203 @@ pub struct PlacedEffect {
     pub clip: ContentMask<ScaledPixels>,
 }
 
-impl PlacedEffect {
-    /// Identifies everything that decides what the effect draws, except the pixels below it.
-    ///
-    /// An image or a program counts by its address, so a key is only good while an [`EffectImages`] of its scene is
-    /// kept.
-    pub(crate) fn content_key(&self) -> u64 {
-        self.steps_key(self.effect.steps.len())
+fn bounds_contains(outer: Bounds<ScaledPixels>, inner: Bounds<ScaledPixels>) -> bool {
+    inner.left() >= outer.left()
+        && inner.top() >= outer.top()
+        && inner.right() <= outer.right()
+        && inner.bottom() <= outer.bottom()
+}
+
+struct KeptWriter {
+    texture: EffectTexture,
+    bounds: Bounds<ScaledPixels>,
+    clip: Bounds<ScaledPixels>,
+    writer_key: u64,
+}
+
+enum KeptState {
+    Canonical(KeptWriter),
+    Uncanonicalizable,
+}
+
+/// Assigns stable per-frame identities to [`EffectContents::Kept`] scratch images whose first use
+/// in the scene is a full-texture [`EffectBlend::Replace`] write covering all later uses.
+///
+/// Callers that recycle kept images through a pool can hand a different `Rc<EffectImage>` address
+/// to the same unchanged group from one frame to the next. Canonicalizing those intra-frame
+/// scratch identities lets [`crate::PaintedFrame`] and [`crate::FrameDamage`] recognize unchanged
+/// groups without risking stale reads from cross-frame or partially redrawn kept images.
+#[derive(Default)]
+pub(crate) struct CanonicalKeptImages {
+    ids: FxHashMap<usize, u64>,
+    states: FxHashMap<usize, KeptState>,
+    order: Vec<usize>,
+    seen_counts: FxHashMap<(EffectTexture, u64), u32>,
+}
+
+impl CanonicalKeptImages {
+    pub(crate) fn populate(&mut self, scene: &Scene) {
+        self.ids.clear();
+        if scene.customs.is_empty() {
+            return;
+        }
+        self.states.clear();
+        self.order.clear();
+        self.seen_counts.clear();
+
+        for placed in scene.customs.iter().filter_map(crate::PaintCustom::effect) {
+            let bounds = placed.effect.bounds;
+            let clip = placed.clip.bounds;
+            for step in &placed.effect.steps {
+                for binding in step.resources() {
+                    let EffectBinding::Image(image) = binding else {
+                        continue;
+                    };
+                    if !matches!(image.contents, EffectContents::Kept) {
+                        continue;
+                    }
+                    let ptr = Rc::as_ptr(image).addr();
+                    match self.states.get_mut(&ptr) {
+                        Some(state @ KeptState::Canonical(_)) => {
+                            let KeptState::Canonical(writer) = state else {
+                                unreachable!()
+                            };
+                            if !bounds_contains(writer.bounds, bounds)
+                                || !bounds_contains(writer.clip, clip)
+                            {
+                                *state = KeptState::Uncanonicalizable;
+                            }
+                        }
+                        Some(KeptState::Uncanonicalizable) => {}
+                        None => {
+                            self.states.insert(ptr, KeptState::Uncanonicalizable);
+                        }
+                    }
+                }
+                if let Some(image) = step.kept_image() {
+                    let ptr = Rc::as_ptr(image).addr();
+                    let full_replace = matches!(
+                        step,
+                        EffectStep::Draw {
+                            target: EffectTarget::Kept,
+                            blend: EffectBlend::Replace,
+                            area: None,
+                            ..
+                        } | EffectStep::Program {
+                            target: EffectTarget::Kept,
+                            blend: EffectBlend::Replace,
+                            area: None,
+                            ..
+                        }
+                    );
+                    match self.states.get_mut(&ptr) {
+                        None => {
+                            if full_replace {
+                                let writer_key = placed.steps_key_with(
+                                    placed.effect.steps.len(),
+                                    KeptHashMode::IgnoreKeptPointer,
+                                );
+                                self.order.push(ptr);
+                                self.states.insert(
+                                    ptr,
+                                    KeptState::Canonical(KeptWriter {
+                                        texture: image.texture,
+                                        bounds,
+                                        clip,
+                                        writer_key,
+                                    }),
+                                );
+                            } else {
+                                self.states.insert(ptr, KeptState::Uncanonicalizable);
+                            }
+                        }
+                        Some(state @ KeptState::Canonical(_)) => {
+                            let KeptState::Canonical(writer) = state else {
+                                unreachable!()
+                            };
+                            if bounds != writer.bounds || clip != writer.clip {
+                                *state = KeptState::Uncanonicalizable;
+                            }
+                        }
+                        Some(KeptState::Uncanonicalizable) => {}
+                    }
+                }
+            }
+        }
+
+        for &ptr in &self.order {
+            if let Some(KeptState::Canonical(writer)) = self.states.get(&ptr) {
+                let occurrence = self
+                    .seen_counts
+                    .entry((writer.texture, writer.writer_key))
+                    .or_insert(0);
+                let mut hasher = FxHasher::default();
+                (writer.texture, writer.writer_key, *occurrence).hash(&mut hasher);
+                *occurrence += 1;
+                self.ids.insert(ptr, hasher.finish());
+            }
+        }
     }
 
-    pub(crate) fn steps_key(&self, count: usize) -> u64 {
+    pub(crate) fn get(&self, image: &Rc<EffectImage>) -> Option<u64> {
+        if self.ids.is_empty() {
+            return None;
+        }
+        self.ids.get(&Rc::as_ptr(image).addr()).copied()
+    }
+
+    pub(crate) fn clear_and_trim(&mut self) {
+        self.ids.clear();
+        self.states.clear();
+        self.order.clear();
+        self.seen_counts.clear();
+        const MAX_RETAINED_ENTRIES: usize = 256;
+        if self.ids.capacity() > MAX_RETAINED_ENTRIES {
+            self.ids.shrink_to(MAX_RETAINED_ENTRIES);
+        }
+        if self.states.capacity() > MAX_RETAINED_ENTRIES {
+            self.states.shrink_to(MAX_RETAINED_ENTRIES);
+        }
+        if self.order.capacity() > MAX_RETAINED_ENTRIES {
+            self.order.shrink_to(MAX_RETAINED_ENTRIES);
+        }
+        if self.seen_counts.capacity() > MAX_RETAINED_ENTRIES {
+            self.seen_counts.shrink_to(MAX_RETAINED_ENTRIES);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum KeptHashMode<'a> {
+    IgnoreKeptPointer,
+    Canonical(&'a CanonicalKeptImages),
+}
+
+impl PlacedEffect {
+    /// Identifies everything that decides what the effect draws, except the pixels below it,
+    /// using canonical IDs for intra-frame [`EffectContents::Kept`] scratch images.
+    pub(crate) fn content_key_with(&self, kept: &CanonicalKeptImages) -> u64 {
+        self.steps_key_with(self.effect.steps.len(), KeptHashMode::Canonical(kept))
+    }
+
+    pub(crate) fn steps_key_with_kept(&self, count: usize, kept: &CanonicalKeptImages) -> u64 {
+        self.steps_key_with(count, KeptHashMode::Canonical(kept))
+    }
+
+    fn steps_key_with(&self, count: usize, kept: KeptHashMode<'_>) -> u64 {
         let Self { effect, clip } = self;
         let BackdropEffect {
             bounds,
             textures,
             steps,
         } = &**effect;
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = FxHasher::default();
         (bounds, textures, count).hash(&mut hasher);
         if count == steps.len() {
             clip.hash(&mut hasher);
         }
         for step in &steps[..count] {
-            step.hash_content(&mut hasher);
+            step.hash_content(&mut hasher, kept);
         }
         for slot in effect.outputs(count) {
             slot.hash(&mut hasher);
@@ -539,7 +713,7 @@ impl PlacedEffect {
 }
 
 impl EffectStep {
-    fn hash_content(&self, hasher: &mut impl Hasher) {
+    fn hash_content(&self, hasher: &mut impl Hasher, kept: KeptHashMode<'_>) {
         std::mem::discriminant(self).hash(hasher);
         let bindings = match self {
             Self::Compute {
@@ -585,7 +759,7 @@ impl EffectStep {
         };
         bindings.len().hash(hasher);
         for binding in bindings {
-            binding.hash_content(hasher);
+            binding.hash_content(hasher, kept);
         }
     }
 }
@@ -603,17 +777,39 @@ impl EffectShader {
 }
 
 impl EffectBinding {
-    fn hash_content(&self, hasher: &mut impl Hasher) {
+    fn hash_content(&self, hasher: &mut impl Hasher, kept: KeptHashMode<'_>) {
         std::mem::discriminant(self).hash(hasher);
         match self {
             Self::Frame | Self::FramePixel | Self::LinearSampler | Self::Target => {}
             Self::Texture(index) => index.hash(hasher),
             Self::TextureMip(index, mip) => (index, mip).hash(hasher),
-            Self::Image(image) => Rc::as_ptr(image).hash(hasher),
+            Self::Image(image) => match kept {
+                KeptHashMode::IgnoreKeptPointer
+                    if matches!(image.contents, EffectContents::Kept) =>
+                {
+                    (2u8, image.texture).hash(hasher);
+                }
+                KeptHashMode::IgnoreKeptPointer => (0u8, Rc::as_ptr(image)).hash(hasher),
+                KeptHashMode::Canonical(canonical) => {
+                    if matches!(image.contents, EffectContents::Kept)
+                        && let Some(id) = canonical.get(image)
+                    {
+                        (1u8, id).hash(hasher);
+                    } else {
+                        (0u8, Rc::as_ptr(image)).hash(hasher);
+                    }
+                }
+            },
             Self::Uniform(values) | Self::Storage(values) => {
                 values.len().hash(hasher);
-                for value in values.iter() {
-                    value.to_bits().hash(hasher);
+                let mut chunks = values.chunks_exact(2);
+                for chunk in &mut chunks {
+                    let word =
+                        u64::from(chunk[0].to_bits()) | (u64::from(chunk[1].to_bits()) << 32);
+                    hasher.write_u64(word);
+                }
+                if let [last] = chunks.remainder() {
+                    hasher.write_u32(last.to_bits());
                 }
             }
         }
