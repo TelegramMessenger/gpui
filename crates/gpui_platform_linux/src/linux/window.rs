@@ -182,7 +182,7 @@ impl WindowEvents {
 
     pub(super) fn handle_ime(&self, ime: ImeInput, blocked: bool) {
         // A dialog that takes the focus ends the composition, which adds no input.
-        if !blocked || matches!(ime, ImeInput::UnmarkText | ImeInput::DeleteText) {
+        if !blocked || ime.ends_composition() {
             self.callbacks
                 .input_handler
                 .with(|handler| ime.dispatch(handler));

@@ -1110,8 +1110,14 @@ fn end_keyboard_focus(mut state: RefMut<WaylandClientState>) {
     let Some(window) = state.take_keyboard_focus() else {
         return;
     };
+    // The input method leaves after the keyboard and can still send the word as it wants it. Until
+    // then the word stays composed.
+    let input_method_ends_it =
+        state.composing && state.ime_surface.as_ref() == Some(&window.surface().id());
     drop(state);
-    window.handle_ime(ImeInput::DeleteText);
+    if !input_method_ends_it {
+        window.handle_ime(ImeInput::DeleteText);
+    }
     window.set_focused(false);
     // The releases go to another window. A window behind a dialog may have missed one before. An
     // app can close the window as soon as it is inactive.
@@ -3735,16 +3741,22 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 }
                 state.ime_surface = None;
                 // The input method can leave alone, for example when it exits. It took the
-                // composition with it, and the client has to remove the preedit.
-                let composing = state.composing;
-                let window = state
+                // composition with it, and the client has to remove the preedit. When the user
+                // goes to another window, the word stays as typed.
+                let end = if state
                     .keyboard_focused_window
-                    .clone()
-                    .filter(|window| window.surface().id() == surface.id());
+                    .as_ref()
+                    .is_some_and(|window| window.surface().id() == surface.id())
+                {
+                    ImeInput::DeleteText
+                } else {
+                    ImeInput::CommitMarkedText
+                };
+                let window = get_window(&mut state, &surface.id()).filter(|_| state.composing);
                 drop(state);
                 this.disable_ime();
-                if let Some(window) = window.filter(|_| composing) {
-                    window.handle_ime(ImeInput::DeleteText);
+                if let Some(window) = window {
+                    window.handle_ime(end);
                 }
             }
             zwp_text_input_v3::Event::CommitString { text } => {
@@ -3774,7 +3786,6 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     return;
                 }
                 if let Some(surface) = unfocused_ime_surface(&state) {
-                    state.composing = false;
                     let window = get_window(&mut state, &surface);
                     drop(state);
                     if let (Some(window), Some(commit)) = (window, pending.commit) {
@@ -9839,6 +9850,64 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_preedit_stays_as_text_when_another_window_takes_the_keyboard(cx: &mut TestAppContext) {
+        for (cancelled, late_commit, expected) in [
+            (false, None, "ni hao"),
+            (false, Some("ni hao"), "ni hao"),
+            (false, Some("done"), "done"),
+            (true, None, ""),
+        ] {
+            let client = TestClient::connect();
+            let (window, field, text_input) = text_field(&client, cx);
+            let keyboard = client.state().wl_keyboard.clone().expect("keyboard");
+            let surface = window.0.surface();
+            client.send(
+                &text_input,
+                zwp_text_input_v3::Event::Enter {
+                    surface: surface.clone(),
+                },
+            );
+            client.send(
+                &text_input,
+                zwp_text_input_v3::Event::PreeditString {
+                    text: Some("ni hao".to_owned()),
+                    cursor_begin: 0,
+                    cursor_end: 6,
+                },
+            );
+            let serial = client.state().ime_session;
+            client.send(&text_input, zwp_text_input_v3::Event::Done { serial });
+            assert_eq!(field.0.borrow().marked, Some(0..6));
+            if cancelled {
+                client.send(&text_input, zwp_text_input_v3::Event::Done { serial });
+            }
+
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Leave {
+                    serial: 2,
+                    surface: surface.clone(),
+                },
+            );
+            if let Some(text) = late_commit {
+                client.send(
+                    &text_input,
+                    zwp_text_input_v3::Event::CommitString {
+                        text: Some(text.to_owned()),
+                    },
+                );
+            }
+            client.send(&text_input, zwp_text_input_v3::Event::Done { serial });
+            client.send(&text_input, zwp_text_input_v3::Event::Leave { surface });
+
+            let end = expected.len();
+            assert_eq!(field.0.borrow().text, expected);
+            assert_eq!(field.0.borrow().marked, None);
+            assert_eq!(field.0.borrow().selected, end..end);
+        }
+    }
+
+    #[gpui::test]
     fn a_composed_letter_is_typed_even_if_it_is_bound_to_a_key(cx: &mut TestAppContext) {
         let client = TestClient::connect();
         let (window, field, text_input) = text_field(&client, cx);
@@ -10170,9 +10239,10 @@ mod tests {
                 text: Some("done".to_owned()),
             },
         );
-        assert_eq!(first_field.0.borrow().text, "");
+        assert_eq!(first_field.0.borrow().text, "a");
         client.send(&text_input, zwp_text_input_v3::Event::Done { serial });
         assert_eq!(first_field.0.borrow().text, "done");
+        assert_eq!(first_field.0.borrow().marked, None);
         assert_eq!(second_field.0.borrow().text, "keep");
         assert_eq!(second_field.0.borrow().marked, Some(0..4));
 

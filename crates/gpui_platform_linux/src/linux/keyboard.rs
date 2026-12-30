@@ -18,6 +18,10 @@ pub(crate) enum ImeInput {
     #[cfg(feature = "wayland")]
     CancelMarkedText(std::rc::Rc<std::cell::Cell<bool>>),
     UnmarkText,
+    /// Leaves the marked text as typed, with the cursor behind it. An input method can have the
+    /// cursor in front, as the Pinyin of fcitx 5.
+    #[cfg(feature = "wayland")]
+    CommitMarkedText,
     DeleteText,
     #[cfg(feature = "wayland")]
     ReplaceSurrounding {
@@ -29,6 +33,16 @@ pub(crate) enum ImeInput {
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 impl ImeInput {
+    /// Whether this only ends a composition and types nothing new.
+    pub(crate) fn ends_composition(&self) -> bool {
+        match self {
+            Self::UnmarkText | Self::DeleteText => true,
+            #[cfg(feature = "wayland")]
+            Self::CommitMarkedText => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn dispatch(self, handler: &mut gpui::PlatformInputHandler) {
         match self {
             // An input method may end an update without text. It must not replace the selection.
@@ -50,6 +64,16 @@ impl ImeInput {
                 }
             }
             Self::UnmarkText => handler.unmark_text(),
+            #[cfg(feature = "wayland")]
+            Self::CommitMarkedText => {
+                let text = handler
+                    .marked_text_range()
+                    .and_then(|marked| handler.text_for_range(marked, &mut None));
+                match text {
+                    Some(text) => handler.replace_text_in_range(None, &text),
+                    None => handler.unmark_text(),
+                }
+            }
             Self::DeleteText => {
                 if let Some(marked) = handler.marked_text_range() {
                     handler.replace_text_in_range(Some(marked), "");

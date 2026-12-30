@@ -1085,7 +1085,11 @@ impl InputHandler for Field {
 fn a_dialog_allows_composition_to_end_but_blocks_new_text(cx: &mut gpui::TestAppContext) {
     let client = TestClient::connect();
     let test_window = cx.add_window(|_, _| Empty);
-    for end in [ImeInput::UnmarkText, ImeInput::DeleteText] {
+    for end in [
+        ImeInput::UnmarkText,
+        ImeInput::DeleteText,
+        ImeInput::CommitMarkedText,
+    ] {
         let mut window = client.open_window();
         let typed = Rc::new(RefCell::new(Vec::new()));
         let field = Field::new("field", typed.clone(), None);
