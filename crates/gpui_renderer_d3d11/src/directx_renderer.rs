@@ -1050,13 +1050,16 @@ impl D3D11Renderer {
                 // All pipelines test GREATER with depths in [0, 1]. A depth of 1 rejects
                 // every fragment in the gaps, so one submission covers all regions.
                 let depth = if regions.is_some() { 1.0 } else { 0.0 };
-                // WARP clears a small depth subrectangle faster than the whole buffer. On a GPU,
-                // `ClearDepthStencilView` uses fast depth clear while `ClearView` is reserved for
-                // punching out sparse damage regions.
-                if devices.is_software
-                    && clear_depth_rects
-                    && damage.bounds.area() <= i64::from(self.width) * i64::from(self.height) / 2
-                {
+                // WARP clears small rectangles faster than the whole buffer. On hardware, use
+                // ClearView for both steps of the sparse mask. A full depth clear followed by
+                // rectangular clears can leave the gaps writable on Intel UHD.
+                let clear_bounds = if devices.is_software {
+                    let area = i64::from(self.width) * i64::from(self.height);
+                    clear_depth_rects && damage.bounds.area() <= area / 2
+                } else {
+                    regions.is_some()
+                };
+                if clear_bounds {
                     context.ClearView(depth_view, &[depth; 4], Some(bounds));
                 } else {
                     device_context.ClearDepthStencilView(depth_view, D3D11_CLEAR_DEPTH.0, depth, 0);
@@ -4584,6 +4587,68 @@ mod tests {
         assert!(
             partial == full,
             "sparse partial redraw must match full frame pixel-for-pixel"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn window_keeps_unchanged_content_between_dirty_rectangles() -> Result<()> {
+        let window = crate::directx_devices::minimized_window_tests::TestWindow::new()?;
+        let mut renderer = window.renderer(&DirectXDevices::new()?)?;
+        // Exercise the hardware draw path even when CI only has WARP. Its own solid
+        // fill path clips each rectangle separately and doesn't need the mask.
+        let devices = renderer.devices.as_mut().context("missing device")?;
+        devices.is_software = false;
+        let buffers = devices.buffer_count();
+        let (width, height) = (1366, 705);
+        renderer.try_resize(gpui::size(DevicePixels(width), DevicePixels(height)))?;
+
+        let scene = |color| {
+            let mut scene = Scene::default();
+            let ink = gpui::rgb(0x243241).into();
+            let panel = gpui::rgb(0xd9e8ef).into();
+            let mut fill = |x: i32, y: i32, w: i32, h: i32, color| {
+                scene.insert_primitive(solid_quad(x as f32, y as f32, w as f32, h as f32, color));
+            };
+            let split = width / 3;
+            fill(0, 0, width, height, panel);
+            fill(0, 0, split, height, gpui::white());
+            fill(split, 0, width - split, 51, ink);
+            for row in 0..height / 52 {
+                let y = 26 + row * 52;
+                fill(12, y, 37, 35, ink);
+                for i in 0..29 {
+                    fill(55 + i * 7, y + 4 + i % 4, 4, 8, ink);
+                }
+                fill(55, y + 20, 51 + row % 7 * 29, 5, panel);
+                fill(split + 72, y, 398, 41, gpui::white());
+                fill(split + 94, y + 17, 179, 6, ink);
+            }
+            // Only opposite corners change. The two panels span the gap, but their
+            // contents are culled, so an incorrect depth mask erases the rows.
+            fill(0, 0, 17, 13, color);
+            fill(width - 19, height - 13, 19, 13, color);
+            scene.finish();
+            scene
+        };
+
+        let clear = [0.0; 4];
+        let initial = scene(gpui::red());
+        for _ in 0..buffers {
+            renderer.render(&initial, clear)?;
+            renderer.present()?;
+        }
+        let updated = scene(gpui::blue());
+        renderer.render(&updated, clear)?;
+        if renderer.supports_sparse_damage() {
+            assert_eq!(renderer.redrawn.len(), 2);
+        }
+        let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        renderer.render_region(&updated, clear, None)?;
+        let full = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(
+            partial == full,
+            "redrawing the panels erased unchanged content"
         );
         Ok(())
     }
