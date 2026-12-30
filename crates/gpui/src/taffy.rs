@@ -285,8 +285,11 @@ pub(crate) struct TaffyLayoutEngine {
     /// overrides), tagged with `(node_id, generation)` so reused slots never return stale
     /// layouts.
     absolute_layouts: Vec<AbsoluteLayoutEntry>,
-    absolute_layout_generation: u64,
+    absolute_layout_generation: u32,
     has_absolute_layouts: bool,
+    /// Most-recently-used container `(node_id, generation, outer_origin)` so sibling children
+    /// hit L1 registers instead of probing `absolute_layouts`.
+    last_parent_layout: (u64, u32, Point<f32>),
     layout_bounds_scratch_space: Vec<LayoutId>,
     frame_peak_scratch: usize,
     node_retention: BufferRetention,
@@ -305,7 +308,7 @@ struct AbsoluteLayout {
 #[derive(Clone, Copy)]
 struct AbsoluteLayoutEntry {
     node_id: u64,
-    generation: u64,
+    generation: u32,
     layout: AbsoluteLayout,
 }
 
@@ -402,9 +405,18 @@ impl DivergedScope {
 struct CachedNode {
     /// The last frame the node was requested in.
     frame: u64,
+    /// Bitmask of field groups on the cached `taffy::style::Style` that differ from
+    /// [`default_taffy_style`], allowing [`taffy_style_matches`] to skip loading unset groups.
+    style_mask: u16,
     /// Compact per-node flags not represented on `taffy::style::Style`.
     flags: u8,
 }
+
+const _: () = {
+    const {
+        assert!(size_of::<CachedNode>() == 16);
+    }
+};
 
 impl CachedNode {
     const IS_REPLACED: u8 = 1 << 0;
@@ -414,15 +426,17 @@ impl CachedNode {
     const HAS_CHILDREN: u8 = 1 << 4;
     const IS_DEFAULT_STYLE: u8 = 1 << 5;
 
+    #[inline]
     fn flags_for(request: LayoutRequest<'_>, has_measure: bool, has_children: bool) -> u8 {
         let mut flags = 0;
         if request.is_replaced {
             flags |= Self::IS_REPLACED;
         }
-        if is_fractional_along(request.style, Axis::Horizontal) {
+        let (frac_x, frac_y) = fractional_axes(request.style);
+        if frac_x {
             flags |= Self::FRACTIONAL_X;
         }
-        if is_fractional_along(request.style, Axis::Vertical) {
+        if frac_y {
             flags |= Self::FRACTIONAL_Y;
         }
         if has_measure {
@@ -540,6 +554,7 @@ impl TaffyLayoutEngine {
             absolute_layouts: Vec::new(),
             absolute_layout_generation: 1,
             has_absolute_layouts: false,
+            last_parent_layout: (0, 0, Point::default()),
             layout_bounds_scratch_space: Vec::new(),
             frame_peak_scratch: 0,
             node_retention: BufferRetention::default(),
@@ -557,6 +572,7 @@ impl TaffyLayoutEngine {
             absolute_layouts: Vec::new(),
             absolute_layout_generation: 1,
             has_absolute_layouts: false,
+            last_parent_layout: (0, 0, Point::default()),
             layout_bounds_scratch_space: Vec::new(),
             frame_peak_scratch: 0,
             node_retention: BufferRetention::default(),
@@ -605,6 +621,7 @@ impl TaffyLayoutEngine {
             self.absolute_layout_generation = 1;
         }
         self.has_absolute_layouts = false;
+        self.last_parent_layout.1 = 0;
 
         let scratch_used = self.frame_peak_scratch;
         self.frame_peak_scratch = 0;
@@ -718,6 +735,7 @@ impl TaffyLayoutEngine {
             );
             let old_is_replaced = node.is_replaced();
             let old_has_measure = node.has_measure();
+            let old_style_mask = node.style_mask;
             node.flags = CachedNode::flags_for(style, false, has_children);
             node.frame = frame;
 
@@ -727,8 +745,9 @@ impl TaffyLayoutEngine {
             }
 
             let style_matches = style_known_matching.unwrap_or_else(|| {
-                taffy_style_matches(
+                taffy_style_matches_masked(
                     self.taffy.style(id).expect(EXPECT_MESSAGE),
+                    old_style_mask,
                     style,
                     wraps_fractions,
                     rem_size,
@@ -737,6 +756,7 @@ impl TaffyLayoutEngine {
             });
             if !style_matches {
                 let taffy_style = to_taffy_style(style, wraps_fractions, rem_size, scale_factor);
+                self.cache.nodes[key_id].style_mask = taffy_style_non_default_mask(&taffy_style);
                 self.taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
             } else if old_is_replaced != style.is_replaced {
                 // `is_replaced` alters how `compute_layout` resolves available space
@@ -1096,6 +1116,7 @@ impl TaffyLayoutEngine {
                     let default_style = default_taffy_style();
                     if *taffy.style(id).expect(EXPECT_MESSAGE) != default_style {
                         taffy.set_style(id, default_style).expect(EXPECT_MESSAGE);
+                        node.style_mask = 0;
                     } else if old_is_replaced || !reused {
                         taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
                     }
@@ -1105,8 +1126,9 @@ impl TaffyLayoutEngine {
             }
             Some(style) => {
                 node.flags = CachedNode::flags_for(style, true, false);
-                if !taffy_style_matches(
+                if !taffy_style_matches_masked(
                     taffy.style(id).expect(EXPECT_MESSAGE),
+                    node.style_mask,
                     style,
                     measure_style.wraps_fractions,
                     measure_style.rem_size,
@@ -1118,6 +1140,7 @@ impl TaffyLayoutEngine {
                         measure_style.rem_size,
                         measure_style.scale_factor,
                     );
+                    node.style_mask = taffy_style_non_default_mask(&taffy_style);
                     taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
                 } else if old_is_replaced != style.is_replaced || !reused {
                     taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
@@ -1143,13 +1166,21 @@ impl TaffyLayoutEngine {
                         taffy
                             .set_style(id, default_taffy_style())
                             .expect(EXPECT_MESSAGE);
+                        node.style_mask = 0;
                     }
                     node.frame = frame;
                     node.flags = flags;
                     id
                 } else {
                     let id = taffy.new_leaf(default_taffy_style()).expect(EXPECT_MESSAGE);
-                    nodes.insert(node_key(id), CachedNode { frame, flags });
+                    nodes.insert(
+                        node_key(id),
+                        CachedNode {
+                            frame,
+                            style_mask: 0,
+                            flags,
+                        },
+                    );
                     id
                 }
             }
@@ -1182,16 +1213,25 @@ impl TaffyLayoutEngine {
         has_children: bool,
     ) -> NodeId {
         let taffy_style = to_taffy_style(style, wraps_fractions, rem_size, scale_factor);
+        let style_mask = taffy_style_non_default_mask(&taffy_style);
         let flags = CachedNode::flags_for(style, has_measure, has_children);
         if let Some(id) = free_nodes.pop() {
             taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
             let node = &mut nodes[node_key(id)];
             node.frame = frame;
+            node.style_mask = style_mask;
             node.flags = flags;
             id
         } else {
             let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
-            nodes.insert(node_key(id), CachedNode { frame, flags });
+            nodes.insert(
+                node_key(id),
+                CachedNode {
+                    frame,
+                    style_mask,
+                    flags,
+                },
+            );
             id
         }
     }
@@ -1222,8 +1262,9 @@ impl TaffyLayoutEngine {
             if let Some(&cand) = scope.nodes.get(ordinal) {
                 let node = &cache.nodes[node_key(cand)];
                 if !node.has_measure() && node.has_children() {
-                    let style_matches = taffy_style_matches(
+                    let style_matches = taffy_style_matches_masked(
                         taffy.style(cand).expect(EXPECT_MESSAGE),
+                        node.style_mask,
                         style,
                         wraps_fractions,
                         rem_size,
@@ -1320,8 +1361,9 @@ impl TaffyLayoutEngine {
             if let Some(&cand) = scope.nodes.get(ordinal) {
                 let node = &cache.nodes[node_key(cand)];
                 if !node.has_measure() && !node.has_children() {
-                    if taffy_style_matches(
+                    if taffy_style_matches_masked(
                         taffy.style(cand).expect(EXPECT_MESSAGE),
+                        node.style_mask,
                         style,
                         wraps_fractions,
                         rem_size,
@@ -1353,8 +1395,9 @@ impl TaffyLayoutEngine {
                 if node.frame != frame
                     && !node.has_measure()
                     && !node.has_children()
-                    && taffy_style_matches(
+                    && taffy_style_matches_masked(
                         taffy.style(cand).expect(EXPECT_MESSAGE),
+                        node.style_mask,
                         style,
                         wraps_fractions,
                         rem_size,
@@ -1838,11 +1881,14 @@ impl TaffyLayoutEngine {
             self.absolute_layouts
                 .resize(slot + 1, AbsoluteLayoutEntry::default());
         }
+        let node_id = u64::from(id);
+        let generation = self.absolute_layout_generation;
         self.absolute_layouts[slot] = AbsoluteLayoutEntry {
-            node_id: u64::from(id),
-            generation: self.absolute_layout_generation,
+            node_id,
+            generation,
             layout,
         };
+        self.last_parent_layout = (node_id, generation, layout.outer_origin);
         self.has_absolute_layouts = true;
     }
 
@@ -1860,6 +1906,7 @@ impl TaffyLayoutEngine {
             return;
         }
         entry.generation = 0;
+        self.last_parent_layout.1 = 0;
         let stack = &mut self.layout_bounds_scratch_space;
         stack.push(id);
         self.frame_peak_scratch = self.frame_peak_scratch.max(stack.len());
@@ -1902,13 +1949,22 @@ impl TaffyLayoutEngine {
         }
         let outer_origin = match self.taffy.parent(id.0) {
             Some(parent_id) => {
-                let parent_origin =
-                    if let Some(parent_layout) = self.cached_absolute_layout(parent_id) {
-                        parent_layout.outer_origin
-                    } else {
-                        self.absolute_layout(parent_id.into(), scale_factor)
-                            .outer_origin
-                    };
+                let parent_raw = u64::from(parent_id);
+                let parent_origin = if self.last_parent_layout.1 == self.absolute_layout_generation
+                    && self.last_parent_layout.0 == parent_raw
+                {
+                    self.last_parent_layout.2
+                } else if let Some(parent_layout) = self.cached_absolute_layout(parent_id) {
+                    self.last_parent_layout = (
+                        parent_raw,
+                        self.absolute_layout_generation,
+                        parent_layout.outer_origin,
+                    );
+                    parent_layout.outer_origin
+                } else {
+                    self.absolute_layout(parent_id.into(), scale_factor)
+                        .outer_origin
+                };
                 parent_origin + layout_location
             }
             None => layout_location,
@@ -2723,32 +2779,391 @@ fn gap_to_taffy_fields(
     gap
 }
 
-/// Whether the size along `axis` is a fraction of the container. Absolute lengths and
-/// measured content are whole device pixels, which add up exactly.
-fn is_fractional_along(style: LayoutStyle<'_>, axis: Axis) -> bool {
+/// Returns whether the horizontal and vertical sizes are fractions of the container.
+/// Absolute lengths and measured content are whole device pixels, which add up exactly.
+#[inline]
+fn fractional_axes(style: LayoutStyle<'_>) -> (bool, bool) {
     match style {
-        LayoutStyle::Resolved(style) => [
-            style.size.along(axis),
-            style.min_size.along(axis),
-            style.max_size.along(axis),
-            style.flex_basis,
-        ]
-        .into_iter()
-        .any(|length| matches!(length, Length::Definite(DefiniteLength::Fraction(_)))),
+        LayoutStyle::Resolved(style) => {
+            let is_frac = |l: Length| matches!(l, Length::Definite(DefiniteLength::Fraction(_)));
+            let basis = is_frac(style.flex_basis);
+            (
+                basis
+                    || is_frac(style.size.width)
+                    || is_frac(style.min_size.width)
+                    || is_frac(style.max_size.width),
+                basis
+                    || is_frac(style.size.height)
+                    || is_frac(style.min_size.height)
+                    || is_frac(style.max_size.height),
+            )
+        }
         LayoutStyle::Refinement(style) => {
-            let (size, min_size, max_size) = match axis {
-                Axis::Horizontal => (style.size.width, style.min_size.width, style.max_size.width),
-                Axis::Vertical => (
-                    style.size.height,
-                    style.min_size.height,
-                    style.max_size.height,
-                ),
+            let is_frac = |l: Option<Length>| {
+                matches!(l, Some(Length::Definite(DefiniteLength::Fraction(_))))
             };
-            [size, min_size, max_size, style.flex_basis]
-                .into_iter()
-                .any(|length| matches!(length, Some(Length::Definite(DefiniteLength::Fraction(_)))))
+            let basis = is_frac(style.flex_basis);
+            (
+                basis
+                    || is_frac(style.size.width)
+                    || is_frac(style.min_size.width)
+                    || is_frac(style.max_size.width),
+                basis
+                    || is_frac(style.size.height)
+                    || is_frac(style.min_size.height)
+                    || is_frac(style.max_size.height),
+            )
         }
     }
+}
+
+const STYLE_INSET: u16 = 1 << 0;
+const STYLE_MIN_SIZE: u16 = 1 << 1;
+const STYLE_MAX_SIZE: u16 = 1 << 2;
+const STYLE_MARGIN: u16 = 1 << 3;
+const STYLE_PADDING: u16 = 1 << 4;
+const STYLE_BORDER: u16 = 1 << 5;
+const STYLE_GAP: u16 = 1 << 6;
+const STYLE_GRID: u16 = 1 << 7;
+const STYLE_ASPECT_RATIO: u16 = 1 << 8;
+const STYLE_FLEX_BASIS: u16 = 1 << 9;
+const STYLE_SCROLLBAR_WIDTH: u16 = 1 << 10;
+const STYLE_ALIGN: u16 = 1 << 11;
+const STYLE_OVERFLOW: u16 = 1 << 12;
+const STYLE_FLEX_EXTRAS: u16 = 1 << 13;
+
+fn taffy_style_non_default_mask(style: &taffy::style::Style) -> u16 {
+    let mut mask = 0u16;
+    if !(style.inset.top.is_auto()
+        && style.inset.right.is_auto()
+        && style.inset.bottom.is_auto()
+        && style.inset.left.is_auto())
+    {
+        mask |= STYLE_INSET;
+    }
+    if !(style.min_size.width.is_auto() && style.min_size.height.is_auto()) {
+        mask |= STYLE_MIN_SIZE;
+    }
+    if !(style.max_size.width.is_auto() && style.max_size.height.is_auto()) {
+        mask |= STYLE_MAX_SIZE;
+    }
+    let zero_lpa = taffy::style::LengthPercentageAuto::length(0.0);
+    if style.margin.top != zero_lpa
+        || style.margin.right != zero_lpa
+        || style.margin.bottom != zero_lpa
+        || style.margin.left != zero_lpa
+    {
+        mask |= STYLE_MARGIN;
+    }
+    let zero_lp = taffy::style::LengthPercentage::length(0.0);
+    if style.padding.top != zero_lp
+        || style.padding.right != zero_lp
+        || style.padding.bottom != zero_lp
+        || style.padding.left != zero_lp
+    {
+        mask |= STYLE_PADDING;
+    }
+    if style.border.top != zero_lp
+        || style.border.right != zero_lp
+        || style.border.bottom != zero_lp
+        || style.border.left != zero_lp
+    {
+        mask |= STYLE_BORDER;
+    }
+    if style.gap.width != zero_lp || style.gap.height != zero_lp {
+        mask |= STYLE_GAP;
+    }
+    if style.grid_row != taffy::geometry::Line::default()
+        || style.grid_column != taffy::geometry::Line::default()
+        || !style.grid_template_rows.is_empty()
+        || !style.grid_template_columns.is_empty()
+    {
+        mask |= STYLE_GRID;
+    }
+    if style.aspect_ratio.is_some() {
+        mask |= STYLE_ASPECT_RATIO;
+    }
+    if !style.flex_basis.is_auto() {
+        mask |= STYLE_FLEX_BASIS;
+    }
+    if style.scrollbar_width != 0.0 {
+        mask |= STYLE_SCROLLBAR_WIDTH;
+    }
+    if style.align_items != taffy::style::AlignItems::default()
+        || style.align_self.is_some()
+        || style.align_content != taffy::style::AlignContent::default()
+        || style.justify_content != taffy::style::JustifyContent::default()
+    {
+        mask |= STYLE_ALIGN;
+    }
+    if style.overflow.x != taffy::style::Overflow::Visible
+        || style.overflow.y != taffy::style::Overflow::Visible
+    {
+        mask |= STYLE_OVERFLOW;
+    }
+    if style.position != taffy::style::Position::Relative
+        || style.flex_wrap != taffy::style::FlexWrap::NoWrap
+        || style.flex_grow != 0.0
+        || style.flex_shrink != 1.0
+    {
+        mask |= STYLE_FLEX_EXTRAS;
+    }
+    mask
+}
+
+/// Fast path for [`taffy_style_matches_refinement`] that skips loading field groups from
+/// `existing` when both `style_mask` and `style` have them at their defaults.
+#[inline(never)]
+fn taffy_style_matches_refinement_masked(
+    existing: &taffy::style::Style,
+    style_mask: u16,
+    style: &StyleRefinement,
+    is_replaced: bool,
+    sides_follow_ratio: bool,
+    wraps_fractions: bool,
+    rem_size: Pixels,
+    scale_factor: f32,
+) -> bool {
+    debug_assert_eq!(style_mask, taffy_style_non_default_mask(existing));
+    let matched = existing.display == style.display.unwrap_or(crate::Display::Block).into()
+        && existing.flex_direction
+            == style
+                .flex_direction
+                .unwrap_or(crate::FlexDirection::Row)
+                .into()
+        && resolved_size_matches_fields(
+            &existing.size,
+            style.size.width,
+            style.size.height,
+            is_replaced,
+            rem_size,
+            scale_factor,
+        )
+        && ((style_mask & STYLE_OVERFLOW == 0
+            && style.overflow.x.is_none()
+            && style.overflow.y.is_none())
+            || existing.overflow
+                == TaffyPoint {
+                    x: style.overflow.x.unwrap_or(crate::Overflow::Visible).into(),
+                    y: style.overflow.y.unwrap_or(crate::Overflow::Visible).into(),
+                })
+        && ((style_mask & STYLE_ALIGN == 0
+            && style.align_items.is_none()
+            && style.align_self.is_none()
+            && style.align_content.is_none()
+            && style.justify_content.is_none())
+            || (existing.align_items == style.align_items.map(Into::into).unwrap_or_default()
+                && existing.align_self == style.align_self.map(Into::into)
+                && existing.align_content
+                    == style.align_content.map(Into::into).unwrap_or_default()
+                && existing.justify_content
+                    == style.justify_content.map(Into::into).unwrap_or_default()))
+        && ((style_mask & STYLE_FLEX_EXTRAS == 0
+            && style.position.is_none()
+            && style.flex_wrap.is_none()
+            && style.flex_grow.is_none()
+            && style.flex_shrink.is_none())
+            || (existing.position == style.position.unwrap_or(crate::Position::Relative).into()
+                && existing.flex_wrap
+                    == style.flex_wrap.unwrap_or(crate::FlexWrap::NoWrap).into()
+                && existing.flex_grow == style.flex_grow.unwrap_or(0.0)
+                && existing.flex_shrink == style.flex_shrink.unwrap_or(1.0)))
+        && ((style_mask & STYLE_PADDING == 0
+            && style.padding.top.is_none()
+            && style.padding.right.is_none()
+            && style.padding.bottom.is_none()
+            && style.padding.left.is_none())
+            || (field_definite_zero_matches(
+                existing.padding.top,
+                style.padding.top,
+                rem_size,
+                scale_factor,
+            ) && field_definite_zero_matches(
+                existing.padding.right,
+                style.padding.right,
+                rem_size,
+                scale_factor,
+            ) && field_definite_zero_matches(
+                existing.padding.bottom,
+                style.padding.bottom,
+                rem_size,
+                scale_factor,
+            ) && field_definite_zero_matches(
+                existing.padding.left,
+                style.padding.left,
+                rem_size,
+                scale_factor,
+            )))
+        && ((style_mask & STYLE_BORDER == 0
+            && style.border_widths.top.is_none()
+            && style.border_widths.right.is_none()
+            && style.border_widths.bottom.is_none()
+            && style.border_widths.left.is_none())
+            || (field_border_zero_matches(
+                existing.border.top,
+                style.border_widths.top,
+                rem_size,
+                scale_factor,
+            ) && field_border_zero_matches(
+                existing.border.right,
+                style.border_widths.right,
+                rem_size,
+                scale_factor,
+            ) && field_border_zero_matches(
+                existing.border.bottom,
+                style.border_widths.bottom,
+                rem_size,
+                scale_factor,
+            ) && field_border_zero_matches(
+                existing.border.left,
+                style.border_widths.left,
+                rem_size,
+                scale_factor,
+            )))
+        && ((style_mask & STYLE_GAP == 0
+            && !wraps_fractions
+            && style.gap.width.is_none()
+            && style.gap.height.is_none())
+            || gap_matches_fields(
+                &existing.gap,
+                style.gap.width,
+                style.gap.height,
+                style.flex_direction.unwrap_or(crate::FlexDirection::Row),
+                wraps_fractions,
+                rem_size,
+                scale_factor,
+            ))
+        && ((style_mask & STYLE_MARGIN == 0
+            && style.margin.top.is_none()
+            && style.margin.right.is_none()
+            && style.margin.bottom.is_none()
+            && style.margin.left.is_none())
+            || (field_length_zero_matches(
+                existing.margin.top,
+                style.margin.top,
+                rem_size,
+                scale_factor,
+            ) && field_length_zero_matches(
+                existing.margin.right,
+                style.margin.right,
+                rem_size,
+                scale_factor,
+            ) && field_length_zero_matches(
+                existing.margin.bottom,
+                style.margin.bottom,
+                rem_size,
+                scale_factor,
+            ) && field_length_zero_matches(
+                existing.margin.left,
+                style.margin.left,
+                rem_size,
+                scale_factor,
+            )))
+        && ((style_mask & STYLE_INSET == 0
+            && style.inset.top.is_none()
+            && style.inset.right.is_none()
+            && style.inset.bottom.is_none()
+            && style.inset.left.is_none())
+            || (field_length_auto_matches(
+                existing.inset.top,
+                style.inset.top,
+                rem_size,
+                scale_factor,
+            ) && field_length_auto_matches(
+                existing.inset.right,
+                style.inset.right,
+                rem_size,
+                scale_factor,
+            ) && field_length_auto_matches(
+                existing.inset.bottom,
+                style.inset.bottom,
+                rem_size,
+                scale_factor,
+            ) && field_length_auto_matches(
+                existing.inset.left,
+                style.inset.left,
+                rem_size,
+                scale_factor,
+            )))
+        && ((style_mask & STYLE_MIN_SIZE == 0
+            && style.min_size.width.is_none()
+            && style.min_size.height.is_none())
+            || (field_length_auto_matches(
+                existing.min_size.width,
+                style.min_size.width,
+                rem_size,
+                scale_factor,
+            ) && field_length_auto_matches(
+                existing.min_size.height,
+                style.min_size.height,
+                rem_size,
+                scale_factor,
+            )))
+        && ((style_mask & STYLE_MAX_SIZE == 0
+            && style.max_size.width.is_none()
+            && style.max_size.height.is_none())
+            || (field_length_auto_matches(
+                existing.max_size.width,
+                style.max_size.width,
+                rem_size,
+                scale_factor,
+            ) && field_length_auto_matches(
+                existing.max_size.height,
+                style.max_size.height,
+                rem_size,
+                scale_factor,
+            )))
+        && ((style_mask & STYLE_FLEX_BASIS == 0 && style.flex_basis.is_none())
+            || field_dimension_auto_matches(
+                existing.flex_basis,
+                style.flex_basis,
+                rem_size,
+                scale_factor,
+            ))
+        && ((style_mask & STYLE_ASPECT_RATIO == 0 && style.aspect_ratio.is_none())
+            || aspect_ratio_matches_fields(
+                &existing.aspect_ratio,
+                style.size.width,
+                style.size.height,
+                style.aspect_ratio,
+                sides_follow_ratio,
+            ))
+        && ((style_mask & STYLE_SCROLLBAR_WIDTH == 0 && style.scrollbar_width.is_none())
+            || existing.scrollbar_width
+                == match style.scrollbar_width {
+                    None => 0.0,
+                    Some(width) => {
+                        <AbsoluteLength as ToTaffy<f32>>::to_taffy(&width, rem_size, scale_factor)
+                    }
+                })
+        && ((style_mask & STYLE_GRID == 0
+            && style.grid_location.is_none()
+            && style.grid_rows.is_none()
+            && style.grid_cols.is_none())
+            || (grid_line_matches(
+                &existing.grid_row,
+                style.grid_location.as_ref().map(|location| &location.row),
+            ) && grid_line_matches(
+                &existing.grid_column,
+                style
+                    .grid_location
+                    .as_ref()
+                    .map(|location| &location.column),
+            ) && grid_repeat_matches(&existing.grid_template_rows, &style.grid_rows)
+                && grid_repeat_matches(&existing.grid_template_columns, &style.grid_cols)));
+    debug_assert_eq!(
+        matched,
+        taffy_style_matches_refinement(
+            existing,
+            style,
+            is_replaced,
+            sides_follow_ratio,
+            wraps_fractions,
+            rem_size,
+            scale_factor,
+        )
+    );
+    matched
 }
 
 /// As in CSS, a ratio that isn't a positive number behaves as `auto`, and a ratio only
@@ -2796,6 +3211,7 @@ macro_rules! taffy_style_fields {
                     }
                 }
 
+                #[cfg_attr(not(debug_assertions), allow(dead_code))]
                 #[inline(never)]
                 fn $match_fn(
                     existing: &taffy::style::Style,
@@ -2858,9 +3274,29 @@ macro_rules! taffy_style_fields {
             $((stringify!($cfield), |a, b| a.$cfield == b.$cfield),)*
         ];
 
+        #[cfg(test)]
         #[inline]
         fn taffy_style_matches(
             existing: &taffy::style::Style,
+            request: LayoutRequest<'_>,
+            wraps_fractions: bool,
+            rem_size: Pixels,
+            scale_factor: f32,
+        ) -> bool {
+            taffy_style_matches_masked(
+                existing,
+                taffy_style_non_default_mask(existing),
+                request,
+                wraps_fractions,
+                rem_size,
+                scale_factor,
+            )
+        }
+
+        #[inline]
+        fn taffy_style_matches_masked(
+            existing: &taffy::style::Style,
+            style_mask: u16,
             request: LayoutRequest<'_>,
             wraps_fractions: bool,
             rem_size: Pixels,
@@ -2876,8 +3312,9 @@ macro_rules! taffy_style_fields {
                     rem_size,
                     scale_factor,
                 ),
-                LayoutStyle::Refinement(style) => taffy_style_matches_refinement(
+                LayoutStyle::Refinement(style) => taffy_style_matches_refinement_masked(
                     existing,
+                    style_mask,
                     style,
                     request.is_replaced,
                     request.sides_follow_ratio,
@@ -3083,17 +3520,29 @@ fn main_axis(direction: crate::FlexDirection) -> Axis {
 impl ToTaffy<f32> for AbsoluteLength {
     #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> f32 {
-        // Every field of every style gets here, and most lengths are zero.
-        if self.is_zero() {
-            return 0.0;
+        // Every field of every style gets here, and most lengths are zero or pixels.
+        match *self {
+            AbsoluteLength::Pixels(pixels) => {
+                if pixels.0 == 0.0 {
+                    0.0
+                } else {
+                    round_to_device_pixel(pixels.0, scale_factor)
+                }
+            }
+            AbsoluteLength::Rems(rems) => {
+                if rems.0 == 0.0 {
+                    0.0
+                } else {
+                    snapped_rems(rems, rem_size, scale_factor)
+                }
+            }
         }
-        snapped_length(*self, rem_size, scale_factor)
     }
 }
 
 #[inline(never)]
-fn snapped_length(length: AbsoluteLength, rem_size: Pixels, scale_factor: f32) -> f32 {
-    round_to_device_pixel(length.to_pixels(rem_size).0, scale_factor)
+fn snapped_rems(rems: crate::Rems, rem_size: Pixels, scale_factor: f32) -> f32 {
+    round_to_device_pixel(rems.to_pixels(rem_size).0, scale_factor)
 }
 
 impl ToTaffy<taffy::style::LengthPercentageAuto> for Length {

@@ -2,19 +2,19 @@ use crate::elements::interactivity::tooltip::{
     ActiveTooltip, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use crate::{
-    Action, AnyDrag, AnyElement, AnyView, App, BackGestureEvent, Bounds, ClickEvent, DispatchPhase,
-    Display, Edges, Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource,
-    FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
-    InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton,
-    KeyboardClickEvent, LayoutId, ModifiersChangedEvent, MouseButton, MouseClickEvent,
-    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
-    OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, Style, StyleRefinement, Styled, TooltipId,
-    Visibility, Window, WindowControlArea,
+    AbsoluteLength, Action, AnyDrag, AnyElement, AnyView, App, BackGestureEvent, Bounds,
+    ClickEvent, CursorStyle, DispatchPhase, Display, Edges, Element, ElementId, Entity,
+    ExternalDragPayload, ExternalDragPayloadSource, FileDropEvent, FocusHandle, Global,
+    GlobalElementId, Hitbox, HitboxBehavior, HitboxId, InspectorElementId, IsZero, KeyContext,
+    KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId, ModifiersChangedEvent,
+    MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, Style,
+    StyleRefinement, Styled, TextStyleRefinement, TooltipId, Visibility, Window, WindowControlArea,
     element::ElementBox,
     geometry::PrecisePixels,
     point, size,
-    window::{DeferredOpacityScope, ElementMouseListener},
+    window::{ClipBounds, DeferredOpacityScope, ElementMouseListener},
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -73,6 +73,254 @@ struct StyleConditions {
     hover: bool,
     group_active: bool,
     active: bool,
+}
+
+impl StyleConditions {
+    #[inline]
+    fn is_empty(self) -> bool {
+        !(self.in_focus
+            || self.focus
+            || self.focus_visible
+            || self.group_hover
+            || self.hover
+            || self.group_active
+            || self.active)
+    }
+}
+
+/// Zero-sized marker selecting `Interactivity::base_style` directly when no conditional
+/// or drag-over styles apply, avoiding allocating and refining a 1 KB `Style`.
+struct BaseStyle;
+
+trait StyleSource {
+    fn display(&self, base: &StyleRefinement) -> Display;
+    fn visibility(&self, base: &StyleRefinement) -> Visibility;
+    fn overflow(&self, base: &StyleRefinement) -> Point<Overflow>;
+    fn opacity(&self, base: &StyleRefinement) -> Option<f32>;
+    fn mouse_cursor(&self, base: &StyleRefinement) -> Option<CursorStyle>;
+    fn border_widths(&self, base: &StyleRefinement) -> Edges<AbsoluteLength>;
+    fn allow_concurrent_scroll(&self, base: &StyleRefinement) -> bool;
+    fn restrict_scroll_to_axis(&self, base: &StyleRefinement) -> bool;
+    #[cfg(debug_assertions)]
+    fn debug(&self, base: &StyleRefinement) -> bool;
+    #[cfg(debug_assertions)]
+    fn debug_below(&self, base: &StyleRefinement) -> bool;
+    fn take_text(&mut self, base: &mut StyleRefinement) -> TextStyleRefinement;
+    fn restore_text(&mut self, base: &mut StyleRefinement, text: TextStyleRefinement);
+    fn clone_text(&self, base: &StyleRefinement) -> TextStyleRefinement;
+    fn overflow_clip(
+        &self,
+        base: &StyleRefinement,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+    ) -> Option<ClipBounds>;
+    fn paint_before_children(
+        &self,
+        base: &StyleRefinement,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> crate::window::PendingStylePaint;
+}
+
+impl StyleSource for Style {
+    #[inline]
+    fn display(&self, _base: &StyleRefinement) -> Display {
+        self.display
+    }
+
+    #[inline]
+    fn visibility(&self, _base: &StyleRefinement) -> Visibility {
+        self.visibility
+    }
+
+    #[inline]
+    fn overflow(&self, _base: &StyleRefinement) -> Point<Overflow> {
+        self.overflow
+    }
+
+    #[inline]
+    fn opacity(&self, _base: &StyleRefinement) -> Option<f32> {
+        self.opacity
+    }
+
+    #[inline]
+    fn mouse_cursor(&self, _base: &StyleRefinement) -> Option<CursorStyle> {
+        self.mouse_cursor
+    }
+
+    #[inline]
+    fn border_widths(&self, _base: &StyleRefinement) -> Edges<AbsoluteLength> {
+        self.border_widths
+    }
+
+    #[inline]
+    fn allow_concurrent_scroll(&self, _base: &StyleRefinement) -> bool {
+        self.allow_concurrent_scroll
+    }
+
+    #[inline]
+    fn restrict_scroll_to_axis(&self, _base: &StyleRefinement) -> bool {
+        self.restrict_scroll_to_axis
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    fn debug(&self, _base: &StyleRefinement) -> bool {
+        self.debug
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    fn debug_below(&self, _base: &StyleRefinement) -> bool {
+        self.debug_below
+    }
+
+    #[inline]
+    fn take_text(&mut self, _base: &mut StyleRefinement) -> TextStyleRefinement {
+        mem::take(&mut self.text)
+    }
+
+    #[inline]
+    fn restore_text(&mut self, _base: &mut StyleRefinement, text: TextStyleRefinement) {
+        self.text = text;
+    }
+
+    #[inline]
+    fn clone_text(&self, _base: &StyleRefinement) -> TextStyleRefinement {
+        self.text.clone()
+    }
+
+    #[inline]
+    fn overflow_clip(
+        &self,
+        _base: &StyleRefinement,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+    ) -> Option<ClipBounds> {
+        window.overflow_clip(bounds, self)
+    }
+
+    #[inline]
+    fn paint_before_children(
+        &self,
+        _base: &StyleRefinement,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> crate::window::PendingStylePaint {
+        self.paint_before_children(bounds, window, cx)
+    }
+}
+
+#[inline]
+fn normalize_base_text_underline(text: &mut TextStyleRefinement) {
+    if let Some(line) = &mut text.underline
+        && line.thickness.0.to_bits() == (-0.0_f32).to_bits()
+    {
+        line.thickness = Pixels::ZERO;
+    }
+}
+
+impl StyleSource for BaseStyle {
+    #[inline]
+    fn display(&self, base: &StyleRefinement) -> Display {
+        base.display.unwrap_or(Display::Block)
+    }
+
+    #[inline]
+    fn visibility(&self, base: &StyleRefinement) -> Visibility {
+        base.visibility.unwrap_or(Visibility::Visible)
+    }
+
+    #[inline]
+    fn overflow(&self, base: &StyleRefinement) -> Point<Overflow> {
+        Point {
+            x: base.overflow.x.unwrap_or(Overflow::Visible),
+            y: base.overflow.y.unwrap_or(Overflow::Visible),
+        }
+    }
+
+    #[inline]
+    fn opacity(&self, base: &StyleRefinement) -> Option<f32> {
+        base.opacity
+    }
+
+    #[inline]
+    fn mouse_cursor(&self, base: &StyleRefinement) -> Option<CursorStyle> {
+        base.mouse_cursor
+    }
+
+    #[inline]
+    fn border_widths(&self, base: &StyleRefinement) -> Edges<AbsoluteLength> {
+        Edges {
+            top: base.border_widths.top.unwrap_or_default(),
+            right: base.border_widths.right.unwrap_or_default(),
+            bottom: base.border_widths.bottom.unwrap_or_default(),
+            left: base.border_widths.left.unwrap_or_default(),
+        }
+    }
+
+    #[inline]
+    fn allow_concurrent_scroll(&self, base: &StyleRefinement) -> bool {
+        base.allow_concurrent_scroll.unwrap_or(false)
+    }
+
+    #[inline]
+    fn restrict_scroll_to_axis(&self, base: &StyleRefinement) -> bool {
+        base.restrict_scroll_to_axis.unwrap_or(false)
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    fn debug(&self, base: &StyleRefinement) -> bool {
+        base.debug.unwrap_or(false)
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    fn debug_below(&self, base: &StyleRefinement) -> bool {
+        base.debug_below.unwrap_or(false)
+    }
+
+    #[inline]
+    fn take_text(&mut self, base: &mut StyleRefinement) -> TextStyleRefinement {
+        normalize_base_text_underline(&mut base.text);
+        mem::take(&mut base.text)
+    }
+
+    #[inline]
+    fn restore_text(&mut self, base: &mut StyleRefinement, text: TextStyleRefinement) {
+        base.text = text;
+    }
+
+    #[inline]
+    fn clone_text(&self, base: &StyleRefinement) -> TextStyleRefinement {
+        let mut text = base.text.clone();
+        normalize_base_text_underline(&mut text);
+        text
+    }
+
+    #[inline]
+    fn overflow_clip(
+        &self,
+        base: &StyleRefinement,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+    ) -> Option<ClipBounds> {
+        window.overflow_clip_for_refinement(bounds, base)
+    }
+
+    #[inline]
+    fn paint_before_children(
+        &self,
+        base: &StyleRefinement,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> crate::window::PendingStylePaint {
+        base.paint_before_children(bounds, window, cx)
+    }
 }
 
 /// A style resolved in an earlier phase of the frame, and the conditions it was resolved for.
@@ -270,40 +518,34 @@ impl Interactivity {
     #[inline]
     pub(super) fn is_plain(&self) -> bool {
         self.element_id.is_none()
-            && self.hover_style.is_none()
-            && self.mouse_listeners.is_empty()
-            && self.click_listeners.is_empty()
-            && self.tab_index.is_none()
-            && !self.focusable
-            && !self.tab_group
-            && !self.tab_stop
-            && !self.skips_tab
-            && self.hitbox_behavior == HitboxBehavior::Normal
-            && self.keyboard.is_none()
-            && self.drag_drop.is_none()
-            && self.aria.is_none()
-            && self.extra.is_none()
+            && self
+                .interactive
+                .as_deref()
+                .is_none_or(InteractiveFields::is_plain)
     }
 
     #[inline]
     pub(super) fn has_conditional_styles(&self) -> bool {
-        self.hover_style.is_some()
-            || self.extra().is_some_and(|extra| {
-                extra.focus_style.is_some()
-                    || extra.in_focus_style.is_some()
-                    || extra.focus_visible_style.is_some()
-                    || extra.group_hover_style.is_some()
-                    || extra.active_style.is_some()
-                    || extra.group_active_style.is_some()
-            })
+        self.interactive().is_some_and(|interactive| {
+            interactive.hover_style.is_some()
+                || interactive.extra.as_deref().is_some_and(|extra| {
+                    extra.focus_style.is_some()
+                        || extra.in_focus_style.is_some()
+                        || extra.focus_visible_style.is_some()
+                        || extra.group_hover_style.is_some()
+                        || extra.active_style.is_some()
+                        || extra.group_active_style.is_some()
+                })
+        })
     }
 
     #[inline]
     pub(crate) fn take_a11y_synthetic_children(
         &mut self,
     ) -> Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>> {
-        self.aria
+        self.interactive
             .as_deref_mut()
+            .and_then(|interactive| interactive.aria.as_deref_mut())
             .and_then(|aria| aria.synthetic_children.take())
     }
 
@@ -344,8 +586,7 @@ impl Interactivity {
     pub(super) fn take_hover_listener(
         &mut self,
     ) -> Option<Box<dyn Fn(&bool, &mut Window, &mut App)>> {
-        self.extra
-            .as_deref_mut()
+        self.extra_opt_mut()
             .and_then(|extra| extra.hover_listener.take())
     }
 
@@ -395,7 +636,8 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<MouseDownEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble
@@ -416,7 +658,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<MouseDownEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Capture && hitbox.id.is_hovered(window) {
@@ -434,7 +677,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<MouseDownEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble && hitbox.id.is_hovered(window) {
@@ -452,8 +696,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MousePressureEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
-            .push(ElementMouseListener::new::<MousePressureEvent>(
+        self.interactive_mut().mouse_listeners.push(
+            ElementMouseListener::new::<MousePressureEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble
                         && hitbox.id.is_hovered_ignoring_last_input(window)
@@ -461,7 +705,8 @@ impl Interactivity {
                         (listener)(event, window, cx)
                     }
                 },
-            ));
+            ),
+        );
     }
 
     /// Bind the given callback to the mouse pressure event, during the capture phase
@@ -472,8 +717,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MousePressureEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
-            .push(ElementMouseListener::new::<MousePressureEvent>(
+        self.interactive_mut().mouse_listeners.push(
+            ElementMouseListener::new::<MousePressureEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Capture
                         && hitbox.id.is_hovered_ignoring_last_input(window)
@@ -481,7 +726,8 @@ impl Interactivity {
                         (listener)(event, window, cx)
                     }
                 },
-            ));
+            ),
+        );
     }
 
     /// Bind the given callback to the mouse up event for the given button, during the bubble phase.
@@ -493,7 +739,8 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<MouseUpEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble
@@ -514,7 +761,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<MouseUpEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Capture && hitbox.id.is_hovered(window) {
@@ -532,7 +780,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<MouseUpEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble && hitbox.id.is_hovered(window) {
@@ -551,7 +800,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<MouseDownEvent>(
                 move |event, phase, hitbox, window, cx| {
                     let position = window.mouse_position();
@@ -575,7 +825,8 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<MouseUpEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Capture
@@ -596,7 +847,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<MouseMoveEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble && hitbox.id.is_hovered(window) {
@@ -614,7 +866,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseExitEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<MouseExitEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble
@@ -637,7 +890,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&FileDropEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<FileDropEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble
@@ -663,7 +917,8 @@ impl Interactivity {
     ) where
         T: 'static,
     {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<MouseMoveEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Capture
@@ -690,7 +945,8 @@ impl Interactivity {
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_scroll(&mut self, listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<ScrollEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble && hitbox.id.should_handle_scroll(window) {
@@ -713,7 +969,8 @@ impl Interactivity {
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_pinch(&mut self, listener: impl Fn(&PinchEvent, &mut Window, &mut App) + 'static) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<PinchEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble
@@ -733,7 +990,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&BackGestureEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<BackGestureEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble
@@ -754,7 +1012,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&PinchEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_listeners
+        self.interactive_mut()
+            .mouse_listeners
             .push(ElementMouseListener::new::<PinchEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Capture {
@@ -922,7 +1181,9 @@ impl Interactivity {
     where
         Self: Sized,
     {
-        self.click_listeners.push(Rc::new(listener));
+        self.interactive_mut()
+            .click_listeners
+            .push(Rc::new(listener));
     }
 
     /// Bind the given callback to non-primary click events of this element.
@@ -977,8 +1238,9 @@ impl Interactivity {
         T: 'static,
     {
         let Some(drag_listener) = self
-            .drag_drop
-            .as_mut()
+            .interactive
+            .as_deref_mut()
+            .and_then(|interactive| interactive.drag_drop.as_mut())
             .and_then(|drag| drag.drag_listener.as_mut())
         else {
             debug_assert!(false, "external_drag_payload must be called after on_drag");
@@ -1079,7 +1341,7 @@ impl Interactivity {
     ///
     /// The imperative API equivalent to [`InteractiveElement::occlude`]
     pub fn occlude_mouse(&mut self) {
-        self.hitbox_behavior = HitboxBehavior::BlockMouse;
+        self.interactive_mut().hitbox_behavior = HitboxBehavior::BlockMouse;
     }
 
     /// Set the bounds of this element as a window control area for the platform window.
@@ -1093,7 +1355,7 @@ impl Interactivity {
     ///
     /// See [`Hitbox::is_hovered`] for details.
     pub fn block_mouse_except_scroll(&mut self) {
-        self.hitbox_behavior = HitboxBehavior::BlockMouseExceptScroll;
+        self.interactive_mut().hitbox_behavior = HitboxBehavior::BlockMouseExceptScroll;
     }
 }
 
@@ -1122,7 +1384,7 @@ pub trait InteractiveElement: Sized {
     /// [`FocusHandle::tab_stop`] on the handle before passing it in.
     fn track_focus(mut self, focus_handle: &FocusHandle) -> Self {
         let interactivity = self.interactivity();
-        interactivity.focusable = true;
+        interactivity.interactive_mut().focusable = true;
         interactivity.extra_mut().tracked_focus_handle = Some(focus_handle.clone());
         self
     }
@@ -1135,8 +1397,9 @@ pub trait InteractiveElement: Sized {
     ///
     /// For an element using [`Self::track_focus`], use [`FocusHandle::tab_stop`].
     fn tab_stop(mut self, tab_stop: bool) -> Self {
-        self.interactivity().tab_stop = tab_stop;
-        self.interactivity().skips_tab = !tab_stop;
+        let interactive = self.interactivity().interactive_mut();
+        interactive.tab_stop = tab_stop;
+        interactive.skips_tab = !tab_stop;
         self
     }
 
@@ -1147,9 +1410,10 @@ pub trait InteractiveElement: Sized {
     /// index and [`FocusHandle::tab_stop`] to enable tab navigation. This method
     /// still sets the group's index when paired with [`Self::tab_group`].
     fn tab_index(mut self, index: isize) -> Self {
-        self.interactivity().focusable = true;
-        self.interactivity().tab_index = Some(index);
-        self.interactivity().tab_stop = !self.interactivity().skips_tab;
+        let interactive = self.interactivity().interactive_mut();
+        interactive.focusable = true;
+        interactive.tab_index = Some(index);
+        interactive.tab_stop = !interactive.skips_tab;
         self
     }
 
@@ -1158,9 +1422,10 @@ pub trait InteractiveElement: Sized {
     /// the order of tab stops within the group, without having to renumber all the tab stops in the whole
     /// application.
     fn tab_group(mut self) -> Self {
-        self.interactivity().tab_group = true;
-        if self.interactivity().tab_index.is_none() {
-            self.interactivity().tab_index = Some(0);
+        let interactive = self.interactivity().interactive_mut();
+        interactive.tab_group = true;
+        if interactive.tab_index.is_none() {
+            interactive.tab_index = Some(0);
         }
         self
     }
@@ -1182,11 +1447,13 @@ pub trait InteractiveElement: Sized {
     fn hover(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
         let interactivity = self.interactivity();
         debug_assert!(
-            interactivity.hover_style.is_none(),
+            interactivity
+                .interactive()
+                .is_none_or(|interactive| interactive.hover_style.is_none()),
             "hover style already set"
         );
         let base = interactivity.base_style.text.underline;
-        interactivity.hover_style = Some(conditional_style(|mut style| {
+        interactivity.interactive_mut().hover_style = Some(conditional_style(|mut style| {
             let Some(line) = base.filter(|line| line.thickness > Pixels::ZERO) else {
                 return f(style);
             };
@@ -1917,7 +2184,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
 
     /// Set this element to focusable.
     fn focusable(mut self) -> Self {
-        self.interactivity().focusable = true;
+        self.interactivity().interactive_mut().focusable = true;
         self
     }
 
@@ -2279,6 +2546,51 @@ struct ExtraInteractivity {
     debug_selector: Option<String>,
 }
 
+/// Interactive-only fields boxed out of line so plain layout [`Div`]s pay only one
+/// pointer for all interactivity state and skip dropping unused listeners/maps.
+#[derive(Default)]
+struct InteractiveFields {
+    keyboard: Option<ElementBox<KeyboardInteractivity>>,
+    drag_drop: Option<ElementBox<DragDropInteractivity>>,
+    aria: Option<ElementBox<AriaProperties>>,
+    extra: Option<ElementBox<ExtraInteractivity>>,
+    hover_style: Option<ConditionalStyle>,
+    resolved_style: Option<ElementBox<ResolvedStyle>>,
+    /// The hitbox inserted during `prepaint_contents` and whether it was completely outside
+    /// its clip region when recorded.
+    recorded_hitbox: Option<(HitboxId, bool)>,
+    /// Whether layout applied the `in_focus` style. `None` if this wasn't laid out.
+    laid_out_in_focus: Option<bool>,
+    mouse_listeners: SmallVec<[Box<ElementMouseListener>; 1]>,
+    click_listeners: SmallVec<[ClickListener; 1]>,
+    tab_index: Option<isize>,
+    hitbox_behavior: HitboxBehavior,
+    focusable: bool,
+    prepaint_group_contains_mouse: bool,
+    tab_group: bool,
+    tab_stop: bool,
+    skips_tab: bool,
+}
+
+impl InteractiveFields {
+    #[inline]
+    fn is_plain(&self) -> bool {
+        self.hover_style.is_none()
+            && self.mouse_listeners.is_empty()
+            && self.click_listeners.is_empty()
+            && self.tab_index.is_none()
+            && !self.focusable
+            && !self.tab_group
+            && !self.tab_stop
+            && !self.skips_tab
+            && self.hitbox_behavior == HitboxBehavior::Normal
+            && self.keyboard.is_none()
+            && self.drag_drop.is_none()
+            && self.aria.is_none()
+            && self.extra.is_none()
+    }
+}
+
 /// General-purpose interaction and styling shared by elements.
 #[derive(Default)]
 pub struct Interactivity {
@@ -2290,81 +2602,111 @@ pub struct Interactivity {
     /// was created for the interactive element. After a key press it can stay `true`, because nothing
     /// is drawn again for this field alone. Draw hover with [`Hitbox::is_hovered`].
     pub hovered: Option<bool>,
-    keyboard: Option<ElementBox<KeyboardInteractivity>>,
-    drag_drop: Option<ElementBox<DragDropInteractivity>>,
-    aria: Option<ElementBox<AriaProperties>>,
-    extra: Option<ElementBox<ExtraInteractivity>>,
-    pub(crate) focusable: bool,
-    prepaint_group_contains_mouse: bool,
     /// The base style of the element, before any modifications are applied
     /// by focus, active, etc.
     pub base_style: StyleRefinement,
-    pub(crate) hover_style: Option<ConditionalStyle>,
-    resolved_style: Option<ElementBox<ResolvedStyle>>,
-    /// The hitbox inserted during `prepaint_contents` and whether it was completely outside
-    /// its clip region when recorded.
-    recorded_hitbox: Option<(HitboxId, bool)>,
-    /// Whether layout applied the `in_focus` style. `None` if this wasn't laid out.
-    laid_out_in_focus: Option<bool>,
-    pub(crate) mouse_listeners: SmallVec<[Box<ElementMouseListener>; 1]>,
-    pub(crate) click_listeners: SmallVec<[ClickListener; 1]>,
-    pub(crate) hitbox_behavior: HitboxBehavior,
-    pub(crate) tab_index: Option<isize>,
-    pub(crate) tab_group: bool,
-    pub(crate) tab_stop: bool,
-    pub(crate) skips_tab: bool,
+    interactive: Option<ElementBox<InteractiveFields>>,
 
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
 }
 
+#[derive(Clone, Copy)]
+struct PrepaintTarget<'a> {
+    global_id: Option<&'a GlobalElementId>,
+    inspector_id: Option<&'a InspectorElementId>,
+    bounds: Bounds<Pixels>,
+    content_size: Size<Pixels>,
+}
+
+#[derive(Clone, Copy)]
+struct PaintTarget<'a> {
+    global_id: Option<&'a GlobalElementId>,
+    inspector_id: Option<&'a InspectorElementId>,
+    bounds: Bounds<Pixels>,
+    hitbox: Option<&'a Hitbox>,
+}
+
 impl Interactivity {
     #[inline]
+    fn interactive(&self) -> Option<&InteractiveFields> {
+        self.interactive.as_deref()
+    }
+
+    #[inline]
+    fn interactive_mut(&mut self) -> &mut InteractiveFields {
+        self.interactive
+            .get_or_insert_with(|| ElementBox::new_with(InteractiveFields::default))
+    }
+
+    #[inline]
     fn extra(&self) -> Option<&ExtraInteractivity> {
-        self.extra.as_deref()
+        self.interactive()?.extra.as_deref()
+    }
+
+    #[inline]
+    fn extra_opt_mut(&mut self) -> Option<&mut ExtraInteractivity> {
+        self.interactive.as_deref_mut()?.extra.as_deref_mut()
     }
 
     #[inline]
     fn extra_mut(&mut self) -> &mut ExtraInteractivity {
-        self.extra
+        self.interactive_mut()
+            .extra
             .get_or_insert_with(|| ElementBox::new_with(ExtraInteractivity::default))
     }
 
     fn aria_mut(&mut self) -> &mut AriaProperties {
-        self.aria
+        self.interactive_mut()
+            .aria
             .get_or_insert_with(|| ElementBox::new_with(AriaProperties::default))
     }
 
     fn keyboard_mut(&mut self) -> &mut KeyboardInteractivity {
-        self.keyboard
+        self.interactive_mut()
+            .keyboard
             .get_or_insert_with(|| ElementBox::new_with(KeyboardInteractivity::default))
     }
 
     fn drag_drop_mut(&mut self) -> &mut DragDropInteractivity {
-        self.drag_drop
+        self.interactive_mut()
+            .drag_drop
             .get_or_insert_with(|| ElementBox::new_with(DragDropInteractivity::default))
     }
 
+    #[inline]
+    fn has_hover_style(&self) -> bool {
+        self.interactive()
+            .is_some_and(|interactive| interactive.hover_style.is_some())
+    }
+
     fn tracks_active(&self) -> bool {
-        !self.click_listeners.is_empty()
-            || self.extra().is_some_and(|extra| {
+        let Some(interactive) = self.interactive() else {
+            return false;
+        };
+        !interactive.click_listeners.is_empty()
+            || interactive.extra.as_deref().is_some_and(|extra| {
                 !extra.aux_click_listeners.is_empty()
                     || extra.active_style.is_some()
                     || extra.group_active_style.is_some()
             })
-            || self
+            || interactive
                 .drag_drop
                 .as_ref()
                 .is_some_and(|drag| drag.drag_listener.is_some())
     }
 
     fn needs_element_state(&self) -> bool {
-        let extra = self.extra();
-        (self.focusable && extra.is_none_or(|extra| extra.tracked_focus_handle.is_none()))
+        let Some(interactive) = self.interactive() else {
+            return self.base_style.overflow.x == Some(Overflow::Scroll)
+                || self.base_style.overflow.y == Some(Overflow::Scroll);
+        };
+        let extra = interactive.extra.as_deref();
+        (interactive.focusable && extra.is_none_or(|extra| extra.tracked_focus_handle.is_none()))
             || (extra.is_none_or(|extra| extra.tracked_scroll_handle.is_none())
                 && (self.base_style.overflow.x == Some(Overflow::Scroll)
                     || self.base_style.overflow.y == Some(Overflow::Scroll)))
-            || self.hover_style.is_some()
+            || interactive.hover_style.is_some()
             || extra.is_some_and(|extra| {
                 extra.group_hover_style.is_some()
                     || extra.hover_listener.is_some()
@@ -2405,7 +2747,9 @@ impl Interactivity {
             cx,
             |this, element_state, window, cx| {
                 let conditions = this.style_conditions(None, element_state, window, cx);
-                this.laid_out_in_focus = Some(conditions.in_focus);
+                if let Some(interactive) = this.interactive.as_deref_mut() {
+                    interactive.laid_out_in_focus = Some(conditions.in_focus);
+                }
                 let style = this.compute_style_for(conditions, None, window, cx);
                 f(style, window, cx)
             },
@@ -2432,7 +2776,6 @@ impl Interactivity {
             cx,
             |this, element_state, window, cx| {
                 let conditions = this.style_conditions(None, element_state, window, cx);
-                this.laid_out_in_focus = Some(conditions.in_focus);
                 let mut resolved = ElementBox::new_with(|| ResolvedStyle {
                     style: Style::default(),
                     conditions,
@@ -2441,7 +2784,9 @@ impl Interactivity {
                 resolved.has_text_style =
                     this.refine_style(&mut resolved.style, conditions, None, window, cx);
                 let layout_id = f(&resolved.style, window, cx);
-                this.resolved_style = Some(resolved);
+                let interactive = this.interactive_mut();
+                interactive.laid_out_in_focus = Some(conditions.in_focus);
+                interactive.resolved_style = Some(resolved);
                 layout_id
             },
         )
@@ -2456,7 +2801,13 @@ impl Interactivity {
         window: &mut Window,
         cx: &mut App,
         layout_children: impl FnOnce(&mut Window, &mut App) -> R,
-        finish: impl FnOnce(&Self, &Style, Option<R>, &mut Window, &mut App) -> LayoutId,
+        finish: impl FnOnce(
+            &Self,
+            crate::taffy::LayoutRequest<'_>,
+            Option<R>,
+            &mut Window,
+            &mut App,
+        ) -> LayoutId,
     ) -> LayoutId {
         self.request_layout_with_state(
             global_id,
@@ -2465,7 +2816,28 @@ impl Interactivity {
             cx,
             |this, element_state, window, cx| {
                 let conditions = this.style_conditions(None, element_state, window, cx);
-                this.laid_out_in_focus = Some(conditions.in_focus);
+                if conditions.is_empty() {
+                    if let Some(interactive) = this.interactive.as_deref_mut() {
+                        interactive.laid_out_in_focus = Some(false);
+                        interactive.resolved_style = None;
+                    }
+                    let children = if has_children {
+                        let text = &mut this.base_style.text;
+                        if text.is_some() {
+                            normalize_base_text_underline(text);
+                            window.push_text_style(mem::take(text));
+                            let children = layout_children(window, cx);
+                            window.pop_text_style_into(text);
+                            Some(children)
+                        } else {
+                            Some(layout_children(window, cx))
+                        }
+                    } else {
+                        None
+                    };
+                    return finish(this, (&this.base_style).into(), children, window, cx);
+                }
+
                 let mut resolved = ElementBox::new_with(|| ResolvedStyle {
                     style: Style::default(),
                     conditions,
@@ -2487,8 +2859,10 @@ impl Interactivity {
                 } else {
                     None
                 };
-                let layout_id = finish(this, &resolved.style, children, window, cx);
-                this.resolved_style = Some(resolved);
+                let layout_id = finish(this, (&resolved.style).into(), children, window, cx);
+                let interactive = this.interactive_mut();
+                interactive.laid_out_in_focus = Some(conditions.in_focus);
+                interactive.resolved_style = Some(resolved);
                 layout_id
             },
         )
@@ -2496,7 +2870,9 @@ impl Interactivity {
 
     #[inline]
     pub(super) fn discard_resolved_style(&mut self) {
-        self.resolved_style = None;
+        if let Some(interactive) = self.interactive.as_deref_mut() {
+            interactive.resolved_style = None;
+        }
     }
 
     fn request_layout_with_state(
@@ -2549,25 +2925,29 @@ impl Interactivity {
             // If there's an explicit focus handle we're tracking, use that. Otherwise
             // create a new handle and store it in the element state, which lives for as
             // as frames contain an element with this id.
-            if this.focusable
-                && this
-                    .extra()
+            if let Some(interactive) = this.interactive.as_deref()
+                && interactive.focusable
+                && interactive
+                    .extra
+                    .as_deref()
                     .is_none_or(|extra| extra.tracked_focus_handle.is_none())
                 && let Some(element_state) = element_state.as_mut()
             {
+                let tab_stop = interactive.tab_stop;
+                let tab_index = interactive.tab_index.unwrap_or_default();
                 // The handle outlives the frame, so an index set in an earlier one
                 // must not stay behind.
                 let handle = element_state
                     .focus_handle
                     .get_or_insert_with(|| cx.focus_handle())
                     .clone()
-                    .tab_stop(this.tab_stop)
-                    .tab_index(this.tab_index.unwrap_or_default());
+                    .tab_stop(tab_stop)
+                    .tab_index(tab_index);
 
                 this.extra_mut().tracked_focus_handle = Some(handle);
             }
 
-            if let Some(extra) = this.extra.as_deref_mut()
+            if let Some(extra) = this.extra_opt_mut()
                 && let Some(scroll_handle) = extra.tracked_scroll_handle.as_ref()
             {
                 let scroll_handle_state = scroll_handle.0.borrow();
@@ -2607,16 +2987,22 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
     ) -> R {
-        self.prepaint_inner::<false, R>(
-            global_id,
-            _inspector_id,
-            bounds,
-            content_size,
-            true,
+        let first_hitbox = window.rendered_frame.records.current().hitboxes.len();
+        let mut own_hidden_hitbox = None;
+        let result = self.prepaint_contents_resolved(
+            PrepaintTarget {
+                global_id,
+                inspector_id: _inspector_id,
+                bounds,
+                content_size,
+            },
             window,
             cx,
+            &mut own_hidden_hitbox,
             f,
-        )
+        );
+        Self::clear_hidden_hitbox(window, first_hitbox, own_hidden_hitbox);
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2629,45 +3015,41 @@ impl Interactivity {
         needs_text_style: bool,
         window: &mut Window,
         cx: &mut App,
-        f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
-    ) -> R {
-        self.prepaint_inner::<true, R>(
-            global_id,
-            inspector_id,
-            bounds,
-            content_size,
-            needs_text_style,
-            window,
-            cx,
-            f,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn prepaint_inner<const MOVE_TEXT_STYLE: bool, R>(
-        &mut self,
-        global_id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        content_size: Size<Pixels>,
-        needs_text_style: bool,
-        window: &mut Window,
-        cx: &mut App,
-        f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
+        f: impl FnOnce(
+            Display,
+            Edges<AbsoluteLength>,
+            Point<Overflow>,
+            Point<Pixels>,
+            Option<Hitbox>,
+            &mut Window,
+            &mut App,
+        ) -> R,
     ) -> R {
         let first_hitbox = window.rendered_frame.records.current().hitboxes.len();
         let mut own_hidden_hitbox = None;
-        let result = self.prepaint_contents::<MOVE_TEXT_STYLE, R>(
-            global_id,
-            _inspector_id,
-            bounds,
-            content_size,
+        let result = self.prepaint_contents_div(
+            PrepaintTarget {
+                global_id,
+                inspector_id,
+                bounds,
+                content_size,
+            },
             needs_text_style,
             window,
             cx,
             &mut own_hidden_hitbox,
             f,
         );
+        Self::clear_hidden_hitbox(window, first_hitbox, own_hidden_hitbox);
+        result
+    }
+
+    #[inline]
+    fn clear_hidden_hitbox(
+        window: &mut Window,
+        first_hitbox: usize,
+        own_hidden_hitbox: Option<HitboxId>,
+    ) {
         if let Some(id) = own_hidden_hitbox {
             let hitboxes = &mut window.rendered_frame.records.current().hitboxes;
             let mut added = hitboxes.iter_mut().skip(first_hitbox);
@@ -2675,34 +3057,30 @@ impl Interactivity {
                 hitbox.behavior = HitboxBehavior::Normal;
             }
         }
-        result
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn prepaint_contents<const MOVE_TEXT_STYLE: bool, R>(
+    #[inline]
+    fn prepaint_prelude(
         &mut self,
         global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        content_size: Size<Pixels>,
-        needs_text_style: bool,
+        _bounds: Bounds<Pixels>,
+        _content_size: Size<Pixels>,
         window: &mut Window,
         cx: &mut App,
-        own_hidden_hitbox: &mut Option<HitboxId>,
-        f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
-    ) -> R {
+    ) {
         #[cfg(any(feature = "inspector", debug_assertions))]
         window.with_inspector_state(
             _inspector_id,
             cx,
             |inspector_state: &mut Option<DivInspectorState>, _window| {
                 if let Some(inspector_state) = inspector_state {
-                    inspector_state.bounds = bounds;
+                    inspector_state.bounds = _bounds;
                     // The content of an element without children has no size.
-                    inspector_state.content_size = if content_size == Size::default() {
-                        bounds.size
+                    inspector_state.content_size = if _content_size == Size::default() {
+                        _bounds.size
                     } else {
-                        content_size
+                        _content_size
                     };
                 }
             },
@@ -2723,30 +3101,124 @@ impl Interactivity {
                     .note_focus_without_node(focus_handle.id, "it has no element id");
             }
         }
+    }
+
+    fn prepaint_contents_resolved<R>(
+        &mut self,
+        target: PrepaintTarget<'_>,
+        window: &mut Window,
+        cx: &mut App,
+        own_hidden_hitbox: &mut Option<HitboxId>,
+        f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
+    ) -> R {
+        let PrepaintTarget {
+            global_id,
+            inspector_id,
+            bounds,
+            content_size,
+        } = target;
+        self.prepaint_prelude(global_id, inspector_id, bounds, content_size, window, cx);
 
         self.with_interactivity_state_mut(global_id, window, |this, element_state, window| {
             let conditions = this.style_conditions(None, element_state.as_deref(), window, cx);
             if let Some(mut resolved) = this.take_resolved_style(conditions, cx) {
                 let has_text_style = resolved.has_text_style;
-                let result = this.prepaint_with_style::<MOVE_TEXT_STYLE, R>(
+                let result = this.prepaint_with_style::<Style, false, R>(
                     &mut resolved.style,
                     has_text_style,
                     global_id,
                     bounds,
                     content_size,
-                    needs_text_style,
+                    true,
                     element_state,
                     window,
                     cx,
                     own_hidden_hitbox,
-                    f,
+                    |style, _base, scroll_offset, hitbox, window, cx| {
+                        f(style, scroll_offset, hitbox, window, cx)
+                    },
                 );
-                this.resolved_style = Some(resolved);
+                this.interactive_mut().resolved_style = Some(resolved);
                 result
             } else {
                 let mut resolved = this.compute_resolved_style(conditions, None, window, cx);
                 let has_text_style = resolved.has_text_style;
-                this.prepaint_with_style::<MOVE_TEXT_STYLE, R>(
+                this.prepaint_with_style::<Style, false, R>(
+                    &mut resolved.style,
+                    has_text_style,
+                    global_id,
+                    bounds,
+                    content_size,
+                    true,
+                    element_state,
+                    window,
+                    cx,
+                    own_hidden_hitbox,
+                    |style, _base, scroll_offset, hitbox, window, cx| {
+                        f(style, scroll_offset, hitbox, window, cx)
+                    },
+                )
+            }
+        })
+    }
+
+    fn prepaint_contents_div<R>(
+        &mut self,
+        target: PrepaintTarget<'_>,
+        needs_text_style: bool,
+        window: &mut Window,
+        cx: &mut App,
+        own_hidden_hitbox: &mut Option<HitboxId>,
+        f: impl FnOnce(
+            Display,
+            Edges<AbsoluteLength>,
+            Point<Overflow>,
+            Point<Pixels>,
+            Option<Hitbox>,
+            &mut Window,
+            &mut App,
+        ) -> R,
+    ) -> R {
+        let PrepaintTarget {
+            global_id,
+            inspector_id,
+            bounds,
+            content_size,
+        } = target;
+        self.prepaint_prelude(global_id, inspector_id, bounds, content_size, window, cx);
+
+        self.with_interactivity_state_mut(global_id, window, |this, element_state, window| {
+            let conditions = this.style_conditions(None, element_state.as_deref(), window, cx);
+            if conditions.is_empty() {
+                let has_text_style = this.base_style.text.is_some();
+                let mut base_style = BaseStyle;
+                return this.prepaint_with_style::<BaseStyle, true, R>(
+                    &mut base_style,
+                    has_text_style,
+                    global_id,
+                    bounds,
+                    content_size,
+                    needs_text_style,
+                    element_state,
+                    window,
+                    cx,
+                    own_hidden_hitbox,
+                    |style, base, scroll_offset, hitbox, window, cx| {
+                        f(
+                            style.display(base),
+                            style.border_widths(base),
+                            style.overflow(base),
+                            scroll_offset,
+                            hitbox,
+                            window,
+                            cx,
+                        )
+                    },
+                );
+            }
+            if let Some(mut resolved) = this.take_resolved_style(conditions, cx) {
+                let has_text_style = resolved.has_text_style;
+                let result = this.prepaint_with_style::<Style, true, R>(
                     &mut resolved.style,
                     has_text_style,
                     global_id,
@@ -2757,16 +3229,54 @@ impl Interactivity {
                     window,
                     cx,
                     own_hidden_hitbox,
-                    f,
+                    |style, base, scroll_offset, hitbox, window, cx| {
+                        f(
+                            style.display(base),
+                            style.border_widths(base),
+                            style.overflow(base),
+                            scroll_offset,
+                            hitbox,
+                            window,
+                            cx,
+                        )
+                    },
+                );
+                this.interactive_mut().resolved_style = Some(resolved);
+                result
+            } else {
+                let mut resolved = this.compute_resolved_style(conditions, None, window, cx);
+                let has_text_style = resolved.has_text_style;
+                this.prepaint_with_style::<Style, true, R>(
+                    &mut resolved.style,
+                    has_text_style,
+                    global_id,
+                    bounds,
+                    content_size,
+                    needs_text_style,
+                    element_state,
+                    window,
+                    cx,
+                    own_hidden_hitbox,
+                    |style, base, scroll_offset, hitbox, window, cx| {
+                        f(
+                            style.display(base),
+                            style.border_widths(base),
+                            style.overflow(base),
+                            scroll_offset,
+                            hitbox,
+                            window,
+                            cx,
+                        )
+                    },
                 )
             }
         })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepaint_with_style<const MOVE_TEXT_STYLE: bool, R>(
+    fn prepaint_with_style<S: StyleSource, const MOVE_TEXT_STYLE: bool, R>(
         &mut self,
-        style: &mut Style,
+        style: &mut S,
         has_text_style: bool,
         global_id: Option<&GlobalElementId>,
         bounds: Bounds<Pixels>,
@@ -2776,16 +3286,22 @@ impl Interactivity {
         window: &mut Window,
         cx: &mut App,
         own_hidden_hitbox: &mut Option<HitboxId>,
-        f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
+        f: impl FnOnce(&S, &StyleRefinement, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
     ) -> R {
+        let display = style.display(&self.base_style);
+        let visibility = style.visibility(&self.base_style);
+        let overflow = style.overflow(&self.base_style);
+        let opacity = style.opacity(&self.base_style);
+        let mouse_cursor = style.mouse_cursor(&self.base_style);
+
         if window.a11y.is_active()
             && let Some(global_id) = global_id
         {
             let node_id = global_id.accesskit_node_id();
-            if style.overflow.x != Overflow::Visible && style.overflow.y != Overflow::Visible {
+            if overflow.x != Overflow::Visible && overflow.y != Overflow::Visible {
                 window.a11y.nodes.set_clips_children_if_current(node_id);
             }
-            if style.display == Display::None {
+            if display == Display::None {
                 // AccessKit exposes the focused node even when it is marked hidden.
                 window.a11y.nodes.hide_if_current(node_id);
             } else {
@@ -2799,8 +3315,8 @@ impl Interactivity {
                     }
                 }
                 if self
-                    .aria
-                    .as_deref()
+                    .interactive()
+                    .and_then(|interactive| interactive.aria.as_deref())
                     .is_some_and(|aria| aria.report_active_descendant_focus)
                 {
                     window.a11y.set_active_descendant(node_id);
@@ -2808,8 +3324,7 @@ impl Interactivity {
             }
         }
 
-        let invisible =
-            style.visibility == Visibility::Hidden && !self.pointer_decides_visibility(cx);
+        let invisible = visibility == Visibility::Hidden && !self.pointer_decides_visibility(cx);
 
         if let Some(element_state) = element_state.as_mut() {
             // До первого нажатия элемент с идентификатором считается неактивным.
@@ -2820,7 +3335,7 @@ impl Interactivity {
                     .and_then(|press| press.get())
                     .is_some_and(|press| press.clicked.element),
             );
-            if self.hover_style.is_some()
+            if self.has_hover_style()
                 || self
                     .extra()
                     .is_some_and(|extra| extra.group_hover_style.is_some())
@@ -2831,7 +3346,7 @@ impl Interactivity {
             }
             if let Some(active_tooltip) = element_state.active_tooltip.as_ref() {
                 // An invisible element has no listeners left to hide its tooltip.
-                if let Some(extra) = self.extra.as_deref_mut()
+                if let Some(extra) = self.extra_opt_mut()
                     && extra.tooltip_builder.is_some()
                     && !invisible
                 {
@@ -2852,15 +3367,20 @@ impl Interactivity {
 
         // The borders clip the contents, but they still belong to the element.
         let hitbox_clip = window.content_clip();
-        let has_clip =
-            style.overflow.x != Overflow::Visible || style.overflow.y != Overflow::Visible;
-        let run_clipped = |this: &mut Self, style: &Style, window: &mut Window| {
-            let hitbox = if this.should_insert_hitbox(style, window, cx) {
-                let recorded =
-                    window.insert_recorded_hitbox(bounds, hitbox_clip, this.hitbox_behavior);
-                this.recorded_hitbox = Some((recorded.id, hitbox_clip.is_clipped_out(bounds)));
+        let has_clip = overflow.x != Overflow::Visible || overflow.y != Overflow::Visible;
+        let run_clipped = |this: &mut Self, style: &S, window: &mut Window| {
+            let hitbox = if this.should_insert_hitbox(mouse_cursor, window, cx) {
+                let hitbox_behavior = this
+                    .interactive()
+                    .map_or(HitboxBehavior::Normal, |interactive| {
+                        interactive.hitbox_behavior
+                    });
+                let recorded = window.insert_recorded_hitbox(bounds, hitbox_clip, hitbox_behavior);
+                let interactive = this.interactive_mut();
+                interactive.recorded_hitbox =
+                    Some((recorded.id, hitbox_clip.is_clipped_out(bounds)));
                 // The listeners share this hitbox. Keep it until they register at paint.
-                if let Some(first) = this.mouse_listeners.first_mut() {
+                if let Some(first) = interactive.mouse_listeners.first_mut() {
                     first.hitbox = Some(recorded);
                 }
                 let hitbox = recorded.public_hitbox();
@@ -2873,7 +3393,9 @@ impl Interactivity {
                 }
                 Some(hitbox)
             } else {
-                this.recorded_hitbox = None;
+                if let Some(interactive) = this.interactive.as_deref_mut() {
+                    interactive.recorded_hitbox = None;
+                }
                 None
             };
 
@@ -2896,7 +3418,8 @@ impl Interactivity {
                     .set(Some(hitbox.id));
             }
 
-            let scroll_offset = this.clamp_scroll_position(bounds, content_size, style, window);
+            let scroll_offset =
+                this.clamp_scroll_position(bounds, content_size, display, overflow, window);
             let pushed_group = if let Some(group) =
                 this.extra().and_then(|extra| extra.group.as_ref())
                 && let Some(hitbox) = &hitbox
@@ -2905,7 +3428,7 @@ impl Interactivity {
                 let contains_mouse =
                     hitbox.bounds.contains(&position) && hitbox_clip.contains(position);
                 let name = group.clone();
-                this.prepaint_group_contains_mouse = contains_mouse;
+                this.interactive_mut().prepaint_group_contains_mouse = contains_mouse;
                 let depth = window.rendered_frame.records.depth() as u32;
                 window.prepaint_group_hover.push(EnclosingGroup {
                     name,
@@ -2917,39 +3440,44 @@ impl Interactivity {
             } else {
                 false
             };
-            let drag = this.drag_drop.as_mut().filter(|drag| {
-                cx.has_active_drag()
-                    && (!drag.drag_over_styles.is_empty()
-                        || !drag.group_drag_over_styles.is_empty())
-            });
+            let drag = this
+                .interactive
+                .as_deref_mut()
+                .and_then(|interactive| interactive.drag_drop.as_mut())
+                .filter(|drag| {
+                    cx.has_active_drag()
+                        && (!drag.drag_over_styles.is_empty()
+                            || !drag.group_drag_over_styles.is_empty())
+                });
+            let base = &this.base_style;
             let result = if let Some(drag) = drag {
-                let (result, scope) = window.with_drag_opacity_scope(style.opacity, |window| {
+                let (result, scope) = window.with_drag_opacity_scope(opacity, |window| {
                     if invisible {
                         window.with_invisible_contents(true, |window| {
-                            f(style, scroll_offset, hitbox, window, cx)
+                            f(style, base, scroll_offset, hitbox, window, cx)
                         })
                     } else {
-                        f(style, scroll_offset, hitbox, window, cx)
+                        f(style, base, scroll_offset, hitbox, window, cx)
                     }
                 });
                 drag.deferred_opacity_scope = Some(scope);
                 result
-            } else if style.opacity.is_some() {
-                window.with_element_opacity(style.opacity, |window| {
+            } else if opacity.is_some() {
+                window.with_element_opacity(opacity, |window| {
                     if invisible {
                         window.with_invisible_contents(true, |window| {
-                            f(style, scroll_offset, hitbox, window, cx)
+                            f(style, base, scroll_offset, hitbox, window, cx)
                         })
                     } else {
-                        f(style, scroll_offset, hitbox, window, cx)
+                        f(style, base, scroll_offset, hitbox, window, cx)
                     }
                 })
             } else if invisible {
                 window.with_invisible_contents(true, |window| {
-                    f(style, scroll_offset, hitbox, window, cx)
+                    f(style, base, scroll_offset, hitbox, window, cx)
                 })
             } else {
-                f(style, scroll_offset, hitbox, window, cx)
+                f(style, base, scroll_offset, hitbox, window, cx)
             };
             if pushed_group {
                 window.prepaint_group_hover.pop();
@@ -2960,11 +3488,11 @@ impl Interactivity {
             result
         };
 
-        let run_with_clip = |this: &mut Self, style: &Style, window: &mut Window| {
+        let run_with_clip = |this: &mut Self, style: &S, window: &mut Window| {
             if has_clip {
                 window.with_content_clip(
                     // Учитываем точные края рамки при проверке попадания указателя.
-                    window.overflow_clip(bounds, style),
+                    style.overflow_clip(&this.base_style, bounds, window),
                     |window| run_clipped(this, style, window),
                 )
             } else {
@@ -2974,14 +3502,14 @@ impl Interactivity {
 
         if has_text_style && needs_text_style {
             if MOVE_TEXT_STYLE {
-                window.push_text_style(mem::take(&mut style.text));
+                window.push_text_style(style.take_text(&mut self.base_style));
                 let result = run_with_clip(self, style, window);
                 if let Some(popped) = window.pop_text_style() {
-                    style.text = popped;
+                    style.restore_text(&mut self.base_style, popped);
                 }
                 result
             } else {
-                window.with_text_style(Some(style.text.clone()), |window| {
+                window.with_text_style(Some(style.clone_text(&self.base_style)), |window| {
                     run_with_clip(self, style, window)
                 })
             }
@@ -2992,15 +3520,21 @@ impl Interactivity {
 
     /// Whether the visibility depends on what the pointer is over, which is only known in paint.
     fn pointer_decides_visibility(&self, cx: &App) -> bool {
+        let Some(interactive) = self.interactive() else {
+            return false;
+        };
         let sets_visibility = |style: &StyleRefinement| style.visibility.is_some();
-        self.hover_style.as_deref().is_some_and(sets_visibility)
-            || self.extra().is_some_and(|extra| {
+        interactive
+            .hover_style
+            .as_deref()
+            .is_some_and(sets_visibility)
+            || interactive.extra.as_deref().is_some_and(|extra| {
                 extra
                     .group_hover_style
                     .as_ref()
                     .is_some_and(|group| sets_visibility(&group.style))
             })
-            || self
+            || interactive
                 .drag_drop
                 .as_ref()
                 .zip(cx.active_drag_value())
@@ -3012,13 +3546,23 @@ impl Interactivity {
                 })
     }
 
-    fn should_insert_hitbox(&self, style: &Style, window: &Window, cx: &App) -> bool {
-        self.hitbox_behavior != HitboxBehavior::Normal
-            || style.mouse_cursor.is_some()
-            || self.hover_style.is_some()
-            || !self.mouse_listeners.is_empty()
-            || !self.click_listeners.is_empty()
-            || self.extra().is_some_and(|extra| {
+    fn should_insert_hitbox(
+        &self,
+        mouse_cursor: Option<CursorStyle>,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        if mouse_cursor.is_some() || window.is_inspector_picking(cx) {
+            return true;
+        }
+        let Some(interactive) = self.interactive() else {
+            return false;
+        };
+        interactive.hitbox_behavior != HitboxBehavior::Normal
+            || interactive.hover_style.is_some()
+            || !interactive.mouse_listeners.is_empty()
+            || !interactive.click_listeners.is_empty()
+            || interactive.extra.as_deref().is_some_and(|extra| {
                 extra.window_control.is_some()
                     || extra.group.is_some()
                     || extra.scroll_offset.is_some()
@@ -3030,13 +3574,12 @@ impl Interactivity {
                     || !extra.aux_click_listeners.is_empty()
                     || extra.tooltip_builder.is_some()
             })
-            || self.drag_drop.as_ref().is_some_and(|drag| {
+            || interactive.drag_drop.as_ref().is_some_and(|drag| {
                 drag.drag_listener.is_some()
                     || !drag.drop_listeners.is_empty()
                     || !drag.drag_over_styles.is_empty()
                     || !drag.group_drag_over_styles.is_empty()
             })
-            || window.is_inspector_picking(cx)
     }
 
     pub(super) fn update_scroll_anchor(&self, origin: Point<Pixels>, window: &Window) {
@@ -3053,10 +3596,11 @@ impl Interactivity {
         &mut self,
         bounds: Bounds<Pixels>,
         content_size: Size<Pixels>,
-        style: &Style,
+        display: Display,
+        overflow: Point<Overflow>,
         window: &mut Window,
     ) -> Point<Pixels> {
-        let Some(extra) = self.extra.as_deref_mut() else {
+        let Some(extra) = self.extra_opt_mut() else {
             return Point::default();
         };
         fn scroll_extent(content: Pixels, insets: Pixels, viewport: Pixels) -> PrecisePixels {
@@ -3065,7 +3609,7 @@ impl Interactivity {
             extent.round_to_hundredth().max(PrecisePixels::ZERO)
         }
 
-        if style.display == Display::None {
+        if display == Display::None {
             // A hidden element has no layout to clamp to. Keep the offset and any
             // pending scroll request for when it is shown again.
             if let Some(scroll_handle) = extra.tracked_scroll_handle.as_ref() {
@@ -3092,7 +3636,7 @@ impl Interactivity {
                 };
                 {
                     let mut scroll_handle_state = scroll_handle.0.borrow_mut();
-                    scroll_handle_state.overflow = style.overflow;
+                    scroll_handle_state.overflow = overflow;
                     scroll_handle_state.scrollbar_gutter = gutter;
                     // Scrolling to an item needs this frame's bounds and overflow.
                     // What the handle remembers is from the last frame, and is
@@ -3112,10 +3656,10 @@ impl Interactivity {
             let mut insets = size(insets.left + insets.right, insets.top + insets.bottom);
             // Taffy keeps the scrollbar gutter out of the children's space on each axis, so
             // scrolling has to reach past it too. A visible overflow can't scroll programmatically.
-            if allows_programmatic_scroll(style.overflow.x) {
+            if allows_programmatic_scroll(overflow.x) {
                 insets.width += gutter.width;
             }
-            if allows_programmatic_scroll(style.overflow.y) {
+            if allows_programmatic_scroll(overflow.y) {
                 insets.height += gutter.height;
             }
             // The floating point values produced by Taffy and ours often vary
@@ -3141,7 +3685,7 @@ impl Interactivity {
             let mut scroll_offset = scroll_offset.borrow_mut();
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, PrecisePixels::ZERO);
-            if scroll_to_bottom && matches!(style.overflow.y, Overflow::Scroll | Overflow::Hidden) {
+            if scroll_to_bottom && matches!(overflow.y, Overflow::Scroll | Overflow::Hidden) {
                 scroll_offset.y = -scroll_max.y;
             } else {
                 scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, PrecisePixels::ZERO);
@@ -3188,16 +3732,19 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, &mut Window, &mut App),
     ) {
-        self.paint_inner::<false>(
-            global_id,
-            _inspector_id,
-            bounds,
-            hitbox,
-            true,
-            window,
-            cx,
-            f,
-        );
+        self.with_own_drag_group(hitbox, window, cx, |this, window, cx| {
+            this.paint_in_groups_resolved(
+                PaintTarget {
+                    global_id,
+                    inspector_id: _inspector_id,
+                    bounds,
+                    hitbox,
+                },
+                window,
+                cx,
+                f,
+            );
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3212,29 +3759,29 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&mut Window, &mut App),
     ) {
-        self.paint_inner::<true>(
-            global_id,
-            inspector_id,
-            bounds,
-            hitbox,
-            needs_text_style,
-            window,
-            cx,
-            |_, window, cx| f(window, cx),
-        );
+        self.with_own_drag_group(hitbox, window, cx, |this, window, cx| {
+            this.paint_in_groups_div(
+                PaintTarget {
+                    global_id,
+                    inspector_id,
+                    bounds,
+                    hitbox,
+                },
+                needs_text_style,
+                window,
+                cx,
+                f,
+            );
+        });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint_inner<const MOVE_TEXT_STYLE: bool>(
+    #[inline]
+    fn with_own_drag_group(
         &mut self,
-        global_id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
         hitbox: Option<&Hitbox>,
-        needs_text_style: bool,
         window: &mut Window,
         cx: &mut App,
-        f: impl FnOnce(&Style, &mut Window, &mut App),
+        f: impl FnOnce(&mut Self, &mut Window, &mut App),
     ) {
         // Without a group of that name around it, the element's own group decides whether the
         // element is dragged over.
@@ -3245,61 +3792,132 @@ impl Interactivity {
                 Some((hitbox, group))
             })
             .filter(|(_, group)| {
-                let styled = self.drag_drop.as_ref().is_some_and(|drag| {
-                    let mut styles = drag.group_drag_over_styles.iter();
-                    styles.any(|(_, style)| style.group == *group)
-                });
+                let styled = self
+                    .interactive()
+                    .and_then(|interactive| interactive.drag_drop.as_ref())
+                    .is_some_and(|drag| {
+                        let mut styles = drag.group_drag_over_styles.iter();
+                        styles.any(|(_, style)| style.group == *group)
+                    });
                 styled && GroupHitboxes::get(group, window, cx).is_none()
             });
         if let Some((hitbox, group)) = &own_group {
             GroupHitboxes::push_own(group, hitbox, window, cx);
         }
-        self.paint_in_groups::<MOVE_TEXT_STYLE>(
-            global_id,
-            _inspector_id,
-            bounds,
-            hitbox,
-            needs_text_style,
-            window,
-            cx,
-            f,
-        );
+        f(self, window, cx);
         if let Some((_, group)) = &own_group {
             GroupHitboxes::pop(group, cx);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint_in_groups<const MOVE_TEXT_STYLE: bool>(
+    #[inline]
+    fn check_focus_layout_change(
+        &self,
+        conditions: StyleConditions,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Layout asks the last frame whether the element is inside the focused one, which
+        // is wrong in the frame it appears or moves. Lay it out again if the next layout
+        // gets another answer. It doesn't when another element tracks the same handle
+        // elsewhere, and then this must not redraw forever.
+        if let Some(laid_out_in_focus) = self
+            .interactive()
+            .and_then(|interactive| interactive.laid_out_in_focus)
+            && laid_out_in_focus != conditions.in_focus
+            && let Some(handle) = self
+                .extra()
+                .and_then(|extra| extra.tracked_focus_handle.clone())
+        {
+            let current_view = window.current_view();
+            window.defer(cx, move |window, cx| {
+                if handle.within_focused(window, cx) != laid_out_in_focus {
+                    cx.notify(current_view);
+                }
+            });
+        }
+    }
+
+    fn paint_in_groups_resolved(
         &mut self,
-        global_id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        hitbox: Option<&Hitbox>,
-        needs_text_style: bool,
+        target: PaintTarget<'_>,
         window: &mut Window,
         cx: &mut App,
         f: impl FnOnce(&Style, &mut Window, &mut App),
     ) {
+        let PaintTarget {
+            global_id,
+            inspector_id: _inspector_id,
+            bounds,
+            hitbox,
+        } = target;
         self.hovered = hitbox.map(|hitbox| hitbox.id.is_hovered_unrecorded(window));
         self.with_interactivity_state_mut(global_id, window, |this, element_state, window| {
             let conditions = this.style_conditions(hitbox, element_state.as_deref(), window, cx);
-            // Layout asks the last frame whether the element is inside the focused one, which
-            // is wrong in the frame it appears or moves. Lay it out again if the next layout
-            // gets another answer. It doesn't when another element tracks the same handle
-            // elsewhere, and then this must not redraw forever.
-            if let Some(laid_out_in_focus) = this.laid_out_in_focus
-                && laid_out_in_focus != conditions.in_focus
-                && let Some(handle) = this
-                    .extra()
-                    .and_then(|extra| extra.tracked_focus_handle.clone())
-            {
-                let current_view = window.current_view();
-                window.defer(cx, move |window, cx| {
-                    if handle.within_focused(window, cx) != laid_out_in_focus {
-                        cx.notify(current_view);
-                    }
-                });
+            this.check_focus_layout_change(conditions, window, cx);
+            let mut resolved = if let Some(resolved) = this.take_resolved_style(conditions, cx) {
+                resolved
+            } else {
+                this.compute_resolved_style(conditions, hitbox, window, cx)
+            };
+            let has_text_style = resolved.has_text_style;
+            this.paint_with_style::<Style, false>(
+                &mut resolved.style,
+                has_text_style,
+                global_id,
+                _inspector_id,
+                bounds,
+                hitbox,
+                true,
+                element_state,
+                window,
+                cx,
+                f,
+            );
+        });
+    }
+
+    fn paint_in_groups_div(
+        &mut self,
+        target: PaintTarget<'_>,
+        needs_text_style: bool,
+        window: &mut Window,
+        cx: &mut App,
+        f: impl FnOnce(&mut Window, &mut App),
+    ) {
+        let PaintTarget {
+            global_id,
+            inspector_id: _inspector_id,
+            bounds,
+            hitbox,
+        } = target;
+        self.hovered = hitbox.map(|hitbox| hitbox.id.is_hovered_unrecorded(window));
+        self.with_interactivity_state_mut(global_id, window, |this, element_state, window| {
+            let conditions = this.style_conditions(hitbox, element_state.as_deref(), window, cx);
+            this.check_focus_layout_change(conditions, window, cx);
+            let has_drag_over = hitbox.is_some()
+                && cx.has_active_drag()
+                && this
+                    .interactive()
+                    .and_then(|interactive| interactive.drag_drop.as_ref())
+                    .is_some();
+            if conditions.is_empty() && !has_drag_over {
+                let has_text_style = this.base_style.text.is_some();
+                let mut base_style = BaseStyle;
+                this.paint_with_style::<BaseStyle, true>(
+                    &mut base_style,
+                    has_text_style,
+                    global_id,
+                    _inspector_id,
+                    bounds,
+                    hitbox,
+                    needs_text_style,
+                    element_state,
+                    window,
+                    cx,
+                    |_, window, cx| f(window, cx),
+                );
+                return;
             }
             let mut resolved = if let Some(resolved) = this.take_resolved_style(conditions, cx) {
                 resolved
@@ -3307,7 +3925,7 @@ impl Interactivity {
                 this.compute_resolved_style(conditions, hitbox, window, cx)
             };
             let has_text_style = resolved.has_text_style;
-            this.paint_with_style::<MOVE_TEXT_STYLE>(
+            this.paint_with_style::<Style, true>(
                 &mut resolved.style,
                 has_text_style,
                 global_id,
@@ -3318,15 +3936,15 @@ impl Interactivity {
                 element_state,
                 window,
                 cx,
-                f,
+                |_, window, cx| f(window, cx),
             );
         });
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_with_style<const MOVE_TEXT_STYLE: bool>(
+    fn paint_with_style<S: StyleSource, const MOVE_TEXT_STYLE: bool>(
         &mut self,
-        style: &mut Style,
+        style: &mut S,
         has_text_style: bool,
         global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
@@ -3336,14 +3954,27 @@ impl Interactivity {
         element_state: Option<&mut InteractiveElementState>,
         window: &mut Window,
         cx: &mut App,
-        f: impl FnOnce(&Style, &mut Window, &mut App),
+        f: impl FnOnce(&S, &mut Window, &mut App),
     ) {
+        let opacity = style.opacity(&self.base_style);
+        let visibility = style.visibility(&self.base_style);
+        let display = style.display(&self.base_style);
+        let overflow = style.overflow(&self.base_style);
+        let mouse_cursor = style.mouse_cursor(&self.base_style);
+        let allow_concurrent_scroll = style.allow_concurrent_scroll(&self.base_style);
+        let restrict_scroll_to_axis = style.restrict_scroll_to_axis(&self.base_style);
+        #[cfg(debug_assertions)]
+        let debug = style.debug(&self.base_style);
+        #[cfg(debug_assertions)]
+        let debug_below = style.debug_below(&self.base_style);
+
         if let Some(scope) = self
-            .drag_drop
-            .as_mut()
+            .interactive
+            .as_deref_mut()
+            .and_then(|interactive| interactive.drag_drop.as_mut())
             .and_then(|drag| drag.deferred_opacity_scope.take())
         {
-            scope.set_painted(style.opacity);
+            scope.set_painted(opacity);
         }
 
         #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
@@ -3355,12 +3986,12 @@ impl Interactivity {
 
         self.paint_drag_over_handler(hitbox, window, cx);
         if let Some(hitbox) = hitbox
-            && self.hover_style.is_some()
+            && self.has_hover_style()
         {
             window.record_hover_style(GroupHitbox::Static(hitbox.id));
         }
 
-        if style.visibility == Visibility::Hidden {
+        if visibility == Visibility::Hidden {
             self.paint_hover_group_handler(hitbox, element_state.as_deref(), window, cx);
             // A hover or an active style can show the element, or be what hides it.
             if let Some(hitbox) = hitbox {
@@ -3368,13 +3999,7 @@ impl Interactivity {
             }
             if let Some(element_state) = element_state {
                 if let Some(hitbox) = hitbox {
-                    self.paint_on_hover_listeners(
-                        hitbox,
-                        element_state,
-                        style.visibility,
-                        window,
-                        cx,
-                    );
+                    self.paint_on_hover_listeners(hitbox, element_state, visibility, window, cx);
                 }
                 if self.extra().is_some_and(|extra| {
                     extra.active_style.is_some() || extra.group_active_style.is_some()
@@ -3388,113 +4013,135 @@ impl Interactivity {
             self.paint_hover_group_handler(hitbox, element_state.as_deref(), window, cx);
         }
 
-        let tab_group = self.tab_group.then_some(self.tab_index).flatten();
-        let opacity = style.opacity;
-        let has_clip =
-            style.overflow.x != Overflow::Visible || style.overflow.y != Overflow::Visible;
+        let tab_group = self
+            .interactive()
+            .and_then(|interactive| interactive.tab_group.then_some(interactive.tab_index))
+            .flatten();
+        let has_clip = overflow.x != Overflow::Visible || overflow.y != Overflow::Visible;
+        let clip = if has_clip {
+            style.overflow_clip(&self.base_style, bounds, window)
+        } else {
+            None
+        };
         let push_text = has_text_style && needs_text_style;
         let mut moved_text = if push_text && MOVE_TEXT_STYLE {
-            Some(mem::take(&mut style.text))
+            Some(style.take_text(&mut self.base_style))
+        } else {
+            None
+        };
+        let mut cloned_text = if push_text && !MOVE_TEXT_STYLE {
+            Some(style.clone_text(&self.base_style))
         } else {
             None
         };
 
         let paint_inner = |window: &mut Window| {
-            style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
-                let run_clipped = |window: &mut Window| {
-                    let focus_handle = self
-                        .extra()
-                        .and_then(|extra| extra.tracked_focus_handle.clone())
-                        .filter(|_| style.display != Display::None);
-                    let paint = |window: &mut Window| {
-                        if let Some(hitbox) = hitbox {
-                            #[cfg(debug_assertions)]
-                            self.paint_debug_info(global_id, hitbox, style, window, cx);
+            let pending_paint = style.paint_before_children(&self.base_style, bounds, window, cx);
+            let run_clipped = |window: &mut Window| {
+                let focus_handle = self
+                    .extra()
+                    .and_then(|extra| extra.tracked_focus_handle.clone())
+                    .filter(|_| display != Display::None);
+                let paint = |window: &mut Window| {
+                    if let Some(hitbox) = hitbox {
+                        #[cfg(debug_assertions)]
+                        self.paint_debug_info(global_id, hitbox, debug, debug_below, window, cx);
 
-                            if cx.has_active_drag() {
-                                if let Some(mouse_cursor) = cx.active_drag_cursor_style() {
-                                    window.set_window_cursor_style(mouse_cursor);
-                                }
-                            } else if let Some(mouse_cursor) = style.mouse_cursor {
-                                window.set_cursor_style(mouse_cursor, hitbox);
+                        if cx.has_active_drag() {
+                            if let Some(mouse_cursor) = cx.active_drag_cursor_style() {
+                                window.set_window_cursor_style(mouse_cursor);
                             }
-
-                            if let Some(area) = self.extra().and_then(|extra| extra.window_control)
-                            {
-                                window.insert_window_control_hitbox(area, hitbox.id);
-                            }
-
-                            self.paint_mouse_listeners(hitbox, element_state, window, cx);
-
-                            if let Some(group) = self.extra().and_then(|extra| extra.group.clone())
-                            {
-                                GroupHitboxes::push(
-                                    group,
-                                    hitbox.id,
-                                    self.prepaint_group_contains_mouse,
-                                    window,
-                                    cx,
-                                );
-                            }
-
-                            self.paint_scroll_listener(hitbox, style, window, cx);
+                        } else if let Some(mouse_cursor) = mouse_cursor {
+                            window.set_cursor_style(mouse_cursor, hitbox);
                         }
 
-                        self.paint_keyboard_listeners(window, cx);
+                        if let Some(area) = self.extra().and_then(|extra| extra.window_control) {
+                            window.insert_window_control_hitbox(area, hitbox.id);
+                        }
 
-                        if window.a11y.is_active()
-                            && let Some(global_id) = global_id
+                        self.paint_mouse_listeners(hitbox, element_state, window, cx);
+
+                        if let Some(group) = self.extra().and_then(|extra| extra.group.clone()) {
+                            let prepaint_group_contains_mouse =
+                                self.interactive().is_some_and(|interactive| {
+                                    interactive.prepaint_group_contains_mouse
+                                });
+                            GroupHitboxes::push(
+                                group,
+                                hitbox.id,
+                                prepaint_group_contains_mouse,
+                                window,
+                                cx,
+                            );
+                        }
+
+                        self.paint_scroll_listener(
+                            hitbox,
+                            overflow,
+                            allow_concurrent_scroll,
+                            restrict_scroll_to_axis,
+                            window,
+                            cx,
+                        );
+                    }
+
+                    self.paint_keyboard_listeners(window, cx);
+
+                    if window.a11y.is_active()
+                        && let Some(global_id) = global_id
+                    {
+                        let node_id = global_id.accesskit_node_id();
+                        window.a11y.mark_hitbox_painted(node_id);
+                        if let Some(aria) = self
+                            .interactive
+                            .as_deref_mut()
+                            .and_then(|interactive| interactive.aria.as_deref_mut())
+                            && !aria.action_listeners.is_empty()
                         {
-                            let node_id = global_id.accesskit_node_id();
-                            window.a11y.mark_hitbox_painted(node_id);
-                            if let Some(aria) = self.aria.as_deref_mut()
-                                && !aria.action_listeners.is_empty()
-                            {
-                                for (action, listener) in aria.action_listeners.drain(..) {
-                                    window.on_a11y_action(node_id, action, listener);
-                                }
+                            for (action, listener) in aria.action_listeners.drain(..) {
+                                window.on_a11y_action(node_id, action, listener);
                             }
                         }
+                    }
 
-                        f(style, window, cx);
+                    f(style, window, cx);
 
-                        if let Some(_hitbox) = hitbox {
-                            #[cfg(any(feature = "inspector", debug_assertions))]
-                            window.insert_inspector_hitbox(_hitbox.id, _inspector_id, cx);
+                    if let Some(_hitbox) = hitbox {
+                        #[cfg(any(feature = "inspector", debug_assertions))]
+                        window.insert_inspector_hitbox(_hitbox.id, _inspector_id, cx);
 
-                            if let Some(group) = self.extra().and_then(|extra| extra.group.as_ref())
-                            {
-                                GroupHitboxes::pop(group, cx);
-                            }
+                        if let Some(group) = self.extra().and_then(|extra| extra.group.as_ref()) {
+                            GroupHitboxes::pop(group, cx);
                         }
-                    };
-                    if tab_group.is_some() || focus_handle.is_some() {
-                        window.with_element_tab_group(tab_group, focus_handle, paint);
-                    } else {
-                        paint(window);
                     }
                 };
-
-                let run_with_clip = |window: &mut Window| {
-                    if has_clip {
-                        window.with_content_clip(window.overflow_clip(bounds, style), run_clipped);
-                    } else {
-                        run_clipped(window);
-                    }
-                };
-
-                if push_text {
-                    if let Some(text) = moved_text.take() {
-                        window.push_text_style(text);
-                        run_with_clip(window);
-                        let _ = window.pop_text_style();
-                    } else {
-                        window.with_text_style(Some(style.text.clone()), run_with_clip);
-                    }
+                if tab_group.is_some() || focus_handle.is_some() {
+                    window.with_element_tab_group(tab_group, focus_handle, paint);
                 } else {
-                    run_with_clip(window);
+                    paint(window);
                 }
-            });
+            };
+
+            let run_with_clip = |window: &mut Window| {
+                if has_clip {
+                    window.with_content_clip(clip, run_clipped);
+                } else {
+                    run_clipped(window);
+                }
+            };
+
+            if push_text {
+                if let Some(text) = moved_text.take() {
+                    window.push_text_style(text);
+                    run_with_clip(window);
+                    window.pop_text_style_discard();
+                } else {
+                    window.with_text_style(cloned_text.take(), run_with_clip);
+                }
+            } else {
+                run_with_clip(window);
+            }
+            pending_paint.finish(window, cx);
         };
 
         if opacity.is_some() {
@@ -3509,14 +4156,15 @@ impl Interactivity {
         &self,
         global_id: Option<&GlobalElementId>,
         hitbox: &Hitbox,
-        style: &Style,
+        debug: bool,
+        debug_below: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
         use crate::{BorderStyle, TextAlign};
 
         if let Some(global_id) = global_id
-            && (style.debug || style.debug_below || cx.has_global::<crate::DebugBelow>())
+            && (debug || debug_below || cx.has_global::<crate::DebugBelow>())
             && hitbox.is_hovered(window)
         {
             const FONT_SIZE: crate::Pixels = crate::Pixels(10.);
@@ -3624,7 +4272,8 @@ impl Interactivity {
     fn is_clipped_out_at_root(&self, hitbox_id: HitboxId, window: &Window) -> bool {
         window.rendered_frame.records.is_at_root()
             && self
-                .recorded_hitbox
+                .interactive()
+                .and_then(|interactive| interactive.recorded_hitbox)
                 .is_some_and(|(id, clipped_out)| id == hitbox_id && clipped_out)
     }
 
@@ -3635,6 +4284,9 @@ impl Interactivity {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if self.interactive.is_none() {
+            return;
+        }
         let hitbox_clipped_out = self.is_clipped_out_at_root(hitbox.id, window);
         let is_focused = self
             .extra()
@@ -3643,8 +4295,11 @@ impl Interactivity {
             .unwrap_or(false);
 
         let tracks_active = self.tracks_active();
+        let has_mouse_listeners = self
+            .interactive()
+            .is_some_and(|interactive| !interactive.mouse_listeners.is_empty());
         let merge_focus_into_mouse_down =
-            element_state.is_some() && self.mouse_listeners.is_empty() && tracks_active;
+            element_state.is_some() && !has_mouse_listeners && tracks_active;
         let merged_focus_handle = if merge_focus_into_mouse_down {
             self.extra()
                 .and_then(|extra| extra.tracked_focus_handle.clone())
@@ -3673,25 +4328,41 @@ impl Interactivity {
             None
         };
 
-        window.on_element_mouse_events(hitbox, self.mouse_listeners.drain(..));
-
-        let (mut drag_listener, drop_listeners, can_drop_predicate) = self
-            .drag_drop
-            .as_mut()
-            .map(|drag| {
-                (
-                    drag.drag_listener.take(),
-                    mem::take(&mut drag.drop_listeners),
-                    drag.can_drop_predicate.take(),
-                )
-            })
-            .unwrap_or_default();
-        let click_listeners = mem::take(&mut self.click_listeners);
-        let aux_click_listeners = self
-            .extra
-            .as_deref_mut()
-            .map(|extra| mem::take(&mut extra.aux_click_listeners))
-            .unwrap_or_default();
+        let (
+            mut drag_listener,
+            drop_listeners,
+            can_drop_predicate,
+            click_listeners,
+            aux_click_listeners,
+        ) = if let Some(interactive) = self.interactive.as_deref_mut() {
+            window.on_element_mouse_events(hitbox, interactive.mouse_listeners.drain(..));
+            let (drag_listener, drop_listeners, can_drop_predicate) = interactive
+                .drag_drop
+                .as_mut()
+                .map(|drag| {
+                    (
+                        drag.drag_listener.take(),
+                        mem::take(&mut drag.drop_listeners),
+                        drag.can_drop_predicate.take(),
+                    )
+                })
+                .unwrap_or_default();
+            let click_listeners = mem::take(&mut interactive.click_listeners);
+            let aux_click_listeners = interactive
+                .extra
+                .as_deref_mut()
+                .map(|extra| mem::take(&mut extra.aux_click_listeners))
+                .unwrap_or_default();
+            (
+                drag_listener,
+                drop_listeners,
+                can_drop_predicate,
+                click_listeners,
+                aux_click_listeners,
+            )
+        } else {
+            Default::default()
+        };
 
         let group_hover_hitbox = self
             .extra()
@@ -3720,7 +4391,7 @@ impl Interactivity {
             .as_ref()
             .map(|state| state.get())
             .unwrap_or_default();
-        let has_hover_style = self.hover_style.is_some();
+        let has_hover_style = self.has_hover_style();
         let painted_hovered = has_hover_style && !hitbox_clipped_out && hitbox.is_hovered(window);
         if has_hover_style {
             // Content can move under a still pointer, which changes what is painted but not the state.
@@ -3977,8 +4648,9 @@ impl Interactivity {
                         // Run this button's handlers between tracking the press and dispatching
                         // the default click. They can move focus or stop an intervening key event.
                         let (down_listeners, up_listeners) = self
-                            .keyboard
-                            .as_mut()
+                            .interactive
+                            .as_deref_mut()
+                            .and_then(|interactive| interactive.keyboard.as_mut())
                             .map(|keyboard| {
                                 (
                                     mem::take(&mut keyboard.key_down_listeners),
@@ -4190,7 +4862,7 @@ impl Interactivity {
             }
 
             if let Some((tooltip_builder, tooltip_id, tooltip_show_delay)) =
-                self.extra.as_deref_mut().and_then(|extra| {
+                self.extra_opt_mut().and_then(|extra| {
                     extra
                         .tooltip_builder
                         .take()
@@ -4290,13 +4962,12 @@ impl Interactivity {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<impl Fn(&dyn Any, DispatchPhase, &mut Window, &mut App) + use<>> {
-        let (hover_listener, hover_listener_mode) =
-            self.extra.as_deref_mut().and_then(|extra| {
-                extra
-                    .hover_listener
-                    .take()
-                    .map(|listener| (listener, extra.hover_listener_mode))
-            })?;
+        let (hover_listener, hover_listener_mode) = self.extra_opt_mut().and_then(|extra| {
+            extra
+                .hover_listener
+                .take()
+                .map(|listener| (listener, extra.hover_listener_mode))
+        })?;
         let was_hovered = element_state
             .hover_listener_state
             .get_or_insert_with(Default::default)
@@ -4384,7 +5055,7 @@ impl Interactivity {
         element_state: Option<&InteractiveElementState>,
         window: &mut Window,
     ) {
-        if self.hover_style.is_none() {
+        if !self.has_hover_style() {
             return;
         }
         let hover_state = element_state.and_then(|state| state.hover_state.clone());
@@ -4474,14 +5145,21 @@ impl Interactivity {
     /// Whether the element tracks focus or handles keys or actions. Known once its layout is
     /// requested, which creates the focus handles.
     pub(crate) fn needs_dispatch_node(&self) -> bool {
-        self.keyboard.is_some()
-            || self
-                .extra()
-                .is_some_and(|extra| extra.tracked_focus_handle.is_some())
+        self.interactive().is_some_and(|interactive| {
+            interactive.keyboard.is_some()
+                || interactive
+                    .extra
+                    .as_deref()
+                    .is_some_and(|extra| extra.tracked_focus_handle.is_some())
+        })
     }
 
     fn paint_keyboard_listeners(&mut self, window: &mut Window, _cx: &mut App) {
-        let Some(keyboard) = self.keyboard.as_mut() else {
+        let Some(keyboard) = self
+            .interactive
+            .as_deref_mut()
+            .and_then(|interactive| interactive.keyboard.as_mut())
+        else {
             return;
         };
         if let Some(context) = keyboard.key_context.clone() {
@@ -4565,7 +5243,10 @@ impl Interactivity {
     /// the pointer position, and for the move that leaves it.
     fn paint_drag_over_handler(&self, hitbox: Option<&Hitbox>, window: &mut Window, cx: &mut App) {
         let Some(((hitbox, drag), dragged)) = hitbox
-            .zip(self.drag_drop.as_ref())
+            .zip(
+                self.interactive()
+                    .and_then(|interactive| interactive.drag_drop.as_ref()),
+            )
             .zip(cx.active_drag_value())
         else {
             return;
@@ -4602,7 +5283,9 @@ impl Interactivity {
     fn paint_scroll_listener(
         &self,
         hitbox: &Hitbox,
-        style: &Style,
+        overflow: Point<Overflow>,
+        allow_concurrent_scroll: bool,
+        restrict_scroll_to_axis: bool,
         window: &mut Window,
         _cx: &mut App,
     ) {
@@ -4611,9 +5294,6 @@ impl Interactivity {
         };
         if let Some(scroll_offset) = extra.scroll_offset.clone() {
             let ongoing_scroll = extra.ongoing_scroll.clone();
-            let overflow = style.overflow;
-            let allow_concurrent_scroll = style.allow_concurrent_scroll;
-            let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
             let line_height = window.line_height();
             let viewport_size = hitbox.bounds.size;
             let hitbox = hitbox.clone();
@@ -4776,7 +5456,9 @@ impl Interactivity {
         conditions: StyleConditions,
         cx: &App,
     ) -> Option<ElementBox<ResolvedStyle>> {
-        self.resolved_style
+        self.interactive
+            .as_deref_mut()?
+            .resolved_style
             .take()
             .filter(|resolved| resolved.conditions == conditions && !cx.has_active_drag())
     }
@@ -4830,7 +5512,7 @@ impl Interactivity {
                 };
             }
 
-            if self.hover_style.is_some() {
+            if self.has_hover_style() {
                 conditions.hover = if let Some(hitbox) = hitbox {
                     !window.last_input_was_touch() && hitbox.is_hovered(window)
                 } else if let Some(element_state) = element_state {
@@ -4877,7 +5559,8 @@ impl Interactivity {
         } = conditions;
         style.refine(&self.base_style);
 
-        let extra = self.extra();
+        let interactive = self.interactive();
+        let extra = interactive.and_then(|interactive| interactive.extra.as_deref());
         if let Some(extra) = extra {
             if in_focus && let Some(in_focus_style) = extra.in_focus_style.as_ref() {
                 style.refine(in_focus_style);
@@ -4892,16 +5575,13 @@ impl Interactivity {
                 style.refine(&group_hover.style);
             }
         }
-        if hover && let Some(hover_style) = self.hover_style.as_ref() {
+        if hover && let Some(hover_style) = interactive.and_then(|i| i.hover_style.as_ref()) {
             style.refine(hover_style);
         }
 
         if let Some(hitbox) = hitbox
-            && self.drag_drop.is_some()
+            && let Some(drag) = interactive.and_then(|i| i.drag_drop.as_ref())
             && let Some(cursor_style) = cx.style_drag_over(|value, cx| {
-                let Some(drag) = &self.drag_drop else {
-                    return;
-                };
                 let dragged_type = value.type_id();
                 if !(drag
                     .drag_over_styles
@@ -4968,7 +5648,8 @@ impl Interactivity {
     pub(crate) fn a11y_role(&self) -> Option<accesskit::Role> {
         // Nodes with `GenericContainer` should never be reported to accesskit.
         // Equivalent to an HTML div with no role.
-        self.aria
+        self.interactive()?
+            .aria
             .as_deref()
             .and_then(|aria| aria.override_role)
             .filter(|role| *role != accesskit::Role::GenericContainer)
@@ -4983,20 +5664,24 @@ impl Interactivity {
             }
             _ => {}
         }
-        if let Some(aria) = &self.aria {
+        let Some(interactive) = self.interactive() else {
+            return;
+        };
+        if let Some(aria) = &interactive.aria {
             aria.write_to(node);
         }
-        if !self.click_listeners.is_empty() {
+        if !interactive.click_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);
         }
-        if self.focusable
-            || self
-                .extra()
+        if interactive.focusable
+            || interactive
+                .extra
+                .as_deref()
                 .is_some_and(|extra| extra.tracked_focus_handle.is_some())
         {
             node.add_action(accesskit::Action::Focus);
         }
-        if let Some(aria) = &self.aria {
+        if let Some(aria) = &interactive.aria {
             for (action, _) in &aria.action_listeners {
                 node.add_action(*action);
             }
@@ -5993,22 +6678,28 @@ mod tests {
     fn cold_fields_allocate_lazily_in_the_current_scope(cx: &mut App) {
         let mut outside = div().id("outside").aria_label("persistent");
         assert!(matches!(
-            outside.interactivity().aria,
+            outside
+                .interactivity()
+                .interactive
+                .as_ref()
+                .and_then(|interactive| interactive.aria.as_ref()),
             Some(ElementBox::Heap(_))
         ));
         let mut row = div().id("row");
         let scope = crate::window::ElementArenaScope::enter(&cx.element_arena);
         let plain = row.interactivity();
-        assert!(plain.aria.is_none() && plain.keyboard.is_none() && plain.drag_drop.is_none());
+        assert!(plain.interactive.is_none());
 
         let mut row = row
             .aria_label("row")
             .key_context("Row")
             .on_drop::<()>(|_, _, _| {});
         let configured = row.interactivity();
-        assert!(matches!(configured.aria, Some(ElementBox::Arena(_))));
-        assert!(matches!(configured.keyboard, Some(ElementBox::Arena(_))));
-        assert!(matches!(configured.drag_drop, Some(ElementBox::Arena(_))));
+        assert!(matches!(configured.interactive, Some(ElementBox::Arena(_))));
+        let interactive = configured.interactive.as_deref().unwrap();
+        assert!(matches!(interactive.aria, Some(ElementBox::Arena(_))));
+        assert!(matches!(interactive.keyboard, Some(ElementBox::Arena(_))));
+        assert!(matches!(interactive.drag_drop, Some(ElementBox::Arena(_))));
 
         drop(scope);
         let mut node = accesskit::Node::new(accesskit::Role::Button);
@@ -6028,7 +6719,14 @@ mod tests {
             {
                 style.refine(&group.style);
             }
-            style.refine(interaction.hover_style.as_ref().unwrap());
+            style.refine(
+                interaction
+                    .interactive()
+                    .unwrap()
+                    .hover_style
+                    .as_ref()
+                    .unwrap(),
+            );
             style.text.underline.unwrap()
         };
         let hidden = || {
@@ -6086,16 +6784,21 @@ mod tests {
             .group_active("rows", |style| style)
             .group_drag_over::<()>("rows", |style| style);
         let row = row.interactivity();
+        let interactive = row.interactive().unwrap();
         let extra = row.extra().unwrap();
         for style in [
-            row.hover_style.as_ref().unwrap(),
+            interactive.hover_style.as_ref().unwrap(),
             extra.focus_style.as_ref().unwrap(),
             extra.in_focus_style.as_ref().unwrap(),
             extra.focus_visible_style.as_ref().unwrap(),
             extra.active_style.as_ref().unwrap(),
             &extra.group_hover_style.as_ref().unwrap().style,
             &extra.group_active_style.as_ref().unwrap().style,
-            &row.drag_drop.as_ref().unwrap().group_drag_over_styles[0]
+            &interactive
+                .drag_drop
+                .as_ref()
+                .unwrap()
+                .group_drag_over_styles[0]
                 .1
                 .style,
         ] {
@@ -6103,7 +6806,10 @@ mod tests {
         }
         drop(scope);
         assert!(matches!(
-            outside.interactivity().hover_style,
+            outside
+                .interactivity()
+                .interactive()
+                .and_then(|interactive| interactive.hover_style.as_ref()),
             Some(ElementBox::Heap(_))
         ));
     }
@@ -14991,7 +15697,10 @@ mod tests {
     fn extra_and_aria_fields_allocate_lazily_without_allocating_for_hot_handlers(cx: &mut App) {
         let mut outside = div().id("outside").group("g");
         assert!(matches!(
-            outside.interactivity().extra,
+            outside
+                .interactivity()
+                .interactive()
+                .and_then(|interactive| interactive.extra.as_ref()),
             Some(ElementBox::Heap(_))
         ));
 
@@ -15004,8 +15713,9 @@ mod tests {
             .tab_index(1)
             .tab_group();
         let hot_interactivity = hot.interactivity();
-        assert!(hot_interactivity.extra.is_none());
-        assert!(hot_interactivity.aria.is_none());
+        let hot_interactive = hot_interactivity.interactive().unwrap();
+        assert!(hot_interactive.extra.is_none());
+        assert!(hot_interactive.aria.is_none());
 
         let mut cold = div()
             .id("cold")
@@ -15014,14 +15724,9 @@ mod tests {
             .role(accesskit::Role::Button)
             .on_a11y_action(accesskit::Action::Click, |_, _, _| {});
         let cold_interactivity = cold.interactivity();
-        assert!(matches!(
-            cold_interactivity.extra,
-            Some(ElementBox::Arena(_))
-        ));
-        assert!(matches!(
-            cold_interactivity.aria,
-            Some(ElementBox::Arena(_))
-        ));
+        let cold_interactive = cold_interactivity.interactive().unwrap();
+        assert!(matches!(cold_interactive.extra, Some(ElementBox::Arena(_))));
+        assert!(matches!(cold_interactive.aria, Some(ElementBox::Arena(_))));
 
         drop(scope);
         assert_eq!(

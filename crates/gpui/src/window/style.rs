@@ -83,8 +83,48 @@ pub struct DebugBelow;
 #[cfg(debug_assertions)]
 impl crate::Global for DebugBelow {}
 
+pub(crate) struct PendingStylePaint {
+    bounds: Bounds<Pixels>,
+    corner_radii: Corners<Pixels>,
+    border_widths: Edges<AbsoluteLength>,
+    border_color: Hsla,
+    border_style: BorderStyle,
+    paint_border: bool,
+    record_culled_border: bool,
+    #[cfg(debug_assertions)]
+    sets_debug_below: bool,
+}
+
+impl PendingStylePaint {
+    #[inline]
+    pub(crate) fn finish(self, window: &mut Window, cx: &mut App) {
+        if self.record_culled_border {
+            window.rendered_frame.scene.record_culled_primitive();
+        } else if self.paint_border {
+            let border_widths = self.border_widths.to_pixels(window.rem_size());
+            let mut background = self.border_color;
+            background.a = 0.;
+            window.paint_quad(quad(
+                self.bounds,
+                self.corner_radii,
+                background,
+                border_widths,
+                self.border_color,
+                self.border_style,
+            ));
+        }
+
+        #[cfg(debug_assertions)]
+        if self.sets_debug_below {
+            cx.remove_global::<DebugBelow>();
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = cx;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn paint_resolved_fields(
+fn paint_resolved_fields_before(
     display: Display,
     background: Option<&Fill>,
     box_shadow: &[BoxShadow],
@@ -96,13 +136,24 @@ fn paint_resolved_fields(
     #[cfg(debug_assertions)] debug_below: bool,
     bounds: Bounds<Pixels>,
     window: &mut Window,
-    cx: &mut App,
-    continuation: impl FnOnce(&mut Window, &mut App),
-) {
+    #[cfg(debug_assertions)] cx: &mut App,
+    #[cfg(not(debug_assertions))] _cx: &mut App,
+) -> PendingStylePaint {
+    let noop = PendingStylePaint {
+        bounds,
+        corner_radii: Corners::default(),
+        border_widths: Edges::default(),
+        border_color: Hsla::default(),
+        border_style,
+        paint_border: false,
+        record_culled_border: false,
+        #[cfg(debug_assertions)]
+        sets_debug_below: false,
+    };
+
     // A hidden element has no size, but the spread of its shadow would still show.
     if display == Display::None {
-        continuation(window, cx);
-        return;
+        return noop;
     }
 
     // A nested `debug_below` must leave the global to the outermost one.
@@ -119,14 +170,11 @@ fn paint_resolved_fields(
     }
 
     if background.is_none() && box_shadow.is_empty() && border_color.is_none() {
-        #[cfg(debug_assertions)]
-        let keep_debug_below = debug_below;
-        #[cfg(not(debug_assertions))]
-        let keep_debug_below = false;
-        if !keep_debug_below {
-            continuation(window, cx);
-            return;
-        }
+        return PendingStylePaint {
+            #[cfg(debug_assertions)]
+            sets_debug_below,
+            ..noop
+        };
     }
 
     let border_visible = border_color.is_some_and(|color| !color.is_transparent())
@@ -146,15 +194,12 @@ fn paint_resolved_fields(
         {
             window.rendered_frame.scene.record_culled_primitive();
         }
-        continuation(window, cx);
-        if border_visible {
-            window.rendered_frame.scene.record_culled_primitive();
-        }
-        #[cfg(debug_assertions)]
-        if sets_debug_below {
-            cx.remove_global::<DebugBelow>();
-        }
-        return;
+        return PendingStylePaint {
+            record_culled_border: border_visible,
+            #[cfg(debug_assertions)]
+            sets_debug_below,
+            ..noop
+        };
     }
 
     let rem_size = window.rem_size();
@@ -202,25 +247,16 @@ fn paint_resolved_fields(
         window.paint_inset_shadows(bounds, corner_radii, box_shadow);
     }
 
-    continuation(window, cx);
-
-    if border_visible {
-        let border_widths = border_widths.to_pixels(rem_size);
-        let mut background = border_color.unwrap_or_default();
-        background.a = 0.;
-        window.paint_quad(quad(
-            bounds,
-            corner_radii,
-            background,
-            border_widths,
-            border_color.unwrap_or_default(),
-            border_style,
-        ));
-    }
-
-    #[cfg(debug_assertions)]
-    if sets_debug_below {
-        cx.remove_global::<DebugBelow>();
+    PendingStylePaint {
+        bounds,
+        corner_radii,
+        border_widths,
+        border_color: border_color.unwrap_or_default(),
+        border_style,
+        paint_border: border_visible,
+        record_culled_border: false,
+        #[cfg(debug_assertions)]
+        sets_debug_below,
     }
 }
 
@@ -259,36 +295,21 @@ fn inside_border(
 }
 
 impl StyleRefinement {
-    /// Paints the background, shadows, and border directly from a base `StyleRefinement`,
-    /// avoiding resolving or cloning visual fields into a separate `Style`.
+    /// Paints background and shadows directly from `self` and returns the pending border
+    /// paint state so callers can mutate disjoint fields while painting children.
     #[inline]
-    pub(crate) fn paint(
+    pub(crate) fn paint_before_children(
         &self,
         bounds: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
-        continuation: impl FnOnce(&mut Window, &mut App),
-    ) {
+    ) -> PendingStylePaint {
         let display = self.display.unwrap_or(Display::Block);
         let box_shadow = self.box_shadow.as_deref().unwrap_or(&[]);
-        if display == Display::None {
-            continuation(window, cx);
-            return;
-        }
         #[cfg(debug_assertions)]
         let debug = self.debug.unwrap_or(false);
         #[cfg(debug_assertions)]
         let debug_below = self.debug_below.unwrap_or(false);
-        if self.background.is_none() && box_shadow.is_empty() && self.border_color.is_none() {
-            #[cfg(debug_assertions)]
-            let has_debug = debug || debug_below || cx.has_global::<DebugBelow>();
-            #[cfg(not(debug_assertions))]
-            let has_debug = false;
-            if !has_debug {
-                continuation(window, cx);
-                return;
-            }
-        }
         let border_widths = Edges {
             top: self.border_widths.top.unwrap_or_default(),
             right: self.border_widths.right.unwrap_or_default(),
@@ -301,7 +322,7 @@ impl StyleRefinement {
             bottom_right: self.corner_radii.bottom_right.unwrap_or_default(),
             bottom_left: self.corner_radii.bottom_left.unwrap_or_default(),
         };
-        paint_resolved_fields(
+        paint_resolved_fields_before(
             display,
             self.background.as_ref(),
             box_shadow,
@@ -316,21 +337,35 @@ impl StyleRefinement {
             bounds,
             window,
             cx,
-            continuation,
-        );
+        )
     }
-}
 
-impl Style {
-    /// Paints the background of an element styled with this style.
-    pub fn paint(
+    /// Paints the background, shadows, and border directly from a base `StyleRefinement`,
+    /// avoiding resolving or cloning visual fields into a separate `Style`.
+    #[inline]
+    pub(crate) fn paint(
         &self,
         bounds: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
         continuation: impl FnOnce(&mut Window, &mut App),
     ) {
-        paint_resolved_fields(
+        let pending = self.paint_before_children(bounds, window, cx);
+        continuation(window, cx);
+        pending.finish(window, cx);
+    }
+}
+
+impl Style {
+    /// Paints background and shadows from `self` and returns the pending border paint state.
+    #[inline]
+    pub(crate) fn paint_before_children(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> PendingStylePaint {
+        paint_resolved_fields_before(
             self.display,
             self.background.as_ref(),
             &self.box_shadow,
@@ -345,8 +380,20 @@ impl Style {
             bounds,
             window,
             cx,
-            continuation,
-        );
+        )
+    }
+
+    /// Paints the background of an element styled with this style.
+    pub fn paint(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+        continuation: impl FnOnce(&mut Window, &mut App),
+    ) {
+        let pending = self.paint_before_children(bounds, window, cx);
+        continuation(window, cx);
+        pending.finish(window, cx);
     }
 }
 

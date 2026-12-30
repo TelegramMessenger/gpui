@@ -332,14 +332,14 @@ impl Arena {
             .get_mut(self.current_chunk_index)
             .and_then(|chunk| chunk.allocate(layout))
         {
-            ptr.as_ptr()
+            ptr
         } else {
             self.allocate_next_chunk(layout)
         };
 
-        unsafe { inner_writer(ptr.cast(), f) };
+        unsafe { inner_writer(ptr.as_ptr().cast(), f) };
         self.elements.push(ArenaElement {
-            value: ptr,
+            value: ptr.as_ptr(),
             drop: drop::<T>,
         });
 
@@ -350,12 +350,12 @@ impl Arena {
     }
 
     #[inline(never)]
-    fn allocate_next_chunk(&mut self, layout: alloc::Layout) -> *mut u8 {
+    fn allocate_next_chunk(&mut self, layout: alloc::Layout) -> NonNull<u8> {
         if !self.chunks.is_empty() {
             while self.current_chunk_index + 1 < self.chunks.len() {
                 self.current_chunk_index += 1;
                 if let Some(pointer) = self.chunks[self.current_chunk_index].allocate(layout) {
-                    return pointer.as_ptr();
+                    return pointer;
                 }
             }
         }
@@ -368,7 +368,7 @@ impl Arena {
                     "increased element arena capacity to {}kb",
                     self.capacity() / 1024,
                 );
-                return pointer.as_ptr();
+                return pointer;
             }
         }
         let min_size = layout
@@ -386,12 +386,12 @@ impl Arena {
             "increased element arena capacity to {}kb",
             self.capacity() / 1024,
         );
-        pointer.as_ptr()
+        pointer
     }
 }
 
 pub(crate) struct ArenaBox<T: ?Sized> {
-    ptr: *mut T,
+    ptr: NonNull<T>,
     valid: Rc<Cell<bool>>,
 }
 
@@ -399,12 +399,13 @@ impl<T: ?Sized> ArenaBox<T> {
     #[inline(always)]
     pub(crate) fn map<U: ?Sized>(mut self, f: impl FnOnce(&mut T) -> &mut U) -> ArenaBox<U> {
         ArenaBox {
-            ptr: f(&mut self),
+            ptr: NonNull::from(f(&mut self)),
             valid: self.valid,
         }
     }
 
     #[track_caller]
+    #[inline(always)]
     fn validate(&self) {
         assert!(
             self.valid.get(),
@@ -419,7 +420,7 @@ impl<T: ?Sized> Deref for ArenaBox<T> {
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
         self.validate();
-        unsafe { &*self.ptr }
+        unsafe { self.ptr.as_ref() }
     }
 }
 
@@ -427,7 +428,7 @@ impl<T: ?Sized> DerefMut for ArenaBox<T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.validate();
-        unsafe { &mut *self.ptr }
+        unsafe { self.ptr.as_mut() }
     }
 }
 

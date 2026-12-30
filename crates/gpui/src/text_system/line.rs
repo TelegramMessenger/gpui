@@ -615,6 +615,8 @@ fn paint_line_with_underlines(
         let has_decorations = decoration_runs
             .iter()
             .any(|run| run.underline.is_some() || run.strikethrough.is_some());
+        let uniform_run = (!has_decorations && decoration_runs.len() == 1)
+            .then(|| (decoration_runs[0].len as usize, decoration_runs[0].color));
         let mut strikethroughs =
             SmallVec::<[(Point<Pixels>, Pixels, StrikethroughStyle); 1]>::new();
         // Each glyph is placed from an anchor, not by adding up the steps from the start of
@@ -654,101 +656,112 @@ fn paint_line_with_underlines(
                 }
                 while let Some(glyph) = remaining.first() {
                     if !active.contains(&glyph.index) {
-                        let glyph_x = placed.glyph_x(glyph);
-                        let mut finished_underline = None;
-                        if !track_underline_ranges
-                            && let Some((_, _, range)) = &mut current_underline
+                        if let Some((uniform_len, uniform_color)) = uniform_run
+                            && glyph.index < uniform_len
                         {
-                            range.start = range.start.min(glyph.index);
-                            range.end = range.end.max(glyph.index);
-                        }
-                        let mut finished_strikethrough = None;
-                        let (range, style_run) = decorations.seek(decoration_runs, glyph.index);
-                        active = range;
+                            active = 0..uniform_len;
+                            color = uniform_color;
+                        } else {
+                            let glyph_x = placed.glyph_x(glyph);
+                            let mut finished_underline = None;
+                            if !track_underline_ranges
+                                && let Some((_, _, range)) = &mut current_underline
+                            {
+                                range.start = range.start.min(glyph.index);
+                                range.end = range.end.max(glyph.index);
+                            }
+                            let mut finished_strikethrough = None;
+                            let (range, style_run) = decorations.seek(decoration_runs, glyph.index);
+                            active = range;
 
-                        if let Some(style_run) = style_run {
-                            // Resolve decoration colors against the run's text color
-                            // before comparing, so that an inherited color (`None`)
-                            // matches an explicit color that resolves to the same value.
-                            let resolved_underline =
-                                style_run.underline.map(|underline| UnderlineStyle {
-                                    color: Some(underline.color.unwrap_or(style_run.color)),
-                                    thickness: underline.thickness,
-                                    wavy: underline.wavy,
-                                });
-                            let resolved_strikethrough =
-                                style_run
-                                    .strikethrough
-                                    .map(|strikethrough| StrikethroughStyle {
-                                        color: Some(strikethrough.color.unwrap_or(style_run.color)),
-                                        thickness: strikethrough.thickness,
+                            if let Some(style_run) = style_run {
+                                // Resolve decoration colors against the run's text color
+                                // before comparing, so that an inherited color (`None`)
+                                // matches an explicit color that resolves to the same value.
+                                let resolved_underline =
+                                    style_run.underline.map(|underline| UnderlineStyle {
+                                        color: Some(underline.color.unwrap_or(style_run.color)),
+                                        thickness: underline.thickness,
+                                        wavy: underline.wavy,
+                                    });
+                                let resolved_strikethrough =
+                                    style_run.strikethrough.map(|strikethrough| {
+                                        StrikethroughStyle {
+                                            color: Some(
+                                                strikethrough.color.unwrap_or(style_run.color),
+                                            ),
+                                            thickness: strikethrough.thickness,
+                                        }
                                     });
 
-                            if let Some((_, underline_style, underline_range)) =
-                                &mut current_underline
-                            {
-                                if resolved_underline.as_ref() != Some(underline_style)
-                                    || active.start > underline_range.end
-                                    || active.end < underline_range.start
+                                if let Some((_, underline_style, underline_range)) =
+                                    &mut current_underline
                                 {
-                                    finished_underline = current_underline.take();
-                                } else {
-                                    underline_range.start = underline_range.start.min(active.start);
-                                    underline_range.end = underline_range.end.max(active.end);
+                                    if resolved_underline.as_ref() != Some(underline_style)
+                                        || active.start > underline_range.end
+                                        || active.end < underline_range.start
+                                    {
+                                        finished_underline = current_underline.take();
+                                    } else {
+                                        underline_range.start =
+                                            underline_range.start.min(active.start);
+                                        underline_range.end = underline_range.end.max(active.end);
+                                    }
                                 }
-                            }
-                            if let Some(resolved) = resolved_underline {
-                                current_underline.get_or_insert((
-                                    glyph_x,
-                                    resolved,
-                                    active.clone(),
-                                ));
-                            }
-                            if let Some((_, strikethrough_style)) = &mut current_strikethrough
-                                && resolved_strikethrough.as_ref() != Some(strikethrough_style)
-                            {
+                                if let Some(resolved) = resolved_underline {
+                                    current_underline.get_or_insert((
+                                        glyph_x,
+                                        resolved,
+                                        active.clone(),
+                                    ));
+                                }
+                                if let Some((_, strikethrough_style)) = &mut current_strikethrough
+                                    && resolved_strikethrough.as_ref() != Some(strikethrough_style)
+                                {
+                                    finished_strikethrough = current_strikethrough.take();
+                                }
+                                if let Some(resolved) = resolved_strikethrough {
+                                    current_strikethrough.get_or_insert((glyph_x, resolved));
+                                }
+
+                                color = style_run.color;
+                            } else {
+                                color = black();
+                                finished_underline = current_underline.take();
                                 finished_strikethrough = current_strikethrough.take();
                             }
-                            if let Some(resolved) = resolved_strikethrough {
-                                current_strikethrough.get_or_insert((glyph_x, resolved));
+
+                            if let Some((start, underline_style, underline_range)) =
+                                finished_underline
+                            {
+                                let start = decoration_start(start, glyph_x, layout.font_size);
+                                let width = if current_underline.is_some() {
+                                    abutting_width(start, glyph_x, window.scale_factor())
+                                } else {
+                                    glyph_x - start
+                                };
+                                paint_underline(
+                                    underline_range,
+                                    point(start, underline_y),
+                                    width,
+                                    &underline_style,
+                                    window,
+                                );
                             }
 
-                            color = style_run.color;
-                        } else {
-                            color = black();
-                            finished_underline = current_underline.take();
-                            finished_strikethrough = current_strikethrough.take();
-                        }
-
-                        if let Some((start, underline_style, underline_range)) = finished_underline
-                        {
-                            let start = decoration_start(start, glyph_x, layout.font_size);
-                            let width = if current_underline.is_some() {
-                                abutting_width(start, glyph_x, window.scale_factor())
-                            } else {
-                                glyph_x - start
-                            };
-                            paint_underline(
-                                underline_range,
-                                point(start, underline_y),
-                                width,
-                                &underline_style,
-                                window,
-                            );
-                        }
-
-                        if let Some((start, strikethrough_style)) = finished_strikethrough {
-                            let start = decoration_start(start, glyph_x, layout.font_size);
-                            let width = if current_strikethrough.is_some() {
-                                abutting_width(start, glyph_x, window.scale_factor())
-                            } else {
-                                glyph_x - start
-                            };
-                            strikethroughs.push((
-                                point(start, strikethrough_y),
-                                width,
-                                strikethrough_style,
-                            ));
+                            if let Some((start, strikethrough_style)) = finished_strikethrough {
+                                let start = decoration_start(start, glyph_x, layout.font_size);
+                                let width = if current_strikethrough.is_some() {
+                                    abutting_width(start, glyph_x, window.scale_factor())
+                                } else {
+                                    glyph_x - start
+                                };
+                                strikethroughs.push((
+                                    point(start, strikethrough_y),
+                                    width,
+                                    strikethrough_style,
+                                ));
+                            }
                         }
                     }
 

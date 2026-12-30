@@ -126,7 +126,7 @@ struct Layer {
 /// nested layer starts, a barrier primitive arrives, or composite recording
 /// turns on before the layer closes.
 #[derive(Clone, Copy)]
-struct DirectLayer {
+pub(crate) struct DirectLayer {
     min_x: f32,
     min_y: f32,
     max_x: f32,
@@ -836,7 +836,37 @@ impl Scene {
         self.push_primitive(primitive, order);
     }
 
+    /// Inserts a run of unit-transformed glyph sprites directly into the open `DirectLayer`,
+    /// bypassing per-glyph `Primitive` enum wrapping and layer/composite dispatch.
     #[inline]
+    pub(crate) fn direct_sprite_inserter<S: GlyphSprite>(
+        &mut self,
+        mask: Bounds<ScaledPixels>,
+        reserve_hint: usize,
+    ) -> Option<DirectSpriteInserter<'_, S>> {
+        if self.composite.recording || self.direct_layer.is_none() {
+            return None;
+        }
+        self.has_activity = true;
+        let (layer, sprites) = S::direct_layer_and_storage(self)?;
+        if reserve_hint > 0 {
+            sprites.reserve(reserve_hint);
+        }
+        Some(DirectSpriteInserter {
+            sprites,
+            layer,
+            mask_left: mask.origin.x.0,
+            mask_top: mask.origin.y.0,
+            mask_right: mask.origin.x.0 + mask.size.width.0,
+            mask_bottom: mask.origin.y.0 + mask.size.height.0,
+            min_x: f32::INFINITY,
+            min_y: f32::INFINITY,
+            max_x: f32::NEG_INFINITY,
+            max_y: f32::NEG_INFINITY,
+            count: 0,
+        })
+    }
+
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         self.try_insert_primitive_owned(primitive.into(), None);
     }
@@ -1150,15 +1180,11 @@ impl Scene {
                     operations = rest;
                 }
                 PaintOperation::MonochromeSprites(range) => {
-                    for sprite in &recorded.monochrome_sprites[range.as_range()] {
-                        self.try_insert_primitive_owned((*sprite).into(), None);
-                    }
+                    self.replay_monochrome_sprites(&recorded.monochrome_sprites[range.as_range()]);
                     operations = rest;
                 }
                 PaintOperation::SubpixelSprites(range) => {
-                    for sprite in &recorded.subpixel_sprites[range.as_range()] {
-                        self.try_insert_primitive_owned((*sprite).into(), None);
-                    }
+                    self.replay_subpixel_sprites(&recorded.subpixel_sprites[range.as_range()]);
                     operations = rest;
                 }
                 PaintOperation::AnimatedSprite(animated) => {
@@ -1241,6 +1267,88 @@ impl Scene {
                     operations = rest;
                 }
             }
+        }
+    }
+
+    fn replay_monochrome_sprites(&mut self, sprites: &[MonochromeSprite]) {
+        if self.composite.recording || !self.layer_stack.is_empty() {
+            for &sprite in sprites {
+                self.try_insert_primitive_owned(sprite.into(), None);
+            }
+            return;
+        }
+        if let Some(layer) = &mut self.direct_layer {
+            self.monochrome_sprites.reserve(sprites.len());
+            for &sprite in sprites {
+                let (left, top, right, bottom) =
+                    clip_edges(&sprite.bounds, &sprite.content_mask.bounds);
+                if !(right > left && bottom > top) {
+                    self.culled_primitives = self.culled_primitives.saturating_add(1);
+                    continue;
+                }
+                layer.record_edges(PrimitiveKind::MonochromeSprite, left, top, right, bottom);
+                self.monochrome_sprites
+                    .push(MonochromeSprite { order: 0, ..sprite });
+            }
+            return;
+        }
+        self.monochrome_sprites.reserve(sprites.len());
+        let max_shared = PrimitiveKind::MonochromeSprite.max_shared_kind();
+        for &sprite in sprites {
+            let (left, top, right, bottom) =
+                clip_edges(&sprite.bounds, &sprite.content_mask.bounds);
+            if !(right > left && bottom > top) {
+                self.culled_primitives = self.culled_primitives.saturating_add(1);
+                continue;
+            }
+            let order = self.primitive_bounds.insert(
+                bounds_from_edges(left, top, right, bottom),
+                PrimitiveKind::MonochromeSprite,
+                max_shared,
+            );
+            self.monochrome_sprites
+                .push(MonochromeSprite { order, ..sprite });
+        }
+    }
+
+    fn replay_subpixel_sprites(&mut self, sprites: &[SubpixelSprite]) {
+        if self.composite.recording || !self.layer_stack.is_empty() {
+            for &sprite in sprites {
+                self.try_insert_primitive_owned(sprite.into(), None);
+            }
+            return;
+        }
+        if let Some(layer) = &mut self.direct_layer {
+            self.subpixel_sprites.reserve(sprites.len());
+            for &sprite in sprites {
+                let (left, top, right, bottom) =
+                    clip_edges(&sprite.bounds, &sprite.content_mask.bounds);
+                if !(right > left && bottom > top) {
+                    self.culled_primitives = self.culled_primitives.saturating_add(1);
+                    continue;
+                }
+                layer.record_edges(PrimitiveKind::SubpixelSprite, left, top, right, bottom);
+                self.subpixel_sprites
+                    .push(SubpixelSprite { order: 0, ..sprite });
+            }
+            return;
+        }
+        self.subpixel_sprites.reserve(sprites.len());
+        let max_shared = PrimitiveKind::SubpixelSprite.max_shared_kind();
+        for &sprite in sprites {
+            let (left, top, right, bottom) =
+                clip_edges(&sprite.bounds, &sprite.content_mask.bounds);
+            if !(right > left && bottom > top) {
+                self.culled_primitives = self.culled_primitives.saturating_add(1);
+                continue;
+            }
+            let order = self.primitive_bounds.insert(
+                bounds_from_edges(left, top, right, bottom),
+                PrimitiveKind::SubpixelSprite,
+                max_shared,
+            );
+            self.subpixel_sprites
+                .push(SubpixelSprite { order, ..sprite });
         }
     }
 
@@ -1715,26 +1823,28 @@ fn fill_sort_perm<T>(
     scratch: &mut SortScratch,
     key: impl Fn(&T) -> (u32, u32),
 ) -> Option<bool> {
-    // Often all keys are the same, which is cheaper to find out than their order.
-    let first = primitives.first().map(&key)?;
-    let other = primitives.iter().position(|item| key(item) != first)?;
-    let joined_key = |item: &T| {
-        let (major, minor) = key(item);
-        u64::from(major) << 32 | u64::from(minor)
-    };
-    if primitives[other - 1..].is_sorted_by_key(joined_key) {
+    let len = primitives.len();
+    if len <= 1 {
         return None;
     }
-
-    let len = primitives.len();
-    let (mut min_major, mut min_minor) = key(&primitives[0]);
-    let (mut max_major, mut max_minor) = (min_major, min_minor);
+    let (mut prev_major, mut prev_minor) = key(&primitives[0]);
+    let (mut min_major, mut max_major) = (prev_major, prev_major);
+    let (mut min_minor, mut max_minor) = (prev_minor, prev_minor);
+    let mut sorted = true;
     for primitive in &primitives[1..] {
         let (major, minor) = key(primitive);
+        if major < prev_major || (major == prev_major && minor < prev_minor) {
+            sorted = false;
+        }
+        prev_major = major;
+        prev_minor = minor;
         min_major = min_major.min(major);
         max_major = max_major.max(major);
         min_minor = min_minor.min(minor);
         max_minor = max_minor.max(minor);
+    }
+    if sorted {
+        return None;
     }
 
     let max_buckets = len.saturating_mul(2).clamp(64, 8192);
@@ -2145,11 +2255,13 @@ impl SpriteRun {
 pub(crate) trait GlyphSprite: Into<Primitive> + Copy {
     const KIND: PrimitiveKind;
 
-    fn clipped_bounds(&self) -> Bounds<ScaledPixels>;
+    fn clipped_edges(&self) -> (f32, f32, f32, f32);
 
     fn move_down(&mut self, down: ScaledPixels, content_mask: ContentMask<ScaledPixels>);
 
     fn storage<C>(operations: &mut PaintOperations<C>) -> &mut Vec<Self>;
+
+    fn direct_layer_and_storage(scene: &mut Scene) -> Option<(&mut DirectLayer, &mut Vec<Self>)>;
 
     /// Adds the last `count` sprites of the storage to the paint order.
     fn end_run<C>(operations: &mut PaintOperations<C>, count: usize);
@@ -2161,9 +2273,9 @@ macro_rules! impl_glyph_sprite {
             const KIND: PrimitiveKind = PrimitiveKind::$sprite;
 
             #[inline(always)]
-            fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
+            fn clipped_edges(&self) -> (f32, f32, f32, f32) {
                 debug_assert!(self.transformation.is_unit());
-                clip_bounds(&self.bounds, &self.content_mask.bounds)
+                clip_edges(&self.bounds, &self.content_mask.bounds)
             }
 
             #[inline(always)]
@@ -2175,6 +2287,13 @@ macro_rules! impl_glyph_sprite {
             #[inline(always)]
             fn storage<C>(operations: &mut PaintOperations<C>) -> &mut Vec<Self> {
                 &mut operations.$sprites
+            }
+
+            #[inline(always)]
+            fn direct_layer_and_storage(
+                scene: &mut Scene,
+            ) -> Option<(&mut DirectLayer, &mut Vec<Self>)> {
+                Some((scene.direct_layer.as_mut()?, &mut scene.$sprites))
             }
 
             #[inline(always)]
@@ -2196,11 +2315,59 @@ macro_rules! impl_glyph_sprite {
 impl_glyph_sprite!(MonochromeSprite, monochrome_sprites, MonochromeSprites);
 impl_glyph_sprite!(SubpixelSprite, subpixel_sprites, SubpixelSprites);
 
+/// Appends unit-transformed glyph sprites directly into the scene's open `DirectLayer`,
+/// updating layer bounds once when dropped.
+pub(crate) struct DirectSpriteInserter<'a, S: GlyphSprite> {
+    sprites: &'a mut Vec<S>,
+    layer: &'a mut DirectLayer,
+    mask_left: f32,
+    mask_top: f32,
+    mask_right: f32,
+    mask_bottom: f32,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    count: usize,
+}
+
+impl<S: GlyphSprite> DirectSpriteInserter<'_, S> {
+    #[inline(always)]
+    pub(crate) fn push(&mut self, sprite: S, bounds: Bounds<ScaledPixels>) {
+        let left = bounds.origin.x.0.max(self.mask_left);
+        let top = bounds.origin.y.0.max(self.mask_top);
+        let right = (bounds.origin.x.0 + bounds.size.width.0).min(self.mask_right);
+        let bottom = (bounds.origin.y.0 + bounds.size.height.0).min(self.mask_bottom);
+        if !(right > left && bottom > top) {
+            return;
+        }
+        self.min_x = self.min_x.min(left);
+        self.min_y = self.min_y.min(top);
+        self.max_x = self.max_x.max(right);
+        self.max_y = self.max_y.max(bottom);
+        self.sprites.push(sprite);
+        self.count += 1;
+    }
+}
+
+impl<S: GlyphSprite> Drop for DirectSpriteInserter<'_, S> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.count > 0 {
+            self.layer
+                .record_edges(S::KIND, self.min_x, self.min_y, self.max_x, self.max_y);
+        }
+    }
+}
+
 /// Appends sprites to a record, and joins them to its paint order and open layer when dropped.
 pub(crate) struct SpriteRecorder<'a, S: GlyphSprite, C> {
     operations: &'a mut PaintOperations<C>,
     layer: Option<&'a mut OpenLayer>,
-    bounds: Bounds<ScaledPixels>,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
     count: usize,
     sprite: PhantomData<S>,
 }
@@ -2213,23 +2380,32 @@ impl<'a, S: GlyphSprite, C> SpriteRecorder<'a, S, C> {
         Self {
             operations,
             layer,
-            bounds: Bounds::default(),
+            min_x: f32::INFINITY,
+            min_y: f32::INFINITY,
+            max_x: f32::NEG_INFINITY,
+            max_y: f32::NEG_INFINITY,
             count: 0,
             sprite: PhantomData,
         }
     }
 
+    #[inline]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        if additional > 0 {
+            S::storage(self.operations).reserve(additional);
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn push(&mut self, sprite: S) {
-        let clipped_bounds = sprite.clipped_bounds();
-        if clipped_bounds.size.width.0 <= 0. || clipped_bounds.size.height.0 <= 0. {
+        let (left, top, right, bottom) = sprite.clipped_edges();
+        if !(right > left && bottom > top) {
             return;
         }
-        self.bounds = if self.count == 0 {
-            clipped_bounds
-        } else {
-            union_bounds(&self.bounds, &clipped_bounds)
-        };
+        self.min_x = self.min_x.min(left);
+        self.min_y = self.min_y.min(top);
+        self.max_x = self.max_x.max(right);
+        self.max_y = self.max_y.max(bottom);
         S::storage(self.operations).push(sprite);
         self.count += 1;
     }
@@ -2240,7 +2416,10 @@ impl<S: GlyphSprite, C> Drop for SpriteRecorder<'_, S, C> {
         if self.count > 0 {
             S::end_run(self.operations, self.count);
             if let Some(layer) = &mut self.layer {
-                layer.record_bounds(S::KIND, self.bounds);
+                layer.record_bounds(
+                    S::KIND,
+                    bounds_from_edges(self.min_x, self.min_y, self.max_x, self.max_y),
+                );
             }
         }
     }
@@ -2266,13 +2445,6 @@ fn clip_edges(bounds: &Bounds<ScaledPixels>, clip: &Bounds<ScaledPixels>) -> (f3
     let right = bounds.right().0.min(clip.right().0);
     let bottom = bounds.bottom().0.min(clip.bottom().0);
     (left, top, right, bottom)
-}
-
-/// [`Bounds::intersect`] without its branches, which add up over every glyph.
-#[inline(always)]
-fn clip_bounds(bounds: &Bounds<ScaledPixels>, clip: &Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
-    let (left, top, right, bottom) = clip_edges(bounds, clip);
-    bounds_from_edges(left, top, right.max(left), bottom.max(top))
 }
 
 /// [`Bounds::union`] without its branches.
@@ -6085,5 +6257,52 @@ mod tests {
         assert_eq!(direct.native_views[0].order, staged.native_views[0].order);
         assert_eq!(direct.customs.len(), 1);
         assert_eq!(direct.customs[0].order, staged.customs[0].order);
+    }
+
+    #[test]
+    fn direct_sprite_inserter_matches_insert_primitive_parity() {
+        let mask = Bounds::new(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(200.0), ScaledPixels(100.0)),
+        );
+        let mut sprites = [
+            make_mono_at(4.0, 8.0, 0),
+            make_mono_at(20.0, 8.0, 1),
+            make_mono_at(195.0, 8.0, 0),
+            make_mono_at(250.0, 8.0, 0),
+        ];
+        for sprite in &mut sprites {
+            sprite.content_mask = ContentMask { bounds: mask };
+        }
+
+        let mut via_direct = Scene::default();
+        via_direct.push_layer();
+        {
+            let mut inserter = via_direct
+                .direct_sprite_inserter::<MonochromeSprite>(mask, sprites.len())
+                .expect("direct layer open");
+            for sprite in sprites {
+                inserter.push(sprite, sprite.bounds);
+            }
+        }
+        via_direct.pop_layer();
+        via_direct.insert_primitive(test_quad(10.0, 0.0, 30.0, 30.0, 0.5));
+        via_direct.finish();
+
+        let mut via_primitive = Scene::default();
+        via_primitive.push_layer();
+        for sprite in sprites {
+            via_primitive.insert_primitive(sprite);
+        }
+        via_primitive.pop_layer();
+        via_primitive.insert_primitive(test_quad(10.0, 0.0, 30.0, 30.0, 0.5));
+        via_primitive.finish();
+
+        assert_eq!(
+            via_direct.monochrome_sprites,
+            via_primitive.monochrome_sprites
+        );
+        assert_eq!(via_direct.monochrome_sprites.len(), 3);
+        assert_eq!(via_direct.quads, via_primitive.quads);
     }
 }

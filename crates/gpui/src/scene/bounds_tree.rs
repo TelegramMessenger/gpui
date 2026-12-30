@@ -606,6 +606,8 @@ struct PaintOrderIndex {
     backdrop: Option<(NodeBounds, Key)>,
     /// The pages of single bounds, then each level above, up to a single page.
     levels: Vec<PaintOrderLevel>,
+    /// Index of the highest non-empty level in `levels`, or `None` when empty.
+    top_level: Option<usize>,
     /// The number of bounds in the pages.
     len: usize,
     /// How many pages the queries visited.
@@ -653,6 +655,7 @@ impl PaintOrderIndex {
             shrink_vec(pages, retention, used);
         }
         self.backdrop = None;
+        self.top_level = None;
         self.len = 0;
         self.visits = 0;
     }
@@ -705,6 +708,9 @@ impl PaintOrderIndex {
                 pages.push(PaintOrderPage::new());
             }
             pages[index].include(slot, &bounds, key);
+            if self.top_level.is_none_or(|top| depth > top) {
+                self.top_level = Some(depth);
+            }
             if pages.len() == 1 {
                 return;
             }
@@ -721,11 +727,7 @@ impl PaintOrderIndex {
             best_key = *key;
             winner = Some((*key, WinnerLocation::Backdrop));
         }
-        let Some(top) = self
-            .levels
-            .iter()
-            .rposition(|level| !level.pages.is_empty())
-        else {
+        let Some(top) = self.top_level else {
             return winner;
         };
 

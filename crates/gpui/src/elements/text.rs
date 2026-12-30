@@ -461,7 +461,7 @@ impl<T> DefaultTextRuns for Option<T> {
 }
 
 fn layout_inline_text(text: SharedString, window: &mut Window) -> LayoutId {
-    let text_style = window.text_style();
+    let text_style = window.text_style_rc();
     let font_size = text_style.font_size.to_pixels(window.rem_size());
     let line_height = window.pixel_snap(
         text_style
@@ -591,15 +591,13 @@ impl StyledText {
             self.runs.is_none(),
             "Can't use `with_highlights` and `with_default_highlights`"
         );
-        self.delayed_highlights = Some(Self::split_overlaps(
-            highlights
-                .into_iter()
-                .inspect(|(run, _)| {
-                    debug_assert!(self.text.is_char_boundary(run.start));
-                    debug_assert!(self.text.is_char_boundary(run.end));
-                })
-                .collect::<Vec<_>>(),
-        ));
+        let highlights: Vec<_> = highlights.into_iter().collect();
+        #[cfg(debug_assertions)]
+        for (run, _) in &highlights {
+            debug_assert!(self.text.is_char_boundary(run.start));
+            debug_assert!(self.text.is_char_boundary(run.end));
+        }
+        self.delayed_highlights = Some(Self::split_overlaps(highlights));
         self
     }
 
@@ -655,15 +653,13 @@ impl StyledText {
         mut self,
         overrides: impl IntoIterator<Item = (Range<usize>, SharedString)>,
     ) -> Self {
-        self.delayed_font_family_overrides = Some(
-            overrides
-                .into_iter()
-                .inspect(|(range, _)| {
-                    debug_assert!(self.text.is_char_boundary(range.start));
-                    debug_assert!(self.text.is_char_boundary(range.end));
-                })
-                .collect(),
-        );
+        let overrides: Vec<_> = overrides.into_iter().collect();
+        #[cfg(debug_assertions)]
+        for (range, _) in &overrides {
+            debug_assert!(self.text.is_char_boundary(range.start));
+            debug_assert!(self.text.is_char_boundary(range.end));
+        }
+        self.delayed_font_family_overrides = Some(overrides);
         self
     }
 
@@ -744,7 +740,7 @@ impl Element for StyledText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let text_style = window.text_style();
+        let text_style = window.text_style_rc();
         let font_family_overrides = self.delayed_font_family_overrides.take();
         let highlights = self.delayed_highlights.take();
         let mut runs = match self.runs.take() {
@@ -876,7 +872,7 @@ impl MeasuredRuns {
 pub(crate) struct TextMeasure {
     text: SharedString,
     runs: Option<MeasuredRuns>,
-    text_style: TextStyle,
+    text_style: Rc<TextStyle>,
     font_size: Pixels,
     line_height: Pixels,
     scale_factor: f32,
@@ -901,7 +897,8 @@ impl TextMeasure {
             || self.scale_factor != previous.scale_factor
             || self.font_generation != previous.font_generation
             || self.runs != previous.runs
-            || self.text_style != previous.text_style
+            || (!Rc::ptr_eq(&self.text_style, &previous.text_style)
+                && *self.text_style != *previous.text_style)
         {
             return crate::taffy::MeasureReuse::ReplaceInPlace;
         }
@@ -1453,7 +1450,7 @@ impl TextLayout {
         &self,
         text: SharedString,
         runs: Option<MeasuredRuns>,
-        text_style: TextStyle,
+        text_style: Rc<TextStyle>,
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
@@ -1474,7 +1471,7 @@ impl TextLayout {
         self.measurement_with_style(
             text,
             runs.map(MeasuredRuns::Explicit),
-            window.text_style(),
+            window.text_style_rc(),
             window,
         )
     }
@@ -1483,7 +1480,7 @@ impl TextLayout {
         &self,
         text: SharedString,
         runs: Option<MeasuredRuns>,
-        text_style: TextStyle,
+        text_style: Rc<TextStyle>,
         window: &Window,
     ) -> TextMeasure {
         let font_size = text_style.font_size.to_pixels(window.rem_size());
@@ -5043,8 +5040,12 @@ mod tests {
             let mut red_style = window.text_style();
             red_style.color = crate::red();
             let colored_layout = TextLayout::default();
-            let mut colored =
-                colored_layout.measurement_with_style(text.clone(), None, red_style, window);
+            let mut colored = colored_layout.measurement_with_style(
+                text.clone(),
+                None,
+                Rc::new(red_style),
+                window,
+            );
             assert!(!colored.reuse_measurement(&mut reused));
             colored.measure(Size::default(), space, true, window, cx);
             assert_eq!(
@@ -5229,7 +5230,7 @@ mod tests {
             let mut red_style = window.text_style();
             red_style.color = crate::red();
             let layout_c = TextLayout::default();
-            let mut c = layout_c.measurement_with_style(text, None, red_style, window);
+            let mut c = layout_c.measurement_with_style(text, None, Rc::new(red_style), window);
             assert_eq!(
                 c.classify_reuse(&mut b),
                 crate::taffy::MeasureReuse::ReplaceInPlace

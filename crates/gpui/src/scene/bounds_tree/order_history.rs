@@ -196,13 +196,19 @@ impl OrderHistory {
     /// The greatest key among the bounds of this frame that intersect with the query.
     pub(super) fn find_max_key(&mut self, query: &NodeBounds) -> Option<(Key, WinnerLocation)> {
         self.scanned += self.this_frame.len();
-        let intersecting = self
-            .this_frame
-            .iter()
-            .enumerate()
-            .filter(|(_, inserted)| inserted.bounds.intersects(query));
-        let (index, winner) = intersecting.max_by_key(|(_, inserted)| inserted.key())?;
-        Some((winner.key(), WinnerLocation::History { index }))
+        let mut best_key = Key::MIN;
+        let mut best_index = None;
+        for (index, inserted) in self.this_frame.iter().enumerate().rev() {
+            if inserted.is_covered {
+                continue;
+            }
+            let key = inserted.key();
+            if key > best_key && inserted.bounds.intersects(query) {
+                best_key = key;
+                best_index = Some(index);
+            }
+        }
+        best_index.map(|index| (best_key, WinnerLocation::History { index }))
     }
 }
 

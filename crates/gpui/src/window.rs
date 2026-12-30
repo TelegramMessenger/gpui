@@ -17,6 +17,7 @@ mod replay;
 #[cfg(test)]
 mod scroll_tests;
 mod style;
+pub(crate) use style::PendingStylePaint;
 mod tab_reveal;
 mod tab_stop;
 mod waiting_text;
@@ -108,7 +109,6 @@ use std::{
     ops::{ControlFlow, Index, IndexMut, Range},
     rc::Rc,
     sync::{Arc, atomic::AtomicBool},
-    thread::AccessError,
     time::Duration,
 };
 use uuid::Uuid;
@@ -314,6 +314,10 @@ impl WindowInvalidator {
         self.inner.borrow_mut().draw_phase = phase
     }
 
+    pub(crate) fn swap_phase(&self, phase: DrawPhase) -> DrawPhase {
+        mem::replace(&mut self.inner.borrow_mut().draw_phase, phase)
+    }
+
     pub(crate) fn update_count(&self) -> usize {
         self.inner.borrow().update_count
     }
@@ -418,18 +422,38 @@ pub(crate) fn draw_in_progress() -> bool {
     CURRENT_ELEMENT_ARENA.with(|current| current.get().is_some())
 }
 
+/// Runs `callback` on the active draw's element arena in a single TLS lookup, returning
+/// `Err(arg)` without allocating when called outside a draw.
+#[inline(always)]
+pub(crate) fn try_with_active_element_arena<T, R>(
+    arg: T,
+    callback: impl FnOnce(&mut Arena, T) -> R,
+) -> Result<R, T> {
+    match CURRENT_ELEMENT_ARENA
+        .try_with(Cell::get)
+        .expect("cannot access a Thread Local Storage value during or after destruction")
+    {
+        Some(arena_pointer) => {
+            // SAFETY: The pointer is valid for the duration of the draw operation
+            // that set it, and we're being called during that same draw.
+            let arena_cell = unsafe { &*arena_pointer };
+            Ok(callback(&mut arena_cell.borrow_mut(), arg))
+        }
+        None => Err(arg),
+    }
+}
+
 /// Allocates an element in the current arena. Uses the app-specific arena if one
 /// is active (during draw), otherwise falls back to the thread-local ELEMENT_ARENA.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn with_element_arena<R>(callback: impl FnOnce(&mut Arena) -> R) -> R {
-    let mut callback = Some(callback);
-    let mut result = None;
-    let access = with_element_arena_erased(&mut |arena| {
-        result = Some(callback.take().expect("arena callback runs once")(arena));
-    });
-    drop(callback);
-    access.expect("cannot access a Thread Local Storage value during or after destruction");
-    result.expect("arena callback produces a result")
+    match try_with_active_element_arena(callback, |arena, cb| cb(arena)) {
+        Ok(result) => result,
+        Err(cb) => ELEMENT_ARENA
+            .try_with(|arena| cb(&mut arena.borrow_mut()))
+            .expect("cannot access a Thread Local Storage value during or after destruction"),
+    }
 }
 
 /// Scope guard that sets CURRENT_ELEMENT_ARENA for the duration of a draw
@@ -993,18 +1017,139 @@ impl std::ops::Deref for ElementIdStack {
     }
 }
 
+const TEXT_STYLE_CACHE_SLOTS: usize = 128;
+const TEXT_STYLE_CACHE_WAYS: usize = 4;
+
+#[inline]
+fn text_style_cache_slot(base: &TextStyle, refinement: &TextStyleRefinement) -> usize {
+    let color = refinement.color.unwrap_or(base.color);
+    let font_size = refinement.font_size.unwrap_or(base.font_size);
+    let line_height = refinement.line_height.unwrap_or(base.line_height);
+    let font_weight = refinement.font_weight.unwrap_or(base.font_weight);
+    let font_size_bits = match font_size {
+        crate::AbsoluteLength::Pixels(px) => px.0.to_bits() as u64,
+        crate::AbsoluteLength::Rems(rems) => (rems.0.to_bits() as u64) | (1u64 << 32),
+    };
+    let line_height_bits = match line_height {
+        crate::DefiniteLength::Absolute(crate::AbsoluteLength::Pixels(px)) => px.0.to_bits() as u64,
+        crate::DefiniteLength::Absolute(crate::AbsoluteLength::Rems(rems)) => {
+            (rems.0.to_bits() as u64) | (1u64 << 33)
+        }
+        crate::DefiniteLength::Fraction(frac) => (frac.to_bits() as u64) | (2u64 << 33),
+    };
+    let mut h = ((color.h.to_bits() as u64) << 32) | (color.s.to_bits() as u64);
+    h ^= ((color.l.to_bits() as u64) << 32) | (color.a.to_bits() as u64);
+    h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^= font_size_bits ^ line_height_bits.rotate_left(17);
+    h ^= (font_weight.0.to_bits() as u64) << 16;
+    h ^= (refinement.text_align.unwrap_or(base.text_align) as u64) << 4;
+    h ^= (refinement.white_space.unwrap_or(base.white_space) as u64) << 8;
+    h ^= (refinement.font_style.unwrap_or(base.font_style) as u64) << 12;
+    if refinement.underline.or(base.underline).is_some() {
+        h ^= 1u64 << 20;
+    }
+    if refinement.strikethrough.or(base.strikethrough).is_some() {
+        h ^= 1u64 << 21;
+    }
+    if refinement
+        .background_color
+        .or(base.background_color)
+        .is_some()
+    {
+        h ^= 1u64 << 22;
+    }
+    if refinement
+        .text_overflow
+        .as_ref()
+        .or(base.text_overflow.as_ref())
+        .is_some()
+    {
+        h ^= 1u64 << 23;
+    }
+    if let Some(clamp) = refinement.line_clamp.or(base.line_clamp) {
+        h ^= (clamp as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h ^= refinement
+        .font_family
+        .as_ref()
+        .unwrap_or(&base.font_family)
+        .len() as u64;
+    h = h.wrapping_mul(0x517c_c1b7_2722_0a95);
+    ((h >> 57) as usize) & (TEXT_STYLE_CACHE_SLOTS - 1)
+}
+
 /// Resolved prefix cache for [`TextStyleStack`].
 ///
-/// Only `styles[..valid_len]` reflects the current `refinements` stack. Entries in
-/// `styles[valid_len..]` are kept allocated so sibling push/pop cycles overwrite them in place
-/// via [`TextStyle::assign_refined_from`] instead of dropping and re-cloning on every pop.
+/// Only `styles[..valid_len]` reflects the current `refinements` stack. Resolved styles are
+/// shared behind [`Rc`] and cached in a 128-slot 4-way set-associative table (`recent`) so
+/// repeated sibling styles and across-frame text measures hit in O(1) without scanning or
+/// cloning fields.
 struct ResolvedTextStyles {
-    styles: Vec<TextStyle>,
+    styles: Vec<Rc<TextStyle>>,
     valid_len: usize,
+    recent: [Option<Rc<TextStyle>>; TEXT_STYLE_CACHE_SLOTS],
+    recent_evict_way: u8,
+}
+
+impl ResolvedTextStyles {
+    #[inline]
+    fn insert_refined(
+        &mut self,
+        slot: usize,
+        base_style: &TextStyle,
+        refinement: &TextStyleRefinement,
+    ) -> Rc<TextStyle> {
+        let base = slot & !(TEXT_STYLE_CACHE_WAYS - 1);
+        for way in 0..TEXT_STYLE_CACHE_WAYS {
+            if self.recent[base + way].is_none() {
+                let mut next = base_style.clone();
+                next.refine(refinement);
+                let next = Rc::new(next);
+                self.recent[base + way] = Some(Rc::clone(&next));
+                return next;
+            }
+        }
+        // Prefer reusing an unshared cached entry in place (e.g. during smooth font zoom)
+        // so evictions avoid heap allocation and deallocation churn.
+        for way in 0..TEXT_STYLE_CACHE_WAYS {
+            if let Some(existing) = &mut self.recent[base + way]
+                && let Some(unique) = Rc::get_mut(existing)
+            {
+                unique.assign_refined_from(base_style, refinement);
+                return Rc::clone(existing);
+            }
+        }
+        let way = (self.recent_evict_way as usize) & (TEXT_STYLE_CACHE_WAYS - 1);
+        self.recent_evict_way = self.recent_evict_way.wrapping_add(1);
+        let mut next = base_style.clone();
+        next.refine(refinement);
+        let next = Rc::new(next);
+        self.recent[base + way] = Some(Rc::clone(&next));
+        next
+    }
+
+    #[inline]
+    fn find_recent(
+        &self,
+        slot: usize,
+        base_style: &TextStyle,
+        refinement: &TextStyleRefinement,
+    ) -> Option<Rc<TextStyle>> {
+        let base = slot & !(TEXT_STYLE_CACHE_WAYS - 1);
+        for way in 0..TEXT_STYLE_CACHE_WAYS {
+            if let Some(style) = &self.recent[base + way]
+                && style.matches_refined(base_style, refinement)
+            {
+                return Some(Rc::clone(style));
+            }
+        }
+        None
+    }
 }
 
 struct TextStyleStack {
     refinements: Vec<TextStyleRefinement>,
+    default_style: Rc<TextStyle>,
     resolved: RefCell<ResolvedTextStyles>,
 }
 
@@ -1012,9 +1157,12 @@ impl TextStyleStack {
     fn new() -> Self {
         Self {
             refinements: Vec::new(),
+            default_style: Rc::new(TextStyle::default()),
             resolved: RefCell::new(ResolvedTextStyles {
                 styles: Vec::new(),
                 valid_len: 0,
+                recent: std::array::from_fn(|_| None),
+                recent_evict_way: 0,
             }),
         }
     }
@@ -1050,9 +1198,7 @@ impl TextStyleStack {
 
     fn clear(&mut self) {
         self.refinements.clear();
-        let resolved = self.resolved.get_mut();
-        resolved.styles.clear();
-        resolved.valid_len = 0;
+        self.resolved.get_mut().valid_len = 0;
     }
 
     fn clear_and_shrink(&mut self) {
@@ -1061,6 +1207,8 @@ impl TextStyleStack {
             let resolved = self.resolved.get_mut();
             resolved.styles = Vec::new();
             resolved.valid_len = 0;
+            resolved.recent = std::array::from_fn(|_| None);
+            resolved.recent_evict_way = 0;
         }
     }
 
@@ -1079,38 +1227,74 @@ impl TextStyleStack {
         while resolved.valid_len < target_len {
             let idx = resolved.valid_len;
             let refinement = &self.refinements[idx];
-            if idx < resolved.styles.len() {
-                if idx == 0 {
-                    let default_style = TextStyle::default();
-                    resolved.styles[0].assign_refined_from(&default_style, refinement);
+
+            let already_matches = idx < resolved.styles.len() && {
+                let base = if idx == 0 {
+                    &*self.default_style
                 } else {
-                    let (prev, rest) = resolved.styles.split_at_mut(idx);
-                    rest[0].assign_refined_from(&prev[idx - 1], refinement);
+                    &*resolved.styles[idx - 1]
+                };
+                resolved.styles[idx].matches_refined(base, refinement)
+            };
+            if already_matches {
+                resolved.valid_len = idx + 1;
+                continue;
+            }
+
+            let (slot, matched) = {
+                let base_rc = if idx == 0 {
+                    &self.default_style
+                } else {
+                    &resolved.styles[idx - 1]
+                };
+                if base_rc.matches_refined(base_rc, refinement) {
+                    (0, Some(Rc::clone(base_rc)))
+                } else {
+                    let slot = text_style_cache_slot(base_rc, refinement);
+                    (slot, resolved.find_recent(slot, base_rc, refinement))
+                }
+            };
+
+            if let Some(style) = matched {
+                if idx < resolved.styles.len() {
+                    resolved.styles[idx] = style;
+                } else {
+                    resolved.styles.push(style);
                 }
             } else {
-                let mut next = if idx == 0 {
-                    TextStyle::default()
+                // Release any previous style at `idx` first so its cached `Rc` can drop to
+                // `strong_count == 1` and be reused in place by `insert_refined`.
+                if idx < resolved.styles.len() {
+                    resolved.styles[idx] = Rc::clone(&self.default_style);
+                }
+                let next = if idx == 0 {
+                    resolved.insert_refined(slot, &self.default_style, refinement)
                 } else {
-                    resolved.styles[idx - 1].clone()
+                    let base_rc = Rc::clone(&resolved.styles[idx - 1]);
+                    resolved.insert_refined(slot, &base_rc, refinement)
                 };
-                next.refine(refinement);
-                resolved.styles.push(next);
+                if idx < resolved.styles.len() {
+                    resolved.styles[idx] = next;
+                } else {
+                    resolved.styles.push(next);
+                }
             }
             resolved.valid_len = idx + 1;
         }
     }
 
-    fn current(&self) -> TextStyle {
+    #[inline]
+    fn current_rc(&self) -> Rc<TextStyle> {
         if self.refinements.is_empty() {
-            return TextStyle::default();
+            return Rc::clone(&self.default_style);
         }
         let mut resolved = self.resolved.borrow_mut();
         self.ensure_resolved(&mut resolved);
-        resolved
-            .styles
-            .get(resolved.valid_len.saturating_sub(1))
-            .cloned()
-            .unwrap_or_default()
+        Rc::clone(&resolved.styles[resolved.valid_len - 1])
+    }
+
+    fn current(&self) -> TextStyle {
+        (*self.current_rc()).clone()
     }
 
     #[inline]
@@ -1865,7 +2049,7 @@ fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
 }
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
-const HOT_GLYPH_SLOTS: usize = 512;
+const HOT_GLYPH_SLOTS: usize = 1024;
 const HOT_GLYPH_MASK: usize = HOT_GLYPH_SLOTS - 1;
 const MIN_CLIPPED_RUN_GLYPHS: usize = 32;
 
@@ -1956,6 +2140,17 @@ struct FontMarginKey {
 struct FontMargins {
     left: f32,
     right: f32,
+}
+
+#[derive(Clone, Copy)]
+struct GlyphRunMiss<'a> {
+    run: &'a PreparedGlyphRun,
+    key: GlyphKey,
+    slot_ix: usize,
+    glyph_id: GlyphId,
+    subpixel_variant: Point<u8>,
+    origin: Point<ScaledPixels>,
+    mask: Bounds<ScaledPixels>,
 }
 
 /// Foreground-only cache for glyph raster bounds and atlas tiles.
@@ -2132,7 +2327,7 @@ impl WindowGlyphCache {
             let slot_ix = (run_hash ^ ((glyph_id.0 as usize) << 2) ^ usize::from(subpixel_x))
                 & HOT_GLYPH_MASK;
             if let Some(hot_entries) = self.hot_entries.as_deref() {
-                let hot = hot_entries[slot_ix];
+                let hot = &hot_entries[slot_ix];
                 if hot.generation == self.hot_generation && hot.key == key {
                     if let Some((tile_size, tile)) = hot.tile {
                         let bounds = Bounds::new(origin + hot.raster_origin, tile_size);
@@ -2145,58 +2340,92 @@ impl WindowGlyphCache {
                     continue;
                 }
             }
-            if let Some(&glyph) = self.entries.get(&key) {
-                if let Some(tile) = glyph.tile {
-                    let raster_origin = glyph.raster_bounds.origin.map(ScaledPixels::from);
-                    let tile_size = tile.bounds.size.map(ScaledPixels::from);
-                    if let Some(hot_entries) = self.hot_entries.as_deref_mut() {
-                        hot_entries[slot_ix] = HotGlyphEntry {
-                            key,
-                            generation: self.hot_generation,
-                            raster_origin,
-                            tile: Some((tile_size, tile)),
-                        };
-                    }
-                    let bounds = Bounds::new(origin + raster_origin, tile_size);
-                    if is_visible(&bounds, &mask) {
-                        paint(bounds, tile);
-                    } else {
-                        self.hides_glyphs |= is_above_or_below(&bounds, &mask);
-                    }
-                    continue;
-                } else if glyph.raster_bounds.is_zero() {
-                    if let Some(hot_entries) = self.hot_entries.as_deref_mut() {
-                        hot_entries[slot_ix] = HotGlyphEntry {
-                            key,
-                            generation: self.hot_generation,
-                            raster_origin: Point::default(),
-                            tile: None,
-                        };
-                    }
-                    continue;
-                }
-            }
-            let params = RenderGlyphParams {
-                glyph_id,
-                subpixel_variant,
-                ..run.params
-            };
-            if let Some((bounds, tile)) =
-                self.resolve_new_glyph(params, origin, mask, text_system, sprite_atlas)?
-            {
-                let hot_entries = self.hot_entries.get_or_insert_with(alloc_hot_glyph_entries);
-                let raster_origin = bounds.origin - origin;
-                let tile_size = tile.bounds.size.map(ScaledPixels::from);
-                hot_entries[slot_ix] = HotGlyphEntry {
+            if let Some((bounds, tile)) = self.resolve_run_miss(
+                GlyphRunMiss {
+                    run,
                     key,
-                    generation: self.hot_generation,
-                    raster_origin,
-                    tile: Some((tile_size, tile)),
-                };
+                    slot_ix,
+                    glyph_id,
+                    subpixel_variant,
+                    origin,
+                    mask,
+                },
+                text_system,
+                sprite_atlas,
+            )? {
                 paint(bounds, tile);
             }
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_run_miss(
+        &mut self,
+        miss: GlyphRunMiss<'_>,
+        text_system: &WindowTextSystem,
+        sprite_atlas: &dyn PlatformAtlas,
+    ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        let GlyphRunMiss {
+            run,
+            key,
+            slot_ix,
+            glyph_id,
+            subpixel_variant,
+            origin,
+            mask,
+        } = miss;
+        if let Some(&glyph) = self.entries.get(&key) {
+            if let Some(tile) = glyph.tile {
+                let raster_origin = glyph.raster_bounds.origin.map(ScaledPixels::from);
+                let tile_size = tile.bounds.size.map(ScaledPixels::from);
+                if let Some(hot_entries) = self.hot_entries.as_deref_mut() {
+                    hot_entries[slot_ix] = HotGlyphEntry {
+                        key,
+                        generation: self.hot_generation,
+                        raster_origin,
+                        tile: Some((tile_size, tile)),
+                    };
+                }
+                let bounds = Bounds::new(origin + raster_origin, tile_size);
+                if is_visible(&bounds, &mask) {
+                    return Ok(Some((bounds, tile)));
+                }
+                self.hides_glyphs |= is_above_or_below(&bounds, &mask);
+                return Ok(None);
+            } else if glyph.raster_bounds.is_zero() {
+                if let Some(hot_entries) = self.hot_entries.as_deref_mut() {
+                    hot_entries[slot_ix] = HotGlyphEntry {
+                        key,
+                        generation: self.hot_generation,
+                        raster_origin: Point::default(),
+                        tile: None,
+                    };
+                }
+                return Ok(None);
+            }
+        }
+        let params = RenderGlyphParams {
+            glyph_id,
+            subpixel_variant,
+            ..run.params
+        };
+        if let Some((bounds, tile)) =
+            self.resolve_new_glyph(params, origin, mask, text_system, sprite_atlas)?
+        {
+            let hot_entries = self.hot_entries.get_or_insert_with(alloc_hot_glyph_entries);
+            let raster_origin = bounds.origin - origin;
+            let tile_size = tile.bounds.size.map(ScaledPixels::from);
+            hot_entries[slot_ix] = HotGlyphEntry {
+                key,
+                generation: self.hot_generation,
+                raster_origin,
+                tile: Some((tile_size, tile)),
+            };
+            return Ok(Some((bounds, tile)));
+        }
+        Ok(None)
     }
 
     /// Before the tile exists, allow one extra pixel on each fractional axis for subpixel
@@ -4025,6 +4254,27 @@ impl Window {
     /// The current text style. Which is composed of all the style refinements provided to `with_text_style`.
     pub fn text_style(&self) -> TextStyle {
         self.text_style_stack.current()
+    }
+
+    #[inline]
+    pub(crate) fn text_style_rc(&self) -> Rc<TextStyle> {
+        self.text_style_stack.current_rc()
+    }
+
+    #[inline]
+    pub(crate) fn can_skip_pure_inline_prepaint(&mut self, cx: &App) -> bool {
+        self.rendered_frame.records.is_at_root()
+            && !self.rendered_frame.scene.composite_recording()
+            && self.content_mask().bounds.is_empty()
+            && !self.a11y.is_active()
+            && !self.is_inspector_picking(cx)
+            && self.rendered_frame.dispatch_tree.active_node_id().is_some()
+            && !self
+                .rendered_frame
+                .records
+                .current()
+                .dispatch_nodes
+                .is_empty()
     }
 
     pub(crate) fn text_align(&self) -> crate::TextAlign {
@@ -7865,8 +8115,21 @@ impl Window {
         glyphs: impl IntoIterator<Item = (Point<Pixels>, GlyphId)>,
         sprite: impl Fn(Bounds<ScaledPixels>, AtlasTile) -> S,
     ) -> Result<()> {
+        let glyphs = glyphs.into_iter();
+        let reserve_hint = glyphs.size_hint().0;
         if self.rendered_frame.records.is_at_root() {
             let scene = &mut self.rendered_frame.scene;
+            if let Some(mut direct) =
+                scene.direct_sprite_inserter::<S>(run.content_mask.bounds, reserve_hint)
+            {
+                return self.glyph_cache.resolve_run(
+                    run,
+                    glyphs,
+                    &self.text_system,
+                    self.sprite_atlas.as_ref(),
+                    |bounds, tile| direct.push(sprite(bounds, tile), bounds),
+                );
+            }
             return self.glyph_cache.resolve_run(
                 run,
                 glyphs,
@@ -7876,6 +8139,7 @@ impl Window {
             );
         }
         let mut recorder = self.rendered_frame.records.record_sprites();
+        recorder.reserve(reserve_hint);
         self.glyph_cache.resolve_run(
             run,
             glyphs,
@@ -8266,10 +8530,19 @@ impl Window {
         children: impl IntoIterator<Item = LayoutId>,
         cx: &mut App,
     ) -> LayoutId {
-        self.invalidator.debug_assert_prepaint();
-
         cx.layout_id_buffer.clear();
         cx.layout_id_buffer.extend(children);
+        self.request_layout_with_style_slice(style, &cx.layout_id_buffer)
+    }
+
+    #[inline]
+    pub(crate) fn request_layout_with_style_slice<'a>(
+        &mut self,
+        style: impl Into<crate::taffy::LayoutRequest<'a>>,
+        children: &[LayoutId],
+    ) -> LayoutId {
+        self.invalidator.debug_assert_prepaint();
+
         let rem_size = self.rem_size();
         let scale_factor = self.scale_factor();
 
@@ -8279,13 +8552,8 @@ impl Window {
             .mix_depth(self.rendered_frame.records.depth());
         let layout_engine = self.layout_engine.as_mut().unwrap();
         let scopes_before = layout_engine.requested_scope_count();
-        let id = layout_engine.request_layout(
-            scope,
-            style.into(),
-            rem_size,
-            scale_factor,
-            &cx.layout_id_buffer,
-        );
+        let id =
+            layout_engine.request_layout(scope, style.into(), rem_size, scale_factor, children);
         if layout_engine.requested_scope_count() > scopes_before {
             self.rendered_frame.records.push_layout_scope(scope);
         }
@@ -12168,19 +12436,6 @@ pub fn outline(
         border_widths: (1.).into(),
         border_color: border_color.into(),
         border_style,
-    }
-}
-
-#[inline(never)]
-fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(), AccessError> {
-    if let Some(arena_pointer) = CURRENT_ELEMENT_ARENA.try_with(Cell::get)? {
-        // SAFETY: The pointer is valid for the duration of the draw operation
-        // that set it, and we're being called during that same draw.
-        let arena_cell = unsafe { &*arena_pointer };
-        callback(&mut arena_cell.borrow_mut());
-        Ok(())
-    } else {
-        ELEMENT_ARENA.try_with(|arena| callback(&mut arena.borrow_mut()))
     }
 }
 
@@ -23410,5 +23665,57 @@ mod window_handle_root_tests {
             assert_eq!(handle.entity(cx).unwrap(), root);
             assert_eq!(handle.read(cx).unwrap().0, 42);
         });
+    }
+
+    #[test]
+    fn text_style_stack_caches_shared_rc_and_clears_on_shrink() {
+        use super::{TextStyleRefinement, TextStyleStack, px};
+        use std::rc::Rc;
+
+        let mut stack = TextStyleStack::new();
+        let default_a = stack.current_rc();
+        let default_b = stack.current_rc();
+        assert!(Rc::ptr_eq(&default_a, &default_b));
+
+        let red = TextStyleRefinement {
+            color: Some(crate::red()),
+            font_size: Some(px(13.).into()),
+            ..Default::default()
+        };
+        let blue = TextStyleRefinement {
+            color: Some(crate::blue()),
+            font_size: Some(px(13.).into()),
+            ..Default::default()
+        };
+
+        stack.push(red.clone());
+        let first_red = stack.current_rc();
+        assert_eq!(first_red.color, crate::red());
+        assert_eq!(first_red.font_size, px(13.).into());
+        stack.pop_discard();
+
+        stack.push(blue.clone());
+        let first_blue = stack.current_rc();
+        assert_eq!(first_blue.color, crate::blue());
+        stack.pop_discard();
+
+        // Sibling reuse returns the exact same Rc<TextStyle> allocation.
+        stack.push(red);
+        let second_red = stack.current_rc();
+        assert!(Rc::ptr_eq(&first_red, &second_red));
+        stack.pop_discard();
+
+        // Frame-boundary `clear()` preserves the hot recent cache for cross-frame reuse.
+        stack.clear();
+        stack.push(blue);
+        let second_blue = stack.current_rc();
+        assert!(Rc::ptr_eq(&first_blue, &second_blue));
+        stack.pop_discard();
+
+        // Idle `clear_and_shrink()` drops all cached Rc entries.
+        stack.clear_and_shrink();
+        let resolved = stack.resolved.borrow();
+        assert!(resolved.styles.is_empty());
+        assert!(resolved.recent.iter().all(Option::is_none));
     }
 }

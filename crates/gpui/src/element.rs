@@ -37,7 +37,7 @@ use crate::{
     A11ySubtreeBuilder, App, AvailableSpace, Bounds, Context, Div, DivFrameState, ElementId,
     FocusHandle, InspectorElementId, LayoutId, Pixels, Point, SharedString, Size, Stateful, Style,
     StyledText, Svg, Window, arena::ArenaBox, key_dispatch::DispatchNodeId, util::FluentBuilder,
-    window::with_element_arena,
+    window::try_with_active_element_arena,
 };
 use gpui_util::collections::FxHasher;
 use std::{
@@ -388,6 +388,8 @@ trait ElementObject {
 
     fn is_pure_visual(&self) -> bool;
 
+    fn is_pure_inline_visual(&self) -> bool;
+
     fn layout_as_root(
         &mut self,
         available_space: Size<AvailableSpace>,
@@ -425,6 +427,10 @@ enum DrawPhase {
     Prepaint {
         node_id: DispatchNodeId,
         bounds: Bounds<Pixels>,
+    },
+    PrepaintSkipped {
+        layout_id: LayoutId,
+        element_offset: Point<Pixels>,
     },
     Painted,
 }
@@ -490,6 +496,26 @@ impl<E: Element> Drawable<E> {
         }
     }
 
+    /// Whether this element and all of its descendants are pure inline visual elements:
+    /// they never read `window.text_style()` / `window.text_align()` during `prepaint` or
+    /// `paint`, have no element/inspector IDs, hooks, hitboxes, or callbacks, and expose
+    /// no prepaint state to external callers (notably excluding [`StyledText`]).
+    #[inline]
+    fn is_pure_inline_visual(&self) -> bool {
+        if self.global_id.is_some() || self.inspector_id.is_some() {
+            return false;
+        }
+        let element: &dyn Any = &self.element;
+        if element.is::<Div>() {
+            self.request_layout
+                .as_ref()
+                .and_then(|state| (state as &dyn Any).downcast_ref::<DivFrameState>())
+                .is_some_and(DivFrameState::is_pure_inline_visual)
+        } else {
+            element.is::<SharedString>() || element.is::<&'static str>() || element.is::<Empty>()
+        }
+    }
+
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
         match self.phase {
             DrawPhase::Start => {
@@ -534,6 +560,7 @@ impl<E: Element> Drawable<E> {
             DrawPhase::RequestLayout { .. }
             | DrawPhase::LayoutComputed { .. }
             | DrawPhase::Prepaint { .. }
+            | DrawPhase::PrepaintSkipped { .. }
             | DrawPhase::Painted => panic!("must call request_layout only once"),
         }
     }
@@ -542,10 +569,30 @@ impl<E: Element> Drawable<E> {
         let layout_id = match self.phase {
             DrawPhase::RequestLayout { layout_id }
             | DrawPhase::LayoutComputed { layout_id, .. } => layout_id,
-            DrawPhase::Start | DrawPhase::Prepaint { .. } | DrawPhase::Painted => {
+            DrawPhase::Start
+            | DrawPhase::Prepaint { .. }
+            | DrawPhase::PrepaintSkipped { .. }
+            | DrawPhase::Painted => {
                 panic!("must call request_layout before prepaint")
             }
         };
+
+        // When prepainting directly into the root frame under an empty content clip, a
+        // pure-inline-visual subtree cannot register hitboxes/focus/listeners, needs no
+        // dispatch node, and has no externally observable prepaint state. If an ancestor
+        // widens the clip during `paint`, `paint_inner` runs this prepaint lazily.
+        if self.is_pure_inline_visual() && window.can_skip_pure_inline_prepaint(cx) {
+            self.phase = DrawPhase::PrepaintSkipped {
+                layout_id,
+                element_offset: window.element_offset(),
+            };
+            return;
+        }
+
+        self.prepaint_inner(layout_id, window, cx);
+    }
+
+    fn prepaint_inner(&mut self, layout_id: LayoutId, window: &mut Window, cx: &mut App) {
         // Reset phase before calling into the element so a panic leaves the drawable unusable.
         self.phase = DrawPhase::Start;
 
@@ -632,21 +679,61 @@ impl<E: Element> Drawable<E> {
         self.phase = DrawPhase::Prepaint { node_id, bounds };
     }
 
-    fn paint_inner(&mut self, window: &mut Window, cx: &mut App) {
+    fn finish_skipped_prepaint(
+        &mut self,
+        layout_id: LayoutId,
+        element_offset: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (DispatchNodeId, Bounds<Pixels>) {
+        let prev_phase = window
+            .invalidator
+            .swap_phase(crate::window::DrawPhase::Prepaint);
+        window.with_absolute_element_offset(element_offset, |window| {
+            self.prepaint_inner(layout_id, window, cx);
+        });
+        window.invalidator.set_phase(prev_phase);
         let DrawPhase::Prepaint { node_id, bounds } = self.phase else {
-            panic!("must call prepaint before paint")
+            unreachable!("pure-inline-visual lazy prepaint must produce Prepaint phase");
         };
-        self.phase = DrawPhase::Painted;
+        (node_id, bounds)
+    }
 
-        // When painting directly into the root scene under an empty content clip, a
-        // pure-visual subtree cannot emit any visible primitive or run any callback.
-        if self.is_pure_visual()
-            && window.rendered_frame.records.is_at_root()
-            && !window.rendered_frame.scene.composite_recording()
-            && window.content_mask().bounds.is_empty()
-        {
-            return;
-        }
+    fn paint_inner(&mut self, window: &mut Window, cx: &mut App) {
+        let (node_id, bounds) = match self.phase {
+            DrawPhase::Prepaint { node_id, bounds } => {
+                self.phase = DrawPhase::Painted;
+                // When painting directly into the root scene under an empty content clip, a
+                // pure-visual subtree cannot emit any visible primitive or run any callback.
+                if self.is_pure_visual()
+                    && window.rendered_frame.records.is_at_root()
+                    && !window.rendered_frame.scene.composite_recording()
+                    && window.content_mask().bounds.is_empty()
+                {
+                    return;
+                }
+                (node_id, bounds)
+            }
+            DrawPhase::PrepaintSkipped {
+                layout_id,
+                element_offset,
+            } => {
+                if window.rendered_frame.records.is_at_root()
+                    && !window.rendered_frame.scene.composite_recording()
+                    && window.content_mask().bounds.is_empty()
+                {
+                    self.phase = DrawPhase::Painted;
+                    return;
+                }
+                let result = self.finish_skipped_prepaint(layout_id, element_offset, window, cx);
+                self.phase = DrawPhase::Painted;
+                result
+            }
+            DrawPhase::Start
+            | DrawPhase::RequestLayout { .. }
+            | DrawPhase::LayoutComputed { .. }
+            | DrawPhase::Painted => panic!("must call prepaint before paint"),
+        };
 
         let global_id = self.global_id.as_ref();
         let inspector_id = self.inspector_id.as_ref();
@@ -683,6 +770,13 @@ impl<E: Element> Drawable<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> (E::RequestLayoutState, E::PrepaintState) {
+        if let DrawPhase::PrepaintSkipped {
+            layout_id,
+            element_offset,
+        } = self.phase
+        {
+            self.finish_skipped_prepaint(layout_id, element_offset, window, cx);
+        }
         self.paint_inner(window, cx);
         self.global_id = None;
         self.inspector_id = None;
@@ -734,7 +828,10 @@ impl<E: Element> Drawable<E> {
                 }
                 layout_id
             }
-            DrawPhase::Start | DrawPhase::Prepaint { .. } | DrawPhase::Painted => {
+            DrawPhase::Start
+            | DrawPhase::Prepaint { .. }
+            | DrawPhase::PrepaintSkipped { .. }
+            | DrawPhase::Painted => {
                 panic!("cannot measure after painting")
             }
         };
@@ -773,6 +870,11 @@ where
     }
 
     #[inline]
+    fn is_pure_inline_visual(&self) -> bool {
+        Drawable::is_pure_inline_visual(self)
+    }
+
+    #[inline]
     fn layout_as_root(
         &mut self,
         available_space: Size<AvailableSpace>,
@@ -794,16 +896,16 @@ impl<T: 'static> ElementBox<T> {
     /// The initializer runs with the arena borrowed, so it must not build other elements.
     #[inline]
     pub(crate) fn new_with(init: impl FnOnce() -> T) -> Self {
-        if !crate::window::draw_in_progress() {
-            return Self::Heap(Box::new(init()));
-        }
-        with_element_arena(|arena| {
+        match try_with_active_element_arena(init, |arena, init| {
             if arena.fits_in_chunk::<T>() {
-                Self::Arena(arena.alloc(init))
+                Ok(Self::Arena(arena.alloc(init)))
             } else {
-                Self::Heap(Box::new(init()))
+                Err(init)
             }
-        })
+        }) {
+            Ok(Ok(boxed)) => boxed,
+            Ok(Err(init)) | Err(init) => Self::Heap(Box::new(init())),
+        }
     }
 }
 
@@ -891,6 +993,11 @@ impl AnyElement {
     #[inline]
     pub(crate) fn is_pure_visual(&self) -> bool {
         self.0.is_pure_visual()
+    }
+
+    #[inline]
+    pub(crate) fn is_pure_inline_visual(&self) -> bool {
+        self.0.is_pure_inline_visual()
     }
 
     /// Performs layout for this element within the given available space and returns the

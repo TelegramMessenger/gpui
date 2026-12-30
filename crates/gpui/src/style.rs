@@ -368,7 +368,7 @@ pub enum TextOverflow {
 }
 
 /// The properties that can be used to style text in GPUI
-#[derive(Refineable, Clone, Debug, PartialEq)]
+#[derive(Refineable, Clone, Debug)]
 #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TextStyle {
     /// The color of the text
@@ -417,6 +417,29 @@ pub struct TextStyle {
     pub line_clamp: Option<usize>,
 }
 
+impl PartialEq for TextStyle {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.color == other.color
+            && self.font_size == other.font_size
+            && self.line_height == other.line_height
+            && self.font_weight == other.font_weight
+            && self.font_style == other.font_style
+            && self.white_space == other.white_space
+            && self.text_align == other.text_align
+            && self.line_clamp == other.line_clamp
+            && self.background_color == other.background_color
+            && self.underline == other.underline
+            && self.strikethrough == other.strikethrough
+            && ((self.font_family.as_ptr() == other.font_family.as_ptr()
+                && self.font_family.len() == other.font_family.len())
+                || self.font_family == other.font_family)
+            && self.font_features == other.font_features
+            && self.font_fallbacks == other.font_fallbacks
+            && self.text_overflow == other.text_overflow
+    }
+}
+
 impl Default for TextStyle {
     fn default() -> Self {
         TextStyle {
@@ -441,6 +464,69 @@ impl Default for TextStyle {
 }
 
 impl TextStyle {
+    /// Returns whether `self` already equals `base` refined by `refinement`.
+    #[inline]
+    pub(crate) fn matches_refined(&self, base: &Self, refinement: &TextStyleRefinement) -> bool {
+        if self.color != refinement.color.unwrap_or(base.color) {
+            return false;
+        }
+        if self.font_size != refinement.font_size.unwrap_or(base.font_size) {
+            return false;
+        }
+        if self.font_weight != refinement.font_weight.unwrap_or(base.font_weight) {
+            return false;
+        }
+        if self.line_height != refinement.line_height.unwrap_or(base.line_height) {
+            return false;
+        }
+        if self.text_align != refinement.text_align.unwrap_or(base.text_align) {
+            return false;
+        }
+        if self.white_space != refinement.white_space.unwrap_or(base.white_space) {
+            return false;
+        }
+        if self.font_style != refinement.font_style.unwrap_or(base.font_style) {
+            return false;
+        }
+        if self.background_color != refinement.background_color.or(base.background_color) {
+            return false;
+        }
+        if self.underline != refinement.underline.or(base.underline) {
+            return false;
+        }
+        if self.strikethrough != refinement.strikethrough.or(base.strikethrough) {
+            return false;
+        }
+        if self.line_clamp != refinement.line_clamp.or(base.line_clamp) {
+            return false;
+        }
+        let family = refinement.font_family.as_ref().unwrap_or(&base.font_family);
+        if (self.font_family.as_ptr() != family.as_ptr() || self.font_family.len() != family.len())
+            && self.font_family != *family
+        {
+            return false;
+        }
+        let features = refinement
+            .font_features
+            .as_ref()
+            .unwrap_or(&base.font_features);
+        if self.font_features != *features {
+            return false;
+        }
+        let fallbacks = refinement
+            .font_fallbacks
+            .as_ref()
+            .or(base.font_fallbacks.as_ref());
+        if self.font_fallbacks.as_ref() != fallbacks {
+            return false;
+        }
+        let overflow = refinement
+            .text_overflow
+            .as_ref()
+            .or(base.text_overflow.as_ref());
+        self.text_overflow.as_ref() == overflow
+    }
+
     /// Overwrites `self` with `base` refined by `refinement`, without cloning or dropping
     /// reference-counted fields that already match.
     #[inline]
@@ -647,8 +733,15 @@ impl HighlightStyle {
 }
 
 impl PartialEq for HighlightStyle {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.key() == other.key()
+        self.color == other.color
+            && self.font_weight == other.font_weight
+            && self.font_style == other.font_style
+            && self.background_color == other.background_color
+            && self.underline == other.underline
+            && self.strikethrough == other.strikethrough
+            && self.fade_out.map(canonical_float_bits) == other.fade_out.map(canonical_float_bits)
     }
 }
 
@@ -2051,6 +2144,33 @@ mod tests {
             let expected = base.clone().refined(refinement.clone());
             reused.assign_refined_from(&base, &refinement);
             assert_eq!(reused, expected, "case {case}");
+            assert!(
+                reused.matches_refined(&base, &refinement),
+                "matches_refined true case {case}"
+            );
+            // Perturb individual fields and confirm matches_refined detects mismatches.
+            let mut perturbed = reused.clone();
+            perturbed.color = if perturbed.color == crate::red() {
+                crate::blue()
+            } else {
+                crate::red()
+            };
+            assert!(!perturbed.matches_refined(&base, &refinement));
+            let mut perturbed = reused.clone();
+            perturbed.font_size = px(99.).into();
+            assert!(!perturbed.matches_refined(&base, &refinement));
+            let mut perturbed = reused.clone();
+            perturbed.text_align = match perturbed.text_align {
+                TextAlign::Left => TextAlign::Right,
+                _ => TextAlign::Left,
+            };
+            assert!(!perturbed.matches_refined(&base, &refinement));
+            let mut perturbed = reused.clone();
+            perturbed.font_family = "UnmatchedFamily".into();
+            assert!(!perturbed.matches_refined(&base, &refinement));
+            let mut perturbed = reused.clone();
+            perturbed.line_clamp = Some(perturbed.line_clamp.unwrap_or(0) + 1);
+            assert!(!perturbed.matches_refined(&base, &refinement));
         }
 
         // Clearing optional fields from a populated reused slot must not retain stale values.
