@@ -130,22 +130,36 @@ impl Default for ShapedWordCacheState {
 struct WordGeneration {
     fonts: FxHashMap<(FontId, u32), FontWordCache>,
     rtl_fonts: FxHashMap<(FontId, u32), FontWordCache>,
+    /// Separate space-kerning buckets for bidi words adjacent to an opposite-direction space:
+    /// indexed by `((cross_mask << 1) | u8::from(is_rtl)) - 2` for `cross_mask` in `1..=3`.
+    cross_fonts: [FxHashMap<(FontId, u32), FontWordCache>; 6],
     text_len: usize,
 }
 
 impl WordGeneration {
     #[inline]
-    fn table(&self, is_rtl: bool) -> &FxHashMap<(FontId, u32), FontWordCache> {
-        if is_rtl { &self.rtl_fonts } else { &self.fonts }
+    fn table(&self, bucket: u8) -> &FxHashMap<(FontId, u32), FontWordCache> {
+        match bucket {
+            0 => &self.fonts,
+            1 => &self.rtl_fonts,
+            other => &self.cross_fonts[usize::from(other - 2)],
+        }
     }
 
     #[inline]
-    fn table_mut(&mut self, is_rtl: bool) -> &mut FxHashMap<(FontId, u32), FontWordCache> {
-        if is_rtl {
-            &mut self.rtl_fonts
-        } else {
-            &mut self.fonts
+    fn table_mut(&mut self, bucket: u8) -> &mut FxHashMap<(FontId, u32), FontWordCache> {
+        match bucket {
+            0 => &mut self.fonts,
+            1 => &mut self.rtl_fonts,
+            other => &mut self.cross_fonts[usize::from(other - 2)],
         }
+    }
+
+    #[inline]
+    fn font_table_count(&self) -> usize {
+        self.fonts.len()
+            + self.rtl_fonts.len()
+            + self.cross_fonts.iter().map(FxHashMap::len).sum::<usize>()
     }
 }
 
@@ -456,54 +470,7 @@ pub(crate) fn is_plain_ltr_char(character: char) -> bool {
     )
 }
 
-/// Returns whether `text` is plain left-to-right text without combining marks, RTL, Indic, Thai,
-/// or ZWNJ.
-#[cfg(test)]
-#[inline]
-fn is_plain_ltr_text(text: &str, text_is_ascii: bool) -> bool {
-    if text_is_ascii {
-        return text.bytes().all(|byte| (b' '..=b'~').contains(&byte));
-    }
-    let mut alpha_script = WordCharClass::Common;
-    // 0 = start or immediately after space, 1 = normal character, 2 = immediately after ZWJ.
-    let mut prev_state = 0u8;
-    for character in text.chars() {
-        if character == ' ' {
-            if prev_state == 2 {
-                return false;
-            }
-            prev_state = 0;
-            continue;
-        }
-        let Some(class) = word_char_class(character) else {
-            return false;
-        };
-        let code = class as u8;
-        if code <= WordCharClass::EmojiBase as u8 {
-            prev_state = 1;
-        } else if code <= WordCharClass::Cyrillic as u8 {
-            prev_state = 1;
-            if alpha_script != class {
-                if alpha_script != WordCharClass::Common {
-                    return false;
-                }
-                alpha_script = class;
-            }
-        } else if class == WordCharClass::EmojiModifier {
-            if prev_state != 1 {
-                return false;
-            }
-        } else {
-            if prev_state != 1 {
-                return false;
-            }
-            prev_state = 2;
-        }
-    }
-    prev_state != 2
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CacheableLineKind {
     Ltr,
     Bidi,
@@ -717,6 +684,17 @@ struct VisualWord {
     is_split: bool,
     has_left_space: bool,
     has_right_space: bool,
+    /// Bit 0: adjacent left space has opposite bidi direction; bit 1: adjacent right space has
+    /// opposite bidi direction. Keeps space kerning across direction changes isolated from
+    /// same-direction space kerning.
+    cross_mask: u8,
+}
+
+impl VisualWord {
+    #[inline]
+    fn cache_bucket(self) -> u8 {
+        (self.cross_mask << 1) | u8::from(self.is_rtl)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1031,6 +1009,7 @@ fn build_bidi_visual_plan(text: &str) -> Option<BidiVisualPlan> {
                 is_split,
                 has_left_space: false,
                 has_right_space: false,
+                cross_mask: 0,
             });
             tokens.push(VisualToken::Word(word_ix));
         }
@@ -1038,10 +1017,18 @@ fn build_bidi_visual_plan(text: &str) -> Option<BidiVisualPlan> {
 
     for i in 0..tokens.len() {
         if let VisualToken::Word(word_ix) = tokens[i] {
-            words[word_ix].has_left_space =
-                i > 0 && matches!(tokens[i - 1], VisualToken::Space { .. });
-            words[word_ix].has_right_space =
-                i + 1 < tokens.len() && matches!(tokens[i + 1], VisualToken::Space { .. });
+            let word_rtl = words[word_ix].is_rtl;
+            let (has_left, left_cross) = match i.checked_sub(1).map(|prev| tokens[prev]) {
+                Some(VisualToken::Space { is_rtl, .. }) => (true, is_rtl != word_rtl),
+                _ => (false, false),
+            };
+            let (has_right, right_cross) = match tokens.get(i + 1).copied() {
+                Some(VisualToken::Space { is_rtl, .. }) => (true, is_rtl != word_rtl),
+                _ => (false, false),
+            };
+            words[word_ix].has_left_space = has_left;
+            words[word_ix].has_right_space = has_right;
+            words[word_ix].cross_mask = u8::from(left_cross) | (u8::from(right_cross) << 1);
         }
     }
 
@@ -1053,10 +1040,10 @@ fn build_bidi_visual_plan(text: &str) -> Option<BidiVisualPlan> {
 }
 
 #[inline]
-fn word_fingerprint(font_key: (FontId, u32), is_rtl: bool, word: &str) -> (usize, u64) {
+fn word_fingerprint(font_key: (FontId, u32), bucket: u8, word: &str) -> (usize, u64) {
     let mut hasher = FxHasher::default();
     font_key.hash(&mut hasher);
-    is_rtl.hash(&mut hasher);
+    bucket.hash(&mut hasher);
     word.hash(&mut hasher);
     let hash = hasher.finish();
     ((hash as usize) & (SEEN_FILTER_SLOTS - 1), hash | 1)
@@ -1065,18 +1052,18 @@ fn word_fingerprint(font_key: (FontId, u32), is_rtl: bool, word: &str) -> (usize
 impl ShapedWordCacheState {
     fn maybe_rotate(&mut self) {
         if self.current.text_len >= MAX_SHAPED_WORD_TEXT
-            || self.current.fonts.len() + self.current.rtl_fonts.len() >= MAX_CACHED_FONT_SIZES
+            || self.current.font_table_count() >= MAX_CACHED_FONT_SIZES
         {
             self.previous = std::mem::take(&mut self.current);
         }
     }
 
     fn record_seen(&mut self, font_key: (FontId, u32), word: &str) -> bool {
-        self.record_seen_dir(font_key, false, word)
+        self.record_seen_bucket(font_key, 0, word)
     }
 
-    fn record_seen_dir(&mut self, font_key: (FontId, u32), is_rtl: bool, word: &str) -> bool {
-        let (slot, tag) = word_fingerprint(font_key, is_rtl, word);
+    fn record_seen_bucket(&mut self, font_key: (FontId, u32), bucket: u8, word: &str) -> bool {
+        let (slot, tag) = word_fingerprint(font_key, bucket, word);
         let pair = slot & !1;
         if self.seen[pair] == tag || self.seen[pair + 1] == tag {
             true
@@ -1088,29 +1075,29 @@ impl ShapedWordCacheState {
     }
 
     fn contains_word(&self, font_key: (FontId, u32), word_text: &str) -> bool {
-        self.contains_word_dir(font_key, false, word_text)
+        self.contains_word_bucket(font_key, 0, word_text)
     }
 
-    fn contains_word_dir(&self, font_key: (FontId, u32), is_rtl: bool, word_text: &str) -> bool {
+    fn contains_word_bucket(&self, font_key: (FontId, u32), bucket: u8, word_text: &str) -> bool {
         self.current
-            .table(is_rtl)
+            .table(bucket)
             .get(&font_key)
             .is_some_and(|f| f.words.contains_key(word_text))
             || self
                 .previous
-                .table(is_rtl)
+                .table(bucket)
                 .get(&font_key)
                 .is_some_and(|f| f.words.contains_key(word_text))
     }
 
     fn insert_word(&mut self, font_key: (FontId, u32), word_text: &str, word: Option<ShapedWord>) {
-        self.insert_word_dir(font_key, false, word_text, word);
+        self.insert_word_bucket(font_key, 0, word_text, word);
     }
 
-    fn insert_word_dir(
+    fn insert_word_bucket(
         &mut self,
         font_key: (FontId, u32),
-        is_rtl: bool,
+        bucket: u8,
         word_text: &str,
         word: Option<ShapedWord>,
     ) {
@@ -1118,7 +1105,7 @@ impl ShapedWordCacheState {
             return;
         }
         self.maybe_rotate();
-        let font_cache = self.current.table_mut(is_rtl).entry(font_key).or_default();
+        let font_cache = self.current.table_mut(bucket).entry(font_key).or_default();
         if let Some(existing_slot) = font_cache.words.get_mut(word_text) {
             match (existing_slot.as_mut(), word) {
                 (Some(existing), Some(new_word)) => {
@@ -1136,7 +1123,7 @@ impl ShapedWordCacheState {
         // Check if `previous` already had an entry for this word so we preserve boundary metrics.
         let merged = if let Some(prev_slot) = self
             .previous
-            .table_mut(is_rtl)
+            .table_mut(bucket)
             .get_mut(&font_key)
             .and_then(|font_cache| font_cache.words.remove(word_text))
         {
@@ -1150,7 +1137,7 @@ impl ShapedWordCacheState {
         };
         let len = word_text.len();
         self.current
-            .table_mut(is_rtl)
+            .table_mut(bucket)
             .entry(font_key)
             .or_default()
             .words
@@ -1160,25 +1147,20 @@ impl ShapedWordCacheState {
 
     fn promote_from_previous(&mut self, words: &[((FontId, u32), &str)]) {
         for &(font_key, word_text) in words {
-            self.promote_one_from_previous(font_key, false, word_text);
+            self.promote_one_from_previous(font_key, 0, word_text);
         }
     }
 
-    fn promote_from_previous_dir(&mut self, words: &[((FontId, u32), bool, &str)]) {
-        for &(font_key, is_rtl, word_text) in words {
-            self.promote_one_from_previous(font_key, is_rtl, word_text);
+    fn promote_from_previous_bucket(&mut self, words: &[((FontId, u32), u8, &str)]) {
+        for &(font_key, bucket, word_text) in words {
+            self.promote_one_from_previous(font_key, bucket, word_text);
         }
     }
 
-    fn promote_one_from_previous(
-        &mut self,
-        font_key: (FontId, u32),
-        is_rtl: bool,
-        word_text: &str,
-    ) {
+    fn promote_one_from_previous(&mut self, font_key: (FontId, u32), bucket: u8, word_text: &str) {
         if self
             .current
-            .table(is_rtl)
+            .table(bucket)
             .get(&font_key)
             .is_some_and(|cache| cache.words.contains_key(word_text))
         {
@@ -1186,7 +1168,7 @@ impl ShapedWordCacheState {
         }
         let Some((key, entry)) = self
             .previous
-            .table_mut(is_rtl)
+            .table_mut(bucket)
             .get_mut(&font_key)
             .and_then(|cache| cache.words.remove_entry(word_text))
         else {
@@ -1197,7 +1179,7 @@ impl ShapedWordCacheState {
         self.maybe_rotate();
         let replaced = self
             .current
-            .table_mut(is_rtl)
+            .table_mut(bucket)
             .entry(font_key)
             .or_default()
             .words
@@ -1992,8 +1974,9 @@ impl ShapedWordCache {
         let cached_space;
         let mut hit_count = 0usize;
         let mut missing_bytes = 0usize;
+        let mut has_missing_cross = false;
         let mut missing_indices = SmallVec::<[usize; 16]>::new();
-        let mut to_promote = SmallVec::<[((FontId, u32), bool, &str); 16]>::new();
+        let mut to_promote = SmallVec::<[((FontId, u32), u8, &str); 16]>::new();
 
         {
             let cache = self.0.read();
@@ -2002,46 +1985,47 @@ impl ShapedWordCache {
                 return WordLayoutOutcome::Skipped;
             }
             if !has_split && let Some(SpaceMetricsEntry::Supported(stored_space)) = cached_space {
-                let cur_ltr_primary = cache.current.fonts.get(&ctx.space_key).map(|f| &f.words);
-                let prev_ltr_primary = cache.previous.fonts.get(&ctx.space_key).map(|f| &f.words);
-                let cur_rtl_primary = cache
-                    .current
-                    .rtl_fonts
-                    .get(&ctx.space_key)
-                    .map(|f| &f.words);
-                let prev_rtl_primary = cache
-                    .previous
-                    .rtl_fonts
-                    .get(&ctx.space_key)
-                    .map(|f| &f.words);
-                let (cur_ltr_exact, prev_ltr_exact, cur_rtl_exact, prev_rtl_exact) =
-                    if ctx.use_linear {
-                        (
-                            cache.current.fonts.get(&ctx.exact_key).map(|f| &f.words),
-                            cache.previous.fonts.get(&ctx.exact_key).map(|f| &f.words),
+                let cur_p: [Option<&FxHashMap<Box<str>, Option<ShapedWord>>>; 8] =
+                    std::array::from_fn(|b| {
+                        cache
+                            .current
+                            .table(b as u8)
+                            .get(&ctx.space_key)
+                            .map(|f| &f.words)
+                    });
+                let prev_p: [Option<&FxHashMap<Box<str>, Option<ShapedWord>>>; 8] =
+                    std::array::from_fn(|b| {
+                        cache
+                            .previous
+                            .table(b as u8)
+                            .get(&ctx.space_key)
+                            .map(|f| &f.words)
+                    });
+                let (cur_e, prev_e) = if ctx.use_linear {
+                    (
+                        std::array::from_fn(|b| {
                             cache
                                 .current
-                                .rtl_fonts
+                                .table(b as u8)
                                 .get(&ctx.exact_key)
-                                .map(|f| &f.words),
+                                .map(|f| &f.words)
+                        }),
+                        std::array::from_fn(|b| {
                             cache
                                 .previous
-                                .rtl_fonts
+                                .table(b as u8)
                                 .get(&ctx.exact_key)
-                                .map(|f| &f.words),
-                        )
-                    } else {
-                        (None, None, None, None)
-                    };
+                                .map(|f| &f.words)
+                        }),
+                    )
+                } else {
+                    ([None; 8], [None; 8])
+                };
 
-                if cur_ltr_primary.is_some()
-                    || prev_ltr_primary.is_some()
-                    || cur_rtl_primary.is_some()
-                    || prev_rtl_primary.is_some()
-                    || cur_ltr_exact.is_some()
-                    || prev_ltr_exact.is_some()
-                    || cur_rtl_exact.is_some()
-                    || prev_rtl_exact.is_some()
+                if cur_p.iter().any(Option::is_some)
+                    || prev_p.iter().any(Option::is_some)
+                    || cur_e.iter().any(Option::is_some)
+                    || prev_e.iter().any(Option::is_some)
                 {
                     let mut resolved = SmallVec::<[&ShapedWord; 32]>::new();
                     let mut all_hit = true;
@@ -2052,29 +2036,16 @@ impl ShapedWordCache {
                     for (word_ix, span) in plan.words.iter().enumerate() {
                         let word_str = &ctx.text[span.start..span.end];
                         total_word_bytes += word_str.len();
-                        let (cur_p, prev_p, cur_e, prev_e) = if span.is_rtl {
-                            (
-                                cur_rtl_primary,
-                                prev_rtl_primary,
-                                cur_rtl_exact,
-                                prev_rtl_exact,
-                            )
-                        } else {
-                            (
-                                cur_ltr_primary,
-                                prev_ltr_primary,
-                                cur_ltr_exact,
-                                prev_ltr_exact,
-                            )
-                        };
-                        let entry = if let Some(entry) = cur_p.and_then(|m| m.get(word_str)) {
+                        let bucket = span.cache_bucket();
+                        let b = usize::from(bucket);
+                        let entry = if let Some(entry) = cur_p[b].and_then(|m| m.get(word_str)) {
                             Some((entry, false, ctx.space_key))
-                        } else if let Some(entry) = prev_p.and_then(|m| m.get(word_str)) {
+                        } else if let Some(entry) = prev_p[b].and_then(|m| m.get(word_str)) {
                             Some((entry, true, ctx.space_key))
                         } else if ctx.use_linear {
-                            if let Some(entry) = cur_e.and_then(|m| m.get(word_str)) {
+                            if let Some(entry) = cur_e[b].and_then(|m| m.get(word_str)) {
                                 Some((entry, false, ctx.exact_key))
-                            } else if let Some(entry) = prev_e.and_then(|m| m.get(word_str)) {
+                            } else if let Some(entry) = prev_e[b].and_then(|m| m.get(word_str)) {
                                 Some((entry, true, ctx.exact_key))
                             } else {
                                 None
@@ -2096,7 +2067,7 @@ impl ShapedWordCache {
                             {
                                 hit_count += 1;
                                 if from_prev {
-                                    to_promote.push((hit_key, span.is_rtl, word_str));
+                                    to_promote.push((hit_key, bucket, word_str));
                                 }
                                 if all_hit {
                                     total_word_glyphs += shaped.glyphs.len();
@@ -2107,6 +2078,7 @@ impl ShapedWordCache {
                             _ => {
                                 all_hit = false;
                                 missing_bytes += word_str.len();
+                                has_missing_cross |= span.cross_mask != 0;
                                 missing_indices.push(word_ix);
                             }
                         }
@@ -2138,7 +2110,7 @@ impl ShapedWordCache {
                         if !to_promote.is_empty()
                             && let Some(mut cache) = self.0.try_write()
                         {
-                            cache.promote_from_previous_dir(&to_promote);
+                            cache.promote_from_previous_bucket(&to_promote);
                         }
                         return WordLayoutOutcome::LaidOut(layout);
                     }
@@ -2151,10 +2123,12 @@ impl ShapedWordCache {
         });
 
         // Phase 2: Partial hit — shape only deduplicated missing directional words.
-        // Lines containing any bidi-split token fall through to Phase 3 so Core Text shapes the
-        // full line in both LTR and RTL paragraph directions.
+        // Lines containing any bidi-split token or any missing word adjacent to an
+        // opposite-direction space fall through to Phase 3 so Core Text shapes the full line
+        // with exact cross-direction space kerning in both LTR and RTL paragraph directions.
         let cached_bytes = ctx.text.len().saturating_sub(missing_bytes);
         if !has_split
+            && !has_missing_cross
             && hit_count > 0
             && cached_bytes >= MIN_CACHED_BYTES_FOR_PARTIAL
             && missing_bytes * 2 < ctx.text.len()
@@ -2198,7 +2172,7 @@ impl ShapedWordCache {
 
         for &word_ix in missing_indices {
             let span = plan.words[word_ix];
-            if span.is_split {
+            if span.is_split || span.cross_mask != 0 {
                 return None;
             }
             let word_str = &ctx.text[span.start..span.end];
@@ -2304,6 +2278,7 @@ impl ShapedWordCache {
                         is_split: false,
                         has_left_space: false,
                         has_right_space: false,
+                        cross_mask: 0,
                     },
                 )?;
                 fresh_words[u_ix] = Some(shaped);
@@ -2361,6 +2336,7 @@ impl ShapedWordCache {
                             is_split: false,
                             has_left_space: has_left,
                             has_right_space: has_right,
+                            cross_mask: 0,
                         },
                     ));
                 }
@@ -2392,6 +2368,7 @@ impl ShapedWordCache {
                             is_split: false,
                             has_left_space: has_left,
                             has_right_space: has_right,
+                            cross_mask: 0,
                         },
                     ));
                 }
@@ -2468,7 +2445,7 @@ impl ShapedWordCache {
                     if !(is_rtl && !word_str.chars().any(is_strong_rtl_char))
                         && let Some(mut cache) = self.0.try_write()
                     {
-                        cache.insert_word_dir(ctx.exact_key, is_rtl, word_str, None);
+                        cache.insert_word_bucket(ctx.exact_key, u8::from(is_rtl), word_str, None);
                     }
                     return None;
                 };
@@ -2504,35 +2481,41 @@ impl ShapedWordCache {
 
         let layout = {
             let cache = self.0.read();
-            let cur_ltr_primary = cache.current.fonts.get(&ctx.space_key).map(|f| &f.words);
-            let prev_ltr_primary = cache.previous.fonts.get(&ctx.space_key).map(|f| &f.words);
-            let cur_rtl_primary = cache
-                .current
-                .rtl_fonts
-                .get(&ctx.space_key)
-                .map(|f| &f.words);
-            let prev_rtl_primary = cache
-                .previous
-                .rtl_fonts
-                .get(&ctx.space_key)
-                .map(|f| &f.words);
-            let (cur_ltr_exact, prev_ltr_exact, cur_rtl_exact, prev_rtl_exact) = if ctx.use_linear {
-                (
-                    cache.current.fonts.get(&ctx.exact_key).map(|f| &f.words),
-                    cache.previous.fonts.get(&ctx.exact_key).map(|f| &f.words),
+            let cur_p: [Option<&FxHashMap<Box<str>, Option<ShapedWord>>>; 8] =
+                std::array::from_fn(|b| {
                     cache
                         .current
-                        .rtl_fonts
-                        .get(&ctx.exact_key)
-                        .map(|f| &f.words),
+                        .table(b as u8)
+                        .get(&ctx.space_key)
+                        .map(|f| &f.words)
+                });
+            let prev_p: [Option<&FxHashMap<Box<str>, Option<ShapedWord>>>; 8] =
+                std::array::from_fn(|b| {
                     cache
                         .previous
-                        .rtl_fonts
-                        .get(&ctx.exact_key)
-                        .map(|f| &f.words),
+                        .table(b as u8)
+                        .get(&ctx.space_key)
+                        .map(|f| &f.words)
+                });
+            let (cur_e, prev_e) = if ctx.use_linear {
+                (
+                    std::array::from_fn(|b| {
+                        cache
+                            .current
+                            .table(b as u8)
+                            .get(&ctx.exact_key)
+                            .map(|f| &f.words)
+                    }),
+                    std::array::from_fn(|b| {
+                        cache
+                            .previous
+                            .table(b as u8)
+                            .get(&ctx.exact_key)
+                            .map(|f| &f.words)
+                    }),
                 )
             } else {
-                (None, None, None, None)
+                ([None; 8], [None; 8])
             };
 
             let mut resolved =
@@ -2552,29 +2535,15 @@ impl ShapedWordCache {
                     miss_cursor += 1;
                     (fresh_words[u_ix].as_ref()?, 1.0)
                 } else {
-                    let (cur_p, prev_p, cur_e, prev_e) = if span.is_rtl {
-                        (
-                            cur_rtl_primary,
-                            prev_rtl_primary,
-                            cur_rtl_exact,
-                            prev_rtl_exact,
-                        )
-                    } else {
-                        (
-                            cur_ltr_primary,
-                            prev_ltr_primary,
-                            cur_ltr_exact,
-                            prev_ltr_exact,
-                        )
-                    };
-                    let (cached, scale) = cur_p
+                    let b = usize::from(span.cache_bucket());
+                    let (cached, scale) = cur_p[b]
                         .and_then(|m| m.get(word_str))
-                        .or_else(|| prev_p.and_then(|m| m.get(word_str)))
+                        .or_else(|| prev_p[b].and_then(|m| m.get(word_str)))
                         .map(|entry| (entry, ctx.linear_scale))
                         .or_else(|| {
-                            cur_e
+                            cur_e[b]
                                 .and_then(|m| m.get(word_str))
-                                .or_else(|| prev_e.and_then(|m| m.get(word_str)))
+                                .or_else(|| prev_e[b].and_then(|m| m.get(word_str)))
                                 .map(|entry| (entry, 1.0))
                         })?;
                     let cached = cached.as_ref()?;
@@ -2605,7 +2574,7 @@ impl ShapedWordCache {
 
         if let Some(mut cache) = self.0.try_write() {
             if !to_promote.is_empty() {
-                cache.promote_from_previous_dir(to_promote);
+                cache.promote_from_previous_bucket(to_promote);
             }
             let inv_scale = 1.0 / ctx.linear_scale;
             for ((word_str, is_rtl, _, _, repeated_in_line), shaped) in
@@ -2620,16 +2589,17 @@ impl ShapedWordCache {
                 if is_rtl && !word_str.chars().any(is_strong_rtl_char) {
                     continue;
                 }
+                let bucket = u8::from(is_rtl);
                 let (target_key, shaped) = if ctx.use_linear && shaped.is_primary() {
                     (ctx.space_key, shaped.normalized(inv_scale))
                 } else {
                     (ctx.exact_key, shaped)
                 };
-                if cache.contains_word_dir(target_key, is_rtl, word_str)
+                if cache.contains_word_bucket(target_key, bucket, word_str)
                     || repeated_in_line
-                    || cache.record_seen_dir(target_key, is_rtl, word_str)
+                    || cache.record_seen_bucket(target_key, bucket, word_str)
                 {
-                    cache.insert_word_dir(target_key, is_rtl, word_str, Some(shaped));
+                    cache.insert_word_bucket(target_key, bucket, word_str, Some(shaped));
                 }
             }
         }
@@ -2724,7 +2694,7 @@ impl ShapedWordCache {
             return WordLayoutOutcome::LaidOut(layout);
         };
 
-        let mut to_harvest = SmallVec::<[(usize, (FontId, u32), bool); 16]>::new();
+        let mut to_harvest = SmallVec::<[(usize, (FontId, u32), u8); 16]>::new();
         let cached_support;
         if let Some(mut cache) = self.0.try_write() {
             if cached_space.is_none() {
@@ -2739,6 +2709,7 @@ impl ShapedWordCache {
                     continue;
                 }
                 let (start_ix, end_ix) = word_ranges[word_ix];
+                let bucket = span.cache_bucket();
                 let target_key = if ctx.use_linear {
                     let is_primary = raw[start_ix..end_ix]
                         .iter()
@@ -2751,10 +2722,10 @@ impl ShapedWordCache {
                 } else {
                     ctx.exact_key
                 };
-                if cache.contains_word_dir(target_key, span.is_rtl, word_str)
-                    || cache.record_seen_dir(target_key, span.is_rtl, word_str)
+                if cache.contains_word_bucket(target_key, bucket, word_str)
+                    || cache.record_seen_bucket(target_key, bucket, word_str)
                 {
-                    to_harvest.push((word_ix, target_key, span.is_rtl));
+                    to_harvest.push((word_ix, target_key, bucket));
                 }
             }
             if to_harvest.is_empty() {
@@ -2871,10 +2842,10 @@ impl ShapedWordCache {
         [&cache.current, &cache.previous]
             .into_iter()
             .any(|generation| {
-                [false, true].into_iter().any(|is_rtl| {
+                (0u8..8).any(|bucket| {
                     [linear_key, exact_key].into_iter().any(|key| {
                         generation
-                            .table(is_rtl)
+                            .table(bucket)
                             .get(&key)
                             .and_then(|f| f.words.get(word))
                             .is_some_and(Option::is_some)
@@ -3096,13 +3067,13 @@ struct BidiPartialHit<'a> {
     space: SpaceMetrics,
     plan: &'a BidiVisualPlan,
     missing_indices: &'a [usize],
-    to_promote: &'a [((FontId, u32), bool, &'a str)],
+    to_promote: &'a [((FontId, u32), u8, &'a str)],
 }
 
 struct BidiHarvestBatch<'a> {
     plan: &'a BidiVisualPlan,
     word_ranges: &'a [(usize, usize)],
-    to_harvest: &'a [(usize, (FontId, u32), bool)],
+    to_harvest: &'a [(usize, (FontId, u32), u8)],
     raw: &'a [RawGlyph],
     line_width: f64,
     space: SpaceMetrics,
@@ -3114,12 +3085,12 @@ fn harvest_selected_bidi_words(
     batch: &BidiHarvestBatch<'_>,
 ) {
     let inv_scale = 1.0 / ctx.linear_scale;
-    for &(word_ix, target_key, is_rtl) in batch.to_harvest {
+    for &(word_ix, target_key, bucket) in batch.to_harvest {
         let span = batch.plan.words[word_ix];
         let word_str = &ctx.text[span.start..span.end];
         let already_covered = cache
             .current
-            .table(is_rtl)
+            .table(bucket)
             .get(&target_key)
             .and_then(|f| f.words.get(word_str))
             .is_some_and(|slot| {
@@ -3151,7 +3122,7 @@ fn harvest_selected_bidi_words(
                 w
             }
         });
-        cache.insert_word_dir(target_key, is_rtl, word_str, word);
+        cache.insert_word_bucket(target_key, bucket, word_str, word);
     }
 }
 
@@ -4581,7 +4552,8 @@ fn kern_table_is_word_cacheable(bytes: &[u8]) -> Option<bool> {
 }
 
 /// Checks an OpenType `GSUB` or `GPOS` table across all lookups reachable from the scripts
-/// accepted by [`is_plain_ltr_text`] (`DFLT`, `latn`, `grek`, `cyrl`, `copt`).
+/// accepted by [`classify_cacheable_line`] (`DFLT`, `latn`, `grek`, `cyrl`, `copt`, `deva`,
+/// `dev2`, `thai`, `arab`, `hebr`).
 fn classify_opentype_table(
     bytes: &[u8],
     is_gpos: bool,
@@ -5200,9 +5172,10 @@ fn classify_ot_reverse_chain_subtable(
 #[cfg(test)]
 mod tests {
     use super::{
-        FontWordCacheSupport, MAX_CACHED_FONT_SIZES, MAX_CACHED_WORD_BYTES, MAX_SHAPED_WORD_TEXT,
-        ShapedWord, ShapedWordCacheState, ShapedWordGlyph, context_bit, font_scales_linearly,
-        gpos_is_linearly_scalable, is_plain_ltr_char, is_plain_ltr_text, ot_has_feature_variations,
+        CacheableLineKind, FontWordCacheSupport, MAX_CACHED_FONT_SIZES, MAX_CACHED_WORD_BYTES,
+        MAX_SHAPED_WORD_TEXT, ShapedWord, ShapedWordCacheState, ShapedWordGlyph,
+        classify_cacheable_line, context_bit, font_scales_linearly, gpos_is_linearly_scalable,
+        is_plain_ltr_char, ot_has_feature_variations,
     };
     use crate::AppleTextSystem;
     use crate::text_system::{AppleTextSystemState, MAX_SIZED_FONTS, may_join_another};
@@ -5808,19 +5781,37 @@ mod tests {
 
     #[test]
     fn mixed_script_lines_skip_word_cache_while_single_script_lines_cache() {
-        assert!(is_plain_ltr_text("Hello, World! 12:30 €5", false));
-        assert!(is_plain_ltr_text("Hello, World! 12:30", true));
-        assert!(is_plain_ltr_text("Café naïve — 100€", false));
-        assert!(is_plain_ltr_text("Τα ΑΥ — 12:30 €5", false));
-        assert!(is_plain_ltr_text("Привет мир — 12:30 №5", false));
-        assert!(is_plain_ltr_text("12:30 — 7. €5", false));
+        assert_eq!(
+            classify_cacheable_line("Hello, World! 12:30 €5", false),
+            Some(CacheableLineKind::Ltr)
+        );
+        assert_eq!(
+            classify_cacheable_line("Hello, World! 12:30", true),
+            Some(CacheableLineKind::Ltr)
+        );
+        assert_eq!(
+            classify_cacheable_line("Café naïve — 100€", false),
+            Some(CacheableLineKind::Ltr)
+        );
+        assert_eq!(
+            classify_cacheable_line("Τα ΑΥ — 12:30 €5", false),
+            Some(CacheableLineKind::Ltr)
+        );
+        assert_eq!(
+            classify_cacheable_line("Привет мир — 12:30 №5", false),
+            Some(CacheableLineKind::Ltr)
+        );
+        assert_eq!(
+            classify_cacheable_line("12:30 — 7. €5", false),
+            Some(CacheableLineKind::Ltr)
+        );
 
-        assert!(!is_plain_ltr_text("the Τα", false));
-        assert!(!is_plain_ltr_text("Τα W", false));
-        assert!(!is_plain_ltr_text("the Привет", false));
-        assert!(!is_plain_ltr_text("д. W", false));
-        assert!(!is_plain_ltr_text("Τα д.", false));
-        assert!(!is_plain_ltr_text("Τα \u{03E2}", false));
+        assert_eq!(classify_cacheable_line("the Τα", false), None);
+        assert_eq!(classify_cacheable_line("Τα W", false), None);
+        assert_eq!(classify_cacheable_line("the Привет", false), None);
+        assert_eq!(classify_cacheable_line("д. W", false), None);
+        assert_eq!(classify_cacheable_line("Τα д.", false), None);
+        assert_eq!(classify_cacheable_line("Τα \u{03E2}", false), None);
 
         for &(family, weight) in &[
             ("STIX Two Text", FontWeight::NORMAL),
@@ -6236,7 +6227,7 @@ mod tests {
 
     #[test]
     fn emoji_joiner_and_rtl_boundary_guards_reject_unsafe_text() {
-        // Valid interior emoji sequences, symbols, and CJK.
+        // Valid interior emoji sequences, symbols, CJK, interior marks, Devanagari, and Thai.
         for accepted in [
             "👍🏽",
             "hello 👍🏽 world",
@@ -6247,14 +6238,28 @@ mod tests {
             "0. 今天天气很好，我们一起去公园",
             "0. 今日は天気がいいので、公園",
             "0. 오늘은 날씨가 좋으니 공원에서",
+            "e\u{0301}",
+            "а\u{0483}",
+            "नमस्ते",
+            "สวัสดี",
         ] {
-            assert!(
-                is_plain_ltr_text(accepted, false),
-                "expected {accepted:?} to be accepted"
+            assert_eq!(
+                classify_cacheable_line(accepted, false),
+                Some(CacheableLineKind::Ltr),
+                "expected {accepted:?} to be classified as LTR"
             );
         }
 
-        // Unsafe joiner boundaries, combining marks, RTL, Indic, Thai, and ZWNJ must be rejected.
+        // Valid single-RTL-script lines route to the bidi word cache.
+        for accepted_bidi in ["سلام، امروز", "می\u{200c}خواهی", "שלום"] {
+            assert_eq!(
+                classify_cacheable_line(accepted_bidi, false),
+                Some(CacheableLineKind::Bidi),
+                "expected {accepted_bidi:?} to be classified as Bidi"
+            );
+        }
+
+        // Unsafe joiner, modifier, mark, ZWNJ, Jamo, halfwidth dakuten, and non-ASCII space boundaries.
         for rejected in [
             "\u{200d}👨",
             "👨\u{200d}",
@@ -6268,19 +6273,21 @@ mod tests {
             "\u{1f3fd}",
             "1 \u{20e3}",
             "👨\u{200d}\u{fe0f}",
-            "e\u{0301}",
-            "а\u{0483}",
-            "سلام، امروز",
-            "می\u{200c}خواهی",
-            "שלום",
-            "नमस्ते",
-            "สวัสดี",
+            "\u{0301}e",
+            "a \u{0301}b",
+            "\u{0483}а",
+            "а \u{0483}б",
+            "\u{200c}سلام",
+            "سلام\u{200c}",
+            "می \u{200c}خواهی",
+            "می\u{200c} خواهی",
             "\u{1100}\u{1161}",
             "ｶ\u{ff9e}",
             "a\u{3000}b",
         ] {
-            assert!(
-                !is_plain_ltr_text(rejected, false),
+            assert_eq!(
+                classify_cacheable_line(rejected, false),
+                None,
                 "expected {rejected:?} to be rejected"
             );
         }
@@ -6885,6 +6892,90 @@ mod tests {
             let expected = layout_uncached(&fonts, split_line, size, &runs);
             let actual = fonts.layout_line(split_line, size, &runs);
             assert_layout_matches(&actual, &expected, split_line);
+        }
+    }
+
+    #[test]
+    fn cross_direction_space_kerning_stays_separate_on_partial_and_full_hits() {
+        let size = px(14.0);
+        let s = "שלום לכולם שלום לכולם ";
+        let with_a = format!("{s}A {s}");
+        let with_ab = format!("{s}A B {s}");
+
+        for family in [
+            "Helvetica",
+            ".SystemUIFont",
+            "Times New Roman",
+            "Georgia",
+            "Arial",
+        ] {
+            // Case 1: Cold "A" after warming RTL words (partial-hit candidate -> full hit).
+            let fonts = AppleTextSystem::new();
+            let font_id = fonts.font_id(&font(family)).unwrap();
+            let s_runs = [FontRun {
+                font_id,
+                len: s.len(),
+            }];
+            for _ in 0..2 {
+                let expected = layout_uncached(&fonts, s, size, &s_runs);
+                let actual = fonts.layout_line(s, size, &s_runs);
+                assert_layout_matches(&actual, &expected, &format!("{family} warm rtl"));
+            }
+            for pass in 0..3 {
+                for line in [&with_a, &with_ab] {
+                    let runs = [FontRun {
+                        font_id,
+                        len: line.len(),
+                    }];
+                    let expected = layout_uncached(&fonts, line, size, &runs);
+                    let actual = fonts.layout_line(line, size, &runs);
+                    assert_layout_matches(
+                        &actual,
+                        &expected,
+                        &format!("{family} cold-cross pass={pass} {line:?}"),
+                    );
+                }
+            }
+
+            // Case 2: Warm same-direction "A" in an LTR line first, then reuse in bidi and LTR.
+            let fonts = AppleTextSystem::new();
+            let font_id = fonts.font_id(&font(family)).unwrap();
+            let ltr = "Hello A world Hello A world ";
+            let ltr_runs = [FontRun {
+                font_id,
+                len: ltr.len(),
+            }];
+            for _ in 0..2 {
+                let expected = layout_uncached(&fonts, ltr, size, &ltr_runs);
+                let actual = fonts.layout_line(ltr, size, &ltr_runs);
+                assert_layout_matches(&actual, &expected, &format!("{family} warm ltr"));
+            }
+            for _ in 0..2 {
+                let expected = layout_uncached(&fonts, s, size, &s_runs);
+                let actual = fonts.layout_line(s, size, &s_runs);
+                assert_layout_matches(&actual, &expected, &format!("{family} warm rtl 2"));
+            }
+            for pass in 0..3 {
+                for line in [
+                    with_a.as_str(),
+                    with_ab.as_str(),
+                    ltr,
+                    "Hello שלום world Hello שלום world ",
+                    "Hello A שלום A world ",
+                ] {
+                    let runs = [FontRun {
+                        font_id,
+                        len: line.len(),
+                    }];
+                    let expected = layout_uncached(&fonts, line, size, &runs);
+                    let actual = fonts.layout_line(line, size, &runs);
+                    assert_layout_matches(
+                        &actual,
+                        &expected,
+                        &format!("{family} mixed-reuse pass={pass} {line:?}"),
+                    );
+                }
+            }
         }
     }
 }
