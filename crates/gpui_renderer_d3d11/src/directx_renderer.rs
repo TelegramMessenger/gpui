@@ -17,13 +17,14 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, BackdropEffect, Bounds, CornerCurve, Corners, Damage, DamageRect, DamageRegion,
-    DevicePixels, Edges, EffectBuild, EffectEntryPoints, EffectShader, EffectState, FrameDamage,
-    FrameTarget, GpuSpecs, Hsla, InstanceBufferRetention, InstanceScratch, MAX_DAMAGE_REGIONS,
-    MAX_INSTANCE_BUFFER_SIZE, MonochromeSprite, PaintSurface, PaintedFrame, PartialQuads,
-    PathCurve, PathPaint, PathScratch, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
-    Quad, Rgba, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance,
-    can_use_depth16, for_each_visible_path_tile_run, quad_depth, quad_depth_scale,
+    AtlasTextureId, BackdropEffect, Bounds, BufferRetention, CornerCurve, Corners, Damage,
+    DamageRect, DamageRegion, DevicePixels, Edges, EffectBuild, EffectEntryPoints, EffectShader,
+    EffectState, FrameDamage, FrameTarget, GpuSpecs, Hsla, InstanceBufferRetention,
+    InstanceScratch, MAX_DAMAGE_REGIONS, MAX_IDLE_BUFFER_BYTES, MAX_INSTANCE_BUFFER_SIZE,
+    MonochromeSprite, PaintSurface, PaintedFrame, PartialQuads, PathCurve, PathPaint, PathScratch,
+    PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Rgba, Scene, Shadow, Size,
+    SubpixelSprite, Underline, WindowBackgroundAppearance, can_use_depth16,
+    for_each_visible_path_tile_run, quad_depth, quad_depth_scale,
 };
 use gpui_util::{ResultExt, defer};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -173,6 +174,11 @@ pub struct D3D11Renderer {
     /// What the swap chain last presented, unless the next frame has to be presented anyway.
     presented: Option<(WindowBackgroundAppearance, PaintedFrame)>,
 
+    scene_batches: Vec<PrimitiveBatch>,
+    scene_batches_retention: BufferRetention,
+    effect_runs: Vec<bool>,
+    effect_runs_retention: BufferRetention,
+
     #[cfg(test)]
     last_pass_stats: RenderPassStats,
 
@@ -242,11 +248,21 @@ const _: () = {
     assert!(std::mem::size_of::<BatchParamsSlot>() == BATCH_PARAM_SLOT_CONSTANTS as usize * 16);
 };
 
+#[derive(Clone, Copy)]
+struct BatchParamsLayout<'a> {
+    compacted: bool,
+    quad_count: usize,
+    initial_painted: usize,
+    uploaded_paths: Option<&'a [bool]>,
+    damage_rects: &'a [DamageRect],
+}
+
 #[derive(Default)]
 struct BatchParamsTable {
     buffer: Option<ID3D11Buffer>,
     capacity: usize,
     values: Vec<u32>,
+    uploaded: Vec<u32>,
 }
 
 impl BatchParamsTable {
@@ -268,6 +284,7 @@ impl BatchParamsTable {
             .len()
             .next_power_of_two()
             .clamp(INITIAL_BATCH_PARAM_SLOTS, MAX_BATCH_PARAM_SLOTS);
+        let mut reallocated = false;
         if self.buffer.is_none() || self.capacity < needed {
             let byte_width = (needed * std::mem::size_of::<BatchParamsSlot>()) as u32;
             let desc = D3D11_BUFFER_DESC {
@@ -283,11 +300,16 @@ impl BatchParamsTable {
             unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer)) }?;
             self.buffer = buffer;
             self.capacity = needed;
+            reallocated = true;
+        }
+        if !reallocated && self.values == self.uploaded {
+            return Ok(false);
         }
         let buffer = self
             .buffer
             .as_ref()
             .context("batch params table buffer missing")?;
+        self.uploaded.clear();
         let mut dest = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: `buffer` is a live dynamic constant buffer on `device_context`.
         unsafe {
@@ -309,6 +331,8 @@ impl BatchParamsTable {
                 std::ptr::addr_of_mut!((*slots.add(index)).start_index).write(start_index);
             }
         }
+        drop(_unmap);
+        self.uploaded.clone_from(&self.values);
         Ok(true)
     }
 
@@ -320,10 +344,12 @@ impl BatchParamsTable {
     }
 
     fn release(&mut self) -> bool {
-        let had = self.buffer.is_some() || self.values.capacity() > 0;
+        let had =
+            self.buffer.is_some() || self.values.capacity() > 0 || self.uploaded.capacity() > 0;
         self.buffer = None;
         self.capacity = 0;
         self.values = Vec::new();
+        self.uploaded = Vec::new();
         had
     }
 }
@@ -331,6 +357,7 @@ impl BatchParamsTable {
 struct DirectXGlobalElements {
     rasterizer: ID3D11RasterizerState,
     global_params_buffer: Option<ID3D11Buffer>,
+    last_global_params: Option<[u32; 12]>,
     batch_params_buffer: Option<ID3D11Buffer>,
     zero_batch_params_buffer: Option<ID3D11Buffer>,
     batch_params_table: BatchParamsTable,
@@ -365,6 +392,8 @@ pub(crate) struct RenderPassStats {
     pub(crate) depth_binds: usize,
     pub(crate) sprite_texture_binds: usize,
     pub(crate) batch_param_maps: usize,
+    pub(crate) global_param_maps: usize,
+    pub(crate) path_binds: usize,
 }
 
 struct RenderPassState {
@@ -374,6 +403,7 @@ struct RenderPassState {
     depth_write: Option<bool>,
     sprite_texture: Option<AtlasTextureId>,
     batch_buffer: Option<BoundBatchBuffer>,
+    paths_bound: bool,
     #[cfg(test)]
     stats: RenderPassStats,
 }
@@ -387,6 +417,7 @@ impl RenderPassState {
             depth_write: None,
             sprite_texture: None,
             batch_buffer: Some(BoundBatchBuffer::Zero),
+            paths_bound: false,
             #[cfg(test)]
             stats: RenderPassStats::default(),
         }
@@ -399,6 +430,7 @@ impl RenderPassState {
         self.depth_write = None;
         self.sprite_texture = None;
         self.batch_buffer = Some(BoundBatchBuffer::Zero);
+        self.paths_bound = false;
     }
 
     fn invalidate_pipeline(&mut self) {
@@ -828,6 +860,10 @@ impl D3D11Renderer {
             path_scratch: PathScratch::default(),
             instance_scratch: InstanceScratch::default(),
             presented: None,
+            scene_batches: Vec::new(),
+            scene_batches_retention: BufferRetention::default(),
+            effect_runs: Vec::new(),
+            effect_runs_retention: BufferRetention::default(),
             #[cfg(test)]
             last_pass_stats: RenderPassStats::default(),
         })
@@ -951,11 +987,11 @@ impl D3D11Renderer {
     }
 
     fn pre_draw(
-        &self,
+        &mut self,
         clear_color: &[f32; 4],
         depth_scale: f32,
         damage: Option<&Damage>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let resources = self.resources.as_ref().context("resources missing")?;
         let devices = self.devices.as_ref().context("devices missing")?;
         let device_context = &devices.device_context;
@@ -981,23 +1017,32 @@ impl D3D11Renderer {
             subpixel_enhanced_contrast,
             is_bgr,
         } = self.font_rendering_params;
-        update_buffer(
-            device_context,
-            self.globals
-                .global_params_buffer
-                .as_ref()
-                .context("global params buffer missing")?,
-            &[GlobalParams {
-                gamma_ratios,
-                viewport_size: [resources.viewport.Width, resources.viewport.Height],
-                grayscale_enhanced_contrast,
-                subpixel_enhanced_contrast,
-                is_bgr: is_bgr as u32,
-                depth_scale,
-                sparse_damage: regions.is_some() as u32,
-                _pad: 0,
-            }],
-        )?;
+        let global_params = GlobalParams {
+            gamma_ratios,
+            viewport_size: [resources.viewport.Width, resources.viewport.Height],
+            grayscale_enhanced_contrast,
+            subpixel_enhanced_contrast,
+            is_bgr: is_bgr as u32,
+            depth_scale,
+            sparse_damage: regions.is_some() as u32,
+            _pad: 0,
+        };
+        let global_params_key = global_params.bits_key();
+        let mapped_globals = if self.globals.last_global_params != Some(global_params_key) {
+            self.globals.last_global_params = None;
+            update_buffer(
+                device_context,
+                self.globals
+                    .global_params_buffer
+                    .as_ref()
+                    .context("global params buffer missing")?,
+                &[global_params],
+            )?;
+            self.globals.last_global_params = Some(global_params_key);
+            true
+        } else {
+            false
+        };
         let render_target_view = resources
             .render_target_view
             .as_ref()
@@ -1042,7 +1087,8 @@ impl D3D11Renderer {
                 device_context.ClearDepthStencilView(depth_view, D3D11_CLEAR_DEPTH.0, 0.0, 0);
             }
         }
-        self.bind_frame(&scissor)
+        self.bind_frame(&scissor)?;
+        Ok(mapped_globals)
     }
 
     /// Binds the render target and everything else that the passes of a frame share.
@@ -1424,15 +1470,27 @@ impl D3D11Renderer {
             size,
             regions,
         };
-        let (runs_effect, holds_frame) = self.effects.begin_frame(
+        let mut effect_runs = mem::take(&mut self.effect_runs);
+        let begin_result = self.effects.begin_frame(
             &device,
             &context,
             effect_context1.is_some(),
             scene,
             &frame,
-        )?;
+            &mut effect_runs,
+        );
+        let holds_frame = match begin_result {
+            Ok(holds_frame) => holds_frame,
+            Err(error) => {
+                shrink_retained_vec(&mut effect_runs, &mut self.effect_runs_retention);
+                self.effect_runs = effect_runs;
+                return Err(error);
+            }
+        };
         self.holds_frame = holds_frame;
         if holds_frame {
+            shrink_retained_vec(&mut effect_runs, &mut self.effect_runs_retention);
+            self.effect_runs = effect_runs;
             return Ok(());
         }
         let mut damage_rect_storage = [DamageRect::from_scissor((0, 0, 0, 0)); MAX_DAMAGE_REGIONS];
@@ -1453,7 +1511,7 @@ impl D3D11Renderer {
         let compacted = self.instance_scratch.active;
         let quad_count = self.instance_scratch.slices(scene).quads.len();
 
-        let runs_effect = |index: usize| runs_effect.get(index).is_some_and(|runs| *runs);
+        let runs_effect = |index: usize| effect_runs.get(index).is_some_and(|runs| *runs);
         // Only the opaque quads below an effect are drawn before it, so that it doesn't see one that belongs above.
         // These are the ends of those ranges.
         let mut effect_quads = scene
@@ -1471,248 +1529,282 @@ impl D3D11Renderer {
         });
 
         let depth_scale = quad_depth_scale(quad_count);
-        self.use_depth_format(scene_depth_format(depth_scale))?;
-        self.pre_draw(&clear_color, depth_scale, damage)?;
-        let (uploaded_paths, has_uploaded_paths) =
-            self.upload_scene_buffers(scene, damage_rects)?;
+        let mut batches = mem::take(&mut self.scene_batches);
+        batches.clear();
+        batches.extend(scene.batches());
+        let frame_result = (|| -> Result<()> {
+            self.use_depth_format(scene_depth_format(depth_scale))?;
+            let mapped_globals = self.pre_draw(&clear_color, depth_scale, damage)?;
+            let (uploaded_paths, has_uploaded_paths) =
+                self.upload_scene_buffers(scene, damage_rects)?;
 
-        let annotation = self
-            .devices
-            .as_ref()
-            .and_then(|devices| devices.annotation.clone())
-            .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
+            let annotation = self
+                .devices
+                .as_ref()
+                .and_then(|devices| devices.annotation.clone())
+                .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        let mut pass = RenderPassState::new();
-        if self.prepare_batch_params_table(
-            scene,
-            compacted,
-            quad_count,
-            painted,
-            &runs_effect,
-            uploaded_paths.as_deref(),
-            damage_rects,
-        )? {
+            let mut pass = RenderPassState::new();
             #[cfg(test)]
-            {
-                pass.stats.batch_param_maps += 1;
+            if mapped_globals {
+                pass.stats.global_param_maps += 1;
             }
-        }
-        if quad_count > 0 {
-            let _annotation = annotation.as_ref().map(|annotation| {
-                Annotation::new(
-                    annotation,
-                    HSTRING::from(format!("opaque quads ({quad_count})")),
-                )
-            });
-            let quads = self.instance_scratch.slices(scene).quads;
-            self.paint_opaque_quads(&mut pass, quads, 0..painted, depth_scale, damage)?;
-        }
+            #[cfg(not(test))]
+            let _ = mapped_globals;
+            if self.prepare_batch_params_table(
+                scene,
+                &batches,
+                BatchParamsLayout {
+                    compacted,
+                    quad_count,
+                    initial_painted: painted,
+                    uploaded_paths: uploaded_paths.as_deref(),
+                    damage_rects,
+                },
+                &runs_effect,
+            )? {
+                #[cfg(test)]
+                {
+                    pass.stats.batch_param_maps += 1;
+                }
+            }
+            if quad_count > 0 {
+                let _annotation = annotation.as_ref().map(|annotation| {
+                    Annotation::new(
+                        annotation,
+                        HSTRING::from(format!("opaque quads ({quad_count})")),
+                    )
+                });
+                let quads = self.instance_scratch.slices(scene).quads;
+                self.paint_opaque_quads(&mut pass, quads, 0..painted, depth_scale, damage)?;
+            }
 
-        let mut quad_cursor: u32 = 0;
-        let mut path_tile_cursor = 0;
-        let batch_result = (|| -> Result<()> {
-            for batch in scene.batches() {
-                let _annotation = annotation
-                    .as_ref()
-                    .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
+            let mut quad_cursor: u32 = 0;
+            let mut path_tile_cursor = 0;
+            let batch_result = (|| -> Result<()> {
+                for batch in &batches {
+                    let _annotation = annotation.as_ref().map(|annotation| {
+                        Annotation::new(annotation, HSTRING::from(batch.label()))
+                    });
 
-                // Quad shaders assign each quad its own depth.
-                // In every other batch type, the depth is fixed to the position of the quad cursor.
-                let batch_depth = || {
-                    let depth = quad_depth(quad_cursor, depth_scale);
-                    (depth, depth)
-                };
+                    // Quad shaders assign each quad its own depth.
+                    // In every other batch type, the depth is fixed to the position of the quad cursor.
+                    let batch_depth = || {
+                        let depth = quad_depth(quad_cursor, depth_scale);
+                        (depth, depth)
+                    };
 
-                match batch {
-                    PrimitiveBatch::Shadows(range) => {
-                        let range = self.instance_scratch.shadows.range_if(compacted, range);
-                        self.draw_range(
-                            &mut pass,
-                            BoundPipeline::Shadow,
-                            &self.pipelines.shadow_pipeline,
-                            None,
-                            batch_depth(),
-                            range.start,
-                            range.len(),
-                        )
-                    }
-                    PrimitiveBatch::Quads(range) => {
-                        let range = self.instance_scratch.compact_quad_range(range);
-                        quad_cursor += range.len() as u32;
-                        self.draw_range(
-                            &mut pass,
-                            BoundPipeline::Quad,
-                            &self.pipelines.quad_pipeline,
-                            None,
-                            (0.0, 1.0),
-                            range.start,
-                            range.len(),
-                        )
-                    }
-                    PrimitiveBatch::Paths(range) => {
-                        let depth_range = batch_depth();
-                        let mut result = Ok(());
-                        if let Some(uploaded) = uploaded_paths.as_deref() {
-                            let count: usize = scene.paths[range.clone()]
-                                .iter()
-                                .enumerate()
-                                .filter(|(offset, _)| uploaded[range.start + offset])
-                                .map(|(_, path)| path.tile_count())
-                                .sum();
-                            if count > 0 {
-                                result = self.draw_range(
-                                    &mut pass,
-                                    BoundPipeline::PathTile,
-                                    &self.pipelines.path_tile_pipeline,
-                                    None,
-                                    depth_range,
-                                    path_tile_cursor,
-                                    count,
-                                );
-                                path_tile_cursor += count;
-                            }
-                        } else {
-                            let single_damage = (damage_rects.len() == 1).then(|| damage_rects[0]);
-                            path_tile_cursor = for_each_visible_path_tile_run(
-                                &scene.paths[range],
-                                path_tile_cursor,
-                                single_damage,
+                    match batch {
+                        PrimitiveBatch::Shadows(range) => {
+                            let range = self
+                                .instance_scratch
+                                .shadows
+                                .range_if(compacted, range.clone());
+                            self.draw_range(
+                                &mut pass,
+                                BoundPipeline::Shadow,
+                                &self.pipelines.shadow_pipeline,
                                 None,
-                                |tiles| {
-                                    if result.is_ok() {
-                                        result = self.draw_range(
-                                            &mut pass,
-                                            BoundPipeline::PathTile,
-                                            &self.pipelines.path_tile_pipeline,
-                                            None,
-                                            depth_range,
-                                            tiles.start,
-                                            tiles.len(),
-                                        );
-                                    }
-                                },
-                            );
+                                batch_depth(),
+                                range.start,
+                                range.len(),
+                            )
                         }
-                        result
-                    }
-                    PrimitiveBatch::Underlines(range) => {
-                        let range = self.instance_scratch.underlines.range_if(compacted, range);
-                        self.draw_range(
-                            &mut pass,
-                            BoundPipeline::Underline,
-                            &self.pipelines.underline_pipeline,
-                            None,
-                            batch_depth(),
-                            range.start,
-                            range.len(),
-                        )
-                    }
-                    PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                        let range = self
-                            .instance_scratch
-                            .monochrome_sprites
-                            .range_if(compacted, range);
-                        self.draw_range(
-                            &mut pass,
-                            BoundPipeline::MonochromeSprite,
-                            &self.pipelines.mono_sprites,
-                            Some(texture_id),
-                            batch_depth(),
-                            range.start,
-                            range.len(),
-                        )
-                    }
-                    PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                        let range = self
-                            .instance_scratch
-                            .subpixel_sprites
-                            .range_if(compacted, range);
-                        self.draw_range(
-                            &mut pass,
-                            BoundPipeline::SubpixelSprite,
-                            &self.pipelines.subpixel_sprites,
-                            Some(texture_id),
-                            batch_depth(),
-                            range.start,
-                            range.len(),
-                        )
-                    }
-                    PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                        let range = self
-                            .instance_scratch
-                            .polychrome_sprites
-                            .range_if(compacted, range);
-                        self.draw_range(
-                            &mut pass,
-                            BoundPipeline::PolychromeSprite,
-                            &self.pipelines.poly_sprites,
-                            Some(texture_id),
-                            batch_depth(),
-                            range.start,
-                            range.len(),
-                        )
-                    }
-                    // Custom passes other than effects have no D3D11 renderer yet.
-                    PrimitiveBatch::Customs(range) => {
-                        let mut frame_is_bound = true;
-                        let mut effect_pass = effect::EffectPassState::new();
-                        for index in range.filter(|index| runs_effect(*index)) {
-                            if let Some(placed) = scene.customs[index].effect() {
-                                if frame_is_bound {
-                                    pass.unbind_sprite_texture(&context);
+                        PrimitiveBatch::Quads(range) => {
+                            let range = self.instance_scratch.compact_quad_range(range.clone());
+                            quad_cursor += range.len() as u32;
+                            self.draw_range(
+                                &mut pass,
+                                BoundPipeline::Quad,
+                                &self.pipelines.quad_pipeline,
+                                None,
+                                (0.0, 1.0),
+                                range.start,
+                                range.len(),
+                            )
+                        }
+                        PrimitiveBatch::Paths(range) => {
+                            if has_uploaded_paths && !pass.paths_bound {
+                                self.bind_paths(true)?;
+                                pass.paths_bound = true;
+                                #[cfg(test)]
+                                {
+                                    pass.stats.path_binds += 1;
                                 }
-                                self.effects.run(
-                                    &device,
-                                    &context,
-                                    effect_context1.as_ref(),
-                                    &frame,
-                                    placed,
-                                    &mut effect_pass,
-                                );
-                                frame_is_bound = false;
                             }
-                            let start = painted;
-                            painted = effect_quads.next().map_or(quad_count, |original| {
-                                self.instance_scratch.compact_quad_range(0..original).end
-                            });
-                            if start < painted {
+                            let depth_range = batch_depth();
+                            let mut result = Ok(());
+                            if let Some(uploaded) = uploaded_paths.as_deref() {
+                                let count: usize = scene.paths[range.clone()]
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(offset, _)| uploaded[range.start + offset])
+                                    .map(|(_, path)| path.tile_count())
+                                    .sum();
+                                if count > 0 {
+                                    result = self.draw_range(
+                                        &mut pass,
+                                        BoundPipeline::PathTile,
+                                        &self.pipelines.path_tile_pipeline,
+                                        None,
+                                        depth_range,
+                                        path_tile_cursor,
+                                        count,
+                                    );
+                                    path_tile_cursor += count;
+                                }
+                            } else {
+                                let single_damage =
+                                    (damage_rects.len() == 1).then(|| damage_rects[0]);
+                                path_tile_cursor = for_each_visible_path_tile_run(
+                                    &scene.paths[range.clone()],
+                                    path_tile_cursor,
+                                    single_damage,
+                                    None,
+                                    |tiles| {
+                                        if result.is_ok() {
+                                            result = self.draw_range(
+                                                &mut pass,
+                                                BoundPipeline::PathTile,
+                                                &self.pipelines.path_tile_pipeline,
+                                                None,
+                                                depth_range,
+                                                tiles.start,
+                                                tiles.len(),
+                                            );
+                                        }
+                                    },
+                                );
+                            }
+                            result
+                        }
+                        PrimitiveBatch::Underlines(range) => {
+                            let range = self
+                                .instance_scratch
+                                .underlines
+                                .range_if(compacted, range.clone());
+                            self.draw_range(
+                                &mut pass,
+                                BoundPipeline::Underline,
+                                &self.pipelines.underline_pipeline,
+                                None,
+                                batch_depth(),
+                                range.start,
+                                range.len(),
+                            )
+                        }
+                        PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                            let range = self
+                                .instance_scratch
+                                .monochrome_sprites
+                                .range_if(compacted, range.clone());
+                            self.draw_range(
+                                &mut pass,
+                                BoundPipeline::MonochromeSprite,
+                                &self.pipelines.mono_sprites,
+                                Some(*texture_id),
+                                batch_depth(),
+                                range.start,
+                                range.len(),
+                            )
+                        }
+                        PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                            let range = self
+                                .instance_scratch
+                                .subpixel_sprites
+                                .range_if(compacted, range.clone());
+                            self.draw_range(
+                                &mut pass,
+                                BoundPipeline::SubpixelSprite,
+                                &self.pipelines.subpixel_sprites,
+                                Some(*texture_id),
+                                batch_depth(),
+                                range.start,
+                                range.len(),
+                            )
+                        }
+                        PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                            let range = self
+                                .instance_scratch
+                                .polychrome_sprites
+                                .range_if(compacted, range.clone());
+                            self.draw_range(
+                                &mut pass,
+                                BoundPipeline::PolychromeSprite,
+                                &self.pipelines.poly_sprites,
+                                Some(*texture_id),
+                                batch_depth(),
+                                range.start,
+                                range.len(),
+                            )
+                        }
+                        // Custom passes other than effects have no D3D11 renderer yet.
+                        PrimitiveBatch::Customs(range) => {
+                            let mut frame_is_bound = true;
+                            let mut effect_pass = effect::EffectPassState::new();
+                            for index in range.clone().filter(|index| runs_effect(*index)) {
+                                if let Some(placed) = scene.customs[index].effect() {
+                                    if frame_is_bound {
+                                        pass.unbind_sprite_texture(&context);
+                                    }
+                                    self.effects.run(
+                                        &device,
+                                        &context,
+                                        effect_context1.as_ref(),
+                                        &frame,
+                                        placed,
+                                        &mut effect_pass,
+                                    );
+                                    frame_is_bound = false;
+                                }
+                                let start = painted;
+                                painted = effect_quads.next().map_or(quad_count, |original| {
+                                    self.instance_scratch.compact_quad_range(0..original).end
+                                });
+                                if start < painted {
+                                    self.effects.finish_pass(&context, &mut effect_pass);
+                                    self.bind_frame(&rect(bounds))?;
+                                    pass.reset_after_bind_frame();
+                                    frame_is_bound = true;
+                                    let quads = self.instance_scratch.slices(scene).quads;
+                                    self.paint_opaque_quads(
+                                        &mut pass,
+                                        quads,
+                                        start..painted,
+                                        depth_scale,
+                                        damage,
+                                    )?;
+                                }
+                            }
+                            if !frame_is_bound {
                                 self.effects.finish_pass(&context, &mut effect_pass);
                                 self.bind_frame(&rect(bounds))?;
-                                self.bind_paths(has_uploaded_paths)?;
                                 pass.reset_after_bind_frame();
-                                frame_is_bound = true;
-                                let quads = self.instance_scratch.slices(scene).quads;
-                                self.paint_opaque_quads(
-                                    &mut pass,
-                                    quads,
-                                    start..painted,
-                                    depth_scale,
-                                    damage,
-                                )?;
                             }
+                            Ok(())
                         }
-                        if !frame_is_bound {
-                            self.effects.finish_pass(&context, &mut effect_pass);
-                            self.bind_frame(&rect(bounds))?;
-                            self.bind_paths(has_uploaded_paths)?;
-                            pass.reset_after_bind_frame();
+                        PrimitiveBatch::Surfaces(range) => {
+                            self.draw_surfaces(&scene.surfaces[range.clone()])
                         }
-                        Ok(())
+                        // Native views are only composited on macOS.
+                        PrimitiveBatch::NativeViews(_) => Ok(()),
                     }
-                    PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                    // Native views are only composited on macOS.
-                    PrimitiveBatch::NativeViews(_) => Ok(()),
+                    .with_context(|| format!("scene too large: {}", scene.summary()))?;
                 }
-                .with_context(|| format!("scene too large: {}", scene.summary()))?;
+                Ok(())
+            })();
+            pass.unbind_sprite_texture(&context);
+            #[cfg(test)]
+            {
+                self.last_pass_stats = pass.stats;
             }
-            Ok(())
+            batch_result
         })();
-        pass.unbind_sprite_texture(&context);
-        #[cfg(test)]
-        {
-            self.last_pass_stats = pass.stats;
-        }
-        batch_result?;
+        shrink_retained_vec(&mut batches, &mut self.scene_batches_retention);
+        self.scene_batches = batches;
+        shrink_retained_vec(&mut effect_runs, &mut self.effect_runs_retention);
+        self.effect_runs = effect_runs;
+        frame_result?;
         self.instance_scratch.finish_frame();
         self.discard_depth_buffer();
         if damage.is_some() && (regions.len() > 1 || bounds != whole_target) {
@@ -1956,13 +2048,17 @@ impl D3D11Renderer {
     fn prepare_batch_params_table(
         &mut self,
         scene: &Scene,
-        compacted: bool,
-        quad_count: usize,
-        initial_painted: usize,
+        batches: &[PrimitiveBatch],
+        layout: BatchParamsLayout<'_>,
         runs_effect: &impl Fn(usize) -> bool,
-        uploaded_paths: Option<&[bool]>,
-        damage_rects: &[DamageRect],
     ) -> Result<bool> {
+        let BatchParamsLayout {
+            compacted,
+            quad_count,
+            initial_painted,
+            uploaded_paths,
+            damage_rects,
+        } = layout;
         let devices = self.devices.as_ref().context("devices missing")?;
         let values = &mut self.globals.batch_params_table.values;
         values.clear();
@@ -2000,16 +2096,19 @@ impl D3D11Renderer {
         }
 
         let mut path_tile_cursor = 0usize;
-        for batch in scene.batches() {
+        for batch in batches {
             match batch {
                 PrimitiveBatch::Shadows(range) => {
-                    let range = self.instance_scratch.shadows.range_if(compacted, range);
+                    let range = self
+                        .instance_scratch
+                        .shadows
+                        .range_if(compacted, range.clone());
                     if !range.is_empty() {
                         push_start(range.start);
                     }
                 }
                 PrimitiveBatch::Quads(range) => {
-                    let range = self.instance_scratch.compact_quad_range(range);
+                    let range = self.instance_scratch.compact_quad_range(range.clone());
                     if !range.is_empty() {
                         push_start(range.start);
                     }
@@ -2029,7 +2128,7 @@ impl D3D11Renderer {
                     } else {
                         let single_damage = (damage_rects.len() == 1).then(|| damage_rects[0]);
                         path_tile_cursor = for_each_visible_path_tile_run(
-                            &scene.paths[range],
+                            &scene.paths[range.clone()],
                             path_tile_cursor,
                             single_damage,
                             None,
@@ -2042,7 +2141,10 @@ impl D3D11Renderer {
                     }
                 }
                 PrimitiveBatch::Underlines(range) => {
-                    let range = self.instance_scratch.underlines.range_if(compacted, range);
+                    let range = self
+                        .instance_scratch
+                        .underlines
+                        .range_if(compacted, range.clone());
                     if !range.is_empty() {
                         push_start(range.start);
                     }
@@ -2051,7 +2153,7 @@ impl D3D11Renderer {
                     let range = self
                         .instance_scratch
                         .monochrome_sprites
-                        .range_if(compacted, range);
+                        .range_if(compacted, range.clone());
                     if !range.is_empty() {
                         push_start(range.start);
                     }
@@ -2060,7 +2162,7 @@ impl D3D11Renderer {
                     let range = self
                         .instance_scratch
                         .subpixel_sprites
-                        .range_if(compacted, range);
+                        .range_if(compacted, range.clone());
                     if !range.is_empty() {
                         push_start(range.start);
                     }
@@ -2069,7 +2171,7 @@ impl D3D11Renderer {
                     let range = self
                         .instance_scratch
                         .polychrome_sprites
-                        .range_if(compacted, range);
+                        .range_if(compacted, range.clone());
                     if !range.is_empty() {
                         push_start(range.start);
                     }
@@ -2149,6 +2251,10 @@ impl D3D11Renderer {
         }
         self.path_scratch.release();
         self.instance_scratch.release();
+        self.scene_batches = Vec::new();
+        self.scene_batches_retention.reset();
+        self.effect_runs = Vec::new();
+        self.effect_runs_retention.reset();
         self.redrawn = Vec::new();
         Ok(())
     }
@@ -2191,6 +2297,10 @@ impl D3D11Renderer {
         }
         self.path_scratch.release();
         self.instance_scratch.release();
+        self.scene_batches = Vec::new();
+        self.scene_batches_retention.reset();
+        self.effect_runs = Vec::new();
+        self.effect_runs_retention.reset();
         self.redrawn = Vec::new();
         self.damage.reset();
         self.presented = None;
@@ -2417,7 +2527,6 @@ impl D3D11Renderer {
             }
         }
 
-        self.bind_paths(has_uploaded_paths)?;
         Ok((uploaded_paths, has_uploaded_paths))
     }
 
@@ -2981,11 +3090,24 @@ impl DirectXGlobalElements {
         Ok(Self {
             rasterizer: create_rasterizer_state(device)?,
             global_params_buffer,
+            last_global_params: None,
             batch_params_buffer,
             zero_batch_params_buffer,
             batch_params_table: BatchParamsTable::default(),
             sampler,
         })
+    }
+}
+
+fn shrink_retained_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention) {
+    let used_bytes = vec.len().saturating_mul(mem::size_of::<T>());
+    vec.clear();
+    let capacity_bytes = vec.capacity().saturating_mul(mem::size_of::<T>());
+    if let Some(target_bytes) =
+        retention.shrink_target(used_bytes, capacity_bytes, MAX_IDLE_BUFFER_BYTES)
+    {
+        let target_len = target_bytes / mem::size_of::<T>().max(1);
+        vec.shrink_to(target_len);
     }
 }
 
@@ -3000,6 +3122,25 @@ struct GlobalParams {
     depth_scale: f32,
     sparse_damage: u32,
     _pad: u32,
+}
+
+impl GlobalParams {
+    fn bits_key(&self) -> [u32; 12] {
+        [
+            self.gamma_ratios[0].to_bits(),
+            self.gamma_ratios[1].to_bits(),
+            self.gamma_ratios[2].to_bits(),
+            self.gamma_ratios[3].to_bits(),
+            self.viewport_size[0].to_bits(),
+            self.viewport_size[1].to_bits(),
+            self.grayscale_enhanced_contrast.to_bits(),
+            self.subpixel_enhanced_contrast.to_bits(),
+            self.is_bgr,
+            self.depth_scale.to_bits(),
+            self.sparse_damage,
+            self._pad,
+        ]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -3162,7 +3303,12 @@ impl<T> PipelineState<T> {
             if pass.pipeline != Some(pipeline_kind) {
                 let buffer_view = slice::from_ref(&self.instances.view);
                 device_context.VSSetShaderResources(1, Some(buffer_view));
-                device_context.PSSetShaderResources(1, Some(buffer_view));
+                if !matches!(
+                    pipeline_kind,
+                    BoundPipeline::MonochromeSprite | BoundPipeline::SubpixelSprite
+                ) {
+                    device_context.PSSetShaderResources(1, Some(buffer_view));
+                }
                 device_context.VSSetShader(&self.vertex, None);
                 device_context.PSSetShader(&self.fragment, None);
                 pass.pipeline = Some(pipeline_kind);
@@ -4635,6 +4781,75 @@ mod tests {
             px[1] >= 120 && px[2] < 20 && px[0] < 20,
             "final overflow-fallback batch should render green, got {px:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn steady_frame_skips_global_and_batch_param_maps_and_binds_paths_lazily() -> Result<()> {
+        let mut renderer = test_renderer(128, 128)?;
+        let spx = gpui::ScaledPixels::from;
+        let mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(spx(0.0), spx(0.0)),
+                size: gpui::size(spx(128.0), spx(128.0)),
+            },
+        };
+        let mut no_paths = Scene::default();
+        for layer in 0..4u32 {
+            no_paths.insert_primitive(solid_quad((layer * 8) as f32, 0.0, 32.0, 32.0, gpui::red()));
+            no_paths.insert_primitive(gpui::Underline {
+                order: layer * 2 + 1,
+                wave_thickness: spx(4.0),
+                bounds: Bounds {
+                    origin: gpui::point(spx((layer * 8) as f32), spx(40.0)),
+                    size: gpui::size(spx(16.0), spx(4.0)),
+                },
+                content_mask: mask,
+                color: gpui::blue(),
+                thickness: spx(4.0),
+                wavy: false.into(),
+            });
+        }
+        no_paths.finish();
+
+        renderer.render(&no_paths, TEST_CLEAR_COLOR)?;
+        assert_eq!(renderer.last_pass_stats.global_param_maps, 1);
+        assert_eq!(renderer.last_pass_stats.path_binds, 0);
+        if renderer
+            .devices
+            .as_ref()
+            .is_some_and(|devices| devices.cbuffer_offsetting)
+        {
+            assert_eq!(renderer.last_pass_stats.batch_param_maps, 1);
+        }
+
+        let first_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        renderer.render(&no_paths, TEST_CLEAR_COLOR)?;
+        assert_eq!(renderer.last_pass_stats.global_param_maps, 0);
+        assert_eq!(renderer.last_pass_stats.path_binds, 0);
+        if renderer
+            .devices
+            .as_ref()
+            .is_some_and(|devices| devices.cbuffer_offsetting)
+        {
+            assert_eq!(renderer.last_pass_stats.batch_param_maps, 0);
+        }
+        assert_eq!(
+            renderer.read_render_target(WindowBackgroundAppearance::Opaque)?,
+            first_image
+        );
+
+        let path_mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(128.0), gpui::px(128.0)),
+            },
+        };
+        let mut with_path = Scene::default();
+        with_path.insert_primitive(triangle_path(8.0, path_mask)?);
+        with_path.finish();
+        renderer.render(&with_path, TEST_CLEAR_COLOR)?;
+        assert_eq!(renderer.last_pass_stats.path_binds, 1);
         Ok(())
     }
 }
