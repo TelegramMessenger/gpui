@@ -1138,32 +1138,32 @@ impl AppleTextSystem {
                 None => rect,
             };
             let (size_key, stored) = if use_linear {
-                let design_font = self
+                let cached_design_font = self
                     .glyph_bounds
                     .0
                     .read()
                     .design_fonts
                     .get(&params.font_id)
-                    .cloned()
-                    .or_else(|| {
-                        let base = self
-                            .state
-                            .read()
-                            .fonts
-                            .get(params.font_id.0)
-                            .map(|loaded| loaded.font.native_font())?;
-                        let font = base.clone_with_font_size(CGFloat::from(font_info.units_per_em));
-                        if let Some(mut cache) = self.glyph_bounds.0.try_write() {
-                            if cache.design_fonts.len() >= MAX_SIZED_FONTS {
-                                cache.design_fonts.clear();
-                            }
-                            cache
-                                .design_fonts
-                                .entry(params.font_id)
-                                .or_insert_with(|| font.clone());
+                    .cloned();
+                let design_font = cached_design_font.or_else(|| {
+                    let base = self
+                        .state
+                        .read()
+                        .fonts
+                        .get(params.font_id.0)
+                        .map(|loaded| loaded.font.native_font())?;
+                    let font = base.clone_with_font_size(CGFloat::from(font_info.units_per_em));
+                    if let Some(mut cache) = self.glyph_bounds.0.try_write() {
+                        if cache.design_fonts.len() >= MAX_SIZED_FONTS {
+                            cache.design_fonts.clear();
                         }
-                        Some(font)
-                    });
+                        cache
+                            .design_fonts
+                            .entry(params.font_id)
+                            .or_insert_with(|| font.clone());
+                    }
+                    Some(font)
+                });
                 if let Some(design_font) = design_font {
                     let design_rect = design_font
                         .get_bounding_rects_for_glyphs(kCTFontOrientationDefault, &[glyph_id]);
@@ -4611,6 +4611,19 @@ mod tests {
                     }
                 }
             }
+            let expects_design_font = !is_emoji
+                && fonts.state.read().fonts[font_id.0].scales_linearly()
+                && fonts.state.read().fonts[font_id.0].metrics.units_per_em > 0;
+            assert_eq!(
+                fonts
+                    .glyph_bounds
+                    .0
+                    .read()
+                    .design_fonts
+                    .contains_key(&font_id),
+                expects_design_font,
+                "unexpected design_fonts cache presence for {family}"
+            );
         }
     }
 

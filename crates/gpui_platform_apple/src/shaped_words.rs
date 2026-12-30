@@ -732,9 +732,8 @@ enum VisualToken {
 struct BidiVisualPlan {
     tokens: SmallVec<[VisualToken; 48]>,
     words: SmallVec<[VisualWord; 32]>,
-    base_level: u8,
     /// First strong RTL character in the line, used as a paragraph-direction anchor if a partial
-    /// hit shapes an RTL-context split token (e.g. `"128."`) with no strong RTL letters of its own.
+    /// hit shapes an RTL-context token with no strong RTL letters of its own.
     rtl_anchor: char,
 }
 
@@ -1049,7 +1048,6 @@ fn build_bidi_visual_plan(text: &str) -> Option<BidiVisualPlan> {
     Some(BidiVisualPlan {
         tokens,
         words,
-        base_level,
         rtl_anchor,
     })
 }
@@ -1293,17 +1291,19 @@ impl ShapedWordCache {
         if line_kind == CacheableLineKind::Bidi {
             return self.layout_bidi_line(
                 state,
-                font_id,
-                has_custom_features,
-                run_index,
-                space_key,
-                exact_key,
-                use_linear,
-                linear_scale,
-                font_size,
-                max_ascent,
-                max_descent,
-                text,
+                BidiLineContext {
+                    font_id,
+                    has_custom_features,
+                    run_index,
+                    space_key,
+                    exact_key,
+                    use_linear,
+                    linear_scale,
+                    font_size,
+                    max_ascent,
+                    max_descent,
+                    text,
+                },
                 sized_fonts,
             );
         }
@@ -1975,30 +1975,20 @@ impl ShapedWordCache {
         WordLayoutOutcome::LaidOut(layout)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn layout_bidi_line(
         &self,
         state: &RwLock<AppleTextSystemState>,
-        font_id: FontId,
-        has_custom_features: bool,
-        run_index: usize,
-        space_key: (FontId, u32),
-        exact_key: (FontId, u32),
-        use_linear: bool,
-        linear_scale: f64,
-        font_size: Pixels,
-        max_ascent: f32,
-        max_descent: f32,
-        text: &str,
+        ctx: BidiLineContext<'_>,
         sized_fonts: &SizedFonts,
     ) -> WordLayoutOutcome {
-        let Some(plan) = build_bidi_visual_plan(text) else {
+        let Some(plan) = build_bidi_visual_plan(ctx.text) else {
             return WordLayoutOutcome::Skipped;
         };
         if plan.words.is_empty() {
             return WordLayoutOutcome::Skipped;
         }
 
+        let has_split = plan.words.iter().any(|span| span.is_split);
         let cached_space;
         let mut hit_count = 0usize;
         let mut missing_bytes = 0usize;
@@ -2007,25 +1997,42 @@ impl ShapedWordCache {
 
         {
             let cache = self.0.read();
-            cached_space = cache.space_metrics.get(&space_key).copied();
+            cached_space = cache.space_metrics.get(&ctx.space_key).copied();
             if matches!(cached_space, Some(SpaceMetricsEntry::Unsupported)) {
                 return WordLayoutOutcome::Skipped;
             }
-            if let Some(SpaceMetricsEntry::Supported(stored_space)) = cached_space {
-                let cur_ltr_primary = cache.current.fonts.get(&space_key).map(|f| &f.words);
-                let prev_ltr_primary = cache.previous.fonts.get(&space_key).map(|f| &f.words);
-                let cur_rtl_primary = cache.current.rtl_fonts.get(&space_key).map(|f| &f.words);
-                let prev_rtl_primary = cache.previous.rtl_fonts.get(&space_key).map(|f| &f.words);
-                let (cur_ltr_exact, prev_ltr_exact, cur_rtl_exact, prev_rtl_exact) = if use_linear {
-                    (
-                        cache.current.fonts.get(&exact_key).map(|f| &f.words),
-                        cache.previous.fonts.get(&exact_key).map(|f| &f.words),
-                        cache.current.rtl_fonts.get(&exact_key).map(|f| &f.words),
-                        cache.previous.rtl_fonts.get(&exact_key).map(|f| &f.words),
-                    )
-                } else {
-                    (None, None, None, None)
-                };
+            if !has_split && let Some(SpaceMetricsEntry::Supported(stored_space)) = cached_space {
+                let cur_ltr_primary = cache.current.fonts.get(&ctx.space_key).map(|f| &f.words);
+                let prev_ltr_primary = cache.previous.fonts.get(&ctx.space_key).map(|f| &f.words);
+                let cur_rtl_primary = cache
+                    .current
+                    .rtl_fonts
+                    .get(&ctx.space_key)
+                    .map(|f| &f.words);
+                let prev_rtl_primary = cache
+                    .previous
+                    .rtl_fonts
+                    .get(&ctx.space_key)
+                    .map(|f| &f.words);
+                let (cur_ltr_exact, prev_ltr_exact, cur_rtl_exact, prev_rtl_exact) =
+                    if ctx.use_linear {
+                        (
+                            cache.current.fonts.get(&ctx.exact_key).map(|f| &f.words),
+                            cache.previous.fonts.get(&ctx.exact_key).map(|f| &f.words),
+                            cache
+                                .current
+                                .rtl_fonts
+                                .get(&ctx.exact_key)
+                                .map(|f| &f.words),
+                            cache
+                                .previous
+                                .rtl_fonts
+                                .get(&ctx.exact_key)
+                                .map(|f| &f.words),
+                        )
+                    } else {
+                        (None, None, None, None)
+                    };
 
                 if cur_ltr_primary.is_some()
                     || prev_ltr_primary.is_some()
@@ -2043,14 +2050,8 @@ impl ShapedWordCache {
                     let mut total_word_bytes = 0usize;
 
                     for (word_ix, span) in plan.words.iter().enumerate() {
-                        let word_str = &text[span.start..span.end];
+                        let word_str = &ctx.text[span.start..span.end];
                         total_word_bytes += word_str.len();
-                        if span.is_split {
-                            all_hit = false;
-                            missing_bytes += word_str.len();
-                            missing_indices.push(word_ix);
-                            continue;
-                        }
                         let (cur_p, prev_p, cur_e, prev_e) = if span.is_rtl {
                             (
                                 cur_rtl_primary,
@@ -2067,14 +2068,14 @@ impl ShapedWordCache {
                             )
                         };
                         let entry = if let Some(entry) = cur_p.and_then(|m| m.get(word_str)) {
-                            Some((entry, false, space_key))
+                            Some((entry, false, ctx.space_key))
                         } else if let Some(entry) = prev_p.and_then(|m| m.get(word_str)) {
-                            Some((entry, true, space_key))
-                        } else if use_linear {
+                            Some((entry, true, ctx.space_key))
+                        } else if ctx.use_linear {
                             if let Some(entry) = cur_e.and_then(|m| m.get(word_str)) {
-                                Some((entry, false, exact_key))
+                                Some((entry, false, ctx.exact_key))
                             } else if let Some(entry) = prev_e.and_then(|m| m.get(word_str)) {
-                                Some((entry, true, exact_key))
+                                Some((entry, true, ctx.exact_key))
                             } else {
                                 None
                             }
@@ -2112,14 +2113,10 @@ impl ShapedWordCache {
                     }
 
                     if all_hit {
-                        let space = stored_space.scaled(linear_scale);
-                        let space_count = text.len() - total_word_bytes;
+                        let space = stored_space.scaled(ctx.linear_scale);
+                        let space_count = ctx.text.len() - total_word_bytes;
                         let layout = assemble_bidi_line_from_words(
-                            font_id,
-                            font_size,
-                            max_ascent,
-                            max_descent,
-                            text.len(),
+                            ctx,
                             space,
                             &plan,
                             all_primary,
@@ -2128,8 +2125,8 @@ impl ShapedWordCache {
                                 let w = resolved[ix];
                                 (
                                     w,
-                                    if use_linear && w.is_primary() {
-                                        linear_scale
+                                    if ctx.use_linear && w.is_primary() {
+                                        ctx.linear_scale
                                     } else {
                                         1.0
                                     },
@@ -2149,76 +2146,51 @@ impl ShapedWordCache {
             }
         }
 
-        let sized_font = sized_fonts.get(font_id, font_size, || {
-            state.read().fonts[font_id.0].font.native_font()
+        let sized_font = sized_fonts.get(ctx.font_id, ctx.font_size, || {
+            state.read().fonts[ctx.font_id.0].font.native_font()
         });
 
         // Phase 2: Partial hit — shape only deduplicated missing directional words.
-        let cached_bytes = text.len().saturating_sub(missing_bytes);
-        if hit_count > 0
+        // Lines containing any bidi-split token fall through to Phase 3 so Core Text shapes the
+        // full line in both LTR and RTL paragraph directions.
+        let cached_bytes = ctx.text.len().saturating_sub(missing_bytes);
+        if !has_split
+            && hit_count > 0
             && cached_bytes >= MIN_CACHED_BYTES_FOR_PARTIAL
-            && missing_bytes * 2 < text.len()
+            && missing_bytes * 2 < ctx.text.len()
             && let Some(SpaceMetricsEntry::Supported(stored_space)) = cached_space
             && let Some(layout) = self.layout_bidi_partial_hit(
                 state,
-                font_id,
-                space_key,
-                exact_key,
-                use_linear,
-                linear_scale,
-                font_size,
-                max_ascent,
-                max_descent,
-                &sized_font,
-                stored_space.scaled(linear_scale),
-                text,
-                &plan,
-                &missing_indices,
-                &to_promote,
+                ctx,
+                BidiPartialHit {
+                    sized_font: &sized_font,
+                    space: stored_space.scaled(ctx.linear_scale),
+                    plan: &plan,
+                    missing_indices: &missing_indices,
+                    to_promote: &to_promote,
+                },
             )
         {
             return WordLayoutOutcome::LaidOut(layout);
         }
 
         // Phase 3: Whole-line shaping and self-verifying bidi harvesting.
-        self.layout_bidi_whole_line_and_harvest(
-            state,
-            font_id,
-            has_custom_features,
-            run_index,
-            space_key,
-            exact_key,
-            use_linear,
-            linear_scale,
-            font_size,
-            max_ascent,
-            max_descent,
-            &sized_font,
-            cached_space,
-            text,
-            &plan,
-        )
+        self.layout_bidi_whole_line_and_harvest(state, ctx, &sized_font, cached_space, &plan)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn layout_bidi_partial_hit(
         &self,
         state: &RwLock<AppleTextSystemState>,
-        font_id: FontId,
-        space_key: (FontId, u32),
-        exact_key: (FontId, u32),
-        use_linear: bool,
-        linear_scale: f64,
-        font_size: Pixels,
-        max_ascent: f32,
-        max_descent: f32,
-        sized_font: &CTFont,
-        space: SpaceMetrics,
-        text: &str,
-        plan: &BidiVisualPlan,
-        missing_indices: &[usize],
-        to_promote: &[((FontId, u32), bool, &str)],
+        ctx: BidiLineContext<'_>,
+        hit: BidiPartialHit<'_>,
     ) -> Option<LineLayout> {
+        let BidiPartialHit {
+            sized_font,
+            space,
+            plan,
+            missing_indices,
+            to_promote,
+        } = hit;
         // Shape deduplicated missing words in compact same-direction batches.
         // Each tuple: `(word_str, is_rtl, has_left_space, has_right_space, repeated_in_line)`.
         let mut unique_misses = SmallVec::<[(&str, bool, bool, bool, bool); 16]>::new();
@@ -2226,11 +2198,10 @@ impl ShapedWordCache {
 
         for &word_ix in missing_indices {
             let span = plan.words[word_ix];
-            if span.is_split && plan.base_level == 0 {
-                // Split token inside an LTR paragraph (e.g. `"צהריים?"`); shape full line.
+            if span.is_split {
                 return None;
             }
-            let word_str = &text[span.start..span.end];
+            let word_str = &ctx.text[span.start..span.end];
             if let Some(pos) = unique_misses.iter().position(|&(w, rtl, l, r, _)| {
                 w == word_str
                     && rtl == span.is_rtl
@@ -2309,8 +2280,8 @@ impl ShapedWordCache {
                 let line = shape_single_font_line(word_str, word_is_ascii, sized_font);
                 let (raw, _) = extract_word_cache_glyphs(
                     state,
-                    font_id,
-                    font_size,
+                    ctx.font_id,
+                    ctx.font_size,
                     sized_font,
                     &line,
                     word_str,
@@ -2323,7 +2294,7 @@ impl ShapedWordCache {
                     &raw,
                     0,
                     raw.len(),
-                    font_id,
+                    ctx.font_id,
                     line_width,
                     Some(space),
                     VisualWord {
@@ -2439,8 +2410,8 @@ impl ShapedWordCache {
             let line = shape_single_font_line(&batch_text, batch_is_ascii, sized_font);
             let (raw, _) = extract_word_cache_glyphs(
                 state,
-                font_id,
-                font_size,
+                ctx.font_id,
+                ctx.font_size,
                 sized_font,
                 &line,
                 &batch_text,
@@ -2466,7 +2437,10 @@ impl ShapedWordCache {
             }
             if visual_leading_space {
                 let sp = raw.get(raw_ix)?;
-                if sp.font_id != font_id || sp.is_emoji || sp.id != space.space_glyph || sp.y != 0.0
+                if sp.font_id != ctx.font_id
+                    || sp.is_emoji
+                    || sp.id != space.space_glyph
+                    || sp.y != 0.0
                 {
                     return None;
                 }
@@ -2485,7 +2459,7 @@ impl ShapedWordCache {
                     &raw,
                     start_ix,
                     end_ix,
-                    font_id,
+                    ctx.font_id,
                     line_width,
                     Some(space),
                     span,
@@ -2494,14 +2468,14 @@ impl ShapedWordCache {
                     if !(is_rtl && !word_str.chars().any(is_strong_rtl_char))
                         && let Some(mut cache) = self.0.try_write()
                     {
-                        cache.insert_word_dir(exact_key, is_rtl, word_str, None);
+                        cache.insert_word_dir(ctx.exact_key, is_rtl, word_str, None);
                     }
                     return None;
                 };
                 fresh_words[u_ix] = Some(shaped);
                 if pos + 1 < batch_visual_words.len() || visual_trailing_space {
                     let sp = raw.get(raw_ix)?;
-                    if sp.font_id != font_id
+                    if sp.font_id != ctx.font_id
                         || sp.is_emoji
                         || sp.id != space.space_glyph
                         || sp.y != 0.0
@@ -2530,16 +2504,32 @@ impl ShapedWordCache {
 
         let layout = {
             let cache = self.0.read();
-            let cur_ltr_primary = cache.current.fonts.get(&space_key).map(|f| &f.words);
-            let prev_ltr_primary = cache.previous.fonts.get(&space_key).map(|f| &f.words);
-            let cur_rtl_primary = cache.current.rtl_fonts.get(&space_key).map(|f| &f.words);
-            let prev_rtl_primary = cache.previous.rtl_fonts.get(&space_key).map(|f| &f.words);
-            let (cur_ltr_exact, prev_ltr_exact, cur_rtl_exact, prev_rtl_exact) = if use_linear {
+            let cur_ltr_primary = cache.current.fonts.get(&ctx.space_key).map(|f| &f.words);
+            let prev_ltr_primary = cache.previous.fonts.get(&ctx.space_key).map(|f| &f.words);
+            let cur_rtl_primary = cache
+                .current
+                .rtl_fonts
+                .get(&ctx.space_key)
+                .map(|f| &f.words);
+            let prev_rtl_primary = cache
+                .previous
+                .rtl_fonts
+                .get(&ctx.space_key)
+                .map(|f| &f.words);
+            let (cur_ltr_exact, prev_ltr_exact, cur_rtl_exact, prev_rtl_exact) = if ctx.use_linear {
                 (
-                    cache.current.fonts.get(&exact_key).map(|f| &f.words),
-                    cache.previous.fonts.get(&exact_key).map(|f| &f.words),
-                    cache.current.rtl_fonts.get(&exact_key).map(|f| &f.words),
-                    cache.previous.rtl_fonts.get(&exact_key).map(|f| &f.words),
+                    cache.current.fonts.get(&ctx.exact_key).map(|f| &f.words),
+                    cache.previous.fonts.get(&ctx.exact_key).map(|f| &f.words),
+                    cache
+                        .current
+                        .rtl_fonts
+                        .get(&ctx.exact_key)
+                        .map(|f| &f.words),
+                    cache
+                        .previous
+                        .rtl_fonts
+                        .get(&ctx.exact_key)
+                        .map(|f| &f.words),
                 )
             } else {
                 (None, None, None, None)
@@ -2553,7 +2543,7 @@ impl ShapedWordCache {
             let mut total_word_bytes = 0usize;
 
             for (word_ix, span) in plan.words.iter().enumerate() {
-                let word_str = &text[span.start..span.end];
+                let word_str = &ctx.text[span.start..span.end];
                 total_word_bytes += word_str.len();
                 let (word_ref, word_scale) = if miss_cursor < missing_indices.len()
                     && missing_indices[miss_cursor] == word_ix
@@ -2580,7 +2570,7 @@ impl ShapedWordCache {
                     let (cached, scale) = cur_p
                         .and_then(|m| m.get(word_str))
                         .or_else(|| prev_p.and_then(|m| m.get(word_str)))
-                        .map(|entry| (entry, linear_scale))
+                        .map(|entry| (entry, ctx.linear_scale))
                         .or_else(|| {
                             cur_e
                                 .and_then(|m| m.get(word_str))
@@ -2602,13 +2592,9 @@ impl ShapedWordCache {
                 resolved.push((word_ref, word_scale));
             }
 
-            let space_count = text.len() - total_word_bytes;
+            let space_count = ctx.text.len() - total_word_bytes;
             assemble_bidi_line_from_words(
-                font_id,
-                font_size,
-                max_ascent,
-                max_descent,
-                text.len(),
+                ctx,
                 space,
                 plan,
                 all_primary,
@@ -2621,7 +2607,7 @@ impl ShapedWordCache {
             if !to_promote.is_empty() {
                 cache.promote_from_previous_dir(to_promote);
             }
-            let inv_scale = 1.0 / linear_scale;
+            let inv_scale = 1.0 / ctx.linear_scale;
             for ((word_str, is_rtl, _, _, repeated_in_line), shaped) in
                 unique_misses.into_iter().zip(fresh_words)
             {
@@ -2631,15 +2617,13 @@ impl ShapedWordCache {
                 if word_str.len() > MAX_CACHED_WORD_BYTES {
                     continue;
                 }
-                // Never cache bidi-split tokens (such as `"128."` split into `[RTL ".", LTR "128"]`)
-                // so they cannot collide with unsplit tokens or context-dependent neutral ordering.
                 if is_rtl && !word_str.chars().any(is_strong_rtl_char) {
                     continue;
                 }
-                let (target_key, shaped) = if use_linear && shaped.is_primary() {
-                    (space_key, shaped.normalized(inv_scale))
+                let (target_key, shaped) = if ctx.use_linear && shaped.is_primary() {
+                    (ctx.space_key, shaped.normalized(inv_scale))
                 } else {
-                    (exact_key, shaped)
+                    (ctx.exact_key, shaped)
                 };
                 if cache.contains_word_dir(target_key, is_rtl, word_str)
                     || repeated_in_line
@@ -2653,37 +2637,34 @@ impl ShapedWordCache {
         Some(layout)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn layout_bidi_whole_line_and_harvest(
         &self,
         state: &RwLock<AppleTextSystemState>,
-        font_id: FontId,
-        has_custom_features: bool,
-        run_index: usize,
-        space_key: (FontId, u32),
-        exact_key: (FontId, u32),
-        use_linear: bool,
-        linear_scale: f64,
-        font_size: Pixels,
-        max_ascent: f32,
-        max_descent: f32,
+        ctx: BidiLineContext<'_>,
         sized_font: &CTFont,
         mut cached_space: Option<SpaceMetricsEntry>,
-        text: &str,
         plan: &BidiVisualPlan,
     ) -> WordLayoutOutcome {
-        let line = shape_single_font_line(text, false, sized_font);
+        let line = shape_single_font_line(ctx.text, false, sized_font);
         let Some((raw, all_primary)) = extract_word_cache_glyphs(
-            state, font_id, font_size, sized_font, &line, text, false, true, true,
+            state,
+            ctx.font_id,
+            ctx.font_size,
+            sized_font,
+            &line,
+            ctx.text,
+            false,
+            true,
+            true,
         ) else {
-            let utf16_len = text.encode_utf16().count() as CFIndex;
+            let utf16_len = ctx.text.encode_utf16().count() as CFIndex;
             return WordLayoutOutcome::FallbackLine {
                 line,
                 sized_font: sized_font.clone(),
-                run_index,
+                run_index: ctx.run_index,
                 utf16_len,
-                max_ascent,
-                max_descent,
+                max_ascent: ctx.max_ascent,
+                max_descent: ctx.max_descent,
             };
         };
         let line_width = line.get_typographic_bounds().width;
@@ -2702,7 +2683,7 @@ impl ShapedWordCache {
                     });
                 }
                 vec![ShapedRun {
-                    font_id,
+                    font_id: ctx.font_id,
                     glyphs: shaped_glyphs,
                 }]
             }
@@ -2730,11 +2711,11 @@ impl ShapedWordCache {
         };
         let layout = LineLayout {
             runs,
-            font_size,
+            font_size: ctx.font_size,
             width: line_width.into(),
-            ascent: max_ascent.into(),
-            descent: max_descent.into(),
-            len: text.len(),
+            ascent: ctx.max_ascent.into(),
+            descent: ctx.max_descent.into(),
+            len: ctx.text.len(),
         };
 
         // Map `raw` onto `plan` in visual left-to-right order; if Core Text's bidi order or
@@ -2747,24 +2728,28 @@ impl ShapedWordCache {
         let cached_support;
         if let Some(mut cache) = self.0.try_write() {
             if cached_space.is_none() {
-                cached_space = cache.space_metrics.get(&space_key).copied();
+                cached_space = cache.space_metrics.get(&ctx.space_key).copied();
             }
             if matches!(cached_space, Some(SpaceMetricsEntry::Unsupported)) {
                 return WordLayoutOutcome::LaidOut(layout);
             }
             for (word_ix, &span) in plan.words.iter().enumerate() {
-                let word_str = &text[span.start..span.end];
+                let word_str = &ctx.text[span.start..span.end];
                 if span.is_split || word_str.len() > MAX_CACHED_WORD_BYTES {
                     continue;
                 }
                 let (start_ix, end_ix) = word_ranges[word_ix];
-                let target_key = if use_linear {
+                let target_key = if ctx.use_linear {
                     let is_primary = raw[start_ix..end_ix]
                         .iter()
-                        .all(|g| g.font_id == font_id && !g.is_emoji);
-                    if is_primary { space_key } else { exact_key }
+                        .all(|g| g.font_id == ctx.font_id && !g.is_emoji);
+                    if is_primary {
+                        ctx.space_key
+                    } else {
+                        ctx.exact_key
+                    }
                 } else {
-                    exact_key
+                    ctx.exact_key
                 };
                 if cache.contains_word_dir(target_key, span.is_rtl, word_str)
                     || cache.record_seen_dir(target_key, span.is_rtl, word_str)
@@ -2776,35 +2761,33 @@ impl ShapedWordCache {
                 return WordLayoutOutcome::LaidOut(layout);
             }
             if let Some(SpaceMetricsEntry::Supported(stored_space)) = cached_space {
-                let space = stored_space.scaled(linear_scale);
-                if verify_bidi_spaces(&raw, font_id, space, line_width, plan) {
+                let space = stored_space.scaled(ctx.linear_scale);
+                if verify_bidi_spaces(&raw, ctx.font_id, space, line_width, plan) {
                     harvest_selected_bidi_words(
                         &mut cache,
-                        font_id,
-                        space_key,
-                        use_linear,
-                        linear_scale,
-                        text,
-                        plan,
-                        &word_ranges,
-                        &to_harvest,
-                        &raw,
-                        line_width,
-                        space,
+                        ctx,
+                        &BidiHarvestBatch {
+                            plan,
+                            word_ranges: &word_ranges,
+                            to_harvest: &to_harvest,
+                            raw: &raw,
+                            line_width,
+                            space,
+                        },
                     );
                 }
                 return WordLayoutOutcome::LaidOut(layout);
             }
-            cached_support = cache.font_support.get(&font_id).copied();
+            cached_support = cache.font_support.get(&ctx.font_id).copied();
             if matches!(cached_support, Some(FontWordCacheSupport::Unsupported)) {
-                cache.insert_space_metrics(space_key, SpaceMetricsEntry::Unsupported);
+                cache.insert_space_metrics(ctx.space_key, SpaceMetricsEntry::Unsupported);
                 return WordLayoutOutcome::LaidOut(layout);
             }
         } else {
             return WordLayoutOutcome::LaidOut(layout);
         }
 
-        let space_glyph = state.read().fonts[font_id.0]
+        let space_glyph = state.read().fonts[ctx.font_id.0]
             .font
             .glyph_for_char(' ')
             .and_then(|gid| CGGlyph::try_from(gid).ok());
@@ -2812,44 +2795,42 @@ impl ShapedWordCache {
             let Some(space_glyph) = space_glyph else {
                 return FontWordCacheSupport::Unsupported;
             };
-            classify_font_word_cache_support(sized_font, space_glyph, has_custom_features)
+            classify_font_word_cache_support(sized_font, space_glyph, ctx.has_custom_features)
         });
         let computed = match (support, space_glyph) {
             (FontWordCacheSupport::Unsupported, _) | (_, None) => SpaceMetricsEntry::Unsupported,
             (support, Some(space_glyph)) => compute_space_metrics(
                 state,
-                font_id,
-                font_size,
+                ctx.font_id,
+                ctx.font_size,
                 sized_font,
                 space_glyph,
                 support == FontWordCacheSupport::BoundarySensitive,
             ),
         };
         let stored_entry = match computed {
-            SpaceMetricsEntry::Supported(space) if use_linear => {
-                SpaceMetricsEntry::Supported(space.scaled(1.0 / linear_scale))
+            SpaceMetricsEntry::Supported(space) if ctx.use_linear => {
+                SpaceMetricsEntry::Supported(space.scaled(1.0 / ctx.linear_scale))
             }
             other => other,
         };
         if let Some(mut cache) = self.0.try_write() {
-            cache.font_support.entry(font_id).or_insert(support);
-            cache.insert_space_metrics(space_key, stored_entry);
+            cache.font_support.entry(ctx.font_id).or_insert(support);
+            cache.insert_space_metrics(ctx.space_key, stored_entry);
             if let SpaceMetricsEntry::Supported(space) = computed
-                && verify_bidi_spaces(&raw, font_id, space, line_width, plan)
+                && verify_bidi_spaces(&raw, ctx.font_id, space, line_width, plan)
             {
                 harvest_selected_bidi_words(
                     &mut cache,
-                    font_id,
-                    space_key,
-                    use_linear,
-                    linear_scale,
-                    text,
-                    plan,
-                    &word_ranges,
-                    &to_harvest,
-                    &raw,
-                    line_width,
-                    space,
+                    ctx,
+                    &BidiHarvestBatch {
+                        plan,
+                        word_ranges: &word_ranges,
+                        to_harvest: &to_harvest,
+                        raw: &raw,
+                        line_width,
+                        space,
+                    },
                 );
             }
         }
@@ -3095,25 +3076,47 @@ fn harvest_bidi_word_range(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn harvest_selected_bidi_words(
-    cache: &mut ShapedWordCacheState,
-    primary_font_id: FontId,
+#[derive(Clone, Copy)]
+struct BidiLineContext<'a> {
+    font_id: FontId,
+    has_custom_features: bool,
+    run_index: usize,
     space_key: (FontId, u32),
+    exact_key: (FontId, u32),
     use_linear: bool,
     linear_scale: f64,
-    text: &str,
-    plan: &BidiVisualPlan,
-    word_ranges: &[(usize, usize)],
-    to_harvest: &[(usize, (FontId, u32), bool)],
-    raw: &[RawGlyph],
+    font_size: Pixels,
+    max_ascent: f32,
+    max_descent: f32,
+    text: &'a str,
+}
+
+struct BidiPartialHit<'a> {
+    sized_font: &'a CTFont,
+    space: SpaceMetrics,
+    plan: &'a BidiVisualPlan,
+    missing_indices: &'a [usize],
+    to_promote: &'a [((FontId, u32), bool, &'a str)],
+}
+
+struct BidiHarvestBatch<'a> {
+    plan: &'a BidiVisualPlan,
+    word_ranges: &'a [(usize, usize)],
+    to_harvest: &'a [(usize, (FontId, u32), bool)],
+    raw: &'a [RawGlyph],
     line_width: f64,
     space: SpaceMetrics,
+}
+
+fn harvest_selected_bidi_words(
+    cache: &mut ShapedWordCacheState,
+    ctx: BidiLineContext<'_>,
+    batch: &BidiHarvestBatch<'_>,
 ) {
-    let inv_scale = 1.0 / linear_scale;
-    for &(word_ix, target_key, is_rtl) in to_harvest {
-        let span = plan.words[word_ix];
-        let word_str = &text[span.start..span.end];
+    let inv_scale = 1.0 / ctx.linear_scale;
+    for &(word_ix, target_key, is_rtl) in batch.to_harvest {
+        let span = batch.plan.words[word_ix];
+        let word_str = &ctx.text[span.start..span.end];
         let already_covered = cache
             .current
             .table(is_rtl)
@@ -3124,25 +3127,25 @@ fn harvest_selected_bidi_words(
                     w.matches_context(
                         span.has_left_space,
                         span.has_right_space,
-                        space.boundary_context_sensitive,
+                        batch.space.boundary_context_sensitive,
                     )
                 })
             });
         if already_covered {
             continue;
         }
-        let (start_ix, end_ix) = word_ranges[word_ix];
+        let (start_ix, end_ix) = batch.word_ranges[word_ix];
         let word = harvest_bidi_word_range(
-            raw,
+            batch.raw,
             start_ix,
             end_ix,
-            primary_font_id,
-            line_width,
-            Some(space),
+            ctx.font_id,
+            batch.line_width,
+            Some(batch.space),
             span,
         )
         .map(|w| {
-            if use_linear && target_key == space_key && w.is_primary() {
+            if ctx.use_linear && target_key == ctx.space_key && w.is_primary() {
                 w.normalized(inv_scale)
             } else {
                 w
@@ -3152,13 +3155,8 @@ fn harvest_selected_bidi_words(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assemble_bidi_line_from_words<'a>(
-    font_id: FontId,
-    font_size: Pixels,
-    max_ascent: f32,
-    max_descent: f32,
-    text_len: usize,
+    ctx: BidiLineContext<'_>,
     space: SpaceMetrics,
     plan: &BidiVisualPlan,
     all_primary: bool,
@@ -3214,15 +3212,18 @@ fn assemble_bidi_line_from_words<'a>(
         let runs = if glyphs.is_empty() {
             Vec::new()
         } else {
-            vec![ShapedRun { font_id, glyphs }]
+            vec![ShapedRun {
+                font_id: ctx.font_id,
+                glyphs,
+            }]
         };
         return LineLayout {
             runs,
-            font_size,
+            font_size: ctx.font_size,
             width: x.into(),
-            ascent: max_ascent.into(),
-            descent: max_descent.into(),
-            len: text_len,
+            ascent: ctx.max_ascent.into(),
+            descent: ctx.max_descent.into(),
+            len: ctx.text.len(),
         };
     }
 
@@ -3246,7 +3247,7 @@ fn assemble_bidi_line_from_words<'a>(
         match token {
             VisualToken::Space { start, end, is_rtl } => {
                 let count = end - start;
-                let glyphs = push_run_glyphs(&mut runs, font_id, count);
+                let glyphs = push_run_glyphs(&mut runs, ctx.font_id, count);
                 for k in 0..count {
                     glyphs.push(ShapedGlyph {
                         id: space_glyph_id,
@@ -3270,7 +3271,7 @@ fn assemble_bidi_line_from_words<'a>(
                 let scale_f32 = scale as f32;
                 match word.fallback_runs.as_deref() {
                     None => {
-                        let glyphs = push_run_glyphs(&mut runs, font_id, word.glyphs.len());
+                        let glyphs = push_run_glyphs(&mut runs, ctx.font_id, word.glyphs.len());
                         for g in word.glyphs.iter() {
                             glyphs.push(ShapedGlyph {
                                 id: GlyphId(g.id as u32),
@@ -3331,11 +3332,11 @@ fn assemble_bidi_line_from_words<'a>(
 
     LineLayout {
         runs,
-        font_size,
+        font_size: ctx.font_size,
         width: x.into(),
-        ascent: max_ascent.into(),
-        descent: max_descent.into(),
-        len: text_len,
+        ascent: ctx.max_ascent.into(),
+        descent: ctx.max_descent.into(),
+        len: ctx.text.len(),
     }
 }
 
@@ -6839,5 +6840,51 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn split_bidi_tokens_shape_full_line_in_both_paragraph_directions() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font(".SystemUIFont")).unwrap();
+        let size = px(14.0);
+
+        let warm_rtl = "שלום לכולם שלום לכולם ";
+        let warm_rtl_runs = [FontRun {
+            font_id,
+            len: warm_rtl.len(),
+        }];
+        for _ in 0..2 {
+            let expected = layout_uncached(&fonts, warm_rtl, size, &warm_rtl_runs);
+            let actual = fonts.layout_line(warm_rtl, size, &warm_rtl_runs);
+            assert_layout_matches(&actual, &expected, "warm rtl");
+        }
+
+        let warm_ltr = "Hello world Hello world ";
+        let warm_ltr_runs = [FontRun {
+            font_id,
+            len: warm_ltr.len(),
+        }];
+        for _ in 0..2 {
+            let expected = layout_uncached(&fonts, warm_ltr, size, &warm_ltr_runs);
+            let actual = fonts.layout_line(warm_ltr, size, &warm_ltr_runs);
+            assert_layout_matches(&actual, &expected, "warm ltr");
+        }
+
+        for split_line in [
+            "שלום לכולם aא שלום לכולם ",
+            "שלום לכולם אa שלום לכולם ",
+            "שלום לכולם 128. שלום לכולם ",
+            "Hello world aא Hello world ",
+            "Hello world אa Hello world ",
+            "Hello world צהריים? Hello world ",
+        ] {
+            let runs = [FontRun {
+                font_id,
+                len: split_line.len(),
+            }];
+            let expected = layout_uncached(&fonts, split_line, size, &runs);
+            let actual = fonts.layout_line(split_line, size, &runs);
+            assert_layout_matches(&actual, &expected, split_line);
+        }
     }
 }
