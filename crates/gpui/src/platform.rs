@@ -1718,6 +1718,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_native_titlebar_visibility(&self, _visible: bool) {}
     fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {}
     fn minimize(&self);
+    /// See [`Window::hide_window`].
+    fn hide(&self) -> bool {
+        false
+    }
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;

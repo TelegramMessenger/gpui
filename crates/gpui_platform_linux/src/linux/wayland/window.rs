@@ -189,6 +189,8 @@ pub(super) struct WaylandWindowState {
     resize_throttle: bool,
     /// Waits until the size stays the same for a while, which ends a resize.
     resize_pause: Option<Task<()>>,
+    /// Hides the window once it is done with the current configure or frame.
+    hiding: Option<Task<()>>,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -350,69 +352,22 @@ impl WaylandSurfaceState {
         }
 
         // All other WindowKinds result in a regular xdg surface
-        let xdg_surface = globals
-            .wm_base
-            .get_xdg_surface(&surface, &globals.qh, surface.id());
-
-        let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
-
-        // Compositors match the window to its application as soon as the toplevel
-        // exists, so the app ID must be set before the slow renderer creation.
-        if let Some(title) = params
-            .titlebar
-            .as_ref()
-            .and_then(|titlebar| titlebar.title.as_ref())
-        {
-            toplevel.set_title(wayland_string(title));
-        }
-        if let Some(app_id) = params.app_id.as_ref() {
-            toplevel.set_app_id(wayland_string(app_id));
-        }
-
-        let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
-
-        if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
-            toplevel.set_parent(xdg_parent.as_ref());
-        }
-
-        let dialog = if params.kind == WindowKind::Dialog {
-            globals.dialog.as_ref().map(|dialog| {
-                let xdg_dialog = dialog.get_xdg_dialog(&toplevel, &globals.qh, ());
-                xdg_dialog.set_modal();
-                xdg_dialog
-            })
-        } else {
-            None
-        };
-
-        let mut min_size = Size::default();
-        if let Some(size) = params.window_min_size {
-            let (width, height) = clamp_wayland_min_size(size);
-            toplevel.set_min_size(width, height);
-            min_size = gpui::size(px(width as f32), px(height as f32));
-        }
-
-        // Attempt to set up window decorations based on the requested configuration
-        let decoration = globals
-            .decoration_manager
-            .as_ref()
-            .map(|decoration_manager| {
-                decoration_manager.get_toplevel_decoration(&toplevel, &globals.qh, surface.id())
-            });
-
-        Ok(WaylandSurfaceState::Xdg(WaylandXdgSurfaceState {
-            xdg_surface,
-            toplevel,
-            decoration,
-            dialog,
+        let title = params.titlebar.as_ref().and_then(|it| it.title.as_ref());
+        Ok(WaylandSurfaceState::Xdg(WaylandXdgSurfaceState::new(
+            surface,
+            globals,
+            params.kind.clone(),
+            title.map(|title| title.as_ref()),
+            params.app_id.as_deref(),
+            parent.as_ref(),
+            params.window_min_size,
             target_output,
-            min_size,
-            configure_bounds: None,
-        }))
+        )))
     }
 }
 
 pub(super) struct WaylandXdgSurfaceState {
+    kind: WindowKind,
     xdg_surface: xdg_surface::XdgSurface,
     toplevel: xdg_toplevel::XdgToplevel,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
@@ -426,6 +381,72 @@ pub(super) struct WaylandXdgSurfaceState {
 }
 
 impl WaylandXdgSurfaceState {
+    fn new(
+        surface: &wl_surface::WlSurface,
+        globals: &Globals,
+        kind: WindowKind,
+        title: Option<&str>,
+        app_id: Option<&str>,
+        parent: Option<&WaylandWindowStatePtr>,
+        window_min_size: Option<Size<Pixels>>,
+        target_output: Option<wl_output::WlOutput>,
+    ) -> Self {
+        let xdg_surface = globals
+            .wm_base
+            .get_xdg_surface(surface, &globals.qh, surface.id());
+
+        let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
+
+        // Compositors match the window to its application as soon as the toplevel
+        // exists, so the app ID must be set before the slow renderer creation.
+        if let Some(title) = title {
+            toplevel.set_title(wayland_string(title));
+        }
+        if let Some(app_id) = app_id {
+            toplevel.set_app_id(wayland_string(app_id));
+        }
+
+        if kind == WindowKind::Floating || kind == WindowKind::Dialog {
+            toplevel.set_parent(parent.and_then(|parent| parent.toplevel()).as_ref());
+        }
+
+        let dialog = if kind == WindowKind::Dialog {
+            globals.dialog.as_ref().map(|dialog| {
+                let xdg_dialog = dialog.get_xdg_dialog(&toplevel, &globals.qh, ());
+                xdg_dialog.set_modal();
+                xdg_dialog
+            })
+        } else {
+            None
+        };
+
+        let mut min_size = Size::default();
+        if let Some(size) = window_min_size {
+            let (width, height) = clamp_wayland_min_size(size);
+            toplevel.set_min_size(width, height);
+            min_size = gpui::size(px(width as f32), px(height as f32));
+        }
+
+        // Attempt to set up window decorations based on the requested configuration
+        let decoration = globals
+            .decoration_manager
+            .as_ref()
+            .map(|decoration_manager| {
+                decoration_manager.get_toplevel_decoration(&toplevel, &globals.qh, surface.id())
+            });
+
+        Self {
+            kind,
+            xdg_surface,
+            toplevel,
+            decoration,
+            dialog,
+            target_output,
+            min_size,
+            configure_bounds: None,
+        }
+    }
+
     /// Asks for fullscreen on the display that the window is on. The compositor knows it, unless
     /// `display` is still unknown because the window is just opening.
     fn set_fullscreen(&self, display: Option<&ObjectId>) {
@@ -815,15 +836,6 @@ impl WaylandWindowState {
             )?
         };
 
-        if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
-            // Set max window size based on the GPU's maximum texture dimension.
-            // This prevents the window from being resized larger than what the GPU can render.
-            let max_texture_size = renderer.max_texture_size() as i32;
-            xdg_state
-                .toplevel
-                .set_max_size(max_texture_size, max_texture_size);
-        }
-
         if !options.is_resizable {
             let mut fixed_sizes = globals.fixed_sizes.borrow_mut();
             fixed_sizes.insert(surface.id(), bounds.size);
@@ -834,7 +846,7 @@ impl WaylandWindowState {
             .and(options.titlebar)
             .and_then(|titlebar| titlebar.title)
             .unwrap_or_default();
-        Ok(Self {
+        let state = Self {
             surface_state,
             parent,
             children: FxHashMap::default(),
@@ -872,6 +884,7 @@ impl WaylandWindowState {
             deferred_configure: None,
             resize_throttle: false,
             resize_pause: None,
+            hiding: None,
             client,
             appearance,
             handle,
@@ -881,7 +894,19 @@ impl WaylandWindowState {
             window_controls: WindowControls::default(),
             client_inset: None,
             client_corner_radii: Corners::default(),
-        })
+        };
+        state.limit_to_texture_size();
+        Ok(state)
+    }
+
+    /// Keeps the user from making a toplevel larger than what the GPU can draw.
+    fn limit_to_texture_size(&self) {
+        if let Some(toplevel) = self.surface_state.toplevel()
+            && let Some(renderer) = &self.common.renderer
+        {
+            let size = renderer.max_texture_size() as i32;
+            toplevel.set_max_size(size, size);
+        }
     }
 
     pub(super) fn is_transparent(&self) -> bool {
@@ -1136,7 +1161,7 @@ impl PresentationState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameLoop {
     Unconfigured,
-    /// Not configured yet, and opened with `show: false`.
+    /// Not configured yet, and opened with `show: false` or hidden.
     UnconfiguredHidden,
     /// Configured, but without a buffer until the window is activated.
     Hidden,
@@ -1237,6 +1262,7 @@ impl Drop for WaylandWindow {
         state.surface.destroy();
 
         state.resize_pause = None;
+        state.hiding = None;
         state.globals.fixed_sizes.borrow_mut().remove(&surface_id);
         client.drop_window(&surface_id);
         let state_ptr = self.0.clone();
@@ -1445,17 +1471,23 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    fn child_popups(&self) -> Vec<Self> {
+        let state = self.state.borrow();
+        let client = state.client.get_client();
+        let mut client = client.borrow_mut();
+        let children = state.children.keys();
+        children
+            .filter_map(|child| get_window(&mut client, child))
+            .filter(|child| child.popup_parent().is_some())
+            .collect()
+    }
+
     /// Destroys the popups anchored to this window, the innermost first. Their windows close
     /// only after this one, but destroying a popup before its child is a protocol error, which
     /// disconnects the application.
     fn destroy_child_popups(&self) {
-        let state = self.state.borrow();
-        let client = state.client.get_client();
-        for child in state.children.keys() {
-            let child = get_window(&mut client.borrow_mut(), child);
-            if let Some(child) = child.filter(|child| child.popup_parent().is_some()) {
-                child.destroy_popup();
-            }
+        for child in self.child_popups() {
+            child.destroy_popup();
         }
     }
 
@@ -1477,7 +1509,7 @@ impl WaylandWindowStatePtr {
             .is_some_and(|xdg_surface| !xdg_surface.is_alive())
     }
 
-    /// Whether the window was opened with `show: false` and hasn't been activated since.
+    /// Whether the window was opened with `show: false` or hidden, and hasn't been activated since.
     pub(crate) fn is_hidden(&self) -> bool {
         matches!(
             self.frame_loop.get(),
@@ -1739,10 +1771,96 @@ impl WaylandWindowStatePtr {
             .note_presented(&state.globals.executor, release);
     }
 
-    /// Draws the first frame of a window that was opened with `show: false`.
+    /// Takes a toplevel off the screen until it is activated. Returns whether the window is one.
+    fn hide(&self) -> bool {
+        let mut state = self.state.borrow_mut();
+        let is_toplevel = state.surface_state.toplevel().is_some();
+        if is_toplevel && !self.is_hidden() {
+            let window = self.clone();
+            let unmap = async move { window.unmap() };
+            state.hiding = Some(state.globals.executor.spawn(unmap));
+        }
+        is_toplevel
+    }
+
+    /// Leaves a toplevel as if it had been opened with `show: false`.
+    ///
+    /// It is on the screen as long as it has a buffer. Once it has none, the compositor forgets
+    /// what it knew about it, so the surface gets a new toplevel.
+    fn unmap(&self) {
+        let popups = self.child_popups();
+        self.destroy_child_popups();
+        {
+            let mut state = self.state.borrow_mut();
+            let state = &mut *state;
+            let WaylandSurfaceState::Xdg(xdg) = &state.surface_state else {
+                return;
+            };
+            let kind = xdg.kind.clone();
+            let min_size = (xdg.min_size != Size::default()).then_some(xdg.min_size);
+            let target_output = xdg.target_output.clone();
+            if let Some(decoration) = &xdg.decoration {
+                decoration.destroy();
+            }
+            state.surface_state.destroy();
+            state.common.release_buffers();
+            state.common.visibility = WindowVisibility::Hidden;
+            set_crop(state.viewport.as_ref(), &mut state.crop, None);
+            state.surface.attach(None, 0, 0);
+            state.surface.commit();
+
+            state.pending_client_resize = None;
+            state.unanswered_resizes.clear();
+            state.presentation = PresentationState::Unpresented;
+            state.pending_frame_callback = None;
+            state.in_progress_configure = None;
+            state.deferred_configure = None;
+            state.resize_throttle = false;
+            let xdg = WaylandXdgSurfaceState::new(
+                &state.surface,
+                &state.globals,
+                kind,
+                Some(&state.title),
+                state.app_id.as_deref(),
+                state.parent.as_ref(),
+                min_size,
+                target_output,
+            );
+            if let Some(decoration) = &xdg.decoration {
+                decoration.set_mode(state.decorations.to_xdg());
+            }
+            if state.maximized {
+                xdg.toplevel.set_maximized();
+            }
+            if state.fullscreen {
+                xdg.set_fullscreen(state.display.as_ref().map(|(id, _)| id));
+            }
+            state.surface_state = WaylandSurfaceState::Xdg(xdg);
+            state.limit_to_texture_size();
+            self.frame_loop.set(FrameLoop::UnconfiguredHidden);
+            state.surface.commit();
+        }
+        let client = self.state.borrow().client.clone();
+        client.unfocus_hidden_window(self);
+        self.report_visibility(WindowVisibility::Hidden);
+        popups.iter().for_each(Self::close);
+    }
+
+    /// Draws the first frame of a window that was opened with `show: false` or hidden.
     fn show(&self) {
         {
             let mut state = self.state.borrow_mut();
+            state.hiding = None;
+            if self.is_hidden() && !state.common.visibility.is_visible() {
+                state.common.visibility = WindowVisibility::Visible;
+                let window = self.clone();
+                let client = state.client.clone();
+                let report = async move {
+                    window.report_visibility(WindowVisibility::Visible);
+                    client.focus_shown_window(&window);
+                };
+                state.globals.executor.spawn(report).detach();
+            }
             if state.common.visibility.is_visible() {
                 state.common.buffer_release = Default::default();
             }
@@ -1820,6 +1938,10 @@ impl WaylandWindowStatePtr {
         let mut looks_different = true;
         if let Some(mut configure) = configure {
             let mut state = self.state.borrow_mut();
+            // The compositor doesn't know that the window is hidden.
+            if self.is_hidden() {
+                configure.visibility = state.common.visibility;
+            }
             let was_maximized = state.maximized;
             let was_fullscreen = state.fullscreen;
             let fullscreen_changed = state.fullscreen != configure.fullscreen;
@@ -2830,6 +2952,10 @@ impl PlatformWindow for WaylandWindow {
                 .is_some_and(Renderer::supports_subpixel_text)
     }
 
+    fn hide(&self) -> bool {
+        self.0.hide()
+    }
+
     fn minimize(&self) {
         if let Some(toplevel) = self.borrow().surface_state.toplevel() {
             toplevel.set_minimized();
@@ -3806,6 +3932,7 @@ mod fullscreen_output_tests {
         let surface = compositor.create_surface(&handle, ());
         let xdg_surface = wm_base.get_xdg_surface(&surface, &handle, ());
         let window = WaylandXdgSurfaceState {
+            kind: WindowKind::Normal,
             toplevel: xdg_surface.get_toplevel(&handle, ()),
             xdg_surface,
             decoration: None,

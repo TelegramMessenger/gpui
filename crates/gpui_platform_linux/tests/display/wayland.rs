@@ -93,6 +93,32 @@ fn windows_opened_with_show_false_stay_hidden_until_they_are_activated() {
 
 #[test]
 #[ignore = "requires a Vulkan driver"]
+fn hidden_windows_stay_hidden_until_they_are_activated() {
+    run(async |compositor, cx| {
+        let window = open_window(compositor, cx, area(300., 200.), options(RESIZABLE)).await;
+        for _ in 0..3 {
+            compositor.configure(None, &[]);
+            wait_until(cx, |_| compositor.is_window_visible()).await;
+
+            compositor.take_requests();
+            assert!(update(window, cx, |window| window.hide_window()));
+            // A new toplevel, which the compositor has to configure again.
+            wait_until(cx, |_| compositor.size_limits()[1].is_some()).await;
+            compositor.configure(None, &[]);
+            update(window, cx, |window| window.refresh());
+            pause(cx, 300).await;
+            assert!(!compositor.is_window_visible());
+
+            update(window, cx, |window| window.activate_window());
+            wait_until(cx, |_| compositor.is_window_visible()).await;
+            let size = update(window, cx, |window| window.bounds().size);
+            assert_eq!(size, area(300., 200.));
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires a Vulkan driver"]
 fn inner_window_bounds_leave_out_the_client_inset() {
     run(async |compositor, cx| {
         let window = open_window(compositor, cx, area(300., 200.), options(RESIZABLE)).await;

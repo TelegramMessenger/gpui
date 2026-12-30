@@ -573,6 +573,9 @@ pub(crate) struct WaylandClientState {
     enter_token: Option<()>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
+    /// The hidden window that has the focus as far as the compositor knows. Sway leaves it there,
+    /// and sends the keys, until another window gets the focus.
+    hidden_focused_window: Option<WaylandWindowStatePtr>,
     window_order: Vec<ObjectId>,
     loop_handle: LoopHandle<'static, ()>,
     cursor_style: Option<CursorStyle>,
@@ -678,6 +681,7 @@ impl WaylandClientState {
             compose.reset();
         }
         self.pre_edit_text = None;
+        self.hidden_focused_window = None;
         self.keyboard_focused_window.take()
     }
 
@@ -1268,6 +1272,31 @@ impl WaylandClientStatePtr {
             .activation_context()
     }
 
+    /// Takes the keyboard focus from a window that is hidden now.
+    pub(super) fn unfocus_hidden_window(&self, window: &WaylandWindowStatePtr) {
+        let client = self.get_client();
+        let state = client.borrow_mut();
+        let focused = state.keyboard_focused_window.as_ref();
+        if focused.is_some_and(|focused| focused.ptr_eq(window)) {
+            end_keyboard_focus(state);
+            client.borrow_mut().hidden_focused_window = Some(window.clone());
+        }
+    }
+
+    /// Gives the keyboard focus back to a window that isn't hidden any more, if the compositor
+    /// never took it.
+    pub(super) fn focus_shown_window(&self, window: &WaylandWindowStatePtr) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        let focused = state.hidden_focused_window.as_ref();
+        if focused.is_some_and(|focused| focused.ptr_eq(window)) {
+            state.keyboard_focused_window = state.hidden_focused_window.take();
+            state.raise_focused_window(window);
+            drop(state);
+            window.set_focused(true);
+        }
+    }
+
     pub(super) fn move_press(&self, closed: &wl_surface::WlSurface, below: wl_surface::WlSurface) {
         let client = self.get_client();
         client.borrow_mut().serial_tracker.move_press(closed, below);
@@ -1530,6 +1559,11 @@ impl WaylandClientStatePtr {
             && !window.ptr_eq(&closed_window)
         {
             state.keyboard_focused_window = Some(window);
+        }
+        if let Some(window) = state.hidden_focused_window.take()
+            && !window.ptr_eq(&closed_window)
+        {
+            state.hidden_focused_window = Some(window);
         }
         if let Some(window) = state.cursor_hidden_window.take()
             && !window.ptr_eq(&closed_window)
@@ -1937,6 +1971,7 @@ impl WaylandConnection {
             horizontal_modifier: -1.0,
             mouse_focused_window: None,
             keyboard_focused_window: None,
+            hidden_focused_window: None,
             window_order: Vec::new(),
             loop_handle: handle.clone(),
             enter_token: None,
@@ -2847,12 +2882,16 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ObjectId> for WaylandClientStatePtr 
 impl Dispatch<xdg_surface::XdgSurface, ObjectId> for WaylandClientStatePtr {
     fn event(
         state: &mut Self,
-        _: &xdg_surface::XdgSurface,
+        xdg_surface: &xdg_surface::XdgSurface,
         event: xdg_surface::Event,
         surface_id: &ObjectId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // A window that was hidden has another one by now.
+        if !xdg_surface.is_alive() {
+            return;
+        }
         let client = state.get_client();
         let mut state = client.borrow_mut();
         let Some(window) = get_window(&mut state, surface_id) else {
@@ -3301,7 +3340,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 this.handle_keyboard_layout_change();
             }
             wl_keyboard::Event::Enter { surface, .. } => {
-                state.keyboard_focused_window = get_window(&mut state, &surface.id());
+                let window = get_window(&mut state, &surface.id());
+                (state.hidden_focused_window, state.keyboard_focused_window) = match window {
+                    Some(window) if window.is_hidden() => (Some(window), None),
+                    window => (None, window),
+                };
                 if let Some(focused) = state.keyboard_focused_window.clone() {
                     state.raise_focused_window(&focused);
                 }
@@ -5831,6 +5874,58 @@ mod tests {
 
         hidden.0.activate();
         assert_eq!(client.wayland.window_stack(), Some(vec![hidden.0.handle()]));
+    }
+
+    #[test]
+    fn a_hidden_window_has_no_focus_even_if_the_compositor_leaves_it_there() {
+        let mut client = TestClient::connect_with_foreground_executor(&[]);
+        let keyboard = client.enable_keyboard();
+        let window = client.open_window();
+        let surface = window.0.surface();
+        let enter = |client: &TestClient| {
+            let event = wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: surface.clone(),
+                keys: Vec::new(),
+            };
+            client.send(&keyboard, event);
+            let event = wl_keyboard::Event::Modifiers {
+                serial: 1,
+                mods_depressed: 0,
+                mods_latched: 0,
+                mods_locked: 0,
+                group: 0,
+            };
+            client.send(&keyboard, event);
+        };
+        let leave = |client: &TestClient| {
+            let event = wl_keyboard::Event::Leave {
+                serial: 2,
+                surface: surface.clone(),
+            };
+            client.send(&keyboard, event);
+        };
+
+        for (leaves, enters) in [(false, false), (true, false), (true, true)] {
+            enter(&client);
+            assert!(window.is_active());
+            assert!(window.hide());
+            client.dispatch();
+            assert!(window.0.is_hidden() && !window.is_active());
+            if leaves {
+                leave(&client);
+            }
+            if enters {
+                enter(&client);
+            }
+            assert!(!window.is_active() && client.wayland.active_window().is_none());
+
+            // The application activates it while it uses the window.
+            window.activate();
+            assert!(!window.is_active());
+            client.dispatch();
+            assert_eq!(window.is_active(), enters || !leaves);
+        }
     }
 
     #[test]

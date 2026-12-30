@@ -153,7 +153,7 @@ impl TestClient {
     }
 
     /// Like `open_window`, for a popup that can ask for a grab.
-    pub(super) fn open_popup(
+    pub(in crate::linux::wayland) fn open_popup(
         &self,
         parent: &WaylandWindow,
         grab: bool,

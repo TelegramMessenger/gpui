@@ -85,6 +85,7 @@ impl WaylandWindow {
             deferred_configure: None,
             resize_throttle: false,
             resize_pause: None,
+            hiding: None,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
@@ -1431,6 +1432,101 @@ fn show_cancels_buffer_release_for_a_hidden_window() {
     window.0.show();
     assert!(!window.borrow().common.buffer_release.is_hidden());
     assert_eq!(window.0.frame_loop.get(), FrameLoop::Scheduled);
+}
+
+#[test]
+fn a_hidden_window_comes_back_as_it_was() {
+    let mut client = TestClient::connect_with_foreground_executor(&[]);
+    let mut window = client.open_window();
+    window.set_app_id("app");
+    window.set_title("title");
+    window.set_min_size(Some(size(px(300.), px(200.))));
+    let visibilities = Rc::new(RefCell::new(Vec::new()));
+    window.on_visibility_change(Box::new({
+        let visibilities = visibilities.clone();
+        move |visibility| visibilities.borrow_mut().push(visibility)
+    }));
+    let popup = client.open_popup(&window, false).expect("popup");
+    let popup_closed = Rc::new(Cell::new(false));
+    popup.on_close(Box::new({
+        let popup_closed = popup_closed.clone();
+        move || popup_closed.set(true)
+    }));
+    send_toplevel_configure(&window, 640, 480, &[xdg_toplevel::State::Maximized], 1);
+
+    let surface = window.0.surface().id().protocol_id();
+    let old_toplevel = window.0.toplevel().expect("a toplevel");
+    let old_xdg_surface = window.0.xdg_surface().expect("an xdg_surface");
+    assert!(window.hide());
+    // The window still handles what it is in the middle of.
+    assert!(old_toplevel.is_alive() && !window.0.is_hidden());
+
+    client.dispatch();
+    assert!(window.0.is_hidden() && popup.0.is_dismissed() && popup_closed.get());
+    assert!(!old_toplevel.is_alive() && !old_xdg_surface.is_alive());
+    assert_eq!(*visibilities.borrow(), [WindowVisibility::Hidden]);
+    let attached = client.last_request(surface, wl_surface::REQ_ATTACH_OPCODE);
+    assert_eq!(attached, Some(vec![0, 0, 0]));
+
+    // The compositor forgot these.
+    let toplevel = window.0.toplevel().expect("a toplevel").id().protocol_id();
+    let title = client.last_request(toplevel, xdg_toplevel::REQ_SET_TITLE_OPCODE);
+    assert_eq!(title.expect("a title")[0], "title".len() as u32 + 1);
+    let app_id = client.last_request(toplevel, xdg_toplevel::REQ_SET_APP_ID_OPCODE);
+    assert_eq!(app_id.expect("an app ID")[0], "app".len() as u32 + 1);
+    let min_size = client.last_request(toplevel, xdg_toplevel::REQ_SET_MIN_SIZE_OPCODE);
+    assert_eq!(min_size, Some(vec![300, 200]));
+    let maximized = client.requests(toplevel, xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE);
+    assert_eq!(maximized.len(), 1);
+
+    // An event that was still on its way to the old toplevel.
+    client.send_with_data(
+        &old_xdg_surface,
+        xdg_surface::Event::Configure { serial: 2 },
+        &window.0.surface().id(),
+    );
+    assert!(!window.0.is_configured());
+
+    window.0.prepare_configure();
+    send_toplevel_configure(&window, 640, 480, &[xdg_toplevel::State::Maximized], 3);
+    assert!(window.0.is_hidden() && window.is_maximized());
+    assert_eq!(window.bounds().size, size(px(640.), px(480.)));
+    assert_eq!(window.visibility(), WindowVisibility::Hidden);
+    window.0.request_redraw();
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Hidden);
+
+    window.activate();
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Scheduled);
+    client.dispatch();
+    let visible = [WindowVisibility::Hidden, WindowVisibility::Visible];
+    assert_eq!(*visibilities.borrow(), visible);
+}
+
+#[test]
+fn a_window_that_is_activated_or_closed_right_after_hiding_keeps_its_toplevel() {
+    let mut client = TestClient::connect_with_foreground_executor(&[]);
+    let window = client.open_window();
+    send_toplevel_configure(&window, 640, 480, &[], 1);
+    let toplevel = window.0.toplevel().expect("a toplevel");
+    assert!(window.hide());
+    window.activate();
+    client.dispatch();
+    assert!(toplevel.is_alive() && !window.0.is_hidden());
+
+    let surface = window.0.surface().id().protocol_id();
+    assert!(window.hide());
+    drop(window);
+    client.dispatch();
+    let attached = client.requests(surface, wl_surface::REQ_ATTACH_OPCODE);
+    assert_eq!(attached, Vec::<Vec<u32>>::new());
+}
+
+#[test]
+fn only_a_toplevel_can_hide() {
+    let client = TestClient::connect();
+    let window = client.open_window();
+    let popup = client.open_popup(&window, false).expect("popup");
+    assert!(!popup.hide());
 }
 
 #[test]

@@ -10598,6 +10598,13 @@ impl Window {
         self.platform_window.minimize();
     }
 
+    /// Takes the window off the screen until [`Self::activate_window`] shows it again, as if it had
+    /// been opened with [`WindowOptions::show`] set to `false`. Returns `false`, and does nothing,
+    /// where the platform can't do that. So far only Wayland can.
+    pub fn hide_window(&self) -> bool {
+        self.platform_window.hide()
+    }
+
     /// Toggle full screen status on the current window at the platform level.
     pub fn toggle_fullscreen(&self) {
         self.platform_window.toggle_fullscreen();
