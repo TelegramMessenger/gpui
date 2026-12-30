@@ -1397,7 +1397,8 @@ impl D3D11Renderer {
         clear_color: [f32; 4],
         buffer_count: usize,
     ) -> Result<()> {
-        let damage = self.damage.advance_with_effects(
+        let mut batches = mem::take(&mut self.scene_batches);
+        let (damage, has_batches) = self.damage.advance_with_effects_into(
             scene,
             &self.atlas.take_changes(),
             FrameTarget {
@@ -1407,11 +1408,16 @@ impl D3D11Renderer {
             },
             buffer_count,
             &mut self.effects.pool,
+            Some(&mut batches),
         );
         if damage.bounds.is_empty() {
+            shrink_retained_vec(&mut batches, &mut self.scene_batches_retention);
+            self.scene_batches = batches;
             return Ok(());
         }
-        let result = self.render_region(scene, clear_color, Some(&damage));
+        self.scene_batches = batches;
+        let result =
+            self.render_region_with_batches(scene, clear_color, Some(&damage), has_batches);
         if result.is_err() || self.holds_frame || self.effects.incomplete() {
             // The target doesn't show the scene that the next one is compared with.
             self.damage.reset();
@@ -1426,6 +1432,16 @@ impl D3D11Renderer {
         scene: &Scene,
         clear_color: [f32; 4],
         damage: Option<&Damage>,
+    ) -> Result<()> {
+        self.render_region_with_batches(scene, clear_color, damage, false)
+    }
+
+    fn render_region_with_batches(
+        &mut self,
+        scene: &Scene,
+        clear_color: [f32; 4],
+        damage: Option<&Damage>,
+        precomputed_batches: bool,
     ) -> Result<()> {
         let whole_target = DamageRegion {
             left: 0,
@@ -1484,6 +1500,9 @@ impl D3D11Renderer {
             Err(error) => {
                 shrink_retained_vec(&mut effect_runs, &mut self.effect_runs_retention);
                 self.effect_runs = effect_runs;
+                if precomputed_batches {
+                    shrink_retained_vec(&mut self.scene_batches, &mut self.scene_batches_retention);
+                }
                 return Err(error);
             }
         };
@@ -1491,6 +1510,9 @@ impl D3D11Renderer {
         if holds_frame {
             shrink_retained_vec(&mut effect_runs, &mut self.effect_runs_retention);
             self.effect_runs = effect_runs;
+            if precomputed_batches {
+                shrink_retained_vec(&mut self.scene_batches, &mut self.scene_batches_retention);
+            }
             return Ok(());
         }
         let mut damage_rect_storage = [DamageRect::from_scissor((0, 0, 0, 0)); MAX_DAMAGE_REGIONS];
@@ -1530,8 +1552,10 @@ impl D3D11Renderer {
 
         let depth_scale = quad_depth_scale(quad_count);
         let mut batches = mem::take(&mut self.scene_batches);
-        batches.clear();
-        batches.extend(scene.batches());
+        if !precomputed_batches {
+            batches.clear();
+            batches.extend(scene.batches());
+        }
         let frame_result = (|| -> Result<()> {
             self.use_depth_format(scene_depth_format(depth_scale))?;
             let mapped_globals = self.pre_draw(&clear_color, depth_scale, damage)?;
@@ -1742,17 +1766,21 @@ impl D3D11Renderer {
                         PrimitiveBatch::Customs(range) => {
                             let mut frame_is_bound = true;
                             let mut effect_pass = effect::EffectPassState::new();
+                            let gpu = effect::GpuContext {
+                                device: &device,
+                                context: &context,
+                                context1: effect_context1.as_ref(),
+                            };
                             for index in range.clone().filter(|index| runs_effect(*index)) {
                                 if let Some(placed) = scene.customs[index].effect() {
                                     if frame_is_bound {
                                         pass.unbind_sprite_texture(&context);
                                     }
                                     self.effects.run(
-                                        &device,
-                                        &context,
-                                        effect_context1.as_ref(),
+                                        gpu,
                                         &frame,
                                         placed,
+                                        Some(index),
                                         &mut effect_pass,
                                     );
                                     frame_is_bound = false;

@@ -1453,9 +1453,36 @@ struct MonochromeSpriteFragmentInput {
     nointerpolation float4 color: COLOR;
     float4 clip_distance: SV_ClipDistance;
     nointerpolation float4 tile_texel_centers: TEXCOORD2;
+    nointerpolation float4 gamma_params: TEXCOORD3;
+};
+
+struct SubpixelSpriteFragmentInput {
+    float4 position: SV_Position;
+    float2 tile_position: POSITION;
+    nointerpolation float4 color: COLOR;
+    float4 clip_distance: SV_ClipDistance;
+    nointerpolation float4 tile_texel_centers: TEXCOORD2;
+    nointerpolation float2 contrast_params: TEXCOORD3;
+    nointerpolation float3 gamma_a: TEXCOORD4;
+    nointerpolation float3 gamma_b: TEXCOORD5;
 };
 
 StructuredBuffer<MonochromeSprite> mono_sprites: register(t1);
+
+// Adapted from https://github.com/microsoft/terminal/blob/1283c0f5b99a2961673249fa77c6b986efb5086c/src/renderer/atlas/dwrite.hlsl
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+float color_brightness(float3 color) {
+    // REC. 601 luminance coefficients for perceived brightness
+    return dot(color, float3(0.30f, 0.59f, 0.11f));
+}
+
+float light_on_dark_contrast(float enhancedContrast, float3 color) {
+    float brightness = color_brightness(color);
+    float multiplier = saturate(4.0f * (0.75f - brightness));
+    return enhancedContrast * multiplier;
+}
 
 // The texture coordinates of the centers of a tile's first and last texels. Sampling between
 // them never reaches past the tile, so filtering doesn't blend in what's next to it in the atlas.
@@ -1476,6 +1503,8 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
     float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
     float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
     float4 color = hsla_to_rgba(sprite.color);
+    float brightness = color_brightness(color.rgb);
+    float enhanced_contrast = grayscale_enhanced_contrast * saturate(4.0f * (0.75f - brightness));
 
     MonochromeSpriteFragmentInput output;
     output.position = device_position;
@@ -1483,57 +1512,12 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
     output.color = color;
     output.clip_distance = clip_distance;
     output.tile_texel_centers = tile_texel_centers(sprite.tile);
+    output.gamma_params = float4(
+        enhanced_contrast,
+        gamma_ratios.x * brightness + gamma_ratios.y,
+        gamma_ratios.z * brightness + gamma_ratios.w,
+        enhanced_contrast + 1.0f);
     return output;
-}
-
-// Adapted from https://github.com/microsoft/terminal/blob/1283c0f5b99a2961673249fa77c6b986efb5086c/src/renderer/atlas/dwrite.hlsl
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-float color_brightness(float3 color) {
-    // REC. 601 luminance coefficients for perceived brightness
-    return dot(color, float3(0.30f, 0.59f, 0.11f));
-}
-
-float light_on_dark_contrast(float enhancedContrast, float3 color) {
-    float brightness = color_brightness(color);
-    float multiplier = saturate(4.0f * (0.75f - brightness));
-    return enhancedContrast * multiplier;
-}
-
-float enhance_contrast(float alpha, float k) {
-    return alpha * (k + 1.0f) / (alpha * k + 1.0f);
-}
-
-float3 enhance_contrast3(float3 alpha, float k) {
-    return alpha * (k + 1.0f) / (alpha * k + 1.0f);
-}
-
-float apply_alpha_correction(float a, float b, float4 g) {
-    float brightness_adjustment = g.x * b + g.y;
-    float correction = brightness_adjustment * a + (g.z * b + g.w);
-    return a + a * (1.0f - a) * correction;
-}
-
-float3 apply_alpha_correction3(float3 a, float3 b, float4 g) {
-    float3 brightness_adjustment = g.x * b + g.y;
-    float3 correction = brightness_adjustment * a + (g.z * b + g.w);
-    return a + a * (1.0f - a) * correction;
-}
-
-float apply_contrast_and_gamma_correction(float sample, float3 color, float enhanced_contrast_factor, float4 gamma_ratios) {
-    float enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
-    float brightness = color_brightness(color);
-
-    float contrasted = enhance_contrast(sample, enhanced_contrast);
-    return apply_alpha_correction(contrasted, brightness, gamma_ratios);
-}
-
-float3 apply_contrast_and_gamma_correction3(float3 sample, float3 color, float enhanced_contrast_factor, float4 gamma_ratios) {
-    float enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
-
-    float3 contrasted = enhance_contrast3(sample, enhanced_contrast);
-    return apply_alpha_correction3(contrasted, color, gamma_ratios);
 }
 
 float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
@@ -1541,23 +1525,55 @@ float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Targe
     float2 tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     float sample = t_sprite.Sample(s_sprite, tile_position).r;
-    float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
+    if (sample <= 0.0f) {
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    float contrasted = sample * input.gamma_params.w / (sample * input.gamma_params.x + 1.0f);
+    float correction = input.gamma_params.y * contrasted + input.gamma_params.z;
+    float alpha_corrected = contrasted + contrasted * (1.0f - contrasted) * correction;
     return float4(input.color.rgb, input.color.a * alpha_corrected);
 }
 
-MonochromeSpriteFragmentInput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
-    return monochrome_sprite_vertex(vertex_id, instance_id);
+SubpixelSpriteFragmentInput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint sprite_id = batch_start_index + instance_id;
+    MonochromeSprite sprite = mono_sprites[sprite_id];
+    float4 device_position =
+        to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
+    float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
+    float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
+    float4 color = hsla_to_rgba(sprite.color);
+    float enhanced_contrast = light_on_dark_contrast(subpixel_enhanced_contrast, color.rgb);
+
+    SubpixelSpriteFragmentInput output;
+    output.position = device_position;
+    output.tile_position = tile_position;
+    output.color = color;
+    output.clip_distance = clip_distance;
+    output.tile_texel_centers = tile_texel_centers(sprite.tile);
+    output.contrast_params = float2(enhanced_contrast, enhanced_contrast + 1.0f);
+    output.gamma_a = gamma_ratios.x * color.rgb + gamma_ratios.y;
+    output.gamma_b = gamma_ratios.z * color.rgb + gamma_ratios.w;
+    return output;
 }
 
-SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentInput input) {
+SubpixelSpriteFragmentOutput subpixel_sprite_fragment(SubpixelSpriteFragmentInput input) {
     // A sprite drawn bigger than its tile, or rotated, samples past its outermost texel centers.
     float2 tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     float3 sample = t_sprite.Sample(s_sprite, tile_position).rgb;
+    if (max(sample.r, max(sample.g, sample.b)) <= 0.0f) {
+        SubpixelSpriteFragmentOutput empty;
+        empty.foreground = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        empty.alpha = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return empty;
+    }
     if (is_bgr) {
         sample = sample.bgr;
     }
-    float3 alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, subpixel_enhanced_contrast, gamma_ratios);
+    float3 contrasted = sample * input.contrast_params.y / (sample * input.contrast_params.x + 1.0f);
+    float3 correction = input.gamma_a * contrasted + input.gamma_b;
+    float3 alpha_corrected = contrasted + contrasted * (1.0f - contrasted) * correction;
 
     SubpixelSpriteFragmentOutput output;
     output.foreground = float4(input.color.rgb, 1.0f);

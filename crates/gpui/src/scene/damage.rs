@@ -751,6 +751,20 @@ impl FrameDamage {
         buffer_count: usize,
         pool: &mut crate::EffectTexturePool<K, T>,
     ) -> Damage {
+        self.advance_with_effects_into(scene, atlas, target, buffer_count, pool, None)
+            .0
+    }
+
+    #[doc(hidden)]
+    pub fn advance_with_effects_into<K: crate::EffectPoolKey, T: Clone>(
+        &mut self,
+        scene: &Scene,
+        atlas: &AtlasChanges,
+        target: FrameTarget,
+        buffer_count: usize,
+        pool: &mut crate::EffectTexturePool<K, T>,
+        out_batches: Option<&mut Vec<PrimitiveBatch>>,
+    ) -> (Damage, bool) {
         let reset = self.target != Some(target)
             || !atlas.is_empty()
             || self.effect_environment != scene.effect_environment;
@@ -762,6 +776,13 @@ impl FrameDamage {
         } else {
             Vec::new()
         };
+        let has_batches = self.target.is_some();
+        if let Some(out_batches) = out_batches {
+            out_batches.clear();
+            if has_batches {
+                out_batches.extend_from_slice(&self.batches);
+            }
+        }
         self.finish_batches();
         self.scratch.kept_images.clear_and_trim();
         damage.filtered = pool.plan(filters, reset);
@@ -775,7 +796,7 @@ impl FrameDamage {
                 .over_effects(scene, [target.width, target.height], true);
             last.fine = None;
         }
-        damage
+        (damage, has_batches)
     }
 
     fn finish_batches(&mut self) {

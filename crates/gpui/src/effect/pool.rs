@@ -133,18 +133,26 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
         self.filters.iter().find(|f| f.0 == id).map(|f| (f.1, f.2))
     }
 
-    pub fn filtered(&self, placed: &PlacedEffect) -> Option<(Vec<T>, usize)> {
+    pub fn filtered_into(&self, placed: &PlacedEffect, out: &mut Vec<T>) -> Option<usize> {
+        out.clear();
         let (key, first) = self.filter(placed)?;
-        let mut slots = Vec::new();
         for entry in &self.entries {
             if let Some((owner, i)) = entry.filter
                 && owner == key
             {
-                slots.resize(placed.effect.textures.len(), entry.texture.clone());
-                slots[i] = entry.texture.clone();
+                if out.is_empty() {
+                    out.resize(placed.effect.textures.len(), entry.texture.clone());
+                }
+                out[i] = entry.texture.clone();
             }
         }
-        (!slots.is_empty()).then_some((slots, first))
+        (!out.is_empty()).then_some(first)
+    }
+
+    pub fn filtered(&self, placed: &PlacedEffect) -> Option<(Vec<T>, usize)> {
+        let mut slots = Vec::new();
+        let first = self.filtered_into(placed, &mut slots)?;
+        Some((slots, first))
     }
 
     pub fn save_filter(
@@ -389,36 +397,55 @@ impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
         Ok(entry.texture.clone())
     }
 
+    /// Acquires textures for `descriptions` into `out`, aliasing non-overlapping slots.
+    pub fn allocate_slots_into<E>(
+        &mut self,
+        descriptions: &[EffectTexture],
+        steps: &[EffectStep],
+        out: &mut Vec<T>,
+        mut on_evict: impl FnMut(),
+        mut create: impl FnMut(EffectTexture) -> Result<T, E>,
+    ) -> Result<(), E>
+    where
+        K: From<EffectTexture>,
+    {
+        out.clear();
+        if descriptions.is_empty() {
+            return Ok(());
+        }
+        if let &[description] = descriptions {
+            let texture =
+                self.acquire(description.into(), &mut on_evict, || create(description))?;
+            out.push(texture);
+            return Ok(());
+        }
+        let aliases = effect_texture_aliases(descriptions, steps);
+        out.reserve(descriptions.len());
+        for (&description, alias) in descriptions.iter().zip(aliases) {
+            if let Some(previous) = alias {
+                out.push(out[previous].clone());
+                continue;
+            }
+            let key = description.into();
+            let texture = self.acquire(key, &mut on_evict, || create(description))?;
+            out.push(texture);
+        }
+        Ok(())
+    }
+
     /// Acquires textures for `descriptions`, aliasing non-overlapping slots.
     pub fn allocate_slots<E>(
         &mut self,
         descriptions: &[EffectTexture],
         steps: &[EffectStep],
-        mut on_evict: impl FnMut(),
-        mut create: impl FnMut(EffectTexture) -> Result<T, E>,
+        on_evict: impl FnMut(),
+        create: impl FnMut(EffectTexture) -> Result<T, E>,
     ) -> Result<Vec<T>, E>
     where
         K: From<EffectTexture>,
     {
-        if descriptions.is_empty() {
-            return Ok(Vec::new());
-        }
-        if let &[description] = descriptions {
-            let texture =
-                self.acquire(description.into(), &mut on_evict, || create(description))?;
-            return Ok(vec![texture]);
-        }
-        let aliases = effect_texture_aliases(descriptions, steps);
-        let mut textures: Vec<T> = Vec::with_capacity(descriptions.len());
-        for (&description, alias) in descriptions.iter().zip(aliases) {
-            if let Some(previous) = alias {
-                textures.push(textures[previous].clone());
-                continue;
-            }
-            let key = description.into();
-            let texture = self.acquire(key, &mut on_evict, || create(description))?;
-            textures.push(texture);
-        }
+        let mut textures = Vec::new();
+        self.allocate_slots_into(descriptions, steps, &mut textures, on_evict, create)?;
         Ok(textures)
     }
 }
