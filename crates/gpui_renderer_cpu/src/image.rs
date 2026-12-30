@@ -468,34 +468,87 @@ fn blend_straight_row(blocks: &mut [[u32; 4]], pixel_blocks: &[[u32; 4]], opacit
     }
 }
 
+/// How many blocks are tested and copied at once where a picture is opaque for long.
+const STEP: usize = 4;
+
+/// The pixels of a block as two numbers, which take half as many tests as four.
+#[inline(always)]
+fn pairs([a, b, c, d]: [u32; 4]) -> [u64; 2] {
+    let pair = |one, other| u64::from(one) | u64::from(other) << 32;
+    [pair(a, b), pair(c, d)]
+}
+
+#[inline(always)]
+fn block_is_opaque(block: [u32; 4]) -> bool {
+    const ALPHAS: u64 = (ALPHA as u64) << 32 | ALPHA as u64;
+    let [one, other] = pairs(block);
+    one & other & ALPHAS == ALPHAS
+}
+
+/// Whether blending the block changes nothing. A premultiplied pixel without alpha can still
+/// hold light.
+#[inline(always)]
+fn block_is_empty(block: [u32; 4]) -> bool {
+    let [one, other] = pairs(block);
+    one | other == 0
+}
+
 fn blend_premultiplied_row(blocks: &mut [[u32; 4]], pixel_blocks: &[[u32; 4]], opacity: u16) {
     let len = blocks.len().min(pixel_blocks.len());
     let blocks = &mut blocks[..len];
     let pixel_blocks = &pixel_blocks[..len];
     let mut i = 0;
+    let mut opaque = 0;
     while i < len {
-        let [a, b, c, d] = pixel_blocks[i];
-        // A premultiplied pixel without alpha can still hold light.
-        if (a | b | c | d) == 0 {
+        if block_is_empty(pixel_blocks[i]) {
+            opaque = 0;
             i += 1;
             continue;
         }
-        if a & b & c & d >= ALPHA && opacity == FULL {
+        if opacity == FULL && block_is_opaque(pixel_blocks[i]) {
             blocks[i] = pixel_blocks[i];
             i += 1;
+            opaque += 1;
+            if opaque == STEP {
+                opaque = 0;
+                // Soft edges and small details rarely get here, or fail this look at both ends.
+                if let Some(last) = pixel_blocks.get(i + STEP - 1)
+                    && pixel_blocks[i][0] & last[3] >= ALPHA
+                {
+                    i += copy_opaque_steps(&mut blocks[i..], &pixel_blocks[i..]);
+                }
+            }
             continue;
         }
+        opaque = 0;
         let start = i;
         i += 1;
-        while i < len {
-            let [a, b, c, d] = pixel_blocks[i];
-            if (a | b | c | d) == 0 || (a & b & c & d >= ALPHA && opacity == FULL) {
-                break;
-            }
+        while i < len
+            && !block_is_empty(pixel_blocks[i])
+            && !(opacity == FULL && block_is_opaque(pixel_blocks[i]))
+        {
             i += 1;
         }
         blend_premultiplied_span(&mut blocks[start..i], &pixel_blocks[start..i], opacity);
     }
+}
+
+/// Copies whole steps up to the first one that isn't opaque, and returns how many blocks that
+/// were. The rest is left to the caller.
+#[inline(never)]
+fn copy_opaque_steps(blocks: &mut [[u32; 4]], pixel_blocks: &[[u32; 4]]) -> usize {
+    let (steps, _) = blocks.as_chunks_mut::<STEP>();
+    let (pixel_steps, _) = pixel_blocks.as_chunks::<STEP>();
+    let mut copied = 0;
+    for (below, pixels) in steps.iter_mut().zip(pixel_steps) {
+        let [a, b, c, d] = pixels;
+        if !block_is_opaque(std::array::from_fn(|i| a[i] & b[i] & c[i] & d[i])) {
+            break;
+        }
+        *below = *pixels;
+        copied += STEP;
+    }
+    copied
 }
 
 #[inline(never)]
@@ -1008,6 +1061,43 @@ mod tests {
                 upper_half(widen(alpha), FULL),
                 "alpha {alpha}"
             );
+        }
+    }
+
+    #[test]
+    fn opaque_runs_of_every_length_and_place_match_reference() {
+        let mut seed = 0x0f1e_2d3c_4b5a_6978_u64;
+        let below: [u32; 70] = std::array::from_fn(|_| next_u32(&mut seed));
+        let opaque: [u32; 70] = std::array::from_fn(|_| next_u32(&mut seed) | ALPHA);
+        let check = |pixels: &[u32], opacity: u16, case: &str| {
+            let mut actual = below[..pixels.len()].to_vec();
+            blend_pixels(&mut actual, pixels, opacity, true);
+            let expected: Vec<u32> = below
+                .iter()
+                .zip(pixels)
+                .map(|(&below, &pixel)| reference_blend_pixel(below, pixel, opacity, true))
+                .collect();
+            assert_eq!(actual, expected, "{case}, opacity {opacity}");
+        };
+        // Nothing, light without alpha, the last alpha that isn't opaque, and a soft color.
+        for other in [0, 0x0030_2010, 0xfe80_4020, 0x8040_2010] {
+            for len in 0..=70 {
+                for start in 0..=len.min(16) {
+                    for end in start..=len {
+                        let mut pixels = [other; 70];
+                        pixels[start..end].copy_from_slice(&opaque[start..end]);
+                        let case = format!("{start}..{end} of {len} opaque, else {other:#x}");
+                        check(&pixels[..len], FULL, &case);
+                    }
+                }
+                check(&opaque[..len], FULL / 2, &format!("{len} faded"));
+            }
+            // One other pixel at each place of an opaque row.
+            for at in 0..70 {
+                let mut pixels = opaque;
+                pixels[at] = other;
+                check(&pixels, FULL, &format!("{other:#x} at {at}"));
+            }
         }
     }
 
