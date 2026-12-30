@@ -154,8 +154,17 @@ fn configure_bounds(
 
 // WM_NORMAL_HINTS are in device pixels, while `window_min_size` is logical.
 fn min_size_hint(min_size: Size<Pixels>, scale_factor: f32) -> (i32, i32) {
-    let min_size = min_size.to_device_pixels(scale_factor);
-    (min_size.width.0, min_size.height.0)
+    let device = min_size.to_device_pixels(scale_factor);
+    let logical = device.to_pixels(scale_factor);
+    let width = device
+        .width
+        .0
+        .saturating_add(i32::from(logical.width < min_size.width));
+    let height = device
+        .height
+        .0
+        .saturating_add(i32::from(logical.height < min_size.height));
+    (width, height)
 }
 
 fn resize_edge_to_moveresize(edge: ResizeEdge) -> u32 {
@@ -4254,6 +4263,11 @@ mod tests {
     #[test]
     fn min_size_hint_is_in_device_pixels() {
         let min_size = size(px(400.), px(300.));
+        let minimum = size(px(380.), px(550.));
+        assert_eq!(min_size_hint(minimum, 110. / 96.), (436, 631));
+        assert_eq!(min_size_hint(minimum, 1.25), (475, 688));
+        let exact = size(px(204.), px(408.));
+        assert_eq!(min_size_hint(exact, 104. / 96.), (221, 442));
         assert_eq!(min_size_hint(min_size, 1.), (400, 300));
         assert_eq!(min_size_hint(min_size, 1.5), (600, 450));
         assert_eq!(min_size_hint(min_size, 2.), (800, 600));
