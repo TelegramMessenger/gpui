@@ -844,8 +844,8 @@ struct FrameUniformTable {
     staging: Vec<u32>,
     index: Vec<UniformIndexEntry>,
     generation: u32,
-    /// `(chunk_offset, word_len)` for each unique uniform packed in the current frame.
-    entries: Vec<(u16, u16)>,
+    /// `(chunk_offset, word_len, probe_slot)` for each unique uniform packed in the current frame.
+    entries: Vec<(u16, u16, u16)>,
     active: bool,
     last_frame: u64,
 }
@@ -868,6 +868,21 @@ impl FrameUniformTable {
         self.active = false;
     }
 
+    fn checkpoint(&self) -> (usize, usize) {
+        (self.staging.len(), self.entries.len())
+    }
+
+    fn rollback(&mut self, (staging_len, entries_len): (usize, usize)) {
+        if self.entries.len() > entries_len {
+            // Entries in `entries_len..` are strictly the newest tail inserted since `checkpoint`,
+            // so clearing their probe slots restores the exact open-addressing layout at `checkpoint`.
+            for (_, _, probe_slot) in self.entries.drain(entries_len..) {
+                self.index[usize::from(probe_slot)].generation = 0;
+            }
+        }
+        self.staging.truncate(staging_len);
+    }
+
     fn pack(&mut self, values: &[f32]) -> Option<UniformRange> {
         if values.len() > MAX_FRAME_UNIFORM_ENTRY_WORDS {
             return None;
@@ -888,7 +903,7 @@ impl FrameUniformTable {
                 }
                 let entry_index = self.entries.len() as u16;
                 self.entries
-                    .push((chunk_offset as u16, values.len() as u16));
+                    .push((chunk_offset as u16, values.len() as u16, probe as u16));
                 let start = self.staging.len();
                 let end = start + chunk_count * FRAME_UNIFORM_CHUNK_WORDS;
                 self.staging.reserve(end - start);
@@ -902,7 +917,7 @@ impl FrameUniformTable {
                 return Some(UniformRange::new(chunk_offset as u16, chunk_count as u16));
             }
             if entry.hash == hash {
-                let (chunk_offset, word_len) = self.entries[usize::from(entry.entry_index)];
+                let (chunk_offset, word_len, _) = self.entries[usize::from(entry.entry_index)];
                 if entry_matches_values(&self.staging, chunk_offset, word_len, values) {
                     return Some(UniformRange::new(chunk_offset, chunk_count as u16));
                 }
@@ -996,7 +1011,7 @@ impl FrameUniformTable {
                 return None;
             }
             if entry.hash == hash {
-                let (chunk_offset, word_len) = self.entries[usize::from(entry.entry_index)];
+                let (chunk_offset, word_len, _) = self.entries[usize::from(entry.entry_index)];
                 if entry_matches_values(&self.uploaded, chunk_offset, word_len, values) {
                     return Some(UniformRange::new(chunk_offset, chunk_count as u16));
                 }
@@ -1433,6 +1448,7 @@ impl Effects {
             let mut scan = EffectScan::default();
             let step_start = prepared_steps.len();
             let uniform_start = prepared_uniforms.len();
+            let table_checkpoint = table.checkpoint();
             let mut prep = runs_if_ready.then(|| StepPrep {
                 table: cbuffer_offsetting.then_some(&mut table),
                 record: Some((&mut prepared_steps, &mut prepared_uniforms)),
@@ -1456,6 +1472,7 @@ impl Effects {
                 Ok(false) => {
                     prepared_steps.truncate(step_start);
                     prepared_uniforms.truncate(uniform_start);
+                    table.rollback(table_checkpoint);
                     match self.prepare(device, &wanted) {
                         Ok(ready) => (ready, false),
                         Err(error) => {
@@ -1469,6 +1486,7 @@ impl Effects {
                 Err(error) => {
                     prepared_steps.truncate(step_start);
                     prepared_uniforms.truncate(uniform_start);
+                    table.rollback(table_checkpoint);
                     self.report(format!("{error:#}"));
                     runs.push(false);
                     prepared_effects.push(PreparedEffect::EMPTY);
@@ -1502,6 +1520,7 @@ impl Effects {
             } else {
                 prepared_steps.truncate(step_start);
                 prepared_uniforms.truncate(uniform_start);
+                table.rollback(table_checkpoint);
                 prepared_effects.push(PreparedEffect::EMPTY);
             }
         }
@@ -7016,46 +7035,39 @@ mod tests {
         assert_eq!(pixel(&img1, 50, 32), GREEN);
         assert_eq!(renderer.last_pass_stats.path_binds, 2);
 
-        // Case 2: Draw step clobbers VS/PS SRV slot 2, then pool eviction in `end_run` unbinds
-        // draw SRVs before `pause_pass`. The path batch after the effect must still rebind.
-        renderer.effects.pool.bytes_limit = 64 * 64 * 4;
-        let eviction_effect = BackdropEffect {
+        // Case 2: Age the unused pooled texture from Case 1 past the pool's protection window so
+        // `pool.end_run()` actually evicts it and unbinds draw SRVs after slot 2 is bound.
+        assert_eq!(renderer.effects.pool.len(), 1);
+        let make_eviction_effect = || BackdropEffect {
             bounds: effect_band,
-            textures: vec![tex_desc, tex_desc],
-            steps: vec![
-                EffectStep::Compute {
-                    shader: CLEAR_CS,
-                    entry: "main",
-                    bindings: vec![EffectBinding::Target],
-                    target: EffectTarget::Texture { index: 0, mip: 0 },
-                    workgroups: [8, 8],
-                },
-                EffectStep::Compute {
-                    shader: CLEAR_CS,
-                    entry: "main",
-                    bindings: vec![EffectBinding::Target],
-                    target: EffectTarget::Texture { index: 1, mip: 0 },
-                    workgroups: [8, 8],
-                },
-                EffectStep::Draw {
-                    shader: SLOT2_STORAGE_DRAW,
-                    vertex: "vs",
-                    fragment: "fs",
-                    bindings: vec![
-                        EffectBinding::Storage(storage_zero.clone()),
-                        EffectBinding::Storage(storage_zero),
-                        EffectBinding::Storage(storage_color),
-                    ],
-                    target: EffectTarget::Frame,
-                    blend: EffectBlend::Replace,
-                    vertices: 0..4,
-                    area: Some(effect_band),
-                },
-            ],
+            textures: Vec::new(),
+            steps: vec![EffectStep::Draw {
+                shader: SLOT2_STORAGE_DRAW,
+                vertex: "vs",
+                fragment: "fs",
+                bindings: vec![
+                    EffectBinding::Storage(storage_zero.clone()),
+                    EffectBinding::Storage(storage_zero.clone()),
+                    EffectBinding::Storage(storage_color.clone()),
+                ],
+                target: EffectTarget::Frame,
+                blend: EffectBlend::Replace,
+                vertices: 0..4,
+                area: Some(effect_band),
+            }],
         };
+        // Advance `pool.frame()` by one without touching the pooled texture so that the following
+        // frame satisfies `last_frame + 1 < frame` in `TrimMode::ProtectRecent`.
+        let _ = render(&mut renderer, &scene([make_eviction_effect()]))?;
+        assert_eq!(renderer.effects.pool.len(), 1);
+
+        renderer.effects.pool.bytes_limit = 0;
         let mut s2 = Scene::default();
         s2.insert_primitive(rect_path(0., 16., gpui::rgb(0xff0000))?);
-        s2.insert_primitive(PaintCustom::backdrop_effect(Rc::new(eviction_effect), clip));
+        s2.insert_primitive(PaintCustom::backdrop_effect(
+            Rc::new(make_eviction_effect()),
+            clip,
+        ));
         s2.insert_primitive(rect_path(40., 20., gpui::rgb(0x0000ff))?);
         s2.finish();
         assert_eq!(
@@ -7066,9 +7078,153 @@ mod tests {
         );
 
         let img2 = render(&mut renderer, &s2)?;
+        assert!(
+            renderer.effects.pool.is_empty(),
+            "expected aged unused pooled texture to be evicted during end_run"
+        );
         assert_eq!(pixel(&img2, 8, 8), RED);
         assert_eq!(pixel(&img2, 50, 32), BLUE);
         assert_eq!(renderer.last_pass_stats.path_binds, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn skipped_effect_rolls_back_frame_uniform_table_entries() -> Result<()> {
+        const UNIFORM_FILL: EffectShader = EffectShader {
+            label: "rollback_uniform_fill",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var<uniform> color: vec4f;
+                @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    var corners = array(vec2f(-1., -1.), vec2f(1., -1.), vec2f(-1., 1.), vec2f(1., 1.));
+                    return vec4f(corners[i], 0., 1.);
+                }
+                @fragment fn fs() -> @location(0) vec4f {
+                    return color;
+                }
+            ",
+        };
+        const BROKEN_SHADER: EffectShader = EffectShader {
+            label: "rollback_broken_shader",
+            half_source: None,
+            source: "this is not valid wgsl",
+        };
+
+        let make_fill_step = |rgba: [f32; 4]| EffectStep::Draw {
+            shader: UNIFORM_FILL,
+            vertex: "vs",
+            fragment: "fs",
+            bindings: vec![EffectBinding::Uniform(Rc::from(rgba))],
+            target: EffectTarget::Frame,
+            blend: EffectBlend::Replace,
+            vertices: 0..4,
+            area: Some(bounds(0., 0., 64., 64.)),
+        };
+
+        let mut renderer = test_renderer(64, 64)?;
+        // Warm `UNIFORM_FILL` so step 0 of the skipped effects packs into `frame_uniforms` during
+        // `scan_and_prepare_steps` before step 1 triggers failure or pending compilation.
+        let ready_uniform = [0.0, 1.0, 0.0, 1.0];
+        let make_ready_effect = || BackdropEffect {
+            bounds: bounds(0., 0., 64., 64.),
+            textures: Vec::new(),
+            steps: vec![make_fill_step(ready_uniform)],
+        };
+        let warm = render(&mut renderer, &scene([make_ready_effect()]))?;
+        assert_eq!(pixel(&warm, 32, 32), GREEN);
+
+        let failed_uniform = [0.11, 0.22, 0.33, 1.0];
+        let make_failed_effect = || BackdropEffect {
+            bounds: bounds(0., 0., 64., 64.),
+            textures: Vec::new(),
+            steps: vec![
+                make_fill_step(failed_uniform),
+                EffectStep::Draw {
+                    shader: BROKEN_SHADER,
+                    vertex: "vs",
+                    fragment: "fs",
+                    bindings: Vec::new(),
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..4,
+                    area: Some(bounds(0., 0., 64., 64.)),
+                },
+            ],
+        };
+        // Wait once so `BROKEN_SHADER` finishes failing and is recorded as broken in `local_shaders`.
+        let _ = render(
+            &mut renderer,
+            &scene([make_failed_effect(), make_ready_effect()]),
+        )?;
+
+        let pending_program = Arc::new(gpui::EffectProgram {
+            label: "rollback_pending_program".into(),
+            source: "
+                @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    var corners = array(vec2f(-1., -1.), vec2f(1., -1.), vec2f(-1., 1.), vec2f(1., 1.));
+                    return vec4f(corners[i], 0., 1.);
+                }
+                @fragment fn fs() -> @location(0) vec4f {
+                    return vec4f(0.0, 0.0, 1.0, 1.0);
+                }
+            "
+            .into(),
+        });
+        let pending_uniform = [0.44, 0.55, 0.66, 1.0];
+        let pending_effect = BackdropEffect {
+            bounds: bounds(0., 0., 64., 64.),
+            textures: Vec::new(),
+            steps: vec![
+                make_fill_step(pending_uniform),
+                EffectStep::Program {
+                    program: pending_program,
+                    vertex: "vs",
+                    fragment: "fs",
+                    bindings: Vec::new(),
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..4,
+                    instances: 0..1,
+                    area: Some(bounds(0., 0., 64., 64.)),
+                },
+            ],
+        };
+
+        renderer.effects.waits_for_shaders = false;
+        let image = render(
+            &mut renderer,
+            &scene([make_failed_effect(), pending_effect, make_ready_effect()]),
+        )?;
+        assert_eq!(pixel(&image, 32, 32), GREEN);
+        assert!(
+            renderer
+                .effects
+                .frame_uniforms
+                .slot_for(&failed_uniform)
+                .is_none()
+        );
+        assert!(
+            renderer
+                .effects
+                .frame_uniforms
+                .slot_for(&pending_uniform)
+                .is_none()
+        );
+        if renderer
+            .devices
+            .as_ref()
+            .is_some_and(|devices| devices.cbuffer_offsetting)
+        {
+            assert!(
+                renderer
+                    .effects
+                    .frame_uniforms
+                    .slot_for(&ready_uniform)
+                    .is_some()
+            );
+            assert_eq!(renderer.effects.frame_uniforms.entries.len(), 1);
+            assert!(renderer.effects.buffers.is_empty());
+        }
         Ok(())
     }
 
