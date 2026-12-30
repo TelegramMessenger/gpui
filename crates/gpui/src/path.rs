@@ -1240,8 +1240,10 @@ const STROKE_CACHE_MAX_VERBS: usize = 64;
 const STROKE_CACHE_MAX_CURVES: usize = 256;
 const STROKE_CACHE_MAX_DASH: usize = 16;
 const STROKE_CACHE_MAX_COORD: f32 = 16_384.0;
-const STROKE_CACHE_REL_TOLERANCE: f32 = 1e-4;
 const STROKE_CACHE_MAX_BYTES: usize = 128 * 1024;
+const STROKE_CACHE_MAX_SCRATCH_VERBS: usize = 128;
+const STROKE_CACHE_MAX_SCRATCH_COORDS: usize = 512;
+const STROKE_CACHE_MAX_SCRATCH_DASH: usize = 32;
 
 const VERB_MOVE: u8 = 0;
 const VERB_LINE: u8 = 1;
@@ -1252,7 +1254,6 @@ const VERB_CLOSE: u8 = 4;
 struct StrokeKeySink {
     origin: Option<(f32, f32)>,
     verbs: Vec<u8>,
-    rel_coords: Vec<f32>,
     abs_coords: Vec<f32>,
     cacheable: bool,
 }
@@ -1262,42 +1263,25 @@ impl StrokeKeySink {
         Self {
             origin: None,
             verbs: Vec::new(),
-            rel_coords: Vec::new(),
             abs_coords: Vec::new(),
             cacheable: true,
         }
     }
 
-    fn reset(&mut self, verb_cap: usize, point_cap: usize) {
+    fn reset(&mut self, verb_cap: usize, point_cap: usize, cacheable: bool) {
         self.origin = None;
         self.verbs.clear();
-        self.rel_coords.clear();
         self.abs_coords.clear();
         self.verbs.reserve(verb_cap);
-        self.rel_coords.reserve(point_cap.saturating_mul(2));
-        self.cacheable = true;
-    }
-
-    #[cold]
-    fn spill_to_abs(&mut self) {
-        if !self.cacheable {
-            return;
-        }
-        self.cacheable = false;
-        if let Some((ox, oy)) = self.origin {
-            self.abs_coords.reserve(self.rel_coords.len());
-            for pair in self.rel_coords.chunks_exact(2) {
-                self.abs_coords.push(pair[0] + ox);
-                self.abs_coords.push(pair[1] + oy);
-            }
-        }
+        self.abs_coords.reserve(point_cap.saturating_mul(2));
+        self.cacheable = cacheable;
     }
 
     #[inline(always)]
     fn push_point(&mut self, x: f32, y: f32) {
+        self.abs_coords.push(x);
+        self.abs_coords.push(y);
         if !self.cacheable {
-            self.abs_coords.push(x);
-            self.abs_coords.push(y);
             return;
         }
         let (ox, oy) = *self.origin.get_or_insert((x, y));
@@ -1308,20 +1292,15 @@ impl StrokeKeySink {
             || rx.abs() > STROKE_CACHE_MAX_COORD
             || ry.abs() > STROKE_CACHE_MAX_COORD
         {
-            self.spill_to_abs();
-            self.abs_coords.push(x);
-            self.abs_coords.push(y);
-            return;
+            self.cacheable = false;
         }
-        self.rel_coords.push(rx);
-        self.rel_coords.push(ry);
     }
 
     #[inline(always)]
     fn push_verb(&mut self, verb: u8) {
         self.verbs.push(verb);
         if self.cacheable && self.verbs.len() > STROKE_CACHE_MAX_VERBS {
-            self.spill_to_abs();
+            self.cacheable = false;
         }
     }
 
@@ -1357,16 +1336,10 @@ impl StrokeKeySink {
         self.push_verb(VERB_CLOSE);
     }
 
-    fn build_skia_path(&self, normalized: bool) -> Option<tiny_skia_path::Path> {
-        let coords = if normalized {
-            &self.rel_coords
-        } else {
-            &self.abs_coords
-        };
-        let mut builder =
-            tiny_skia_path::PathBuilder::with_capacity(self.verbs.len(), coords.len() / 2);
+    fn build_skia_path(verbs: &[u8], coords: &[f32]) -> Option<tiny_skia_path::Path> {
+        let mut builder = tiny_skia_path::PathBuilder::with_capacity(verbs.len(), coords.len() / 2);
         let mut ci = 0usize;
-        for &verb in &self.verbs {
+        for &verb in verbs {
             match verb {
                 VERB_MOVE => {
                     builder.move_to(coords[ci], coords[ci + 1]);
@@ -1408,7 +1381,7 @@ struct StrokeCacheEntry {
     approx_bytes: usize,
     dash_bits: Box<[u32]>,
     verbs: Box<[u8]>,
-    rel_coords: Box<[f32]>,
+    rel_coords_bits: Box<[u32]>,
     curves: Box<[PathCurve]>,
     corners: [Point<f32>; 2],
 }
@@ -1422,22 +1395,15 @@ impl StrokeCacheEntry {
         cap_join: u16,
         dash_bits: &[u32],
         verbs: &[u8],
-        rel_coords: &[f32],
+        rel_coords_bits: &[u32],
     ) -> bool {
-        if self.hash != hash
-            || self.line_width_bits != line_width_bits
-            || self.miter_limit_bits != miter_limit_bits
-            || self.cap_join != cap_join
-            || self.dash_bits.as_ref() != dash_bits
-            || self.verbs.as_ref() != verbs
-            || self.rel_coords.len() != rel_coords.len()
-        {
-            return false;
-        }
-        self.rel_coords
-            .iter()
-            .zip(rel_coords)
-            .all(|(&a, &b)| (a - b).abs() <= STROKE_CACHE_REL_TOLERANCE)
+        self.hash == hash
+            && self.line_width_bits == line_width_bits
+            && self.miter_limit_bits == miter_limit_bits
+            && self.cap_join == cap_join
+            && self.dash_bits.as_ref() == dash_bits
+            && self.verbs.as_ref() == verbs
+            && self.rel_coords_bits.as_ref() == rel_coords_bits
     }
 
     fn instantiate(&self, ox: f32, oy: f32) -> Path {
@@ -1464,6 +1430,8 @@ struct StrokeCache {
     total_bytes: usize,
     seq: u64,
     sink: StrokeKeySink,
+    rel_coords_scratch: Vec<f32>,
+    rel_bits_scratch: Vec<u32>,
     dash_scratch: Vec<u32>,
 }
 
@@ -1474,6 +1442,8 @@ impl StrokeCache {
             total_bytes: 0,
             seq: 0,
             sink: StrokeKeySink::new(),
+            rel_coords_scratch: Vec::new(),
+            rel_bits_scratch: Vec::new(),
             dash_scratch: Vec::new(),
         }
     }
@@ -1486,9 +1456,38 @@ impl StrokeCache {
         }
         self.total_bytes = 0;
         self.sink.verbs = Vec::new();
-        self.sink.rel_coords = Vec::new();
         self.sink.abs_coords = Vec::new();
+        self.rel_coords_scratch = Vec::new();
+        self.rel_bits_scratch = Vec::new();
         self.dash_scratch = Vec::new();
+    }
+
+    fn trim_scratch(&mut self) {
+        if self.sink.verbs.capacity() > STROKE_CACHE_MAX_SCRATCH_VERBS {
+            self.sink.verbs = Vec::new();
+        } else {
+            self.sink.verbs.clear();
+        }
+        if self.sink.abs_coords.capacity() > STROKE_CACHE_MAX_SCRATCH_COORDS {
+            self.sink.abs_coords = Vec::new();
+        } else {
+            self.sink.abs_coords.clear();
+        }
+        if self.rel_coords_scratch.capacity() > STROKE_CACHE_MAX_SCRATCH_COORDS {
+            self.rel_coords_scratch = Vec::new();
+        } else {
+            self.rel_coords_scratch.clear();
+        }
+        if self.rel_bits_scratch.capacity() > STROKE_CACHE_MAX_SCRATCH_COORDS {
+            self.rel_bits_scratch = Vec::new();
+        } else {
+            self.rel_bits_scratch.clear();
+        }
+        if self.dash_scratch.capacity() > STROKE_CACHE_MAX_SCRATCH_DASH {
+            self.dash_scratch = Vec::new();
+        } else {
+            self.dash_scratch.clear();
+        }
     }
 
     fn insert(&mut self, set_ix: usize, entry: StrokeCacheEntry) {
@@ -1562,7 +1561,7 @@ fn hash_stroke_key(
     cap_join: u16,
     dash_bits: &[u32],
     verbs: &[u8],
-    rel_coords: &[f32],
+    rel_coords_bits: &[u32],
 ) -> u64 {
     let mut hasher = gpui_util::collections::FxHasher::default();
     line_width_bits.hash(&mut hasher);
@@ -1570,10 +1569,7 @@ fn hash_stroke_key(
     cap_join.hash(&mut hasher);
     dash_bits.hash(&mut hasher);
     verbs.hash(&mut hasher);
-    for &coord in rel_coords {
-        // Quantize to 1/64 px for bucket hashing; `StrokeCacheEntry::matches` checks 1e-4 px.
-        ((coord * 64.0).round() as i32).hash(&mut hasher);
-    }
+    rel_coords_bits.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1659,104 +1655,122 @@ fn build_stroke_from_segments(
     fill: impl FnOnce(&mut StrokeKeySink) -> Result<(), Error>,
 ) -> Result<Path, Error> {
     STROKE_CACHE.with_borrow_mut(|cache| {
-        cache.sink.reset(verb_cap, point_cap);
-        fill(&mut cache.sink)?;
-        let cacheable = cache.sink.cacheable
-            && cache.sink.origin.is_some()
-            && dash_array.is_none_or(|d| d.len() <= STROKE_CACHE_MAX_DASH)
+        let style_cacheable = dash_array.is_none_or(|d| d.len() <= STROKE_CACHE_MAX_DASH)
             && options.line_width.is_finite()
             && options.miter_limit.is_finite();
-        if !cacheable {
-            cache.sink.spill_to_abs();
-            let skia = cache.sink.build_skia_path(false);
-            let curves = PathBuilder::stroke_skia_path(skia, options, dash_array)?;
-            return Ok(Path::from_curves(curves, FillRule::NonZero));
-        }
+        cache.sink.reset(verb_cap, point_cap, style_cacheable);
+        let result = (|| {
+            fill(&mut cache.sink)?;
+            let cacheable = cache.sink.cacheable && cache.sink.origin.is_some();
+            if !cacheable {
+                let skia =
+                    StrokeKeySink::build_skia_path(&cache.sink.verbs, &cache.sink.abs_coords);
+                let curves = PathBuilder::stroke_skia_path(skia, options, dash_array)?;
+                return Ok(Path::from_curves(curves, FillRule::NonZero));
+            }
 
-        let (ox, oy) = cache.sink.origin.unwrap();
-        let line_width_bits = canonical_float_bits(options.line_width);
-        let miter_limit_bits = canonical_float_bits(options.miter_limit);
-        let cap_join = stroke_cap_join_key(options);
-        cache.dash_scratch.clear();
-        if let Some(dash) = dash_array {
+            let (ox, oy) = cache.sink.origin.unwrap();
+            cache.rel_coords_scratch.clear();
+            cache.rel_bits_scratch.clear();
             cache
-                .dash_scratch
-                .extend(dash.iter().map(|length| canonical_float_bits(length.0)));
-        }
-        let hash = hash_stroke_key(
-            line_width_bits,
-            miter_limit_bits,
-            cap_join,
-            &cache.dash_scratch,
-            &cache.sink.verbs,
-            &cache.sink.rel_coords,
-        );
-        let set_ix = (hash as usize) & (STROKE_CACHE_SETS - 1);
-        cache.seq = cache.seq.wrapping_add(1);
-        let seq = cache.seq;
-        for slot in &mut cache.sets[set_ix] {
-            if let Some(entry) = slot
-                && entry.matches(
+                .rel_coords_scratch
+                .reserve(cache.sink.abs_coords.len());
+            cache.rel_bits_scratch.reserve(cache.sink.abs_coords.len());
+            for pair in cache.sink.abs_coords.chunks_exact(2) {
+                let rx = pair[0] - ox;
+                let ry = pair[1] - oy;
+                cache.rel_coords_scratch.push(rx);
+                cache.rel_coords_scratch.push(ry);
+                cache.rel_bits_scratch.push(canonical_float_bits(rx));
+                cache.rel_bits_scratch.push(canonical_float_bits(ry));
+            }
+
+            let line_width_bits = canonical_float_bits(options.line_width);
+            let miter_limit_bits = canonical_float_bits(options.miter_limit);
+            let cap_join = stroke_cap_join_key(options);
+            cache.dash_scratch.clear();
+            if let Some(dash) = dash_array {
+                cache
+                    .dash_scratch
+                    .extend(dash.iter().map(|length| canonical_float_bits(length.0)));
+            }
+            let hash = hash_stroke_key(
+                line_width_bits,
+                miter_limit_bits,
+                cap_join,
+                &cache.dash_scratch,
+                &cache.sink.verbs,
+                &cache.rel_bits_scratch,
+            );
+            let set_ix = (hash as usize) & (STROKE_CACHE_SETS - 1);
+            cache.seq = cache.seq.wrapping_add(1);
+            let seq = cache.seq;
+            for slot in &mut cache.sets[set_ix] {
+                if let Some(entry) = slot
+                    && entry.matches(
+                        hash,
+                        line_width_bits,
+                        miter_limit_bits,
+                        cap_join,
+                        &cache.dash_scratch,
+                        &cache.sink.verbs,
+                        &cache.rel_bits_scratch,
+                    )
+                {
+                    entry.last_used = seq;
+                    return Ok(entry.instantiate(ox, oy));
+                }
+            }
+
+            let skia = StrokeKeySink::build_skia_path(&cache.sink.verbs, &cache.rel_coords_scratch);
+            let curves = PathBuilder::stroke_skia_path(skia, options, dash_array)?;
+            let corners = Path::curves_corners(&curves);
+            if curves.len() <= STROKE_CACHE_MAX_CURVES {
+                let curves_box = curves.into_boxed_slice();
+                let dash_bits = cache.dash_scratch.as_slice().into();
+                let verbs = cache.sink.verbs.as_slice().into();
+                let rel_coords_bits = cache.rel_bits_scratch.as_slice().into();
+                let approx_bytes = std::mem::size_of::<StrokeCacheEntry>()
+                    + curves_box.len() * std::mem::size_of::<PathCurve>()
+                    + cache.sink.verbs.len()
+                    + cache.rel_bits_scratch.len() * 4
+                    + cache.dash_scratch.len() * 4;
+                let entry = StrokeCacheEntry {
                     hash,
                     line_width_bits,
                     miter_limit_bits,
                     cap_join,
-                    &cache.dash_scratch,
-                    &cache.sink.verbs,
-                    &cache.sink.rel_coords,
-                )
-            {
-                entry.last_used = seq;
-                return Ok(entry.instantiate(ox, oy));
+                    last_used: seq,
+                    approx_bytes,
+                    dash_bits,
+                    verbs,
+                    rel_coords_bits,
+                    curves: curves_box,
+                    corners,
+                };
+                let result = entry.instantiate(ox, oy);
+                cache.insert(set_ix, entry);
+                return Ok(result);
             }
-        }
 
-        let skia = cache.sink.build_skia_path(true);
-        let curves = PathBuilder::stroke_skia_path(skia, options, dash_array)?;
-        let corners = Path::curves_corners(&curves);
-        if curves.len() <= STROKE_CACHE_MAX_CURVES {
-            let curves_box = curves.into_boxed_slice();
-            let dash_bits = cache.dash_scratch.as_slice().into();
-            let verbs = cache.sink.verbs.as_slice().into();
-            let rel_coords = cache.sink.rel_coords.as_slice().into();
-            let approx_bytes = std::mem::size_of::<StrokeCacheEntry>()
-                + curves_box.len() * std::mem::size_of::<PathCurve>()
-                + cache.sink.verbs.len()
-                + cache.sink.rel_coords.len() * 4
-                + cache.dash_scratch.len() * 4;
-            let entry = StrokeCacheEntry {
-                hash,
-                line_width_bits,
-                miter_limit_bits,
-                cap_join,
-                last_used: seq,
-                approx_bytes,
-                dash_bits,
-                verbs,
-                rel_coords,
-                curves: curves_box,
-                corners,
-            };
-            let result = entry.instantiate(ox, oy);
-            cache.insert(set_ix, entry);
-            return Ok(result);
-        }
-
-        let mut translated = Vec::with_capacity(curves.len());
-        translated.extend(curves.into_iter().map(|curve| PathCurve {
-            p0: point(curve.p0.x + ox, curve.p0.y + oy),
-            p1: point(curve.p1.x + ox, curve.p1.y + oy),
-            ..curve
-        }));
-        let translated_corners = [
-            point(corners[0].x + ox, corners[0].y + oy),
-            point(corners[1].x + ox, corners[1].y + oy),
-        ];
-        Ok(Path::from_boxed_curves(
-            translated.into_boxed_slice(),
-            translated_corners,
-            FillRule::NonZero,
-        ))
+            let mut translated = Vec::with_capacity(curves.len());
+            translated.extend(curves.into_iter().map(|curve| PathCurve {
+                p0: point(curve.p0.x + ox, curve.p0.y + oy),
+                p1: point(curve.p1.x + ox, curve.p1.y + oy),
+                ..curve
+            }));
+            let translated_corners = [
+                point(corners[0].x + ox, corners[0].y + oy),
+                point(corners[1].x + ox, corners[1].y + oy),
+            ];
+            Ok(Path::from_boxed_curves(
+                translated.into_boxed_slice(),
+                translated_corners,
+                FillRule::NonZero,
+            ))
+        })();
+        cache.trim_scratch();
+        result
     })
 }
 
@@ -2467,6 +2481,106 @@ mod tests {
         }
         clear_stroke_cache();
         assert_eq!(stroke_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn stroke_cache_preserves_nearby_endpoints() {
+        clear_stroke_cache();
+
+        let build = |end_x: f32| {
+            let mut b = PathBuilder::stroke(px(2.0));
+            b.move_to(point(px(10.0), px(20.0)));
+            b.line_to(point(px(end_x), px(24.0)));
+            b.build().unwrap()
+        };
+
+        let first = build(22.0);
+        let nearby = build(22.00005);
+        assert_eq!(stroke_cache_stats().0, 2);
+        assert_ne!(first.data.curves, nearby.data.curves);
+
+        clear_stroke_cache();
+        let uncached_nearby = build(22.00005);
+        assert_eq!(nearby.data.curves, uncached_nearby.data.curves);
+        assert_eq!(nearby.data.corners, uncached_nearby.data.corners);
+
+        clear_stroke_cache();
+    }
+
+    #[test]
+    fn stroke_fallback_preserves_original_absolute_points_with_large_offset_and_long_dash() {
+        clear_stroke_cache();
+
+        // `(0.001_f32 - 10_000.0) + 10_000.0 != 0.001_f32`, so any relative round-trip would drift.
+        let p0 = point(px(10_000.0), px(10_000.0));
+        let p1 = point(px(0.001), px(0.002));
+        let p2 = point(px(5.125), px(0.003));
+        assert_ne!((p1.x.0 - p0.x.0) + p0.x.0, p1.x.0);
+
+        let long_dash: Vec<Pixels> = (0..(STROKE_CACHE_MAX_DASH + 4))
+            .map(|i| px(if i % 2 == 0 { 6.0 } else { 3.0 }))
+            .collect();
+        let options = StrokeOptions {
+            line_width: 2.5,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Miter,
+            miter_limit: 4.0,
+        };
+
+        let mut builder = PathBuilder::default()
+            .with_style(PathStyle::Stroke(options))
+            .dash_array(&long_dash);
+        builder.move_to(p0);
+        builder.line_to(p1);
+        builder.line_to(p2);
+        let actual = builder.build().unwrap();
+        assert_eq!(stroke_cache_stats().0, 0);
+
+        let mut raw = tiny_skia_path::PathBuilder::new();
+        raw.move_to(p0.x.0, p0.y.0);
+        raw.line_to(p1.x.0, p1.y.0);
+        raw.line_to(p2.x.0, p2.y.0);
+        let expected_curves =
+            PathBuilder::stroke_skia_path(raw.finish(), &options, Some(&long_dash)).unwrap();
+        let expected = Path::from_curves(expected_curves, FillRule::NonZero);
+
+        assert_eq!(actual.data.curves, expected.data.curves);
+        assert_eq!(actual.data.corners, expected.data.corners);
+    }
+
+    #[test]
+    fn stroke_cache_bounds_scratch_memory_after_large_paths() {
+        clear_stroke_cache();
+
+        let assert_scratch_bounded = || {
+            STROKE_CACHE.with_borrow(|cache| {
+                assert!(cache.sink.verbs.capacity() <= STROKE_CACHE_MAX_SCRATCH_VERBS);
+                assert!(cache.sink.abs_coords.capacity() <= STROKE_CACHE_MAX_SCRATCH_COORDS);
+                assert!(cache.rel_coords_scratch.capacity() <= STROKE_CACHE_MAX_SCRATCH_COORDS);
+                assert!(cache.rel_bits_scratch.capacity() <= STROKE_CACHE_MAX_SCRATCH_COORDS);
+                assert!(cache.dash_scratch.capacity() <= STROKE_CACHE_MAX_SCRATCH_DASH);
+            });
+        };
+
+        let mut huge = PathBuilder::stroke(px(2.0));
+        huge.move_to(point(px(0.0), px(0.0)));
+        for i in 1..=2_000 {
+            huge.line_to(point(px(i as f32 * 2.0), px((i % 7) as f32 * 3.0)));
+        }
+        assert!(!huge.build().unwrap().data.curves.is_empty());
+        assert_scratch_bounded();
+
+        // Also ensure failing large paths release oversized scratch buffers.
+        let mut failing = PathBuilder::stroke(px(2.0));
+        failing.move_to(point(px(0.0), px(0.0)));
+        for i in 1..=2_000 {
+            failing.line_to(point(px(i as f32), px(1.0)));
+        }
+        failing.line_to(point(px(f32::NAN), px(0.0)));
+        assert!(failing.build().is_err());
+        assert_scratch_bounded();
+
+        clear_stroke_cache();
     }
 
     #[test]
