@@ -1,11 +1,12 @@
-//! Word-level shaping cache for single-run plain LTR lines on Apple platforms.
+//! Word-level shaping cache for single-run lines on Apple platforms.
 //!
 //! Core Text runs full OpenType/AAT lookup tables (`GSUB`, `GPOS`, `kern`, `morx`, `trak`) for
-//! every `CTLine`. For plain left-to-right text without combining marks, control characters, or
-//! fallback fonts, each space-separated word's internal glyphs are independent of the words across
-//! adjacent spaces, and any kerning or tracking across a space decomposes into three per-word
-//! boundary metrics (`left_space_kern`, `width_before_space`, `width_end`) plus the font's space
-//! advance (`space_width`, `multi_space_step`).
+//! every `CTLine`. For eligible single-script LTR lines (plain text, interior combining marks,
+//! Devanagari, Thai) and simple bidi/RTL lines (Arabic or Hebrew with ASCII Latin, digits, and
+//! non-mirrored punctuation), each space-separated word's internal glyphs are independent of the
+//! words across adjacent spaces, and any kerning or tracking across a space decomposes into three
+//! per-word boundary metrics (`left_space_kern`, `width_before_space`, `width_end`) plus the
+//! font's space advance (`space_width`, `multi_space_step`).
 //!
 //! Words are admitted on their second appearance via a fixed-size fingerprint filter so unique
 //! tokens (such as message numbers or IDs) never allocate cache entries. Cache lookups use a
@@ -32,8 +33,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::text_system::{
     AppleTextSystemState, INVALID_GLYPH, LINEAR_CACHE_SIZE_BITS, MAX_SIZED_FONTS,
-    MIN_LINEAR_FONT_SIZE, SizedFonts, StringIndexConverter, is_right_to_left, join_clusters,
-    run_span_may_join, shape_single_font_line,
+    MIN_LINEAR_FONT_SIZE, SizedFonts, StringIndexConverter, is_right_to_left,
+    is_standalone_grapheme_char, join_clusters, run_span_may_join, shape_single_font_line,
 };
 
 /// Maximum total UTF-8 bytes of word text kept in one generation of [`ShapedWordCache`].
@@ -47,7 +48,8 @@ pub(crate) const MAX_SHAPED_WORD_TEXT: usize = 32 * 1024;
 const METRIC_TOLERANCE: f64 = 1e-6;
 
 /// Maximum byte length of a single cached word. Longer tokens are still shaped via Core Text.
-const MAX_CACHED_WORD_BYTES: usize = 128;
+/// Sized at 256 bytes so multi-syllable Thai/CJK space-delimited phrases fit in the cache.
+const MAX_CACHED_WORD_BYTES: usize = 256;
 
 /// Maximum line length handled by the word cache.
 const MAX_WORD_CACHE_LINE_BYTES: usize = 32 * 1024;
@@ -127,7 +129,24 @@ impl Default for ShapedWordCacheState {
 #[derive(Default)]
 struct WordGeneration {
     fonts: FxHashMap<(FontId, u32), FontWordCache>,
+    rtl_fonts: FxHashMap<(FontId, u32), FontWordCache>,
     text_len: usize,
+}
+
+impl WordGeneration {
+    #[inline]
+    fn table(&self, is_rtl: bool) -> &FxHashMap<(FontId, u32), FontWordCache> {
+        if is_rtl { &self.rtl_fonts } else { &self.fonts }
+    }
+
+    #[inline]
+    fn table_mut(&mut self, is_rtl: bool) -> &mut FxHashMap<(FontId, u32), FontWordCache> {
+        if is_rtl {
+            &mut self.rtl_fonts
+        } else {
+            &mut self.fonts
+        }
+    }
 }
 
 #[derive(Default)]
@@ -330,8 +349,14 @@ enum WordCharClass {
     Greek = 4,
     Coptic = 5,
     Cyrillic = 6,
-    EmojiModifier = 7,
-    Zwj = 8,
+    Devanagari = 7,
+    Thai = 8,
+    EmojiModifier = 9,
+    Zwj = 10,
+    CombiningMark = 11,
+    DevanagariMark = 12,
+    ThaiMark = 13,
+    CyrillicMark = 14,
 }
 
 #[inline]
@@ -378,6 +403,40 @@ fn word_char_class(character: char) -> Option<WordCharClass> {
     }
 }
 
+/// Extended LTR character classification including interior combining marks, Latin Extended
+/// Additional, Devanagari, and Thai.
+#[inline]
+fn extended_ltr_char_class(character: char) -> Option<WordCharClass> {
+    if let Some(class) = word_char_class(character) {
+        return Some(class);
+    }
+    match character {
+        '\u{0300}'..='\u{036F}'
+        | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}'
+        | '\u{20D0}'..='\u{20FF}'
+        | '\u{FE20}'..='\u{FE2F}' => Some(WordCharClass::CombiningMark),
+        '\u{0483}'..='\u{0489}' => Some(WordCharClass::CyrillicMark),
+        '\u{1E00}'..='\u{1EFF}' => Some(WordCharClass::Latin),
+        '\u{0900}'..='\u{0903}'
+        | '\u{093A}'..='\u{094F}'
+        | '\u{0951}'..='\u{0957}'
+        | '\u{0962}'..='\u{0963}' => Some(WordCharClass::DevanagariMark),
+        '\u{0904}'..='\u{0939}'
+        | '\u{0950}'
+        | '\u{0958}'..='\u{0961}'
+        | '\u{0964}'..='\u{097F}' => Some(WordCharClass::Devanagari),
+        '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}' => {
+            Some(WordCharClass::ThaiMark)
+        }
+        '\u{0E01}'..='\u{0E30}'
+        | '\u{0E32}'..='\u{0E33}'
+        | '\u{0E3F}'..='\u{0E46}'
+        | '\u{0E4F}'..='\u{0E5B}' => Some(WordCharClass::Thai),
+        _ => None,
+    }
+}
+
 /// Whether `character` is a standalone left-to-right character eligible for word-level caching:
 /// printable ASCII, Latin/Greek/Cyrillic/CJK characters without combining marks, and common
 /// punctuation or symbols without bidi controls or joiners.
@@ -397,13 +456,9 @@ pub(crate) fn is_plain_ltr_char(character: char) -> bool {
     )
 }
 
-/// Returns whether `text` is left-to-right text eligible for word-level caching.
-///
-/// Core Text assigns a space the script of the surrounding text and only applies OpenType kerning
-/// within a single script, so mixing letters from multiple alphabetic scripts (e.g. Latin and
-/// Greek) on one line can change space widths around the same word depending on what precedes it.
-/// Emoji modifiers and ZWJ are accepted only inside a word (never adjacent to a space or line
-/// edge), so grapheme clusters never cross word boundaries.
+/// Returns whether `text` is plain left-to-right text without combining marks, RTL, Indic, Thai,
+/// or ZWNJ.
+#[cfg(test)]
 #[inline]
 fn is_plain_ltr_text(text: &str, text_is_ascii: bool) -> bool {
     if text_is_ascii {
@@ -448,10 +503,562 @@ fn is_plain_ltr_text(text: &str, text_is_ascii: bool) -> bool {
     prev_state != 2
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheableLineKind {
+    Ltr,
+    Bidi,
+}
+
+/// Returns whether `text` is eligible for LTR word caching (plain LTR plus interior combining
+/// marks, Devanagari, and Thai) or for RTL/Bidi word caching (Arabic/Hebrew with ASCII digits,
+/// Latin words, and non-mirrored punctuation).
 #[inline]
-fn word_fingerprint(font_key: (FontId, u32), word: &str) -> (usize, u64) {
+fn classify_cacheable_line(text: &str, text_is_ascii: bool) -> Option<CacheableLineKind> {
+    if text_is_ascii {
+        return text
+            .bytes()
+            .all(|byte| (b' '..=b'~').contains(&byte))
+            .then_some(CacheableLineKind::Ltr);
+    }
+    if is_cacheable_ltr_text(text) {
+        return Some(CacheableLineKind::Ltr);
+    }
+    if is_cacheable_bidi_text(text) {
+        return Some(CacheableLineKind::Bidi);
+    }
+    None
+}
+
+#[inline]
+fn is_cacheable_ltr_text(text: &str) -> bool {
+    let mut alpha_script = WordCharClass::Common;
+    // 0 = start or immediately after space, 1 = normal character, 2 = immediately after ZWJ.
+    let mut prev_state = 0u8;
+    for character in text.chars() {
+        if character == ' ' {
+            if prev_state == 2 {
+                return false;
+            }
+            prev_state = 0;
+            continue;
+        }
+        let Some(class) = extended_ltr_char_class(character) else {
+            return false;
+        };
+        match class {
+            WordCharClass::Common | WordCharClass::Cjk | WordCharClass::EmojiBase => {
+                prev_state = 1;
+            }
+            WordCharClass::Latin
+            | WordCharClass::Greek
+            | WordCharClass::Coptic
+            | WordCharClass::Cyrillic
+            | WordCharClass::Devanagari
+            | WordCharClass::Thai => {
+                prev_state = 1;
+                if alpha_script != class {
+                    if alpha_script != WordCharClass::Common {
+                        return false;
+                    }
+                    alpha_script = class;
+                }
+            }
+            WordCharClass::EmojiModifier | WordCharClass::CombiningMark => {
+                if prev_state != 1 {
+                    return false;
+                }
+            }
+            WordCharClass::DevanagariMark => {
+                if prev_state != 1 {
+                    return false;
+                }
+                if alpha_script != WordCharClass::Devanagari {
+                    if alpha_script != WordCharClass::Common {
+                        return false;
+                    }
+                    alpha_script = WordCharClass::Devanagari;
+                }
+            }
+            WordCharClass::ThaiMark => {
+                if prev_state != 1 {
+                    return false;
+                }
+                if alpha_script != WordCharClass::Thai {
+                    if alpha_script != WordCharClass::Common {
+                        return false;
+                    }
+                    alpha_script = WordCharClass::Thai;
+                }
+            }
+            WordCharClass::CyrillicMark => {
+                if prev_state != 1 {
+                    return false;
+                }
+                if alpha_script != WordCharClass::Cyrillic {
+                    if alpha_script != WordCharClass::Common {
+                        return false;
+                    }
+                    alpha_script = WordCharClass::Cyrillic;
+                }
+            }
+            WordCharClass::Zwj => {
+                if prev_state != 1 {
+                    return false;
+                }
+                prev_state = 2;
+            }
+        }
+    }
+    prev_state != 2
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BidiClass {
+    L,
+    R,
+    Al,
+    En,
+    An,
+    Cs,
+    On,
+    Ws,
+    Nsm,
+    Bn,
+}
+
+#[inline]
+fn bidi_char_class(character: char) -> Option<BidiClass> {
+    match character {
+        ' ' => Some(BidiClass::Ws),
+        'A'..='Z' | 'a'..='z' => Some(BidiClass::L),
+        '0'..='9' => Some(BidiClass::En),
+        '.' | ',' | ':' | '\u{060C}' => Some(BidiClass::Cs),
+        '!' | '?' | ';' => Some(BidiClass::On),
+        '\u{05D0}'..='\u{05EA}' => Some(BidiClass::R),
+        '\u{061B}'
+        | '\u{061F}'
+        | '\u{0621}'..='\u{064A}'
+        | '\u{066E}'..='\u{066F}'
+        | '\u{0671}'..='\u{06D3}'
+        | '\u{06D5}' => Some(BidiClass::Al),
+        '\u{0300}'..='\u{036F}'
+        | '\u{0591}'..='\u{05C7}'
+        | '\u{064B}'..='\u{065F}'
+        | '\u{0670}' => Some(BidiClass::Nsm),
+        '\u{200C}' => Some(BidiClass::Bn),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_strong_rtl_char(character: char) -> bool {
+    matches!(
+        bidi_char_class(character),
+        Some(BidiClass::R | BidiClass::Al)
+    )
+}
+
+#[inline]
+fn is_cacheable_bidi_text(text: &str) -> bool {
+    let mut has_hebrew = false;
+    let mut has_arabic = false;
+    // 0 = start or space, 1 = normal char, 2 = immediately after BN (ZWNJ).
+    let mut prev_state = 0u8;
+    for character in text.chars() {
+        let Some(class) = bidi_char_class(character) else {
+            return false;
+        };
+        match class {
+            BidiClass::Ws => {
+                if prev_state == 2 {
+                    return false;
+                }
+                prev_state = 0;
+            }
+            BidiClass::R => {
+                if has_arabic {
+                    return false;
+                }
+                has_hebrew = true;
+                prev_state = 1;
+            }
+            BidiClass::Al => {
+                if has_hebrew {
+                    return false;
+                }
+                has_arabic = true;
+                prev_state = 1;
+            }
+            BidiClass::Nsm => {
+                if prev_state != 1 {
+                    return false;
+                }
+            }
+            BidiClass::Bn => {
+                if prev_state != 1 {
+                    return false;
+                }
+                prev_state = 2;
+            }
+            _ => {
+                prev_state = 1;
+            }
+        }
+    }
+    (has_hebrew || has_arabic) && prev_state != 2
+}
+
+#[derive(Clone, Copy)]
+struct VisualWord {
+    start: usize,
+    end: usize,
+    is_rtl: bool,
+    is_split: bool,
+    has_left_space: bool,
+    has_right_space: bool,
+}
+
+#[derive(Clone, Copy)]
+enum VisualToken {
+    Space {
+        start: usize,
+        end: usize,
+        is_rtl: bool,
+    },
+    Word(usize),
+}
+
+struct BidiVisualPlan {
+    tokens: SmallVec<[VisualToken; 48]>,
+    words: SmallVec<[VisualWord; 32]>,
+    base_level: u8,
+    /// First strong RTL character in the line, used as a paragraph-direction anchor if a partial
+    /// hit shapes an RTL-context split token (e.g. `"128."`) with no strong RTL letters of its own.
+    rtl_anchor: char,
+}
+
+/// Resolves UAX #9 bidi levels for our bracket-free, override-free character subset and returns
+/// the visual left-to-right token stream of space runs and directional words.
+fn build_bidi_visual_plan(text: &str) -> Option<BidiVisualPlan> {
+    struct CharInfo {
+        byte_start: usize,
+        byte_end: usize,
+        orig: BidiClass,
+        resolved: BidiClass,
+    }
+
+    let mut chars = SmallVec::<[CharInfo; 128]>::with_capacity(text.len() / 2 + 1);
+    let mut base_level: Option<u8> = None;
+    let mut rtl_anchor: Option<char> = None;
+    for (byte_start, ch) in text.char_indices() {
+        let class = bidi_char_class(ch)?;
+        if rtl_anchor.is_none() && matches!(class, BidiClass::R | BidiClass::Al) {
+            rtl_anchor = Some(ch);
+        }
+        if base_level.is_none() {
+            match class {
+                BidiClass::L => base_level = Some(0),
+                BidiClass::R | BidiClass::Al => base_level = Some(1),
+                _ => {}
+            }
+        }
+        chars.push(CharInfo {
+            byte_start,
+            byte_end: byte_start + ch.len_utf8(),
+            orig: class,
+            resolved: class,
+        });
+    }
+    let base_level = base_level?;
+    let rtl_anchor = rtl_anchor?;
+    let base_dir = if base_level == 0 {
+        BidiClass::L
+    } else {
+        BidiClass::R
+    };
+
+    // W1: NSM takes the class of the preceding non-BN character (or sor at start).
+    let mut prev_non_bn = base_dir;
+    for ch in &mut chars {
+        match ch.resolved {
+            BidiClass::Bn => {}
+            BidiClass::Nsm => ch.resolved = prev_non_bn,
+            other => prev_non_bn = other,
+        }
+    }
+
+    // W2: EN changes to AN when the previous strong type is AL.
+    let mut last_strong = base_dir;
+    for ch in &mut chars {
+        match ch.resolved {
+            BidiClass::L | BidiClass::R | BidiClass::Al => last_strong = ch.resolved,
+            BidiClass::En if last_strong == BidiClass::Al => ch.resolved = BidiClass::An,
+            _ => {}
+        }
+    }
+
+    // W3: AL changes to R.
+    for ch in &mut chars {
+        if ch.resolved == BidiClass::Al {
+            ch.resolved = BidiClass::R;
+        }
+    }
+
+    // W4: Single CS between two EN becomes EN, or between two AN becomes AN.
+    for i in 0..chars.len() {
+        if chars[i].resolved != BidiClass::Cs {
+            continue;
+        }
+        let prev = chars[..i]
+            .iter()
+            .rev()
+            .find(|c| c.resolved != BidiClass::Bn)
+            .map(|c| c.resolved);
+        let next = chars[i + 1..]
+            .iter()
+            .find(|c| c.resolved != BidiClass::Bn)
+            .map(|c| c.resolved);
+        if prev == Some(BidiClass::En) && next == Some(BidiClass::En) {
+            chars[i].resolved = BidiClass::En;
+        } else if prev == Some(BidiClass::An) && next == Some(BidiClass::An) {
+            chars[i].resolved = BidiClass::An;
+        }
+    }
+
+    // W6: Remaining CS becomes ON.
+    for ch in &mut chars {
+        if ch.resolved == BidiClass::Cs {
+            ch.resolved = BidiClass::On;
+        }
+    }
+
+    // W7: EN changes to L when the previous strong type (or sor) is L.
+    let mut last_strong = base_dir;
+    for ch in &mut chars {
+        match ch.resolved {
+            BidiClass::L | BidiClass::R => last_strong = ch.resolved,
+            BidiClass::En if last_strong == BidiClass::L => ch.resolved = BidiClass::L,
+            _ => {}
+        }
+    }
+
+    // N1/N2: Resolve neutral/whitespace sequences (ON, WS, BN).
+    let mut i = 0;
+    while i < chars.len() {
+        if matches!(
+            chars[i].resolved,
+            BidiClass::On | BidiClass::Ws | BidiClass::Bn
+        ) {
+            let start = i;
+            while i < chars.len()
+                && matches!(
+                    chars[i].resolved,
+                    BidiClass::On | BidiClass::Ws | BidiClass::Bn
+                )
+            {
+                i += 1;
+            }
+            let left_dir = chars[..start]
+                .iter()
+                .rev()
+                .find(|c| c.resolved != BidiClass::Bn)
+                .map_or(base_dir, |c| match c.resolved {
+                    BidiClass::L => BidiClass::L,
+                    BidiClass::R | BidiClass::En | BidiClass::An => BidiClass::R,
+                    _ => base_dir,
+                });
+            let right_dir = chars[i..]
+                .iter()
+                .find(|c| c.resolved != BidiClass::Bn)
+                .map_or(base_dir, |c| match c.resolved {
+                    BidiClass::L => BidiClass::L,
+                    BidiClass::R | BidiClass::En | BidiClass::An => BidiClass::R,
+                    _ => base_dir,
+                });
+            let dir = if left_dir == right_dir {
+                left_dir
+            } else {
+                base_dir
+            };
+            for ch in &mut chars[start..i] {
+                if ch.resolved != BidiClass::Bn {
+                    ch.resolved = dir;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    // I1/I2: Assign embedding levels.
+    let mut levels = SmallVec::<[u8; 128]>::with_capacity(chars.len());
+    let mut prev_level = base_level;
+    for ch in &chars {
+        let level = if ch.resolved == BidiClass::Bn {
+            prev_level
+        } else if base_level == 0 {
+            match ch.resolved {
+                BidiClass::L => 0,
+                BidiClass::R => 1,
+                BidiClass::En | BidiClass::An => 2,
+                _ => return None,
+            }
+        } else {
+            match ch.resolved {
+                BidiClass::R => 1,
+                BidiClass::L | BidiClass::En | BidiClass::An => 2,
+                _ => return None,
+            }
+        };
+        levels.push(level);
+        prev_level = level;
+    }
+
+    // L1: Reset trailing whitespace (and BN) at end of line to the paragraph embedding level.
+    for idx in (0..chars.len()).rev() {
+        if matches!(chars[idx].orig, BidiClass::Ws | BidiClass::Bn) {
+            levels[idx] = base_level;
+        } else {
+            break;
+        }
+    }
+
+    // Build contiguous same-level logical runs and apply L2 visual reordering.
+    #[derive(Clone, Copy)]
+    struct LevelRun {
+        byte_start: usize,
+        byte_end: usize,
+        level: u8,
+    }
+    let mut runs = SmallVec::<[LevelRun; 16]>::new();
+    let mut idx = 0;
+    while idx < chars.len() {
+        let level = levels[idx];
+        let byte_start = chars[idx].byte_start;
+        while idx < chars.len() && levels[idx] == level {
+            idx += 1;
+        }
+        runs.push(LevelRun {
+            byte_start,
+            byte_end: chars[idx - 1].byte_end,
+            level,
+        });
+    }
+    for min_level in [2u8, 1u8] {
+        let mut r = 0;
+        while r < runs.len() {
+            if runs[r].level >= min_level {
+                let start = r;
+                while r < runs.len() && runs[r].level >= min_level {
+                    r += 1;
+                }
+                runs[start..r].reverse();
+            } else {
+                r += 1;
+            }
+        }
+    }
+
+    // Split each visual level run by ASCII space into raw visual segments, then merge any
+    // adjacent non-space segments (a space-delimited token split across a bidi boundary, like
+    // `"128."` -> `[RTL ".", LTR "128"]`) into a single atomic `VisualWord` so logical cross-run
+    // kerning (e.g. `('8', '.')`) is preserved bit-for-bit.
+    let bytes = text.as_bytes();
+    let mut raw_tokens = SmallVec::<[(bool, usize, usize, bool); 48]>::new();
+    for run in runs {
+        let is_rtl = (run.level & 1) == 1;
+        let mut run_tokens = SmallVec::<[(bool, usize, usize); 16]>::new();
+        let mut pos = run.byte_start;
+        while pos < run.byte_end {
+            let start = pos;
+            if bytes[pos] == b' ' {
+                while pos < run.byte_end && bytes[pos] == b' ' {
+                    pos += 1;
+                }
+                run_tokens.push((true, start, pos));
+            } else {
+                while pos < run.byte_end && bytes[pos] != b' ' {
+                    pos += 1;
+                }
+                run_tokens.push((false, start, pos));
+            }
+        }
+        if is_rtl {
+            run_tokens.reverse();
+        }
+        for (is_space, start, end) in run_tokens {
+            raw_tokens.push((is_space, start, end, is_rtl));
+        }
+    }
+
+    let mut tokens = SmallVec::<[VisualToken; 48]>::new();
+    let mut words = SmallVec::<[VisualWord; 32]>::new();
+    let mut t = 0;
+    while t < raw_tokens.len() {
+        let (is_space, start, end, is_rtl) = raw_tokens[t];
+        if is_space {
+            // Bail out if two distinct-direction space runs meet directly.
+            if matches!(tokens.last(), Some(VisualToken::Space { .. })) {
+                return None;
+            }
+            tokens.push(VisualToken::Space { start, end, is_rtl });
+            t += 1;
+        } else {
+            let mut min_start = start;
+            let mut max_end = end;
+            let mut sum_len = end - start;
+            let mut merged_count = 1usize;
+            t += 1;
+            while t < raw_tokens.len() && !raw_tokens[t].0 {
+                let (_, s, e, _) = raw_tokens[t];
+                min_start = min_start.min(s);
+                max_end = max_end.max(e);
+                sum_len += e - s;
+                merged_count += 1;
+                t += 1;
+            }
+            if merged_count > 1 && sum_len != max_end - min_start {
+                // Non-contiguous pieces met visually without a space; fall back to Core Text.
+                return None;
+            }
+            let is_split = merged_count > 1;
+            let word_is_rtl = if is_split { base_level == 1 } else { is_rtl };
+            let word_ix = words.len();
+            words.push(VisualWord {
+                start: min_start,
+                end: max_end,
+                is_rtl: word_is_rtl,
+                is_split,
+                has_left_space: false,
+                has_right_space: false,
+            });
+            tokens.push(VisualToken::Word(word_ix));
+        }
+    }
+
+    for i in 0..tokens.len() {
+        if let VisualToken::Word(word_ix) = tokens[i] {
+            words[word_ix].has_left_space =
+                i > 0 && matches!(tokens[i - 1], VisualToken::Space { .. });
+            words[word_ix].has_right_space =
+                i + 1 < tokens.len() && matches!(tokens[i + 1], VisualToken::Space { .. });
+        }
+    }
+
+    Some(BidiVisualPlan {
+        tokens,
+        words,
+        base_level,
+        rtl_anchor,
+    })
+}
+
+#[inline]
+fn word_fingerprint(font_key: (FontId, u32), is_rtl: bool, word: &str) -> (usize, u64) {
     let mut hasher = FxHasher::default();
     font_key.hash(&mut hasher);
+    is_rtl.hash(&mut hasher);
     word.hash(&mut hasher);
     let hash = hasher.finish();
     ((hash as usize) & (SEEN_FILTER_SLOTS - 1), hash | 1)
@@ -460,14 +1067,18 @@ fn word_fingerprint(font_key: (FontId, u32), word: &str) -> (usize, u64) {
 impl ShapedWordCacheState {
     fn maybe_rotate(&mut self) {
         if self.current.text_len >= MAX_SHAPED_WORD_TEXT
-            || self.current.fonts.len() >= MAX_CACHED_FONT_SIZES
+            || self.current.fonts.len() + self.current.rtl_fonts.len() >= MAX_CACHED_FONT_SIZES
         {
             self.previous = std::mem::take(&mut self.current);
         }
     }
 
     fn record_seen(&mut self, font_key: (FontId, u32), word: &str) -> bool {
-        let (slot, tag) = word_fingerprint(font_key, word);
+        self.record_seen_dir(font_key, false, word)
+    }
+
+    fn record_seen_dir(&mut self, font_key: (FontId, u32), is_rtl: bool, word: &str) -> bool {
+        let (slot, tag) = word_fingerprint(font_key, is_rtl, word);
         let pair = slot & !1;
         if self.seen[pair] == tag || self.seen[pair + 1] == tag {
             true
@@ -479,23 +1090,37 @@ impl ShapedWordCacheState {
     }
 
     fn contains_word(&self, font_key: (FontId, u32), word_text: &str) -> bool {
+        self.contains_word_dir(font_key, false, word_text)
+    }
+
+    fn contains_word_dir(&self, font_key: (FontId, u32), is_rtl: bool, word_text: &str) -> bool {
         self.current
-            .fonts
+            .table(is_rtl)
             .get(&font_key)
             .is_some_and(|f| f.words.contains_key(word_text))
             || self
                 .previous
-                .fonts
+                .table(is_rtl)
                 .get(&font_key)
                 .is_some_and(|f| f.words.contains_key(word_text))
     }
 
     fn insert_word(&mut self, font_key: (FontId, u32), word_text: &str, word: Option<ShapedWord>) {
+        self.insert_word_dir(font_key, false, word_text, word);
+    }
+
+    fn insert_word_dir(
+        &mut self,
+        font_key: (FontId, u32),
+        is_rtl: bool,
+        word_text: &str,
+        word: Option<ShapedWord>,
+    ) {
         if word_text.len() > MAX_CACHED_WORD_BYTES {
             return;
         }
         self.maybe_rotate();
-        let font_cache = self.current.fonts.entry(font_key).or_default();
+        let font_cache = self.current.table_mut(is_rtl).entry(font_key).or_default();
         if let Some(existing_slot) = font_cache.words.get_mut(word_text) {
             match (existing_slot.as_mut(), word) {
                 (Some(existing), Some(new_word)) => {
@@ -513,7 +1138,7 @@ impl ShapedWordCacheState {
         // Check if `previous` already had an entry for this word so we preserve boundary metrics.
         let merged = if let Some(prev_slot) = self
             .previous
-            .fonts
+            .table_mut(is_rtl)
             .get_mut(&font_key)
             .and_then(|font_cache| font_cache.words.remove(word_text))
         {
@@ -527,7 +1152,7 @@ impl ShapedWordCacheState {
         };
         let len = word_text.len();
         self.current
-            .fonts
+            .table_mut(is_rtl)
             .entry(font_key)
             .or_default()
             .words
@@ -537,35 +1162,50 @@ impl ShapedWordCacheState {
 
     fn promote_from_previous(&mut self, words: &[((FontId, u32), &str)]) {
         for &(font_key, word_text) in words {
-            if self
-                .current
-                .fonts
-                .get(&font_key)
-                .is_some_and(|cache| cache.words.contains_key(word_text))
-            {
-                continue;
-            }
-            let Some((key, entry)) = self
-                .previous
-                .fonts
-                .get_mut(&font_key)
-                .and_then(|cache| cache.words.remove_entry(word_text))
-            else {
-                continue;
-            };
-            let len = key.len();
-            self.previous.text_len = self.previous.text_len.saturating_sub(len);
-            self.maybe_rotate();
-            let replaced = self
-                .current
-                .fonts
-                .entry(font_key)
-                .or_default()
-                .words
-                .insert(key, entry);
-            if replaced.is_none() {
-                self.current.text_len += len;
-            }
+            self.promote_one_from_previous(font_key, false, word_text);
+        }
+    }
+
+    fn promote_from_previous_dir(&mut self, words: &[((FontId, u32), bool, &str)]) {
+        for &(font_key, is_rtl, word_text) in words {
+            self.promote_one_from_previous(font_key, is_rtl, word_text);
+        }
+    }
+
+    fn promote_one_from_previous(
+        &mut self,
+        font_key: (FontId, u32),
+        is_rtl: bool,
+        word_text: &str,
+    ) {
+        if self
+            .current
+            .table(is_rtl)
+            .get(&font_key)
+            .is_some_and(|cache| cache.words.contains_key(word_text))
+        {
+            return;
+        }
+        let Some((key, entry)) = self
+            .previous
+            .table_mut(is_rtl)
+            .get_mut(&font_key)
+            .and_then(|cache| cache.words.remove_entry(word_text))
+        else {
+            return;
+        };
+        let len = key.len();
+        self.previous.text_len = self.previous.text_len.saturating_sub(len);
+        self.maybe_rotate();
+        let replaced = self
+            .current
+            .table_mut(is_rtl)
+            .entry(font_key)
+            .or_default()
+            .words
+            .insert(key, entry);
+        if replaced.is_none() {
+            self.current.text_len += len;
         }
     }
 
@@ -590,12 +1230,12 @@ impl ShapedWordCache {
         font_runs: &[FontRun],
         sized_fonts: &SizedFonts,
     ) -> WordLayoutOutcome {
-        if text.is_empty()
-            || text.len() > MAX_WORD_CACHE_LINE_BYTES
-            || !is_plain_ltr_text(text, text_is_ascii)
-        {
+        if text.is_empty() || text.len() > MAX_WORD_CACHE_LINE_BYTES {
             return WordLayoutOutcome::Skipped;
         }
+        let Some(line_kind) = classify_cacheable_line(text, text_is_ascii) else {
+            return WordLayoutOutcome::Skipped;
+        };
 
         // Require exactly one non-empty run covering `text.len()`, while computing ascent/descent
         // across all runs (including empty ones) to match `AppleTextSystemState::layout_line`.
@@ -649,6 +1289,24 @@ impl ShapedWordCache {
         } else {
             1.0
         };
+
+        if line_kind == CacheableLineKind::Bidi {
+            return self.layout_bidi_line(
+                state,
+                font_id,
+                has_custom_features,
+                run_index,
+                space_key,
+                exact_key,
+                use_linear,
+                linear_scale,
+                font_size,
+                max_ascent,
+                max_descent,
+                text,
+                sized_fonts,
+            );
+        }
 
         // Split into space-delimited word spans on the stack.
         let mut words = SmallVec::<[WordSpan; 32]>::new();
@@ -984,6 +1642,7 @@ impl ShapedWordCache {
             &batch_text,
             batch_is_ascii,
             true,
+            false,
         )?;
         let line_width = line.get_typographic_bounds().width;
 
@@ -1129,6 +1788,7 @@ impl ShapedWordCache {
             text,
             text_is_ascii,
             true,
+            false,
         ) else {
             let utf16_len = if text_is_ascii {
                 text.len() as CFIndex
@@ -1315,6 +1975,888 @@ impl ShapedWordCache {
         WordLayoutOutcome::LaidOut(layout)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn layout_bidi_line(
+        &self,
+        state: &RwLock<AppleTextSystemState>,
+        font_id: FontId,
+        has_custom_features: bool,
+        run_index: usize,
+        space_key: (FontId, u32),
+        exact_key: (FontId, u32),
+        use_linear: bool,
+        linear_scale: f64,
+        font_size: Pixels,
+        max_ascent: f32,
+        max_descent: f32,
+        text: &str,
+        sized_fonts: &SizedFonts,
+    ) -> WordLayoutOutcome {
+        let Some(plan) = build_bidi_visual_plan(text) else {
+            return WordLayoutOutcome::Skipped;
+        };
+        if plan.words.is_empty() {
+            return WordLayoutOutcome::Skipped;
+        }
+
+        let cached_space;
+        let mut hit_count = 0usize;
+        let mut missing_bytes = 0usize;
+        let mut missing_indices = SmallVec::<[usize; 16]>::new();
+        let mut to_promote = SmallVec::<[((FontId, u32), bool, &str); 16]>::new();
+
+        {
+            let cache = self.0.read();
+            cached_space = cache.space_metrics.get(&space_key).copied();
+            if matches!(cached_space, Some(SpaceMetricsEntry::Unsupported)) {
+                return WordLayoutOutcome::Skipped;
+            }
+            if let Some(SpaceMetricsEntry::Supported(stored_space)) = cached_space {
+                let cur_ltr_primary = cache.current.fonts.get(&space_key).map(|f| &f.words);
+                let prev_ltr_primary = cache.previous.fonts.get(&space_key).map(|f| &f.words);
+                let cur_rtl_primary = cache.current.rtl_fonts.get(&space_key).map(|f| &f.words);
+                let prev_rtl_primary = cache.previous.rtl_fonts.get(&space_key).map(|f| &f.words);
+                let (cur_ltr_exact, prev_ltr_exact, cur_rtl_exact, prev_rtl_exact) = if use_linear {
+                    (
+                        cache.current.fonts.get(&exact_key).map(|f| &f.words),
+                        cache.previous.fonts.get(&exact_key).map(|f| &f.words),
+                        cache.current.rtl_fonts.get(&exact_key).map(|f| &f.words),
+                        cache.previous.rtl_fonts.get(&exact_key).map(|f| &f.words),
+                    )
+                } else {
+                    (None, None, None, None)
+                };
+
+                if cur_ltr_primary.is_some()
+                    || prev_ltr_primary.is_some()
+                    || cur_rtl_primary.is_some()
+                    || prev_rtl_primary.is_some()
+                    || cur_ltr_exact.is_some()
+                    || prev_ltr_exact.is_some()
+                    || cur_rtl_exact.is_some()
+                    || prev_rtl_exact.is_some()
+                {
+                    let mut resolved = SmallVec::<[&ShapedWord; 32]>::new();
+                    let mut all_hit = true;
+                    let mut all_primary = true;
+                    let mut total_word_glyphs = 0usize;
+                    let mut total_word_bytes = 0usize;
+
+                    for (word_ix, span) in plan.words.iter().enumerate() {
+                        let word_str = &text[span.start..span.end];
+                        total_word_bytes += word_str.len();
+                        if span.is_split {
+                            all_hit = false;
+                            missing_bytes += word_str.len();
+                            missing_indices.push(word_ix);
+                            continue;
+                        }
+                        let (cur_p, prev_p, cur_e, prev_e) = if span.is_rtl {
+                            (
+                                cur_rtl_primary,
+                                prev_rtl_primary,
+                                cur_rtl_exact,
+                                prev_rtl_exact,
+                            )
+                        } else {
+                            (
+                                cur_ltr_primary,
+                                prev_ltr_primary,
+                                cur_ltr_exact,
+                                prev_ltr_exact,
+                            )
+                        };
+                        let entry = if let Some(entry) = cur_p.and_then(|m| m.get(word_str)) {
+                            Some((entry, false, space_key))
+                        } else if let Some(entry) = prev_p.and_then(|m| m.get(word_str)) {
+                            Some((entry, true, space_key))
+                        } else if use_linear {
+                            if let Some(entry) = cur_e.and_then(|m| m.get(word_str)) {
+                                Some((entry, false, exact_key))
+                            } else if let Some(entry) = prev_e.and_then(|m| m.get(word_str)) {
+                                Some((entry, true, exact_key))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        match entry {
+                            Some((None, _, _)) => {
+                                return WordLayoutOutcome::Skipped;
+                            }
+                            Some((Some(shaped), from_prev, hit_key))
+                                if shaped.matches_context(
+                                    span.has_left_space,
+                                    span.has_right_space,
+                                    stored_space.boundary_context_sensitive,
+                                ) =>
+                            {
+                                hit_count += 1;
+                                if from_prev {
+                                    to_promote.push((hit_key, span.is_rtl, word_str));
+                                }
+                                if all_hit {
+                                    total_word_glyphs += shaped.glyphs.len();
+                                    all_primary &= shaped.is_primary();
+                                    resolved.push(shaped);
+                                }
+                            }
+                            _ => {
+                                all_hit = false;
+                                missing_bytes += word_str.len();
+                                missing_indices.push(word_ix);
+                            }
+                        }
+                    }
+
+                    if all_hit {
+                        let space = stored_space.scaled(linear_scale);
+                        let space_count = text.len() - total_word_bytes;
+                        let layout = assemble_bidi_line_from_words(
+                            font_id,
+                            font_size,
+                            max_ascent,
+                            max_descent,
+                            text.len(),
+                            space,
+                            &plan,
+                            all_primary,
+                            total_word_glyphs + space_count,
+                            |ix| {
+                                let w = resolved[ix];
+                                (
+                                    w,
+                                    if use_linear && w.is_primary() {
+                                        linear_scale
+                                    } else {
+                                        1.0
+                                    },
+                                )
+                            },
+                        );
+                        drop(resolved);
+                        drop(cache);
+                        if !to_promote.is_empty()
+                            && let Some(mut cache) = self.0.try_write()
+                        {
+                            cache.promote_from_previous_dir(&to_promote);
+                        }
+                        return WordLayoutOutcome::LaidOut(layout);
+                    }
+                }
+            }
+        }
+
+        let sized_font = sized_fonts.get(font_id, font_size, || {
+            state.read().fonts[font_id.0].font.native_font()
+        });
+
+        // Phase 2: Partial hit — shape only deduplicated missing directional words.
+        let cached_bytes = text.len().saturating_sub(missing_bytes);
+        if hit_count > 0
+            && cached_bytes >= MIN_CACHED_BYTES_FOR_PARTIAL
+            && missing_bytes * 2 < text.len()
+            && let Some(SpaceMetricsEntry::Supported(stored_space)) = cached_space
+            && let Some(layout) = self.layout_bidi_partial_hit(
+                state,
+                font_id,
+                space_key,
+                exact_key,
+                use_linear,
+                linear_scale,
+                font_size,
+                max_ascent,
+                max_descent,
+                &sized_font,
+                stored_space.scaled(linear_scale),
+                text,
+                &plan,
+                &missing_indices,
+                &to_promote,
+            )
+        {
+            return WordLayoutOutcome::LaidOut(layout);
+        }
+
+        // Phase 3: Whole-line shaping and self-verifying bidi harvesting.
+        self.layout_bidi_whole_line_and_harvest(
+            state,
+            font_id,
+            has_custom_features,
+            run_index,
+            space_key,
+            exact_key,
+            use_linear,
+            linear_scale,
+            font_size,
+            max_ascent,
+            max_descent,
+            &sized_font,
+            cached_space,
+            text,
+            &plan,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_bidi_partial_hit(
+        &self,
+        state: &RwLock<AppleTextSystemState>,
+        font_id: FontId,
+        space_key: (FontId, u32),
+        exact_key: (FontId, u32),
+        use_linear: bool,
+        linear_scale: f64,
+        font_size: Pixels,
+        max_ascent: f32,
+        max_descent: f32,
+        sized_font: &CTFont,
+        space: SpaceMetrics,
+        text: &str,
+        plan: &BidiVisualPlan,
+        missing_indices: &[usize],
+        to_promote: &[((FontId, u32), bool, &str)],
+    ) -> Option<LineLayout> {
+        // Shape deduplicated missing words in compact same-direction batches.
+        // Each tuple: `(word_str, is_rtl, has_left_space, has_right_space, repeated_in_line)`.
+        let mut unique_misses = SmallVec::<[(&str, bool, bool, bool, bool); 16]>::new();
+        let mut miss_to_unique = SmallVec::<[usize; 16]>::with_capacity(missing_indices.len());
+
+        for &word_ix in missing_indices {
+            let span = plan.words[word_ix];
+            if span.is_split && plan.base_level == 0 {
+                // Split token inside an LTR paragraph (e.g. `"צהריים?"`); shape full line.
+                return None;
+            }
+            let word_str = &text[span.start..span.end];
+            if let Some(pos) = unique_misses.iter().position(|&(w, rtl, l, r, _)| {
+                w == word_str
+                    && rtl == span.is_rtl
+                    && l == span.has_left_space
+                    && r == span.has_right_space
+            }) {
+                unique_misses[pos].4 = true;
+                miss_to_unique.push(pos);
+            } else {
+                let mut repeated = false;
+                for entry in &mut unique_misses {
+                    if entry.0 == word_str && entry.1 == span.is_rtl {
+                        entry.4 = true;
+                        repeated = true;
+                    }
+                }
+                let pos = unique_misses.len();
+                unique_misses.push((
+                    word_str,
+                    span.is_rtl,
+                    span.has_left_space,
+                    span.has_right_space,
+                    repeated,
+                ));
+                miss_to_unique.push(pos);
+            }
+        }
+
+        // Partition unique misses into LTR and RTL batches; bail out if a single direction has
+        // incompatible edge contexts (e.g. two distinct `!has_left_space` words).
+        let mut fresh_words: SmallVec<[Option<ShapedWord>; 16]> =
+            SmallVec::from_elem(None, unique_misses.len());
+
+        for is_rtl in [false, true] {
+            let mut left_edge: Option<usize> = None;
+            let mut right_edge: Option<usize> = None;
+            let mut solo_edge: Option<usize> = None;
+            let mut middles = SmallVec::<[usize; 16]>::new();
+
+            for (u_ix, &(_, rtl, has_left, has_right, _)) in unique_misses.iter().enumerate() {
+                if rtl != is_rtl {
+                    continue;
+                }
+                match (has_left, has_right) {
+                    (false, false) => {
+                        if solo_edge.is_some() {
+                            return None;
+                        }
+                        solo_edge = Some(u_ix);
+                    }
+                    (false, true) => {
+                        if left_edge.is_some() {
+                            return None;
+                        }
+                        left_edge = Some(u_ix);
+                    }
+                    (true, false) => {
+                        if right_edge.is_some() {
+                            return None;
+                        }
+                        right_edge = Some(u_ix);
+                    }
+                    (true, true) => middles.push(u_ix),
+                }
+            }
+
+            if let Some(u_ix) = solo_edge {
+                if left_edge.is_some() || right_edge.is_some() || !middles.is_empty() {
+                    return None;
+                }
+                let word_str = unique_misses[u_ix].0;
+                if is_rtl && !word_str.chars().any(is_strong_rtl_char) {
+                    return None;
+                }
+                let word_is_ascii = word_str.is_ascii();
+                let line = shape_single_font_line(word_str, word_is_ascii, sized_font);
+                let (raw, _) = extract_word_cache_glyphs(
+                    state,
+                    font_id,
+                    font_size,
+                    sized_font,
+                    &line,
+                    word_str,
+                    word_is_ascii,
+                    true,
+                    is_rtl,
+                )?;
+                let line_width = line.get_typographic_bounds().width;
+                let shaped = harvest_bidi_word_range(
+                    &raw,
+                    0,
+                    raw.len(),
+                    font_id,
+                    line_width,
+                    Some(space),
+                    VisualWord {
+                        start: 0,
+                        end: word_str.len(),
+                        is_rtl,
+                        is_split: false,
+                        has_left_space: false,
+                        has_right_space: false,
+                    },
+                )?;
+                fresh_words[u_ix] = Some(shaped);
+                continue;
+            }
+
+            let mut ordered = SmallVec::<[usize; 16]>::new();
+            if let Some(u_ix) = left_edge {
+                ordered.push(u_ix);
+            }
+            ordered.extend(middles);
+            if let Some(u_ix) = right_edge {
+                ordered.push(u_ix);
+            }
+            if ordered.is_empty() {
+                continue;
+            }
+
+            // Build `batch_text` in logical order so visual left-to-right order matches `ordered`.
+            let visual_leading_space = unique_misses[ordered[0]].2;
+            let visual_trailing_space = unique_misses[*ordered.last().unwrap()].3;
+            let needs_rtl_anchor = is_rtl
+                && !ordered
+                    .iter()
+                    .any(|&u_ix| unique_misses[u_ix].0.chars().any(is_strong_rtl_char));
+            let batch_cap: usize = 8 + ordered
+                .iter()
+                .map(|&u_ix| unique_misses[u_ix].0.len() + 1)
+                .sum::<usize>();
+            let mut batch_text = String::with_capacity(batch_cap);
+            let mut batch_visual_words = SmallVec::<[(usize, VisualWord); 16]>::new();
+            // When `needs_rtl_anchor`, place `plan.rtl_anchor` on whichever side already has a
+            // space so Core Text sets paragraph base direction to RTL without adding a new edge.
+            let mut anchor_on_visual_left: Option<(usize, usize)> = None;
+            let mut anchor_on_visual_right: Option<(usize, usize)> = None;
+
+            if !is_rtl {
+                if visual_leading_space {
+                    batch_text.push(' ');
+                }
+                for (pos, &u_ix) in ordered.iter().enumerate() {
+                    let (word_str, _, has_left, has_right, _) = unique_misses[u_ix];
+                    let start = batch_text.len();
+                    batch_text.push_str(word_str);
+                    let end = batch_text.len();
+                    if pos + 1 < ordered.len() || visual_trailing_space {
+                        batch_text.push(' ');
+                    }
+                    batch_visual_words.push((
+                        u_ix,
+                        VisualWord {
+                            start,
+                            end,
+                            is_rtl: false,
+                            is_split: false,
+                            has_left_space: has_left,
+                            has_right_space: has_right,
+                        },
+                    ));
+                }
+            } else {
+                // In RTL, logical start is visual right and logical end is visual left.
+                if visual_trailing_space {
+                    if needs_rtl_anchor && !visual_leading_space {
+                        let a_start = batch_text.len();
+                        batch_text.push(plan.rtl_anchor);
+                        anchor_on_visual_right = Some((a_start, batch_text.len()));
+                    }
+                    batch_text.push(' ');
+                }
+                let mut logical_spans = SmallVec::<[(usize, VisualWord); 16]>::new();
+                for (pos, &u_ix) in ordered.iter().rev().enumerate() {
+                    let (word_str, _, has_left, has_right, _) = unique_misses[u_ix];
+                    let start = batch_text.len();
+                    batch_text.push_str(word_str);
+                    let end = batch_text.len();
+                    if pos + 1 < ordered.len() || visual_leading_space {
+                        batch_text.push(' ');
+                    }
+                    logical_spans.push((
+                        u_ix,
+                        VisualWord {
+                            start,
+                            end,
+                            is_rtl: true,
+                            is_split: false,
+                            has_left_space: has_left,
+                            has_right_space: has_right,
+                        },
+                    ));
+                }
+                if needs_rtl_anchor && visual_leading_space {
+                    let a_start = batch_text.len();
+                    batch_text.push(plan.rtl_anchor);
+                    anchor_on_visual_left = Some((a_start, batch_text.len()));
+                } else if needs_rtl_anchor && anchor_on_visual_right.is_none() {
+                    return None;
+                }
+                logical_spans.reverse();
+                batch_visual_words = logical_spans;
+            }
+
+            let batch_is_ascii = batch_text.is_ascii();
+            let line = shape_single_font_line(&batch_text, batch_is_ascii, sized_font);
+            let (raw, _) = extract_word_cache_glyphs(
+                state,
+                font_id,
+                font_size,
+                sized_font,
+                &line,
+                &batch_text,
+                batch_is_ascii,
+                true,
+                is_rtl,
+            )?;
+            let line_width = line.get_typographic_bounds().width;
+
+            // Walk `raw` sequentially in visual left-to-right order matching `batch_visual_words`.
+            let mut raw_ix = 0usize;
+            if let Some((a_start, a_end)) = anchor_on_visual_left {
+                let start_ix = raw_ix;
+                while raw_ix < raw.len()
+                    && raw[raw_ix].index >= a_start
+                    && raw[raw_ix].index < a_end
+                {
+                    raw_ix += 1;
+                }
+                if raw_ix == start_ix {
+                    return None;
+                }
+            }
+            if visual_leading_space {
+                let sp = raw.get(raw_ix)?;
+                if sp.font_id != font_id || sp.is_emoji || sp.id != space.space_glyph || sp.y != 0.0
+                {
+                    return None;
+                }
+                raw_ix += 1;
+            }
+            for (pos, &(u_ix, span)) in batch_visual_words.iter().enumerate() {
+                let start_ix = raw_ix;
+                while raw_ix < raw.len()
+                    && raw[raw_ix].index >= span.start
+                    && raw[raw_ix].index < span.end
+                {
+                    raw_ix += 1;
+                }
+                let end_ix = raw_ix;
+                let Some(shaped) = harvest_bidi_word_range(
+                    &raw,
+                    start_ix,
+                    end_ix,
+                    font_id,
+                    line_width,
+                    Some(space),
+                    span,
+                ) else {
+                    let word_str = unique_misses[u_ix].0;
+                    if !(is_rtl && !word_str.chars().any(is_strong_rtl_char))
+                        && let Some(mut cache) = self.0.try_write()
+                    {
+                        cache.insert_word_dir(exact_key, is_rtl, word_str, None);
+                    }
+                    return None;
+                };
+                fresh_words[u_ix] = Some(shaped);
+                if pos + 1 < batch_visual_words.len() || visual_trailing_space {
+                    let sp = raw.get(raw_ix)?;
+                    if sp.font_id != font_id
+                        || sp.is_emoji
+                        || sp.id != space.space_glyph
+                        || sp.y != 0.0
+                    {
+                        return None;
+                    }
+                    raw_ix += 1;
+                }
+            }
+            if let Some((a_start, a_end)) = anchor_on_visual_right {
+                let start_ix = raw_ix;
+                while raw_ix < raw.len()
+                    && raw[raw_ix].index >= a_start
+                    && raw[raw_ix].index < a_end
+                {
+                    raw_ix += 1;
+                }
+                if raw_ix == start_ix {
+                    return None;
+                }
+            }
+            if raw_ix != raw.len() {
+                return None;
+            }
+        }
+
+        let layout = {
+            let cache = self.0.read();
+            let cur_ltr_primary = cache.current.fonts.get(&space_key).map(|f| &f.words);
+            let prev_ltr_primary = cache.previous.fonts.get(&space_key).map(|f| &f.words);
+            let cur_rtl_primary = cache.current.rtl_fonts.get(&space_key).map(|f| &f.words);
+            let prev_rtl_primary = cache.previous.rtl_fonts.get(&space_key).map(|f| &f.words);
+            let (cur_ltr_exact, prev_ltr_exact, cur_rtl_exact, prev_rtl_exact) = if use_linear {
+                (
+                    cache.current.fonts.get(&exact_key).map(|f| &f.words),
+                    cache.previous.fonts.get(&exact_key).map(|f| &f.words),
+                    cache.current.rtl_fonts.get(&exact_key).map(|f| &f.words),
+                    cache.previous.rtl_fonts.get(&exact_key).map(|f| &f.words),
+                )
+            } else {
+                (None, None, None, None)
+            };
+
+            let mut resolved =
+                SmallVec::<[(&ShapedWord, f64); 32]>::with_capacity(plan.words.len());
+            let mut miss_cursor = 0usize;
+            let mut all_primary = true;
+            let mut total_word_glyphs = 0usize;
+            let mut total_word_bytes = 0usize;
+
+            for (word_ix, span) in plan.words.iter().enumerate() {
+                let word_str = &text[span.start..span.end];
+                total_word_bytes += word_str.len();
+                let (word_ref, word_scale) = if miss_cursor < missing_indices.len()
+                    && missing_indices[miss_cursor] == word_ix
+                {
+                    let u_ix = miss_to_unique[miss_cursor];
+                    miss_cursor += 1;
+                    (fresh_words[u_ix].as_ref()?, 1.0)
+                } else {
+                    let (cur_p, prev_p, cur_e, prev_e) = if span.is_rtl {
+                        (
+                            cur_rtl_primary,
+                            prev_rtl_primary,
+                            cur_rtl_exact,
+                            prev_rtl_exact,
+                        )
+                    } else {
+                        (
+                            cur_ltr_primary,
+                            prev_ltr_primary,
+                            cur_ltr_exact,
+                            prev_ltr_exact,
+                        )
+                    };
+                    let (cached, scale) = cur_p
+                        .and_then(|m| m.get(word_str))
+                        .or_else(|| prev_p.and_then(|m| m.get(word_str)))
+                        .map(|entry| (entry, linear_scale))
+                        .or_else(|| {
+                            cur_e
+                                .and_then(|m| m.get(word_str))
+                                .or_else(|| prev_e.and_then(|m| m.get(word_str)))
+                                .map(|entry| (entry, 1.0))
+                        })?;
+                    let cached = cached.as_ref()?;
+                    if !cached.matches_context(
+                        span.has_left_space,
+                        span.has_right_space,
+                        space.boundary_context_sensitive,
+                    ) {
+                        return None;
+                    }
+                    (cached, scale)
+                };
+                total_word_glyphs += word_ref.glyphs.len();
+                all_primary &= word_ref.is_primary();
+                resolved.push((word_ref, word_scale));
+            }
+
+            let space_count = text.len() - total_word_bytes;
+            assemble_bidi_line_from_words(
+                font_id,
+                font_size,
+                max_ascent,
+                max_descent,
+                text.len(),
+                space,
+                plan,
+                all_primary,
+                total_word_glyphs + space_count,
+                |ix| resolved[ix],
+            )
+        };
+
+        if let Some(mut cache) = self.0.try_write() {
+            if !to_promote.is_empty() {
+                cache.promote_from_previous_dir(to_promote);
+            }
+            let inv_scale = 1.0 / linear_scale;
+            for ((word_str, is_rtl, _, _, repeated_in_line), shaped) in
+                unique_misses.into_iter().zip(fresh_words)
+            {
+                let Some(shaped) = shaped else {
+                    continue;
+                };
+                if word_str.len() > MAX_CACHED_WORD_BYTES {
+                    continue;
+                }
+                // Never cache bidi-split tokens (such as `"128."` split into `[RTL ".", LTR "128"]`)
+                // so they cannot collide with unsplit tokens or context-dependent neutral ordering.
+                if is_rtl && !word_str.chars().any(is_strong_rtl_char) {
+                    continue;
+                }
+                let (target_key, shaped) = if use_linear && shaped.is_primary() {
+                    (space_key, shaped.normalized(inv_scale))
+                } else {
+                    (exact_key, shaped)
+                };
+                if cache.contains_word_dir(target_key, is_rtl, word_str)
+                    || repeated_in_line
+                    || cache.record_seen_dir(target_key, is_rtl, word_str)
+                {
+                    cache.insert_word_dir(target_key, is_rtl, word_str, Some(shaped));
+                }
+            }
+        }
+
+        Some(layout)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_bidi_whole_line_and_harvest(
+        &self,
+        state: &RwLock<AppleTextSystemState>,
+        font_id: FontId,
+        has_custom_features: bool,
+        run_index: usize,
+        space_key: (FontId, u32),
+        exact_key: (FontId, u32),
+        use_linear: bool,
+        linear_scale: f64,
+        font_size: Pixels,
+        max_ascent: f32,
+        max_descent: f32,
+        sized_font: &CTFont,
+        mut cached_space: Option<SpaceMetricsEntry>,
+        text: &str,
+        plan: &BidiVisualPlan,
+    ) -> WordLayoutOutcome {
+        let line = shape_single_font_line(text, false, sized_font);
+        let Some((raw, all_primary)) = extract_word_cache_glyphs(
+            state, font_id, font_size, sized_font, &line, text, false, true, true,
+        ) else {
+            let utf16_len = text.encode_utf16().count() as CFIndex;
+            return WordLayoutOutcome::FallbackLine {
+                line,
+                sized_font: sized_font.clone(),
+                run_index,
+                utf16_len,
+                max_ascent,
+                max_descent,
+            };
+        };
+        let line_width = line.get_typographic_bounds().width;
+
+        let runs = if all_primary {
+            if raw.is_empty() {
+                Vec::new()
+            } else {
+                let mut shaped_glyphs = ShapedGlyphs::with_capacity(raw.len());
+                for g in &raw {
+                    shaped_glyphs.push(ShapedGlyph {
+                        id: GlyphId(g.id as u32),
+                        position: point(px(g.x as f32), px(g.y)),
+                        index: g.index,
+                        is_emoji: false,
+                    });
+                }
+                vec![ShapedRun {
+                    font_id,
+                    glyphs: shaped_glyphs,
+                }]
+            }
+        } else {
+            let mut runs = Vec::<ShapedRun>::with_capacity(4);
+            for g in &raw {
+                let glyphs = match runs.last_mut() {
+                    Some(run) if run.font_id == g.font_id => &mut run.glyphs,
+                    _ => {
+                        runs.push(ShapedRun {
+                            font_id: g.font_id,
+                            glyphs: ShapedGlyphs::with_capacity(raw.len()),
+                        });
+                        &mut runs.last_mut().unwrap().glyphs
+                    }
+                };
+                glyphs.push(ShapedGlyph {
+                    id: GlyphId(g.id as u32),
+                    position: point(px(g.x as f32), px(g.y)),
+                    index: g.index,
+                    is_emoji: g.is_emoji,
+                });
+            }
+            runs
+        };
+        let layout = LineLayout {
+            runs,
+            font_size,
+            width: line_width.into(),
+            ascent: max_ascent.into(),
+            descent: max_descent.into(),
+            len: text.len(),
+        };
+
+        // Map `raw` onto `plan` in visual left-to-right order; if Core Text's bidi order or
+        // space positions differ in any way from `plan`, bail out without poisoning the cache.
+        let Some(word_ranges) = map_bidi_raw_glyphs(&raw, plan) else {
+            return WordLayoutOutcome::LaidOut(layout);
+        };
+
+        let mut to_harvest = SmallVec::<[(usize, (FontId, u32), bool); 16]>::new();
+        let cached_support;
+        if let Some(mut cache) = self.0.try_write() {
+            if cached_space.is_none() {
+                cached_space = cache.space_metrics.get(&space_key).copied();
+            }
+            if matches!(cached_space, Some(SpaceMetricsEntry::Unsupported)) {
+                return WordLayoutOutcome::LaidOut(layout);
+            }
+            for (word_ix, &span) in plan.words.iter().enumerate() {
+                let word_str = &text[span.start..span.end];
+                if span.is_split || word_str.len() > MAX_CACHED_WORD_BYTES {
+                    continue;
+                }
+                let (start_ix, end_ix) = word_ranges[word_ix];
+                let target_key = if use_linear {
+                    let is_primary = raw[start_ix..end_ix]
+                        .iter()
+                        .all(|g| g.font_id == font_id && !g.is_emoji);
+                    if is_primary { space_key } else { exact_key }
+                } else {
+                    exact_key
+                };
+                if cache.contains_word_dir(target_key, span.is_rtl, word_str)
+                    || cache.record_seen_dir(target_key, span.is_rtl, word_str)
+                {
+                    to_harvest.push((word_ix, target_key, span.is_rtl));
+                }
+            }
+            if to_harvest.is_empty() {
+                return WordLayoutOutcome::LaidOut(layout);
+            }
+            if let Some(SpaceMetricsEntry::Supported(stored_space)) = cached_space {
+                let space = stored_space.scaled(linear_scale);
+                if verify_bidi_spaces(&raw, font_id, space, line_width, plan) {
+                    harvest_selected_bidi_words(
+                        &mut cache,
+                        font_id,
+                        space_key,
+                        use_linear,
+                        linear_scale,
+                        text,
+                        plan,
+                        &word_ranges,
+                        &to_harvest,
+                        &raw,
+                        line_width,
+                        space,
+                    );
+                }
+                return WordLayoutOutcome::LaidOut(layout);
+            }
+            cached_support = cache.font_support.get(&font_id).copied();
+            if matches!(cached_support, Some(FontWordCacheSupport::Unsupported)) {
+                cache.insert_space_metrics(space_key, SpaceMetricsEntry::Unsupported);
+                return WordLayoutOutcome::LaidOut(layout);
+            }
+        } else {
+            return WordLayoutOutcome::LaidOut(layout);
+        }
+
+        let space_glyph = state.read().fonts[font_id.0]
+            .font
+            .glyph_for_char(' ')
+            .and_then(|gid| CGGlyph::try_from(gid).ok());
+        let support = cached_support.unwrap_or_else(|| {
+            let Some(space_glyph) = space_glyph else {
+                return FontWordCacheSupport::Unsupported;
+            };
+            classify_font_word_cache_support(sized_font, space_glyph, has_custom_features)
+        });
+        let computed = match (support, space_glyph) {
+            (FontWordCacheSupport::Unsupported, _) | (_, None) => SpaceMetricsEntry::Unsupported,
+            (support, Some(space_glyph)) => compute_space_metrics(
+                state,
+                font_id,
+                font_size,
+                sized_font,
+                space_glyph,
+                support == FontWordCacheSupport::BoundarySensitive,
+            ),
+        };
+        let stored_entry = match computed {
+            SpaceMetricsEntry::Supported(space) if use_linear => {
+                SpaceMetricsEntry::Supported(space.scaled(1.0 / linear_scale))
+            }
+            other => other,
+        };
+        if let Some(mut cache) = self.0.try_write() {
+            cache.font_support.entry(font_id).or_insert(support);
+            cache.insert_space_metrics(space_key, stored_entry);
+            if let SpaceMetricsEntry::Supported(space) = computed
+                && verify_bidi_spaces(&raw, font_id, space, line_width, plan)
+            {
+                harvest_selected_bidi_words(
+                    &mut cache,
+                    font_id,
+                    space_key,
+                    use_linear,
+                    linear_scale,
+                    text,
+                    plan,
+                    &word_ranges,
+                    &to_harvest,
+                    &raw,
+                    line_width,
+                    space,
+                );
+            }
+        }
+
+        WordLayoutOutcome::LaidOut(layout)
+    }
+
     #[cfg(test)]
     pub(crate) fn font_support(&self, font_id: FontId) -> Option<FontWordCacheSupport> {
         self.0.read().font_support.get(&font_id).copied()
@@ -1348,14 +2890,452 @@ impl ShapedWordCache {
         [&cache.current, &cache.previous]
             .into_iter()
             .any(|generation| {
-                [linear_key, exact_key].into_iter().any(|key| {
-                    generation
-                        .fonts
-                        .get(&key)
-                        .and_then(|f| f.words.get(word))
-                        .is_some_and(Option::is_some)
+                [false, true].into_iter().any(|is_rtl| {
+                    [linear_key, exact_key].into_iter().any(|key| {
+                        generation
+                            .table(is_rtl)
+                            .get(&key)
+                            .and_then(|f| f.words.get(word))
+                            .is_some_and(Option::is_some)
+                    })
                 })
             })
+    }
+}
+
+/// Verifies that `raw` matches `plan.tokens` in exact visual left-to-right order and returns the
+/// `(start_ix, end_ix)` slice in `raw` for every word in `plan.words`.
+fn map_bidi_raw_glyphs(
+    raw: &[RawGlyph],
+    plan: &BidiVisualPlan,
+) -> Option<SmallVec<[(usize, usize); 32]>> {
+    let mut ranges = SmallVec::<[(usize, usize); 32]>::from_elem((0, 0), plan.words.len());
+    let mut raw_ix = 0usize;
+    for &token in &plan.tokens {
+        match token {
+            VisualToken::Space { start, end, is_rtl } => {
+                let count = end - start;
+                if raw_ix + count > raw.len() {
+                    return None;
+                }
+                for k in 0..count {
+                    let expected_index = if is_rtl { end - 1 - k } else { start + k };
+                    if raw[raw_ix + k].index != expected_index {
+                        return None;
+                    }
+                }
+                raw_ix += count;
+            }
+            VisualToken::Word(word_ix) => {
+                let span = plan.words[word_ix];
+                let start_ix = raw_ix;
+                while raw_ix < raw.len()
+                    && raw[raw_ix].index >= span.start
+                    && raw[raw_ix].index < span.end
+                {
+                    raw_ix += 1;
+                }
+                if raw_ix == start_ix {
+                    return None;
+                }
+                ranges[word_ix] = (start_ix, raw_ix);
+            }
+        }
+    }
+    (raw_ix == raw.len()).then_some(ranges)
+}
+
+/// Verifies that every space run in `raw` uses the primary font's `space_glyph` at `y == 0` with
+/// exact `multi_space_step` and (for leading/trailing line-edge spaces) exact `space_width`.
+fn verify_bidi_spaces(
+    raw: &[RawGlyph],
+    primary_font_id: FontId,
+    space: SpaceMetrics,
+    line_width: f64,
+    plan: &BidiVisualPlan,
+) -> bool {
+    let mut raw_ix = 0usize;
+    for (tok_ix, &token) in plan.tokens.iter().enumerate() {
+        match token {
+            VisualToken::Space { start, end, .. } => {
+                let count = end - start;
+                if raw_ix + count > raw.len() {
+                    return false;
+                }
+                if tok_ix == 0 && raw[raw_ix].x.abs() > METRIC_TOLERANCE {
+                    return false;
+                }
+                for k in 0..count {
+                    let g = &raw[raw_ix + k];
+                    if g.font_id != primary_font_id
+                        || g.is_emoji
+                        || g.id != space.space_glyph
+                        || g.y != 0.0
+                    {
+                        return false;
+                    }
+                    if k > 0
+                        && ((g.x - raw[raw_ix + k - 1].x) - space.multi_space_step).abs()
+                            > METRIC_TOLERANCE
+                    {
+                        return false;
+                    }
+                }
+                if tok_ix + 1 == plan.tokens.len()
+                    && ((line_width - raw[raw_ix + count - 1].x) - space.space_width).abs()
+                        > METRIC_TOLERANCE
+                {
+                    return false;
+                }
+                raw_ix += count;
+            }
+            VisualToken::Word(word_ix) => {
+                let span = plan.words[word_ix];
+                while raw_ix < raw.len()
+                    && raw[raw_ix].index >= span.start
+                    && raw[raw_ix].index < span.end
+                {
+                    raw_ix += 1;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn harvest_bidi_word_range(
+    raw: &[RawGlyph],
+    start_ix: usize,
+    end_ix: usize,
+    primary_font_id: FontId,
+    line_width: f64,
+    space: Option<SpaceMetrics>,
+    span: VisualWord,
+) -> Option<ShapedWord> {
+    if start_ix >= end_ix || end_ix > raw.len() || span.end - span.start > u16::MAX as usize {
+        return None;
+    }
+    let word_origin = raw[start_ix].x;
+
+    let left_space_kern = if span.has_left_space {
+        let space = space?;
+        let prev = start_ix.checked_sub(1).and_then(|ix| raw.get(ix))?;
+        if prev.font_id != primary_font_id
+            || prev.is_emoji
+            || prev.id != space.space_glyph
+            || prev.y != 0.0
+        {
+            return None;
+        }
+        word_origin - prev.x - space.space_width
+    } else {
+        if start_ix == 0 && word_origin != 0.0 {
+            return None;
+        }
+        f64::NAN
+    };
+
+    let (width_before_space, width_end) = if span.has_right_space {
+        let space = space?;
+        let next = raw.get(end_ix)?;
+        if next.font_id != primary_font_id
+            || next.is_emoji
+            || next.id != space.space_glyph
+            || next.y != 0.0
+        {
+            return None;
+        }
+        (next.x - word_origin, f64::NAN)
+    } else if end_ix == raw.len() {
+        (f64::NAN, line_width - word_origin)
+    } else {
+        (f64::NAN, raw[end_ix].x - word_origin)
+    };
+
+    let word_slice = &raw[start_ix..end_ix];
+    let mut run_segments = SmallVec::<[(FontId, bool, u16); 4]>::new();
+    for g in word_slice {
+        match run_segments.last_mut() {
+            Some((fid, is_emoji, count))
+                if *fid == g.font_id && *is_emoji == g.is_emoji && *count < u16::MAX =>
+            {
+                *count += 1;
+            }
+            _ => run_segments.push((g.font_id, g.is_emoji, 1)),
+        }
+    }
+    let fallback_runs = match run_segments.as_slice() {
+        [(fid, false, _)] if *fid == primary_font_id => None,
+        [(fid, is_emoji, _)] => Some(Box::new(WordFallbackRuns::Uniform {
+            font_id: *fid,
+            is_emoji: *is_emoji,
+        })),
+        _ => Some(Box::new(WordFallbackRuns::Mixed(
+            run_segments.into_boxed_slice(),
+        ))),
+    };
+
+    let glyphs: Box<[ShapedWordGlyph]> = word_slice
+        .iter()
+        .map(|g| ShapedWordGlyph {
+            id: g.id,
+            index: (g.index - span.start) as u16,
+            x: g.x - word_origin,
+            y: g.y,
+        })
+        .collect();
+
+    Some(ShapedWord {
+        glyphs,
+        fallback_runs,
+        left_space_kern,
+        width_before_space,
+        width_end,
+        observed_contexts: context_bit(span.has_left_space, span.has_right_space),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn harvest_selected_bidi_words(
+    cache: &mut ShapedWordCacheState,
+    primary_font_id: FontId,
+    space_key: (FontId, u32),
+    use_linear: bool,
+    linear_scale: f64,
+    text: &str,
+    plan: &BidiVisualPlan,
+    word_ranges: &[(usize, usize)],
+    to_harvest: &[(usize, (FontId, u32), bool)],
+    raw: &[RawGlyph],
+    line_width: f64,
+    space: SpaceMetrics,
+) {
+    let inv_scale = 1.0 / linear_scale;
+    for &(word_ix, target_key, is_rtl) in to_harvest {
+        let span = plan.words[word_ix];
+        let word_str = &text[span.start..span.end];
+        let already_covered = cache
+            .current
+            .table(is_rtl)
+            .get(&target_key)
+            .and_then(|f| f.words.get(word_str))
+            .is_some_and(|slot| {
+                slot.as_ref().is_none_or(|w| {
+                    w.matches_context(
+                        span.has_left_space,
+                        span.has_right_space,
+                        space.boundary_context_sensitive,
+                    )
+                })
+            });
+        if already_covered {
+            continue;
+        }
+        let (start_ix, end_ix) = word_ranges[word_ix];
+        let word = harvest_bidi_word_range(
+            raw,
+            start_ix,
+            end_ix,
+            primary_font_id,
+            line_width,
+            Some(space),
+            span,
+        )
+        .map(|w| {
+            if use_linear && target_key == space_key && w.is_primary() {
+                w.normalized(inv_scale)
+            } else {
+                w
+            }
+        });
+        cache.insert_word_dir(target_key, is_rtl, word_str, word);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_bidi_line_from_words<'a>(
+    font_id: FontId,
+    font_size: Pixels,
+    max_ascent: f32,
+    max_descent: f32,
+    text_len: usize,
+    space: SpaceMetrics,
+    plan: &BidiVisualPlan,
+    all_primary: bool,
+    total_glyphs: usize,
+    mut get_word: impl FnMut(usize) -> (&'a ShapedWord, f64),
+) -> LineLayout {
+    let mut x = 0.0f64;
+    let space_glyph_id = GlyphId(space.space_glyph as u32);
+
+    if all_primary {
+        let mut glyphs = ShapedGlyphs::with_capacity(total_glyphs);
+        for &token in &plan.tokens {
+            match token {
+                VisualToken::Space { start, end, is_rtl } => {
+                    let count = end - start;
+                    for k in 0..count {
+                        glyphs.push(ShapedGlyph {
+                            id: space_glyph_id,
+                            position: point(px(x as f32), px(space.space_y)),
+                            index: if is_rtl { end - 1 - k } else { start + k },
+                            is_emoji: false,
+                        });
+                        x += if k + 1 < count {
+                            space.multi_space_step
+                        } else {
+                            space.space_width
+                        };
+                    }
+                }
+                VisualToken::Word(word_ix) => {
+                    let span = plan.words[word_ix];
+                    let (word, scale) = get_word(word_ix);
+                    if span.has_left_space {
+                        x += word.left_space_kern * scale;
+                    }
+                    let scale_f32 = scale as f32;
+                    for g in word.glyphs.iter() {
+                        glyphs.push(ShapedGlyph {
+                            id: GlyphId(g.id as u32),
+                            position: point(px(g.x.mul_add(scale, x) as f32), px(g.y * scale_f32)),
+                            index: span.start + usize::from(g.index),
+                            is_emoji: false,
+                        });
+                    }
+                    x += (if span.has_right_space {
+                        word.width_before_space
+                    } else {
+                        word.width_end
+                    }) * scale;
+                }
+            }
+        }
+        let runs = if glyphs.is_empty() {
+            Vec::new()
+        } else {
+            vec![ShapedRun { font_id, glyphs }]
+        };
+        return LineLayout {
+            runs,
+            font_size,
+            width: x.into(),
+            ascent: max_ascent.into(),
+            descent: max_descent.into(),
+            len: text_len,
+        };
+    }
+
+    let mut runs = Vec::<ShapedRun>::with_capacity(4);
+
+    fn push_run_glyphs(
+        runs: &mut Vec<ShapedRun>,
+        run_font_id: FontId,
+        extra: usize,
+    ) -> &mut ShapedGlyphs {
+        if runs.last().is_none_or(|run| run.font_id != run_font_id) {
+            runs.push(ShapedRun {
+                font_id: run_font_id,
+                glyphs: ShapedGlyphs::with_capacity(extra),
+            });
+        }
+        &mut runs.last_mut().unwrap().glyphs
+    }
+
+    for &token in &plan.tokens {
+        match token {
+            VisualToken::Space { start, end, is_rtl } => {
+                let count = end - start;
+                let glyphs = push_run_glyphs(&mut runs, font_id, count);
+                for k in 0..count {
+                    glyphs.push(ShapedGlyph {
+                        id: space_glyph_id,
+                        position: point(px(x as f32), px(space.space_y)),
+                        index: if is_rtl { end - 1 - k } else { start + k },
+                        is_emoji: false,
+                    });
+                    x += if k + 1 < count {
+                        space.multi_space_step
+                    } else {
+                        space.space_width
+                    };
+                }
+            }
+            VisualToken::Word(word_ix) => {
+                let span = plan.words[word_ix];
+                let (word, scale) = get_word(word_ix);
+                if span.has_left_space {
+                    x += word.left_space_kern * scale;
+                }
+                let scale_f32 = scale as f32;
+                match word.fallback_runs.as_deref() {
+                    None => {
+                        let glyphs = push_run_glyphs(&mut runs, font_id, word.glyphs.len());
+                        for g in word.glyphs.iter() {
+                            glyphs.push(ShapedGlyph {
+                                id: GlyphId(g.id as u32),
+                                position: point(
+                                    px(g.x.mul_add(scale, x) as f32),
+                                    px(g.y * scale_f32),
+                                ),
+                                index: span.start + usize::from(g.index),
+                                is_emoji: false,
+                            });
+                        }
+                    }
+                    Some(WordFallbackRuns::Uniform {
+                        font_id: run_font_id,
+                        is_emoji,
+                    }) => {
+                        let glyphs = push_run_glyphs(&mut runs, *run_font_id, word.glyphs.len());
+                        for g in word.glyphs.iter() {
+                            glyphs.push(ShapedGlyph {
+                                id: GlyphId(g.id as u32),
+                                position: point(
+                                    px(g.x.mul_add(scale, x) as f32),
+                                    px(g.y * scale_f32),
+                                ),
+                                index: span.start + usize::from(g.index),
+                                is_emoji: *is_emoji,
+                            });
+                        }
+                    }
+                    Some(WordFallbackRuns::Mixed(segments)) => {
+                        let mut offset = 0usize;
+                        for &(run_font_id, is_emoji, count) in segments.iter() {
+                            let count = usize::from(count);
+                            let glyphs = push_run_glyphs(&mut runs, run_font_id, count);
+                            for g in &word.glyphs[offset..offset + count] {
+                                glyphs.push(ShapedGlyph {
+                                    id: GlyphId(g.id as u32),
+                                    position: point(
+                                        px(g.x.mul_add(scale, x) as f32),
+                                        px(g.y * scale_f32),
+                                    ),
+                                    index: span.start + usize::from(g.index),
+                                    is_emoji,
+                                });
+                            }
+                            offset += count;
+                        }
+                    }
+                }
+                x += (if span.has_right_space {
+                    word.width_before_space
+                } else {
+                    word.width_end
+                }) * scale;
+            }
+        }
+    }
+
+    LineLayout {
+        runs,
+        font_size,
+        width: x.into(),
+        ascent: max_ascent.into(),
+        descent: max_descent.into(),
+        len: text_len,
     }
 }
 
@@ -1417,6 +3397,7 @@ fn harvest_selected_words(
     }
 }
 
+#[derive(Clone, Copy)]
 struct RawGlyph {
     id: CGGlyph,
     font_id: FontId,
@@ -1427,7 +3408,7 @@ struct RawGlyph {
 }
 
 /// Extracts all glyphs from a single-font `CTLine`, returning `None` if Core Text emitted a
-/// missing/invalid/`LastResort` glyph, an RTL run, a negative-x hanging space, or (when
+/// missing/invalid/`LastResort` glyph, a disallowed RTL run or negative-x hanging space, or (when
 /// `!allow_fallback`) a fallback font or color glyph. Also returns whether every extracted glyph
 /// belongs to `primary_font_id` with `!is_emoji`.
 #[allow(clippy::too_many_arguments)]
@@ -1440,16 +3421,21 @@ fn extract_word_cache_glyphs(
     text: &str,
     text_is_ascii: bool,
     allow_fallback: bool,
+    allow_rtl: bool,
 ) -> Option<(SmallVec<[RawGlyph; 64]>, bool)> {
     let glyph_runs = line.glyph_runs();
     let mut raw = SmallVec::<[RawGlyph; 64]>::with_capacity(text.len());
     let mut all_primary = true;
+    let mut hanging_space_x = 0.0f64;
+    let mut typographic_x = 0.0f64;
+    let mut space_run_mismatch = false;
     let mut converter = StringIndexConverter::new(text);
     let mut letter_starts: Option<Vec<usize>> = None;
     let mut fonts = state.read();
 
     for run in glyph_runs.into_iter() {
-        if !text_is_ascii && is_right_to_left(&run) {
+        let is_rtl = !text_is_ascii && is_right_to_left(&run);
+        if is_rtl && !allow_rtl {
             return None;
         }
         let attributes = run.attributes()?;
@@ -1481,6 +3467,9 @@ fn extract_word_cache_glyphs(
         let run_start = raw.len();
         let mut prev_utf8_ix: Option<usize> = None;
         let mut strictly_increasing = true;
+        let mut strictly_decreasing = true;
+        let mut min_utf8_ix = usize::MAX;
+        let mut max_utf8_ix = 0usize;
 
         for ((&gid, pos), &utf16_ix) in glyphs.iter().zip(positions.iter()).zip(indices.iter()) {
             if gid == 0 || gid == INVALID_GLYPH {
@@ -1500,13 +3489,23 @@ fn extract_word_cache_glyphs(
                 converter.seek_utf16_ix(utf16_ix);
                 converter.utf8_ix
             };
-            if pos.x < 0.0 && text[utf8_ix..].starts_with(char::is_whitespace) {
-                return None;
+            if pos.x < hanging_space_x && text[utf8_ix..].starts_with(char::is_whitespace) {
+                if !allow_rtl {
+                    return None;
+                }
+                hanging_space_x = pos.x;
             }
-            if prev_utf8_ix.is_some_and(|prev| utf8_ix <= prev) {
-                strictly_increasing = false;
+            if let Some(prev) = prev_utf8_ix {
+                if utf8_ix <= prev {
+                    strictly_increasing = false;
+                }
+                if utf8_ix >= prev {
+                    strictly_decreasing = false;
+                }
             }
             prev_utf8_ix = Some(utf8_ix);
+            min_utf8_ix = min_utf8_ix.min(utf8_ix);
+            max_utf8_ix = max_utf8_ix.max(utf8_ix);
             raw.push(RawGlyph {
                 id: gid,
                 font_id: run_font_id,
@@ -1518,25 +3517,65 @@ fn extract_word_cache_glyphs(
         }
 
         if !text_is_ascii && raw.len() - run_start > 1 {
-            let needs_join = !strictly_increasing
-                || run_span_may_join(text, raw[run_start].index, raw.last().unwrap().index);
+            let needs_join = if is_rtl {
+                !strictly_decreasing || {
+                    let max_end = text[max_utf8_ix..]
+                        .chars()
+                        .next()
+                        .map_or(max_utf8_ix, |ch| max_utf8_ix + ch.len_utf8());
+                    !text[min_utf8_ix..max_end]
+                        .chars()
+                        .all(is_standalone_grapheme_char)
+                }
+            } else {
+                !strictly_increasing || run_span_may_join(text, min_utf8_ix, max_utf8_ix)
+            };
             if needs_join {
                 let starts = letter_starts
                     .get_or_insert_with(|| text.grapheme_indices(true).map(|(ix, _)| ix).collect());
                 let mut temp: SmallVec<[ShapedGlyph; 32]> = raw[run_start..]
                     .iter()
-                    .map(|g| ShapedGlyph {
-                        id: GlyphId(u32::from(g.id)),
+                    .enumerate()
+                    .map(|(slot, g)| ShapedGlyph {
+                        id: GlyphId(slot as u32),
                         position: point(px(g.x as f32), px(g.y)),
                         index: g.index,
                         is_emoji: g.is_emoji,
                     })
                     .collect();
-                join_clusters(text, starts, &mut temp, false);
+                join_clusters(text, starts, &mut temp, is_rtl);
+                let original: SmallVec<[RawGlyph; 32]> = raw[run_start..].iter().copied().collect();
                 for (dst, src) in raw[run_start..].iter_mut().zip(temp.iter()) {
-                    dst.index = src.index;
+                    let mut g = original[src.id.0 as usize];
+                    g.index = src.index;
+                    *dst = g;
                 }
             }
+        }
+        if allow_rtl {
+            // Some fonts (e.g. `InaiMathi`) report a `CTLine` typographic width that differs from
+            // the sum of its `CTRun` advances or visual run origins. Detect any drift so cached
+            // lines always match `CTLine::get_typographic_bounds().width` bit-for-bit.
+            if let Some(first_raw) = raw.get(run_start)
+                && first_raw.font_id == primary_font_id
+                && text.as_bytes().get(first_raw.index) == Some(&b' ')
+                && (first_raw.x - hanging_space_x - typographic_x).abs() > METRIC_TOLERANCE
+            {
+                space_run_mismatch = true;
+            }
+            typographic_x += run.get_typographic_bounds().width;
+        }
+    }
+    if allow_rtl
+        && (space_run_mismatch
+            || (typographic_x - line.get_typographic_bounds().width).abs() > METRIC_TOLERANCE)
+    {
+        return None;
+    }
+    if hanging_space_x < 0.0 {
+        let shift = -hanging_space_x;
+        for g in &mut raw {
+            g.x += shift;
         }
     }
     Some((raw, all_primary))
@@ -1552,7 +3591,7 @@ fn compute_space_metrics(
 ) -> SpaceMetricsEntry {
     let one_line = shape_single_font_line(" ", true, sized_font);
     let Some((one_raw, _)) = extract_word_cache_glyphs(
-        state, font_id, font_size, sized_font, &one_line, " ", true, false,
+        state, font_id, font_size, sized_font, &one_line, " ", true, false, false,
     ) else {
         return SpaceMetricsEntry::Unsupported;
     };
@@ -1572,7 +3611,7 @@ fn compute_space_metrics(
 
     let two_line = shape_single_font_line("  ", true, sized_font);
     let Some((two_raw, _)) = extract_word_cache_glyphs(
-        state, font_id, font_size, sized_font, &two_line, "  ", true, false,
+        state, font_id, font_size, sized_font, &two_line, "  ", true, false, false,
     ) else {
         return SpaceMetricsEntry::Unsupported;
     };
@@ -4386,5 +6425,419 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn complex_ltr_scripts_cache_and_match_core_text() {
+        // Boundary guards: combining marks / Indic / Thai marks cannot start a line or follow space.
+        for rejected in [
+            "\u{0301}e",
+            "a \u{0301}b",
+            "\u{094d}क",
+            "क \u{093f}म",
+            "\u{0e31}ก",
+            "ก \u{0e48}ข",
+            "\u{0483}а",
+            "а \u{0483}б",
+            "hello नमस्ते", // mixed Latin + Devanagari alphabetic scripts
+            "hello สวัสดี", // mixed Latin + Thai alphabetic scripts
+        ] {
+            assert!(
+                super::classify_cacheable_line(rejected, false).is_none(),
+                "expected {rejected:?} to be rejected"
+            );
+        }
+
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+            ))])
+            .unwrap();
+        let font_ids = [".SystemUIFont", "IBM Plex Sans", "Helvetica", "Menlo"]
+            .map(|family| (family, fonts.font_id(&font(family)).unwrap()));
+
+        let lines = [
+            "0. नमस्ते, आज मौसम बहुत अच्छा है, क्या हम शाम को पार्क में घूमने चलें और फिर खाना खाएँ?",
+            "1. नमस्ते, आज मौसम बहुत अच्छा है, क्या हम शाम को पार्क में घूमने चलें और फिर खाना खाएँ?",
+            "2. नमस्ते, आज मौसम बहुत अच्छा है, क्या हम शाम को पार्क में घूमने चलें और फिर खाना खाएँ?",
+            "3. नमस्ते, आज मौसम बहुत अच्छा है, क्या हम शाम को पार्क में घूमने चलें और फिर खाना खाएँ?",
+            "0. हि पार्टी नमस्ते आज",
+            "1. हि पार्टी नमस्ते आज",
+            "0. สวัสดี วันนี้อากาศดีมาก ไปเดินเล่น ที่สวนกันไหม แล้วค่อยไปกินข้าว",
+            "1. สวัสดี วันนี้อากาศดีมาก ไปเดินเล่น ที่สวนกันไหม แล้วค่อยไปกินข้าว",
+            "2. สวัสดี วันนี้อากาศดีมาก ไปเดินเล่น ที่สวนกันไหม แล้วค่อยไปกินข้าว",
+            "0. มนุษย์ทั้งหลายเกิดมามีอิสระและเสมอภาคกันในเกียรติศักดิ์ และสิทธิ",
+            "1. มนุษย์ทั้งหลายเกิดมามีอิสระและเสมอภาคกันในเกียรติศักดิ์ และสิทธิ",
+            "2. มนุษย์ทั้งหลายเกิดมามีอิสระและเสมอภาคกันในเกียรติศักดิ์ และสิทธิ",
+            "cafe\u{301} au lait cafe\u{301} au lait ",
+            "0. cafe\u{301} au lait re\u{301}sume\u{301}",
+            "1. cafe\u{301} au lait re\u{301}sume\u{301}",
+            "2. cafe\u{301} au lait re\u{301}sume\u{301}",
+            "0. Tiếng Việt rất đẹp",
+            "1. Tiếng Việt rất đẹp",
+            "2. Tiếng Việt rất đẹp",
+        ];
+
+        for (family, font_id) in font_ids {
+            let size = px(14.0);
+            for pass in 0..3 {
+                for &text in &lines {
+                    let runs = [FontRun {
+                        font_id,
+                        len: text.len(),
+                    }];
+                    let expected = layout_uncached(&fonts, text, size, &runs);
+                    let actual = fonts.layout_line(text, size, &runs);
+                    assert_layout_matches(
+                        &actual,
+                        &expected,
+                        &format!("{family} pass={pass} {text:?}"),
+                    );
+                }
+            }
+            for cached_word in [
+                "नमस्ते,",
+                "खाएँ?",
+                "สวัสดี",
+                "มนุษย์ทั้งหลายเกิดมามีอิสระและเสมอภาคกันในเกียรติศักดิ์",
+                "cafe\u{301}",
+                "Việt",
+            ] {
+                assert!(
+                    fonts
+                        .shaped_words
+                        .is_word_cached(font_id, size, cached_word),
+                    "expected {cached_word:?} to be cached for {family}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rtl_and_bidi_words_cache_and_match_core_text() {
+        // Boundary guards: mirrored brackets, bidi controls, space-adjacent marks or ZWNJ must be rejected.
+        for rejected in [
+            "(שלום)",
+            "[مرحبا]",
+            "\u{202e}שלום",
+            "\u{200f}שלום",
+            "\u{200c}سلام",
+            "سلام\u{200c}",
+            "می \u{200c}خواهی",
+            "می\u{200c} خواهی",
+            "می\u{200c}\u{200c}خواهی",
+            "\u{064e}سلام",
+            "سلام \u{064e}عالم",
+            "\u{05b8}שלום",
+            "שלום \u{05b8}עולם",
+            "שלום سلام", // mixed Hebrew + Arabic RTL scripts
+        ] {
+            assert!(
+                super::classify_cacheable_line(rejected, false).is_none(),
+                "expected {rejected:?} to be rejected"
+            );
+        }
+
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![
+                Cow::Borrowed(include_bytes!(
+                    "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+                )),
+                Cow::Borrowed(include_bytes!(
+                    "../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf"
+                )),
+                Cow::Borrowed(include_bytes!(
+                    "../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf"
+                )),
+            ])
+            .unwrap();
+        let font_ids = [
+            (
+                ".SystemUIFont",
+                fonts.font_id(&font(".SystemUIFont")).unwrap(),
+            ),
+            (
+                "IBM Plex Sans",
+                fonts.font_id(&font("IBM Plex Sans")).unwrap(),
+            ),
+            ("Helvetica", fonts.font_id(&font("Helvetica")).unwrap()),
+            ("Menlo", fonts.font_id(&font("Menlo")).unwrap()),
+            (
+                "IBM Plex Sans + Noto",
+                fonts
+                    .font_id(&gpui::Font {
+                        fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
+                            "Noto Sans Hebrew".into(),
+                            "Noto Sans Arabic".into(),
+                        ])),
+                        ..font("IBM Plex Sans")
+                    })
+                    .unwrap(),
+            ),
+        ];
+
+        let lines = [
+            "0. سلام، امروز هوا خیلی خوب است، می\u{200c}خواهی بعد از ظهر با هم به پارک برویم؟",
+            "1. سلام، امروز هوا خیلی خوب است، می\u{200c}خواهی بعد از ظهر با هم به پارک برویم؟",
+            "2. سلام، امروز هوا خیلی خوب است، می\u{200c}خواهی بعد از ظهر با هم به پارک برویم؟",
+            "128. سلام، امروز هوا خیلی خوب است، می\u{200c}خواهی بعد از ظهر با هم به پارک برویم؟",
+            "0. שלום, היום מזג האוויר נעים מאוד, אולי נלך יחד לפארק ואחר כך נאכל ארוחת צהריים?",
+            "1. שלום, היום מזג האוויר נעים מאוד, אולי נלך יחד לפארק ואחר כך נאכל ארוחת צהריים?",
+            "2. שלום, היום מזג האוויר נעים מאוד, אולי נלך יחד לפארק ואחר כך נאכל ארוחת צהריים?",
+            "128. שלום, היום מזג האוויר נעים מאוד, אולי נלך יחד לפארק ואחר כך נאכל ארוחת צהריים?",
+            "مَرْحَبًا بِالْعَالَمِ مَرْحَبًا بِالْعَالَمِ ",
+            "שלום לכולם שלום לכולם ",
+            "1234 مرحبا بالعالم هذه رسالة طويلة للالتفاف",
+            "5678 مرحبا بالعالم هذه رسالة طويلة للالتفاف",
+            "9999 مرحبا بالعالم هذه رسالة طويلة للالتفاف",
+            "מחיר המוצר הוא 100 שקלים בלבד עד סוף החודש",
+            "מחיר המוצר הוא 250 שקלים בלבד עד סוף החודש",
+            "שלום לכולם 1234 שלום לכולם  ",
+            "שלום לכולם 5678 שלום לכולם  ",
+            "Before אבגדה after 12 items  ",
+            "Before אבגדה after 99 items  ",
+            "مَرْحَبًا بِالْعَالَمِ 1234  ",
+            "مَرْحَبًا بِالْعَالَمِ 5678  ",
+            "في ل\u{652}إ\u{650}س الْإِسْلَامُ زن\u{650} في ل\u{652}إ\u{650}س",
+            "ש\u{5b8}\u{5c1}ל שלום ש\u{5b8}\u{5c1}ל שלום",
+            // Partial RTL misses at visual start, middle, and end.
+            "0. سلام، امروز هوا خیلی عالی است، می\u{200c}خواهی بعد از ظهر با هم به پارک برویم؟",
+            "0. سلام، امروز هوا خیلی خوب است، می\u{200c}خواهی بعد از ظهر با هم به خانه برویم؟",
+            "0. درود، امروز هوا خیلی خوب است، می\u{200c}خواهی بعد از ظهر با هم به پارک برویم؟",
+            // Multiple spaces and leading/trailing spaces in RTL.
+            "  שלום   לכולם  ",
+            "  مرحبا   بالعالم  ",
+        ];
+
+        for (family, font_id) in font_ids {
+            for &size in &[px(12.0), px(14.0), px(16.0)] {
+                for pass in 0..3 {
+                    for &text in &lines {
+                        let runs = [FontRun {
+                            font_id,
+                            len: text.len(),
+                        }];
+                        let expected = layout_uncached(&fonts, text, size, &runs);
+                        let actual = fonts.layout_line(text, size, &runs);
+                        assert_layout_matches(
+                            &actual,
+                            &expected,
+                            &format!("{family} {size:?} pass={pass} {text:?}"),
+                        );
+                    }
+                }
+            }
+            for cached_word in [
+                "سلام،",
+                "می\u{200c}خواهی",
+                "برویم؟",
+                "שלום,",
+                "צהריים?",
+                "مَرْحَبًا",
+                "بِالْعَالَمِ",
+                "مرحبا",
+                "לכולם",
+            ] {
+                assert!(
+                    fonts
+                        .shaped_words
+                        .is_word_cached(font_id, px(14.0), cached_word),
+                    "expected {cached_word:?} to be cached for {family}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn random_complex_ltr_and_bidi_lines_match_core_text_across_fonts() {
+        const COMPLEX_LTR_SETS: [&[&str]; 3] = [
+            &["नमस्ते,", "आज", "मौसम", "हि", "पार्टी", "खाएँ?", "128.", "42"],
+            &[
+                "สวัสดี",
+                "วันนี้อากาศดีมาก",
+                "ไปเดินเล่น",
+                "ที่สวนกันไหม",
+                "128.",
+                "42",
+            ],
+            &[
+                "cafe\u{301}",
+                "re\u{301}sume\u{301}",
+                "na\u{00ef}ve",
+                "au",
+                "lait",
+                "Tiếng",
+                "Việt",
+                "12.",
+            ],
+        ];
+        const BIDI_POOLS: [&[&str]; 3] = [
+            // Arabic + Latin + digits
+            &[
+                "سلام،",
+                "امروز",
+                "می\u{200c}خواهی",
+                "برویم؟",
+                "مَرْحَبًا",
+                "بِالْعَالَمِ",
+                "في",
+                "ل\u{652}إ\u{650}س",
+                "الْإِسْلَامُ",
+                "128.",
+                "1234",
+                "42",
+                "Hello",
+                "world",
+                "10:30",
+                "a,b",
+            ],
+            // Hebrew + Latin + digits
+            &[
+                "שלום,",
+                "לכולם",
+                "צהריים?",
+                "ש\u{5b8}\u{5c1}ל",
+                "אבגדה",
+                "128.",
+                "1234",
+                "42",
+                "Hello",
+                "world",
+                "10:30",
+                "a,b",
+            ],
+            // Mixed Hebrew + Arabic (must bypass word cache safely and match Core Text)
+            &["שלום", "سلام", "ل\u{652}إ\u{650}س", "צהריים?", "128.", "a,b"],
+        ];
+        const SPACES: [&str; 4] = [" ", " ", " ", "  "];
+
+        let mut state = 0x517c_c1b7_2722_0a95_u64;
+        let mut below = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) as usize % limit
+        };
+
+        let target_families = [
+            ".SystemUIFont",
+            "Menlo",
+            "Helvetica",
+            "Helvetica Neue",
+            "Arial",
+            "Times New Roman",
+            "Georgia",
+            "Geeza Pro",
+            "Damascus",
+            "Baghdad",
+            "Arial Hebrew",
+            "Raanana",
+            "Kohinoor Devanagari",
+            "Devanagari Sangam MN",
+            "Thonburi",
+            "Sukhumvit Set",
+            "STIX Two Text",
+            "Zapfino",
+            "Apple Chancery",
+        ];
+
+        let mut families: Vec<(String, usize)> = target_families
+            .into_iter()
+            .map(|f| (f.to_string(), 120))
+            .collect();
+        let mut all_installed = AppleTextSystem::new().all_font_names();
+        all_installed.sort();
+        all_installed.dedup();
+        for family in all_installed {
+            if !families.iter().any(|(f, _)| f == &family) {
+                families.push((family, 24));
+            }
+        }
+
+        let mut wrong = std::collections::BTreeMap::<String, String>::new();
+        for (family, rounds) in families {
+            let fonts = AppleTextSystem::new();
+            let Ok(font_id) = fonts.font_id(&font(family.clone())) else {
+                continue;
+            };
+            for round in 0..rounds {
+                let size = px([12.0, 14.0, 16.5][round % 3]);
+                let mut text = String::new();
+                let pool = if round % 2 == 0 {
+                    COMPLEX_LTR_SETS[(round / 2) % COMPLEX_LTR_SETS.len()]
+                } else {
+                    BIDI_POOLS[(round / 2) % BIDI_POOLS.len()]
+                };
+                if below(4) == 0 {
+                    text.push(' ');
+                }
+                let count = 1 + below(7);
+                for i in 0..count {
+                    text.push_str(pool[below(pool.len())]);
+                    if i + 1 < count || below(3) == 0 {
+                        text.push_str(SPACES[below(SPACES.len())]);
+                    }
+                }
+                let runs = [FontRun {
+                    font_id,
+                    len: text.len(),
+                }];
+                let expected = layout_uncached(&fonts, &text, size, &runs);
+                let actual = fonts.layout_line(&text, size, &runs);
+                let diff_msg = if actual.runs.len() != expected.runs.len() {
+                    Some(format!(
+                        "runs {} vs {} on {size:?} round={round} {text:?}",
+                        actual.runs.len(),
+                        expected.runs.len()
+                    ))
+                } else {
+                    let mut msg = None;
+                    'outer: for (ri, (ar, er)) in actual.runs.iter().zip(&expected.runs).enumerate()
+                    {
+                        if ar.font_id != er.font_id || ar.glyphs.len() != er.glyphs.len() {
+                            msg = Some(format!(
+                                "run {ri} mismatch on {size:?} round={round} {text:?}"
+                            ));
+                            break;
+                        }
+                        for (gi, (ag, eg)) in ar.glyphs.iter().zip(&er.glyphs).enumerate() {
+                            if ag.id != eg.id
+                                || ag.index != eg.index
+                                || ag.is_emoji != eg.is_emoji
+                                || (f32::from(ag.position.x) - f32::from(eg.position.x)).abs()
+                                    >= 1e-3
+                                || (f32::from(ag.position.y) - f32::from(eg.position.y)).abs()
+                                    >= 1e-3
+                            {
+                                msg = Some(format!(
+                                    "run {ri} glyph {gi} {:?} vs {:?} (width {} vs {}) on {size:?} round={round} {text:?}",
+                                    ag,
+                                    eg,
+                                    f32::from(actual.width),
+                                    f32::from(expected.width)
+                                ));
+                                break 'outer;
+                            }
+                        }
+                    }
+                    if msg.is_none()
+                        && (f32::from(actual.width) - f32::from(expected.width)).abs() >= 1e-3
+                    {
+                        msg = Some(format!(
+                            "width ONLY {} vs {} on {size:?} round={round} {text:?}",
+                            f32::from(actual.width),
+                            f32::from(expected.width)
+                        ));
+                    }
+                    msg
+                };
+                if let Some(m) = diff_msg {
+                    wrong.entry(family.clone()).or_insert(m);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

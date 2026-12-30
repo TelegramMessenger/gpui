@@ -42,7 +42,7 @@ use gpui::{
     FontMetrics, FontRun, FontStyle, FontWeight, GenericFontFamily, GlyphId, LineLayout,
     MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, Result,
     SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun, SharedString, Size,
-    TextCacheTrimMode, TextRenderingMode, UNSMOOTHED_GLYPH, point, px, size, swap_rgba_pa_to_bgra,
+    TextCacheTrimMode, TextRenderingMode, UNSMOOTHED_GLYPH, point, px, size,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use gpui_util::font_data_cache::FontDataCache;
@@ -136,6 +136,7 @@ pub struct AppleTextSystem {
     pub(crate) state: RwLock<AppleTextSystemState>,
     // Cached glyph measurement and drawing need not wait for line layout.
     pub(crate) sized_fonts: SizedFonts,
+    pub(crate) glyph_bounds: GlyphBoundsCache,
     pub(crate) shaped_words: ShapedWordCache,
 }
 
@@ -169,6 +170,7 @@ pub(crate) struct LoadedFont {
     pub(crate) face_info: FontFaceInfo,
     pub(crate) metrics: font_kit::metrics::Metrics,
     pub(crate) has_custom_features: bool,
+    pub(crate) has_colr: bool,
     weight_axis: Option<WeightAxis>,
     scales_linearly: OnceLock<bool>,
 }
@@ -195,6 +197,9 @@ pub(crate) struct AppleTextSystemState {
     /// The fonts Core Text last chose for a source font, a size and a name, as a name alone can
     /// stand for more than one.
     fallback_ids: FxHashMap<FallbackKey, (CTFont, FontId)>,
+    /// Fast fallback lookup keyed by `(source_font, size_bits)` so repeated fallback runs match
+    /// directly via `CTFont` equality without copying the PostScript name into a heap `String`.
+    fallback_by_source: FxHashMap<(Option<FontId>, u32), SmallVec<[(CTFont, FontId, bool); 4]>>,
     /// The faces of whole families, loaded without features and fallbacks.
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
     variants: FxHashMap<VariantKey, FontId>,
@@ -209,6 +214,52 @@ pub(crate) struct AppleTextSystemState {
 /// its glyph advance cache for every new `CTFont`.
 #[derive(Default)]
 pub(crate) struct SizedFonts(RwLock<FxHashMap<(FontId, u32), CTFont>>);
+
+/// Maximum glyph bounding-box entries held in one generation of [`GlyphBoundsCache`].
+const MAX_CACHED_GLYPH_BOUNDS: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct GlyphBoundsFontInfo {
+    scales_linearly: bool,
+    has_colr: bool,
+    units_per_em: u32,
+}
+
+type GlyphBoundsKey = (FontId, u32, CGGlyph, bool);
+
+/// Two-generation cache of per-glyph Core Text bounding rectangles.
+///
+/// Linearly scalable non-emoji fonts store unit-em bounding rects under
+/// [`LINEAR_CACHE_SIZE_BITS`] so zoom and changing font sizes reuse the same entry without
+/// creating new `CTFont` instances or reparsing font tables.
+#[derive(Default)]
+pub(crate) struct GlyphBoundsCache(RwLock<GlyphBoundsCacheState>);
+
+#[derive(Default)]
+struct GlyphBoundsCacheState {
+    fonts: FxHashMap<FontId, GlyphBoundsFontInfo>,
+    /// One `CTFont` at `size = units_per_em` per linearly scalable font, used on cache misses
+    /// to read exact unscaled design-unit glyph bounds (`size / upem == 1.0`).
+    design_fonts: FxHashMap<FontId, CTFont>,
+    current: FxHashMap<GlyphBoundsKey, CGRect>,
+    previous: FxHashMap<GlyphBoundsKey, CGRect>,
+}
+
+impl GlyphBoundsCache {
+    fn trim_caches(&self, mode: TextCacheTrimMode) {
+        let mut state = self.0.write();
+        state.current.clear();
+        state.previous.clear();
+        match mode {
+            TextCacheTrimMode::Idle => {}
+            TextCacheTrimMode::Hidden => {
+                state.current = FxHashMap::default();
+                state.previous = FxHashMap::default();
+                state.design_fonts.clear();
+            }
+        }
+    }
+}
 
 /// Font sizes can animate, so the cache is cleared rather than left to grow.
 pub(crate) const MAX_SIZED_FONTS: usize = 256;
@@ -240,8 +291,12 @@ struct ShapedRunGeneration {
 /// How much text a generation of [`ShapedRunCache`] holds, about 700 KiB with its glyphs.
 const MAX_SHAPED_RUN_TEXT: usize = 16 * 1024;
 
-/// Longer lines are always shaped whole, so that a single line can't fill the cache.
+/// Longer lines are always shaped whole unless their deduplicated missing runs fit within this
+/// budget, so a single cold line can't fill the cache.
 const MAX_LINE_FROM_SHAPED_RUNS: usize = MAX_SHAPED_RUN_TEXT / 4;
+
+/// Maximum total line length accepted by [`AppleTextSystemState::layout_line_from_shaped_runs`].
+const MAX_ASCII_SHAPED_RUNS_LINE_BYTES: usize = 32 * 1024;
 
 /// A font run of an ASCII line.
 #[derive(Clone, Copy)]
@@ -338,6 +393,7 @@ impl AppleTextSystem {
                 font_selections: FxHashMap::default(),
                 font_ids_by_postscript_name: FxHashMap::default(),
                 fallback_ids: FxHashMap::default(),
+                fallback_by_source: FxHashMap::default(),
                 font_ids_by_font_key: FxHashMap::default(),
                 variants: FxHashMap::default(),
                 variations: FxHashMap::default(),
@@ -346,6 +402,7 @@ impl AppleTextSystem {
                 missing_glyph_sink: None,
             }),
             sized_fonts: SizedFonts::default(),
+            glyph_bounds: GlyphBoundsCache::default(),
             shaped_words: ShapedWordCache::default(),
         }
     }
@@ -440,6 +497,7 @@ impl PlatformTextSystem for AppleTextSystem {
 
     fn trim_caches(&self, mode: TextCacheTrimMode) {
         self.shaped_words.trim_caches(mode);
+        self.glyph_bounds.trim_caches(mode);
         self.state.write().shaped_runs = ShapedRunCache::default();
         match mode {
             TextCacheTrimMode::Idle => {}
@@ -450,7 +508,7 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-        font_kit_metrics_to_metrics(self.state.read().fonts[font_id.0].font.metrics())
+        font_kit_metrics_to_metrics(self.state.read().fonts[font_id.0].metrics)
     }
 
     fn generic_font_family(&self, family: GenericFontFamily) -> Option<SharedString> {
@@ -699,6 +757,9 @@ impl AppleTextSystemState {
             self.fonts.push(LoadedFont {
                 face_info: font_face_info(&font),
                 metrics: font.metrics(),
+                has_colr: native_font
+                    .get_font_table(u32::from_be_bytes(*b"COLR"))
+                    .is_some(),
                 font,
                 has_custom_features: false,
                 weight_axis,
@@ -759,6 +820,7 @@ impl AppleTextSystemState {
                     font,
                     face_info: source.face_info.clone(),
                     has_custom_features: source.has_custom_features,
+                    has_colr: source.has_colr,
                     weight_axis: Some(axis),
                     scales_linearly: OnceLock::new(),
                 });
@@ -797,6 +859,9 @@ impl AppleTextSystemState {
             self.fonts.push(LoadedFont {
                 face_info: font_face_info(&font),
                 metrics: font.metrics(),
+                has_colr: native_font
+                    .get_font_table(u32::from_be_bytes(*b"COLR"))
+                    .is_some(),
                 font,
                 has_custom_features: false,
                 weight_axis: None,
@@ -827,6 +892,33 @@ impl AppleTextSystemState {
         font_id
     }
 
+    fn record_fallback_by_source(
+        &mut self,
+        source_font: Option<FontId>,
+        font_size: Pixels,
+        font: CTFont,
+        font_id: FontId,
+        is_last_resort: bool,
+    ) {
+        let fast_key = (source_font, f32::from(font_size).to_bits());
+        if self.fallback_by_source.len() >= MAX_SIZED_FONTS
+            && !self.fallback_by_source.contains_key(&fast_key)
+        {
+            self.fallback_by_source.clear();
+        }
+        let entries = self.fallback_by_source.entry(fast_key).or_default();
+        if let Some(existing) = entries.iter_mut().find(|(known, _, _)| *known == font) {
+            existing.1 = font_id;
+            existing.2 = is_last_resort;
+        } else {
+            // Keep per-source bucket small so linear scans stay O(1) even under pathological scripts.
+            if entries.len() >= 16 {
+                entries.clear();
+            }
+            entries.push((font, font_id, is_last_resort));
+        }
+    }
+
     /// Resolves a Core Text fallback `CTFont` to its `FontId` and whether it is `LastResort`.
     pub(crate) fn resolve_fallback_font(
         state: &RwLock<Self>,
@@ -835,26 +927,49 @@ impl AppleTextSystemState {
         font_size: Pixels,
         font: CTFont,
     ) -> (FontId, bool) {
+        let fast_key = (source_font, f32::from(font_size).to_bits());
+        if let Some(entries) = fonts.fallback_by_source.get(&fast_key)
+            && let Some(&(_, font_id, is_last_resort)) =
+                entries.iter().find(|(known, _, _)| *known == font)
+        {
+            return (font_id, is_last_resort);
+        }
         let name = font
             .get_string_by_name_key(CTFontNameSpecifier::PostScript)
             .unwrap_or_default();
         let is_last_resort = name == LAST_RESORT_POSTSCRIPT_NAME;
         let key = (source_font, font_size, name);
         let font_id = match fonts.known_fallback(&key, &font) {
-            Some(font_id) => font_id,
-            None => RwLockReadGuard::unlocked(fonts, || state.write().id_for_fallback(key, font)),
+            Some(font_id) => {
+                RwLockReadGuard::unlocked(fonts, || {
+                    state.write().record_fallback_by_source(
+                        source_font,
+                        font_size,
+                        font,
+                        font_id,
+                        is_last_resort,
+                    );
+                });
+                font_id
+            }
+            None => RwLockReadGuard::unlocked(fonts, || {
+                let mut state = state.write();
+                let font_id = state.id_for_fallback(key, font.clone());
+                state.record_fallback_by_source(
+                    source_font,
+                    font_size,
+                    font,
+                    font_id,
+                    is_last_resort,
+                );
+                font_id
+            }),
         };
         (font_id, is_last_resort)
     }
 
     fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
         self.fonts[font_id.0].face_info.fallback_class()
-    }
-
-    fn is_color_glyph(&self, font_id: FontId, glyph_id: GlyphId) -> bool {
-        self.fonts
-            .get(font_id.0)
-            .is_some_and(|loaded| loaded.face_info.is_color_glyph(glyph_id))
     }
 }
 
@@ -920,22 +1035,158 @@ impl AppleTextSystem {
         let Ok(glyph_id) = CGGlyph::try_from(params.glyph_id.0) else {
             return Bounds::default();
         };
-        // Optical sizing changes the outline, so measure the font we draw rather
-        // than scaling the bounds of the base font.
-        let Some(rect) = self.sized_fonts.try_with(
-            params.font_id,
-            params.font_size,
-            || {
-                self.state
-                    .read()
-                    .fonts
-                    .get(params.font_id.0)
-                    .map(|loaded| loaded.font.native_font())
-            },
-            |font| font.get_bounding_rects_for_glyphs(kCTFontOrientationDefault, &[glyph_id]),
-        ) else {
-            return Bounds::default();
+
+        // Fast path: reuse cached glyph bounding rect without locking `state` or `sized_fonts`.
+        let mut cached_font_info = None;
+        let mut promote = None;
+        let cached_rect = {
+            let cache = self.glyph_bounds.0.read();
+            if let Some(&info) = cache.fonts.get(&params.font_id) {
+                cached_font_info = Some(info);
+                let use_linear = info.scales_linearly
+                    && info.units_per_em > 0
+                    && !params.is_emoji
+                    && font_size >= MIN_LINEAR_FONT_SIZE;
+                let size_key = if use_linear {
+                    LINEAR_CACHE_SIZE_BITS
+                } else {
+                    font_size.to_bits()
+                };
+                let key = (params.font_id, size_key, glyph_id, params.is_emoji);
+                if let Some(&stored) = cache.current.get(&key) {
+                    Some((stored, use_linear, info.units_per_em))
+                } else if let Some(&stored) = cache.previous.get(&key) {
+                    promote = Some((key, stored));
+                    Some((stored, use_linear, info.units_per_em))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         };
+
+        if let Some((key, stored)) = promote
+            && let Some(mut cache) = self.glyph_bounds.0.try_write()
+        {
+            if cache.current.len() >= MAX_CACHED_GLYPH_BOUNDS {
+                cache.previous = std::mem::take(&mut cache.current);
+            }
+            cache.current.entry(key).or_insert(stored);
+        }
+
+        let rect = if let Some((stored, use_linear, units_per_em)) = cached_rect {
+            if use_linear {
+                // `stored` holds unscaled design-unit coordinates `(xMin, yMin, width, height)`.
+                // Match CoreText's `CTFontGetBoundingRectsForGlyphs` scaling `val * (size / upem)`
+                // across `(min_x, min_y)` and `(max_x, max_y)`.
+                let em_scale = CGFloat::from(font_size) / CGFloat::from(units_per_em);
+                let min_x = stored.origin.x * em_scale;
+                let min_y = stored.origin.y * em_scale;
+                let max_x = (stored.origin.x + stored.size.width) * em_scale;
+                let max_y = (stored.origin.y + stored.size.height) * em_scale;
+                CGRect::new(
+                    &CGPoint::new(min_x, min_y),
+                    &CGSize::new(max_x - min_x, max_y - min_y),
+                )
+            } else {
+                stored
+            }
+        } else {
+            let font_info = match cached_font_info {
+                Some(info) => info,
+                None => {
+                    let state = self.state.read();
+                    let Some(loaded) = state.fonts.get(params.font_id.0) else {
+                        return Bounds::default();
+                    };
+                    GlyphBoundsFontInfo {
+                        scales_linearly: loaded.scales_linearly(),
+                        has_colr: loaded.has_colr,
+                        units_per_em: loaded.metrics.units_per_em,
+                    }
+                }
+            };
+            let use_linear = font_info.scales_linearly
+                && font_info.units_per_em > 0
+                && !params.is_emoji
+                && font_size >= MIN_LINEAR_FONT_SIZE;
+            // Optical sizing changes the outline, so measure the font we draw rather
+            // than scaling the bounds of the base font.
+            let Some((rect, colr_box)) = self.sized_fonts.try_with(
+                params.font_id,
+                params.font_size,
+                || {
+                    self.state
+                        .read()
+                        .fonts
+                        .get(params.font_id.0)
+                        .map(|loaded| loaded.font.native_font())
+                },
+                |font| {
+                    let rect =
+                        font.get_bounding_rects_for_glyphs(kCTFontOrientationDefault, &[glyph_id]);
+                    let colr_box =
+                        (params.is_emoji && font_info.has_colr).then(|| font.bounding_box());
+                    (rect, colr_box)
+                },
+            ) else {
+                return Bounds::default();
+            };
+            let rect = match colr_box {
+                Some(all) => union_color_bounds(rect, all),
+                None => rect,
+            };
+            let (size_key, stored) = if use_linear {
+                let design_font = self
+                    .glyph_bounds
+                    .0
+                    .read()
+                    .design_fonts
+                    .get(&params.font_id)
+                    .cloned()
+                    .or_else(|| {
+                        let base = self
+                            .state
+                            .read()
+                            .fonts
+                            .get(params.font_id.0)
+                            .map(|loaded| loaded.font.native_font())?;
+                        let font = base.clone_with_font_size(CGFloat::from(font_info.units_per_em));
+                        if let Some(mut cache) = self.glyph_bounds.0.try_write() {
+                            if cache.design_fonts.len() >= MAX_SIZED_FONTS {
+                                cache.design_fonts.clear();
+                            }
+                            cache
+                                .design_fonts
+                                .entry(params.font_id)
+                                .or_insert_with(|| font.clone());
+                        }
+                        Some(font)
+                    });
+                if let Some(design_font) = design_font {
+                    let design_rect = design_font
+                        .get_bounding_rects_for_glyphs(kCTFontOrientationDefault, &[glyph_id]);
+                    (LINEAR_CACHE_SIZE_BITS, design_rect)
+                } else {
+                    (font_size.to_bits(), rect)
+                }
+            } else {
+                (font_size.to_bits(), rect)
+            };
+            if let Some(mut cache) = self.glyph_bounds.0.try_write() {
+                cache.fonts.entry(params.font_id).or_insert(font_info);
+                if cache.current.len() >= MAX_CACHED_GLYPH_BOUNDS {
+                    cache.previous = std::mem::take(&mut cache.current);
+                }
+                cache.current.insert(
+                    (params.font_id, size_key, glyph_id, params.is_emoji),
+                    stored,
+                );
+            }
+            rect
+        };
+
         // Color layers can draw ink even when the base glyph has no outline.
         if !params.is_emoji && rect.size.width == 0.0 && rect.size.height == 0.0 {
             return Bounds::default();
@@ -943,57 +1194,11 @@ impl AppleTextSystem {
         // Core Text's y axis points up. Flip it, round outward in device pixels,
         // and leave one pixel on each side for antialiasing.
         let scale = CGFloat::from(params.scale_factor);
-        let rect = self.include_color_layers(rect, params);
         let left = rect.origin.x * scale;
         let top = -(rect.origin.y + rect.size.height) * scale;
         let right = (rect.origin.x + rect.size.width) * scale;
         let bottom = -rect.origin.y * scale;
         checked_raster_bounds(left, top, right, bottom, params.subpixel_variant).unwrap_or_default()
-    }
-
-    /// Core Text measures only the base glyph of a `COLR` glyph, which its color layers can extend
-    /// past, so take the bounds of the whole font.
-    fn include_color_layers(&self, rect: CGRect, params: &RenderGlyphParams) -> CGRect {
-        if !params.is_emoji {
-            return rect;
-        }
-        let Some(all) = self.sized_fonts.try_with(
-            params.font_id,
-            params.font_size,
-            || {
-                self.state
-                    .read()
-                    .fonts
-                    .get(params.font_id.0)
-                    .map(|loaded| loaded.font.native_font())
-            },
-            |font| {
-                font.get_font_table(u32::from_be_bytes(*b"COLR"))
-                    .map(|_| font.bounding_box())
-            },
-        ) else {
-            return rect;
-        };
-        let Some(all) = all else {
-            return rect;
-        };
-        if !all.origin.x.is_finite()
-            || !all.origin.y.is_finite()
-            || !all.size.width.is_finite()
-            || !all.size.height.is_finite()
-            || all.size.width < 0.0
-            || all.size.height < 0.0
-        {
-            return rect;
-        }
-        let left = rect.origin.x.min(all.origin.x);
-        let bottom = rect.origin.y.min(all.origin.y);
-        let right = (rect.origin.x + rect.size.width).max(all.origin.x + all.size.width);
-        let top = (rect.origin.y + rect.size.height).max(all.origin.y + all.size.height);
-        CGRect::new(
-            &CGPoint::new(left, bottom),
-            &CGSize::new(right - left, top - bottom),
-        )
     }
 
     fn draw_glyph(
@@ -1111,7 +1316,7 @@ impl AppleTextSystem {
             static MASK: std::cell::RefCell<CGContext> = std::cell::RefCell::new(glyph_context(None, SIDE, SIDE, false));
             static COLOR: std::cell::RefCell<CGContext> = std::cell::RefCell::new(glyph_context(None, SIDE, SIDE, true));
         }
-        let mut bytes = if width <= SIDE && height <= SIDE {
+        let bytes = if width <= SIDE && height <= SIDE {
             let scratch = if params.is_emoji { &COLOR } else { &MASK };
             scratch.with_borrow_mut(|cx| {
                 let row = SIDE * pixel_size;
@@ -1124,8 +1329,16 @@ impl AppleTextSystem {
                 draw(cx.clone());
                 cx.restore();
                 let mut bytes = Vec::with_capacity(byte_len);
-                for line in cx.data()[offset..].chunks_exact(row) {
-                    bytes.extend_from_slice(&line[..stride]);
+                if params.is_emoji {
+                    for line in cx.data()[offset..].chunks_exact(row) {
+                        let start = bytes.len();
+                        bytes.extend_from_slice(&line[..stride]);
+                        swap_rgba_pa_to_bgra_row(&mut bytes[start..]);
+                    }
+                } else {
+                    for line in cx.data()[offset..].chunks_exact(row) {
+                        bytes.extend_from_slice(&line[..stride]);
+                    }
                 }
                 bytes
             })
@@ -1141,17 +1354,60 @@ impl AppleTextSystem {
                 height,
                 params.is_emoji,
             ));
+            if params.is_emoji {
+                swap_rgba_pa_to_bgra_row(&mut bytes);
+            }
             bytes
         };
 
-        if params.is_emoji {
-            // Convert from RGBA with premultiplied alpha to BGRA with straight alpha.
-            for pixel in bytes.chunks_exact_mut(4) {
-                swap_rgba_pa_to_bgra(pixel);
-            }
-        }
-
         Ok((bitmap_size, bytes))
+    }
+}
+
+/// Core Text measures only the base glyph of a `COLR` glyph, which its color layers can extend
+/// past, so union it with the bounding box of the whole font.
+fn union_color_bounds(rect: CGRect, all: CGRect) -> CGRect {
+    if !all.origin.x.is_finite()
+        || !all.origin.y.is_finite()
+        || !all.size.width.is_finite()
+        || !all.size.height.is_finite()
+        || all.size.width < 0.0
+        || all.size.height < 0.0
+    {
+        return rect;
+    }
+    let left = rect.origin.x.min(all.origin.x);
+    let bottom = rect.origin.y.min(all.origin.y);
+    let right = (rect.origin.x + rect.size.width).max(all.origin.x + all.size.width);
+    let top = (rect.origin.y + rect.size.height).max(all.origin.y + all.size.height);
+    CGRect::new(
+        &CGPoint::new(left, bottom),
+        &CGSize::new(right - left, top - bottom),
+    )
+}
+
+/// Converts RGBA pixels with premultiplied alpha to straight-alpha BGRA in place, matching
+/// `gpui::swap_rgba_pa_to_bgra` bit-for-bit while fast-pathing transparent pixels.
+#[inline]
+fn swap_rgba_pa_to_bgra_row(row: &mut [u8]) {
+    for pixel in row.chunks_exact_mut(4) {
+        let alpha = pixel[3];
+        if alpha == 0 {
+            // Transparent premultiplied RGBA pixels are `[0, 0, 0, 0]`; only swap if non-zero.
+            if pixel[0] != pixel[2] {
+                pixel.swap(0, 2);
+            }
+        } else if alpha == 255 {
+            pixel.swap(0, 2);
+        } else {
+            let r = pixel[0];
+            let g = pixel[1];
+            let b = pixel[2];
+            let a = alpha as f32 / 255.0;
+            pixel[0] = (b as f32 / a + 0.5) as u8;
+            pixel[1] = (g as f32 / a + 0.5) as u8;
+            pixel[2] = (r as f32 / a + 0.5) as u8;
+        }
     }
 }
 
@@ -1252,7 +1508,7 @@ impl AppleTextSystemState {
         sized_fonts: &SizedFonts,
     ) -> Option<LineLayout> {
         if font_runs.len() < 2
-            || text.len() > MAX_LINE_FROM_SHAPED_RUNS
+            || text.len() > MAX_ASCII_SHAPED_RUNS_LINE_BYTES
             || font_runs.iter().map(|run| run.len).sum::<usize>() != text.len()
             || text.bytes().any(|byte| byte.is_ascii_control())
         {
@@ -1260,7 +1516,7 @@ impl AppleTextSystemState {
         }
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
-        let mut line_runs = SmallVec::<[AsciiRun; 16]>::new();
+        let mut line_runs = SmallVec::<[AsciiRun; 16]>::with_capacity(font_runs.len());
         {
             let state = state.read();
             let mut rest = text;
@@ -1292,10 +1548,25 @@ impl AppleTextSystemState {
             }
             // Cached runs need no cache mutation while the generation has room.
             if state.shaped_runs.current.text_len < MAX_SHAPED_RUN_TEXT {
-                let mut resolved = SmallVec::<[_; 16]>::new();
+                let mut resolved = SmallVec::<[_; 16]>::with_capacity(line_runs.len());
                 let mut all_cached = true;
+                let mut last_bucket: Option<(
+                    (FontId, u32),
+                    &FxHashMap<Box<str>, Option<ShapedFontRun>>,
+                )> = None;
                 for run in &line_runs {
-                    if let Some(shaped) = state.shaped_runs.get(run) {
+                    let key = run.cache_key();
+                    let bucket = match last_bucket {
+                        Some((last_key, map)) if last_key == key => Some(map),
+                        _ => {
+                            let map = state.shaped_runs.current.runs.get(&key);
+                            if let Some(map) = map {
+                                last_bucket = Some((key, map));
+                            }
+                            map
+                        }
+                    };
+                    if let Some(shaped) = bucket.and_then(|map| map.get(run.text)) {
                         resolved.push((run, shaped));
                     } else {
                         all_cached = false;
@@ -1325,7 +1596,7 @@ impl AppleTextSystemState {
                 }
             }
             let Some(ix) = first_missing else {
-                let mut resolved = SmallVec::<[_; 16]>::new();
+                let mut resolved = SmallVec::<[_; 16]>::with_capacity(line_runs.len());
                 for run in &line_runs {
                     resolved.push((run, state.shaped_runs.get(run)?));
                 }
@@ -1339,6 +1610,7 @@ impl AppleTextSystemState {
             };
 
             let mut missing = SmallVec::<[AsciiRun<'_>; 16]>::new();
+            let mut missing_bytes = 0usize;
             for &run in &line_runs[ix..] {
                 if state.shaped_runs.touch(&run) {
                     continue;
@@ -1348,11 +1620,15 @@ impl AppleTextSystemState {
                     .iter()
                     .any(|existing| existing.cache_key() == key && existing.text == run.text)
                 {
+                    missing_bytes += run.text.len();
+                    if missing_bytes > MAX_LINE_FROM_SHAPED_RUNS {
+                        return None;
+                    }
                     missing.push(run);
                 }
             }
             if missing.is_empty() {
-                let mut resolved = SmallVec::<[_; 16]>::new();
+                let mut resolved = SmallVec::<[_; 16]>::with_capacity(line_runs.len());
                 for run in &line_runs {
                     resolved.push((run, state.shaped_runs.get(run)?));
                 }
@@ -1661,10 +1937,10 @@ impl AppleTextSystemState {
                     // Preserve exact `requested_fonts` indexing matching `font_runs` (including any
                     // empty runs before `run_index`).
                     let mut requested_fonts =
-                        SmallVec::<[(CFIndex, CTFont); 4]>::with_capacity(font_runs.len());
+                        SmallVec::<[(CFIndex, Pixels, CTFont); 4]>::with_capacity(font_runs.len());
                     for ix in 0..font_runs.len() {
                         let end = if ix < run_index { 0 } else { utf16_len };
-                        requested_fonts.push((end, sized_font.clone()));
+                        requested_fonts.push((end, font_size, sized_font.clone()));
                     }
                     (line, requested_fonts, max_ascent, max_descent)
                 }
@@ -1697,10 +1973,10 @@ impl AppleTextSystemState {
         font_size: Pixels,
         font_runs: &[FontRun],
         sized_fonts: &SizedFonts,
-    ) -> (CTLine, SmallVec<[(CFIndex, CTFont); 4]>, f32, f32) {
+    ) -> (CTLine, SmallVec<[(CFIndex, Pixels, CTFont); 4]>, f32, f32) {
         // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
         let mut string = CFMutableAttributedString::new();
-        let mut requested_fonts = SmallVec::<[(CFIndex, CTFont); 4]>::new();
+        let mut requested_fonts = SmallVec::<[(CFIndex, Pixels, CTFont); 4]>::new();
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
         {
@@ -1750,7 +2026,7 @@ impl AppleTextSystemState {
                 unsafe {
                     string.set_attribute(cf_range, kCTFontAttributeName, &sized_font);
                 }
-                requested_fonts.push((utf16_start, sized_font));
+                requested_fonts.push((utf16_start, font_size, sized_font));
                 // Files often start with a byte order mark, which draws nothing, so a run of just
                 // that mark at the start of the line doesn't take the exact size from the text
                 // after it.
@@ -1840,7 +2116,7 @@ impl AppleTextSystemState {
         font_size: Pixels,
         font_runs: &[FontRun],
         line: &CTLine,
-        requested_fonts: &[(CFIndex, CTFont)],
+        requested_fonts: &[(CFIndex, Pixels, CTFont)],
         max_ascent: f32,
         max_descent: f32,
     ) -> LineLayout {
@@ -1850,11 +2126,7 @@ impl AppleTextSystemState {
         let mut missing_text_indices = Vec::new();
         let mut hanging_space_x = 0.;
         let joins_characters = !text_is_ascii && text.chars().any(may_join_another);
-        let letter_starts = if joins_characters {
-            text.grapheme_indices(true).map(|(ix, _)| ix).collect()
-        } else {
-            Vec::new()
-        };
+        let mut letter_starts: Option<Vec<usize>> = None;
         let mut run_glyphs = Vec::new();
         let mut fonts = state.read();
         let missing_glyph_sink = fonts.missing_glyph_sink.clone();
@@ -1872,19 +2144,30 @@ impl AppleTextSystemState {
             let Some(&first) = indices.first() else {
                 continue;
             };
-            let source = requested_fonts.partition_point(|(end, _)| *end <= first);
+            let source = requested_fonts.partition_point(|(end, _, _)| *end <= first);
             let (font_id, is_last_resort) = if requested_fonts
                 .get(source)
-                .is_some_and(|(_, requested)| *requested == font)
+                .is_some_and(|(_, _, requested)| *requested == font)
             {
                 (font_runs[source].font_id, false)
             } else {
                 let source_font = font_runs.get(source).map(|run| run.font_id);
-                let (font_id, is_last_resort) =
-                    Self::resolve_fallback_font(state, &mut fonts, source_font, font_size, font);
+                let run_font_size = requested_fonts
+                    .get(source)
+                    .map_or(font_size, |&(_, size, _)| size);
+                let (font_id, is_last_resort) = Self::resolve_fallback_font(
+                    state,
+                    &mut fonts,
+                    source_font,
+                    run_font_size,
+                    font,
+                );
                 (font_id, missing_glyph_sink.is_some() && is_last_resort)
             };
 
+            let face_info = &fonts.fonts[font_id.0].face_info;
+            let run_glyph_count = run.glyph_count().try_into().unwrap_or(0usize);
+            let buffer_for_join = joins_characters && run_glyph_count > 1;
             let glyphs = match runs.last_mut() {
                 Some(run) if run.font_id == font_id => &mut run.glyphs,
                 Some(run) if run.glyphs.is_empty() => {
@@ -1894,13 +2177,16 @@ impl AppleTextSystemState {
                 _ => {
                     runs.push(ShapedRun {
                         font_id,
-                        glyphs: ShapedGlyphs::with_capacity(
-                            run.glyph_count().try_into().unwrap_or(0),
-                        ),
+                        glyphs: ShapedGlyphs::with_capacity(run_glyph_count),
                     });
                     &mut runs.last_mut().unwrap().glyphs
                 }
             };
+            let mut prev_utf8_ix: Option<usize> = None;
+            let mut strictly_increasing = true;
+            let mut strictly_decreasing = true;
+            let mut min_utf8_ix = usize::MAX;
+            let mut max_utf8_ix = 0usize;
             for ((&glyph_id, position), &glyph_utf16_ix) in run
                 .glyphs()
                 .iter()
@@ -1928,21 +2214,41 @@ impl AppleTextSystemState {
                     id: GlyphId(glyph_id as u32),
                     position: point(position.x as f32, -position.y as f32).map(px),
                     index: utf8_ix,
-                    is_emoji: fonts.is_color_glyph(font_id, GlyphId(glyph_id.into())),
+                    is_emoji: face_info.is_color_glyph(GlyphId(glyph_id.into())),
                 };
-                if joins_characters {
+                if buffer_for_join {
+                    if let Some(prev) = prev_utf8_ix {
+                        if utf8_ix <= prev {
+                            strictly_increasing = false;
+                        }
+                        if utf8_ix >= prev {
+                            strictly_decreasing = false;
+                        }
+                    }
+                    prev_utf8_ix = Some(utf8_ix);
+                    min_utf8_ix = min_utf8_ix.min(utf8_ix);
+                    max_utf8_ix = max_utf8_ix.max(utf8_ix);
                     run_glyphs.push(glyph);
                 } else {
                     glyphs.push(glyph);
                 }
             }
-            if joins_characters {
-                join_clusters(
-                    text,
-                    &letter_starts,
-                    &mut run_glyphs,
-                    is_right_to_left(&run),
-                );
+            if buffer_for_join {
+                if run_glyphs.len() > 1 {
+                    let is_rtl = is_right_to_left(&run);
+                    let needs_join = if is_rtl {
+                        !strictly_decreasing
+                            || !run_span_is_standalone_graphemes(text, min_utf8_ix, max_utf8_ix)
+                    } else {
+                        !strictly_increasing || run_span_may_join(text, min_utf8_ix, max_utf8_ix)
+                    };
+                    if needs_join {
+                        let starts = letter_starts.get_or_insert_with(|| {
+                            text.grapheme_indices(true).map(|(ix, _)| ix).collect()
+                        });
+                        join_clusters(text, starts, &mut run_glyphs, is_rtl);
+                    }
+                }
                 for glyph in run_glyphs.drain(..) {
                     glyphs.push(glyph);
                 }
@@ -2017,11 +2323,47 @@ pub(crate) fn may_join_another(character: char) -> bool {
     )
 }
 
+/// Whether `character` is always a standalone one-character extended grapheme cluster that cannot
+/// join with a preceding or following standalone character (including unpointed Hebrew and Arabic
+/// letters). Used to skip `join_clusters` on strictly-ordered RTL runs with no marks or joiners.
+#[inline]
+pub(crate) fn is_standalone_grapheme_char(character: char) -> bool {
+    if character == '\r' || character == '\n' {
+        return false;
+    }
+    !may_join_another(character)
+        || matches!(
+            character,
+            '\u{05D0}'..='\u{05EA}'
+                | '\u{060C}'
+                | '\u{061B}'
+                | '\u{061F}'
+                | '\u{0621}'..='\u{064A}'
+                | '\u{066E}'..='\u{066F}'
+                | '\u{0671}'..='\u{06D3}'
+                | '\u{06D5}'
+        )
+}
+
+#[inline]
+fn run_span_is_standalone_graphemes(text: &str, min_utf8_ix: usize, max_utf8_ix: usize) -> bool {
+    let max_end = text[max_utf8_ix..]
+        .chars()
+        .next()
+        .map_or(max_utf8_ix, |ch| max_utf8_ix + ch.len_utf8());
+    text[min_utf8_ix..max_end]
+        .chars()
+        .all(is_standalone_grapheme_char)
+}
+
 /// Whether the character at `index` always belongs to the letter before it.
 fn is_mark(text: &str, index: usize) -> bool {
     let Some(character) = text[index..].chars().next() else {
         return false;
     };
+    if character.is_ascii() {
+        return false;
+    }
     let mut with_letter = [b'a'; 5];
     let len = 1 + character.encode_utf8(&mut with_letter[1..]).len();
     str::from_utf8(&with_letter[..len]).is_ok_and(|text| text.graphemes(true).count() == 1)
@@ -2048,9 +2390,18 @@ pub(crate) fn join_clusters(
     let Some(&run_start) = indices.first() else {
         return;
     };
+    let run_end = *indices.last().unwrap();
+    // Narrow `letter_starts` once to the run's byte range so per-glyph lookups binary-search only
+    // this run instead of the entire line.
+    let slice_start = letter_starts
+        .partition_point(|&start| start <= run_start)
+        .saturating_sub(1);
+    let slice_end = letter_starts.partition_point(|&start| start <= run_end);
+    let run_letter_starts = &letter_starts[slice_start..slice_end];
     // The letter of a mark in another font is in another run.
     let letter_start = |index| {
-        letter_starts[letter_starts.partition_point(|&start| start <= index) - 1].max(run_start)
+        run_letter_starts[run_letter_starts.partition_point(|&start| start <= index) - 1]
+            .max(run_start)
     };
     indices.dedup_by_key(|index| letter_start(*index));
     // The second letter of a ligature, like the alef of لا, has no glyph but those of its marks. They
@@ -4017,5 +4368,298 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn test_bgra_emoji_rasterization_matches_rgba_bit_for_bit() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![
+                Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
+                Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColorV1.ttf")),
+                Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestEmoji.ttf")),
+            ])
+            .unwrap();
+        let system_font = fonts.font_id(&font(".SystemUIFont")).unwrap();
+
+        let reference_rgba_emoji =
+            |params: &RenderGlyphParams, bounds: gpui::Bounds<DevicePixels>| {
+                let width =
+                    (bounds.size.width.0 + i32::from(params.subpixel_variant.x > 0)) as usize;
+                let height =
+                    (bounds.size.height.0 + i32::from(params.subpixel_variant.y > 0)) as usize;
+                let mut bytes = vec![0u8; width * height * 4];
+                let space = core_graphics::color_space::CGColorSpace::create_device_rgb();
+                let cx = core_graphics::context::CGContext::create_bitmap_context(
+                    Some(bytes.as_mut_ptr().cast()),
+                    width,
+                    height,
+                    8,
+                    width * 4,
+                    &space,
+                    core_graphics::base::kCGImageAlphaPremultipliedLast,
+                );
+                cx.set_text_drawing_mode(core_graphics::context::CGTextDrawingMode::CGTextFill);
+                cx.set_allows_antialiasing(true);
+                cx.set_should_antialias(true);
+                cx.set_allows_font_subpixel_positioning(true);
+                cx.set_should_subpixel_position_fonts(true);
+                cx.set_allows_font_subpixel_quantization(false);
+                cx.set_should_subpixel_quantize_fonts(false);
+                cx.translate(
+                    -f64::from(bounds.origin.x.0),
+                    f64::from(bounds.origin.y.0) + f64::from(bounds.size.height.0),
+                );
+                cx.scale(
+                    f64::from(params.scale_factor),
+                    f64::from(params.scale_factor),
+                );
+                cx.set_gray_fill_color(0.0, 1.0);
+                let subpixel_shift = params
+                    .subpixel_variant
+                    .map(|v| v as f32 / super::SUBPIXEL_VARIANTS_X as f32);
+                let lift = 1.0 / (1024.0 * f64::from(params.scale_factor));
+                let glyph_pos = core_graphics::geometry::CGPoint::new(
+                    f64::from(subpixel_shift.x / params.scale_factor),
+                    f64::from(subpixel_shift.y / params.scale_factor) + lift,
+                );
+                let native = fonts.state.read().fonts[params.font_id.0]
+                    .font
+                    .native_font()
+                    .clone_with_font_size(f64::from(params.font_size));
+                native.draw_glyphs(&[params.glyph_id.0 as u16], &[glyph_pos], cx);
+                for pixel in bytes.chunks_exact_mut(4) {
+                    gpui::swap_rgba_pa_to_bgra(pixel);
+                }
+                bytes
+            };
+
+        // Check Apple Color Emoji across scratch (<=128px) and oversized (>128px) paths.
+        let emoji_sample: String = ('\u{1f600}'..='\u{1f64f}').collect();
+        let line = fonts.layout_line(
+            &emoji_sample,
+            px(28.),
+            &[FontRun {
+                font_id: system_font,
+                len: emoji_sample.len(),
+            }],
+        );
+        let emoji_run = &line.runs[0];
+        for (idx, glyph) in emoji_run.glyphs.iter().enumerate() {
+            assert!(glyph.is_emoji);
+            let sizes: &[f32] = if idx < 4 {
+                &[14.0, 28.000977, 48.0, 80.0]
+            } else {
+                &[28.000977]
+            };
+            for &font_size in sizes {
+                let params = RenderGlyphParams {
+                    font_id: emoji_run.font_id,
+                    glyph_id: glyph.id,
+                    font_size: px(font_size),
+                    subpixel_variant: point((idx % 4) as u8, 0),
+                    scale_factor: 2.0,
+                    is_emoji: true,
+                    subpixel_rendering: false,
+                    dilation: 0,
+                };
+                let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+                let (_, actual) = fonts.rasterize_glyph(&params, bounds).unwrap();
+                let expected = reference_rgba_emoji(&params, bounds);
+                assert_eq!(
+                    actual, expected,
+                    "BGRA emoji mismatch for glyph {:?} at {font_size}px",
+                    glyph.id
+                );
+            }
+        }
+
+        // Check COLR v0, COLR v1, and test emoji fonts too.
+        for (family, ch) in [
+            ("GpuiTestColor", 'A'),
+            ("GpuiTestColorV1", 'A'),
+            ("GpuiTestEmoji", '😀'),
+        ] {
+            let font_id = fonts.font_id(&font(family)).unwrap();
+            let Some(glyph_id) = fonts.glyph_for_char(font_id, ch) else {
+                continue;
+            };
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: px(48.0),
+                subpixel_variant: point(0, 0),
+                scale_factor: 2.0,
+                is_emoji: true,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+            let (_, actual) = fonts.rasterize_glyph(&params, bounds).unwrap();
+            let expected = reference_rgba_emoji(&params, bounds);
+            assert_eq!(actual, expected, "BGRA mismatch for {family}");
+        }
+    }
+
+    #[test]
+    fn test_glyph_bounds_cache_matches_core_text_bit_for_bit() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![
+                Cow::Borrowed(include_bytes!(
+                    "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+                )),
+                Cow::Borrowed(include_bytes!(
+                    "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+                )),
+                Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
+                Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf")),
+            ])
+            .unwrap();
+
+        let reference_bounds = |params: &RenderGlyphParams| -> gpui::Bounds<DevicePixels> {
+            let glyph_id = params.glyph_id.0 as u16;
+            let native = fonts.state.read().fonts[params.font_id.0]
+                .font
+                .native_font()
+                .clone_with_font_size(f64::from(params.font_size));
+            let mut rect = native.get_bounding_rects_for_glyphs(
+                core_text::font_descriptor::kCTFontOrientationDefault,
+                &[glyph_id],
+            );
+            if !params.is_emoji && rect.size.width == 0.0 && rect.size.height == 0.0 {
+                return gpui::Bounds::default();
+            }
+            if params.is_emoji
+                && native
+                    .get_font_table(u32::from_be_bytes(*b"COLR"))
+                    .is_some()
+            {
+                rect = super::union_color_bounds(rect, native.bounding_box());
+            }
+            let scale = f64::from(params.scale_factor);
+            let left = rect.origin.x * scale;
+            let top = -(rect.origin.y + rect.size.height) * scale;
+            let right = (rect.origin.x + rect.size.width) * scale;
+            let bottom = -rect.origin.y * scale;
+            checked_raster_bounds(left, top, right, bottom, params.subpixel_variant)
+                .unwrap_or_default()
+        };
+
+        for (family, is_emoji) in [
+            ("IBM Plex Sans", false),
+            ("Lilex", false),
+            ("Helvetica", false),
+            ("Menlo", false),
+            (".SystemUIFont", false),
+            ("GpuiTestVariable", false),
+            ("GpuiTestColor", true),
+        ] {
+            let font_id = fonts.font_id(&font(family)).unwrap();
+            let chars: Vec<char> = if is_emoji {
+                vec!['A']
+            } else {
+                ('!'..='~').collect()
+            };
+            // Measure across a mix of power-of-two, fractional, and non-power-of-two sizes.
+            let sizes = [
+                0.75f32, 1.0, 9.0, 11.0997, 13.5, 16.0, 16.015625, 16.03125, 17.3333, 20.0, 27.5,
+                32.0, 48.0,
+            ];
+            for &ch in &chars {
+                let Some(glyph_id) = fonts.glyph_for_char(font_id, ch) else {
+                    continue;
+                };
+                for &font_size in &sizes {
+                    for &scale_factor in &[1.0f32, 1.5, 2.0, 3.0] {
+                        let params = RenderGlyphParams {
+                            font_id,
+                            glyph_id,
+                            font_size: px(font_size),
+                            subpixel_variant: point(0, 0),
+                            scale_factor,
+                            is_emoji,
+                            subpixel_rendering: false,
+                            dilation: 0,
+                        };
+                        let actual = fonts.glyph_raster_bounds(&params).unwrap();
+                        let expected = reference_bounds(&params);
+                        if actual != expected {
+                            let base = fonts.state.read().fonts[font_id.0].font.native_font();
+                            let upem = fonts.state.read().fonts[font_id.0].metrics.units_per_em;
+                            let r1 = base
+                                .clone_with_font_size(1.0)
+                                .get_bounding_rects_for_glyphs(
+                                    core_text::font_descriptor::kCTFontOrientationDefault,
+                                    &[glyph_id.0 as u16],
+                                );
+                            let rs = base
+                                .clone_with_font_size(f64::from(font_size))
+                                .get_bounding_rects_for_glyphs(
+                                    core_text::font_descriptor::kCTFontOrientationDefault,
+                                    &[glyph_id.0 as u16],
+                                );
+                            let rb = base.get_bounding_rects_for_glyphs(
+                                core_text::font_descriptor::kCTFontOrientationDefault,
+                                &[glyph_id.0 as u16],
+                            );
+                            panic!(
+                                "raster bounds mismatch for {family} {ch:?} at {font_size}px scale={scale_factor} base_pt={} upem={upem}\n  actual={actual:?} expected={expected:?}\n  r1={r1:?}\n  rb={rb:?}\n  rs={rs:?}",
+                                base.pt_size()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_standalone_grapheme_chars_have_boundaries_on_both_sides() {
+        for character in ('\0'..=char::MAX).filter(|&c| super::is_standalone_grapheme_char(c)) {
+            for neighbor in ['a', 'א', 'م'] {
+                let text = format!("{neighbor}{character}{neighbor}");
+                let start = neighbor.len_utf8();
+                let end = start + character.len_utf8();
+                for index in [start, end] {
+                    let mut cursor = GraphemeCursor::new(index, text.len(), true);
+                    assert_eq!(
+                        cursor.is_boundary(&text, 0),
+                        Ok(true),
+                        "{character:?} next to {neighbor:?} at {index}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_fallback_font_cache_avoids_thrashing_across_alternating_runs() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+            ))])
+            .unwrap();
+        let regular = fonts.font_id(&font("IBM Plex Sans")).unwrap();
+        let unit = "café مرحبا 中文 👋 ";
+        let count = 16;
+        let text = unit.repeat(count);
+        let runs: Vec<_> = (0..count)
+            .map(|_| FontRun {
+                font_id: regular,
+                len: unit.len(),
+            })
+            .collect();
+        let first = fonts.layout_line(&text, px(16.0), &runs);
+        let fallback_count_after_first = fonts.state.read().fallback_by_source.len();
+        assert!(fallback_count_after_first >= 2);
+        let second = fonts.layout_line(&text, px(16.0), &runs);
+        assert_eq!(
+            fonts.state.read().fallback_by_source.len(),
+            fallback_count_after_first
+        );
+        assert_eq!(first.width, second.width);
+        assert_eq!(first.runs.len(), second.runs.len());
     }
 }
