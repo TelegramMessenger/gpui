@@ -18,6 +18,7 @@ use std::{
 
 use super::{
     CosmicTextSystemState, LoadedFont, UserFallbackCandidate, charmap_covers,
+    complex_line::{ComplexScratch, is_complex},
     has_emoji_presentation,
 };
 use cosmic_text::{Attrs, AttrsList, ShapeGlyph, ShapeLine, ShapeWord, Shaping};
@@ -26,6 +27,7 @@ use gpui::{
     ShapedRun, point,
 };
 use gpui_util::collections::FxHashMap;
+use std::ops::Index;
 use unicode_bidi::Level;
 use unicode_linebreak::linebreaks;
 use unicode_properties::UnicodeEmoji as _;
@@ -39,6 +41,8 @@ pub(super) struct SimpleWords {
     glyphs: Vec<ShapedGlyph>,
     /// Emoji of the current line. Kept to reuse the allocation.
     emoji: Vec<Emoji>,
+    /// Reusable scratch buffers for [`complex_line`](super::complex_line).
+    pub(super) complex_scratch: ComplexScratch,
 }
 
 /// An emoji in a line.
@@ -50,25 +54,125 @@ struct Emoji {
     ends_run: bool,
 }
 
+const ASCII_PUNCT_COUNT: usize = 32;
+const PUNCT_UNKNOWN: u8 = 0;
+const PUNCT_FALSE: u8 = 1;
+const PUNCT_TRUE: u8 = 2;
+const PUNCT_NONE: u8 = 3;
+
+#[inline]
+const fn ascii_punct_index(byte: u8) -> Option<usize> {
+    match byte {
+        b'!'..=b'/' => Some((byte - b'!') as usize),
+        b':'..=b'@' => Some(15 + (byte - b':') as usize),
+        b'['..=b'`' => Some(22 + (byte - b'[') as usize),
+        b'{'..=b'~' => Some(28 + (byte - b'{') as usize),
+        _ => None,
+    }
+}
+
+/// Flat 32x32 cache of whether a font joins two ASCII punctuation characters.
+#[derive(Default)]
+pub(super) struct JoinedPairs {
+    table: Option<Box<[u8; ASCII_PUNCT_COUNT * ASCII_PUNCT_COUNT]>>,
+}
+
+impl JoinedPairs {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.table.is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        if self.table.is_some() {
+            ASCII_PUNCT_COUNT * ASCII_PUNCT_COUNT
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub(super) fn get_or_insert_bytes(
+        &mut self,
+        a: u8,
+        b: u8,
+        compute: impl FnOnce([char; 2]) -> Option<bool>,
+    ) -> Option<bool> {
+        let idx = ascii_punct_index(a)? * ASCII_PUNCT_COUNT + ascii_punct_index(b)?;
+        if let Some(table) = self.table.as_deref() {
+            match table[idx] {
+                PUNCT_FALSE => return Some(false),
+                PUNCT_TRUE => return Some(true),
+                PUNCT_NONE => return None,
+                _ => {}
+            }
+        }
+        let result = compute([a.into(), b.into()]);
+        let encoded = match result {
+            Some(false) => PUNCT_FALSE,
+            Some(true) => PUNCT_TRUE,
+            None => PUNCT_NONE,
+        };
+        let table = self.table.get_or_insert_with(|| {
+            Box::new([PUNCT_UNKNOWN; ASCII_PUNCT_COUNT * ASCII_PUNCT_COUNT])
+        });
+        table[idx] = encoded;
+        result
+    }
+}
+
+static OPT_FALSE: Option<bool> = Some(false);
+static OPT_TRUE: Option<bool> = Some(true);
+static OPT_NONE: Option<bool> = None;
+
+impl Index<&[char; 2]> for JoinedPairs {
+    type Output = Option<bool>;
+
+    fn index(&self, pair: &[char; 2]) -> &Self::Output {
+        let a = u8::try_from(pair[0]).ok().and_then(ascii_punct_index);
+        let b = u8::try_from(pair[1]).ok().and_then(ascii_punct_index);
+        if let (Some(table), Some(a), Some(b)) = (self.table.as_deref(), a, b) {
+            match table[a * ASCII_PUNCT_COUNT + b] {
+                PUNCT_FALSE => return &OPT_FALSE,
+                PUNCT_TRUE => return &OPT_TRUE,
+                PUNCT_NONE => return &OPT_NONE,
+                _ => {}
+            }
+        }
+        panic!("no entry found for punctuation pair {pair:?}")
+    }
+}
+
 /// The words and emoji of text in a font.
 #[derive(Default)]
 pub(super) struct FontWords {
     pub(super) words: FxHashMap<Box<str>, SimpleWord>,
+    /// Cached single ASCII space (`" "`) for simple lines, avoiding a map lookup per space.
+    space_word: Option<SimpleWord>,
     /// The words of [`complex_line`](super::complex_line) that are read from left to right, and
     /// from right to left. Brackets have other glyphs in each.
     pub(super) complex_words: [FxHashMap<Box<str>, SimpleWord>; 2],
+    /// Cached single ASCII space (`" "`) for complex lines (LTR / RTL).
+    pub(super) complex_space_word: [Option<SimpleWord>; 2],
     /// Whether the font joins two punctuation characters. `None` if it can't draw them by itself.
-    pub(super) joined_pairs: FxHashMap<[char; 2], Option<bool>>,
+    pub(super) joined_pairs: JoinedPairs,
 }
 
 impl FontWords {
     fn is_empty(&self) -> bool {
         let Self {
             words,
+            space_word,
             complex_words,
+            complex_space_word,
             joined_pairs,
         } = self;
-        words.is_empty() && complex_words.iter().all(FxHashMap::is_empty) && joined_pairs.is_empty()
+        words.is_empty()
+            && space_word.is_none()
+            && complex_words.iter().all(FxHashMap::is_empty)
+            && complex_space_word.iter().all(Option::is_none)
+            && joined_pairs.is_empty()
     }
 }
 
@@ -90,33 +194,70 @@ pub(super) enum PreviousPart {
 }
 
 /// Glyphs of a word next to each other in the same font.
-pub(super) type FontGlyphs = Box<[(FontId, Box<[SimpleGlyph]>)]>;
+pub(super) enum FontGlyphs {
+    /// Common single-font word without an extra outer slice allocation.
+    Single(FontId, Box<[SimpleGlyph]>),
+    /// Multi-font fallback word.
+    Multi(Box<[(FontId, Box<[SimpleGlyph]>)]>),
+}
+
+impl FontGlyphs {
+    #[inline]
+    pub(super) fn first_font(&self) -> Option<FontId> {
+        match self {
+            Self::Single(font_id, _) => Some(*font_id),
+            Self::Multi(runs) => runs.first().map(|(font_id, _)| *font_id),
+        }
+    }
+
+    #[inline]
+    pub(super) fn last_font(&self) -> Option<FontId> {
+        match self {
+            Self::Single(font_id, _) => Some(*font_id),
+            Self::Multi(runs) => runs.last().map(|(font_id, _)| *font_id),
+        }
+    }
+
+    #[inline]
+    pub(super) fn for_each_run(&self, mut f: impl FnMut(FontId, &[SimpleGlyph])) {
+        match self {
+            Self::Single(font_id, glyphs) => f(*font_id, glyphs),
+            Self::Multi(runs) => {
+                for (font_id, glyphs) in runs {
+                    f(*font_id, glyphs);
+                }
+            }
+        }
+    }
+}
 
 /// A glyph of a shaped word, with lengths in ems.
 pub(super) struct SimpleGlyph {
     id: GlyphId,
     is_emoji: bool,
     /// The byte offset in the word.
-    start: usize,
+    start: u32,
     pub(super) x_advance: f32,
     x_offset: f32,
     y_offset: f32,
 }
 
 impl SimpleGlyph {
-    fn new(glyph: &ShapeGlyph, face_info: &FontFaceInfo) -> Self {
+    fn new(glyph: &ShapeGlyph, face_info: &FontFaceInfo) -> Option<Self> {
         let id = GlyphId(glyph.glyph_id.into());
-        Self {
+        let start = u32::try_from(glyph.start).ok()?;
+        Some(Self {
             id,
             is_emoji: face_info.is_color_glyph(id),
-            start: glyph.start,
+            start,
             x_advance: glyph.x_advance,
             x_offset: glyph.x_offset,
             y_offset: glyph.y_offset,
-        }
+        })
     }
 
     /// The glyph in a line, `x` pixels from its left edge, in a word that starts at `word_start`.
+    #[inline]
     pub(super) fn at(&self, x: f32, word_start: usize, size: f32) -> ShapedGlyph {
         ShapedGlyph {
             id: self.id,
@@ -124,7 +265,7 @@ impl SimpleGlyph {
                 (x + size * self.x_offset).into(),
                 (0.0 - size * self.y_offset).into(),
             ),
-            index: word_start + self.start,
+            index: word_start + self.start as usize,
             is_emoji: self.is_emoji,
         }
     }
@@ -143,10 +284,17 @@ impl SimpleWords {
                     words.shrink_to_fit();
                 }
             }
-            if font.joined_pairs.is_empty() {
-                font.joined_pairs = FxHashMap::default();
-            } else {
-                font.joined_pairs.shrink_to_fit();
+            if let Some(space) = &mut font.space_word
+                && !mem::take(&mut space.is_used)
+            {
+                font.space_word = None;
+            }
+            for space in &mut font.complex_space_word {
+                if let Some(word) = space
+                    && !mem::take(&mut word.is_used)
+                {
+                    *space = None;
+                }
             }
             !font.is_empty()
         });
@@ -157,6 +305,7 @@ impl SimpleWords {
         }
         self.glyphs = Vec::new();
         self.emoji = Vec::new();
+        self.complex_scratch.release();
     }
 
     #[cfg(test)]
@@ -165,24 +314,238 @@ impl SimpleWords {
     }
 }
 
+/// Compact UAX #14 break classes for printable ASCII `0x20..=0x7E` (matching `unicode-linebreak` 0.1.5).
+const CLS_AL: u8 = 0;
+
+const ASCII_BREAK_CLASS: [u8; 95] = [
+    12, 4, 11, 0, 10, 9, 0, 11, 8, 3, 0, 10, 6, 5, 6, 13, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 6, 6, 0, 0,
+    0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 10,
+    3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 1,
+    2, 0,
+];
+
+/// Reachable 19-state subset of `unicode-linebreak` 0.1.5's `PAIR_TABLE` for the 14 printable ASCII
+/// classes (including `AL`, which also covers standard Cyrillic letters). Bit 7 marks an allowed
+/// break before the current character.
+const SIMPLE_PAIR_TABLE: [[u8; 14]; 19] = [
+    [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+    ],
+    [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+    ],
+    [
+        0x81, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x88, 0x89, 0x8a, 0x8b, 0x0c, 0x0d, 0x0e,
+    ],
+    [
+        0x81, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x88, 0x89, 0x0a, 0x0b, 0x0c, 0x0f, 0x0e,
+    ],
+    [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x89, 0x0a, 0x0b, 0x0c, 0x10, 0x0e,
+    ],
+    [
+        0x81, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x88, 0x89, 0x8a, 0x8b, 0x0c, 0x0d, 0x0e,
+    ],
+    [
+        0x81, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x89, 0x8a, 0x8b, 0x0c, 0x0d, 0x0e,
+    ],
+    [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x89, 0x8a, 0x8b, 0x0c, 0x0d, 0x0e,
+    ],
+    [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+    ],
+    [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x11, 0x0e,
+    ],
+    [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x8a, 0x8b, 0x0c, 0x0d, 0x0e,
+    ],
+    [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x8a, 0x8b, 0x0c, 0x0d, 0x0e,
+    ],
+    [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x12, 0x0e,
+    ],
+    [
+        0x81, 0x82, 0x03, 0x04, 0x05, 0x86, 0x07, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x0d, 0x0e,
+    ],
+    [
+        0x81, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x89, 0x8a, 0x8b, 0x0c, 0x0d, 0x0e,
+    ],
+    [
+        0x81, 0x82, 0x03, 0x04, 0x05, 0x86, 0x07, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x0f, 0x0e,
+    ],
+    [
+        0x81, 0x82, 0x03, 0x04, 0x05, 0x86, 0x07, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x10, 0x0e,
+    ],
+    [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x11, 0x0e,
+    ],
+    [
+        0x81, 0x82, 0x03, 0x04, 0x05, 0x86, 0x07, 0x88, 0x09, 0x8a, 0x8b, 0x8c, 0x12, 0x0e,
+    ],
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SimpleLineScan {
+    AsciiFast,
+    CyrillicAsciiFast(usize),
+    SimpleOther,
+    WithEmoji,
+    Complex,
+}
+
+/// Fast single-pass classifier for `CosmicTextSystemState::layout_line` that simultaneously checks
+/// for paragraph separators and classifies printable ASCII / Cyrillic lines without re-scanning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LineTextScan {
+    AsciiFast,
+    CyrillicAsciiFast(usize),
+    HasSeparator,
+    Other,
+}
+
+#[inline]
+pub(super) fn scan_line_text(text: &str) -> LineTextScan {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut cyrillic_chars = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if matches!(b0, b' '..=b'~') {
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && is_cyrillic_al_utf8(b0, bytes[i + 1]) {
+            cyrillic_chars += 1;
+            i += 2;
+            continue;
+        }
+        // Scan remainder for paragraph separators only (`\n`, `\r`, 0x1c..=0x1e, U+0085, U+2029).
+        let mut has_non_ascii_sep_lead = false;
+        for &byte in &bytes[i..] {
+            match byte {
+                b'\n' | b'\r' | 0x1c..=0x1e => return LineTextScan::HasSeparator,
+                0xc2 | 0xe2 => has_non_ascii_sep_lead = true,
+                _ => {}
+            }
+        }
+        if has_non_ascii_sep_lead
+            && text[i..].chars().any(|ch| {
+                matches!(
+                    ch,
+                    '\n' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2029}'
+                )
+            })
+        {
+            return LineTextScan::HasSeparator;
+        }
+        return LineTextScan::Other;
+    }
+    if cyrillic_chars > 0 {
+        LineTextScan::CyrillicAsciiFast(bytes.len() - cyrillic_chars)
+    } else {
+        LineTextScan::AsciiFast
+    }
+}
+
+#[inline]
+fn is_cyrillic_al_utf8(b0: u8, b1: u8) -> bool {
+    (b0 == 0xd0 && (b1 >= 0x90 || b1 == 0x81)) || (b0 == 0xd1 && (b1 <= 0x8f || b1 == 0x91))
+}
+
+#[inline]
+fn for_each_simple_linebreak(
+    text: &str,
+    scan: SimpleLineScan,
+    mut on_break: impl FnMut(usize) -> Option<()>,
+) -> Option<()> {
+    match scan {
+        SimpleLineScan::AsciiFast => {
+            let bytes = text.as_bytes();
+            let mut state = 0u8;
+            for (i, &byte) in bytes.iter().enumerate() {
+                let cls = ASCII_BREAK_CLASS[(byte - b' ') as usize];
+                let entry = SIMPLE_PAIR_TABLE[state as usize][cls as usize];
+                state = entry & 0x3f;
+                if entry & 0x80 != 0 {
+                    on_break(i)?;
+                }
+            }
+            if !bytes.is_empty() {
+                on_break(bytes.len())?;
+            }
+            Some(())
+        }
+        SimpleLineScan::CyrillicAsciiFast(_) => {
+            let bytes = text.as_bytes();
+            let mut state = 0u8;
+            let mut i = 0;
+            while i < bytes.len() {
+                let b0 = bytes[i];
+                let (cls, step) = if b0 < 0x80 {
+                    (ASCII_BREAK_CLASS[(b0 - b' ') as usize], 1)
+                } else {
+                    (CLS_AL, 2)
+                };
+                let entry = SIMPLE_PAIR_TABLE[state as usize][cls as usize];
+                state = entry & 0x3f;
+                if entry & 0x80 != 0 {
+                    on_break(i)?;
+                }
+                i += step;
+            }
+            if !bytes.is_empty() {
+                on_break(bytes.len())?;
+            }
+            Some(())
+        }
+        SimpleLineScan::SimpleOther | SimpleLineScan::WithEmoji => {
+            for (end, _) in linebreaks(text) {
+                on_break(end)?;
+            }
+            Some(())
+        }
+        SimpleLineScan::Complex => None,
+    }
+}
+
 impl CosmicTextSystemState {
     /// Lays out a line of simple text and emoji, or one that `layout_complex_words` can take, with
     /// the same result as `layout_line_no_separators`. Returns `None` for other lines.
+    #[cfg(test)]
     pub(super) fn layout_simple_line(
         &mut self,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> Option<LineLayout> {
+        self.layout_simple_line_with_scan(text, font_size, font_runs, None)
+    }
+
+    pub(super) fn layout_simple_line_with_scan(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        pre_scan: Option<SimpleLineScan>,
+    ) -> Option<LineLayout> {
         if text.is_empty() || !self.runs_are_shaped_apart(text, font_runs) {
             return None;
         }
         let mut words = mem::take(&mut self.simple_words);
         let promoted_faces = self.promoted_system_faces.len();
-        let layout = if find_emoji(text, font_runs, &mut words.emoji) {
-            self.layout_simple_words(text, font_size, font_runs, &mut words)
-        } else {
-            self.layout_complex_words(text, font_size, font_runs, &mut words.fonts)
+        let scan = pre_scan.unwrap_or_else(|| scan_simple_line(text, font_runs, &mut words.emoji));
+        let layout = match scan {
+            SimpleLineScan::Complex => self.layout_complex_words(
+                text,
+                font_size,
+                font_runs,
+                &mut words.fonts,
+                &mut words.complex_scratch,
+            ),
+            _ => self.layout_simple_words(text, font_size, font_runs, &mut words, scan),
         };
         if self.promoted_system_faces.len() != promoted_faces {
             // A word needed a new font, in which cosmic-text could draw the other words too.
@@ -237,15 +600,31 @@ impl CosmicTextSystemState {
         font_size: Pixels,
         font_runs: &[FontRun],
         words: &mut SimpleWords,
+        scan: SimpleLineScan,
     ) -> Option<LineLayout> {
         let SimpleWords {
             fonts,
             glyphs,
             emoji,
+            ..
         } = words;
         let (ascent, descent) = self.ascent_and_descent(text, font_size, font_runs);
         let size = f32::from(font_size);
-        let mut runs = Vec::with_capacity(1);
+        let single_font = single_font_of_runs(font_runs);
+        if let Some(font_id) = single_font
+            && emoji.is_empty()
+        {
+            return self.layout_single_font_simple_words(
+                text,
+                (font_size, ascent, descent),
+                font_id,
+                fonts,
+                glyphs,
+                scan,
+            );
+        }
+
+        let mut runs = Vec::with_capacity(1 + emoji.len() * 2);
         let mut line_width = 0.0;
         let mut x = 0.0;
         let mut font_of_run = None;
@@ -254,25 +633,48 @@ impl CosmicTextSystemState {
         let mut fonts_of_pairs = fonts_of_words.clone();
         let mut next_emoji = emoji.iter().peekable();
         let mut start = 0;
-        for (end, _) in linebreaks(text) {
-            if let Some(pair) = punctuation_around(text, end) {
-                if emoji
-                    .binary_search_by_key(&end, |emoji| emoji.range.start)
-                    .is_ok()
+        let ascii_whitespace_only = matches!(
+            scan,
+            SimpleLineScan::AsciiFast | SimpleLineScan::CyrillicAsciiFast(_)
+        );
+        enum FontWordsSource<'a> {
+            Single(FontId, &'a mut FontWords),
+            Multi(&'a mut FxHashMap<FontId, FontWords>),
+        }
+        let mut font_source = match single_font {
+            Some(id) => FontWordsSource::Single(id, fonts.entry(id).or_default()),
+            None => FontWordsSource::Multi(fonts),
+        };
+        for_each_simple_linebreak(text, scan, |end| {
+            if let Some([a, b]) = punctuation_around_bytes(text.as_bytes(), end) {
+                if !emoji.is_empty()
+                    && emoji
+                        .binary_search_by_key(&end, |emoji| emoji.range.start)
+                        .is_ok()
                 {
                     return None;
                 }
-                let (font_id, _) = fonts_of_pairs.font_at(end)?;
-                let joined_pairs = &mut fonts.entry(font_id).or_default().joined_pairs;
-                let is_joined = joined_pairs
-                    .entry(pair)
-                    .or_insert_with(|| self.joins_punctuation(pair, font_id));
-                if (*is_joined)? {
-                    continue;
+                let is_joined = match &mut font_source {
+                    FontWordsSource::Single(font_id, font_words) => font_words
+                        .joined_pairs
+                        .get_or_insert_bytes(a, b, |pair| self.joins_punctuation(pair, *font_id))?,
+                    FontWordsSource::Multi(fonts) => {
+                        let (font_id, _) = fonts_of_pairs.font_at(end)?;
+                        fonts
+                            .entry(font_id)
+                            .or_default()
+                            .joined_pairs
+                            .get_or_insert_bytes(a, b, |pair| {
+                                self.joins_punctuation(pair, font_id)
+                            })?
+                    }
+                };
+                if is_joined {
+                    return Some(());
                 }
             }
             // Each space before a break is a word of its own.
-            let spaces_start = start + text[start..end].trim_end().len();
+            let spaces_start = trim_end_spaces(text, start, end, ascii_whitespace_only);
             let word = (start < spaces_start).then_some(start..spaces_start);
             let spaces = text[spaces_start..end]
                 .char_indices()
@@ -283,33 +685,63 @@ impl CosmicTextSystemState {
                 let mut word_width = 0.0;
                 let mut part_start = word.start;
                 while part_start < word.end {
-                    let (font_id, font_end) = fonts_of_words.font_at(part_start)?;
+                    let (font_id, font_end, font_words) = match &mut font_source {
+                        FontWordsSource::Single(id, font_words) => {
+                            (*id, text.len(), &mut **font_words)
+                        }
+                        FontWordsSource::Multi(fonts) => {
+                            let (id, end) = fonts_of_words.font_at(part_start)?;
+                            (id, end, fonts.entry(id).or_default())
+                        }
+                    };
                     let emoji_end = emoji_end(&mut next_emoji, part_start, &word)?;
                     let part_end = emoji_end.unwrap_or_else(|| {
                         let next = next_emoji.peek().map_or(word.end, |next| next.range.start);
                         font_end.min(word.end).min(next)
                     });
                     let part = &text[part_start..part_end];
-                    let words = &mut fonts.entry(font_id).or_default().words;
-                    let shaped = match words.get_mut(part) {
-                        Some(shaped) => shaped,
-                        None => {
-                            let has_fallback = emoji_end.is_none() && !self.covers(part, font_id);
-                            if has_fallback && part.len() < word.len() {
-                                return None;
+                    let shaped = if emoji_end.is_none() && part == " " {
+                        match font_words.space_word.as_mut() {
+                            Some(shaped) => shaped,
+                            None => {
+                                let has_fallback = !self.covers(part, font_id);
+                                if has_fallback && part.len() < word.len() {
+                                    return None;
+                                }
+                                let shaped_glyphs = if has_fallback {
+                                    self.shape_with_fallback(part, font_id)
+                                } else {
+                                    self.shape_simple_word(part, font_id)
+                                };
+                                font_words.space_word.insert(SimpleWord {
+                                    glyphs: shaped_glyphs,
+                                    has_fallback,
+                                    is_used: true,
+                                })
                             }
-                            let glyphs = if emoji_end.is_some() {
-                                self.shape_emoji(part, font_id)
-                            } else if has_fallback {
-                                self.shape_with_fallback(part, font_id)
-                            } else {
-                                self.shape_simple_word(part, font_id)
-                            };
-                            words.entry(part.into()).or_insert(SimpleWord {
-                                glyphs,
-                                has_fallback,
-                                is_used: true,
-                            })
+                        }
+                    } else {
+                        match font_words.words.get_mut(part) {
+                            Some(shaped) => shaped,
+                            None => {
+                                let has_fallback =
+                                    emoji_end.is_none() && !self.covers(part, font_id);
+                                if has_fallback && part.len() < word.len() {
+                                    return None;
+                                }
+                                let shaped_glyphs = if emoji_end.is_some() {
+                                    self.shape_emoji(part, font_id)
+                                } else if has_fallback {
+                                    self.shape_with_fallback(part, font_id)
+                                } else {
+                                    self.shape_simple_word(part, font_id)
+                                };
+                                font_words.words.entry(part.into()).or_insert(SimpleWord {
+                                    glyphs: shaped_glyphs,
+                                    has_fallback,
+                                    is_used: true,
+                                })
+                            }
                         }
                     };
                     shaped.is_used = true;
@@ -320,38 +752,308 @@ impl CosmicTextSystemState {
                     let shaped = shaped.glyphs.as_ref()?;
                     if has_fallback
                         && let Some(previous) = previous
-                        && self.stays_in_fallback(previous, part, shaped[0].0, font_id)
+                        && let Some(first_font) = shaped.first_font()
+                        && self.stays_in_fallback(previous, part, first_font, font_id)
                     {
                         return None;
                     }
                     previous = match emoji_end {
                         Some(_) => Some(PreviousPart::Emoji),
-                        None => shaped
-                            .last()
-                            .map(|(font_id, _)| PreviousPart::Text(*font_id)),
+                        None => shaped.last_font().map(PreviousPart::Text),
                     };
-                    for (font_id, shaped) in shaped {
-                        if let Some(previous) = font_of_run.replace(*font_id)
-                            && previous != *font_id
+                    shaped.for_each_run(|run_font_id, run_glyphs| {
+                        if let Some(previous) = font_of_run.replace(run_font_id)
+                            && previous != run_font_id
                         {
                             runs.push(shaped_run(previous, glyphs));
                         }
-                        glyphs.extend(shaped.iter().map(|glyph| {
+                        glyphs.extend(run_glyphs.iter().map(|glyph| {
                             let shaped = glyph.at(x, part_start, size);
                             let advance = size * glyph.x_advance;
                             x += advance;
                             word_width += advance;
                             shaped
                         }));
-                    }
+                    });
                     part_start += part.len();
                 }
                 // cosmic-text adds up the widths of words, which rounds differently from `x`.
                 line_width += word_width;
             }
             start = end;
-        }
+            Some(())
+        })?;
         runs.push(shaped_run(font_of_run?, glyphs));
+        Some(LineLayout {
+            font_size,
+            width: line_width.into(),
+            ascent: ascent.into(),
+            descent: descent.into(),
+            runs,
+            len: text.len(),
+        })
+    }
+
+    fn layout_single_font_simple_words(
+        &mut self,
+        text: &str,
+        (font_size, ascent, descent): (Pixels, f32, f32),
+        font_id: FontId,
+        fonts: &mut FxHashMap<FontId, FontWords>,
+        scratch_glyphs: &mut Vec<ShapedGlyph>,
+        scan: SimpleLineScan,
+    ) -> Option<LineLayout> {
+        let size = f32::from(font_size);
+        let font_words = fonts.entry(font_id).or_default();
+        let bytes = text.as_bytes();
+        let (ascii_whitespace_only, exact_cap) = match scan {
+            SimpleLineScan::AsciiFast => (true, Some(bytes.len())),
+            SimpleLineScan::CyrillicAsciiFast(chars) => (true, Some(chars)),
+            _ => (false, None),
+        };
+        // For ASCII and Cyrillic lines we know the exact glyph count upfront (1 glyph per char in
+        // the common case), so write straight into the output Vec and avoid copying out of scratch.
+        let mut owned_glyphs = exact_cap.map(Vec::with_capacity);
+        let glyphs: &mut Vec<ShapedGlyph> = match owned_glyphs.as_mut() {
+            Some(buf) => buf,
+            None => scratch_glyphs,
+        };
+        let has_user_fallbacks = self.loaded_font(font_id).user_fallback_chain.len() >= 2;
+        let mut runs = Vec::with_capacity(1);
+        let mut line_width = 0.0;
+        let mut x = 0.0;
+        let mut font_of_run = None;
+        let mut previous = None;
+        let mut start = 0;
+
+        for_each_simple_linebreak(text, scan, |end| {
+            if let Some([a, b]) = punctuation_around_bytes(bytes, end) {
+                let is_joined = font_words
+                    .joined_pairs
+                    .get_or_insert_bytes(a, b, |pair| self.joins_punctuation(pair, font_id))?;
+                if is_joined {
+                    return Some(());
+                }
+            }
+            let spaces_start = trim_end_spaces(text, start, end, ascii_whitespace_only);
+            if start < spaces_start {
+                let part = &text[start..spaces_start];
+                let shaped = match font_words.words.get_mut(part) {
+                    Some(shaped) => shaped,
+                    None => {
+                        let has_fallback = !self.covers(part, font_id);
+                        let shaped_glyphs = if has_fallback {
+                            self.shape_with_fallback(part, font_id)
+                        } else {
+                            self.shape_simple_word(part, font_id)
+                        };
+                        font_words.words.entry(part.into()).or_insert(SimpleWord {
+                            glyphs: shaped_glyphs,
+                            has_fallback,
+                            is_used: true,
+                        })
+                    }
+                };
+                shaped.is_used = true;
+                let has_fallback = shaped.has_fallback;
+                let shaped = shaped.glyphs.as_ref()?;
+                if has_fallback
+                    && has_user_fallbacks
+                    && let Some(prev) = previous
+                    && let Some(first_font) = shaped.first_font()
+                    && self.stays_in_fallback(prev, part, first_font, font_id)
+                {
+                    return None;
+                }
+                previous = shaped.last_font().map(PreviousPart::Text);
+                let mut word_width = 0.0;
+                match shaped {
+                    FontGlyphs::Single(run_font_id, run_glyphs) => {
+                        if let Some(prev_font) = font_of_run.replace(*run_font_id)
+                            && prev_font != *run_font_id
+                        {
+                            runs.push(shaped_run(prev_font, glyphs));
+                        }
+                        glyphs.extend(run_glyphs.iter().map(|glyph| {
+                            let shaped = glyph.at(x, start, size);
+                            let advance = size * glyph.x_advance;
+                            x += advance;
+                            word_width += advance;
+                            shaped
+                        }));
+                    }
+                    FontGlyphs::Multi(font_runs) => {
+                        for (run_font_id, run_glyphs) in font_runs {
+                            if let Some(prev_font) = font_of_run.replace(*run_font_id)
+                                && prev_font != *run_font_id
+                            {
+                                runs.push(shaped_run(prev_font, glyphs));
+                            }
+                            glyphs.extend(run_glyphs.iter().map(|glyph| {
+                                let shaped = glyph.at(x, start, size);
+                                let advance = size * glyph.x_advance;
+                                x += advance;
+                                word_width += advance;
+                                shaped
+                            }));
+                        }
+                    }
+                }
+                line_width += word_width;
+            }
+            if spaces_start < end {
+                if ascii_whitespace_only {
+                    let space = match font_words.space_word.as_mut() {
+                        Some(space) => space,
+                        None => {
+                            let has_fallback = !self.covers(" ", font_id);
+                            let shaped_glyphs = if has_fallback {
+                                self.shape_with_fallback(" ", font_id)
+                            } else {
+                                self.shape_simple_word(" ", font_id)
+                            };
+                            font_words.space_word.insert(SimpleWord {
+                                glyphs: shaped_glyphs,
+                                has_fallback,
+                                is_used: true,
+                            })
+                        }
+                    };
+                    space.is_used = true;
+                    let has_fallback = space.has_fallback;
+                    let space_glyphs = space.glyphs.as_ref()?;
+                    if !has_fallback
+                        && let FontGlyphs::Single(space_font_id, run_glyphs) = space_glyphs
+                        && let [space_glyph] = &**run_glyphs
+                    {
+                        if let Some(prev_font) = font_of_run.replace(*space_font_id)
+                            && prev_font != *space_font_id
+                        {
+                            runs.push(shaped_run(prev_font, glyphs));
+                        }
+                        previous = Some(PreviousPart::Text(*space_font_id));
+                        let advance = size * space_glyph.x_advance;
+                        glyphs.extend((spaces_start..end).map(|offset| {
+                            let shaped = space_glyph.at(x, offset, size);
+                            x += advance;
+                            line_width += advance;
+                            shaped
+                        }));
+                    } else {
+                        for offset in spaces_start..end {
+                            if has_fallback
+                                && has_user_fallbacks
+                                && let Some(prev) = previous
+                                && let Some(first_font) = space_glyphs.first_font()
+                                && self.stays_in_fallback(prev, " ", first_font, font_id)
+                            {
+                                return None;
+                            }
+                            previous = space_glyphs.last_font().map(PreviousPart::Text);
+                            let mut word_width = 0.0;
+                            space_glyphs.for_each_run(|run_font_id, run_glyphs| {
+                                if let Some(prev_font) = font_of_run.replace(run_font_id)
+                                    && prev_font != run_font_id
+                                {
+                                    runs.push(shaped_run(prev_font, glyphs));
+                                }
+                                glyphs.extend(run_glyphs.iter().map(|glyph| {
+                                    let shaped = glyph.at(x, offset, size);
+                                    let advance = size * glyph.x_advance;
+                                    x += advance;
+                                    word_width += advance;
+                                    shaped
+                                }));
+                            });
+                            line_width += word_width;
+                        }
+                    }
+                } else {
+                    for (offset, space_char) in text[spaces_start..end].char_indices() {
+                        let space_start = spaces_start + offset;
+                        let part = &text[space_start..space_start + space_char.len_utf8()];
+                        let shaped = if part == " " {
+                            match font_words.space_word.as_mut() {
+                                Some(shaped) => shaped,
+                                None => {
+                                    let has_fallback = !self.covers(part, font_id);
+                                    let shaped_glyphs = if has_fallback {
+                                        self.shape_with_fallback(part, font_id)
+                                    } else {
+                                        self.shape_simple_word(part, font_id)
+                                    };
+                                    font_words.space_word.insert(SimpleWord {
+                                        glyphs: shaped_glyphs,
+                                        has_fallback,
+                                        is_used: true,
+                                    })
+                                }
+                            }
+                        } else {
+                            match font_words.words.get_mut(part) {
+                                Some(shaped) => shaped,
+                                None => {
+                                    let has_fallback = !self.covers(part, font_id);
+                                    let shaped_glyphs = if has_fallback {
+                                        self.shape_with_fallback(part, font_id)
+                                    } else {
+                                        self.shape_simple_word(part, font_id)
+                                    };
+                                    font_words.words.entry(part.into()).or_insert(SimpleWord {
+                                        glyphs: shaped_glyphs,
+                                        has_fallback,
+                                        is_used: true,
+                                    })
+                                }
+                            }
+                        };
+                        shaped.is_used = true;
+                        let has_fallback = shaped.has_fallback;
+                        let shaped = shaped.glyphs.as_ref()?;
+                        if has_fallback
+                            && has_user_fallbacks
+                            && let Some(prev) = previous
+                            && let Some(first_font) = shaped.first_font()
+                            && self.stays_in_fallback(prev, part, first_font, font_id)
+                        {
+                            return None;
+                        }
+                        previous = shaped.last_font().map(PreviousPart::Text);
+                        let mut word_width = 0.0;
+                        shaped.for_each_run(|run_font_id, run_glyphs| {
+                            if let Some(prev_font) = font_of_run.replace(run_font_id)
+                                && prev_font != run_font_id
+                            {
+                                runs.push(shaped_run(prev_font, glyphs));
+                            }
+                            glyphs.extend(run_glyphs.iter().map(|glyph| {
+                                let shaped = glyph.at(x, space_start, size);
+                                let advance = size * glyph.x_advance;
+                                x += advance;
+                                word_width += advance;
+                                shaped
+                            }));
+                        });
+                        line_width += word_width;
+                    }
+                }
+            }
+            start = end;
+            Some(())
+        })?;
+
+        let last_font = font_of_run?;
+        if let Some(mut owned) = owned_glyphs {
+            if owned.capacity() > owned.len() {
+                owned.shrink_to_fit();
+            }
+            runs.push(ShapedRun {
+                font_id: last_font,
+                glyphs: ShapedGlyphs::from_vec(owned),
+            });
+        } else {
+            runs.push(shaped_run(last_font, scratch_glyphs));
+        }
         Some(LineLayout {
             font_size,
             width: line_width.into(),
@@ -392,8 +1094,15 @@ impl CosmicTextSystemState {
     /// Whether a font draws two punctuation characters differently next to each other. cosmic-text
     /// keeps them in one word then.
     pub(super) fn joins_punctuation(&mut self, pair: [char; 2], font_id: FontId) -> Option<bool> {
-        let shaped = self.shape_simple_word(&String::from_iter(pair), font_id)?;
-        let (_, glyphs) = shaped.first()?;
+        let mut buf = [0u8; 8];
+        let a_len = pair[0].encode_utf8(&mut buf).len();
+        let b_len = pair[1].encode_utf8(&mut buf[a_len..]).len();
+        let pair_str = std::str::from_utf8(&buf[..a_len + b_len]).ok()?;
+        let shaped = self.shape_simple_word(pair_str, font_id)?;
+        let glyphs = match &shaped {
+            FontGlyphs::Single(_, glyphs) => glyphs.as_ref(),
+            FontGlyphs::Multi(runs) => runs.first()?.1.as_ref(),
+        };
         let charmap = self.loaded_font(font_id).font.as_swash().charmap();
         let has_own_glyphs = || {
             let own = pair.map(|ch| GlyphId(charmap.map(ch).into()));
@@ -455,11 +1164,15 @@ impl CosmicTextSystemState {
                     && glyph.y_advance == 0.0
             })
             && has_marks_after_letters(&shaped.glyphs);
-        is_simple.then(|| {
-            let glyphs = shaped.glyphs.iter();
-            let glyphs = glyphs.map(|glyph| SimpleGlyph::new(glyph, face_info));
-            [(font_id, glyphs.collect())].into()
-        })
+        if !is_simple {
+            return None;
+        }
+        let glyphs: Option<Box<[SimpleGlyph]>> = shaped
+            .glyphs
+            .iter()
+            .map(|glyph| SimpleGlyph::new(glyph, face_info))
+            .collect();
+        Some(FontGlyphs::Single(font_id, glyphs?))
     }
 
     /// Shapes a word without looking for fallbacks other than those of cosmic-text.
@@ -515,20 +1228,35 @@ impl CosmicTextSystemState {
         if glyphs.is_empty() || !glyphs.iter().all(is_simple) {
             return None;
         }
-        let mut fonts = Vec::new();
         let same_font = |a: &ShapeGlyph, b: &ShapeGlyph| {
             (a.metadata, a.font_id, a.font_weight) == (b.metadata, b.font_id, b.font_weight)
         };
-        for glyphs in glyphs.chunk_by(same_font) {
+        let mut chunks = glyphs.chunk_by(same_font);
+        let first = chunks.next()?;
+        let first_font_id =
+            self.font_of_glyph(first[0].metadata, first[0].font_id, first[0].font_weight)?;
+        let first_glyphs: Box<[SimpleGlyph]> = {
+            let face_info = &self.loaded_font(first_font_id).face_info;
+            first
+                .iter()
+                .map(|glyph| SimpleGlyph::new(glyph, face_info))
+                .collect::<Option<_>>()?
+        };
+        let Some(second) = chunks.next() else {
+            return Some(FontGlyphs::Single(first_font_id, first_glyphs));
+        };
+        let mut fonts = vec![(first_font_id, first_glyphs)];
+        for glyphs in iter::once(second).chain(chunks) {
             let font_id =
                 self.font_of_glyph(glyphs[0].metadata, glyphs[0].font_id, glyphs[0].font_weight)?;
             let face_info = &self.loaded_font(font_id).face_info;
-            let glyphs = glyphs
+            let glyphs: Box<[SimpleGlyph]> = glyphs
                 .iter()
-                .map(|glyph| SimpleGlyph::new(glyph, face_info));
-            fonts.push((font_id, glyphs.collect()));
+                .map(|glyph| SimpleGlyph::new(glyph, face_info))
+                .collect::<Option<_>>()?;
+            fonts.push((font_id, glyphs));
         }
-        Some(fonts.into())
+        Some(FontGlyphs::Multi(fonts.into()))
     }
 }
 
@@ -576,19 +1304,122 @@ impl<'a> FontsOfText<'a> {
     }
 }
 
-/// Finds the emoji of a line. Returns whether the rest of it is simple text.
-fn find_emoji(text: &str, font_runs: &[FontRun], emoji: &mut Vec<Emoji>) -> bool {
-    if text.bytes().all(|byte| matches!(byte, b' '..=b'~')) || text.chars().all(is_simple) {
-        return true;
+#[inline]
+fn single_font_of_runs(font_runs: &[FontRun]) -> Option<FontId> {
+    let mut single = None;
+    for run in font_runs {
+        if run.len == 0 {
+            continue;
+        }
+        match single {
+            None => single = Some(run.font_id),
+            Some(prev) if prev == run.font_id => {}
+            Some(_) => return None,
+        }
     }
+    single
+}
+
+#[inline(always)]
+fn trim_end_spaces(text: &str, start: usize, end: usize, ascii_whitespace_only: bool) -> usize {
+    if ascii_whitespace_only {
+        let bytes = text.as_bytes();
+        let mut i = end;
+        while i > start && bytes[i - 1] == b' ' {
+            i -= 1;
+        }
+        i
+    } else {
+        let slice = &text[start..end];
+        let bytes = slice.as_bytes();
+        if let Some(&last) = bytes.last() {
+            if last == b' ' {
+                let mut i = bytes.len();
+                while i > 0 && bytes[i - 1] == b' ' {
+                    i -= 1;
+                }
+                if i == 0 || bytes[i - 1] < 0x80 {
+                    return start + i;
+                }
+                return start + slice[..i].trim_end().len();
+            }
+            if last < 0x80 && !last.is_ascii_whitespace() {
+                return end;
+            }
+        }
+        start + slice.trim_end().len()
+    }
+}
+
+/// Classifies a line for simple shaping and collects its emoji ranges in a single fast pass.
+fn scan_simple_line(text: &str, font_runs: &[FontRun], emoji: &mut Vec<Emoji>) -> SimpleLineScan {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut cyrillic_chars = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if matches!(b0, b' '..=b'~') {
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && is_cyrillic_al_utf8(b0, bytes[i + 1]) {
+            cyrillic_chars += 1;
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    if i == bytes.len() {
+        return if cyrillic_chars > 0 {
+            SimpleLineScan::CyrillicAsciiFast(bytes.len() - cyrillic_chars)
+        } else {
+            SimpleLineScan::AsciiFast
+        };
+    }
+
+    // Remainder contains non-ASCII/non-Cyrillic characters. Find the first non-simple character
+    // once; bail out immediately on complex scripts, otherwise scan runs from there for emoji.
+    let first_other = i;
+    let mut non_simple_offset = None;
+    for (offset, ch) in text[first_other..].char_indices() {
+        if !is_simple(ch) {
+            if is_complex(ch) {
+                return SimpleLineScan::Complex;
+            }
+            non_simple_offset = Some(first_other + offset);
+            break;
+        }
+    }
+    let Some(first_non_simple) = non_simple_offset else {
+        return SimpleLineScan::SimpleOther;
+    };
+
     let mut run_start = 0;
     for run in font_runs {
         let run_end = run_start + run.len;
-        let mut start = run_start;
-        while let Some(offset) = text[start..run_end].find(|ch| !is_simple(ch)) {
+        if run_end <= first_non_simple {
+            run_start = run_end;
+            continue;
+        }
+        let mut start = run_start.max(first_non_simple);
+        let mut known_first = (start == first_non_simple).then_some(first_non_simple);
+        loop {
+            let first = match known_first.take() {
+                Some(pos) => pos,
+                None => match text[start..run_end].find(|ch| !is_simple(ch)) {
+                    Some(offset) => {
+                        let pos = start + offset;
+                        if text[pos..].chars().next().is_some_and(is_complex) {
+                            emoji.clear();
+                            return SimpleLineScan::Complex;
+                        }
+                        pos
+                    }
+                    None => break,
+                },
+            };
             // The character before can belong to an emoji, as the digit of "1\u{fe0f}\u{20e3}" does.
-            let first = start + offset;
-            let before = text[start..first].chars().next_back();
+            let before = text[run_start..first].chars().next_back();
             start = first - before.map_or(0, char::len_utf8);
             for grapheme in text[start..run_end].graphemes(true) {
                 let end = start + grapheme.len();
@@ -599,7 +1430,8 @@ fn find_emoji(text: &str, font_runs: &[FontRun], emoji: &mut Vec<Emoji>) -> bool
                         ends_run: end == run_end,
                     });
                 } else if !grapheme.chars().all(is_simple) {
-                    return false;
+                    emoji.clear();
+                    return SimpleLineScan::Complex;
                 } else if start > first {
                     break;
                 }
@@ -608,7 +1440,11 @@ fn find_emoji(text: &str, font_runs: &[FontRun], emoji: &mut Vec<Emoji>) -> bool
         }
         run_start = run_end;
     }
-    true
+    if emoji.is_empty() {
+        SimpleLineScan::SimpleOther
+    } else {
+        SimpleLineScan::WithEmoji
+    }
 }
 
 /// The end of the emoji at `start` that cosmic-text shapes together, if there is one at `start`.
@@ -642,13 +1478,15 @@ fn shaped_run(font_id: FontId, glyphs: &mut Vec<ShapedGlyph>) -> ShapedRun {
     run
 }
 
-/// The ASCII punctuation before and after `offset`, if there is some on both sides.
-pub(super) fn punctuation_around(text: &str, offset: usize) -> Option<[char; 2]> {
-    let around = text.as_bytes().get(offset.checked_sub(1)?..=offset)?;
-    around
-        .iter()
-        .all(u8::is_ascii_punctuation)
-        .then(|| [around[0].into(), around[1].into()])
+/// The ASCII punctuation bytes before and after `offset`, if there is some on both sides.
+#[inline]
+pub(super) fn punctuation_around_bytes(bytes: &[u8], offset: usize) -> Option<[u8; 2]> {
+    if offset == 0 || offset >= bytes.len() {
+        return None;
+    }
+    let a = bytes[offset - 1];
+    let b = bytes[offset];
+    (a.is_ascii_punctuation() && b.is_ascii_punctuation()).then_some([a, b])
 }
 
 /// Whether an emoji with this character is drawn from left to right.
@@ -1129,6 +1967,156 @@ pub(super) mod tests {
             assert!(!super::super::has_complex_script(
                 ch.encode_utf8(&mut [0; 4])
             ));
+        }
+    }
+
+    #[test]
+    fn simple_linebreak_dfa_matches_unicode_linebreak_for_all_ascii_pairs_and_cyrillic() {
+        let collect_dfa = |text: &str, scan: SimpleLineScan| {
+            let mut out = Vec::new();
+            for_each_simple_linebreak(text, scan, |end| {
+                out.push(end);
+                Some(())
+            })
+            .unwrap();
+            out
+        };
+        let collect_ref = |text: &str| linebreaks(text).map(|(end, _)| end).collect::<Vec<_>>();
+
+        // Single printable ASCII bytes.
+        for b in b' '..=b'~' {
+            let buf = [b];
+            let s = std::str::from_utf8(&buf).unwrap();
+            assert_eq!(
+                collect_dfa(s, SimpleLineScan::AsciiFast),
+                collect_ref(s),
+                "single {s:?}"
+            );
+        }
+
+        // Exhaustive 95x95 = 9,025 printable ASCII pairs.
+        for a in b' '..=b'~' {
+            for b in b' '..=b'~' {
+                let buf = [a, b];
+                let s = std::str::from_utf8(&buf).unwrap();
+                assert_eq!(
+                    collect_dfa(s, SimpleLineScan::AsciiFast),
+                    collect_ref(s),
+                    "pair {s:?}"
+                );
+            }
+        }
+
+        // Representative ASCII triples across all 14 ASCII break classes.
+        let reps = b" !\"#$%'()*+,-./0:;?@[\\]^`{|}~a";
+        for &a in reps {
+            for &b in reps {
+                for &c in b" \"'-/0:?a" {
+                    let buf = [a, b, c];
+                    let s = std::str::from_utf8(&buf).unwrap();
+                    assert_eq!(
+                        collect_dfa(s, SimpleLineScan::AsciiFast),
+                        collect_ref(s),
+                        "triple {s:?}"
+                    );
+                }
+            }
+        }
+
+        // Realistic prose, code, and mixed Cyrillic+ASCII strings.
+        for sample in [
+            "Hello, world! (foo-bar) [1,234.56] 'a' \"b\" /c/d?e=f&g=h",
+            "   leading and trailing spaces   ",
+            "a---b // \"quoted\" (nested [ok]) $100.00 + 50% = $150.00!",
+            "fn main() -> Result<(), Box<dyn Error>> { Ok(()) }",
+        ] {
+            assert_eq!(scan_line_text(sample), LineTextScan::AsciiFast);
+            assert_eq!(
+                collect_dfa(sample, SimpleLineScan::AsciiFast),
+                collect_ref(sample),
+                "ascii {sample:?}"
+            );
+        }
+
+        for sample in [
+            "Привет, мир! Ёжик и ёлка (2026-12-30) - 100% ok.",
+            "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+            "  Русский/English: 'тест' \"строка\" [1..2]  ",
+        ] {
+            let LineTextScan::CyrillicAsciiFast(count) = scan_line_text(sample) else {
+                panic!("expected CyrillicAsciiFast for {sample:?}");
+            };
+            assert_eq!(count, sample.chars().count());
+            assert_eq!(
+                collect_dfa(sample, SimpleLineScan::CyrillicAsciiFast(count)),
+                collect_ref(sample),
+                "cyrillic {sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn joined_pairs_table_and_scan_line_text_parity() {
+        let mut table = JoinedPairs::default();
+        assert!(table.is_empty());
+        assert_eq!(table.capacity(), 0);
+
+        let punct: Vec<u8> = (b' '..=b'~')
+            .filter(|&b| ascii_punct_index(b).is_some())
+            .collect();
+        assert_eq!(punct.len(), 32);
+
+        let mut calls = 0usize;
+        for (i, &a) in punct.iter().enumerate() {
+            for (j, &b) in punct.iter().enumerate() {
+                let expected = match (i + j) % 3 {
+                    0 => Some(true),
+                    1 => Some(false),
+                    _ => None,
+                };
+                let first = table.get_or_insert_bytes(a, b, |pair| {
+                    calls += 1;
+                    assert_eq!(pair, [char::from(a), char::from(b)]);
+                    expected
+                });
+                assert_eq!(first, expected);
+                let second = table.get_or_insert_bytes(a, b, |_| {
+                    panic!("expected cached value for ({a}, {b})");
+                });
+                assert_eq!(second, expected);
+                assert_eq!(table[&[char::from(a), char::from(b)]], expected);
+            }
+        }
+        assert_eq!(calls, 32 * 32);
+        assert!(!table.is_empty());
+        assert!(table.capacity() > 0);
+
+        for (text, expected_sep) in [
+            ("plain ascii 123", false),
+            ("Кириллица и ASCII", false),
+            ("line1\nline2", true),
+            ("line1\rline2", true),
+            ("sep\u{1c}here", true),
+            ("sep\u{1d}here", true),
+            ("sep\u{1e}here", true),
+            ("nel\u{85}here", true),
+            ("psep\u{2029}here", true),
+            ("café €20", false),
+            ("Кириллица\nновая строка", true),
+            ("人人生而自由", false),
+            ("hello 😀", false),
+        ] {
+            let scan = scan_line_text(text);
+            assert_eq!(
+                scan == LineTextScan::HasSeparator,
+                expected_sep,
+                "scan_line_text({text:?})"
+            );
+            assert_eq!(
+                super::super::contains_paragraph_separator(text),
+                expected_sep,
+                "contains_paragraph_separator({text:?})"
+            );
         }
     }
 }

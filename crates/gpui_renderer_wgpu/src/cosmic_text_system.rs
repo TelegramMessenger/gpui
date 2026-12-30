@@ -64,7 +64,7 @@ use crate::{
     svg_glyph,
     svg_glyph::MAX_BITMAP_GLYPH_DIM,
 };
-use simple_line::SimpleWords;
+use simple_line::{LineTextScan, SimpleLineScan, SimpleWords, scan_line_text};
 
 /// How much text is shaped before words unused since the last trim leave the shaped word cache.
 const SHAPED_TEXT_BEFORE_TRIM: usize = 32 * 1024;
@@ -78,6 +78,8 @@ struct RasterFont {
     font: Arc<CosmicTextFont>,
     coords: Vec<swash::NormalizedCoord>,
     slanted: bool,
+    has_colr: bool,
+    has_svg: bool,
     hinted_sizes: crate::hinted_sizes::HintedSizes,
 }
 
@@ -319,11 +321,13 @@ impl Rasterizer {
                     Source::ColorOutline(_) => true,
                     Source::ColorBitmap(_) | Source::Bitmap(_) | Source::Outline => false,
                 };
-                for pixel in data.chunks_exact_mut(4) {
-                    if premultiplied {
+                if premultiplied {
+                    for pixel in data.chunks_exact_mut(4) {
                         swap_rgba_pa_to_bgra(pixel);
-                    } else {
-                        pixel.swap(0, 2);
+                    }
+                } else {
+                    for pixel in data.as_chunks_mut::<4>().0 {
+                        *pixel = [pixel[2], pixel[1], pixel[0], pixel[3]];
                     }
                 }
                 Ok((bitmap_size, data))
@@ -361,47 +365,52 @@ impl Rasterizer {
         }
 
         // Emoji lie on whole pixels, so there is no subpixel offset.
-        let image = render_paint_graph(
-            raster_font.font.data(),
-            raster_font.font.as_peniko().index,
-            &raster_font.coords,
-            GlyphId(glyph_id.into()),
-            pixel_size,
-        );
-        // A glyph that can't be drawn gets its plain outline below.
-        if let Some(Some(PaintGraphImage { bounds, rgba })) = image.log_err() {
-            self.scratch_image = Image {
-                // The pixels have straight alpha, like those of a bitmap. Swash's color outlines
-                // don't.
-                source: Source::ColorBitmap(StrikeWith::BestFit),
-                content: Content::Color,
-                placement: Placement {
-                    left: bounds.origin.x.0,
-                    top: bounds.origin.y.0.saturating_neg(),
-                    width: bounds.size.width.0 as u32,
-                    height: bounds.size.height.0 as u32,
-                },
-                data: rgba,
-            };
-            return Ok(true);
+        if raster_font.has_colr {
+            let image = render_paint_graph(
+                raster_font.font.data(),
+                raster_font.font.as_peniko().index,
+                &raster_font.coords,
+                GlyphId(glyph_id.into()),
+                pixel_size,
+            );
+            // A glyph that can't be drawn gets its plain outline below.
+            if let Some(Some(PaintGraphImage { bounds, rgba })) = image.log_err() {
+                self.scratch_image = Image {
+                    // The pixels have straight alpha, like those of a bitmap. Swash's color outlines
+                    // don't.
+                    source: Source::ColorBitmap(StrikeWith::BestFit),
+                    content: Content::Color,
+                    placement: Placement {
+                        left: bounds.origin.x.0,
+                        top: bounds.origin.y.0.saturating_neg(),
+                        width: bounds.size.width.0 as u32,
+                        height: bounds.size.height.0 as u32,
+                    },
+                    data: rgba,
+                };
+                return Ok(true);
+            }
         }
-        if let Some(image) = svg_glyph::render(
-            raster_font.font.data(),
-            raster_font.font.as_peniko().index,
-            glyph_id,
-            pixel_size,
-        ) {
+        if raster_font.has_svg
+            && let Some(image) = svg_glyph::render(
+                raster_font.font.data(),
+                raster_font.font.as_peniko().index,
+                glyph_id,
+                pixel_size,
+            )
+        {
             self.scratch_image = image;
             return Ok(true);
         }
         // Swash would draw the same bitmap below, but takes much longer to decode and scale it.
         // When a color bitmap is broken or exceeds size limits, skip swash's unbounded bitmap
         // scaler and fall back to outlines instead of overflowing or OOMing.
-        let sources: &[Source] = match self.color_bitmaps.render_into(
+        let sources: &[Source] = match self.color_bitmaps.render_into_with_colr_hint(
             raster_font.font.data(),
             raster_font.font.as_peniko().index,
             glyph_id,
             pixel_size,
+            raster_font.has_colr,
             &mut self.scratch_image,
         ) {
             ColorBitmapOutcome::Drawn => return Ok(true),
@@ -762,6 +771,8 @@ impl SystemFontFamily {
 struct CosmicTextSystemState {
     system_rendering_mode: SystemTextRenderingMode,
     font_system: FontSystem,
+    /// Cached copy of `font_system.locale()` so per-character fallback probing avoids cloning a `String`.
+    locale: Arc<str>,
     /// System font catalog scanned at startup without keeping files mapped.
     /// Individual files are promoted into `font_system` only when requested or
     /// when a character misses loaded fonts.
@@ -780,6 +791,9 @@ struct CosmicTextSystemState {
     /// Compact `cmap` codepoint ranges and `wght` axis bounds parsed lazily on the
     /// first probe of each `system_db` face, avoiding repeated file opens/mmaps.
     system_face_coverage: FxHashMap<cosmic_text::fontdb::ID, SystemFaceCoverage>,
+    /// Lightweight `wght` axis bounds and `cmap` subtable offsets cached lazily per
+    /// active `font_system` face, avoiding repeated `fvar`/`cmap` header parses.
+    active_face_meta: FxHashMap<cosmic_text::fontdb::ID, ActiveFaceMeta>,
     /// Caches `face_of_preferred_family`.
     faces_of_preferred_families: FxHashMap<SystemFallbackProbeKey, Option<PreferredFace>>,
     scratch: ShapeBuffer,
@@ -981,13 +995,15 @@ impl CosmicTextSystem {
         active_db.set_monospace_family(system_db.family_name(&Family::Monospace));
         active_db.set_cursive_family(system_db.family_name(&Family::Cursive));
         active_db.set_fantasy_family(system_db.family_name(&Family::Fantasy));
-        let font_system =
-            FontSystem::new_with_locale_and_db(han_fallback_locale(locale), active_db);
+        let resolved_locale = han_fallback_locale(locale);
+        let locale_arc: Arc<str> = Arc::from(resolved_locale.as_str());
+        let font_system = FontSystem::new_with_locale_and_db(resolved_locale, active_db);
 
         Self(
             RwLock::new(CosmicTextSystemState {
                 system_rendering_mode: SystemTextRenderingMode::default(),
                 font_system,
+                locale: locale_arc,
                 system_db,
                 promoted_system_faces: FxHashMap::default(),
                 promoted_system_families: FxHashSet::default(),
@@ -995,6 +1011,7 @@ impl CosmicTextSystem {
                 probed_system_fallbacks: FxHashSet::default(),
                 uncovered_system_chars: FxHashSet::default(),
                 system_face_coverage: FxHashMap::default(),
+                active_face_meta: FxHashMap::default(),
                 faces_of_preferred_families: FxHashMap::default(),
                 scratch: ShapeBuffer::default(),
                 scratch_line: None,
@@ -1074,11 +1091,20 @@ impl CosmicTextSystem {
             }
             state.loaded_fonts[known_len..]
                 .iter()
-                .map(|loaded| RasterFont {
-                    font: Arc::clone(&loaded.font),
-                    coords: loaded.coords.clone(),
-                    slanted: loaded.slanted,
-                    hinted_sizes: Default::default(),
+                .map(|loaded| {
+                    let (has_colr, has_svg) =
+                        FontRef::from_index(loaded.font.data(), loaded.font.as_peniko().index)
+                            .map_or((false, false), |font_ref| {
+                                (font_ref.colr().is_ok(), font_ref.svg().is_ok())
+                            });
+                    RasterFont {
+                        font: Arc::clone(&loaded.font),
+                        coords: loaded.coords.clone(),
+                        slanted: loaded.slanted,
+                        has_colr,
+                        has_svg,
+                        hinted_sizes: Default::default(),
+                    }
                 })
                 .collect()
         };
@@ -1477,6 +1503,55 @@ impl CosmicTextSystemState {
                 .with_face_data(id, SystemFaceCoverage::from_face_data)
                 .unwrap_or_default()
         })
+    }
+
+    fn active_face_meta(&mut self, id: cosmic_text::fontdb::ID) -> ActiveFaceMeta {
+        if let Some(&meta) = self.active_face_meta.get(&id) {
+            return meta;
+        }
+        let meta = self
+            .font_system
+            .db()
+            .with_face_data(id, |data, face_index| ActiveFaceMeta {
+                weight_axis: font_weight_axis(data, face_index),
+                charmap: Charmap::of(data, face_index),
+            })
+            .unwrap_or_default();
+        self.active_face_meta.insert(id, meta);
+        meta
+    }
+
+    fn active_face_matches_weight(&mut self, id: cosmic_text::fontdb::ID, weight: Weight) -> bool {
+        let Some(face_weight) = self.font_system.db().face(id).map(|face| face.weight) else {
+            return false;
+        };
+        face_weight == weight || weight_in_axis(self.active_face_meta(id).weight_axis, weight)
+    }
+
+    fn active_face_matches_weight_and_char(
+        &mut self,
+        id: cosmic_text::fontdb::ID,
+        weight: Weight,
+        character: char,
+        require_weight_match: bool,
+    ) -> bool {
+        let Some(face_weight) = self.font_system.db().face(id).map(|face| face.weight) else {
+            return false;
+        };
+        let meta = self.active_face_meta(id);
+        if require_weight_match
+            && face_weight != weight
+            && !weight_in_axis(meta.weight_axis, weight)
+        {
+            return false;
+        }
+        let Some(charmap) = meta.charmap else {
+            return false;
+        };
+        self.font_system
+            .db()
+            .with_face_data(id, |data, _| charmap.map_data(data, character).is_some())
+            .unwrap_or(false)
     }
 
     /// The runs of a line, cut to the text and to the boundaries of its characters. `None` if the
@@ -2116,10 +2191,27 @@ impl CosmicTextSystemState {
 
     #[profiling::function]
     fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
-        if contains_paragraph_separator(text) {
-            self.layout_line_with_separators(text, font_size, font_runs)
-        } else {
-            self.layout_segment(text, font_size, font_runs, true)
+        match scan_line_text(text) {
+            LineTextScan::AsciiFast => self.layout_segment_with_scan(
+                text,
+                font_size,
+                font_runs,
+                true,
+                Some(SimpleLineScan::AsciiFast),
+            ),
+            LineTextScan::CyrillicAsciiFast(chars) => self.layout_segment_with_scan(
+                text,
+                font_size,
+                font_runs,
+                true,
+                Some(SimpleLineScan::CyrillicAsciiFast(chars)),
+            ),
+            LineTextScan::HasSeparator => {
+                self.layout_line_with_separators(text, font_size, font_runs)
+            }
+            LineTextScan::Other => {
+                self.layout_segment_with_scan(text, font_size, font_runs, true, None)
+            }
         }
     }
 
@@ -2218,7 +2310,18 @@ impl CosmicTextSystemState {
         font_runs: &[FontRun],
         first_segment: bool,
     ) -> LineLayout {
-        self.layout_simple_line(text, font_size, font_runs)
+        self.layout_segment_with_scan(text, font_size, font_runs, first_segment, None)
+    }
+
+    fn layout_segment_with_scan(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        first_segment: bool,
+        pre_scan: Option<SimpleLineScan>,
+    ) -> LineLayout {
+        self.layout_simple_line_with_scan(text, font_size, font_runs, pre_scan)
             .unwrap_or_else(|| {
                 self.layout_line_no_separators(text, font_size, font_runs, first_segment)
             })
@@ -2317,7 +2420,15 @@ impl CosmicTextSystemState {
         // GPUI takes the edge of a cluster from its first glyph, so the glyphs that take up space
         // stay in visual order. A mark can come before its letter, and is placed away from that edge.
         for cluster in layout.glyphs.chunk_by_mut(|a, b| a.start == b.start) {
-            cluster.sort_by_key(|glyph| glyph.w == 0.);
+            match cluster.len() {
+                0 | 1 => {}
+                2 => {
+                    if cluster[0].w == 0. && cluster[1].w != 0. {
+                        cluster.swap(0, 1);
+                    }
+                }
+                _ => cluster.sort_by_key(|glyph| glyph.w == 0.),
+            }
         }
 
         let mut runs: Vec<ShapedRun> = Vec::new();
@@ -2691,6 +2802,7 @@ impl CosmicTextSystemState {
                 self.system_fallback_faces = FxHashMap::default();
                 self.probed_system_fallbacks = FxHashSet::default();
                 self.uncovered_system_chars = FxHashSet::default();
+                self.active_face_meta = FxHashMap::default();
                 self.faces_of_preferred_families = FxHashMap::default();
                 self.family_candidates_cache = FxHashMap::default();
             }
@@ -2809,6 +2921,26 @@ impl CosmicTextSystemState {
         coverage.contains(character)
     }
 
+    fn system_faces_for_key(
+        &mut self,
+        key: SystemFallbackFacesKey,
+    ) -> Arc<[cosmic_text::fontdb::ID]> {
+        let weight = Weight(key.weight);
+        let style = key.style;
+        let stretch = key.stretch;
+        let family_name = key.family_name;
+        Arc::clone(self.system_fallback_faces.entry(key).or_insert_with(|| {
+            let forbidden = PlatformFallback.forbidden_fallback();
+            let faces = self.system_db.faces().filter(|face| match family_name {
+                Some(family_name) => face_has_family(face, family_name),
+                None => !face_in_any_family(face, forbidden),
+            });
+            let mut faces = faces.collect::<Vec<_>>();
+            faces.sort_by_cached_key(|face| system_face_sort_key(face, weight, style, stretch));
+            faces.iter().map(|face| face.id).collect()
+        }))
+    }
+
     /// Promotes the best face in `system_db` that has `character`, if it matches better than
     /// `best_active_rank`. `None` for `family_name` stands for all families.
     #[allow(clippy::too_many_arguments)]
@@ -2822,23 +2954,13 @@ impl CosmicTextSystemState {
         best_active_rank: Option<SystemFaceRank>,
         excluded_sources: &[ExcludedFace],
     ) -> Option<SystemFallbackOutcome> {
-        let key = SystemFallbackFacesKey {
+        let faces = self.system_faces_for_key(SystemFallbackFacesKey {
             family_name,
             weight: weight.0,
             style,
             stretch,
-        };
-        let faces = self.system_fallback_faces.entry(key).or_insert_with(|| {
-            let forbidden = PlatformFallback.forbidden_fallback();
-            let faces = self.system_db.faces().filter(|face| match family_name {
-                Some(family_name) => face_has_family(face, family_name),
-                None => !face_in_any_family(face, forbidden),
-            });
-            let mut faces = faces.collect::<Vec<_>>();
-            faces.sort_by_cached_key(|face| system_face_sort_key(face, weight, style, stretch));
-            faces.iter().map(|face| face.id).collect()
         });
-        for &id in &*faces.clone() {
+        for &id in &*faces {
             let Some(face) = self.system_db.face(id) else {
                 continue;
             };
@@ -2874,34 +2996,37 @@ impl CosmicTextSystemState {
         current_active_face: Option<cosmic_text::fontdb::ID>,
         excluded_sources: &[ExcludedFace],
     ) -> Option<SystemFallbackOutcome> {
-        let active_db = self.font_system.db();
         let mut best_active_rank = None;
-        if let Some(active_id) = current_active_face
-            && let Some(face) = active_db.face(active_id)
-            && !is_excluded_face(face, excluded_sources)
-            && face_has_family(face, family_name)
-            && db_face_matches_weight(active_db, active_id, weight)
+        let current_rank = current_active_face.and_then(|active_id| {
+            let face = self.font_system.db().face(active_id)?;
+            (!is_excluded_face(face, excluded_sources) && face_has_family(face, family_name))
+                .then(|| (active_id, system_face_rank(face, weight, style, stretch)))
+        });
+        if let Some((active_id, rank)) = current_rank
+            && self.active_face_matches_weight(active_id, weight)
         {
-            best_active_rank = Some(system_face_rank(face, weight, style, stretch));
+            best_active_rank = Some(rank);
         } else {
-            let mut active_candidates: SmallVec<[cosmic_text::fontdb::ID; 4]> = active_db
+            let active_db = self.font_system.db();
+            let mut active_candidates: SmallVec<[_; 4]> = active_db
                 .faces()
                 .filter(|face| {
                     !is_excluded_face(face, excluded_sources) && face_has_family(face, family_name)
                 })
-                .map(|face| face.id)
+                .map(|face| {
+                    (
+                        system_face_sort_key(face, weight, style, stretch),
+                        system_face_rank(face, weight, style, stretch),
+                        face.id,
+                    )
+                })
                 .collect();
-            active_candidates.sort_by_key(|&id| {
-                system_face_sort_key(active_db.face(id).unwrap(), weight, style, stretch)
-            });
-            for id in active_candidates {
-                if db_face_matches_weight_and_char(active_db, id, weight, character, true) {
-                    best_active_rank = Some(system_face_rank(
-                        active_db.face(id).unwrap(),
-                        weight,
-                        style,
-                        stretch,
-                    ));
+            if active_candidates.len() > 1 {
+                active_candidates.sort_unstable_by_key(|&(sort_key, _, _)| sort_key);
+            }
+            for (_, rank, id) in active_candidates {
+                if self.active_face_matches_weight_and_char(id, weight, character, true) {
+                    best_active_rank = Some(rank);
                     break;
                 }
             }
@@ -2931,7 +3056,7 @@ impl CosmicTextSystemState {
         excluded_sources: &[ExcludedFace],
     ) -> SystemFallbackOutcome {
         let fallback = PlatformFallback;
-        let locale = self.font_system.locale().to_owned();
+        let locale = Arc::clone(&self.locale);
 
         for &script in scripts {
             for &family_name in fallback.script_fallback(script, &locale) {
@@ -3003,26 +3128,6 @@ impl CosmicTextSystemState {
         let mut word_scripts = SmallVec::<[Script; 4]>::new();
         for span in spans {
             for word in &span.words {
-                let mut needs_check = false;
-                for glyph in &word.glyphs {
-                    if glyph.glyph_id == 0 || glyph.start >= covered_len {
-                        needs_check = true;
-                        break;
-                    }
-                    let expected_font_id = span_font_id(glyph.metadata);
-                    if self
-                        .loaded_fonts
-                        .get(expected_font_id.0)
-                        .is_none_or(|loaded| loaded.font.id() != glyph.font_id)
-                    {
-                        needs_check = true;
-                        break;
-                    }
-                }
-                if !needs_check {
-                    continue;
-                }
-
                 let mut word_scripts_computed = false;
                 let mut collect_word_scripts = |scripts: &mut SmallVec<[Script; 4]>| {
                     if word_scripts_computed {
@@ -3033,7 +3138,7 @@ impl CosmicTextSystemState {
                     for g in &word.glyphs {
                         if let Some(cluster) = text.get(g.start..g.end) {
                             for ch in cluster.chars() {
-                                match ch.script() {
+                                match char_script(ch) {
                                     Script::Common
                                     | Script::Inherited
                                     | Script::Latin
@@ -3081,7 +3186,8 @@ impl CosmicTextSystemState {
 
                     for ch in cluster.chars() {
                         if is_ignorable_fallback_char(ch)
-                            || self.uncovered_system_chars.contains(&ch)
+                            || (!self.uncovered_system_chars.is_empty()
+                                && self.uncovered_system_chars.contains(&ch))
                         {
                             continue;
                         }
@@ -3089,7 +3195,7 @@ impl CosmicTextSystemState {
                             let attrs = attrs_list.get_span(glyph.start);
                             (attrs.weight, attrs.style, attrs.stretch)
                         });
-                        let probe_script = match ch.script() {
+                        let probe_script = match char_script(ch) {
                             Script::Common
                             | Script::Inherited
                             | Script::Latin
@@ -3155,7 +3261,18 @@ impl CosmicTextSystemState {
         spans: &[ShapeSpan],
     ) -> bool {
         let mut chosen = Vec::new();
+        let mut single_span_checked = false;
+        let mut single_span_attrs: Option<(u16, Style, Stretch)> = None;
+        let mut word_memo: Option<
+            FxHashMap<(char, FontId, cosmic_text::fontdb::ID), Option<PreferredFace>>,
+        > = None;
+
         for word in spans.iter().flat_map(|span| &span.words) {
+            let mut word_non_latin_script: Option<Option<Script>> = None;
+            let use_word_memo = word.glyphs.len() >= 8;
+            if use_word_memo && let Some(memo) = word_memo.as_mut() {
+                memo.clear();
+            }
             for glyph in &word.glyphs {
                 if glyph.glyph_id == 0 || glyph.start >= covered_len {
                     continue;
@@ -3169,25 +3286,91 @@ impl CosmicTextSystemState {
                 let Some(character) = cluster.chars().next() else {
                     continue;
                 };
-                if charmap_covers(&self.loaded_fonts, own_font_id, character) {
+
+                let is_single_char_cluster = cluster.len() == character.len_utf8();
+                if use_word_memo && !single_span_checked {
+                    single_span_checked = true;
+                    let mut iter = attrs_list.spans_iter();
+                    single_span_attrs = match (iter.next(), iter.next()) {
+                        (None, _) => {
+                            let d = attrs_list.defaults();
+                            Some((d.weight.0, d.style, d.stretch))
+                        }
+                        (Some((range, attrs)), None)
+                            if range.start == 0 && range.end >= covered_len =>
+                        {
+                            let a = attrs.as_attrs();
+                            Some((a.weight.0, a.style, a.stretch))
+                        }
+                        _ => None,
+                    };
+                }
+
+                if use_word_memo
+                    && single_span_attrs.is_some()
+                    && is_single_char_cluster
+                    && let Some(memo) = word_memo.as_ref()
+                    && let Some(&cached_face) = memo.get(&(character, own_font_id, glyph.font_id))
+                {
+                    if let Some(face) = cached_face {
+                        chosen.push((glyph.start..glyph.end, face));
+                    }
                     continue;
                 }
-                let word_scripts = word.glyphs.iter().flat_map(|glyph| {
-                    letter_scripts(text.get(glyph.start..glyph.end).unwrap_or_default())
+
+                if charmap_covers(&self.loaded_fonts, own_font_id, character) {
+                    if use_word_memo && single_span_attrs.is_some() && is_single_char_cluster {
+                        word_memo
+                            .get_or_insert_with(FxHashMap::default)
+                            .insert((character, own_font_id, glyph.font_id), None);
+                    }
+                    continue;
+                }
+
+                let cluster_script = if is_single_char_cluster {
+                    let s = char_script(character);
+                    (!matches!(
+                        s,
+                        Script::Common | Script::Inherited | Script::Unknown | Script::Latin
+                    ))
+                    .then_some(s)
+                } else {
+                    letter_scripts(cluster).find(|&script| script != Script::Latin)
+                };
+                let script = cluster_script.or_else(|| {
+                    *word_non_latin_script.get_or_insert_with(|| {
+                        word.glyphs
+                            .iter()
+                            .flat_map(|g| {
+                                letter_scripts(text.get(g.start..g.end).unwrap_or_default())
+                            })
+                            .find(|&script| script != Script::Latin)
+                    })
                 });
-                let script = letter_scripts(cluster)
-                    .chain(word_scripts)
-                    .find(|&script| script != Script::Latin);
-                let attrs = attrs_list.get_span(glyph.start);
+
+                let (weight, style, stretch) = if let Some(attrs) = single_span_attrs {
+                    attrs
+                } else {
+                    let attrs = attrs_list.get_span(glyph.start);
+                    (attrs.weight.0, attrs.style, attrs.stretch)
+                };
+
                 let key = SystemFallbackProbeKey {
                     character,
                     script,
-                    weight: attrs.weight.0,
-                    style: attrs.style,
-                    stretch: attrs.stretch,
+                    weight,
+                    style,
+                    stretch,
                 };
-                let face = self.face_of_preferred_family(key, glyph.font_id);
-                if let Some(face) = face.filter(|face| face.id != glyph.font_id) {
+                let face = self
+                    .face_of_preferred_family(key, glyph.font_id)
+                    .filter(|face| face.id != glyph.font_id);
+                if use_word_memo && single_span_attrs.is_some() && is_single_char_cluster {
+                    word_memo
+                        .get_or_insert_with(FxHashMap::default)
+                        .insert((character, own_font_id, glyph.font_id), face);
+                }
+                if let Some(face) = face {
                     chosen.push((glyph.start..glyph.end, face));
                 }
             }
@@ -3225,18 +3408,17 @@ impl CosmicTextSystemState {
         let script_families = key.script.map_or(&[][..], |script| {
             PlatformFallback.script_fallback(script, self.font_system.locale())
         });
-        let families = [script_families, PlatformFallback.common_fallback()].concat();
-        if self
-            .font_system
-            .db()
-            .face(chosen)
-            .is_some_and(|face| face.weight.0 == key.weight && face_in_any_family(face, &families))
-        {
+        let common_families = PlatformFallback.common_fallback();
+        if self.font_system.db().face(chosen).is_some_and(|face| {
+            face.weight.0 == key.weight
+                && (face_in_any_family(face, script_families)
+                    || face_in_any_family(face, common_families))
+        }) {
             self.faces_of_preferred_families.insert(key, None);
             return None;
         }
         let mut nearest = None;
-        for family in families {
+        for &family in script_families.iter().chain(common_families.iter()) {
             let Some((id, from_system_db, has_weight)) = self.nearest_face(family, key) else {
                 continue;
             };
@@ -3258,25 +3440,46 @@ impl CosmicTextSystemState {
     /// it is a face of `system_db`, and whether it has that weight.
     fn nearest_face(
         &mut self,
-        family: &str,
+        family: &'static str,
         key: SystemFallbackProbeKey,
     ) -> Option<(cosmic_text::fontdb::ID, bool, bool)> {
         let weight = Weight(key.weight);
+        let system_ids = if self.system_db.is_empty() {
+            None
+        } else {
+            Some(self.system_faces_for_key(SystemFallbackFacesKey {
+                family_name: Some(family),
+                weight: key.weight,
+                style: key.style,
+                stretch: key.stretch,
+            }))
+        };
         let rank = |face| system_face_sort_key(face, weight, key.style, key.stretch);
-        let active_faces = self.font_system.db().faces();
-        let system_faces = self
-            .system_db
+        let mut faces: SmallVec<[_; 4]> = self
+            .font_system
+            .db()
             .faces()
-            .filter(|face| !self.promoted_system_faces.contains_key(&face.id));
-        let mut faces = active_faces
-            .map(|face| (face, false))
-            .chain(system_faces.map(|face| (face, true)))
-            .filter(|(face, _)| face_has_family(face, family))
-            .map(|(face, from_system_db)| (rank(face), face.id, from_system_db))
-            .collect::<SmallVec<[_; 4]>>();
-        faces.sort_unstable();
+            .filter(|face| face_has_family(face, family))
+            .map(|face| (rank(face), face.id, false))
+            .collect();
+        if let Some(system_ids) = system_ids.as_deref() {
+            for &id in system_ids {
+                if !self.promoted_system_faces.contains_key(&id)
+                    && let Some(face) = self.system_db.face(id)
+                {
+                    faces.push((rank(face), id, true));
+                }
+            }
+        }
+        if faces.len() > 1 {
+            faces.sort_unstable();
+        }
+        let face_ids: SmallVec<[_; 4]> = faces
+            .into_iter()
+            .map(|(_, id, from_system_db)| (id, from_system_db))
+            .collect();
         let mut nearest = None;
-        for (_, id, from_system_db) in faces {
+        for (id, from_system_db) in face_ids {
             let mut covers = |require_weight_match| {
                 if from_system_db {
                     self.system_face_matches_weight_and_char(
@@ -3286,9 +3489,7 @@ impl CosmicTextSystemState {
                         require_weight_match,
                     )
                 } else {
-                    let db = self.font_system.db();
-                    db_face_matches_weight_and_char(
-                        db,
+                    self.active_face_matches_weight_and_char(
                         id,
                         weight,
                         key.character,
@@ -3440,15 +3641,20 @@ fn is_paragraph_separator(character: char) -> bool {
     )
 }
 
+#[cfg(test)]
+#[inline]
 fn contains_paragraph_separator(text: &str) -> bool {
-    if text
-        .bytes()
-        .any(|byte| matches!(byte, b'\n' | b'\r' | 0x1c | 0x1d | 0x1e))
-    {
-        return true;
+    let bytes = text.as_bytes();
+    let mut has_non_ascii_sep_lead = false;
+    for &byte in bytes {
+        match byte {
+            b'\n' | b'\r' | 0x1c..=0x1e => return true,
+            // U+0085 encodes as [0xC2, 0x85]; U+2029 encodes as [0xE2, 0x80, 0xA9].
+            0xc2 | 0xe2 => has_non_ascii_sep_lead = true,
+            _ => {}
+        }
     }
-
-    !text.is_ascii() && text.chars().any(is_paragraph_separator)
+    has_non_ascii_sep_lead && text.chars().any(is_paragraph_separator)
 }
 
 fn take_font_runs(
@@ -3884,6 +4090,12 @@ impl Charmap {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct ActiveFaceMeta {
+    weight_axis: Option<(f32, f32)>,
+    charmap: Option<Charmap>,
+}
+
 struct SystemFaceCoverage {
     weight_axis: Option<(f32, f32)>,
     encoding: CmapEncoding,
@@ -4089,46 +4301,6 @@ fn weight_in_axis(axis: Option<(f32, f32)>, weight: Weight) -> bool {
     axis.is_some_and(|(min, max)| w >= min && w <= max)
 }
 
-fn db_face_matches_weight(
-    db: &cosmic_text::fontdb::Database,
-    id: cosmic_text::fontdb::ID,
-    weight: Weight,
-) -> bool {
-    let Some(face) = db.face(id) else {
-        return false;
-    };
-    face.weight == weight
-        || db
-            .with_face_data(id, |data, face_index| {
-                weight_in_axis(font_weight_axis(data, face_index), weight)
-            })
-            .unwrap_or(false)
-}
-
-fn db_face_matches_weight_and_char(
-    db: &cosmic_text::fontdb::Database,
-    id: cosmic_text::fontdb::ID,
-    weight: Weight,
-    character: char,
-    require_weight_match: bool,
-) -> bool {
-    let Some(face) = db.face(id) else {
-        return false;
-    };
-    let weight_exact = face.weight == weight;
-    db.with_face_data(id, |data, face_index| {
-        if require_weight_match
-            && !weight_exact
-            && !weight_in_axis(font_weight_axis(data, face_index), weight)
-        {
-            return false;
-        }
-        Charmap::of(data, face_index)
-            .is_some_and(|charmap| charmap.map_data(data, character).is_some())
-    })
-    .unwrap_or(false)
-}
-
 fn charmap_of(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> Option<Charmap> {
     db.with_face_data(id, Charmap::of).flatten()
 }
@@ -4188,9 +4360,26 @@ fn font_face_info(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::I
 
 /// The scripts of the letters in `text`. Digits, punctuation and marks take those of their
 /// neighbors.
+#[inline]
+pub(super) fn char_script(ch: char) -> Script {
+    match ch {
+        'A'..='Z' | 'a'..='z' => Script::Latin,
+        ' '..='@' | '['..='`' | '{'..='~' => Script::Common,
+        '\u{0401}' | '\u{0410}'..='\u{044f}' | '\u{0451}' => Script::Cyrillic,
+        '\u{05d0}'..='\u{05ea}' => Script::Hebrew,
+        '\u{0621}'..='\u{063a}' | '\u{0641}'..='\u{064a}' => Script::Arabic,
+        '\u{0905}'..='\u{0939}' => Script::Devanagari,
+        '\u{3041}'..='\u{3096}' => Script::Hiragana,
+        '\u{30a1}'..='\u{30fa}' => Script::Katakana,
+        '\u{4e00}'..='\u{9fff}' => Script::Han,
+        '\u{ac00}'..='\u{d7a3}' => Script::Hangul,
+        _ => ch.script(),
+    }
+}
+
 fn letter_scripts(text: &str) -> impl Iterator<Item = Script> {
     text.chars()
-        .map(|ch| ch.script())
+        .map(char_script)
         .filter(|script| !matches!(script, Script::Common | Script::Inherited | Script::Unknown))
 }
 
@@ -8270,6 +8459,20 @@ mod tests {
             expected_bitmap
         );
         Ok(())
+    }
+
+    #[test]
+    fn char_script_fast_path_matches_unicode_script_across_all_bmp() {
+        use unicode_script::UnicodeScript as _;
+        for cp in 0u32..=0xffff {
+            if let Some(ch) = char::from_u32(cp) {
+                assert_eq!(
+                    char_script(ch),
+                    ch.script(),
+                    "mismatch for U+{cp:04X} ({ch:?})"
+                );
+            }
+        }
     }
 }
 

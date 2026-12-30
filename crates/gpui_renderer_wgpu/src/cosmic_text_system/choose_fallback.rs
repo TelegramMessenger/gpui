@@ -6,18 +6,19 @@
 
 use std::{ops::Range, sync::Arc};
 
-use super::{CosmicTextSystemState, charmap_covers};
+use super::{CosmicTextSystemState, char_script, charmap_covers};
 use cosmic_text::{Attrs, AttrsList, Family, Font, FontSystem, Weight, fallback::FontFallbackIter};
 use gpui::FontRun;
+use gpui_util::collections::FxHashMap;
 use itertools::Itertools as _;
 use smallvec::SmallVec;
 use swash::{Charmap, text::LineBreak};
-use unicode_script::{Script, UnicodeScript as _};
+use unicode_script::Script;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 /// Parts of a word of at least this many bytes get their fallback font before they are shaped.
 /// Shorter ones gain nothing from it.
-const LONG_PART: usize = 64;
+pub(super) const LONG_PART: usize = 64;
 
 impl CosmicTextSystemState {
     /// Gives the letters of long words that the font of the text lacks the font that cosmic-text
@@ -41,11 +42,12 @@ impl CosmicTextSystemState {
                 let missing = word.chars().find(|&ch| {
                     is_letter(ch) && !charmap_covers(&self.loaded_fonts, run.font_id, ch)
                 });
-                if let Some(letter) = missing
-                    && !scripts.contains(&letter.script())
-                {
-                    scripts.push(letter.script());
-                    self.fallback_font(run.font_id, letter, &[]);
+                if let Some(letter) = missing {
+                    let s = char_script(letter);
+                    if !scripts.contains(&s) {
+                        scripts.push(s);
+                        self.fallback_font(run.font_id, letter, &[]);
+                    }
                 }
             }
         }
@@ -127,26 +129,102 @@ fn fallback_for_word(
     let own_charmap = own_font.as_swash().charmap();
     let mut letters = Vec::new();
     let mut symbols = Vec::new();
-    for (start, grapheme) in word.grapheme_indices(true) {
-        let is_drawn = draws(&own_charmap, grapheme);
-        match letter_scripts(grapheme).next() {
-            Some(letter) if (letter == script) == is_drawn => return None,
-            Some(_) if !is_drawn => letters.push((start, grapheme)),
-            None if !is_drawn => symbols.push(grapheme),
-            _ => {}
+    // Memoize single-codepoint graphemes so long single-script words (e.g. 1,000 Hebrew/Thai
+    // letters built from ~30 distinct codepoints) avoid redundant charmap and script lookups.
+    let mut single_char_cache: FxHashMap<char, (Option<Script>, bool)> = FxHashMap::default();
+    let mut distinct_single: SmallVec<[char; 32]> = SmallVec::new();
+    let mut distinct_multi: Vec<&str> = Vec::new();
+
+    if word.chars().all(is_single_char_grapheme) {
+        for (start, ch) in word.char_indices() {
+            let (ch_script, is_drawn) = *single_char_cache.entry(ch).or_insert_with(|| {
+                let s = char_script(ch);
+                let letter_script =
+                    (!matches!(s, Script::Common | Script::Inherited | Script::Unknown))
+                        .then_some(s);
+                let drawn = is_invisible(ch) || own_charmap.map(ch) != 0;
+                if let Some(letter) = letter_script
+                    && letter == script
+                    && !drawn
+                {
+                    distinct_single.push(ch);
+                }
+                (letter_script, drawn)
+            });
+            let grapheme = &word[start..start + ch.len_utf8()];
+            match ch_script {
+                Some(letter) if (letter == script) == is_drawn => return None,
+                Some(_) if !is_drawn => letters.push((start, grapheme)),
+                None if !is_drawn => symbols.push(grapheme),
+                _ => {}
+            }
+        }
+    } else {
+        for (start, grapheme) in word.grapheme_indices(true) {
+            let mut chars = grapheme.chars();
+            let first = chars.next();
+            let is_single = first.is_some() && chars.next().is_none();
+            if let Some(ch) = first
+                && is_single
+            {
+                let (ch_script, is_drawn) = *single_char_cache.entry(ch).or_insert_with(|| {
+                    let s = char_script(ch);
+                    let letter_script =
+                        (!matches!(s, Script::Common | Script::Inherited | Script::Unknown))
+                            .then_some(s);
+                    let drawn = is_invisible(ch) || own_charmap.map(ch) != 0;
+                    if let Some(letter) = letter_script
+                        && letter == script
+                        && !drawn
+                    {
+                        distinct_single.push(ch);
+                    }
+                    (letter_script, drawn)
+                });
+                match ch_script {
+                    Some(letter) if (letter == script) == is_drawn => return None,
+                    Some(_) if !is_drawn => letters.push((start, grapheme)),
+                    None if !is_drawn => symbols.push(grapheme),
+                    _ => {}
+                }
+            } else {
+                let is_drawn = draws(&own_charmap, grapheme);
+                match letter_scripts(grapheme).next() {
+                    Some(letter) if (letter == script) == is_drawn => return None,
+                    Some(_) if !is_drawn => {
+                        letters.push((start, grapheme));
+                        distinct_multi.push(grapheme);
+                    }
+                    None if !is_drawn => symbols.push(grapheme),
+                    _ => {}
+                }
+            }
         }
     }
 
-    let distinct = letters.iter().map(|(_, letter)| *letter).unique();
-    let distinct = distinct.collect::<Vec<_>>();
+    let distinct_multi: Vec<&str> = if distinct_multi.len() > 1 {
+        distinct_multi.into_iter().unique().collect()
+    } else {
+        distinct_multi
+    };
     let font = fonts.find(|font| {
         let charmap = font.as_swash().charmap();
-        distinct.iter().any(|letter| draws(&charmap, letter))
+        distinct_single
+            .iter()
+            .any(|&ch| is_invisible(ch) || charmap.map(ch) != 0)
+            || distinct_multi.iter().any(|letter| draws(&charmap, letter))
     })?;
     let charmap = font.as_swash().charmap();
     // Apart from the letters, a symbol that this font has could get another one.
-    if !distinct.iter().all(|letter| draws(&charmap, letter))
-        || symbols.concat().chars().any(|ch| charmap.map(ch) != 0)
+    if !distinct_single
+        .iter()
+        .all(|&ch| is_invisible(ch) || charmap.map(ch) != 0)
+        || !distinct_multi.iter().all(|letter| draws(&charmap, letter))
+        || (!symbols.is_empty()
+            && symbols
+                .iter()
+                .flat_map(|s| s.chars())
+                .any(|ch| charmap.map(ch) != 0))
     {
         return None;
     }
@@ -171,14 +249,18 @@ fn fallback_for_word(
     let face = font_system.db().face(font.id())?;
     let family = Arc::<str>::from(face.families.first()?.0.as_str());
     let face_weight = face.weight;
-    let is_variable = font.as_swash().variations().next().is_some();
     let mut attrs = attrs.clone().family(Family::Name(&family));
-    if first_font(font_system, &attrs) != Some(font.id()) && !is_variable {
+    let matched = if first_font(font_system, &attrs) == Some(font.id()) {
+        true
+    } else if font.as_swash().variations().next().is_some() {
+        false
+    } else {
         // A font is only found by its name in a weight that it has.
         attrs = attrs.weight(face_weight);
-    }
+        first_font(font_system, &attrs) == Some(font.id())
+    };
     let weight = attrs.weight;
-    (first_font(font_system, &attrs) == Some(font.id())).then_some(WordFallback {
+    matched.then_some(WordFallback {
         parts,
         family,
         weight,
@@ -234,19 +316,36 @@ fn ends_word(ch: char) -> bool {
     }
 }
 
+/// Characters that never join into multi-codepoint grapheme clusters with each other
+/// (printable ASCII, Cyrillic letters, Hebrew base letters, Arabic base letters).
+#[inline]
+fn is_single_char_grapheme(ch: char) -> bool {
+    matches!(
+        ch,
+        ' '..='~'
+            | '\u{0401}'
+            | '\u{0410}'..='\u{044f}'
+            | '\u{0451}'
+            | '\u{05d0}'..='\u{05ea}'
+            | '\u{0621}'..='\u{063a}'
+            | '\u{0641}'..='\u{064a}'
+    )
+}
+
 /// Whether `ch` has a script of its own. Digits, punctuation and marks take those of their
 /// neighbors.
+#[inline]
 fn is_letter(ch: char) -> bool {
     !matches!(
-        ch.script(),
+        char_script(ch),
         Script::Common | Script::Inherited | Script::Unknown
     )
 }
 
 fn letter_scripts(text: &str) -> impl Iterator<Item = Script> {
     text.chars()
-        .filter(|&ch| is_letter(ch))
-        .map(|ch| ch.script())
+        .map(char_script)
+        .filter(|script| !matches!(script, Script::Common | Script::Inherited | Script::Unknown))
 }
 
 /// Whether a font draws all of `grapheme`. Shaping composes a letter with its marks where it can,

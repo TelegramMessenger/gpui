@@ -9,10 +9,11 @@ use std::{cmp::Reverse, ops::Range, slice};
 
 use super::{
     CosmicTextSystemState,
-    choose_fallback::{has_long_part, is_in_long_word},
+    choose_fallback::{LONG_PART, is_in_long_word},
     has_several_scripts, shaped_levels,
     simple_line::{
-        FontGlyphs, FontWords, FontsOfText, PreviousPart, SimpleWord, is_simple, punctuation_around,
+        FontGlyphs, FontWords, FontsOfText, PreviousPart, SimpleWord, is_simple,
+        punctuation_around_bytes,
     },
 };
 use cosmic_text::{AttrsList, ShapeSpan};
@@ -22,6 +23,26 @@ use unicode_bidi::{BidiInfo, Level};
 use unicode_linebreak::linebreaks;
 use unicode_properties::UnicodeEmoji as _;
 use unicode_segmentation::GraphemeCursor;
+
+/// Reusable scratch buffers for complex/bidi line shaping, cleared on [`SimpleWords::trim`].
+#[derive(Default)]
+pub(super) struct ComplexScratch {
+    glyphs: Vec<PlacedGlyph>,
+    word_ends: Vec<usize>,
+    span_levels: Vec<Level>,
+    span_ends: Vec<usize>,
+    line: Vec<PlacedGlyph>,
+}
+
+impl ComplexScratch {
+    pub(super) fn release(&mut self) {
+        self.glyphs = Vec::new();
+        self.word_ends = Vec::new();
+        self.span_levels = Vec::new();
+        self.span_ends = Vec::new();
+        self.line = Vec::new();
+    }
+}
 
 /// A glyph of a line, at first in its word and then in the line.
 #[derive(Clone)]
@@ -47,6 +68,104 @@ struct TextFonts<'a> {
     previous: Option<PreviousPart>,
     /// Whether `choose_fallback_fonts` looks at words of the line.
     has_long_words: bool,
+    /// Whether the line contains any [`is_symbol`] character.
+    has_symbol: bool,
+}
+
+struct ComplexClassification {
+    has_rtl: bool,
+    all_strong_rtl: bool,
+    has_long_words: bool,
+    has_nbsp: bool,
+    has_symbol: bool,
+}
+
+#[inline]
+fn is_strong_rtl_letter(ch: char) -> bool {
+    matches!(ch, '\u{5d0}'..='\u{5ea}' | '\u{621}'..='\u{63a}' | '\u{641}'..='\u{64a}')
+}
+
+fn classify_complex(text: &str) -> Option<ComplexClassification> {
+    let mut has_rtl = false;
+    let mut all_strong_rtl = !text.is_empty();
+    let mut has_nbsp = false;
+    let mut has_symbol = false;
+    let mut non_ascii_run = 0usize;
+    let mut has_long_words = false;
+
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            if !is_simple(ch) {
+                return None;
+            }
+            all_strong_rtl = false;
+            non_ascii_run = 0;
+            continue;
+        }
+        non_ascii_run += ch.len_utf8();
+        if non_ascii_run >= LONG_PART {
+            has_long_words = true;
+        }
+        if is_complex(ch) {
+            if is_right_to_left(ch) {
+                has_rtl = true;
+                if all_strong_rtl && !is_strong_rtl_letter(ch) {
+                    all_strong_rtl = false;
+                }
+            } else {
+                all_strong_rtl = false;
+            }
+        } else if is_simple(ch) {
+            all_strong_rtl = false;
+            if ch == '\u{a0}' {
+                has_nbsp = true;
+            }
+        } else if is_symbol(ch) {
+            all_strong_rtl = false;
+            has_symbol = true;
+        } else {
+            return None;
+        }
+    }
+
+    Some(ComplexClassification {
+        has_rtl,
+        all_strong_rtl,
+        has_long_words,
+        has_nbsp,
+        has_symbol,
+    })
+}
+
+#[inline]
+fn sort_cluster_marks(line: &mut [PlacedGlyph]) {
+    for cluster in line.chunk_by_mut(|a, b| a.glyph.index == b.glyph.index) {
+        match cluster.len() {
+            0 | 1 => {}
+            2 => {
+                if cluster[0].advance == 0.0 && cluster[1].advance != 0.0 {
+                    cluster.swap(0, 1);
+                }
+            }
+            _ => cluster.sort_by_key(|placed| placed.advance == 0.0),
+        }
+    }
+}
+
+fn placed_glyphs_to_runs(line: &[PlacedGlyph]) -> Vec<ShapedRun> {
+    let mut runs = Vec::with_capacity(1);
+    for run in line.chunk_by(|a, b| a.font_id == b.font_id) {
+        // `from_vec` doesn't tell whether glyphs of a run in mixed order share a cluster.
+        let mut glyphs = ShapedGlyphs::with_capacity(run.len());
+        for placed in run {
+            glyphs.push(placed.glyph.clone());
+        }
+        runs.push(ShapedRun {
+            font_id: run[0].font_id,
+            glyphs,
+        });
+    }
+    runs
 }
 
 impl CosmicTextSystemState {
@@ -57,28 +176,14 @@ impl CosmicTextSystemState {
         font_size: Pixels,
         font_runs: &[FontRun],
         fonts: &mut FxHashMap<FontId, FontWords>,
+        scratch: &mut ComplexScratch,
     ) -> Option<LineLayout> {
-        let is_known = |ch| is_simple(ch) || is_complex(ch) || is_symbol(ch);
-        if !text.chars().all(is_known) {
+        let info = classify_complex(text)?;
+        if info.has_long_words && info.has_nbsp {
             return None;
         }
         let (ascent, descent) = self.ascent_and_descent(text, font_size, font_runs);
         let size = f32::from(font_size);
-        let (levels, line_is_rtl) = if text.chars().any(is_right_to_left) {
-            let bidi = BidiInfo::new(text, None);
-            let paragraph = bidi.paragraphs.first()?;
-            (shaped_levels(&bidi), paragraph.level.is_rtl())
-        } else {
-            (vec![Level::ltr(); text.len()], false)
-        };
-        // The fallback font of a long word is chosen for all of it, though a line can break within
-        // it, its direction can change, and a no-break space at its end is shaped apart.
-        let has_long_words = has_long_part(text);
-        if has_long_words
-            && (text.contains('\u{a0}') || levels.iter().any(|&level| level != levels[0]))
-        {
-            return None;
-        }
         let of_words = FontsOfText::new(font_runs);
         let mut text_fonts = TextFonts {
             of_pairs: of_words.clone(),
@@ -86,52 +191,179 @@ impl CosmicTextSystemState {
             next_runs: font_runs.iter(),
             run_end: 0,
             previous: None,
-            has_long_words,
+            has_long_words: info.has_long_words,
+            has_symbol: info.has_symbol,
         };
+
+        scratch.glyphs.clear();
+        scratch.word_ends.clear();
+        scratch.span_levels.clear();
+        scratch.span_ends.clear();
+        scratch.line.clear();
+
+        // Pure LTR complex lines (e.g. Devanagari, Thai, combining marks) need no bidi levels
+        // vector or visual reordering pass.
+        if !info.has_rtl {
+            let mut width = 0.0;
+            let mut word_start = 0usize;
+            self.shape_words(
+                text,
+                0..text.len(),
+                Level::ltr(),
+                fonts,
+                &mut text_fonts,
+                |part| {
+                    part.glyphs.for_each_run(|font_id, part_glyphs| {
+                        scratch
+                            .glyphs
+                            .extend(part_glyphs.iter().map(|glyph| PlacedGlyph {
+                                font_id,
+                                advance: size * glyph.x_advance,
+                                glyph: glyph.at(0.0, part.start, size),
+                            }));
+                    });
+                    if part.ends_word {
+                        width += scratch.glyphs[word_start..]
+                            .iter()
+                            .map(|glyph| glyph.advance)
+                            .sum::<f32>();
+                        word_start = scratch.glyphs.len();
+                    }
+                },
+            )?;
+            let mut x = 0.0;
+            for placed in &mut scratch.glyphs {
+                placed.glyph.position.x += Pixels::from(x);
+                x += placed.advance;
+            }
+            sort_cluster_marks(&mut scratch.glyphs);
+            let runs = placed_glyphs_to_runs(&scratch.glyphs);
+            return Some(LineLayout {
+                font_size,
+                width: width.into(),
+                ascent: ascent.into(),
+                descent: descent.into(),
+                runs,
+                len: text.len(),
+            });
+        }
+
+        // Pure strong-RTL letter runs (e.g. a single Hebrew/Arabic word with no spaces, digits, or
+        // punctuation) resolve uniformly to `Level::rtl()` without invoking `BidiInfo`.
+        if info.all_strong_rtl {
+            let mut width = 0.0;
+            scratch.word_ends.push(0);
+            self.shape_words(
+                text,
+                0..text.len(),
+                Level::rtl(),
+                fonts,
+                &mut text_fonts,
+                |part| {
+                    part.glyphs.for_each_run(|font_id, part_glyphs| {
+                        scratch
+                            .glyphs
+                            .extend(part_glyphs.iter().map(|glyph| PlacedGlyph {
+                                font_id,
+                                advance: size * glyph.x_advance,
+                                glyph: glyph.at(0.0, part.start, size),
+                            }));
+                    });
+                    if part.ends_word {
+                        let word_start = *scratch.word_ends.last().unwrap();
+                        width += scratch.glyphs[word_start..]
+                            .iter()
+                            .rev()
+                            .map(|glyph| glyph.advance)
+                            .sum::<f32>();
+                        scratch.word_ends.push(scratch.glyphs.len());
+                    }
+                },
+            )?;
+            let word_count = scratch.word_ends.len() - 1;
+            let placed_slice = if word_count <= 1 {
+                &mut scratch.glyphs
+            } else {
+                scratch.line.reserve(scratch.glyphs.len());
+                for word in (0..word_count).rev() {
+                    let range = scratch.word_ends[word]..scratch.word_ends[word + 1];
+                    scratch.line.extend_from_slice(&scratch.glyphs[range]);
+                }
+                &mut scratch.line
+            };
+            let mut x = width;
+            for placed in placed_slice.iter_mut().rev() {
+                x -= placed.advance;
+                placed.glyph.position.x += Pixels::from(x);
+            }
+            sort_cluster_marks(placed_slice);
+            let runs = placed_glyphs_to_runs(placed_slice);
+            return Some(LineLayout {
+                font_size,
+                width: width.into(),
+                ascent: ascent.into(),
+                descent: descent.into(),
+                runs,
+                len: text.len(),
+            });
+        }
+
+        let bidi = BidiInfo::new(text, None);
+        let paragraph = bidi.paragraphs.first()?;
+        let levels = shaped_levels(&bidi);
+        let line_is_rtl = paragraph.level.is_rtl();
+        // The fallback font of a long word is chosen for all of it, though a line can break within
+        // it, its direction can change, and a no-break space at its end is shaped apart.
+        if info.has_long_words && levels.iter().any(|&level| level != levels[0]) {
+            return None;
+        }
+
         // The glyphs of each word from left to right, and the words in reading order.
-        let mut glyphs: Vec<PlacedGlyph> = Vec::with_capacity(text.len());
-        let mut word_ends = vec![0];
-        let mut span_levels = Vec::new();
-        let mut span_ends = vec![0];
+        scratch.word_ends.push(0);
+        scratch.span_ends.push(0);
         let mut width = 0.0;
         let mut end = 0;
-        for levels in levels.chunk_by(|a, b| a == b) {
-            let level = levels[0];
-            let span = end..end + levels.len();
+        for level_chunk in levels.chunk_by(|a, b| a == b) {
+            let level = level_chunk[0];
+            let span = end..end + level_chunk.len();
             end = span.end;
             let mut span_width = 0.0;
             self.shape_words(text, span, level, fonts, &mut text_fonts, |part| {
-                for (font_id, part_glyphs) in part.glyphs {
-                    glyphs.extend(part_glyphs.iter().map(|glyph| PlacedGlyph {
-                        font_id: *font_id,
-                        advance: size * glyph.x_advance,
-                        glyph: glyph.at(0.0, part.start, size),
-                    }));
-                }
+                part.glyphs.for_each_run(|font_id, part_glyphs| {
+                    scratch
+                        .glyphs
+                        .extend(part_glyphs.iter().map(|glyph| PlacedGlyph {
+                            font_id,
+                            advance: size * glyph.x_advance,
+                            glyph: glyph.at(0.0, part.start, size),
+                        }));
+                });
                 if part.ends_word {
                     // The order of an addition changes how it is rounded.
-                    let advances = glyphs[word_ends[word_ends.len() - 1]..].iter();
-                    let advances = advances.map(|glyph| glyph.advance);
+                    let word_start = scratch.word_ends[scratch.word_ends.len() - 1];
+                    let advances = scratch.glyphs[word_start..].iter().map(|g| g.advance);
                     span_width += if line_is_rtl {
                         advances.rev().sum::<f32>()
                     } else {
                         advances.sum()
                     };
-                    word_ends.push(glyphs.len());
+                    scratch.word_ends.push(scratch.glyphs.len());
                 }
             })?;
             width += span_width;
-            span_levels.push(level);
-            span_ends.push(word_ends.len() - 1);
+            scratch.span_levels.push(level);
+            scratch.span_ends.push(scratch.word_ends.len() - 1);
         }
 
-        let mut line = Vec::with_capacity(glyphs.len());
-        for span in BidiInfo::reorder_visual(&span_levels) {
-            let words = span_ends[span]..span_ends[span + 1];
+        scratch.line.reserve(scratch.glyphs.len());
+        for span in BidiInfo::reorder_visual(&scratch.span_levels) {
+            let words = scratch.span_ends[span]..scratch.span_ends[span + 1];
             let mut place = |word: usize| {
-                line.extend_from_slice(&glyphs[word_ends[word]..word_ends[word + 1]]);
+                scratch.line.extend_from_slice(
+                    &scratch.glyphs[scratch.word_ends[word]..scratch.word_ends[word + 1]],
+                );
             };
-            if span_levels[span].is_rtl() {
+            if scratch.span_levels[span].is_rtl() {
                 words.rev().for_each(place);
             } else {
                 words.for_each(&mut place);
@@ -140,37 +372,25 @@ impl CosmicTextSystemState {
         // A line that is read from right to left is placed from its right edge.
         let mut x = if line_is_rtl { width } else { 0.0 };
         if line_is_rtl {
-            for placed in line.iter_mut().rev() {
+            for placed in scratch.line.iter_mut().rev() {
                 x -= placed.advance;
                 placed.glyph.position.x += Pixels::from(x);
             }
         } else {
-            for placed in &mut line {
+            for placed in &mut scratch.line {
                 placed.glyph.position.x += Pixels::from(x);
                 x += placed.advance;
             }
         }
         // As `layout_line_no_separators` does, put the marks of a cluster behind its letter.
-        for cluster in line.chunk_by_mut(|a, b| a.glyph.index == b.glyph.index) {
-            cluster.sort_by_key(|placed| placed.advance == 0.0);
-        }
-        let runs = line.chunk_by(|a, b| a.font_id == b.font_id).map(|run| {
-            // `from_vec` doesn't tell whether glyphs of a run in mixed order share a cluster.
-            let mut glyphs = ShapedGlyphs::with_capacity(run.len());
-            for placed in run {
-                glyphs.push(placed.glyph.clone());
-            }
-            ShapedRun {
-                font_id: run[0].font_id,
-                glyphs,
-            }
-        });
+        sort_cluster_marks(&mut scratch.line);
+        let runs = placed_glyphs_to_runs(&scratch.line);
         Some(LineLayout {
             font_size,
             width: width.into(),
             ascent: ascent.into(),
             descent: descent.into(),
-            runs: runs.collect(),
+            runs,
             len: text.len(),
         })
     }
@@ -187,24 +407,26 @@ impl CosmicTextSystemState {
         mut place: impl FnMut(WordPart),
     ) -> Option<()> {
         let mut start = span.start;
+        let bytes = text.as_bytes();
         for (end, _) in linebreaks(&text[span.clone()]) {
             let end = span.start + end;
             if text_fonts.has_long_words && is_in_long_word(text, end) {
                 return None;
             }
             if end < span.end
-                && let Some(pair) = punctuation_around(text, end)
+                && let Some([a, b]) = punctuation_around_bytes(bytes, end)
             {
                 if !is_cluster_boundary(text, end + 1) {
                     // cosmic-text looks for joined punctuation in the font of the emoji.
                     return None;
                 }
                 let (font_id, _) = text_fonts.of_pairs.font_at(end)?;
-                let joined_pairs = &mut fonts.entry(font_id).or_default().joined_pairs;
-                let is_joined = joined_pairs
-                    .entry(pair)
-                    .or_insert_with(|| self.joins_punctuation(pair, font_id));
-                if (*is_joined)? {
+                let is_joined = fonts
+                    .entry(font_id)
+                    .or_default()
+                    .joined_pairs
+                    .get_or_insert_bytes(a, b, |pair| self.joins_punctuation(pair, font_id))?;
+                if is_joined {
                     continue;
                 }
             } else if !is_cluster_boundary(text, end) {
@@ -212,14 +434,28 @@ impl CosmicTextSystemState {
             }
             // Each space before a break is a word of its own.
             let spaces_start = start + text[start..end].trim_end().len();
-            let word = (start < spaces_start).then_some(start..spaces_start);
-            let spaces = text[spaces_start..end]
-                .char_indices()
-                .map(|(offset, space)| {
-                    spaces_start + offset..spaces_start + offset + space.len_utf8()
-                });
-            for word in word.into_iter().chain(spaces) {
-                self.shape_word(text, word, level, fonts, text_fonts, &mut place)?;
+            if start < spaces_start {
+                self.shape_word(
+                    text,
+                    start..spaces_start,
+                    level,
+                    fonts,
+                    text_fonts,
+                    &mut place,
+                )?;
+            }
+            if spaces_start < end {
+                for (offset, space) in text[spaces_start..end].char_indices() {
+                    let s = spaces_start + offset;
+                    self.shape_word(
+                        text,
+                        s..s + space.len_utf8(),
+                        level,
+                        fonts,
+                        text_fonts,
+                        &mut place,
+                    )?;
+                }
             }
             start = end;
         }
@@ -243,6 +479,7 @@ impl CosmicTextSystemState {
         if !is_in_one_run && (level.is_rtl() || has_several_scripts(&text[word.clone()])) {
             return None;
         }
+        let rtl_idx = usize::from(level.is_rtl());
         let mut part_start = word.start;
         while part_start < word.end {
             let (font_id, font_end) = text_fonts.of_words.font_at(part_start)?;
@@ -251,20 +488,39 @@ impl CosmicTextSystemState {
             if !is_in_one_run && !(part.chars().all(is_simple) && self.covers(part, font_id)) {
                 return None;
             }
-            let words = &mut fonts.entry(font_id).or_default().complex_words;
-            let words = &mut words[usize::from(level.is_rtl())];
-            let shaped = match words.get_mut(part) {
-                Some(shaped) => shaped,
-                None => words.entry(part.into()).or_insert(SimpleWord {
-                    glyphs: self.shape_complex_word(part, font_id, level),
-                    has_fallback: !self.covers(part, font_id),
-                    is_used: true,
-                }),
+            let font_words = fonts.entry(font_id).or_default();
+            let shaped = if part == " " {
+                match font_words.complex_space_word[rtl_idx].as_mut() {
+                    Some(shaped) => shaped,
+                    None => {
+                        let has_fallback = !self.covers(part, font_id);
+                        let glyphs = self.shape_complex_word(part, font_id, level);
+                        font_words.complex_space_word[rtl_idx].insert(SimpleWord {
+                            glyphs,
+                            has_fallback,
+                            is_used: true,
+                        })
+                    }
+                }
+            } else {
+                let words = &mut font_words.complex_words[rtl_idx];
+                match words.get_mut(part) {
+                    Some(shaped) => shaped,
+                    None => {
+                        let has_fallback = !self.covers(part, font_id);
+                        let glyphs = self.shape_complex_word(part, font_id, level);
+                        words.entry(part.into()).or_insert(SimpleWord {
+                            glyphs,
+                            has_fallback,
+                            is_used: true,
+                        })
+                    }
+                }
             };
             shaped.is_used = true;
             let has_fallback = shaped.has_fallback;
             let glyphs = shaped.glyphs.as_ref()?;
-            let (mut first, mut last) = (glyphs.first()?.0, glyphs.last()?.0);
+            let (mut first, mut last) = (glyphs.first_font()?, glyphs.last_font()?);
             if level.is_rtl() {
                 (first, last) = (last, first);
             }
@@ -274,7 +530,7 @@ impl CosmicTextSystemState {
             {
                 return None;
             }
-            text_fonts.previous = Some(if part.chars().any(is_symbol) {
+            text_fonts.previous = Some(if text_fonts.has_symbol && part.chars().any(is_symbol) {
                 PreviousPart::Emoji
             } else {
                 PreviousPart::Text(last)
@@ -350,7 +606,8 @@ fn is_symbol(ch: char) -> bool {
 
 /// Whether a character is a mark, or belongs to a script whose letters take marks or change with
 /// their neighbors. Characters that form a cluster with the next one are not among them.
-fn is_complex(ch: char) -> bool {
+#[inline]
+pub(super) fn is_complex(ch: char) -> bool {
     matches!(
         ch,
         '\u{300}'..='\u{36f}' // Combining marks

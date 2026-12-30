@@ -103,12 +103,25 @@ impl ColorBitmaps {
     /// `COLR` v0 outlines (which come first), and [`ColorBitmapOutcome::Refused`] if a color bitmap
     /// is malformed or would exceed bitmap size limits so callers do not hand the same bitmap to
     /// swash's unbounded resizer.
+    #[cfg(test)]
     pub(crate) fn render_into(
         &mut self,
         font_data: &[u8],
         face_index: u32,
         glyph_id: u16,
         pixels_per_em: f32,
+        image: &mut Image,
+    ) -> ColorBitmapOutcome {
+        self.render_into_with_colr_hint(font_data, face_index, glyph_id, pixels_per_em, true, image)
+    }
+
+    pub(crate) fn render_into_with_colr_hint(
+        &mut self,
+        font_data: &[u8],
+        face_index: u32,
+        glyph_id: u16,
+        pixels_per_em: f32,
+        has_colr: bool,
         image: &mut Image,
     ) -> ColorBitmapOutcome {
         image.clear();
@@ -119,12 +132,14 @@ impl ColorBitmaps {
         let Ok(font) = FontRef::from_index(font_data, face_index) else {
             return ColorBitmapOutcome::Fallback;
         };
-        let outlines = font.color_glyphs();
-        if outlines
-            .get_with_format(glyph_id, ColorGlyphFormat::ColrV0)
-            .is_some()
-        {
-            return ColorBitmapOutcome::Fallback;
+        if has_colr {
+            let outlines = font.color_glyphs();
+            if outlines
+                .get_with_format(glyph_id, ColorGlyphFormat::ColrV0)
+                .is_some()
+            {
+                return ColorBitmapOutcome::Fallback;
+            }
         }
         let Some(glyph) = nearest_bitmap(&font, glyph_id, pixels_per_em) else {
             return ColorBitmapOutcome::Fallback;
@@ -362,7 +377,7 @@ fn bottom(font: &FontRef<'_>, glyph: &BitmapGlyph<'_>) -> Option<f32> {
     }
 }
 
-/// A pixel with channels between 0 and 1, aligned for vector instructions.
+/// A pixel with channels between 0 and 1, aligned for 4-wide vector instructions.
 #[derive(Clone, Copy)]
 #[repr(align(16))]
 struct Pixel {
@@ -372,6 +387,12 @@ struct Pixel {
 }
 
 impl Pixel {
+    const ZERO: Self = Self {
+        channels: [0.0; 4],
+        factors: [0.0, 0.0, 0.0, 1.0],
+    };
+
+    #[inline(always)]
     fn new(bytes: &[u8; 4]) -> Self {
         let channels = bytes.map(|byte| f32::from(byte) * (1. / 255.));
         let alpha = channels[3];
@@ -382,7 +403,7 @@ impl Pixel {
     }
 }
 
-/// A weight for each channel, aligned like a [`Pixel`].
+/// A weight broadcast across all 4 channels, aligned like a [`Pixel`].
 #[derive(Clone, Copy)]
 #[repr(align(16))]
 struct Weight([f32; 4]);
@@ -461,29 +482,177 @@ impl Filter {
         pixel: impl Fn(&T) -> Pixel,
         target: &mut [[u8; 4]],
     ) {
+        let count = self.groups * GROUP;
+        let stride = self.length + count;
         let rows = source.chunks_exact(self.length);
         let columns = rows.len();
-        let count = self.groups * GROUP;
-        for (column, row) in rows.enumerate() {
-            line.clear();
-            line.extend(row.iter().map(&pixel));
-            // Transparent pixels add nothing to the sums, so a span with only such pixels stays
-            // transparent.
-            let is_visible = |pixel: &Pixel| pixel.channels[3] > 0.;
-            let Some(first) = line.iter().position(is_visible) else {
+        if columns == 0 || self.spans.is_empty() {
+            return;
+        }
+        // Keep 4 row scratch buffers with zero-filled sentinel tails so inner loops never re-zero.
+        let total = stride * 4;
+        if line.len() < total {
+            line.resize(total, Pixel::ZERO);
+        }
+        for k in 0..4 {
+            line[k * stride + self.length..(k + 1) * stride].fill(Pixel::ZERO);
+        }
+
+        let is_visible = |p: &Pixel| p.channels[3] > 0.0;
+        let mut col = 0;
+        while col + 4 <= columns {
+            let base = col * self.length;
+            let mut min_first = self.length;
+            let mut max_last = 0usize;
+            let mut any_visible = false;
+            let mut all_opaque = true;
+            for k in 0..4 {
+                let src_row = &source[base + k * self.length..base + (k + 1) * self.length];
+                let dst_row = &mut line[k * stride..k * stride + self.length];
+                for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                    *dst = pixel(src);
+                }
+                if let Some(first) = dst_row.iter().position(is_visible) {
+                    let last = dst_row.iter().rposition(is_visible).unwrap_or(first);
+                    any_visible = true;
+                    min_first = min_first.min(first);
+                    max_last = max_last.max(last);
+                    if all_opaque {
+                        all_opaque = first == 0
+                            && last + 1 == self.length
+                            && dst_row.iter().all(|p| p.channels[3] == 1.0);
+                    }
+                } else {
+                    all_opaque = false;
+                }
+            }
+            if !any_visible {
+                col += 4;
+                continue;
+            }
+            let first_span = self.spans.partition_point(|span| span.end <= min_first);
+            let end_span = self.spans.partition_point(|span| span.start <= max_last);
+            let r0 = &line[0..stride];
+            let r1 = &line[stride..stride * 2];
+            let r2 = &line[stride * 2..stride * 3];
+            let r3 = &line[stride * 3..stride * 4];
+            let weights = self.weights[first_span * self.groups..end_span * self.groups]
+                .chunks_exact(self.groups);
+            if all_opaque {
+                for ((span, weights), out_row) in self.spans[first_span..end_span]
+                    .iter()
+                    .zip(weights)
+                    .zip(target[first_span * columns..end_span * columns].chunks_exact_mut(columns))
+                {
+                    let s = span.start;
+                    let mut s0 = [0.0f32; 4];
+                    let mut s1 = [0.0f32; 4];
+                    let mut s2 = [0.0f32; 4];
+                    let mut s3 = [0.0f32; 4];
+                    let (p0, _) = r0[s..s + count].as_chunks::<GROUP>();
+                    let (p1, _) = r1[s..s + count].as_chunks::<GROUP>();
+                    let (p2, _) = r2[s..s + count].as_chunks::<GROUP>();
+                    let (p3, _) = r3[s..s + count].as_chunks::<GROUP>();
+                    for (((g0, g1), (g2, g3)), w_grp) in
+                        p0.iter().zip(p1).zip(p2.iter().zip(p3)).zip(weights)
+                    {
+                        for tap in 0..GROUP {
+                            let w = w_grp[tap].0;
+                            let c0 = g0[tap].channels;
+                            for c in 0..4 {
+                                s0[c] += c0[c] * w[c];
+                            }
+                            let c1 = g1[tap].channels;
+                            for c in 0..4 {
+                                s1[c] += c1[c] * w[c];
+                            }
+                            let c2 = g2[tap].channels;
+                            for c in 0..4 {
+                                s2[c] += c2[c] * w[c];
+                            }
+                            let c3 = g3[tap].channels;
+                            for c in 0..4 {
+                                s3[c] += c3[c] * w[c];
+                            }
+                        }
+                    }
+                    let out = &mut out_row[col..col + 4];
+                    write_pixel(&mut out[0], s0, span.normalizer);
+                    write_pixel(&mut out[1], s1, span.normalizer);
+                    write_pixel(&mut out[2], s2, span.normalizer);
+                    write_pixel(&mut out[3], s3, span.normalizer);
+                }
+            } else {
+                for ((span, weights), out_row) in self.spans[first_span..end_span]
+                    .iter()
+                    .zip(weights)
+                    .zip(target[first_span * columns..end_span * columns].chunks_exact_mut(columns))
+                {
+                    let s = span.start;
+                    let mut s0 = [0.0f32; 4];
+                    let mut s1 = [0.0f32; 4];
+                    let mut s2 = [0.0f32; 4];
+                    let mut s3 = [0.0f32; 4];
+                    let (p0, _) = r0[s..s + count].as_chunks::<GROUP>();
+                    let (p1, _) = r1[s..s + count].as_chunks::<GROUP>();
+                    let (p2, _) = r2[s..s + count].as_chunks::<GROUP>();
+                    let (p3, _) = r3[s..s + count].as_chunks::<GROUP>();
+                    for (((g0, g1), (g2, g3)), w_grp) in
+                        p0.iter().zip(p1).zip(p2.iter().zip(p3)).zip(weights)
+                    {
+                        for tap in 0..GROUP {
+                            let w = w_grp[tap].0;
+                            let (c0, f0) = (g0[tap].channels, g0[tap].factors);
+                            for c in 0..4 {
+                                s0[c] += c0[c] * w[c] * f0[c];
+                            }
+                            let (c1, f1) = (g1[tap].channels, g1[tap].factors);
+                            for c in 0..4 {
+                                s1[c] += c1[c] * w[c] * f1[c];
+                            }
+                            let (c2, f2) = (g2[tap].channels, g2[tap].factors);
+                            for c in 0..4 {
+                                s2[c] += c2[c] * w[c] * f2[c];
+                            }
+                            let (c3, f3) = (g3[tap].channels, g3[tap].factors);
+                            for c in 0..4 {
+                                s3[c] += c3[c] * w[c] * f3[c];
+                            }
+                        }
+                    }
+                    let out = &mut out_row[col..col + 4];
+                    write_pixel(&mut out[0], s0, span.normalizer);
+                    write_pixel(&mut out[1], s1, span.normalizer);
+                    write_pixel(&mut out[2], s2, span.normalizer);
+                    write_pixel(&mut out[3], s3, span.normalizer);
+                }
+            }
+            col += 4;
+        }
+
+        while col < columns {
+            let src_row = &source[col * self.length..(col + 1) * self.length];
+            let dst_row = &mut line[..self.length];
+            for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                *dst = pixel(src);
+            }
+            let Some(first) = dst_row.iter().position(is_visible) else {
+                col += 1;
                 continue;
             };
-            let last = line.iter().rposition(is_visible).unwrap_or(first);
+            let last = dst_row.iter().rposition(is_visible).unwrap_or(first);
             let first_span = self.spans.partition_point(|span| span.end <= first);
             let end_span = self.spans.partition_point(|span| span.start <= last);
-            // The weights for the pixels behind the end are zero.
-            line.resize(self.length + count, Pixel::new(&[0; 4]));
-            let weights = self.weights[first_span * self.groups..].chunks_exact(self.groups);
-            let target = target[first_span * columns..].chunks_exact_mut(columns);
-            let spans = self.spans[first_span..end_span].iter();
-            for ((span, weights), target) in spans.zip(weights).zip(target) {
-                let mut sums = [0.; 4];
-                let (pixels, _) = line[span.start..span.start + count].as_chunks::<GROUP>();
+            let row = &line[..stride];
+            let weights = self.weights[first_span * self.groups..end_span * self.groups]
+                .chunks_exact(self.groups);
+            for ((span, weights), out_row) in self.spans[first_span..end_span]
+                .iter()
+                .zip(weights)
+                .zip(target[first_span * columns..end_span * columns].chunks_exact_mut(columns))
+            {
+                let mut sums = [0.0f32; 4];
+                let (pixels, _) = row[span.start..span.start + count].as_chunks::<GROUP>();
                 for (pixels, weights) in pixels.iter().zip(weights) {
                     for (&Pixel { channels, factors }, &Weight(weight)) in
                         pixels.iter().zip(weights)
@@ -493,14 +662,20 @@ impl Filter {
                         }
                     }
                 }
-                if sums[3] > 0. {
-                    let inverse_alpha = 1. / sums[3];
-                    let factors = [inverse_alpha, inverse_alpha, inverse_alpha, span.normalizer];
-                    for (channel, byte) in target[column].iter_mut().enumerate() {
-                        *byte = to_byte(sums[channel] * factors[channel] * 255.);
-                    }
-                }
+                write_pixel(&mut out_row[col], sums, span.normalizer);
             }
+            col += 1;
+        }
+    }
+}
+
+#[inline(always)]
+fn write_pixel(out: &mut [u8; 4], sums: [f32; 4], normalizer: f32) {
+    if sums[3] > 0.0 {
+        let inverse_alpha = 1.0 / sums[3];
+        let factors = [inverse_alpha, inverse_alpha, inverse_alpha, normalizer];
+        for channel in 0..4 {
+            out[channel] = to_byte(sums[channel] * factors[channel] * 255.0);
         }
     }
 }
@@ -846,5 +1021,106 @@ mod tests {
         assert!(checked_placement_origin(i32::MAX as f32, 0., 1, 1).is_none());
         assert!(checked_placement_origin(f32::NAN, 0., 1, 1).is_none());
         assert!(checked_placement_origin(i32::MAX as f32 - 200., 0., 1024, 1).is_none());
+    }
+
+    #[test]
+    fn filter_scale_matches_scalar_reference_across_dimensions_and_alpha() {
+        fn scale_reference(filter: &Filter, source: &[[u8; 4]], target: &mut [[u8; 4]]) {
+            let rows = source.chunks_exact(filter.length);
+            let columns = rows.len();
+            let count = filter.groups * GROUP;
+            target.fill([0; 4]);
+            let mut line = Vec::new();
+            for (column, row) in rows.enumerate() {
+                line.clear();
+                line.extend(row.iter().map(Pixel::new));
+                let is_visible = |p: &Pixel| p.channels[3] > 0.0;
+                let Some(first) = line.iter().position(is_visible) else {
+                    continue;
+                };
+                let last = line.iter().rposition(is_visible).unwrap_or(first);
+                let first_span = filter.spans.partition_point(|span| span.end <= first);
+                let end_span = filter.spans.partition_point(|span| span.start <= last);
+                line.resize(filter.length + count, Pixel::new(&[0; 4]));
+                let weights =
+                    filter.weights[first_span * filter.groups..].chunks_exact(filter.groups);
+                let out_rows = target[first_span * columns..].chunks_exact_mut(columns);
+                for ((span, weights), out_row) in filter.spans[first_span..end_span]
+                    .iter()
+                    .zip(weights)
+                    .zip(out_rows)
+                {
+                    let mut sums = [0.0f32; 4];
+                    let (pixels, _) = line[span.start..span.start + count].as_chunks::<GROUP>();
+                    for (pixels, weights) in pixels.iter().zip(weights) {
+                        for (&Pixel { channels, factors }, &Weight(weight)) in
+                            pixels.iter().zip(weights)
+                        {
+                            for c in 0..4 {
+                                sums[c] += channels[c] * weight[c] * factors[c];
+                            }
+                        }
+                    }
+                    if sums[3] > 0.0 {
+                        let inverse_alpha = 1.0 / sums[3];
+                        let factors =
+                            [inverse_alpha, inverse_alpha, inverse_alpha, span.normalizer];
+                        for (c, byte) in out_row[column].iter_mut().enumerate() {
+                            *byte = to_byte(sums[c] * factors[c] * 255.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut filter = Filter::default();
+        let mut scratch = Vec::new();
+        // Cover groups == 1 (upscaling), groups > 1 (downscaling), and non-multiple-of-4 columns.
+        for &(length, new_length) in &[(4, 9), (16, 40), (33, 7), (136, 15), (128, 160)] {
+            filter.fit(length, new_length);
+            for &columns in &[1usize, 2, 3, 4, 5, 7, 9, 13] {
+                for pattern in 0..4u8 {
+                    let mut source = vec![[0u8; 4]; length * columns];
+                    for col in 0..columns {
+                        for x in 0..length {
+                            let seed = (col * 37 + x * 17 + usize::from(pattern) * 53) as u8;
+                            source[col * length + x] = match pattern {
+                                // Fully opaque rows.
+                                0 => [seed, seed.wrapping_mul(3), seed.wrapping_add(91), 255],
+                                // All-transparent rows with non-zero RGB payload.
+                                1 => [seed, 200, 100, 0],
+                                // Mixed opaque, semi-transparent, and transparent edge margins.
+                                2 => {
+                                    let alpha = if x < length / 4 || x >= length - length / 4 {
+                                        0
+                                    } else if (col + x) % 3 == 0 {
+                                        255
+                                    } else {
+                                        (seed % 253) + 1
+                                    };
+                                    [seed, seed.wrapping_add(40), seed.wrapping_mul(5), alpha]
+                                }
+                                // Alternating fully-opaque and fully-transparent rows in the same 4-row group.
+                                _ => {
+                                    if col % 2 == 0 {
+                                        [seed, 128, 255 - seed, 255]
+                                    } else {
+                                        [255, 255, 255, 0]
+                                    }
+                                }
+                            };
+                        }
+                    }
+                    let mut actual = vec![[0u8; 4]; new_length * columns];
+                    let mut expected = vec![[0u8; 4]; new_length * columns];
+                    filter.scale(&mut scratch, &source, Pixel::new, &mut actual);
+                    scale_reference(&filter, &source, &mut expected);
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for length={length} new_length={new_length} columns={columns} pattern={pattern}"
+                    );
+                }
+            }
+        }
     }
 }
