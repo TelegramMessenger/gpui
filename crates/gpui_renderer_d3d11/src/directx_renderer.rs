@@ -1252,7 +1252,10 @@ impl D3D11Renderer {
         // The frame shows the tiles as they are now. Without a GPU, `render` already took these.
         self.atlas.take_changes();
         self.is_opaque = background_appearance == WindowBackgroundAppearance::Opaque;
-        if self.present()? && !self.effects.incomplete() && painted.record(scene) {
+        if self.present()?
+            && !self.effects.incomplete()
+            && painted.record_with_damage(scene, &self.damage)
+        {
             self.presented = Some((background_appearance, painted));
         }
         Ok(())

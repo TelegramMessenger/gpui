@@ -30,6 +30,20 @@ impl PaintedFrame {
     /// Returns `false` and invalidates the previous record if the scene has outside content
     /// that can change independently, such as custom passes, surfaces or native views.
     pub fn record(&mut self, scene: &Scene) -> bool {
+        self.record_inner(scene, None)
+    }
+
+    /// Like [`Self::record`], reusing effect content keys that `damage` already computed for
+    /// this finished `scene`.
+    pub fn record_with_damage(&mut self, scene: &Scene, damage: &super::FrameDamage) -> bool {
+        self.record_inner(scene, damage.recorded_effects(scene))
+    }
+
+    fn record_inner(
+        &mut self,
+        scene: &Scene,
+        precomputed_effects: Option<&[(DrawOrder, u64)]>,
+    ) -> bool {
         if has_outside_content(scene) {
             self.recorded = false;
             return false;
@@ -42,10 +56,14 @@ impl PaintedFrame {
         record_slice(&mut self.subpixel_sprites, &scene.subpixel_sprites);
         record_slice(&mut self.polychrome_sprites, &scene.polychrome_sprites);
         self.effects.clear();
-        let kept = self.kept_images.get_mut();
-        kept.populate(scene);
-        self.effects.extend(effects(scene, kept));
-        kept.clear_and_trim();
+        if let Some(precomputed) = precomputed_effects {
+            self.effects.extend_from_slice(precomputed);
+        } else {
+            let kept = self.kept_images.get_mut();
+            kept.populate(scene);
+            self.effects.extend(effects(scene, kept));
+            kept.clear_and_trim();
+        }
         self.effect_images.keep(scene);
         record_slice(&mut self.groups, &scene.composite.groups);
         self.root_opacity = scene.composite.root_opacity;
@@ -693,5 +711,106 @@ mod tests {
                 "{name} fresh pointer must not match"
             );
         }
+    }
+
+    #[test]
+    fn record_with_damage_matches_record_and_falls_back_on_mismatch() {
+        use crate::{EffectContents, EffectFormat, EffectShader, EffectTexture, ScaledPixels};
+        let img_a = Rc::new(EffectImage {
+            texture: EffectTexture {
+                size: [32, 32],
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            },
+            contents: EffectContents::Kept,
+        });
+        let img_b = Rc::new(EffectImage {
+            texture: EffectTexture {
+                size: [32, 32],
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            },
+            contents: EffectContents::Kept,
+        });
+        let build = |img: &Rc<EffectImage>, x: f32| {
+            let area = Bounds {
+                origin: point(ScaledPixels(x), ScaledPixels(0.)),
+                size: size(ScaledPixels(32.), ScaledPixels(32.)),
+            };
+            let shader = EffectShader {
+                label: "record_with_damage",
+                source: "",
+                half_source: None,
+            };
+            let mut s = Scene::default();
+            s.insert_primitive(PaintCustom::backdrop_effect(
+                Rc::new(BackdropEffect {
+                    bounds: area,
+                    textures: Vec::new(),
+                    steps: vec![EffectStep::Draw {
+                        shader,
+                        vertex: "v",
+                        fragment: "keep",
+                        bindings: vec![EffectBinding::Frame, EffectBinding::Image(img.clone())],
+                        target: EffectTarget::Kept,
+                        blend: EffectBlend::Replace,
+                        vertices: 0..3,
+                        area: None,
+                    }],
+                }),
+                ContentMask { bounds: area },
+            ));
+            s.insert_primitive(PaintCustom::backdrop_effect(
+                Rc::new(BackdropEffect {
+                    bounds: area,
+                    textures: Vec::new(),
+                    steps: vec![EffectStep::Draw {
+                        shader,
+                        vertex: "v",
+                        fragment: "over",
+                        bindings: vec![EffectBinding::Image(img.clone())],
+                        target: EffectTarget::Frame,
+                        blend: EffectBlend::SourceOver,
+                        vertices: 0..3,
+                        area: Some(area),
+                    }],
+                }),
+                ContentMask { bounds: area },
+            ));
+            s.finish();
+            s
+        };
+
+        let first = build(&img_a, 0.);
+        let equivalent = build(&img_b, 0.);
+        let moved = build(&img_b, 16.);
+
+        let mut damage = super::super::FrameDamage::default();
+        damage.advance(
+            &first,
+            &crate::AtlasChanges::default(),
+            super::super::FrameTarget {
+                width: 128,
+                height: 128,
+                clear_color: [0.; 4],
+            },
+            2,
+        );
+
+        let mut via_damage = PaintedFrame::default();
+        assert!(via_damage.record_with_damage(&first, &damage));
+        assert!(via_damage.matches(&first));
+        assert!(via_damage.matches(&equivalent));
+        assert!(!via_damage.matches(&moved));
+
+        // Recording a different scene whose finish_id does not match `damage` falls back cleanly.
+        assert!(via_damage.record_with_damage(&moved, &damage));
+        assert!(via_damage.matches(&moved));
+        assert!(!via_damage.matches(&first));
+
+        // After `damage.reset()`, `record_with_damage` falls back cleanly as well.
+        damage.reset();
+        assert!(via_damage.record_with_damage(&first, &damage));
+        assert!(via_damage.matches(&equivalent));
     }
 }

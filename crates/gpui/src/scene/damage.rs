@@ -600,6 +600,8 @@ pub struct FrameDamage {
     painted_retention: BufferRetention,
     scratch: DamageScratch,
     effect_images: EffectImages,
+    last_scene_id: u64,
+    last_effects: Vec<(super::DrawOrder, u64)>,
     /// What changed in each of the latest frames, one per buffer of the swap chain.
     /// The buffer about to be drawn into was last drawn that many frames ago.
     recent: VecDeque<Damage>,
@@ -635,6 +637,13 @@ struct FilterNode<'a> {
 }
 
 impl FrameDamage {
+    pub(super) fn recorded_effects(&self, scene: &Scene) -> Option<&[(super::DrawOrder, u64)]> {
+        (scene.finish_id != 0
+            && self.last_scene_id == scene.finish_id
+            && self.last_effects.len() == scene.customs.len())
+        .then_some(self.last_effects.as_slice())
+    }
+
     #[doc(hidden)]
     pub fn advance_with_effects<K: crate::EffectPoolKey, T: Clone>(
         &mut self,
@@ -771,6 +780,8 @@ impl FrameDamage {
         self.painted_retention.reset();
         self.scratch = DamageScratch::default();
         self.effect_images = EffectImages::default();
+        self.last_scene_id = 0;
+        self.last_effects.clear();
     }
 
     /// Records `scene` as the next frame and returns the regions to redraw in a buffer
@@ -813,6 +824,8 @@ impl FrameDamage {
             self.painted = Vec::new();
             self.painted_retention.reset();
             self.scratch = DamageScratch::default();
+            self.last_scene_id = 0;
+            self.last_effects.clear();
         } else {
             self.batches.clear();
             self.batches.extend(scene.batches());
@@ -822,7 +835,9 @@ impl FrameDamage {
                 &self.batches,
                 &self.scratch.kept_images,
                 &mut self.scratch.next_painted,
+                &mut self.last_effects,
             );
+            self.last_scene_id = scene.finish_id;
         }
         let measure = regions_in_order(scene, &self.batches);
         if buffer_count == 0
@@ -891,9 +906,12 @@ fn painted_in_order(
     batches: &[PrimitiveBatch],
     kept: &CanonicalKeptImages,
     painted: &mut Vec<Painted>,
+    recorded_effects: &mut Vec<(super::DrawOrder, u64)>,
 ) {
     painted.clear();
     painted.reserve(scene.len());
+    recorded_effects.clear();
+    recorded_effects.reserve(scene.customs.len());
     let unmeasured = |key| Painted {
         key,
         region: DamageRegion::default(),
@@ -902,15 +920,7 @@ fn painted_in_order(
         match batch {
             PrimitiveBatch::Shadows(range) => {
                 let shadows = scene.shadows[range.clone()].iter();
-                painted.extend(shadows.map(|shadow| {
-                    unmeasured(key(
-                        0,
-                        &Shadow {
-                            order: 0,
-                            ..*shadow
-                        },
-                    ))
-                }));
+                painted.extend(shadows.map(|shadow| unmeasured(shadow_key(shadow))));
             }
             PrimitiveBatch::Quads(range) => {
                 let quads = scene.quads[range.clone()].iter();
@@ -925,15 +935,7 @@ fn painted_in_order(
             }
             PrimitiveBatch::Underlines(range) => {
                 let underlines = scene.underlines[range.clone()].iter();
-                painted.extend(underlines.map(|underline| {
-                    unmeasured(key(
-                        3,
-                        &Underline {
-                            order: 0,
-                            ..*underline
-                        },
-                    ))
-                }));
+                painted.extend(underlines.map(|underline| unmeasured(underline_key(underline))));
             }
             PrimitiveBatch::MonochromeSprites { range, .. } => {
                 let sprites = scene.monochrome_sprites[range.clone()].iter();
@@ -945,23 +947,16 @@ fn painted_in_order(
             }
             PrimitiveBatch::PolychromeSprites { range, .. } => {
                 let sprites = scene.polychrome_sprites[range.clone()].iter();
-                painted.extend(sprites.map(|sprite| {
-                    unmeasured(key(
-                        6,
-                        &PolychromeSprite {
-                            order: 0,
-                            ..*sprite
-                        },
-                    ))
-                }));
+                painted.extend(sprites.map(|sprite| unmeasured(polychrome_sprite_key(sprite))));
             }
             PrimitiveBatch::Customs(range) => {
-                let effects = scene.customs[range.clone()]
-                    .iter()
-                    .filter_map(PaintCustom::effect);
-                painted.extend(
-                    effects.map(|placed| unmeasured(key(7, &placed.content_key_with(kept)))),
-                );
+                for custom in &scene.customs[range.clone()] {
+                    if let Some(placed) = custom.effect() {
+                        let content_key = placed.content_key_with(kept);
+                        recorded_effects.push((custom.order, content_key));
+                        painted.push(unmeasured(key(7, &content_key)));
+                    }
+                }
             }
             // Their content can change while the scene stays the same.
             PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => {}
@@ -1060,6 +1055,85 @@ fn key(seed: u64, primitive: &impl Hash) -> u64 {
     seed.hash(&mut hasher);
     primitive.hash(&mut hasher);
     hasher.finish()
+}
+
+fn shadow_key(shadow: &Shadow) -> u64 {
+    let Shadow {
+        order: _,
+        blur_radius,
+        bounds,
+        corner_radii,
+        content_mask,
+        color,
+        shape_bounds,
+        shape_corner_radii,
+        inset,
+        corner_curve,
+        pad,
+    } = shadow;
+    PrimitiveKey::new(0)
+        .fields([
+            blur_radius.0.to_bits(),
+            u32::from(inset.as_bool()),
+            *corner_curve as u32,
+            u32::from(*pad),
+        ])
+        .bounds(bounds)
+        .corners(corner_radii)
+        .bounds(&content_mask.bounds)
+        .color(color)
+        .bounds(shape_bounds)
+        .corners(shape_corner_radii)
+        .finish()
+}
+
+fn underline_key(underline: &Underline) -> u64 {
+    let Underline {
+        order: _,
+        wave_thickness,
+        bounds,
+        content_mask,
+        color,
+        thickness,
+        wavy,
+    } = underline;
+    PrimitiveKey::new(3)
+        .fields([
+            wave_thickness.0.to_bits(),
+            thickness.0.to_bits(),
+            u32::from(wavy.as_bool()),
+            0,
+        ])
+        .bounds(bounds)
+        .bounds(&content_mask.bounds)
+        .color(color)
+        .finish()
+}
+
+fn polychrome_sprite_key(sprite: &PolychromeSprite) -> u64 {
+    let PolychromeSprite {
+        order: _,
+        corner_curve,
+        pad,
+        tile,
+        grayscale,
+        opacity,
+        bounds,
+        content_mask,
+        corner_radii,
+    } = sprite;
+    PrimitiveKey::new(6)
+        .fields([
+            *corner_curve as u32,
+            u32::from(*pad),
+            u32::from(grayscale.as_bool()),
+            gpui_util::canonical_float_bits(*opacity),
+        ])
+        .tile(tile)
+        .bounds(bounds)
+        .bounds(&content_mask.bounds)
+        .corners(corner_radii)
+        .finish()
 }
 
 fn quad_key(quad: &Quad) -> u64 {
@@ -3523,5 +3597,122 @@ mod tests {
         }
         too_many_filters.finish();
         assert!(!too_many_filters.has_cacheable_filters());
+    }
+
+    #[test]
+    fn primitive_keys_detect_polychrome_shadow_and_underline_field_changes() {
+        let bounds = |x: f32, y: f32, w: f32, h: f32| {
+            Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                crate::size(ScaledPixels(w), ScaledPixels(h)),
+            )
+        };
+        let base_tile = AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 1,
+                kind: crate::AtlasTextureKind::Polychrome,
+            },
+            tile_id: TileId(7),
+            padding: 0,
+            bounds: Bounds {
+                origin: point(DevicePixels(4), DevicePixels(8)),
+                size: crate::size(DevicePixels(32), DevicePixels(32)),
+            },
+        };
+        let mask = ContentMask {
+            bounds: bounds(0., 0., 100., 100.),
+        };
+        let poly = PolychromeSprite {
+            order: 1,
+            corner_curve: crate::CornerCurve::Circular,
+            pad: 0,
+            tile: base_tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds: bounds(10., 10., 32., 32.),
+            content_mask: mask,
+            corner_radii: Corners::all(ScaledPixels(4.)),
+        };
+        assert_eq!(
+            polychrome_sprite_key(&poly),
+            polychrome_sprite_key(&PolychromeSprite { order: 99, ..poly })
+        );
+        assert_ne!(
+            polychrome_sprite_key(&poly),
+            polychrome_sprite_key(&PolychromeSprite {
+                opacity: 0.5,
+                ..poly
+            })
+        );
+        assert_ne!(
+            polychrome_sprite_key(&poly),
+            polychrome_sprite_key(&PolychromeSprite {
+                grayscale: true.into(),
+                ..poly
+            })
+        );
+        assert_ne!(
+            polychrome_sprite_key(&poly),
+            polychrome_sprite_key(&PolychromeSprite { pad: 1, ..poly })
+        );
+
+        let shadow = Shadow {
+            order: 1,
+            blur_radius: ScaledPixels(8.),
+            bounds: bounds(0., 0., 50., 50.),
+            corner_radii: Corners::all(ScaledPixels(4.)),
+            content_mask: mask,
+            color: crate::black(),
+            shape_bounds: bounds(4., 4., 42., 42.),
+            shape_corner_radii: Corners::all(ScaledPixels(4.)),
+            inset: false.into(),
+            corner_curve: crate::CornerCurve::Circular,
+            pad: 0,
+        };
+        assert_eq!(
+            shadow_key(&shadow),
+            shadow_key(&Shadow {
+                order: 42,
+                ..shadow
+            })
+        );
+        assert_ne!(
+            shadow_key(&shadow),
+            shadow_key(&Shadow {
+                blur_radius: ScaledPixels(12.),
+                ..shadow
+            })
+        );
+        assert_ne!(
+            shadow_key(&shadow),
+            shadow_key(&Shadow {
+                inset: true.into(),
+                ..shadow
+            })
+        );
+
+        let underline = Underline {
+            order: 1,
+            wave_thickness: ScaledPixels(2.),
+            bounds: bounds(10., 20., 40., 2.),
+            content_mask: mask,
+            color: crate::red(),
+            thickness: ScaledPixels(2.),
+            wavy: false.into(),
+        };
+        assert_eq!(
+            underline_key(&underline),
+            underline_key(&Underline {
+                order: 7,
+                ..underline
+            })
+        );
+        assert_ne!(
+            underline_key(&underline),
+            underline_key(&Underline {
+                wavy: true.into(),
+                ..underline
+            })
+        );
     }
 }

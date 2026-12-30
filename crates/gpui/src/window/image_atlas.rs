@@ -114,6 +114,8 @@ enum ImageAllocation {
 struct ResidentImageTile {
     /// Where the tile is stored in the sprite atlas.
     params: RenderImageParams,
+    tile: AtlasTile,
+    atlas_generation: u64,
     allocation: ImageAllocation,
     bytes: usize,
     last_used_frame: u64,
@@ -321,6 +323,17 @@ impl WindowImageAtlasCache {
         }
     }
 
+    #[inline]
+    fn cached_frame_tile(&mut self, key: ImageTileKey, atlas_generation: u64) -> Option<AtlasTile> {
+        let resident = self.resident_tiles.get_mut(&key)?;
+        if resident.atlas_generation != atlas_generation {
+            return None;
+        }
+        resident.last_used_frame = self.frame_counter;
+        resident.pinned_for_reap = false;
+        Some(resident.tile)
+    }
+
     fn record_tile(
         &mut self,
         data: &Arc<RenderImage>,
@@ -329,6 +342,7 @@ impl WindowImageAtlasCache {
         sprite_atlas: &dyn PlatformAtlas,
         tile: AtlasTile,
     ) {
+        let atlas_generation = sprite_atlas.images_generation().unwrap_or(0);
         let size = tile.bounds.size;
         let (allocation, bytes) = match sprite_atlas.independent_image_bytes(tile.tile_id) {
             Some(bytes) => (ImageAllocation::Tile(tile.tile_id), bytes),
@@ -350,6 +364,8 @@ impl WindowImageAtlasCache {
             && resident.bytes == bytes
             && resident.params == params
         {
+            resident.tile = tile;
+            resident.atlas_generation = atlas_generation;
             resident.last_used_frame = self.frame_counter;
             resident.pinned_for_reap = false;
             return;
@@ -362,6 +378,8 @@ impl WindowImageAtlasCache {
         }
         let resident = ResidentImageTile {
             params,
+            tile,
+            atlas_generation,
             allocation,
             bytes,
             last_used_frame: self.frame_counter,
@@ -380,7 +398,13 @@ impl WindowImageAtlasCache {
         sprite_atlas: &dyn PlatformAtlas,
     ) -> Option<(ImageTileKey, RenderImageParams, AtlasTile)> {
         let key = ImageTileKey::Svg(key);
-        let params = self.resident_tiles.get(&key)?.params;
+        let resident = self.resident_tiles.get(&key)?;
+        if let Some(generation) = sprite_atlas.images_generation()
+            && resident.atlas_generation == generation
+        {
+            return Some((key, resident.params, resident.tile));
+        }
+        let params = resident.params;
         let tile = sprite_atlas
             .get_or_insert_with(AtlasKey::from(params), &mut || Ok(None))
             .log_err()
@@ -801,6 +825,19 @@ impl Window {
         frame_index: usize,
         svg_size: Option<Size<DevicePixels>>,
     ) -> Result<Option<AtlasTile>> {
+        let atlas_generation = self.sprite_atlas.images_generation();
+        if svg_size.is_none()
+            && let Some(generation) = atlas_generation
+        {
+            let key = ImageTileKey::Frame(RenderImageParams {
+                image_id: image.id,
+                frame_index,
+            });
+            if let Some(tile) = self.image_atlas_cache.cached_frame_tile(key, generation) {
+                self.rendered_frame.records.push_painted_image(key);
+                return Ok(Some(tile));
+            }
+        }
         let raster = svg_size.and_then(|size| self.svg_raster(image, size));
         let (key, params, tile) = match raster {
             Some(raster) => raster,
@@ -5632,5 +5669,45 @@ mod tests {
         });
 
         test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn resident_image_cache_skips_atlas_lookup_until_eviction_or_clear(cx: &mut TestAppContext) {
+        let image = make_test_render_image(1, 16, 16);
+        let params = crate::RenderImageParams {
+            image_id: image.id,
+            frame_index: 0,
+        };
+        let key = super::ImageTileKey::Frame(params);
+        let window = cx.add_window(|_, _| crate::Empty);
+
+        window
+            .update(cx, |_, window, _| {
+                let atlas = window.sprite_atlas.clone();
+                let tile = atlas
+                    .get_or_insert_with(params.into(), &mut || {
+                        Ok(Some((
+                            size(DevicePixels(16), DevicePixels(16)),
+                            Cow::Owned(vec![255u8; 16 * 16 * 4]),
+                        )))
+                    })
+                    .unwrap()
+                    .unwrap();
+                let mut cache =
+                    super::WindowImageAtlasCache::new(super::MAX_INACTIVE_IMAGE_ATLAS_BYTES);
+                cache.record_tile(&image, key, params, atlas.as_ref(), tile);
+
+                let gen0 = atlas
+                    .images_generation()
+                    .expect("test atlas backed by SharedAtlas exposes images_generation");
+                assert_eq!(cache.cached_frame_tile(key, gen0), Some(tile));
+
+                // Removing the tile from the shared atlas advances `images_generation`, invalidating the hit.
+                atlas.remove(&params.into());
+                let gen1 = atlas.images_generation().expect("generation after remove");
+                assert_ne!(gen1, gen0);
+                assert_eq!(cache.cached_frame_tile(key, gen1), None);
+            })
+            .unwrap();
     }
 }

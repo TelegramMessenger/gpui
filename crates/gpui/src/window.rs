@@ -2145,6 +2145,20 @@ struct FontMargins {
 }
 
 #[derive(Clone, Copy)]
+struct CachedSingleGlyphStyle {
+    font_id: FontId,
+    font_size_bits: u32,
+    raw_color: Hsla,
+    element_opacity_bits: u32,
+    scale_factor_bits: u32,
+    mode_tag: u8,
+    subpixel_rendering: bool,
+    color: Hsla,
+    run_key: GlyphKey,
+    run_hash: usize,
+}
+
+#[derive(Clone, Copy)]
 struct GlyphRunMiss<'a> {
     run: &'a PreparedGlyphRun,
     key: GlyphKey,
@@ -2290,6 +2304,45 @@ impl WindowGlyphCache {
         let origin = origin + glyph.raster_bounds.origin.map(Into::into);
         let bounds = Bounds::new(origin, tile.bounds.size.map(Into::into));
         Some(is_visible(&bounds, mask).then_some((bounds, tile)))
+    }
+
+    /// Probes the hot glyph cache for a single glyph without iterator or inserter overhead.
+    /// Returns `Some(Some((bounds, tile)))` on a visible hot hit, `Some(None)` on a clipped or
+    /// empty hot hit, and `None` on a cache miss.
+    #[inline(always)]
+    fn resolve_hot_single_glyph(
+        &mut self,
+        run_key: GlyphKey,
+        run_hash: usize,
+        scale_factor: f32,
+        origin: Point<Pixels>,
+        glyph_id: GlyphId,
+        mask: Bounds<ScaledPixels>,
+    ) -> Option<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        let hot_entries = self.hot_entries.as_deref()?;
+        let (origin_x, subpixel_x) = quantize_glyph_x(origin.x, scale_factor);
+        let origin_y = ScaledPixels(round_to_device_pixel(origin.y.0, scale_factor));
+        let subpixel_variant = Point::new(subpixel_x, 0);
+        let key = run_key.with_glyph(glyph_id, subpixel_variant);
+        let slot_ix =
+            (run_hash ^ ((glyph_id.0 as usize) << 2) ^ usize::from(subpixel_x)) & HOT_GLYPH_MASK;
+        let hot = &hot_entries[slot_ix];
+        if hot.generation != self.hot_generation || hot.key != key {
+            return None;
+        }
+        let Some((tile_size, tile)) = hot.tile else {
+            return Some(None);
+        };
+        let bounds = Bounds::new(
+            Point::new(origin_x, origin_y) + hot.raster_origin,
+            tile_size,
+        );
+        if is_visible(&bounds, &mask) {
+            Some(Some((bounds, tile)))
+        } else {
+            self.hides_glyphs |= is_above_or_below(&bounds, &mask);
+            Some(None)
+        }
     }
 
     /// Calls `paint` for each visible glyph of a run.
@@ -2549,6 +2602,8 @@ pub struct Window {
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
+    last_subpixel_font: Cell<Option<(FontId, u32, bool)>>,
+    cached_single_glyph: Option<CachedSingleGlyphStyle>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     /// Whether the platform window can show subpixel text, read once per frame because some
     /// platforms borrow or lock the window to answer.
@@ -2566,6 +2621,7 @@ pub struct Window {
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     /// Дальний край текущей маски до преобразования в origin и size.
     content_clip_end: Option<Point<Pixels>>,
+    snapped_content_mask: ContentMask<ScaledPixels>,
     viewport_size: Size<Pixels>,
     mode: WindowMode,
     /// Whether a view read [`Self::bounds`] since the last full redraw.
@@ -3899,6 +3955,8 @@ impl Window {
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
+            last_subpixel_font: Cell::new(None),
+            cached_single_glyph: None,
             text_rendering_mode: cx.text_rendering_mode.clone(),
             can_use_subpixel_rendering,
             corner_curve: CornerCurve::default(),
@@ -3907,6 +3965,15 @@ impl Window {
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
             content_clip_end: None,
+            snapped_content_mask: ContentMask {
+                bounds: Self::cover_clip(
+                    ClipBounds {
+                        min: Point::default(),
+                        max: point(content_size.width, content_size.height),
+                    },
+                    scale_factor,
+                ),
+            },
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
             prepaint_layout_id: None,
@@ -4235,6 +4302,8 @@ impl Window {
     fn refresh_glyphs(&mut self) {
         self.refresh();
         self.glyph_cache.generation = self.glyph_cache.generation.wrapping_add(1);
+        self.last_subpixel_font.set(None);
+        self.cached_single_glyph = None;
     }
 
     pub(crate) fn invalidate_for_refresh(&mut self) {
@@ -4639,12 +4708,18 @@ impl Window {
         let scale_factor = self.platform_window.scale_factor() * self.content_scale;
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
+            self.sync_snapped_content_mask();
+            self.last_subpixel_font.set(None);
+            self.cached_single_glyph = None;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
                 layout_engine.clear_layout_cache();
             }
         }
         let content_size = self.platform_window.content_size();
         self.viewport_size = content_size.map(|value| value / self.content_scale);
+        self.sync_snapped_content_mask();
+        self.last_subpixel_font.set(None);
+        self.cached_single_glyph = None;
         self.mode = WindowMode::of(&*self.platform_window);
         self.platform_window.a11y_update_window_bounds();
         cx.sync_window_update_display(self);
@@ -5194,6 +5269,9 @@ impl Window {
     pub fn set_scale_factor(&mut self, scale_factor: f32) {
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
+            self.sync_snapped_content_mask();
+            self.last_subpixel_font.set(None);
+            self.cached_single_glyph = None;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
                 layout_engine.clear_layout_cache();
             }
@@ -5518,10 +5596,29 @@ impl Window {
     }
 
     #[inline]
+    fn sync_snapped_content_mask(&mut self) {
+        let bounds = self.content_mask_stack.last().map_or_else(
+            || Bounds::new(Point::default(), self.viewport_size),
+            |mask| mask.bounds,
+        );
+        let end = self
+            .content_clip_end
+            .unwrap_or_else(|| bounds.bottom_right());
+        self.snapped_content_mask = ContentMask {
+            bounds: Self::cover_clip(ClipBounds::new(bounds.origin, end), self.scale_factor),
+        };
+    }
+
+    #[inline]
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
-        ContentMask {
-            bounds: Self::cover_clip(self.content_clip(), self.scale_factor()),
-        }
+        self.invalidator.debug_assert_paint_or_prepaint();
+        debug_assert_eq!(
+            self.snapped_content_mask,
+            ContentMask {
+                bounds: Self::cover_clip(self.content_clip(), self.scale_factor()),
+            }
+        );
+        self.snapped_content_mask
     }
 
     /// Call to prevent the default action of an event. Currently only used to prevent
@@ -7000,7 +7097,11 @@ impl Window {
         if let Some(clip) = clip {
             let clip = clip.intersect(self.content_clip());
             let previous_end = self.content_clip_end.replace(clip.max);
+            let previous_snapped = self.snapped_content_mask;
             self.content_mask_stack.push(clip.content_mask());
+            self.snapped_content_mask = ContentMask {
+                bounds: Self::cover_clip(clip, self.scale_factor),
+            };
             let record_group = self.invalidator.is_paint()
                 && self.rendered_frame.records.is_at_root()
                 && self.rendered_frame.scene.composite_recording();
@@ -7016,6 +7117,7 @@ impl Window {
             }
             self.content_mask_stack.pop();
             self.content_clip_end = previous_end;
+            self.snapped_content_mask = previous_snapped;
             result
         } else {
             f(self)
@@ -7814,7 +7916,7 @@ impl Window {
         let quad = Quad {
             order: 0,
             bounds: snapped_bounds,
-            content_mask: self.snapped_content_mask(),
+            content_mask,
             background: quad.background.opacity(opacity).scale(self.scale_factor()),
             border_color: quad.border_color.opacity(opacity),
             corner_radii,
@@ -7984,6 +8086,34 @@ impl Window {
         });
     }
 
+    #[inline]
+    fn subpixel_rendering_for_font(&self, font_id: FontId, font_size: Pixels) -> bool {
+        if !self.can_use_subpixel_rendering {
+            return false;
+        }
+        match self.text_rendering_mode.get() {
+            TextRenderingMode::Subpixel => true,
+            TextRenderingMode::Grayscale => false,
+            TextRenderingMode::PlatformDefault => {
+                let font_size_bits = font_size.0.to_bits();
+                if let Some((cached_font, cached_size_bits, subpixel)) =
+                    self.last_subpixel_font.get()
+                    && cached_font == font_id
+                    && cached_size_bits == font_size_bits
+                {
+                    return subpixel;
+                }
+                let subpixel = self
+                    .text_system()
+                    .recommended_rendering_mode(font_id, font_size)
+                    == TextRenderingMode::Subpixel;
+                self.last_subpixel_font
+                    .set(Some((font_id, font_size_bits, subpixel)));
+                subpixel
+            }
+        }
+    }
+
     /// Paints a monochrome (non-emoji) glyph into the scene for the next frame at the current z-index.
     ///
     /// The y component of the origin is the baseline of the glyph.
@@ -8001,6 +8131,135 @@ impl Window {
         color: Hsla,
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
+
+        if self.element_opacity <= 0. {
+            return Ok(());
+        }
+        let content_mask = self.snapped_content_mask();
+        if content_mask.bounds.is_empty() {
+            return Ok(());
+        }
+
+        let font_size_bits = font_size.0.to_bits();
+        let opacity_bits = self.element_opacity.to_bits();
+        let scale_factor = self.scale_factor;
+        let scale_factor_bits = scale_factor.to_bits();
+        let mode_tag = u8::from(self.can_use_subpixel_rendering)
+            | ((self.text_rendering_mode.get() as u8) << 1);
+        let style = match self.cached_single_glyph {
+            Some(style)
+                if style.font_id == font_id
+                    && style.font_size_bits == font_size_bits
+                    && style.raw_color == color
+                    && style.element_opacity_bits == opacity_bits
+                    && style.scale_factor_bits == scale_factor_bits
+                    && style.mode_tag == mode_tag =>
+            {
+                style
+            }
+            _ => {
+                let subpixel_rendering = self.subpixel_rendering_for_font(font_id, font_size);
+                let dilation = self.text_system().glyph_dilation_for_color(color);
+                let effective_color = color.opacity(self.element_opacity);
+                let params = RenderGlyphParams {
+                    font_id,
+                    glyph_id: GlyphId(0),
+                    font_size,
+                    subpixel_variant: Point::default(),
+                    scale_factor,
+                    is_emoji: false,
+                    subpixel_rendering,
+                    dilation,
+                };
+                let run_key = params.key();
+                let style = CachedSingleGlyphStyle {
+                    font_id,
+                    font_size_bits,
+                    raw_color: color,
+                    element_opacity_bits: opacity_bits,
+                    scale_factor_bits,
+                    mode_tag,
+                    subpixel_rendering,
+                    color: effective_color,
+                    run_key,
+                    run_hash: run_key.run_hash(),
+                };
+                self.cached_single_glyph = Some(style);
+                style
+            }
+        };
+
+        if let Some(resolved) = self.glyph_cache.resolve_hot_single_glyph(
+            style.run_key,
+            style.run_hash,
+            scale_factor,
+            origin,
+            glyph_id,
+            content_mask.bounds,
+        ) {
+            if let Some((bounds, tile)) = resolved {
+                if self.rendered_frame.records.is_at_root() {
+                    if style.subpixel_rendering {
+                        let sprite = SubpixelSprite {
+                            order: 0,
+                            pad: 0,
+                            bounds,
+                            content_mask,
+                            color: style.color,
+                            tile,
+                            transformation: TransformationMatrix::unit(),
+                        };
+                        if !self.rendered_frame.scene.push_direct_glyph_sprite(
+                            sprite,
+                            bounds,
+                            content_mask.bounds,
+                        ) {
+                            self.rendered_frame.scene.insert_primitive(sprite);
+                        }
+                    } else {
+                        let sprite = MonochromeSprite {
+                            order: 0,
+                            animation: SpriteAnimationId::NONE,
+                            bounds,
+                            content_mask,
+                            color: style.color,
+                            tile,
+                            transformation: TransformationMatrix::unit(),
+                        };
+                        if !self.rendered_frame.scene.push_direct_glyph_sprite(
+                            sprite,
+                            bounds,
+                            content_mask.bounds,
+                        ) {
+                            self.rendered_frame.scene.insert_primitive(sprite);
+                        }
+                    }
+                } else if style.subpixel_rendering {
+                    let mut recorder = self.rendered_frame.records.record_sprites();
+                    recorder.push(SubpixelSprite {
+                        order: 0,
+                        pad: 0,
+                        bounds,
+                        content_mask,
+                        color: style.color,
+                        tile,
+                        transformation: TransformationMatrix::unit(),
+                    });
+                } else {
+                    let mut recorder = self.rendered_frame.records.record_sprites();
+                    recorder.push(MonochromeSprite {
+                        order: 0,
+                        animation: SpriteAnimationId::NONE,
+                        bounds,
+                        content_mask,
+                        color: style.color,
+                        tile,
+                        transformation: TransformationMatrix::unit(),
+                    });
+                }
+            }
+            return Ok(());
+        }
 
         let mut state = self.glyph_paint_state();
         let run = self.prepare_glyph_run(&mut state, font_id, font_size, color);
@@ -8034,13 +8293,7 @@ impl Window {
     ) -> PreparedGlyphRun {
         if state.resolved_font != Some((font_id, font_size)) {
             state.resolved_font = Some((font_id, font_size));
-            state.subpixel_rendering = self.can_use_subpixel_rendering
-                && match self.text_rendering_mode.get() {
-                    TextRenderingMode::PlatformDefault => self
-                        .text_system()
-                        .recommended_rendering_mode(font_id, font_size),
-                    mode @ (TextRenderingMode::Subpixel | TextRenderingMode::Grayscale) => mode,
-                } == TextRenderingMode::Subpixel;
+            state.subpixel_rendering = self.subpixel_rendering_for_font(font_id, font_size);
         }
         if state.raw_color != Some(color) {
             state.raw_color = Some(color);
@@ -19580,8 +19833,10 @@ mod tests {
                             point(px(1000.), px(1000.)),
                         ),
                     });
+                    window.sync_snapped_content_mask();
                     paint(window);
                     window.content_mask_stack.pop();
+                    window.sync_snapped_content_mask();
                 },
             )
             .size_full()
@@ -23754,5 +24009,122 @@ mod window_handle_root_tests {
         let resolved = stack.resolved.borrow();
         assert!(resolved.styles.is_empty());
         assert!(resolved.recent.iter().all(Option::is_none));
+    }
+
+    #[gpui::test]
+    fn paint_glyph_hot_fast_path_respects_mode_opacity_and_mask(cx: &mut TestAppContext) {
+        use crate::{
+            Bounds, ContentMask, FontId, GlyphId, IntoElement, Styled as _, TextRenderingMode,
+            VisualTestContext, canvas, point, px, size,
+            text_system::font_resolution_tests::CountingTextSystem,
+        };
+        use std::sync::Arc;
+
+        let mut cx = cx
+            .new_app_builder()
+            .with_text_system(Arc::new(CountingTextSystem::new(1)))
+            .build();
+        let font_id = FontId(1);
+
+        struct GlyphPaintView {
+            font_id: FontId,
+        }
+
+        impl Render for GlyphPaintView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let font_id = self.font_id;
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        window.with_content_mask(
+                            Some(ContentMask {
+                                bounds: Bounds::new(
+                                    point(px(0.), px(0.)),
+                                    size(px(200.), px(100.)),
+                                ),
+                            }),
+                            |window| {
+                                window.paint_layer(|window| {
+                                    window
+                                        .paint_glyph(
+                                            point(px(10.), px(20.)),
+                                            font_id,
+                                            GlyphId(42),
+                                            px(14.),
+                                            crate::red(),
+                                        )
+                                        .unwrap();
+                                    window
+                                        .paint_glyph(
+                                            point(px(22.), px(20.)),
+                                            font_id,
+                                            GlyphId(42),
+                                            px(14.),
+                                            crate::red(),
+                                        )
+                                        .unwrap();
+                                    window.with_element_opacity(Some(0.5), |window| {
+                                        window
+                                            .paint_glyph(
+                                                point(px(34.), px(20.)),
+                                                font_id,
+                                                GlyphId(42),
+                                                px(14.),
+                                                crate::red(),
+                                            )
+                                            .unwrap();
+                                    });
+                                    // Outside the clip: must be culled even on hot cache hit.
+                                    window
+                                        .paint_glyph(
+                                            point(px(500.), px(20.)),
+                                            font_id,
+                                            GlyphId(42),
+                                            px(14.),
+                                            crate::red(),
+                                        )
+                                        .unwrap();
+                                });
+                            },
+                        );
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let (_, mut vcx) = cx.add_window_view(|_, _| GlyphPaintView { font_id });
+        let vcx: &mut VisualTestContext = &mut vcx;
+
+        let mut draw_with_mode = |mode: TextRenderingMode| {
+            vcx.update(|window, cx| {
+                cx.set_text_rendering_mode(mode);
+                window.refresh();
+                window.draw(cx);
+                (
+                    window.rendered_frame.scene.monochrome_sprites.clone(),
+                    window.rendered_frame.scene.subpixel_sprites.clone(),
+                )
+            })
+        };
+
+        let (mono_gray, sub_gray) = draw_with_mode(TextRenderingMode::Grayscale);
+        assert_eq!(mono_gray.len(), 3);
+        assert!(sub_gray.is_empty());
+        assert_eq!(mono_gray[0].color, crate::red());
+        assert_eq!(mono_gray[1].color, crate::red());
+        assert_eq!(mono_gray[2].color, crate::red().opacity(0.5));
+        assert_eq!(mono_gray[0].order, mono_gray[1].order);
+        assert_eq!(mono_gray[1].order, mono_gray[2].order);
+
+        let (mono_sub, sub_sub) = draw_with_mode(TextRenderingMode::Subpixel);
+        if !sub_sub.is_empty() {
+            assert_eq!(sub_sub.len(), 3);
+            assert!(mono_sub.is_empty());
+            assert_eq!(sub_sub[2].color, crate::red().opacity(0.5));
+        } else {
+            assert_eq!(mono_sub.len(), 3);
+        }
+        cx.quit();
     }
 }

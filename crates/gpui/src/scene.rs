@@ -53,9 +53,14 @@ use std::{
     marker::PhantomData,
     ops::Range,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
+
+static NEXT_SCENE_FINISH_ID: AtomicU64 = AtomicU64::new(1);
 
 #[expect(missing_docs)]
 pub type DrawOrder = u32;
@@ -231,6 +236,7 @@ struct SceneRetention {
 #[expect(missing_docs)]
 pub struct Scene {
     pub(crate) effect_environment: (f32, crate::WindowAppearance),
+    pub(crate) finish_id: u64,
     /// Transient buffer holding primitives only while nested layers are open.
     layer_primitives: Vec<Primitive>,
     primitive_bounds: BoundsTree,
@@ -658,6 +664,12 @@ impl Scene {
             }
             return;
         }
+        if lanes == (1u16 << (PrimitiveKind::SubpixelSprite as u32)) {
+            for sprite in &mut self.subpixel_sprites[layer.subpixel_sprites_start as usize..] {
+                sprite.order = order;
+            }
+            return;
+        }
         if lanes == (1u16 << (PrimitiveKind::Quad as u32)) {
             for quad in &mut self.quads[layer.quads_start as usize..] {
                 quad.order = order;
@@ -834,6 +846,36 @@ impl Scene {
             self.composite.quad_groups.push(Some(group));
         }
         self.push_primitive(primitive, order);
+    }
+
+    /// Appends a single already-visible unit-transformed glyph sprite directly into the open
+    /// `DirectLayer`, avoiding per-glyph `Primitive` enum wrapping and `DirectSpriteInserter`
+    /// setup. Returns `false` if the scene is not in a direct-layer root state.
+    #[inline(always)]
+    pub(crate) fn push_direct_glyph_sprite<S: GlyphSprite>(
+        &mut self,
+        sprite: S,
+        bounds: Bounds<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+    ) -> bool {
+        if self.composite.recording || self.direct_layer.is_none() {
+            return false;
+        }
+        self.has_activity = true;
+        let Some((layer, sprites)) = S::direct_layer_and_storage(self) else {
+            return false;
+        };
+        let left = bounds.origin.x.0.max(mask.origin.x.0);
+        let top = bounds.origin.y.0.max(mask.origin.y.0);
+        let right =
+            (bounds.origin.x.0 + bounds.size.width.0).min(mask.origin.x.0 + mask.size.width.0);
+        let bottom =
+            (bounds.origin.y.0 + bounds.size.height.0).min(mask.origin.y.0 + mask.size.height.0);
+        if right > left && bottom > top {
+            layer.record_edges(S::KIND, left, top, right, bottom);
+            sprites.push(sprite);
+        }
+        true
     }
 
     /// Inserts a run of unit-transformed glyph sprites directly into the open `DirectLayer`,
@@ -1407,6 +1449,7 @@ impl Scene {
 
     pub fn finish(&mut self) {
         self.has_activity = true;
+        self.finish_id = NEXT_SCENE_FINISH_ID.fetch_add(1, Ordering::Relaxed);
         debug_assert!(
             self.layer_stack.is_empty() && self.direct_layer.is_none(),
             "unbalanced scene layers"

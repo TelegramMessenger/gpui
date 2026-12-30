@@ -2504,7 +2504,7 @@ impl SurfaceRenderer {
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();
         }
-        if shown.record(scene) {
+        if shown.record_with_damage(scene, &core.damage) {
             self.shown = Some(shown);
         }
         WgpuDrawOutcome::Presented

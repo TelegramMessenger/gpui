@@ -2673,6 +2673,13 @@ pub trait PlatformAtlas {
     /// since the last call.
     fn take_glyphs_invalidated(&self) -> bool;
 
+    /// Advances whenever an image tile is removed or the atlas is cleared.
+    /// Returns `None` when the backend is unavailable or does not track image generations.
+    #[doc(hidden)]
+    fn images_generation(&self) -> Option<u64> {
+        None
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
@@ -2681,6 +2688,9 @@ pub trait PlatformAtlas {
 
 #[doc(hidden)]
 pub trait AtlasBackend {
+    /// Whether [`Self::is_available`] always returns `true`.
+    const ALWAYS_AVAILABLE: bool = true;
+
     fn max_texture_dimension(&self) -> DevicePixels {
         DevicePixels(i32::MAX)
     }
@@ -2729,6 +2739,7 @@ pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasEntry>,
     tile_index_retention: crate::buffer_retention::BufferRetention,
     glyphs_invalidated: Rc<Cell<bool>>,
+    images_generation: Rc<Cell<u64>>,
     pub backend: Backend,
 }
 
@@ -2738,12 +2749,22 @@ impl<Backend> AtlasState<Backend> {
             tiles_by_key: FxHashMap::default(),
             tile_index_retention: crate::buffer_retention::BufferRetention::default(),
             glyphs_invalidated: Rc::default(),
+            images_generation: Rc::new(Cell::new(1)),
             backend,
         }
     }
 
     fn glyphs_invalidated_flag(&self) -> Rc<Cell<bool>> {
         self.glyphs_invalidated.clone()
+    }
+
+    fn images_generation_cell(&self) -> Rc<Cell<u64>> {
+        self.images_generation.clone()
+    }
+
+    fn bump_images_generation(&self) {
+        let next = self.images_generation.get().wrapping_add(1);
+        self.images_generation.set(if next == 0 { 1 } else { next });
     }
 
     pub fn contains(&self, key: &AtlasKey) -> bool {
@@ -2754,6 +2775,7 @@ impl<Backend> AtlasState<Backend> {
         self.tiles_by_key.clear();
         reset_backend(&mut self.backend);
         self.glyphs_invalidated.set(true);
+        self.bump_images_generation();
     }
 }
 
@@ -2843,8 +2865,10 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn remove(&mut self, key: &AtlasKey) {
         if let Some(entry) = self.tiles_by_key.remove(key) {
             self.backend.remove(entry.tile);
-            if matches!(key, AtlasKey::Glyph(_)) {
-                self.glyphs_invalidated.set(true);
+            match key {
+                AtlasKey::Glyph(_) => self.glyphs_invalidated.set(true),
+                AtlasKey::Image(_) => self.bump_images_generation(),
+                AtlasKey::Svg(_) => {}
             }
         }
     }
@@ -2852,9 +2876,11 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn remove_where(&mut self, mut predicate: impl FnMut(&AtlasKey) -> bool) {
         let backend = &mut self.backend;
         let mut removed_glyph = false;
+        let mut removed_image = false;
         self.tiles_by_key.retain(|key, entry| {
             if predicate(key) {
                 removed_glyph |= matches!(key, AtlasKey::Glyph(_));
+                removed_image |= matches!(key, AtlasKey::Image(_));
                 backend.remove(entry.tile);
                 false
             } else {
@@ -2863,6 +2889,9 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         });
         if removed_glyph {
             self.glyphs_invalidated.set(true);
+        }
+        if removed_image {
+            self.bump_images_generation();
         }
     }
 
@@ -2899,15 +2928,18 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
 pub struct SharedAtlas<Backend> {
     state: RefCell<AtlasState<Backend>>,
     glyphs_invalidated: Rc<Cell<bool>>,
+    images_generation: Rc<Cell<u64>>,
 }
 
 impl<Backend> SharedAtlas<Backend> {
     pub fn new(backend: Backend) -> Self {
         let state = AtlasState::new(backend);
         let glyphs_invalidated = state.glyphs_invalidated_flag();
+        let images_generation = state.images_generation_cell();
         Self {
             state: RefCell::new(state),
             glyphs_invalidated,
+            images_generation,
         }
     }
 
@@ -2925,6 +2957,18 @@ impl<Backend> SharedAtlas<Backend> {
 
     pub fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
+    }
+
+    #[inline]
+    pub fn images_generation_if_available(&self) -> Option<u64>
+    where
+        Backend: AtlasBackend,
+    {
+        if Backend::ALWAYS_AVAILABLE || self.state.borrow().backend.is_available() {
+            Some(self.images_generation.get())
+        } else {
+            None
+        }
     }
 }
 
@@ -3014,6 +3058,10 @@ macro_rules! delegate_platform_atlas {
 
             fn take_glyphs_invalidated(&self) -> bool {
                 self.$field.take_glyphs_invalidated()
+            }
+
+            fn images_generation(&self) -> Option<u64> {
+                self.$field.images_generation_if_available()
             }
 
             $($extra)*
@@ -5262,6 +5310,8 @@ mod atlas_tests {
         }
 
         impl AtlasBackend for HookBackend {
+            const ALWAYS_AVAILABLE: bool = false;
+
             fn max_texture_dimension(&self) -> DevicePixels {
                 DevicePixels(self.max_dim)
             }
@@ -5480,6 +5530,119 @@ mod atlas_tests {
         assert_eq!(atlas.remove_where_hooks.get(), 1);
         assert!(atlas.take_glyphs_invalidated());
         assert!(!atlas.take_glyphs_invalidated());
+        Ok(())
+    }
+
+    #[test]
+    fn images_generation_advances_only_on_clear_and_image_removals() -> Result<()> {
+        struct ToggleBackend {
+            available: bool,
+            next_id: u32,
+        }
+
+        impl AtlasBackend for ToggleBackend {
+            const ALWAYS_AVAILABLE: bool = false;
+
+            fn is_available(&self) -> bool {
+                self.available
+            }
+
+            fn insert(
+                &mut self,
+                kind: AtlasTextureKind,
+                _is_image: bool,
+                size: Size<DevicePixels>,
+                _bytes: &[u8],
+            ) -> Result<AtlasTile> {
+                self.next_id += 1;
+                Ok(AtlasTile {
+                    texture_id: AtlasTextureId {
+                        index: self.next_id,
+                        kind,
+                    },
+                    tile_id: TileId(self.next_id),
+                    padding: 0,
+                    bounds: Bounds {
+                        origin: Point::default(),
+                        size,
+                    },
+                })
+            }
+
+            fn remove(&mut self, _tile: AtlasTile) {}
+
+            fn texture_bytes(&self, _texture_id: AtlasTextureId) -> usize {
+                0
+            }
+
+            fn sparse_packed_textures(
+                &self,
+                _can_evict: &mut dyn FnMut(AtlasTextureId) -> bool,
+            ) -> Vec<AtlasTextureId> {
+                Vec::new()
+            }
+        }
+
+        struct ToggleAtlas {
+            state: SharedAtlas<ToggleBackend>,
+        }
+        crate::delegate_platform_atlas!(ToggleAtlas, state);
+
+        let atlas = ToggleAtlas {
+            state: SharedAtlas::new(ToggleBackend {
+                available: false,
+                next_id: 0,
+            }),
+        };
+        assert_eq!(atlas.images_generation(), None);
+
+        atlas.state.borrow_mut().backend.available = true;
+        let gen0 = atlas
+            .images_generation()
+            .expect("available atlas generation");
+        let mut build = || Ok(Some((TILE_SIZE, Cow::Borrowed(&[0u8; 4][..]))));
+
+        let glyph = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(1),
+            font_size: px(12.),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let img1 = AtlasKey::Image(RenderImageParams {
+            image_id: crate::ImageId(1),
+            frame_index: 0,
+        });
+        let img2 = AtlasKey::Image(RenderImageParams {
+            image_id: crate::ImageId(2),
+            frame_index: 0,
+        });
+        atlas.get_or_insert_with(glyph.clone(), &mut build)?;
+        atlas.get_or_insert_with(img1.clone(), &mut build)?;
+        atlas.get_or_insert_with(img2.clone(), &mut build)?;
+        assert_eq!(atlas.images_generation(), Some(gen0));
+
+        // Removing a glyph must not disturb image generation.
+        atlas.remove(&glyph);
+        assert_eq!(atlas.images_generation(), Some(gen0));
+
+        // Removing an image advances generation.
+        atlas.remove(&img1);
+        let gen1 = atlas.images_generation().expect("gen after remove");
+        assert_ne!(gen1, gen0);
+
+        // `remove_where` removing an image advances generation.
+        atlas.remove_where(&mut |k| *k == img2);
+        let gen2 = atlas.images_generation().expect("gen after remove_where");
+        assert_ne!(gen2, gen1);
+
+        // Clearing advances generation.
+        atlas.state.borrow_mut().clear(|_| {});
+        let gen3 = atlas.images_generation().expect("gen after clear");
+        assert_ne!(gen3, gen2);
         Ok(())
     }
 }

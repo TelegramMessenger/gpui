@@ -452,6 +452,8 @@ gpui::delegate_platform_atlas!(
 );
 
 impl AtlasBackend for WgpuAtlasTextures {
+    const ALWAYS_AVAILABLE: bool = false;
+
     fn max_texture_dimension(&self) -> DevicePixels {
         DevicePixels(self.max_texture_size as i32)
     }

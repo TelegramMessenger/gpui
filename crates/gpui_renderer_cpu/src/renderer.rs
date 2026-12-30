@@ -162,7 +162,7 @@ impl CpuRenderer {
         #[cfg(gpui_frame_damage)]
         {
             let mut shown = self.shown.take().unwrap_or_default();
-            if shown.record(scene) {
+            if shown.record_with_damage(scene, &self.damage) {
                 self.shown = Some(shown);
             }
         }
