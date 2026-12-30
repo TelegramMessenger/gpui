@@ -1,0 +1,1 @@
+gpui_renderer_cpu: Split `Ink` into compact boxed monochrome and subpixel variants, remove the unused monochrome weight table, share contrast-curve divisions across subpixel channels, hoist opaque/translucent branches, and fast-path solid subpixel glyph blocks with bit-exact output.

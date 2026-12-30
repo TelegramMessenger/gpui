@@ -38,15 +38,20 @@ pub(crate) struct Glyphs {
     subpixel_row_scratch: [Vec<u32>; 2],
 }
 
-/// A text color with the weight that every coverage gives it, for each channel of a pixel.
-struct Ink {
-    channels: [Channels; 4],
-    /// Precomputed pixel when monochrome `coverage == 255` has `weight == FULL`.
+enum Ink {
+    Monochrome(Box<MonochromeInk>),
+    Subpixel(Box<SubpixelInk>),
+}
+
+struct MonochromeInk {
     opaque: Option<u32>,
-    mono_layers: Option<Box<[[Channels; 2]; 256]>>,
-    /// One table for all channels. Subpixel glyphs have three, one for each subpixel, whose weights
-    /// are only in the channel of that subpixel, so that joining them gives the weights of a pixel.
-    weights: Vec<[Channels; 256]>,
+    layers: [[Channels; 2]; 256],
+}
+
+struct SubpixelInk {
+    channels: [Channels; 4],
+    opaque_rgb: Option<u32>,
+    weights: [[Channels; 256]; 3],
 }
 
 impl Default for Glyphs {
@@ -226,7 +231,6 @@ fn ink_slot(
 }
 
 impl Ink {
-    /// Follows `apply_contrast_and_gamma_correction` in the shaders of `gpui_renderer_wgpu`.
     fn new(color: Color, is_subpixel: bool, correction: &GlyphCorrection) -> Self {
         let [b, g, r, alpha] = color;
         let brightness = 0.30 * r + 0.59 * g + 0.11 * b;
@@ -235,101 +239,188 @@ impl Ink {
         } else {
             correction.grayscale_enhanced_contrast
         } * (4.0 * (0.75 - brightness)).clamp(0.0, 1.0);
-        let weights = |brightness: f32, channels: Range<usize>| {
-            let [x, y, z, w] = correction.gamma_ratios;
-            std::array::from_fn(|coverage| {
-                let coverage = coverage as f32 / 255.0;
-                let contrasted = coverage * (contrast + 1.0) / (coverage * contrast + 1.0);
-                let gamma = (x * brightness + y) * contrasted + (z * brightness + w);
-                let corrected = contrasted + contrasted * (1.0 - contrasted) * gamma;
-                let mut weights = [0; 4];
-                weights[channels.clone()].fill(blend::weight(corrected.clamp(0.0, 1.0) * alpha));
-                weights
-            })
-        };
+        let [x, y, z, w] = correction.gamma_ratios;
+        let contrast_plus_one = contrast + 1.0;
         let channels = blend::channels(color);
-        let weights = if is_subpixel {
-            // The window stays as transparent as it is.
-            vec![weights(b, 0..1), weights(g, 1..2), weights(r, 2..3)]
-        } else {
-            vec![weights(brightness, 0..4)]
-        };
-        let opaque = (!is_subpixel && weights[0][255][0] == blend::FULL).then(|| {
-            u32::from_le_bytes(channels.map(|channel| blend::mix(channel, blend::FULL, 0)))
-        });
-        let mono_layers = (!is_subpixel).then(|| {
-            let mut entries = [[Channels::default(); 2]; 256];
-            for (cov, w) in weights[0].iter().enumerate() {
-                let (src, keep) = blend::Layer::weighted(channels, w[0]).parts();
-                entries[cov] = [src, keep];
+        if is_subpixel {
+            let mut blue = [[0u16; 4]; 256];
+            let mut green = [[0u16; 4]; 256];
+            let mut red = [[0u16; 4]; 256];
+            if b == g && g == r {
+                let slope = x * b + y;
+                let bias = z * b + w;
+                for coverage in 0..256 {
+                    let cov = coverage as f32 / 255.0;
+                    let contrasted = cov * contrast_plus_one / (cov * contrast + 1.0);
+                    let gamma = slope * contrasted + bias;
+                    let corrected = contrasted + contrasted * (1.0 - contrasted) * gamma;
+                    let weight = blend::weight(corrected.clamp(0.0, 1.0) * alpha);
+                    blue[coverage][0] = weight;
+                    green[coverage][1] = weight;
+                    red[coverage][2] = weight;
+                }
+            } else {
+                let (b_slope, b_bias) = (x * b + y, z * b + w);
+                let (g_slope, g_bias) = (x * g + y, z * g + w);
+                let (r_slope, r_bias) = (x * r + y, z * r + w);
+                for coverage in 0..256 {
+                    let cov = coverage as f32 / 255.0;
+                    let contrasted = cov * contrast_plus_one / (cov * contrast + 1.0);
+                    let curve = contrasted * (1.0 - contrasted);
+                    let b_corrected = contrasted + curve * (b_slope * contrasted + b_bias);
+                    let g_corrected = contrasted + curve * (g_slope * contrasted + g_bias);
+                    let r_corrected = contrasted + curve * (r_slope * contrasted + r_bias);
+                    blue[coverage][0] = blend::weight(b_corrected.clamp(0.0, 1.0) * alpha);
+                    green[coverage][1] = blend::weight(g_corrected.clamp(0.0, 1.0) * alpha);
+                    red[coverage][2] = blend::weight(r_corrected.clamp(0.0, 1.0) * alpha);
+                }
             }
-            Box::new(entries)
-        });
-        Self {
-            channels: [channels; 4],
-            opaque,
-            mono_layers,
-            weights,
+            let opaque_rgb = (blue[255][0] == blend::FULL
+                && green[255][1] == blend::FULL
+                && red[255][2] == blend::FULL)
+                .then(|| {
+                    u32::from_le_bytes([
+                        blend::mix(channels[0], blend::FULL, 0),
+                        blend::mix(channels[1], blend::FULL, 0),
+                        blend::mix(channels[2], blend::FULL, 0),
+                        0,
+                    ])
+                });
+            Self::Subpixel(Box::new(SubpixelInk {
+                channels: [channels; 4],
+                opaque_rgb,
+                weights: [blue, green, red],
+            }))
+        } else {
+            let slope = x * brightness + y;
+            let bias = z * brightness + w;
+            let weights: [u16; 256] = std::array::from_fn(|coverage| {
+                let cov = coverage as f32 / 255.0;
+                let contrasted = cov * contrast_plus_one / (cov * contrast + 1.0);
+                let gamma = slope * contrasted + bias;
+                let corrected = contrasted + contrasted * (1.0 - contrasted) * gamma;
+                blend::weight(corrected.clamp(0.0, 1.0) * alpha)
+            });
+            let opaque = (weights[255] == blend::FULL).then(|| {
+                u32::from_le_bytes(channels.map(|channel| blend::mix(channel, blend::FULL, 0)))
+            });
+            let layers = std::array::from_fn(|coverage| {
+                let (src, keep) = blend::Layer::weighted(channels, weights[coverage]).parts();
+                [src, keep]
+            });
+            Self::Monochrome(Box::new(MonochromeInk { opaque, layers }))
         }
     }
 
     #[inline(never)]
     fn blend_monochrome(&self, pixels: &mut [u32], stride: usize, tile: Tile<'_, u8>) {
-        let Some(layers) = self.mono_layers.as_deref() else {
+        let Self::Monochrome(ink) = self else {
             return;
         };
-        let opaque = self.opaque;
-        for_each_block(pixels, stride, tile, |pixels, coverage| {
-            if *coverage == [0; BLOCK] {
-                return;
-            }
-            if let Some(opaque) = opaque
-                && *coverage == [u8::MAX; BLOCK]
-            {
-                *pixels = [opaque; BLOCK];
-                return;
-            }
-            let [c0, c1, c2, c3] = coverage.map(usize::from);
-            let e0 = &layers[c0];
-            let e1 = &layers[c1];
-            let e2 = &layers[c2];
-            let e3 = &layers[c3];
-            let src = [
-                [e0[0][0], e0[0][1], e0[0][2], e0[0][3]],
-                [e1[0][0], e1[0][1], e1[0][2], e1[0][3]],
-                [e2[0][0], e2[0][1], e2[0][2], e2[0][3]],
-                [e3[0][0], e3[0][1], e3[0][2], e3[0][3]],
-            ];
-            let keep = [
-                [e0[1][0], e0[1][1], e0[1][2], e0[1][3]],
-                [e1[1][0], e1[1][1], e1[1][2], e1[1][3]],
-                [e2[1][0], e2[1][1], e2[1][2], e2[1][3]],
-                [e3[1][0], e3[1][1], e3[1][2], e3[1][3]],
-            ];
-            blend::blend_four_layers(pixels, &src, &keep);
-        });
+        let layers = &ink.layers;
+        if let Some(opaque) = ink.opaque {
+            for_each_block(pixels, stride, tile, |pixels, coverage| {
+                if *coverage == [0; BLOCK] {
+                    return;
+                }
+                if *coverage == [u8::MAX; BLOCK] {
+                    *pixels = [opaque; BLOCK];
+                    return;
+                }
+                let [c0, c1, c2, c3] = coverage.map(usize::from);
+                let e0 = &layers[c0];
+                let e1 = &layers[c1];
+                let e2 = &layers[c2];
+                let e3 = &layers[c3];
+                let src = [
+                    [e0[0][0], e0[0][1], e0[0][2], e0[0][3]],
+                    [e1[0][0], e1[0][1], e1[0][2], e1[0][3]],
+                    [e2[0][0], e2[0][1], e2[0][2], e2[0][3]],
+                    [e3[0][0], e3[0][1], e3[0][2], e3[0][3]],
+                ];
+                let keep = [
+                    [e0[1][0], e0[1][1], e0[1][2], e0[1][3]],
+                    [e1[1][0], e1[1][1], e1[1][2], e1[1][3]],
+                    [e2[1][0], e2[1][1], e2[1][2], e2[1][3]],
+                    [e3[1][0], e3[1][1], e3[1][2], e3[1][3]],
+                ];
+                blend::blend_four_layers(pixels, &src, &keep);
+            });
+        } else {
+            for_each_block(pixels, stride, tile, |pixels, coverage| {
+                if *coverage == [0; BLOCK] {
+                    return;
+                }
+                let [c0, c1, c2, c3] = coverage.map(usize::from);
+                let e0 = &layers[c0];
+                let e1 = &layers[c1];
+                let e2 = &layers[c2];
+                let e3 = &layers[c3];
+                let src = [
+                    [e0[0][0], e0[0][1], e0[0][2], e0[0][3]],
+                    [e1[0][0], e1[0][1], e1[0][2], e1[0][3]],
+                    [e2[0][0], e2[0][1], e2[0][2], e2[0][3]],
+                    [e3[0][0], e3[0][1], e3[0][2], e3[0][3]],
+                ];
+                let keep = [
+                    [e0[1][0], e0[1][1], e0[1][2], e0[1][3]],
+                    [e1[1][0], e1[1][1], e1[1][2], e1[1][3]],
+                    [e2[1][0], e2[1][1], e2[1][2], e2[1][3]],
+                    [e3[1][0], e3[1][1], e3[1][2], e3[1][3]],
+                ];
+                blend::blend_four_layers(pixels, &src, &keep);
+            });
+        }
     }
 
     #[inline(never)]
     fn blend_subpixel(&self, pixels: &mut [u32], stride: usize, tile: Tile<'_, u32>, is_bgr: bool) {
-        let [blue, green, red] = self.weights.as_slice() else {
+        let Self::Subpixel(ink) = self else {
             return;
         };
+        let [blue, green, red] = &ink.weights;
         let [first, last] = if is_bgr { [red, blue] } else { [blue, red] };
-        for_each_block(pixels, stride, tile, |pixels, coverage| {
-            let [a, b, c, d] = *coverage;
-            if (a | b | c | d) & 0x00ff_ffff == 0 {
-                return;
-            }
-            // Joined as a whole, the weights of a pixel take three loads instead of three loads
-            // and three moves into their places.
-            let weights = coverage.map(|coverage| {
-                let [one, two, three, _] = coverage.to_le_bytes().map(usize::from);
-                let [one, two, three] = [first[one], green[two], last[three]];
-                std::array::from_fn(|channel| one[channel] | two[channel] | three[channel])
+        let channels = ink.channels;
+        if let Some(rgb) = ink.opaque_rgb {
+            for_each_block(pixels, stride, tile, |pixels, coverage| {
+                let [a, b, c, d] = *coverage;
+                if (a | b | c | d) & 0x00ff_ffff == 0 {
+                    return;
+                }
+                if (a & 0x00ff_ffff) == 0x00ff_ffff && (b & c & d) & 0x00ff_ffff == 0x00ff_ffff {
+                    for pixel in pixels.iter_mut() {
+                        *pixel = (*pixel & 0xff00_0000) | rgb;
+                    }
+                    return;
+                }
+                let weights = coverage.map(|coverage| {
+                    let [one, two, three, _] = coverage.to_le_bytes().map(usize::from);
+                    let [one, two, three] = [first[one], green[two], last[three]];
+                    std::array::from_fn(|channel| one[channel] | two[channel] | three[channel])
+                });
+                blend::blend_looked_up(pixels, &channels, &weights);
             });
-            blend::blend_looked_up(pixels, &self.channels, &weights);
-        });
+        } else {
+            let full = [std::array::from_fn(|channel| {
+                first[255][channel] | green[255][channel] | last[255][channel]
+            }); BLOCK];
+            for_each_block(pixels, stride, tile, |pixels, coverage| {
+                let [a, b, c, d] = *coverage;
+                if (a | b | c | d) & 0x00ff_ffff == 0 {
+                    return;
+                }
+                if (a & 0x00ff_ffff) == 0x00ff_ffff && (b & c & d) & 0x00ff_ffff == 0x00ff_ffff {
+                    blend::blend_looked_up(pixels, &channels, &full);
+                    return;
+                }
+                let weights = coverage.map(|coverage| {
+                    let [one, two, three, _] = coverage.to_le_bytes().map(usize::from);
+                    let [one, two, three] = [first[one], green[two], last[three]];
+                    std::array::from_fn(|channel| one[channel] | two[channel] | three[channel])
+                });
+                blend::blend_looked_up(pixels, &channels, &weights);
+            });
+        }
     }
 }
 
@@ -1485,17 +1576,20 @@ mod tests {
         Ok(())
     }
 
-    /// One weight for each coverage, for all channels or for those of a pixel.
     fn weights(ink: &Ink, channel: usize) -> [u16; 256] {
-        let table = &ink.weights[channel % ink.weights.len()];
-        table.map(|weights| weights[channel])
+        match ink {
+            Ink::Monochrome(ink) => ink.layers.map(|[_, keep]| blend::FULL - keep[channel]),
+            Ink::Subpixel(ink) => ink.weights[channel % 3].map(|weights| weights[channel]),
+        }
     }
 
     #[test]
     fn a_table_of_a_subpixel_only_has_weights_in_its_channel() {
         for color in COLORS {
             let ink = Ink::new(color, true, &GlyphCorrection::from_env());
-            assert_eq!(ink.weights.len(), 3);
+            let Ink::Subpixel(ink) = ink else {
+                panic!("expected subpixel ink");
+            };
             for (subpixel, table) in ink.weights.iter().enumerate() {
                 assert!(table[1..].iter().all(|weights| weights[subpixel] > 0));
                 for channel in (0..4).filter(|channel| *channel != subpixel) {
@@ -1833,7 +1927,7 @@ mod tests {
                     });
                     let mut want = below.clone();
                     let channels = blend::channels(color);
-                    let table = &ink.weights[0];
+                    let table = weights(&ink, 0);
                     for y in 0..fast.height {
                         for x in 0..fast.width {
                             let cov = fast.row(y)[x];
@@ -1844,7 +1938,7 @@ mod tests {
                             let mut bytes = want[idx].to_le_bytes();
                             let w = table[usize::from(cov)];
                             for c in 0..4 {
-                                bytes[c] = blend::mix(channels[c], w[c], bytes[c]);
+                                bytes[c] = blend::mix(channels[c], w, bytes[c]);
                             }
                             want[idx] = u32::from_le_bytes(bytes);
                         }
@@ -2190,6 +2284,232 @@ mod tests {
                             "case {width}x{height} ({bw}x{bh}) angle={angle} scale={scale} at ({x},{y})"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ink_monochrome_and_subpixel_match_reference_exhaustively() {
+        let correction = GlyphCorrection::from_env();
+        assert!(std::mem::size_of::<Ink>() <= 16);
+
+        let reference_weight =
+            |color: Color, is_subpixel: bool, channel_brightness: f32, cov: u8| {
+                let [b, g, r, alpha] = color;
+                let brightness = 0.30 * r + 0.59 * g + 0.11 * b;
+                let contrast = if is_subpixel {
+                    correction.subpixel_enhanced_contrast
+                } else {
+                    correction.grayscale_enhanced_contrast
+                } * (4.0 * (0.75 - brightness)).clamp(0.0, 1.0);
+                let [x, y, z, w] = correction.gamma_ratios;
+                let coverage = f32::from(cov) / 255.0;
+                let contrasted = coverage * (contrast + 1.0) / (coverage * contrast + 1.0);
+                let gamma =
+                    (x * channel_brightness + y) * contrasted + (z * channel_brightness + w);
+                let corrected = contrasted + contrasted * (1.0 - contrasted) * gamma;
+                blend::weight(corrected.clamp(0.0, 1.0) * alpha)
+            };
+
+        let rgb_samples: [[f32; 3]; 5] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.5, 0.5, 0.5],
+            [0.13, 0.47, 0.89],
+            [0.91, 0.27, 0.19],
+        ];
+        let alphas = [0.0f32, 0.25, 0.5, 0.75, 1.0];
+        let dst_seed: Vec<u32> = (0..256u32)
+            .map(|i| {
+                let b = i as u8;
+                u32::from_le_bytes([
+                    b,
+                    b.wrapping_mul(7).wrapping_add(13),
+                    !b,
+                    b.wrapping_mul(11).wrapping_add(37),
+                ])
+            })
+            .collect();
+
+        for [b, g, r] in rgb_samples {
+            for alpha in alphas {
+                let color = [b, g, r, alpha];
+                let ch = blend::channels(color);
+                let brightness = 0.30 * r + 0.59 * g + 0.11 * b;
+
+                let mono_ink = Ink::new(color, false, &correction);
+                let mut mono_buf = Vec::new();
+                let mono_tile = Tile::build(&mut mono_buf, 256, 3, |y, row| {
+                    for (x, slot) in row.iter_mut().enumerate() {
+                        *slot = match y {
+                            0 => x as u8,
+                            1 => {
+                                if (x / 4) % 3 == 0 {
+                                    0
+                                } else if (x / 4) % 3 == 1 {
+                                    255
+                                } else {
+                                    ((x * 37 + 11) & 0xff) as u8
+                                }
+                            }
+                            _ => 255,
+                        };
+                    }
+                });
+                let stride = 260;
+                let below: Vec<u32> = (0..stride * 3)
+                    .map(|i| dst_seed[(i * 19 + i / stride * 7) & 0xff])
+                    .collect();
+                let mut got = below.clone();
+                mono_ink.blend_monochrome(&mut got, stride, mono_tile);
+                let mut expected = below.clone();
+                for y in 0..3 {
+                    for x in 0..256 {
+                        let cov = mono_tile.row(y)[x];
+                        let w = reference_weight(color, false, brightness, cov);
+                        let px = &mut expected[y * stride + x];
+                        let mut bytes = px.to_le_bytes();
+                        for c in 0..4 {
+                            bytes[c] = blend::mix(ch[c], w, bytes[c]);
+                        }
+                        *px = u32::from_le_bytes(bytes);
+                    }
+                }
+                assert_eq!(got, expected, "mono exhaustive color={color:?}");
+
+                let sub_ink = Ink::new(color, true, &correction);
+                let mut sub_buf = Vec::new();
+                let sub_tile = Tile::build(&mut sub_buf, 256, 3, |y, row| {
+                    for (x, slot) in row.iter_mut().enumerate() {
+                        let high = ((x * 53 + y * 17) & 0xff) as u8;
+                        *slot = match y {
+                            0 => u32::from_le_bytes([
+                                x as u8,
+                                (x.wrapping_mul(3) & 0xff) as u8,
+                                (255 - x) as u8,
+                                high,
+                            ]),
+                            1 => {
+                                if (x / 4) % 3 == 0 {
+                                    u32::from_le_bytes([0, 0, 0, high])
+                                } else if (x / 4) % 3 == 1 {
+                                    u32::from_le_bytes([255, 255, 255, high])
+                                } else {
+                                    u32::from_le_bytes([
+                                        255,
+                                        ((x * 29) & 0xff) as u8,
+                                        ((x * 43 + 7) & 0xff) as u8,
+                                        high,
+                                    ])
+                                }
+                            }
+                            _ => u32::from_le_bytes([255, 255, 255, high]),
+                        };
+                    }
+                });
+                for is_bgr in [false, true] {
+                    let mut got = below.clone();
+                    sub_ink.blend_subpixel(&mut got, stride, sub_tile, is_bgr);
+                    let mut expected = below.clone();
+                    for y in 0..3 {
+                        for x in 0..256 {
+                            let cov = sub_tile.row(y)[x].to_le_bytes();
+                            let px = &mut expected[y * stride + x];
+                            let mut bytes = px.to_le_bytes();
+                            let ch_bright = [b, g, r];
+                            for c in 0..3 {
+                                let sub = if is_bgr { 2 - c } else { c };
+                                let w = reference_weight(color, true, ch_bright[c], cov[sub]);
+                                bytes[c] = blend::mix(ch[c], w, bytes[c]);
+                            }
+                            *px = u32::from_le_bytes(bytes);
+                        }
+                    }
+                    assert_eq!(
+                        got, expected,
+                        "subpixel exhaustive color={color:?} is_bgr={is_bgr}"
+                    );
+                }
+            }
+        }
+
+        for width in 1..=15usize {
+            let stride = width + 7;
+            let below: Vec<u32> = (0..stride * 2)
+                .map(|i| dst_seed[(i * 23 + 5) & 0xff])
+                .collect();
+            for color in [[0.13, 0.47, 0.89, 1.0], [0.91, 0.27, 0.19, 0.5]] {
+                let ch = blend::channels(color);
+                let brightness = 0.30 * color[2] + 0.59 * color[1] + 0.11 * color[0];
+                let mono_ink = Ink::new(color, false, &correction);
+                let mut mono_buf = Vec::new();
+                let mono_tile = Tile::build(&mut mono_buf, width, 2, |y, row| {
+                    for (x, slot) in row.iter_mut().enumerate() {
+                        *slot = if y == 0 {
+                            255
+                        } else {
+                            ((x * 47 + 19) & 0xff) as u8
+                        };
+                    }
+                });
+                let mut got = below.clone();
+                with_whole_blocks(&mut got, stride, &mono_tile, |pixels, stride| {
+                    mono_ink.blend_monochrome(pixels, stride, mono_tile);
+                });
+                let mut expected = below.clone();
+                for y in 0..2 {
+                    for x in 0..width {
+                        let w = reference_weight(color, false, brightness, mono_tile.row(y)[x]);
+                        let px = &mut expected[y * stride + x];
+                        let mut bytes = px.to_le_bytes();
+                        for c in 0..4 {
+                            bytes[c] = blend::mix(ch[c], w, bytes[c]);
+                        }
+                        *px = u32::from_le_bytes(bytes);
+                    }
+                }
+                assert_eq!(got, expected, "mono tail width={width} color={color:?}");
+
+                let sub_ink = Ink::new(color, true, &correction);
+                let mut sub_buf = Vec::new();
+                let sub_tile = Tile::build(&mut sub_buf, width, 2, |y, row| {
+                    for (x, slot) in row.iter_mut().enumerate() {
+                        *slot = if y == 0 {
+                            0xaa_ff_ffff
+                        } else {
+                            u32::from_le_bytes([
+                                ((x * 31 + 5) & 0xff) as u8,
+                                ((x * 61 + 11) & 0xff) as u8,
+                                ((x * 89 + 17) & 0xff) as u8,
+                                0x55,
+                            ])
+                        };
+                    }
+                });
+                for is_bgr in [false, true] {
+                    let mut got = below.clone();
+                    with_whole_blocks(&mut got, stride, &sub_tile, |pixels, stride| {
+                        sub_ink.blend_subpixel(pixels, stride, sub_tile, is_bgr);
+                    });
+                    let mut expected = below.clone();
+                    for y in 0..2 {
+                        for x in 0..width {
+                            let cov = sub_tile.row(y)[x].to_le_bytes();
+                            let px = &mut expected[y * stride + x];
+                            let mut bytes = px.to_le_bytes();
+                            for c in 0..3 {
+                                let sub = if is_bgr { 2 - c } else { c };
+                                let w = reference_weight(color, true, color[c], cov[sub]);
+                                bytes[c] = blend::mix(ch[c], w, bytes[c]);
+                            }
+                            *px = u32::from_le_bytes(bytes);
+                        }
+                    }
+                    assert_eq!(
+                        got, expected,
+                        "subpixel tail width={width} color={color:?} is_bgr={is_bgr}"
+                    );
                 }
             }
         }
