@@ -1,5 +1,7 @@
 [workspace]
 resolver = "2"
+# The released wgpu-hal with one change for Android. Only a build that patches it in uses it.
+exclude = ["crates/wgpu-hal"]
 members = [
     "crates/bench_metrics",
     "crates/gpui",
