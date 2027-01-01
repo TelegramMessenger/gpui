@@ -37,10 +37,10 @@ use crate::linux::{
 };
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
-    Coalesced, CursorStyle, ForegroundExecutor, ForegroundSession, GraphicalEnvironment,
-    HeadlessWindows, PathPromptOptions, Platform, PlatformCallbacks, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, Task,
-    WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    ClipboardReadError, Coalesced, CursorStyle, ForegroundExecutor, ForegroundSession,
+    GraphicalEnvironment, HeadlessWindows, PathPromptOptions, Platform, PlatformCallbacks,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
+    Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{
@@ -1289,6 +1289,18 @@ impl Platform for LinuxPlatform {
             .map(normalize_clipboard_text)
     }
 
+    fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        let read = self
+            .connection
+            .borrow()
+            .read_clipboard_async(kind, &self.clipboard_image_preferences.borrow());
+        let executor = self.with_common(|common| common.foreground_executor.background_executor());
+        executor.spawn(async move { Ok(read.await?.map(normalize_clipboard_text)) })
+    }
+
     #[cfg(feature = "wayland")]
     fn clipboard_formats(&self) -> Option<Rc<dyn gpui::ClipboardFormats>> {
         match &*self.connection.borrow() {
@@ -1914,16 +1926,6 @@ pub(super) const TRANSFER_TIME: Duration = Duration::from_secs(30);
 #[cfg(any(feature = "x11", feature = "wayland"))]
 pub(super) const CLIPBOARD_MAX_BYTES: usize = 256 * 1024 * 1024;
 
-/// Reads a pasted item. See [`read_fd_with_limit`] for what ends it.
-#[cfg(feature = "wayland")]
-pub(super) fn read_fd_with_timeout(
-    fd: filedescriptor::FileDescriptor,
-    timeout: Duration,
-) -> Result<Vec<u8>> {
-    let deadline = std::time::Instant::now() + TRANSFER_TIME;
-    read_fd_with_limit(fd, timeout, CLIPBOARD_MAX_BYTES, deadline)
-}
-
 /// Reads a pipe into memory. See [`copy_fd`] for what ends it.
 #[cfg(feature = "wayland")]
 pub(super) fn read_fd_with_limit(
@@ -1954,7 +1956,7 @@ pub(super) fn copy_fd(
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
-            anyhow::bail!("the source took too long to write all data to the pipe");
+            anyhow::bail!("timed out before the source wrote all data to the pipe");
         }
         let timeout = left.min(timeout);
         let mut poll_fds = [filedescriptor::pollfd {
@@ -3826,10 +3828,21 @@ mod tests {
     }
 
     #[cfg(feature = "wayland")]
-    mod read_fd_with_timeout {
-        use super::super::{PIPE_READ_TIMEOUT, read_fd_with_limit, read_fd_with_timeout};
+    mod read_fd_with_limit {
+        use super::super::{
+            CLIPBOARD_MAX_BYTES, PIPE_READ_TIMEOUT, TRANSFER_TIME, read_fd_with_limit,
+        };
         use std::io::Write as _;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
+
+        fn read(fd: filedescriptor::FileDescriptor, timeout: Duration) -> anyhow::Result<Vec<u8>> {
+            read_fd_with_limit(
+                fd,
+                timeout,
+                CLIPBOARD_MAX_BYTES,
+                Instant::now() + TRANSFER_TIME,
+            )
+        }
 
         #[test]
         fn reads_data_written_before_close() {
@@ -3837,7 +3850,7 @@ mod tests {
             pipe.write.write_all(b"hello clipboard").unwrap();
             drop(pipe.write);
 
-            let bytes = read_fd_with_timeout(pipe.read, PIPE_READ_TIMEOUT).unwrap();
+            let bytes = read(pipe.read, PIPE_READ_TIMEOUT).unwrap();
             assert_eq!(bytes, b"hello clipboard");
         }
 
@@ -3883,7 +3896,7 @@ mod tests {
             let pipe = filedescriptor::Pipe::new().unwrap();
             drop(pipe.write);
 
-            let bytes = read_fd_with_timeout(pipe.read, PIPE_READ_TIMEOUT).unwrap();
+            let bytes = read(pipe.read, PIPE_READ_TIMEOUT).unwrap();
             assert!(bytes.is_empty());
         }
 
@@ -3892,7 +3905,7 @@ mod tests {
             let pipe = filedescriptor::Pipe::new().unwrap();
             let _open_writer = pipe.write;
 
-            let err = read_fd_with_timeout(pipe.read, Duration::from_millis(50)).unwrap_err();
+            let err = read(pipe.read, Duration::from_millis(50)).unwrap_err();
             assert!(
                 err.to_string().contains("timed out"),
                 "unexpected error: {err}"
@@ -3905,7 +3918,7 @@ mod tests {
             pipe.write.write_all(b"partial").unwrap();
             let _open_writer = pipe.write;
 
-            let err = read_fd_with_timeout(pipe.read, Duration::from_millis(50)).unwrap_err();
+            let err = read(pipe.read, Duration::from_millis(50)).unwrap_err();
             assert!(
                 err.to_string().contains("timed out"),
                 "unexpected error: {err}"
@@ -3930,9 +3943,42 @@ mod tests {
             });
             // The total transfer (~480ms) exceeds the timeout; this only
             // passes because the timeout is re-armed per chunk.
-            let bytes = read_fd_with_timeout(pipe.read, timeout).unwrap();
+            let bytes = read(pipe.read, timeout).unwrap();
             writer.join().unwrap();
             assert_eq!(bytes, vec![b'x'; 1000 * chunks]);
+        }
+
+        #[test]
+        fn times_out_while_writer_keeps_writing() {
+            let pipe = filedescriptor::Pipe::new().unwrap();
+            // Writes until the reader gives up and closes its end.
+            let writer = std::thread::spawn({
+                let mut write = pipe.write;
+                move || while write.write_all(b"x").is_ok() {}
+            });
+
+            // The limit only ends a failing test.
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let err =
+                read_fd_with_limit(pipe.read, PIPE_READ_TIMEOUT, 10 << 20, deadline).unwrap_err();
+            writer.join().unwrap();
+            assert!(
+                err.to_string().contains("timed out"),
+                "unexpected error: {err}"
+            );
+        }
+
+        #[test]
+        fn accepts_no_more_than_the_limit() {
+            for (len, accepted) in [(10_000, true), (10_001, false)] {
+                let mut pipe = filedescriptor::Pipe::new().unwrap();
+                pipe.write.write_all(&vec![b'x'; len]).unwrap();
+                drop(pipe.write);
+
+                let deadline = Instant::now() + PIPE_READ_TIMEOUT;
+                let result = read_fd_with_limit(pipe.read, PIPE_READ_TIMEOUT, 10_000, deadline);
+                assert_eq!(result.is_ok(), accepted, "{len} bytes: {result:?}");
+            }
         }
 
         #[test]
@@ -3944,7 +3990,7 @@ mod tests {
                 (0..300).any(|_| pipe.write.write_all(&chunk).is_err())
             });
 
-            let result = read_fd_with_timeout(pipe.read, PIPE_READ_TIMEOUT);
+            let result = read(pipe.read, PIPE_READ_TIMEOUT);
             assert!(
                 result.is_err(),
                 "accepted {:?} bytes",
@@ -3964,7 +4010,7 @@ mod tests {
                 let payload = payload.clone();
                 move || write.write_all(&payload).unwrap()
             });
-            let bytes = read_fd_with_timeout(pipe.read, PIPE_READ_TIMEOUT).unwrap();
+            let bytes = read(pipe.read, PIPE_READ_TIMEOUT).unwrap();
             writer.join().unwrap();
             assert_eq!(bytes, payload);
         }

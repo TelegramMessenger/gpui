@@ -6,7 +6,7 @@ fn invalid_utf8_falls_back_to_the_other_text_type() {
     struct Source(&'static str);
 
     impl ReceiveData for Source {
-        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool {
             let bytes: &[u8] = if mime_type == self.0 {
                 &[0xff]
             } else {
@@ -19,6 +19,7 @@ fn invalid_utf8_falls_back_to_the_other_text_type() {
             File::from(fd.try_clone_to_owned().unwrap())
                 .write_all(bytes)
                 .unwrap();
+            true
         }
     }
 
@@ -48,12 +49,13 @@ fn an_empty_text_gives_way_to_an_image() {
     }
 
     impl ReceiveData for Source {
-        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool {
             let is_image = mime_type == "image/png";
             File::from(fd.try_clone_to_owned().unwrap())
                 .write_all(if is_image { self.image } else { self.text })
                 .unwrap();
             self.requests.borrow_mut().push(mime_type);
+            true
         }
     }
 
@@ -91,7 +93,7 @@ fn text_with_damaged_utf8_is_pasted_without_a_better_type() {
     struct Source;
 
     impl ReceiveData for Source {
-        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool {
             let bytes: &[u8] = match mime_type.as_str() {
                 "UTF8_STRING" => "naïve\r\n".as_bytes(),
                 "image/png" => b"png",
@@ -100,6 +102,7 @@ fn text_with_damaged_utf8_is_pasted_without_a_better_type() {
             File::from(fd.try_clone_to_owned().unwrap())
                 .write_all(bytes)
                 .unwrap();
+            true
         }
     }
 
@@ -130,8 +133,9 @@ fn only_the_drag_offer_can_authorize_a_file_transfer() {
     struct Source(u32);
 
     impl ReceiveData for Source {
-        fn receive_data(&self, _: String, _: BorrowedFd<'_>) {
+        fn receive_data(&self, _: String, _: BorrowedFd<'_>) -> bool {
             panic!("checking an offer should not request data");
+            true
         }
     }
 
@@ -154,7 +158,7 @@ fn invalid_utf8_retries_rfc2045_utf8_aliases_at_most_once() {
     }
 
     impl ReceiveData for Source {
-        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool {
             self.requests.borrow_mut().push(mime_type.clone());
             let bytes: &[u8] = if mime_type == self.valid_mime {
                 "café\r\n".as_bytes()
@@ -164,6 +168,7 @@ fn invalid_utf8_retries_rfc2045_utf8_aliases_at_most_once() {
             File::from(fd.try_clone_to_owned().unwrap())
                 .write_all(bytes)
                 .unwrap();
+            true
         }
     }
 
@@ -201,7 +206,7 @@ fn invalid_utf8_checks_all_utf8_candidates_after_preferred_types_fail() {
     }
 
     impl ReceiveData for Source {
-        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool {
             self.requests.borrow_mut().push(mime_type.clone());
             let bytes: &[u8] = match mime_type.as_str() {
                 "text/plain; charset=UTF-8" => b"ok",
@@ -210,6 +215,7 @@ fn invalid_utf8_checks_all_utf8_candidates_after_preferred_types_fail() {
             File::from(fd.try_clone_to_owned().unwrap())
                 .write_all(bytes)
                 .unwrap();
+            true
         }
     }
 
@@ -240,7 +246,7 @@ fn invalid_utf8_retry_stops_immediately_on_stalled_transfer() {
     }
 
     impl ReceiveData for Source {
-        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool {
             let mut file = File::from(fd.try_clone_to_owned().unwrap());
             let held = match mime_type.as_str() {
                 "text/plain;charset=utf-8" => {
@@ -254,6 +260,7 @@ fn invalid_utf8_retry_stops_immediately_on_stalled_transfer() {
                 }
             };
             self.requests.borrow_mut().push((mime_type, held));
+            true
         }
     }
 
@@ -281,11 +288,12 @@ fn invalid_utf8_limits_distinct_text_transfers() {
     struct Source(Cell<usize>);
 
     impl ReceiveData for Source {
-        fn receive_data(&self, _: String, fd: BorrowedFd<'_>) {
+        fn receive_data(&self, _: String, fd: BorrowedFd<'_>) -> bool {
             self.0.set(self.0.get() + 1);
             File::from(fd.try_clone_to_owned().unwrap())
                 .write_all(&[0xff])
                 .unwrap();
+            true
         }
     }
 

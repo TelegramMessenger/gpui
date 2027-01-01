@@ -4,6 +4,7 @@ cfg_select! {
         use runner::NativeTest;
         mod accessibility;
         mod driver;
+        mod file_drop;
         mod macos;
         mod menu;
         mod input;

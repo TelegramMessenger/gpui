@@ -1,9 +1,9 @@
 use std::{path::PathBuf, rc::Rc};
 
 use gpui::{
-    AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind, CursorStyle,
-    GraphicalEnvironment, HeadlessWindows, PlatformDisplay, PlatformKeyboardLayout, PlatformWindow,
-    WindowAppearance, WindowParams, WindowingModes,
+    AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind, ClipboardReadError,
+    CursorStyle, GraphicalEnvironment, HeadlessWindows, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformWindow, Task, WindowAppearance, WindowParams, WindowingModes,
 };
 
 use super::LinuxKeyboardLayout;
@@ -241,6 +241,18 @@ impl DisplayConnection {
         preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
         dispatch!(self, connection => connection.read_clipboard(kind, preferences), headless => None)
+    }
+
+    pub(crate) fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+        preferences: &ClipboardImagePreferences,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        dispatch!(
+            self,
+            connection => connection.read_clipboard_async(kind, preferences),
+            headless => Task::ready(Ok(None))
+        )
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]

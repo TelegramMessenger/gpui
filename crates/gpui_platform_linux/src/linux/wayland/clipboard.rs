@@ -3,24 +3,25 @@ use std::{
     fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use calloop::{LoopHandle, PostAction};
+use calloop::{InsertError, LoopHandle, PostAction};
 use filedescriptor::{FileDescriptor, Pipe};
 use uuid::Uuid;
-use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
+use wayland_client::{Connection, Proxy as _, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::copied_files::{copied_files, paths_from_uri_list};
 use crate::linux::platform::{
-    DragOffer, PIPE_READ_TIMEOUT, TRANSFER_TIME, clipboard_files, is_utf8_plain_text,
-    read_fd_with_limit, read_fd_with_timeout,
+    CLIPBOARD_MAX_BYTES, DragOffer, PIPE_READ_TIMEOUT, TRANSFER_TIME, clipboard_files,
+    is_utf8_plain_text, read_fd_with_limit,
 };
 use gpui::{
-    BackgroundExecutor, ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString,
-    Image, ImageFormat, Task, clipboard_text_or_image, first_clipboard_image,
-    normalize_clipboard_line_endings, read_preferred_clipboard_image,
+    BackgroundExecutor, ClipboardEntry, ClipboardImagePreferences, ClipboardItem,
+    ClipboardReadError, ClipboardString, Image, ImageFormat, Task, clipboard_text_or_image,
+    first_clipboard_image, normalize_clipboard_line_endings, read_preferred_clipboard_image,
 };
 use gpui_util::ResultExt as _;
 
@@ -37,6 +38,8 @@ const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
 /// How many types of an offer count, as many as on X11.
 const MAX_OFFERED_TYPES: usize = 256;
 
+type ReadTask = Task<Result<Option<ClipboardItem>, ClipboardReadError>>;
+
 type SourceId = wayland_client::backend::ObjectId;
 
 pub(super) struct RetiredSource(pub(super) SourceId);
@@ -44,6 +47,7 @@ pub(super) struct RetiredSource(pub(super) SourceId);
 pub(crate) struct Clipboard {
     connection: Connection,
     loop_handle: LoopHandle<'static, ()>,
+    background_executor: BackgroundExecutor,
     self_mime: String,
 
     // Internal clipboard
@@ -135,18 +139,21 @@ impl Contents {
 }
 
 pub(crate) trait ReceiveData {
-    fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>);
+    /// Asks for the data to be written to `fd`. Returns whether the offer was still valid.
+    fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool;
 }
 
 impl ReceiveData for WlDataOffer {
-    fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+    fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool {
         self.receive(mime_type, fd);
+        self.is_alive()
     }
 }
 
 impl ReceiveData for ZwpPrimarySelectionOfferV1 {
-    fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+    fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool {
         self.receive(mime_type, fd);
+        self.is_alive()
     }
 }
 
@@ -156,6 +163,8 @@ pub(crate) struct DataOffer<T: ReceiveData> {
     pub(super) inner: T,
     mime_types: Vec<String>,
     stalled: Cell<bool>,
+    /// When the paste has to end, however many types it asks for.
+    deadline: Cell<Option<Instant>>,
 }
 
 impl<T: ReceiveData> DataOffer<T> {
@@ -164,6 +173,7 @@ impl<T: ReceiveData> DataOffer<T> {
             inner: offer,
             mime_types: Vec::new(),
             stalled: Cell::new(false),
+            deadline: Cell::new(None),
         }
     }
 
@@ -198,12 +208,42 @@ impl<T: ReceiveData> DataOffer<T> {
     /// Asks the source for a type, and returns the pipe that it arrives in.
     fn request(&self, connection: &Connection, mime_type: &str) -> Option<FileDescriptor> {
         let pipe = Pipe::new().ok()?;
-        self.inner.receive_data(mime_type.to_string(), unsafe {
+        let requested = self.inner.receive_data(mime_type.to_string(), unsafe {
             // SAFETY: The write end stays open through the receive request.
             BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
         });
+        // A newer offer can replace this one during a background read. Nothing
+        // is written then, which would look like empty contents.
+        if !requested {
+            return None;
+        }
         connection.flush().ok()?;
         Some(pipe.read)
+    }
+
+    /// Starts a paste that may take `time` for all the types it asks for together.
+    fn start_paste(&self, time: Duration) {
+        self.stalled.set(false);
+        self.deadline.set(Some(Instant::now() + time));
+    }
+
+    fn read_standard(
+        &self,
+        connection: &Connection,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
+        self.read_copied_files(connection)
+            .or_else(|| self.read_text_or_image(connection, preferences))
+            .or_else(|| self.read_encoded_text(connection))
+    }
+
+    fn read_primary(
+        &self,
+        connection: &Connection,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
+        self.read_text_or_image(connection, preferences)
+            .or_else(|| self.read_encoded_text(connection))
     }
 
     fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
@@ -212,7 +252,9 @@ impl<T: ReceiveData> DataOffer<T> {
         }
         let fd = self.request(connection, mime_type)?;
 
-        match read_fd_with_timeout(fd, PIPE_READ_TIMEOUT) {
+        let deadline = self.deadline.get();
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + TRANSFER_TIME);
+        match read_fd_with_limit(fd, PIPE_READ_TIMEOUT, CLIPBOARD_MAX_BYTES, deadline) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
                 log::error!("error reading clipboard pipe: {err:?}");
@@ -349,10 +391,15 @@ pub(super) fn remove_offer<T: ReceiveData + PartialEq>(offers: &mut Vec<DataOffe
 }
 
 impl Clipboard {
-    pub(super) fn new(connection: Connection, loop_handle: LoopHandle<'static, ()>) -> Self {
+    pub(super) fn new(
+        connection: Connection,
+        loop_handle: LoopHandle<'static, ()>,
+        background_executor: BackgroundExecutor,
+    ) -> Self {
         Self {
             connection,
             loop_handle,
+            background_executor,
             // Not the process ID, which two sandboxed apps can share.
             self_mime: format!("application/x-gpui-clipboard-{}", Uuid::new_v4()),
 
@@ -590,12 +637,9 @@ impl Clipboard {
         if let Some(cached) = self.cached_read.clone() {
             return Some(cached);
         }
-        offer.stalled.set(false);
-
-        let item = offer
-            .read_copied_files(&self.connection)
-            .or_else(|| offer.read_text_or_image(&self.connection, preferences))
-            .or_else(|| offer.read_encoded_text(&self.connection))?;
+        // This blocks the UI.
+        offer.start_paste(PIPE_READ_TIMEOUT);
+        let item = offer.read_standard(&self.connection, preferences)?;
 
         self.cached_read = Some(item.clone());
         Some(item)
@@ -652,7 +696,6 @@ impl Clipboard {
         if let Some(cached) = self.cached_primary_read.clone() {
             return Some(cached);
         }
-        offer.stalled.set(false);
 
         // A clipboard manager can repeat the marker after the contents are gone.
         if let Some(contents) = &self.primary_contents
@@ -661,55 +704,116 @@ impl Clipboard {
             return Some(contents.clone());
         }
 
-        let item = offer
-            .read_text_or_image(&self.connection, preferences)
-            .or_else(|| offer.read_encoded_text(&self.connection))?;
+        offer.start_paste(PIPE_READ_TIMEOUT);
+        let item = offer.read_primary(&self.connection, preferences)?;
 
         self.cached_primary_read = Some(item.clone());
         Some(item)
     }
 
-    pub(super) fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
-        // The receiver may have supplied a blocking descriptor. The duplicate shares its mode.
-        if FileDescriptor::dup(&fd)
-            .and_then(|mut fd| fd.set_non_blocking(true))
-            .log_err()
-            .is_none()
-        {
-            return;
+    pub(super) fn read_async(&self, preferences: &ClipboardImagePreferences) -> ReadTask {
+        if let Some(contents) = self.own_contents() {
+            return Task::ready(Ok(contents.item(preferences)));
         }
-        let file = File::from(fd);
-        let mut written = 0;
-        let mut write_pending = move |mut file: &File| {
-            while written < bytes.len() {
-                match file.write(&bytes[written..]) {
-                    Ok(0) => break,
-                    Ok(n) => written += n,
-                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => return PostAction::Continue,
-                    Err(err) => {
-                        log::error!("Failed to write clipboard data: {err}");
-                        break;
-                    }
-                }
-            }
-            PostAction::Remove
-        };
+        if self.cached_read.is_some() {
+            return Task::ready(Ok(self.cached_read.clone()));
+        }
+        self.read_offer_async(&self.current_offer, preferences, DataOffer::read_standard)
+    }
 
-        // Regular files and /dev/null accept writes but cannot be watched by epoll.
-        if matches!(write_pending(&file), PostAction::Continue) {
-            self.loop_handle
-                .insert_source(
-                    calloop::generic::Generic::new(
-                        file,
-                        calloop::Interest::WRITE,
-                        calloop::Mode::Level,
-                    ),
-                    move |_, file, _| Ok(write_pending(file)),
-                )
-                .log_err();
+    pub(super) fn read_primary_async(&self, preferences: &ClipboardImagePreferences) -> ReadTask {
+        if self.primary_contents_unannounced {
+            return Task::ready(Ok(self.primary_contents.clone()));
+        }
+        let Some(offer) = &self.current_primary_offer else {
+            return Task::ready(Ok(None));
+        };
+        if self.cached_primary_read.is_some() {
+            return Task::ready(Ok(self.cached_primary_read.clone()));
+        }
+        if self.primary_contents.is_some() && offer.has_mime_type(&self.self_mime) {
+            return Task::ready(Ok(self.primary_contents.clone()));
+        }
+        self.read_offer_async(
+            &self.current_primary_offer,
+            preferences,
+            DataOffer::read_primary,
+        )
+    }
+
+    fn read_offer_async<T: ReceiveData + Clone + Send + 'static>(
+        &self,
+        offer: &Option<DataOffer<T>>,
+        preferences: &ClipboardImagePreferences,
+        read: fn(&DataOffer<T>, &Connection, &ClipboardImagePreferences) -> Option<ClipboardItem>,
+    ) -> ReadTask {
+        let Some(offer) = offer.clone() else {
+            return Task::ready(Ok(None));
+        };
+        let connection = self.connection.clone();
+        let preferences = preferences.clone();
+        self.background_executor.spawn_blocking(move || {
+            offer.start_paste(TRANSFER_TIME);
+            Ok(read(&offer, &connection, &preferences))
+        })
+    }
+
+    pub(super) fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+        // The receiver may have supplied a blocking descriptor. Writing more than a pipe
+        // holds would then stop the event loop until the receiver reads. The duplicate
+        // shares its mode.
+        let Some(mut mode) = FileDescriptor::dup(&fd)
+            .and_then(|mut fd| fd.set_non_blocking(true).map(|()| fd))
+            .log_err()
+        else {
+            return;
+        };
+        let bytes = Arc::new(bytes);
+        let mut written = 0;
+        let inserted = self.loop_handle.insert_source(
+            calloop::generic::Generic::new(
+                File::from(fd),
+                calloop::Interest::WRITE,
+                calloop::Mode::Level,
+            ),
+            {
+                let bytes = bytes.clone();
+                move |_, file, _| Ok(write_available(&mut &**file, &bytes, &mut written))
+            },
+        );
+        let Err(InsertError { inserted, error }) = inserted else {
+            return;
+        };
+        // epoll rejects regular files and `/dev/null`, which a receiver can pass
+        // instead of a pipe.
+        log::debug!("writing clipboard contents in the background: {error}");
+        let mut file = inserted.unwrap();
+        self.background_executor
+            .spawn_blocking(move || {
+                let result = mode
+                    .set_non_blocking(false)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| Ok(file.write_all(&bytes)?));
+                if let Err(err) = result {
+                    log::error!("error writing clipboard contents: {err:?}");
+                }
+            })
+            .detach();
+    }
+}
+
+/// Writes `bytes` from `written` on until `fd` is full, and returns whether to wait for more room.
+fn write_available(fd: &mut impl Write, bytes: &[u8], written: &mut usize) -> PostAction {
+    while *written < bytes.len() {
+        match fd.write(&bytes[*written..]) {
+            Ok(0) => return PostAction::Remove,
+            Ok(n) => *written += n,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return PostAction::Continue,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return PostAction::Remove,
         }
     }
+    PostAction::Remove
 }
 
 #[cfg(test)]
@@ -726,7 +830,7 @@ mod stalled_source_tests {
     }
 
     impl ReceiveData for Source {
-        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool {
             let mut file = File::from(fd.try_clone_to_owned().unwrap());
             let is_text = mime_type == TEXT_MIME_TYPES[0];
             file.write_all(if is_text { self.text } else { b"image" })
@@ -734,6 +838,7 @@ mod stalled_source_tests {
             if !self.thawed.get() && !(is_text && self.sends_text) {
                 self.requests.borrow_mut().push((mime_type, file));
             }
+            true
         }
     }
 
@@ -799,14 +904,21 @@ mod offer_tests;
 mod tests {
     use super::*;
     use calloop::EventLoop;
-    use std::{io::Read as _, os::unix::net::UnixStream, sync::mpsc, thread, time::Duration};
+    use gpui::TestAppContext;
+    use std::{
+        io::{Read as _, Seek as _},
+        os::unix::net::UnixStream,
+        sync::{Mutex, mpsc},
+        thread,
+        time::Duration,
+    };
 
-    #[test]
-    fn primary_selection_sends_only_offered_text_formats() {
+    #[gpui::test]
+    fn primary_selection_sends_only_offered_text_formats(cx: &mut TestAppContext) {
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
         let mut event_loop = EventLoop::try_new().unwrap();
-        let mut clipboard = Clipboard::new(connection, event_loop.handle());
+        let mut clipboard = Clipboard::new(connection, event_loop.handle(), cx.executor());
         clipboard.set_primary(ClipboardItem::new_string("sample".into()));
 
         let mut receive = |mime: &str| {
@@ -825,12 +937,12 @@ mod tests {
         assert!(receive("image/png").is_empty());
     }
 
-    #[test]
-    fn written_items_can_be_read_before_the_compositor_answers() {
+    #[gpui::test]
+    fn written_items_can_be_read_before_the_compositor_answers(cx: &mut TestAppContext) {
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
         let event_loop = calloop::EventLoop::try_new().unwrap();
-        let mut clipboard = Clipboard::new(connection, event_loop.handle());
+        let mut clipboard = Clipboard::new(connection, event_loop.handle(), cx.executor());
         let preferences = ClipboardImagePreferences::new(&[]);
         let item = ClipboardItem::new_string("new".into());
 
@@ -887,13 +999,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn clipboards_with_the_same_process_id_do_not_claim_each_others_offers() {
+    #[gpui::test]
+    fn clipboards_with_the_same_process_id_do_not_claim_each_others_offers(
+        cx: &mut TestAppContext,
+    ) {
         let clipboard = || {
             let (client, _server) = UnixStream::pair().unwrap();
             let connection = Connection::from_socket(client).unwrap();
             let event_loop = calloop::EventLoop::try_new().unwrap();
-            Clipboard::new(connection, event_loop.handle())
+            Clipboard::new(connection, event_loop.handle(), cx.executor())
         };
         // Sandboxed apps have their own process IDs, so two of them can have the same one.
         assert_ne!(clipboard().self_mime(), clipboard().self_mime());
@@ -905,7 +1019,9 @@ mod tests {
         struct Offer(u32);
 
         impl ReceiveData for Offer {
-            fn receive_data(&self, _mime_type: String, _fd: BorrowedFd<'_>) {}
+            fn receive_data(&self, _mime_type: String, _fd: BorrowedFd<'_>) -> bool {
+                true
+            }
         }
 
         let mut offers = Vec::new();
@@ -918,40 +1034,176 @@ mod tests {
         assert_eq!(push_offer(&mut offers, Offer(6)), Some(Offer(1)));
     }
 
+    /// Writes its text when asked, unless a newer offer replaced it.
+    #[derive(Clone)]
+    struct TextSource {
+        requests: Arc<Mutex<usize>>,
+        alive: bool,
+    }
+
+    impl ReceiveData for TextSource {
+        fn receive_data(&self, _: String, fd: BorrowedFd<'_>) -> bool {
+            *self.requests.lock().unwrap() += 1;
+            if self.alive {
+                File::from(fd.try_clone_to_owned().unwrap())
+                    .write_all(b"text")
+                    .unwrap();
+            }
+            self.alive
+        }
+    }
+
+    #[gpui::test]
+    async fn an_async_read_does_not_wait_on_the_calling_thread(cx: &mut TestAppContext) {
+        let text = ClipboardItem::new_string("text".into());
+        for (alive, expected) in [(true, Some(text)), (false, None)] {
+            let (client, _server) = UnixStream::pair().unwrap();
+            let connection = Connection::from_socket(client).unwrap();
+            let event_loop = EventLoop::try_new().unwrap();
+            let clipboard = Clipboard::new(connection, event_loop.handle(), cx.executor());
+            let requests = Arc::new(Mutex::new(0));
+            let mut offer = DataOffer::new(TextSource {
+                requests: requests.clone(),
+                alive,
+            });
+            offer.add_mime_type("UTF8_STRING".into());
+
+            let preferences = ClipboardImagePreferences::default();
+            let read =
+                clipboard.read_offer_async(&Some(offer), &preferences, DataOffer::read_primary);
+            assert_eq!(*requests.lock().unwrap(), 0);
+            assert_eq!(read.await, Ok(expected));
+            assert_eq!(*requests.lock().unwrap(), 1);
+        }
+    }
+
+    #[gpui::test]
+    fn sending_to_a_file_writes_it_in_the_background(cx: &mut TestAppContext) {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut event_loop = EventLoop::<()>::try_new().unwrap();
+        let clipboard = Clipboard::new(connection, event_loop.handle(), cx.executor());
+
+        let path = std::env::temp_dir().join(format!("gpui-clipboard-{}", std::process::id()));
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let null = File::options().write(true).open("/dev/null").unwrap();
+
+        clipboard.send_bytes(file.try_clone().unwrap().into(), b"text".to_vec());
+        clipboard.send_bytes(null.into(), b"text".to_vec());
+        // kqueue accepts files, so they are written here on FreeBSD.
+        event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
+        cx.run_until_parked();
+
+        let mut written = String::new();
+        file.rewind().unwrap();
+        file.read_to_string(&mut written).unwrap();
+        assert_eq!(written, "text");
+    }
+
     #[test]
-    fn paste_to_dev_null_does_not_panic() {
+    fn writing_retries_interruptions_and_stops_when_nothing_is_accepted() {
+        struct Receiver(Vec<std::io::Result<usize>>);
+
+        impl Write for Receiver {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.0.remove(0)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut written = 0;
+        let mut receiver = Receiver(vec![
+            Ok(1),
+            Err(ErrorKind::Interrupted.into()),
+            Ok(1),
+            Err(ErrorKind::WouldBlock.into()),
+            Ok(0),
+        ]);
+        assert!(matches!(
+            write_available(&mut receiver, b"text", &mut written),
+            PostAction::Continue
+        ));
+        assert_eq!(written, 2);
+        assert!(matches!(
+            write_available(&mut receiver, b"text", &mut written),
+            PostAction::Remove
+        ));
+        assert_eq!(written, 2);
+    }
+
+    #[test]
+    fn a_source_that_sends_steadily_cannot_outlast_the_paste() {
+        struct Source;
+
+        impl ReceiveData for Source {
+            fn receive_data(&self, _: String, fd: BorrowedFd<'_>) -> bool {
+                let mut file = File::from(fd.try_clone_to_owned().unwrap());
+                // Ends with the reader, or after the time that a failing test may take.
+                thread::spawn(move || {
+                    (0..400).all(|_| {
+                        thread::sleep(Duration::from_millis(5));
+                        file.write_all(b"x").is_ok()
+                    })
+                });
+                true
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut offer = DataOffer::new(Source);
+        offer.add_mime_type("UTF8_STRING".into());
+        offer.add_mime_type("image/png".into());
+        offer.start_paste(Duration::from_millis(50));
+        let preferences = ClipboardImagePreferences::new(&[]);
+        assert_eq!(offer.read_standard(&connection, &preferences), None);
+        assert!(offer.stalled.get());
+    }
+
+    #[gpui::test]
+    fn paste_to_dev_null_does_not_panic(cx: &mut TestAppContext) {
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
         let event_loop = EventLoop::try_new().unwrap();
-        let clipboard = Clipboard::new(connection, event_loop.handle());
+        let clipboard = Clipboard::new(connection, event_loop.handle(), cx.executor());
         let sink = File::create("/dev/null").unwrap();
 
         clipboard.send_bytes(sink.into(), b"sample".to_vec());
     }
 
-    #[test]
-    fn paste_to_a_regular_file_writes_all_bytes() {
+    #[gpui::test]
+    fn paste_to_a_regular_file_writes_all_bytes(cx: &mut TestAppContext) {
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
         let event_loop = EventLoop::try_new().unwrap();
-        let clipboard = Clipboard::new(connection, event_loop.handle());
+        let clipboard = Clipboard::new(connection, event_loop.handle(), cx.executor());
         let path = std::env::temp_dir().join(format!("gpui-paste-{}", Uuid::new_v4()));
         let writer = File::create_new(&path).unwrap();
         let mut reader = File::open(&path).unwrap();
         std::fs::remove_file(path).unwrap();
 
         clipboard.send_bytes(writer.into(), b"sample".to_vec());
+        cx.run_until_parked();
         let mut received = Vec::new();
         reader.read_to_end(&mut received).unwrap();
         assert_eq!(received, b"sample");
     }
 
-    #[test]
-    fn a_slow_paste_does_not_block_the_event_loop() {
+    #[gpui::test]
+    fn a_slow_paste_does_not_block_the_event_loop(cx: &mut TestAppContext) {
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
         let mut event_loop = EventLoop::try_new().unwrap();
-        let clipboard = Clipboard::new(connection, event_loop.handle());
+        let clipboard = Clipboard::new(connection, event_loop.handle(), cx.executor());
 
         // More than a pipe holds, so the transfer has to wait for the reader.
         let bytes = vec![7; 1 << 20];
@@ -987,11 +1239,12 @@ mod tests {
         struct Source(&'static str, &'static [u8]);
 
         impl ReceiveData for Source {
-            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool {
                 assert_eq!(mime_type, self.0);
                 File::from(fd.try_clone_to_owned().unwrap())
                     .write_all(self.1)
                     .unwrap();
+                true
             }
         }
 
@@ -1038,12 +1291,13 @@ mod tests {
         struct Source;
 
         impl ReceiveData for Source {
-            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool {
                 if mime_type == "image/png" {
                     File::from(fd.try_clone_to_owned().unwrap())
                         .write_all(b"png")
                         .unwrap();
                 }
+                true
             }
         }
 
@@ -1062,8 +1316,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn clipboard_contents_follow_the_source_that_offered_them() {
+    #[gpui::test]
+    fn clipboard_contents_follow_the_source_that_offered_them(cx: &mut TestAppContext) {
         use wayland_client::Proxy as _;
 
         let (client, _server) = UnixStream::pair().expect("Wayland sockets");
@@ -1073,7 +1327,7 @@ mod tests {
         let second_source = SourceId::null();
         let offer = WlDataOffer::inert(connection.backend().downgrade());
         let mut event_loop = calloop::EventLoop::try_new().expect("event loop");
-        let mut clipboard = Clipboard::new(connection, event_loop.handle());
+        let mut clipboard = Clipboard::new(connection, event_loop.handle(), cx.executor());
         let files = |path: &str| {
             let paths = gpui::ExternalPaths([path.into()].into_iter().collect());
             Contents::Item(gpui::ClipboardEntry::ExternalPaths(paths).into())
@@ -1135,7 +1389,9 @@ mod tests {
         struct Offer;
 
         impl ReceiveData for Offer {
-            fn receive_data(&self, _mime_type: String, _fd: BorrowedFd<'_>) {}
+            fn receive_data(&self, _mime_type: String, _fd: BorrowedFd<'_>) -> bool {
+                true
+            }
         }
 
         let mut offer = DataOffer::new(Offer);
@@ -1161,7 +1417,7 @@ mod tests {
         }
 
         impl ReceiveData for Source {
-            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool {
                 let mut file = File::from(fd.try_clone_to_owned().unwrap());
                 if let Some((_, bytes)) = self
                     .payloads
@@ -1173,6 +1429,7 @@ mod tests {
                 if self.stall_mime == Some(mime_type.as_str()) {
                     self.held.borrow_mut().push(file);
                 }
+                true
             }
         }
 
@@ -1327,12 +1584,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sending_to_a_receiver_that_is_not_reading_does_not_block_the_event_loop() {
+    #[gpui::test]
+    fn sending_to_a_receiver_that_is_not_reading_does_not_block_the_event_loop(
+        cx: &mut TestAppContext,
+    ) {
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
         let mut event_loop = EventLoop::<()>::try_new().unwrap();
-        let clipboard = Clipboard::new(connection, event_loop.handle());
+        let clipboard = Clipboard::new(connection, event_loop.handle(), cx.executor());
 
         // More than a pipe holds.
         let bytes = (0..1u32 << 18)

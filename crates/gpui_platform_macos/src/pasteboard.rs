@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use objc2::{class, msg_send, rc::Retained};
+use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 #[expect(
     deprecated,
     reason = "Preserve the existing file-copy pasteboard format"
@@ -62,67 +62,52 @@ impl Pasteboard {
         &self,
         image_preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
-        // SAFETY: The property list and its elements are checked before using their typed APIs.
-        unsafe {
-            // Check for file paths first
-            #[expect(
-                deprecated,
-                reason = "Preserve the existing file-copy pasteboard format"
-            )]
-            let filenames = self.inner.propertyListForType(NSFilenamesPboardType);
-            if let Some(filenames) = filenames
-                .as_ref()
-                .and_then(|filenames| filenames.downcast_ref::<NSArray>())
-            {
-                let mut paths = SmallVec::new();
-                for file in filenames {
-                    if let Some(file) = file.downcast_ref::<NSString>()
-                        && let Some(data) = file.dataUsingEncoding(NSUTF8StringEncoding)
-                        && let Ok(path) = String::from_utf8(data.to_vec())
-                        && valid_filename(&path)
-                    {
-                        paths.push(PathBuf::from(path));
-                    }
-                }
-                if let Some(urls) = self
-                    .inner
-                    .readObjectsForClasses_options(&NSArray::from_slice(&[class!(NSURL)]), None)
-                {
-                    let files = urls
-                        .iter()
-                        .filter_map(|value| {
-                            value
-                                .downcast::<objc2_foundation::NSURL>()
-                                .ok()
-                                .filter(|url| url.isFileURL())
-                        })
-                        .collect::<Vec<_>>();
-                    if files.iter().any(|url| !is_local_file(url)) {
-                        paths = files
-                            .iter()
-                            .filter(|url| is_local_file(url))
-                            .filter_map(|url| url.to_file_path())
-                            .collect();
-                    }
-                }
-                if !paths.is_empty() {
-                    let mut entries = vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths))];
+        // Check for file paths first
+        if let Some(paths) = self.read_local_paths() {
+            let mut entries = vec![ClipboardEntry::ExternalPaths(paths)];
 
-                    // Also include the string representation so text editors can
-                    // paste the path as text.
-                    if let Some(string_item) = self.read_string_from_pasteboard() {
-                        entries.push(string_item);
-                    }
-
-                    return Some(ClipboardItem { entries });
-                }
+            // Also include the string representation so text editors can
+            // paste the path as text.
+            if let Some(string_item) = self.read_string_from_pasteboard() {
+                entries.push(string_item);
             }
+
+            return Some(ClipboardItem { entries });
         }
 
         // Next, check for a plain string. An empty one gives way to an image.
         clipboard_text_or_image(self.read_string_from_pasteboard(), || {
             self.read_image(image_preferences)
         })
+    }
+
+    /// The copied files of this Mac. The names of files on another host would name local ones.
+    fn read_local_paths(&self) -> Option<ExternalPaths> {
+        let mut paths = read_external_paths(&self.inner)?;
+        // SAFETY: The array has only the class NSURL, and the type of each result is checked.
+        let urls = unsafe {
+            self.inner
+                .readObjectsForClasses_options(&NSArray::from_slice(&[class!(NSURL)]), None)
+        };
+        if let Some(urls) = urls {
+            let files = urls
+                .iter()
+                .filter_map(|value| {
+                    value
+                        .downcast::<objc2_foundation::NSURL>()
+                        .ok()
+                        .filter(|url| url.isFileURL())
+                })
+                .collect::<Vec<_>>();
+            if files.iter().any(|url| !is_local_file(url)) {
+                paths.0 = files
+                    .iter()
+                    .filter(|url| is_local_file(url))
+                    .filter_map(|url| url.to_file_path())
+                    .collect();
+            }
+        }
+        (!paths.0.is_empty()).then_some(paths)
     }
 
     fn read_image(&self, preferences: &ClipboardImagePreferences) -> Option<Image> {
@@ -321,6 +306,36 @@ impl Pasteboard {
 
         self.inner.setData_forType(Some(&bytes), &kind);
     }
+}
+
+/// Reads the file paths that another application copied or is dragging.
+///
+/// The property list comes from that application, so this skips anything that isn't a
+/// usable name in an array. Returns `None` if no paths remain.
+pub(crate) fn read_external_paths(pasteboard: &NSPasteboard) -> Option<ExternalPaths> {
+    #[expect(
+        deprecated,
+        reason = "Preserve the existing file-copy and file-drop pasteboard format"
+    )]
+    // SAFETY: NSFilenamesPboardType is an immutable AppKit constant.
+    let filenames = pasteboard.propertyListForType(unsafe { NSFilenamesPboardType })?;
+    paths_from_filenames(&filenames)
+}
+
+pub(crate) fn paths_from_filenames(filenames: &AnyObject) -> Option<ExternalPaths> {
+    let paths = filenames
+        .downcast_ref::<NSArray>()?
+        .iter()
+        .filter_map(|filename| {
+            // A C string would end at a NUL and name another file.
+            let name = filename
+                .downcast_ref::<NSString>()?
+                .dataUsingEncoding(NSUTF8StringEncoding)?;
+            let name = String::from_utf8(name.to_vec()).ok()?;
+            valid_filename(&name).then(|| PathBuf::from(name))
+        })
+        .collect::<SmallVec<_>>();
+    (!paths.is_empty()).then_some(ExternalPaths(paths))
 }
 
 fn valid_filename(path: &str) -> bool {

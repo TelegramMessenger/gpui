@@ -576,6 +576,10 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
     if compositor == "X11" {
         hung_drag::check(cx).await;
     }
+    #[cfg(feature = "wayland")]
+    if compositor == "Wayland" {
+        check_async_read(cx).await;
+    }
     handle
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
@@ -1397,6 +1401,32 @@ async fn check_selection_requests(cx: &mut AsyncApp) {
         )
     });
     assert_eq!(paste("X11", "UTF8_STRING").await, TEXT.as_bytes());
+}
+
+// Resumes the clipboard's owner only after starting the read, which fails if it blocks this thread.
+#[cfg(feature = "wayland")]
+async fn check_async_read(cx: &mut AsyncApp) {
+    let owner = Command::new("wl-copy")
+        .args(["--foreground", "from wl-copy"])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let signal = |signal| {
+        // SAFETY: `kill` takes no pointers, and `owner` hasn't been waited for.
+        assert_eq!(unsafe { libc::kill(owner.id() as i32, signal) }, 0);
+    };
+    let expected = Ok(Some(ClipboardItem::new_string("from wl-copy".into())));
+    let read = |cx: &mut AsyncApp| cx.update(|cx| cx.read_clipboard_async(ClipboardKind::Standard));
+    while read(cx).await != expected {
+        cx.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
+
+    signal(libc::SIGSTOP);
+    let pending = read(cx);
+    signal(libc::SIGCONT);
+    assert_eq!(pending.await, expected);
 }
 
 #[derive(Debug, PartialEq)]

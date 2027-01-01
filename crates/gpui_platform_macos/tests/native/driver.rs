@@ -115,6 +115,34 @@ pub(super) async fn release_key_through_app<V: gpui::Render + 'static>(
     NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
 }
 
+/// Delivers a key press as `-[NSApplication sendEvent:]` does for the key
+/// window, with the characters a keyboard layout produces for it: the window
+/// is offered it as a key equivalent first, and receives it only if that
+/// didn't handle it. The test window needn't be key.
+pub(super) async fn press_layout_key<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    key_code: u16,
+    characters: &str,
+    characters_ignoring_modifiers: &str,
+    modifiers: NSEventModifierFlags,
+    cx: &mut AsyncApp,
+) {
+    let view = handle
+        .update(cx, |_, window, _| native_view(window))
+        .unwrap();
+    let window = view.window().unwrap();
+    let characters = NSString::from_str(characters);
+    let ignoring = NSString::from_str(characters_ignoring_modifiers);
+    for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            kind, NSPoint::default(), modifiers, 0., window.windowNumber(), None, &characters, &ignoring, false, key_code,
+        ).unwrap();
+        if kind == NSEventType::KeyUp || !window.performKeyEquivalent(&event) {
+            window.sendEvent(&event);
+        }
+    }
+}
+
 pub(super) async fn drag<V: gpui::Render + 'static>(
     handle: WindowHandle<V>,
     start: Point<Pixels>,

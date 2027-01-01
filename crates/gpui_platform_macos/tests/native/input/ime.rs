@@ -4,8 +4,8 @@ use super::{driver, input_window, test};
 use crate::macos::native_view;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    App, AsyncApp, Bounds, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
-    canvas, div, prelude::*,
+    App, AsyncApp, Bounds, FocusHandle, InputHandler, Keystroke, Pixels, Point, UTF16Selection,
+    Window, canvas, div, prelude::*,
 };
 use objc2::{
     msg_send,
@@ -161,21 +161,36 @@ pub(crate) struct TextField {
     focus: FocusHandle,
     client: Client,
     after_commit: Option<AfterCommit>,
+    /// The keystroke of the last key down the view received.
+    last_keystroke: Rc<RefCell<Option<Keystroke>>>,
+    /// A keystroke the view handles itself, as an application shortcut would.
+    handled_keystroke: Rc<RefCell<Option<Keystroke>>>,
 }
 
 impl Render for TextField {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus.clone();
         let client = self.client.clone();
-        div().size_full().track_focus(&self.focus).child(
-            canvas(
-                |_, _, _| (),
-                move |_, _, window, cx| {
-                    window.handle_input(&focus, client, cx);
-                },
+        let last_keystroke = self.last_keystroke.clone();
+        let handled_keystroke = self.handled_keystroke.clone();
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(move |event: &gpui::KeyDownEvent, _, cx| {
+                last_keystroke.replace(Some(event.keystroke.clone()));
+                if handled_keystroke.borrow().as_ref() == Some(&event.keystroke) {
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| {
+                        window.handle_input(&focus, client, cx);
+                    },
+                )
+                .size_full(),
             )
-            .size_full(),
-        )
     }
 }
 
@@ -198,6 +213,8 @@ async fn field_with_adjusted_text(
             marked: Rc::default(),
             adjusted_text,
         },
+        last_keystroke: Rc::default(),
+        handled_keystroke: Rc::default(),
     })
     .await;
     (handle, received)
@@ -432,4 +449,42 @@ async fn attributed_substring_handles_null_actual_range_and_overflow(cx: &mut As
         assert!(overflow.is_none());
         assert_eq!(untouched_range, NSRange::new(99, 7));
     });
+}
+
+/// Some layouts type characters with Control+Option, such as the comma on the
+/// Russian and Ukrainian layouts. Native text views insert the characters
+/// AppKit reports for a press that no shortcut handles.
+#[test]
+async fn control_option_character_reaches_the_focused_text_client(cx: &mut AsyncApp) {
+    use objc2_app_kit::NSEventModifierFlags;
+    // The key labelled `,` on a US keyboard, as the Ukrainian layout reports it.
+    const COMMA_KEY: u16 = 43;
+    let (handle, mut edits) = field(cx).await;
+
+    let control = NSEventModifierFlags::Control;
+    driver::press_layout_key(handle, COMMA_KEY, ",", "б", control, cx).await;
+    assert!(
+        edits.try_recv().is_err(),
+        "a Control press without Option is a shortcut, not text"
+    );
+
+    let control_option = NSEventModifierFlags::Control | NSEventModifierFlags::Option;
+    driver::press_layout_key(handle, COMMA_KEY, ",", "б", control_option, cx).await;
+    assert_eq!(edits.try_recv().ok(), Some(Edit::Commit(None, ",".into())));
+    assert!(edits.try_recv().is_err(), "the comma is inserted once");
+
+    // A shortcut the application handles takes the press instead. GPUI names
+    // the key after the active layout, so bind the keystroke it reported.
+    let shortcut = handle
+        .update(cx, |field, _, _| {
+            let shortcut = field.last_keystroke.borrow().clone();
+            field.handled_keystroke.replace(shortcut.clone());
+            shortcut.expect("the view saw the Control+Option press")
+        })
+        .unwrap();
+    driver::press_layout_key(handle, COMMA_KEY, ",", "б", control_option, cx).await;
+    assert!(
+        edits.try_recv().is_err(),
+        "the application handled {shortcut:?}"
+    );
 }

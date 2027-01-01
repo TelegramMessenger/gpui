@@ -198,11 +198,12 @@ mod tests {
     struct Source<'a>(&'a str, &'a [u8]);
 
     impl ReceiveData for Source<'_> {
-        fn receive_data(&self, mime: String, fd: BorrowedFd<'_>) {
+        fn receive_data(&self, mime: String, fd: BorrowedFd<'_>) -> bool {
             assert_eq!(mime, self.0);
             File::from(fd.try_clone_to_owned().unwrap())
                 .write_all(self.1)
                 .unwrap();
+            true
         }
     }
 
@@ -304,11 +305,12 @@ mod tests {
     struct MultiSource<'a>(&'a [(&'a str, &'a [u8])]);
 
     impl ReceiveData for MultiSource<'_> {
-        fn receive_data(&self, mime: String, fd: BorrowedFd<'_>) {
+        fn receive_data(&self, mime: String, fd: BorrowedFd<'_>) -> bool {
             let (_, bytes) = self.0.iter().find(|(offered, _)| *offered == mime).unwrap();
             File::from(fd.try_clone_to_owned().unwrap())
                 .write_all(bytes)
                 .unwrap();
+            true
         }
     }
 
@@ -337,12 +339,13 @@ mod tests {
         struct Repeated(std::cell::Cell<usize>);
 
         impl ReceiveData for Repeated {
-            fn receive_data(&self, mime: String, fd: BorrowedFd<'_>) {
+            fn receive_data(&self, mime: String, fd: BorrowedFd<'_>) -> bool {
                 self.0.set(self.0.get() + 1);
                 let data = if mime.ends_with("iso-8859-1") { 65 } else { 0 };
                 File::from(fd.try_clone_to_owned().unwrap())
                     .write_all(&[data])
                     .unwrap();
+                true
             }
         }
 

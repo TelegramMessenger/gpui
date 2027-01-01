@@ -707,7 +707,8 @@ pub trait Platform: 'static {
 
     /// Reads the given clipboard, resolving once its contents are available.
     ///
-    /// Most platforms read synchronously and return a ready task. Platforms
+    /// Most platforms read synchronously and return a ready task. Wayland
+    /// transfers the contents from their owner in the background. Platforms
     /// whose clipboard access is inherently asynchronous and permission-gated
     /// (e.g. the browser's async clipboard API) override this method; on those
     /// platforms [`Platform::read_clipboard`] cannot return the clipboard

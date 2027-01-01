@@ -3900,6 +3900,15 @@ impl X11Client {
             .log_with_level(log::Level::Debug)
     }
 
+    /// Blocks like [`Self::read_clipboard`] and returns a ready task.
+    pub(crate) fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
+        gpui::Task::ready(Ok(self.read_clipboard(kind, preferences)))
+    }
+
     fn cached_clipboard_item(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         let state = self.0.borrow_mut();
         // if the last copy was from this app, return our cached item

@@ -483,14 +483,29 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
                 || layout
                     .as_ref()
                     .is_some_and(CurrentKeyboardLayout::always_use_command_layout);
-            layout_key(command_layout, &mut shift, |mods| {
+            let key = layout_key(command_layout, &mut shift, |mods| {
                 if mods == text_mods
                     && let Some(text) = &key_char
                 {
                     return text.clone();
                 }
                 chars(mods)
-            })
+            });
+            // Some layouts type characters with Control+Option, such as the comma
+            // on the Russian and Ukrainian layouts. Native text views insert the
+            // characters AppKit reports for such a press when no shortcut takes it.
+            // The key is named first, because its name reuses the text typed so far.
+            if control
+                && alt
+                && !command
+                && !function
+                && let Some(typed) = native_event.characters().map(|text| text.to_string())
+                && !typed.is_empty()
+                && !typed.chars().any(char::is_control)
+            {
+                key_char = Some(typed);
+            }
+            key
         }
     };
 
@@ -842,6 +857,15 @@ mod tests {
         assert_eq!(stroke.key, expected_key);
         assert_eq!(stroke.key_char, None);
         assert!(stroke.modifiers.function);
+
+        // The text that a layout types with Control+Option does not rename the key.
+        let control = parse_keystroke(&key_event(0, Flags::Control, "\u{1}", "a"));
+        for (text, key_char) in [("\u{3b1}", Some("\u{3b1}")), ("\u{1}", None), ("", None)] {
+            let flags = Flags::Control | Flags::Option;
+            let stroke = parse_keystroke(&key_event(0, flags, text, "a"));
+            assert_eq!(stroke.key, control.key);
+            assert_eq!(stroke.key_char.as_deref(), key_char);
+        }
     }
 
     #[test]

@@ -2035,7 +2035,7 @@ impl WaylandConnection {
             cursor_style: None,
             cursor_hidden_window: None,
             raster_cursor: None,
-            clipboard: Clipboard::new(conn.clone(), handle.clone()),
+            clipboard: Clipboard::new(conn.clone(), handle.clone(), background_executor.clone()),
             clipboard_change: Rc::default(),
             data_offers: Vec::new(),
             primary_data_offer: None,
@@ -2529,6 +2529,18 @@ impl WaylandConnection {
         match kind {
             gpui::ClipboardKind::Standard => clipboard.read(preferences),
             gpui::ClipboardKind::Primary => clipboard.read_primary(preferences),
+        }
+    }
+
+    pub(crate) fn read_clipboard_async(
+        &self,
+        kind: gpui::ClipboardKind,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
+        let clipboard = &self.0.borrow().clipboard;
+        match kind {
+            gpui::ClipboardKind::Standard => clipboard.read_async(preferences),
+            gpui::ClipboardKind::Primary => clipboard.read_primary_async(preferences),
         }
     }
 

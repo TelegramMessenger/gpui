@@ -52,6 +52,9 @@ const WITHOUT_M_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWith
 /// Has no space, and a `.notdef` without width, as some icon fonts do. See
 /// `crates/gpui/test_fonts/make_test_without_space_font.py`.
 const WITHOUT_SPACE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWithoutSpace.ttf");
+/// Has an OS/2 table without cap and x heights, and an "H" 700 and "x" 500 units tall at 1000
+/// units per em. See `crates/gpui/test_fonts/make_test_os2_version_1_font.py`.
+const OS2_VERSION_1_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestOS2Version1.ttf");
 
 /// Whether a text system applies an OpenType feature when the font doesn't mention it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +171,16 @@ fn space_has_empty_raster_bounds() -> Result<()> {
         system.glyph_raster_bounds(&params)?,
         gpui::Bounds::default()
     );
+    Ok(())
+}
+
+#[test]
+fn cap_and_x_heights_come_from_glyphs_when_the_os2_table_lacks_them() -> Result<()> {
+    let system = gpui_platform::current_text_system();
+    system.add_fonts(vec![Cow::Borrowed(OS2_VERSION_1_FONT)])?;
+    let metrics = system.font_metrics(system.font_id(&font("GpuiTestOS2Version1"))?);
+    assert_eq!(metrics.cap_height.round(), 700.);
+    assert_eq!(metrics.x_height.round(), 500.);
     Ok(())
 }
 

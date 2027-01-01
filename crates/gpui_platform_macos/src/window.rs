@@ -6,7 +6,7 @@ use crate::{
     events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     main_thread_marker, ns_string,
-    pasteboard::{Pasteboard, dragged_content_types},
+    pasteboard::{Pasteboard, dragged_content_types, read_external_paths},
     renderer,
 };
 use anyhow::Result;
@@ -62,7 +62,6 @@ use objc2_foundation::{
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
 use raw_window_handle as rwh;
-use smallvec::SmallVec;
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
@@ -70,7 +69,6 @@ use std::{
     mem,
     ops::Range,
     os::unix::ffi::OsStrExt,
-    path::PathBuf,
     ptr::{self, NonNull},
     rc::{Rc, Weak},
     sync::{
@@ -3317,6 +3315,25 @@ fn name_release_like_press(key_code: u16, event: &mut PlatformInput) {
     });
 }
 
+/// The text a keyboard layout types with Control+Option, which native text
+/// views insert when no shortcut takes the press.
+fn control_option_text(keystroke: &Keystroke) -> Option<&str> {
+    let Modifiers {
+        control,
+        alt,
+        platform,
+        function,
+        shift: _,
+    } = keystroke.modifiers;
+    if !control || !alt || platform || function {
+        return None;
+    }
+    keystroke
+        .key_char
+        .as_deref()
+        .filter(|text| !text.chars().any(char::is_control))
+}
+
 extern "C" fn handle_key_event(
     this: &AnyObject,
     native_event: *mut AnyObject,
@@ -3424,6 +3441,18 @@ extern "C" fn handle_key_event(
                 if handled == Some(Bool::YES) {
                     return Bool::YES;
                 }
+            }
+
+            // AppKit offers Control+Option presses as key equivalents first, and
+            // the key down that follows is ignored above, so insert the text a
+            // layout types with them here.
+            if let Some(text) = control_option_text(&key_down_event.keystroke)
+                && with_input_handler(this, |input_handler| {
+                    input_handler.replace_text_in_range(None, text)
+                })
+                .is_some()
+            {
+                return Bool::YES;
             }
 
             // Don't send key equivalents to the input handler if there are key modifiers other
@@ -4507,7 +4536,7 @@ extern "C" fn dragging_entered(
     // GPUI still has the text that comes back into the window that it was dragged out of.
     let paths = pasteboard
         .as_deref()
-        .and_then(external_paths)
+        .and_then(read_external_paths)
         .or_else(|| is_source_window.then(ExternalPaths::default));
     let accepted = window_state.lock().accepted_content;
     let content = pasteboard
@@ -4587,30 +4616,6 @@ fn entered_event(
 fn dragging_pasteboard(dragging_info: *mut AnyObject) -> Option<Retained<NSPasteboard>> {
     // SAFETY: AppKit lends a live dragging info during its call, and the selector has no arguments.
     unsafe { msg_send![dragging_info, draggingPasteboard] }
-}
-
-fn external_paths(pasteboard: &NSPasteboard) -> Option<ExternalPaths> {
-    #[expect(
-        deprecated,
-        reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
-    )]
-    let filenames: *mut AnyObject =
-        unsafe { msg_send![pasteboard, propertyListForType: NSFilenamesPboardType] };
-    let filenames = unsafe { filenames.as_ref() }?;
-    dropped_paths(filenames)
-}
-
-fn dropped_paths(filenames: &AnyObject) -> Option<ExternalPaths> {
-    let mut paths = SmallVec::new();
-    for file in filenames.downcast_ref::<NSArray>()? {
-        if let Some(name) = file.downcast_ref::<NSString>() {
-            let path = name.to_string();
-            if !path.is_empty() && !path.contains('\0') {
-                paths.push(PathBuf::from(path));
-            }
-        }
-    }
-    (!paths.is_empty()).then_some(ExternalPaths(paths))
 }
 
 extern "C" fn conclude_drag_operation(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -4973,6 +4978,9 @@ fn ns_rect_from_bounds(bounds: Bounds<Pixels>, screen_frame: NSRect) -> NSRect {
 #[cfg(test)]
 mod dropped_path_tests {
     use super::*;
+    use crate::pasteboard::paths_from_filenames;
+    use smallvec::SmallVec;
+    use std::path::PathBuf;
 
     #[test]
     fn a_rejected_drag_cannot_move_or_release_the_mouse() {
@@ -5010,11 +5018,11 @@ mod dropped_path_tests {
     #[test]
     fn a_drag_requires_an_array_of_strings() {
         let name = NSString::from_str("/tmp/document");
-        assert!(dropped_paths(&name).is_none());
+        assert!(paths_from_filenames(&name).is_none());
         let data = objc2_foundation::NSData::with_bytes(b"other");
         let mixed = NSArray::<AnyObject>::from_slice(&[&data, &name]);
         assert_eq!(
-            dropped_paths(&mixed).unwrap().paths(),
+            paths_from_filenames(&mixed).unwrap().paths(),
             &[PathBuf::from("/tmp/document")]
         );
     }
@@ -5027,7 +5035,7 @@ mod dropped_path_tests {
             NSString::from_str("/tmp/one\0.txt"),
             NSString::from_str("/tmp/三"),
         ]);
-        let paths = dropped_paths(&names).unwrap();
+        let paths = paths_from_filenames(&names).unwrap();
         assert_eq!(
             paths.paths(),
             &[PathBuf::from("/tmp/one two"), PathBuf::from("/tmp/三")]
@@ -5037,7 +5045,7 @@ mod dropped_path_tests {
     #[test]
     fn an_empty_file_list_does_not_start_a_drag() {
         let names = NSArray::<NSString>::from_slice(&[]);
-        assert!(dropped_paths(&names).is_none());
+        assert!(paths_from_filenames(&names).is_none());
     }
 }
 

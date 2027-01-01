@@ -353,6 +353,8 @@ impl WindowsWindowInner {
         self.report_visibility();
         if wparam.0 == SIZE_MINIMIZED as usize {
             self.keep_buffers_while(false);
+            // Windows can repeat this message while the window is minimized. The
+            // callback is already saved then, so don't overwrite it with `None`.
             if let Some(request_frame) = self.state.callbacks.request_frame.take() {
                 self.state.restore_from_minimized.set(Some(request_frame));
             }

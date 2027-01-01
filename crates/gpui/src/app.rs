@@ -2184,7 +2184,10 @@ impl App {
     /// Prefer this over [`App::read_clipboard`] in code that can await:
     /// on platforms where clipboard access is asynchronous and
     /// permission-gated (e.g. web), the synchronous read always returns
-    /// `None` while this method performs a real read.
+    /// `None` while this method performs a real read. On Wayland, the
+    /// synchronous read blocks the UI for up to four seconds if the
+    /// application that owns the clipboard doesn't respond, while this method
+    /// waits in the background.
     pub fn read_clipboard_async(
         &self,
         kind: ClipboardKind,

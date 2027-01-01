@@ -23,7 +23,7 @@ mod tests {
         struct Source(&'static str);
 
         impl ReceiveData for Source {
-            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) -> bool {
                 let bytes = if mime_type == "text/uri-list" {
                     self.0
                 } else {
@@ -32,6 +32,7 @@ mod tests {
                 File::from(fd.try_clone_to_owned().unwrap())
                     .write_all(bytes.as_bytes())
                     .unwrap();
+                true
             }
         }
 

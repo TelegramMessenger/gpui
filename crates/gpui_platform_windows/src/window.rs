@@ -6294,6 +6294,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn repeated_minimize_messages_keep_the_frame_callback() -> anyhow::Result<()> {
+        use super::{LPARAM, SendMessageW, WPARAM};
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SIZE_MINIMIZED, SIZE_RESTORED, WM_PAINT, WM_SIZE,
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let frames = Rc::new(Cell::new(0));
+                inner.state.callbacks.request_frame.set(Box::new({
+                    let frames = frames.clone();
+                    move |_| frames.update(|count| count + 1)
+                }));
+                let frames_after = |size_type: u32| {
+                    // SAFETY: The scalar size and paint messages target this thread's live window.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_SIZE,
+                            Some(WPARAM(size_type as usize)),
+                            Some(LPARAM(0)),
+                        );
+                        SendMessageW(hwnd, WM_PAINT, None, None);
+                    }
+                    frames.take()
+                };
+                let drawn = [SIZE_MINIMIZED, SIZE_MINIMIZED, SIZE_RESTORED].map(frames_after);
+                anyhow::ensure!(
+                    drawn == [0, 0, 1],
+                    "frames drawn after minimizing twice and restoring: {drawn:?}"
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn destruction_during_creation_does_not_register_a_dead_window() -> anyhow::Result<()> {
         use crate::graphics::WindowGraphics;
         use gpui::{AppContext, Empty, WindowBounds, WindowKind, WindowOptions, WindowParams};
