@@ -33,6 +33,7 @@ mod drm;
 mod instance;
 mod memory;
 mod pnext_chain;
+mod render_area;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
@@ -62,6 +63,7 @@ use wgt::InternalCounter;
 use semaphore_list::SemaphoreList;
 
 pub use memory::MemoryAllocation;
+pub use render_area::with_render_areas;
 use memory::{MemoryAllocators, MemoryPool};
 
 use crate::vulkan::semaphore_list::{SemaphoreListMode, SemaphoreType};
@@ -1284,6 +1286,9 @@ pub struct CommandEncoder {
     /// If this is true, the active renderpass enabled a debug span,
     /// and needs to be disabled on renderpass close.
     rpass_debug_marker_active: bool,
+
+    /// The area of the active renderpass, if it draws only a part of its target.
+    render_area: Option<vk::Rect2D>,
 
     /// If set, the end of the next render/compute pass will write a timestamp at
     /// the given pool & location.

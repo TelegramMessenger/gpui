@@ -1035,6 +1035,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         let raw_pass = self.device.make_render_pass(rp_key).unwrap();
         fb_key.raw_pass = raw_pass;
+        self.render_area = super::render_area::next(desc).map(|area| {
+            // SAFETY: `make_render_pass` just returned `raw_pass`, which lives as long as the device.
+            let step = unsafe { self.device.raw.get_render_area_granularity(raw_pass) };
+            super::render_area::grown(area, step, desc.extent)
+        });
+        let render_area = self.render_area.unwrap_or(render_area);
         let raw_framebuffer = self.make_framebuffer(fb_key).unwrap();
 
         let vk_info = vk::RenderPassBeginInfo::default()
@@ -1204,7 +1210,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         };
     }
     unsafe fn set_scissor_rect(&mut self, rect: &crate::Rect<u32>) {
-        let vk_scissors = [vk::Rect2D {
+        let mut vk_scissors = [vk::Rect2D {
             offset: vk::Offset2D {
                 x: rect.x as i32,
                 y: rect.y as i32,
@@ -1214,6 +1220,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 height: rect.h,
             },
         }];
+        if let Some(area) = self.render_area {
+            vk_scissors[0] = super::render_area::cut(vk_scissors[0], area);
+        }
         unsafe {
             self.device
                 .raw
