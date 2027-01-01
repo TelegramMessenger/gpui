@@ -421,7 +421,7 @@ float4 linear_gradient_color(PreparedBackground prepared, float2 position) {
     // Dither to reduce banding in gradients (especially dark/alpha).
     float dither = dither_offset(position);
     color.rgb += dither * 1.0 / 255.0;
-    if (min(prepared.color0.a, prepared.color1.a) < 1.0) {
+    if (color.a > 0.0 && color.a < 1.0) {
         color.a += dither * 1.5 / 255.0;
     }
     return color;

@@ -77,11 +77,7 @@ impl TranslucentRamp {
                 color_offset.max(0.0) as u16,
                 (-color_offset).max(0.0) as u16,
             );
-            let weight_offset = dither * 1.5 * f32::from(FULL);
-            let (weight_more, weight_less) = (
-                weight_offset.max(0.0) as u16,
-                (-weight_offset).max(0.0) as u16,
-            );
+            let offset = weight_offset(*dither);
             for ((src_out, keep_out), &[b, g, r, alpha]) in src_ramp
                 .iter_mut()
                 .zip(keep_ramp.iter_mut())
@@ -93,10 +89,7 @@ impl TranslucentRamp {
                     r.saturating_add(color_more).saturating_sub(color_less),
                     u16::MAX,
                 ];
-                let weight = alpha
-                    .saturating_add(weight_more)
-                    .saturating_sub(weight_less)
-                    .min(FULL);
+                let weight = dither_weight(alpha, offset);
                 let (source, keep) = Layer::weighted(channels, weight).parts();
                 *src_out = source;
                 *keep_out = u32::from(keep[0]) * 257;
@@ -176,7 +169,7 @@ impl<'a> Gradient<'a> {
     }
 
     pub(crate) fn pixel(&self, x: i32, y: i32) -> Color {
-        self.dithered(self.color(self.mix(x, y)), x, y)
+        Self::dithered(self.color(self.mix(x, y)), x, y)
     }
 
     /// Where a pixel is between the stops, from 0 to 1.
@@ -206,12 +199,12 @@ impl<'a> Gradient<'a> {
     }
 
     /// Hides the steps between similar colors in a pattern of 4 × 4 pixels.
-    fn dithered(&self, [b, g, r, alpha]: Color, x: i32, y: i32) -> Color {
+    fn dithered([b, g, r, alpha]: Color, x: i32, y: i32) -> Color {
         let dither = DITHER[y as usize % 4][x as usize % 4];
-        let alpha = if self.is_opaque {
-            1.0
-        } else {
+        let alpha = if alpha > 0.0 && alpha < 1.0 {
             alpha + dither * 1.5
+        } else {
+            alpha
         };
         [b + dither, g + dither, r + dither, alpha].map(|channel| channel.clamp(0.0, 1.0))
     }
@@ -220,7 +213,7 @@ impl<'a> Gradient<'a> {
     pub(crate) fn fill_uniform(&self, row: &mut [u32], x: i32, y: i32) {
         let color = self.color(self.mix(x, y));
         let colors: [Color; 4] =
-            std::array::from_fn(|column| self.dithered(color, column as i32, y));
+            std::array::from_fn(|column| Self::dithered(color, column as i32, y));
         let first = x as usize % 4;
         if self.is_opaque {
             blend::repeat(row, colors.map(blend::opaque_pixel), first);
@@ -733,11 +726,24 @@ fn ramp_key(stops: [Color; 2], color_space: ColorSpace) -> Key<9> {
     key
 }
 
+const fn weight_offset(dither: f32) -> i16 {
+    (dither * 1.5 * FULL as f32) as i16
+}
+
+// Dithering must not reveal or cover anything beyond the ends of a fade.
+fn dither_weight(alpha: u16, offset: i16) -> u16 {
+    if alpha == 0 || alpha == FULL {
+        alpha
+    } else {
+        alpha.saturating_add_signed(offset).min(FULL)
+    }
+}
+
 /// What dithering changes in four neighboring pixels of a translucent gradient.
 #[derive(Clone, Copy)]
 struct Dither {
     colors: Offsets,
-    weights: Offsets,
+    weights: [i16; 4],
 }
 
 /// What to add to channels and to subtract from them. One of both is always zero, but no channel
@@ -775,19 +781,15 @@ impl Dither {
     const fn new(x: usize, y: usize) -> Self {
         let mut changes = Self {
             colors: Offsets::NONE,
-            weights: Offsets::NONE,
+            weights: [0; 4],
         };
         let mut pixel = 0;
         while pixel < 4 {
             let dither = DITHER[y][(x + pixel) % 4];
+            changes.weights[pixel] = weight_offset(dither);
             let mut channel = 0;
-            while channel < 4 {
-                if channel < 3 {
-                    changes.colors.set(pixel, channel, dither * 65535.0);
-                }
-                changes
-                    .weights
-                    .set(pixel, channel, dither * 1.5 * FULL as f32);
+            while channel < 3 {
+                changes.colors.set(pixel, channel, dither * 65535.0);
                 channel += 1;
             }
             pixel += 1;
@@ -827,13 +829,17 @@ impl Dither {
         let layers = colors.as_chunks().0.iter().zip(weights.as_chunks::<4>().0);
         for (first, (colors, weights)) in (0..pixels.len()).step_by(4).zip(layers) {
             let colors = self.colors.apply(colors);
-            let weights = self.weights.apply(&weights.map(|weight| [weight; 4]));
+            let weights: [Channels; 4] =
+                std::array::from_fn(|i| [dither_weight(weights[i], self.weights[i]); 4]);
             with_four(pixels, first, |pixels| {
                 let mut bytes = pixels.map(u32::to_le_bytes);
-                for ((byte, color), weight) in
-                    bytes.as_flattened_mut().iter_mut().zip(colors).zip(weights)
+                for ((byte, color), &weight) in bytes
+                    .as_flattened_mut()
+                    .iter_mut()
+                    .zip(colors)
+                    .zip(weights.as_flattened())
                 {
-                    *byte = blend::mix(color, weight.min(FULL), *byte);
+                    *byte = blend::mix(color, weight, *byte);
                 }
                 *pixels = bytes.map(u32::from_le_bytes);
             });
@@ -936,8 +942,12 @@ mod tests {
     }
 
     fn weight_of(alpha: f32, dither: f32) -> u16 {
+        let weight = blend::weight(alpha);
+        if weight == 0 || weight == FULL {
+            return weight;
+        }
         let offset = (dither * 1.5 * f32::from(FULL)) as i32;
-        (i32::from(blend::weight(alpha)) + offset).clamp(0, i32::from(FULL)) as u16
+        (i32::from(weight) + offset).clamp(0, i32::from(FULL)) as u16
     }
 
     #[test]

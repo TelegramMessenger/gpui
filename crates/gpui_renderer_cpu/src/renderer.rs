@@ -533,6 +533,38 @@ mod tests {
     }
 
     #[test]
+    fn a_fade_preserves_its_transparent_and_opaque_ends() {
+        let bounds = square(0.0, 0.0, SIDE as f32);
+        for angle in [90.0, 135.0, 180.0] {
+            let fade = Primitive::from(Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: gpui::linear_gradient(
+                    angle,
+                    gpui::linear_color_stop(gpui::transparent_black(), 0.25),
+                    gpui::linear_color_stop(gpui::black(), 0.75),
+                ),
+                ..Quad::default()
+            });
+            let mut renderer = CpuRenderer::default();
+            let [black, white] = [gpui::black(), gpui::white()].map(|behind| {
+                let scene = scene([quad(bounds, behind), fade.clone()]);
+                let mut pixels = vec![0; SIDE * SIDE];
+                renderer.draw(&scene, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+                pixels
+            });
+            for y in 0..4 {
+                for x in 0..4 {
+                    let i = y * SIDE + x;
+                    let j = SIDE * SIDE - 1 - i;
+                    assert_eq!(white[i], u32::MAX, "clear at {angle} degrees, pixel {i}");
+                    assert_eq!(white[j], black[j], "solid at {angle} degrees, pixel {j}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn gradients_only_hide_what_they_cover_completely() {
         let everything = square(0.0, 0.0, SIDE as f32);
         // The first two cover half of the pixels at their left or upper edge.

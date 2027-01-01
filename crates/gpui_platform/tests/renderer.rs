@@ -255,6 +255,40 @@ fn opaque_gradient_hides_what_is_behind_it() -> Result<()> {
 }
 
 #[test]
+fn a_fade_preserves_its_transparent_and_opaque_ends() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut fade = solid_quad(0., 0., 65., 4., gpui::black());
+    fade.background = linear_gradient(
+        90.,
+        linear_color_stop(gpui::transparent_black(), 0.25),
+        linear_color_stop(gpui::black(), 0.75),
+    );
+    let mut draw = |behind| {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 65., 4., behind));
+        scene.insert_primitive(fade);
+        scene.finish();
+        renderer.render_scene_to_image(&scene, device_size(65, 4))
+    };
+    let white = draw(gpui::white())?;
+    let black = draw(gpui::black())?;
+    for y in 0..4 {
+        for x in 0..16 {
+            assert_eq!(rgba_pixel(&white, x, y), WHITE, "clear at {x}, {y}");
+        }
+        assert_pixel(&white, 32, y, [128, 128, 128, 255]);
+        for x in 49..65 {
+            assert_eq!(
+                rgba_pixel(&white, x, y),
+                rgba_pixel(&black, x, y),
+                "solid at {x}, {y}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn gradient_interpolates_between_stop_positions() -> Result<()> {
     let mut renderer = headless_renderer()?;
     let background = linear_gradient(
