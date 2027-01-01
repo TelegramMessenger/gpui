@@ -749,9 +749,11 @@ struct CachedTextureBindGroup {
 }
 
 mod custom;
+mod drawn_areas;
 mod effect;
 mod group_targets;
 mod kept_frame;
+use drawn_areas::{DrawnAreas, SCENE_PASS};
 use group_targets::GroupTargetPool;
 use kept_frame::{KeptFrame, PresentRegions, uncovered};
 struct WgpuRendererCore {
@@ -798,6 +800,7 @@ struct WgpuRendererCore {
     path_scratch: PathScratch,
     instance_scratch: InstanceScratch,
     staging_pool: StagingPool,
+    drawn_areas: DrawnAreas,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -2767,6 +2770,7 @@ impl WgpuRendererCore {
             path_scratch: PathScratch::default(),
             instance_scratch: InstanceScratch::default(),
             staging_pool: StagingPool::default(),
+            drawn_areas: DrawnAreas::default(),
         }
     }
 
@@ -3202,10 +3206,17 @@ impl WgpuRendererCore {
                 Some((earlier, self.device_errors.current_generation()))
             })
             .flatten();
-        let submission = self
-            .resources()
-            .queue
-            .submit(std::iter::once(encoder.finish()));
+        let areas = self.drawn_areas.take();
+        // This call doesn't compile without the wgpu-hal of this repository, which Android builds
+        // have to patch in: with the released one every pass would draw the whole window again.
+        #[cfg(target_os = "android")]
+        let commands = wgpu::hal::vulkan::with_render_areas(SCENE_PASS, areas, || encoder.finish());
+        #[cfg(not(target_os = "android"))]
+        let commands = {
+            drop(areas);
+            encoder.finish()
+        };
+        let submission = self.resources().queue.submit(std::iter::once(commands));
         #[cfg(not(target_family = "wasm"))]
         if let Some((earlier, errors)) = timed
             && submission.is_some()
@@ -3309,6 +3320,9 @@ impl WgpuRendererCore {
                 }
                 _ => None,
             };
+            self.drawn_areas.clear();
+            self.drawn_areas.begin(is_partial, size, parts);
+            self.drawn_areas.add_parts();
             let mut pass = if let Some(placed) = leading {
                 batches.next();
                 painted = effect_quads.next().unwrap_or(scene.quads.len());
@@ -3398,6 +3412,7 @@ impl WgpuRendererCore {
                         .chunk_by(|a, b| a.order == b.order && runs_effect(a) == runs_effect(b))
                     {
                         if !run.first().is_some_and(runs_effect) {
+                            self.drawn_areas.add_customs(run);
                             for &part in parts {
                                 custom::draw(
                                     run,
@@ -3433,6 +3448,7 @@ impl WgpuRendererCore {
                                 state.set_viewport_depth(&mut pass, viewport, (0., 1.));
                                 let (device, queue) =
                                     (&self.resources.device, &self.resources.queue);
+                                self.drawn_areas.add_effects(group);
                                 let runs = self.effects.run(
                                     device,
                                     queue,
@@ -3447,6 +3463,8 @@ impl WgpuRendererCore {
                                 self.reset_depth(&mut pass, depth, parts, size, &mut state);
                                 end_scene_pass(pass, queries);
                                 depth = depth.zeroed();
+                                self.drawn_areas.begin(true, size, parts);
+                                self.drawn_areas.add_effects(group);
                                 pass = self.begin_scene_pass_with_effects(
                                     encoder,
                                     &frame,
@@ -3462,6 +3480,7 @@ impl WgpuRendererCore {
                         ran_non_effect = false;
                         let whole = (0, 0, size.width.0 as u32, size.height.0 as u32);
                         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+                        self.drawn_areas.add_quads(&scene.quads[start..painted]);
                         for &part in parts {
                             state.set_scissor(&mut pass, part.unwrap_or(whole));
                             self.draw_opaque_quads(
@@ -3483,6 +3502,7 @@ impl WgpuRendererCore {
                     continue;
                 }
 
+                self.drawn_areas.add_batch(scene, &batch);
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
                 let depth_range = if matches!(&batch, PrimitiveBatch::Quads(_)) {
@@ -5536,7 +5556,7 @@ fn begin_scene_pass<'a>(
     queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
 ) -> wgpu::RenderPass<'a> {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("main_pass"),
+        label: Some(SCENE_PASS),
         timestamp_writes: queries
             .as_deref_mut()
             .and_then(|queries| queries.timestamp_writes()),
